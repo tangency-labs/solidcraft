@@ -630,7 +630,6 @@ impl EvalSurface {
     pub fn eval(&self, u: f64, v: f64) -> Result<(Vec3, Vec3), EvalError> {
         let unevaluable = || EvalError::Unevaluable(format!("the surface at ({u}, {v})"));
         let (p, du, dv) = self.derivs(u, v).ok_or_else(unevaluable)?;
-        let [u_span, v_span] = self.spline_spans().map(|span| span.max(1.0));
         // At a collapsed boundary, summing weighted points can leave a small
         // residual. Inside the domain the rounding bound on a translated
         // iso-line can hide real motion, so keep the actual tangent there.
@@ -655,27 +654,28 @@ impl EvalSurface {
                 net.nl_surface().is_some_and(|s| s.rounded_pole(side, true))
             }
         };
-        let du = if at_pole(0, v, du, NetSide::VMin, NetSide::VMax) {
-            Vec3::ZERO
-        } else {
-            du * u_span
-        };
-        let dv = if at_pole(1, u, dv, NetSide::UMin, NetSide::UMax) {
-            Vec3::ZERO
-        } else {
-            dv * v_span
-        };
-        let n = self.oriented(du.cross(dv));
-        // A shear can make the angle arbitrarily small on a regular spline.
-        // Once pole residuals are removed, only a zero cross product is singular.
-        let normal = match self {
-            Self::Nurbs(_) => n.length_and_unit().map(|(_, unit)| unit),
-            _ => n
+        let du_pole = at_pole(0, v, du, NetSide::VMin, NetSide::VMax);
+        let dv_pole = at_pole(1, u, dv, NetSide::UMin, NetSide::UMax);
+        if !du_pole && !dv_pole {
+            let n = self.oriented(du.cross(dv));
+            if let Some(n) = n
                 .normalized()
-                .filter(|_| n.len2() > 1e-20 * (du.len2() * dv.len2()).max(1e-300)),
-        };
-        if let Some(n) = normal {
-            return Ok((p, n));
+                .filter(|_| n.len2() > 1e-20 * (du.len2() * dv.len2()).max(1e-300))
+            {
+                return Ok((p, n));
+            }
+        }
+        let [u_span, v_span] = self.spline_spans().map(|span| span.max(1.0));
+        let du = if du_pole { Vec3::ZERO } else { du * u_span };
+        let dv = if dv_pole { Vec3::ZERO } else { dv * v_span };
+        // A shear or a long knot interval can make the unscaled cross product
+        // fail the threshold above on a regular spline. Once pole residuals are
+        // removed, only a zero cross product is singular.
+        if let Self::Nurbs(_) = self {
+            let n = self.oriented(du.cross(dv));
+            if let Some((_, unit)) = n.length_and_unit() {
+                return Ok((p, unit));
+            }
         }
         // The limit at the pole, by NLib's rule (N_SrfEvalPtNormalAtPole): where S_u vanishes,
         // S_uv × S_v, with S_v turned round at the end of v (S_u ≈ S_uv (v − v_end) there);

@@ -193,9 +193,11 @@ impl Domain {
 /// Returns the parameters and their distance to `p`.
 fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f64; 2], f64)> {
     const INITIAL_DAMPING: f64 = 1e-6;
-    // Measure convergence in fractions of the intervals so a large u
-    // coordinate cannot hide a step in v.
+    // Measure convergence in fractions of the intervals only when the two
+    // spans differ vastly, so a large u coordinate cannot hide a step in v
+    // while ordinary domains keep their exact stopping criterion.
     let [du, dv] = s.spline_spans();
+    let skewed_spans = du.min(dv) < INITIAL_DAMPING * du.max(dv);
     let mut uv = dom.clamp(start);
     let (mut q, mut su, mut sv) = s.derivs(uv[0], uv[1])?;
     let mut dist = q.dist(p);
@@ -235,10 +237,20 @@ fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f
         };
         let nd = nq.dist(p);
         if nd <= dist {
-            let moved = (nu - u).abs() / du + (nv - v).abs() / dv;
+            let (moved, limit) = if skewed_spans {
+                (
+                    (nu - u).abs() / du + (nv - v).abs() / dv,
+                    1e-15 * (1.0 + nu.abs() / du + nv.abs() / dv),
+                )
+            } else {
+                (
+                    (nu - u).abs() + (nv - v).abs(),
+                    1e-15 * (1.0 + nu.abs() + nv.abs()),
+                )
+            };
             (uv, q, su, sv, dist) = (next, nq, nsu, nsv, nd);
             lambda = (lambda * 0.1).max(1e-12);
-            if moved <= 1e-15 * (1.0 + nu.abs() / du + nv.abs() / dv) {
+            if moved <= limit {
                 break;
             }
         } else {
