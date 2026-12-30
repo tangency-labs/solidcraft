@@ -1232,9 +1232,8 @@ fn offset_pieces(
         let off =
             geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol).map_err(overran)?;
         // read at the spans' quarter points too, not only their middles
-        let between =
-            geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)
-                .map_err(overran)?;
+        let between = geodesic_offset_between(k, s, dom, &part, &off, distance, side, 0.1 * tol)
+            .map_err(overran)?;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(off.worst.max(between) <= 0.1 * tol) {
             // the offset is not within a tenth of the tolerance
@@ -3111,18 +3110,9 @@ mod tests {
         // middles and quarter points within a tenth of the tolerance
         let off =
             geodesic_offset(&k, &bumped, &dom, &edge, &ivl, 2.0, Side::Left, 0.1 * TOL).unwrap();
-        let between = geodesic_offset_between(
-            &k,
-            &bumped,
-            &dom,
-            &edge,
-            &ivl,
-            &off,
-            2.0,
-            Side::Left,
-            0.1 * TOL,
-        )
-        .unwrap();
+        let between =
+            geodesic_offset_between(&k, &bumped, &dom, &edge, &off, 2.0, Side::Left, 0.1 * TOL)
+                .unwrap();
         assert!(
             off.worst.max(between) <= 0.1 * TOL,
             "{} {between}",

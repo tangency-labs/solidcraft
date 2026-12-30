@@ -1,0 +1,1 @@
+offset: a round put back after a face move, where it rolls over a smaller upright round, gets the ball's own surface at that corner, as a new Fillet does (#42251)

@@ -277,7 +277,7 @@ impl<'a> Query<'a> {
     pub fn ray_known_in_segment(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         match &self.form {
             Form::Record { form, .. } => kernel().query_ray_known_in_segment(form, o, d, accept, reach),
-            Form::Held { held, .. } => held.ray_known(o, d, accept, reach),
+            Form::Held { held, .. } => held.ray_known_in_segment(o, d, accept, reach),
         }
     }
 
@@ -508,6 +508,7 @@ mod tests {
         assert!(hits.as_ref().is_ok_and(|h| !h.is_empty()), "the ray meets the block");
         assert_eq!(got.ray(o, d, 1e-6, f64::INFINITY), hits);
         assert_eq!(got.ray_known(o, d, 1e-6, f64::INFINITY), want.ray_known(o, d, 1e-6, f64::INFINITY));
+        assert_eq!(got.ray_known_in_segment(o, d, 1e-6, 20.0), want.ray_known_in_segment(o, d, 1e-6, 20.0));
         let view = Vec3::new(0.0, 0.0, 1.0);
         let outline = want.outline_stretches(view, 40.0);
         assert!(outline.as_ref().is_ok_and(|o| !o.is_empty()), "the block has an outline");

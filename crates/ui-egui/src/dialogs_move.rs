@@ -167,6 +167,84 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     }
 }
 
+/// Translate's Direction choices: along the world's X, Y and Z, or along a picked direction.
+const DIRECTIONS: [&str; 2] = ["move.translate_direction_world", "move.translate_direction_picked"];
+
+/// Whether a Translate goes along a picked direction: it then has a direction input, and X holds the
+/// one signed distance along it (Y and Z stay zero).
+pub(crate) fn along_picked(k: &Kind, inputs: &[SelInput]) -> bool {
+    matches!(k, Kind::Move { mode: TRANSLATE, .. }) && inputs.get(1).is_some_and(SelInput::is_axis)
+}
+
+/// Translate's Direction row, under Move Type.
+pub(crate) fn direction_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if !matches!(d.kind, Kind::Move { mode: TRANSLATE, .. }) {
+        return;
+    }
+    let enabled = matches!(constraint(app, d), MoveConstraint::Free);
+    let current = usize::from(along_picked(&d.kind, &d.inputs));
+    let mut choice = current;
+    let help = solidcraft_ui_text::tr_by_id("move.translate_direction_help");
+    render(host, [Field::choice("move_direction", "Direction", &mut choice, &DIRECTIONS).enabled(enabled).with_help(help)]);
+    if enabled && choice != current {
+        switch_direction(app, d, choice == 1);
+    }
+}
+
+/// Translate along a picked direction, or along the world's axes again. As with a change of Move
+/// Type, the move made so far is kept and the distances start over.
+fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
+    // Refused as in `switch_type`: a direction input would make X the distance along it.
+    if parameter_after_zero(app, d) {
+        return;
+    }
+    switch_type(app, d, TRANSLATE);
+    if picked {
+        d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
+        d.active = usize::from(!bodies_empty(d));
+        d.awaiting_pick = true;
+    }
+}
+
+/// The unit direction a Translate along a picked direction goes, once one is picked: along an
+/// axis, or square to a flat face, out of the material. A face of a moved body counts where the
+/// earlier types' move puts it, as an axis does ([`axis_line`]).
+fn picked_direction(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
+    if !along_picked(&d.kind, &d.inputs) {
+        return None;
+    }
+    let picked = items(d, 1).first()?;
+    let along = if let Some((_, axis)) = axis_line(app, d, picked) {
+        axis
+    } else {
+        let Sel::Face { body, index, .. } = picked else { return None };
+        let (_, out) = crate::dialogs::planar_face(&app.session, body, *index)?;
+        match chain(d) {
+            Some(c) if on_moved(&bodies_of(app, d), picked) => apply_vector(&c, out),
+            _ => out,
+        }
+    };
+    cad_geom::affine::directed_unit(along.into()).map(Vec3::from)
+}
+
+/// `distance` along the unit `direction` as X, Y and Z lengths. A parameter in it stays, so the
+/// move still follows it; without one the lengths are exact millimetres.
+fn along(app: &SolveApp, direction: Vec3, distance: &str) -> Result<Value, String> {
+    // Written into three lengths, a definition (`w = 30`) would be made three times.
+    crate::length_input::no_definition(distance, "Distance")?;
+    let v = len(app, distance)?;
+    // Rounding left by a tilted frame is no part of the direction.
+    let direction = Vec3::from(<[f64; 3]>::from(direction).map(|c| if c.abs() < 1e-12 { 0.0 } else { c }));
+    if solidcraft_engine::doc::expr::references(distance).is_empty() {
+        return Ok(json!(<[f64; 3]>::from(direction * v).map(|c| format!("{} mm", c + 0.0))));
+    }
+    let mut onto = rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 0.0);
+    onto[0] = [direction.x, direction.y, direction.z, 0.0];
+    let mut lengths = [distance, "0", "0"].map(solidcraft_engine::doc::Expr::new);
+    solidcraft_engine::doc::map_vector_expr(&onto, &mut lengths);
+    Ok(json!(lengths.map(String::from)))
+}
+
 pub(crate) const FROM_PIVOT: &str = "move_from_pivot";
 
 fn pivot_selection(app: &SolveApp, d: &Dialog) -> Value {
@@ -243,7 +321,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // goes about the bodies as they stood, then the offset, as in Free Move from the start.
     let carried = match (m, &d.kind) {
         (TRANSLATE, _) => unturned_free_translation(app, d),
-        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) if !along_picked(&d.kind, &d.inputs) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
     };
     // An edited move switched to Point to Point or Point to Position starts again from the
@@ -609,7 +687,8 @@ pub(crate) fn add_body_click(app: &mut SolveApp, hits: &[crate::viewport::Hit], 
     }
     let Some(d) = app.dialog.as_mut() else { return false };
     let Kind::Move { mode, .. } = d.kind else { return false };
-    if !matches!(mode, ROTATE | POINT_TO_POINT | POINT_TO_POSITION) || d.active == 0 || d.inputs.first().is_none_or(|i| i.accept & BODIES == 0) {
+    let picks_more = matches!(mode, ROTATE | POINT_TO_POINT | POINT_TO_POSITION) || along_picked(&d.kind, &d.inputs);
+    if !picks_more || d.active == 0 || d.inputs.first().is_none_or(|i| i.accept & BODIES == 0) {
         return false;
     }
     // What the click picks for Bodies, made as a click with Bodies active makes it.
@@ -687,6 +766,7 @@ fn check_no_inline_defs(d: &Dialog) -> Result<(), String> {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Ok(()) };
     let fields: &[(&str, &str)] = match *mode {
         FREE => &[("X Distance", x), ("Y Distance", y), ("Z Distance", z), ("X Angle", rx), ("Y Angle", ry), ("Z Angle", rz)],
+        TRANSLATE if along_picked(&d.kind, &d.inputs) => &[("Distance", x)],
         TRANSLATE => &[("X Distance", x), ("Y Distance", y), ("Z Distance", z)],
         ROTATE => &[("Angle", angle)],
         POINT_TO_POSITION => &[("X", x), ("Y", y), ("Z", z)],
@@ -1388,7 +1468,14 @@ fn carried(d: &Dialog, moved: bool, p: Vec3) -> Vec3 {
 /// Constrained dimensions are shown disabled with a notice explaining why. With `handles`, the
 /// Joint Handles button sits right under that notice, where it is seen without scrolling; it is
 /// set when the button was pressed.
-pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &MoveConstraint, handles: Option<&mut bool>) -> bool {
+pub(crate) fn rows(
+    host: &mut impl ToolBody,
+    k: &mut Kind,
+    inputs: &[SelInput],
+    move_constraint: &MoveConstraint,
+    handles: Option<&mut bool>,
+) -> bool {
+    let along_picked = along_picked(k, inputs);
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = k else { return false };
     // One joint holds the part: say which, plainly. The rows below show what it lets move.
     if let MoveConstraint::SingleJoint(j) = move_constraint {
@@ -1419,6 +1506,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &Mov
         }
     };
     match *mode {
+        TRANSLATE if along_picked => gated_row(all_on, "distance", "Distance", x),
         FREE | TRANSLATE => {
             gated_row(t_on[0], "x_distance", "X Distance", x);
             gated_row(t_on[1], "y_distance", "Y Distance", y);
@@ -2051,6 +2139,12 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     let axis_len = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Length);
     let axis_ang = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Angle);
     match *mode {
+        TRANSLATE if along_picked(&d.kind, &d.inputs) => {
+            let Some(direction) = picked_direction(app, d) else {
+                return Ok(Step::Needs(solidcraft_ui_text::tr_by_id("move.translate_direction_needed").to_owned()));
+            };
+            p["translate"] = along(app, direction, x)?;
+        }
         TRANSLATE => p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]),
         FREE => {
             let a = [ang(app, rx)?, ang(app, ry)?, ang(app, rz)?];
@@ -2514,6 +2608,19 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
             };
             Some(gizmo::Triad { center: base + world_t, translate, rotate, frame: j.frame, axes, rings })
         }
+        // One arrow along the picked direction; none until it is picked.
+        MoveConstraint::Free if along_picked(&d.kind, &d.inputs) => {
+            let direction = picked_direction(app, d)?;
+            let [side, across, _] = cad_geom::frame::z_frame(direction.into(), None).ok()?.map(Vec3::from);
+            Some(gizmo::Triad {
+                center: bodies_center(app, d)? + direction * len(app, x).unwrap_or(0.0),
+                translate: true,
+                rotate: false,
+                frame: [direction, side, across],
+                axes: [true, false, false],
+                rings: [false; 3],
+            })
+        }
         MoveConstraint::Free => {
             let t = Vec3::new(len(app, x).unwrap_or(0.0), len(app, y).unwrap_or(0.0), len(app, z).unwrap_or(0.0));
             let on_body = if kept_turn(d) { moved_centre(app, d) } else { None };
@@ -2556,6 +2663,7 @@ pub fn value_field(d: &Dialog) -> usize {
 fn fields(d: &Dialog) -> &'static [usize] {
     match &d.kind {
         Kind::Move { mode: FREE, .. } => &[0, 1, 2, 3, 4, 5],
+        k if along_picked(k, &d.inputs) => &[0],
         Kind::Move { mode: TRANSLATE | POINT_TO_POSITION, .. } => &[0, 1, 2],
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) if crate::sketch_move_ui::enabled(&d.extra) => &[0, 1, 2, 3, 4, 5],
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, .. }) => &[0, 1, 2, 5],
@@ -2722,8 +2830,18 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
             )
         }
     };
+    let along_direction = along_picked(&d.kind, &d.inputs).then(|| picked_direction(app, d));
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
+        (Change::Translate(t), MoveConstraint::Free) if along_direction.is_some() => {
+            let delta =
+                along_direction.flatten().map_or(0.0, |direction| cad_geom::affine::distance_along(Vec3::ZERO.into(), direction.into(), t.into()));
+            if delta != 0.0 {
+                *x = fmt_drag(v0[0] + delta);
+            } else if let Some([typed, ..]) = &f0 {
+                x.clone_from(typed);
+            }
+        }
         (Change::Translate(t), MoveConstraint::SingleJoint(j)) => {
             let proj = |axis: Vec3| t.x * axis.x + t.y * axis.y + t.z * axis.z;
             for (i, (slot, free)) in [x, y, z].into_iter().zip(j.free_translate).enumerate() {
