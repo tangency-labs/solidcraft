@@ -6804,6 +6804,7 @@ dependencies = [
  "solidcraft-gpu",
  "solidcraft-kernel",
  "solidcraft-kernel-probe",
+ "solidcraft-kernel-scx",
  "solidcraft-mcp",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
@@ -6957,6 +6958,7 @@ dependencies = [
  "solidcraft-icon-svg",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-panel-layout",
  "solidcraft-profile",
  "solidcraft-render",
@@ -7345,6 +7347,13 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-probe"
+version = "0.78.0"
+dependencies = [
+ "solidcraft-kernel-api",
+]
+
+[[package]]
+name = "solidcraft-kernel-scx"
 version = "0.78.0"
 dependencies = [
  "solidcraft-kernel-api",
