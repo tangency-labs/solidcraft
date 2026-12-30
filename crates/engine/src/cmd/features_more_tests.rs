@@ -4716,6 +4716,69 @@ fn emboss_past_the_side_edge_of_a_partial_cylinder_wall_says_so() {
     }
 }
 
+/// A label wrapped round a tube that ends exactly on the tube's end face builds when the wall has
+/// a cross hole elsewhere in it, as it does on the tube without the hole. The tube has the
+/// radius R = 51.261… and stands from z = 5 to z = 50; the hole of radius 10 runs along y at
+/// height 20; the label is 20 round the wall by 18 along it, to the top or to the bottom. It
+/// covers the angle 20 / R, so 1 deep it changes the body by the slice of a ring between R and
+/// R ± 1 over that angle and height, 20 · 18 · |(R ± 1)² - R²| / 2R: 363.5114 raised and 356.4886
+/// sunk. A label that ends on the end face and also runs over the hole is still refused, and the
+/// design is left as it was.
+#[test]
+fn emboss_ends_on_the_end_face_of_a_cylinder_wall_with_a_hole_in_it() {
+    let r = 51.261_049_394_710_895_f64;
+    let tube = |hole: bool, p0: [f64; 2], p1: [f64; 2]| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "5", "name": "Ring"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 46.25}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 45, "profiles": [{"point": [48.5, 0]}], "body_name": "Tube"}));
+        if hole {
+            let across = json!({"base": [0.5715, -66, 20], "axis": [0, 1, 0], "radius": 10, "height": 132, "operation": "cut", "targets": ["Tube"]});
+            run(&mut s, "solid.cylinder", across);
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -r, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Label"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    // The pick is on the wall, in the middle of the label round the wall, at the height `z`.
+    let emboss = |mode: &str, z: f64| {
+        let face = [r * (25.0 / r).det_sin(), -r * (25.0 / r).det_cos(), z];
+        json!({"sketch": "Label", "depth": "1 mm", "mode": mode, "targets": ["Tube"], "profiles": [0], "exact_regions": true, "face": face})
+    };
+    let slice = |depth: f64| depth.signum() * 360.0 * ((r + depth) * (r + depth) - r * r).abs() / (2.0 * r);
+    assert!((slice(1.0) - 363.511_438_063).abs() < 1e-8 && (slice(-1.0) + 356.488_561_937).abs() < 1e-8);
+    for hole in [false, true] {
+        for (p0, p1, z) in [([15.0, 32.0], [35.0, 50.0], 41.0), ([15.0, 5.0], [35.0, 23.0], 14.0)] {
+            for (mode, depth) in [("emboss", 1.0), ("deboss", -1.0)] {
+                let mut s = tube(hole, p0, p1);
+                let before = body_volume(&s, "Tube");
+                run(&mut s, "solid.emboss", emboss(mode, z));
+                let change = body_volume(&s, "Tube") - before;
+                assert!((change - slice(depth)).abs() < 1e-6 * 360.0, "hole={hole} {p0:?}..{p1:?} {mode}: {change} vs {}", slice(depth));
+            }
+        }
+    }
+    // With no face picked, the wall is found from the sketch: the same label to the bottom, sunk.
+    let mut s = tube(true, [15.0, 5.0], [35.0, 23.0]);
+    let before = body_volume(&s, "Tube");
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": "1 mm", "mode": "deboss"}));
+    let change = body_volume(&s, "Tube") - before;
+    assert!((change - slice(-1.0)).abs() < 1e-6 * 360.0, "no face picked: {change} vs {}", slice(-1.0));
+    // To the top and across the hole, whose lowest and highest points on the wall are at the
+    // heights 10 and 30: refused, raised or sunk, and nothing changes.
+    for mode in ["emboss", "deboss"] {
+        let mut s = tube(true, [0.0, 25.0], [20.0, 50.0]);
+        let (saved, v) = (s.doc.to_json(), volume(&mut s));
+        let e = s.execute("solid.emboss", &emboss(mode, 45.0)).unwrap_err().to_string();
+        assert!(e.contains("a profile reaches a curved cut on the wall that cannot be wrapped yet"), "{mode}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{mode}");
+        assert_eq!(volume(&mut s), v, "{mode}");
+    }
+}
+
 #[test]
 fn cylinder_small_chord_pick_is_saved_on_the_exact_surface() {
     let mut s = Session::default();
