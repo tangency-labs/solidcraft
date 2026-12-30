@@ -4447,6 +4447,11 @@ pub(crate) fn play_on(app: &SolveApp, host: &impl ToolBody, phase: &mut f64, sec
     host.request_frame_after(std::time::Duration::from_millis(30));
 }
 
+/// Where a value played back and forth between `lo` and `hi` is at `phase` (0…1).
+pub(crate) fn back_and_forth(lo: f64, hi: f64, phase: f64) -> f64 {
+    lo + (hi - lo) * (0.5 - 0.5 * (phase * std::f64::consts::TAU).det_cos())
+}
+
 /// The preview's commands: OK's, with the joint's values playing its motion while animating.
 pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
     if let Asm::Coupling(f) = k {
@@ -4475,7 +4480,7 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
             }) {
                 // Back and forth between the limits.
                 Some((lo, hi)) => {
-                    let v = lo + (hi - lo) * (0.5 - 0.5 * (f.phase * tau).det_cos());
+                    let v = back_and_forth(lo, hi, f.phase);
                     if angle { format!("{} deg", v.to_degrees()) } else { format!("{v} mm") }
                 }
                 None if angle && i == 0 => format!("{} deg", f.phase * 360.0),

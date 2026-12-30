@@ -447,7 +447,8 @@ pub fn commands(app: &SolveApp, f: &MechanismForm, inputs: &[SelInput]) -> Resul
     Ok(vec![(f.command.to_string(), p)])
 }
 
-/// While animating, the preview turns the first part a full turn.
+/// While animating, the preview turns the first part a full turn, or back and forth between its
+/// limits.
 pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) {
     if !f.animate {
         return;
@@ -459,5 +460,30 @@ pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) 
         _ => (solidcraft_engine::cmd::automatic_gear_pair_name(&s.doc), " gear 1"),
     };
     p["name"] = json!(name);
-    cmds.push(("joint.drive".into(), json!({"joint": format!("{name}{first}"), "value": f.played * 360.0})));
+    let end = |text: &str, kind: ValueKind| crate::length_input::eval(&s.doc, text, kind).ok();
+    let between = |(limited, least, most): &(bool, String, String), kind| end(least, kind).zip(end(most, kind)).filter(|_| *limited);
+    let [turn, travel] = &f.limits;
+    let full = std::f64::consts::TAU;
+    let turns = between(turn, ValueKind::Angle).or_else(|| {
+        // Travel limits stop the turn too: played as far as they let it, two turns at most.
+        let (lo, hi) = between(travel, ValueKind::Length).filter(|_| f.slides())?;
+        let (lo, hi) = if f.is_thread() {
+            // The pitch for each turn.
+            let each = size(s, f, 0)? / full * if f.reverse { -1.0 } else { 1.0 };
+            ((lo / each).min(hi / each), (lo / each).max(hi / each))
+        } else {
+            // The radius for each radian; which way depends on the picks, so both ways alike.
+            let far = lo.abs().max(hi.abs()) / size(s, f, 0)?;
+            (-far, far)
+        };
+        (lo > 0.0 || hi < full).then(|| {
+            let hi = hi.min(lo.max(-full) + 2.0 * full);
+            (lo.max(hi - 2.0 * full), hi)
+        })
+    });
+    let turn = match turns {
+        Some((lo, hi)) => crate::dialogs_assembly::back_and_forth(lo.to_degrees(), hi.to_degrees(), f.played),
+        None => f.played * 360.0,
+    };
+    cmds.push(("joint.drive".into(), json!({"joint": format!("{name}{first}"), "value": turn})));
 }

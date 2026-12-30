@@ -3596,9 +3596,9 @@ impl JsonSchema for PartAxisArg {
                         "body": {"description": "The body picked, by name.", "type": "string"},
                         "circle": named("A round face or edge: a point on it, or the face's name. Its axis."),
                         "face": named("A planar face: a point on it, or its name. Its centre and normal."),
-                        "edge": at("A straight edge: a point on it. Its middle and direction."),
+                        "edge": at("An edge of a planar face: a point on it. Its middle, and the way out of that face. For the edge's own direction, give that as `z`."),
                         "point": at("A point of its own, with `z`."),
-                        "z": at("The direction, for `point`; for a round face, which way along its axis."),
+                        "z": at("The direction, for `point`; for a round face, which way along its axis; for an edge, the edge's own direction, when it runs that way."),
                         "plane": {"description": "A construction or origin plane, by name. Its normal.", "type": "string"},
                         "axis": {"description": "A construction or origin axis, by name.", "type": "string"}
                     }

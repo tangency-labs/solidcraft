@@ -283,12 +283,33 @@ fn a_gear_pair_is_made_from_two_picked_gears() {
     }
     let cmds = preview_commands(&app, &d).unwrap();
     assert_eq!(cmds.get(1).map(|c| c.1.clone()), Some(json!({"joint": "Gear Pair1 gear 1", "value": 90.0})), "{cmds:?}");
+    // With limits it plays between them, both of its ends below zero here.
+    for (played, at) in [(0.0, -50.0), (0.25, -30.0), (0.5, -10.0)] {
+        if let Kind::Assembly(Asm::Mechanism(f)) = &mut d.kind {
+            (f.limits[0], f.played) = ((true, "-50 deg".into(), "-10 deg".into()), played);
+        }
+        let cmds = preview_commands(&app, &d).unwrap();
+        let value = cmds.get(1).and_then(|c| c.1["value"].as_f64()).unwrap_or(f64::NAN);
+        assert!((value - at).abs() < 1e-9, "{played}: {value}");
+    }
     app.run(&c[0].0, c[0].1.clone()).unwrap();
     assert_eq!((app.session.doc.assembly.joints.len(), app.session.doc.assembly.links.len()), (2, 1));
     app.run("joint.drive", json!({"joint": "Gear Pair1 gear 1", "value": 90})).unwrap();
     let small = app.session.doc.assembly.joints[1].id;
     let turned = solidcraft_engine::doc::joints::joint_values(&app.session.doc.assembly).get(&small).cloned().unwrap_or_default();
-    assert!((turned.first().copied().unwrap_or(f64::NAN).to_degrees().abs() - 360.0).abs() < 1e-6, "{turned:?}");
+    assert!((turned.first().copied().unwrap_or(f64::NAN).to_degrees() + 360.0).abs() < 1e-6, "the other way round: {turned:?}");
+}
+
+/// A mechanism's reply names its joints in `joints`: each of them that doesn't hold is said, as the
+/// one `joint` of another joint command is, and conflicts elsewhere are not.
+#[test]
+fn every_joint_of_a_mechanism_that_does_not_hold_is_named() {
+    let conflicts = json!([{"joint": 3, "why": "a"}, {"joint": 9, "why": "b"}, {"joint": 4, "why": "c"}]);
+    let ids = |v: Value| crate::joint_conflicts(&v).iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    assert_eq!(ids(json!({"joints": [3, 4], "conflicts": conflicts})), [3, 4]);
+    assert_eq!(ids(json!({"joint": 9, "conflicts": conflicts})), [9]);
+    assert!(ids(json!({"joints": [5, 6], "conflicts": conflicts})).is_empty());
+    assert!(ids(json!({"joints": [3, 4]})).is_empty());
 }
 
 /// Rack and Pinion Joint makes both joints and the link from the pinion's round face, which gives
@@ -322,11 +343,19 @@ fn a_rack_and_pinion_is_made_from_two_picked_parts() {
     let mut d = app.dialog.clone().unwrap();
     if let Kind::Assembly(Asm::Mechanism(f)) = &mut d.kind {
         assert_eq!(f.sizes[0], "20 mm");
-        f.limits[1].0 = true;
         (f.animate, f.played) = (true, 0.25);
     }
     let cmds = preview_commands(&app, &d).unwrap();
     assert_eq!(cmds.get(1).map(|c| c.1.clone()), Some(json!({"joint": "Rack and Pinion1 pinion", "value": 90.0})), "{cmds:?}");
+    // The rack's limits, 10 mm each way, let the pinion turn half a radian each way.
+    for (played, at) in [(0.0, -0.5f64), (0.5, 0.5)] {
+        if let Kind::Assembly(Asm::Mechanism(f)) = &mut d.kind {
+            (f.limits[1].0, f.played) = (true, played);
+        }
+        let cmds = preview_commands(&app, &d).unwrap();
+        let value = cmds.get(1).and_then(|c| c.1["value"].as_f64()).unwrap_or(f64::NAN);
+        assert!((value - at.to_degrees()).abs() < 1e-9, "{played}: {value}");
+    }
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!((c.len(), c[0].1["radius"].clone(), c[0].1["rack_limits"].clone()), (1, json!("20 mm"), json!([["-10 mm", "10 mm"]])), "{c:?}");
     assert!(c[0].1.get("position").is_none() && c[0].1.get("angle").is_none(), "{c:?}");
@@ -356,6 +385,17 @@ fn a_threaded_joint_is_made_from_the_part_that_turns() {
     }
     let cmds = preview_commands(&app, &d).unwrap();
     assert_eq!(cmds.get(1).map(|c| c.1.clone()), Some(json!({"joint": "Threaded Joint1", "value": 180.0})), "{cmds:?}");
+    // A travel of less than a turn of the 1.5 mm pitch is played between its limits.
+    let mut close = d.clone();
+    for (played, at) in [(0.0, -60.0), (0.5, 120.0)] {
+        if let Kind::Assembly(Asm::Mechanism(f)) = &mut close.kind {
+            f.limits[1] = (true, "-0.25 mm".into(), "0.5 mm".into());
+            f.played = played;
+        }
+        let cmds = preview_commands(&app, &close).unwrap();
+        let value = cmds.get(1).and_then(|c| c.1["value"].as_f64()).unwrap_or(f64::NAN);
+        assert!((value - at).abs() < 1e-9, "{played}: {value}");
+    }
     let c = apply_commands(&app, &d).unwrap();
     let p = &c[0].1;
     assert_eq!(
