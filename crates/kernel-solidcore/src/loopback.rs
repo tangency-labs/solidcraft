@@ -707,9 +707,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         flip: bool,
     ) -> Option<Result<crate::FaceOffset, BackendError>> {
         let (own, face) = (Self::own(body)?, usize::try_from(face).ok()?);
-        // solidcore sees the sides with its surface's normal up. The router turns them by the same
-        // reading of the face, so what a sketch saves means the same with and without the loopback.
-        let turned = own.face_sense(face) == Some(false);
+        // solidcore sees the sides with the normal of the face's own parameters up.
+        let turned = !own.front_along_parameters(face)?;
         let made = crate::offset_on_face_to(own, face, from, distance, toward.seen(turned), tolerance, flip);
         Some(made.map(|made| crate::FaceOffset { side: made.side.map(|side| side.seen(turned)), ..made }).map_err(BackendError::from))
     }

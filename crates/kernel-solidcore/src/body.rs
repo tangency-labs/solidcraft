@@ -2040,6 +2040,18 @@ impl Body {
         }
     }
 
+    /// Whether face `face` (canonical index) shows its front to the side `S_u x S_v` of its own
+    /// parameters points to: those of [`Body::face_exact`]'s `form` where there is one, else its
+    /// `surface`'s, which [`Body::face_sense`] is about. Left and right along a curve on the face are
+    /// told by it ([`solidcraft_kernel_api::op_values::CurveSide`]). `None` where it can't be read.
+    #[track_caller]
+    pub fn front_along_parameters(&self, face: usize) -> Option<bool> {
+        let sense = self.face_sense(face)?;
+        let solidcraft_kernel_api::FaceExact { surface, form: Some(form) } = self.face_exact(face)? else { return Some(sense) };
+        let on_form = solidcore_record::brep::Face { surface, nurbs: Some(form.into()), domain: self.face_domain(face)?, loops: Vec::new() };
+        Some(sense != solidcore_ops::label::form_turns(&on_form)?)
+    }
+
     /// The record to read edge `edge` (canonical index) exactly in a plane from, and the edge's
     /// index in it: the body's own record for a body solidcore holds. For a body another kernel
     /// holds, a record of that edge alone, made from the exact curve, vertices, tolerance and
