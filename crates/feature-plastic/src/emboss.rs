@@ -32,6 +32,7 @@ use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Frame, Surface};
 use solidcraft_kernel::api::refusals::NoCroppedSlab;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
+use solidcraft_kernel::history::FaceOrigin;
 use solidcraft_kernel::offset::Surf;
 use solidcraft_kernel::{KernelError, Result, guard};
 use solidcraft_math::numbered::{NumberedLoop, NumberedRegion};
@@ -243,10 +244,32 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
     })
 }
 
+/// One solid piece of a projected emboss or deboss ([`emboss_project_pieces`]).
+pub struct ProjectedPiece {
+    pub body: Body,
+    /// Which faces of `body` came from the slab between the face's offsets: the cap or the floor, and
+    /// the one a little past the picked face on its other side. `None` where the kernel gives no
+    /// history.
+    pub from_slab: Option<Vec<bool>>,
+}
+
+/// The faces of `body` with an origin that `from` takes; `None` without a history.
+fn faces_from(body: &Body, from: impl Fn(&FaceOrigin) -> bool) -> Option<Vec<bool>> {
+    Some(body.history()?.faces.iter().map(|face| face.origins.iter().any(&from)).collect())
+}
+
 /// Build the solid pieces that [`emboss_project_face`] joins to or cuts from `body`, without
 /// applying the final boolean so callers can track each boolean step's kernel lineage. `place`
 /// says in a refusal where the profiles off the face are.
-pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, place: Place) -> Result<Vec<Body>> {
+pub fn emboss_project_pieces(
+    body: &Body,
+    face: usize,
+    at: Vec3,
+    plane: &Plane,
+    regions: &[Region2],
+    depth: f64,
+    place: Place,
+) -> Result<Vec<ProjectedPiece>> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(refuse("needs finite nonzero depth and 1..4096 profiles"));
@@ -443,7 +466,7 @@ fn fitted_pieces(
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
     place: Place,
-) -> Result<Vec<Body>> {
+) -> Result<Vec<ProjectedPiece>> {
     // Every region must reach the face: one that misses it would leave its letter out. Each is
     // worked out alone, so they are made beside each other; a text or a pattern has hundreds.
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
@@ -483,7 +506,7 @@ fn fitted_piece(
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
     alone: bool,
-) -> Result<Option<Body>> {
+) -> Result<Option<ProjectedPiece>> {
     use solidcraft_kernel::BoolOp::{Cut, Intersect};
     // What is left of the prism is nearly always asked for too, and takes as long. A lone prism,
     // a web round hundreds of holes, has it made beside the piece.
@@ -491,7 +514,8 @@ fn fitted_piece(
     let mut made = solidcraft_kernel::map_on_threads(ops, ops.len(), |op| solidcraft_kernel::boolean(prism, slab, *op)).into_iter();
     let lost = || Err(KernelError::Internal("emboss: a profile's piece was not made".into()));
     let Some(piece) = made.next().flatten().unwrap_or_else(lost)? else { return Ok(None) };
-    let Some((start, end)) = prism_heights else { return Ok(Some(piece)) };
+    let from_slab = faces_from(&piece, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }));
+    let Some((start, end)) = prism_heights else { return Ok(Some(ProjectedPiece { body: piece, from_slab })) };
     // A face can cross the prism more than once: both sides of a tube or of a closed body. Where
     // the crossing nearest the pick alone separates the prism's ends, it is the one raised; the
     // others are the far side, which the profile only reaches through the body (#34357). `None`
@@ -499,7 +523,10 @@ fn fitted_piece(
     if let Some((patch, others)) = nearest_projected_patch(body, face, at, piece.lumps()?)?
         && patch_separates_ends(prism, region, &patch, &others, slab, plane, start, end)?
     {
-        return Ok(Some(patch));
+        // The history of a patch is over the whole intersection, not over prism and slab (#42753).
+        let from_slab =
+            from_slab.and_then(|whole| faces_from(&patch, |o| matches!(o, FaceOrigin::Face { operand: 0, face } if whole.get(*face) == Some(&true))));
+        return Ok(Some(ProjectedPiece { body: patch, from_slab }));
     }
     // Otherwise keep the whole intersection where cutting the whole slab leaves exactly two parts,
     // including when it has several patches.
@@ -508,7 +535,7 @@ fn fitted_piece(
         None => solidcraft_kernel::boolean(prism, slab, Cut)?,
     };
     let whole_slab_fits = rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2));
-    Ok(whole_slab_fits.then_some(piece))
+    Ok(whole_slab_fits.then_some(ProjectedPiece { body: piece, from_slab }))
 }
 
 /// Emboss (`depth > 0`) or deboss (`depth < 0`) `regions` onto face `face` of `body`, `at` a
@@ -517,7 +544,7 @@ fn fitted_piece(
 /// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
 /// on any other face it is projected along the sketch normal.
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?;
+    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?.into_iter().map(|p| p.body).collect();
     guard("emboss", || apply_pieces(body, pieces, depth))
 }
 

@@ -360,3 +360,17 @@ fn malformed_rows_are_dropped_and_a_newer_versions_values_are_kept_but_never_rec
     assert_eq!(format!("{:?}", sm(&mut h)), before, "a refused recall leaves the manager as it was");
     assert_eq!(library.overwrite("Newer rule", sm(&mut h), &doc), Err("sheet.personal_rules.unsupported"));
 }
+
+/// Pending rename refuses when another tab replaced the rule under the same name (#33554).
+#[test]
+fn pending_rename_refuses_a_replaced_sheet_rule() {
+    let mut replacement = row("Shop");
+    replacement["thickness"] = json!("3 mm");
+    let mut library: Library = serde_json::from_value(json!([row("Shop")])).unwrap();
+    let snapshot = serde_json::to_value(&library.0[0]).unwrap();
+    let replacement: super::Rule = serde_json::from_value(replacement).unwrap();
+    library.0[0] = replacement;
+    assert_eq!(library.rename_matching("Shop", "Renamed", Some(&snapshot)), Err("sheet.personal_rules.missing"));
+    assert_eq!(library.0[0].name, "Shop");
+    assert!(!crate::tool_form::presets::same_record(&library.0[0], &snapshot));
+}
