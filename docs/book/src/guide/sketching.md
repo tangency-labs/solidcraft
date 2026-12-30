@@ -87,6 +87,38 @@ An explicit plane's `origin` takes numbers or length expressions over the design
 `sketch.create {"plane": {"origin": [0, "station + 2 mm", 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}`.
 An origin whose expressions name parameters is kept, so the sketch moves when they change.
 
+**Positioning a sketch or construction plane from references**
+
+Scripts can pass an optional `attachment` to `sketch.create`, `sketch.redefine` and
+the `construct.plane.*` commands. To put the sketch origin over one construction
+point and aim its X axis at another, use these inputs with `sketch.create`.
+
+```json
+{
+  "plane": "XY",
+  "attachment": {
+    "origin": {"construct_point": "Pin"},
+    "toward": {"construct_point": "Target"},
+    "offset": ["gap", 0, 0],
+    "rotation": [0, 0, "15 deg"]
+  }
+}
+```
+
+Define the points and the length parameter `gap` first. The support sets the plane,
+including its own offset, flip or reversal. SolidCraft projects the origin and
+direction onto that plane each time the model changes. To align Y with an edge,
+use `"axis": "y"` and `"along": {"edge": [20, 0, 0]}` in place of `toward`.
+A direction perpendicular to the support has no in-plane direction and is refused.
+
+The local offset moves the origin along the aligned X, Y and normal directions.
+Rotations then turn the frame around its new origin, about local X, then the
+rotated Y, then the rotated Z. Each triple accepts numbers or expressions.
+Bare lengths use the design unit and bare angles use degrees.
+Omit either triple for zero movement. To share the frame, give the attachment to
+a named construction plane and select that plane in each sketch. When redefining
+a sketch or construction plane, omit `attachment` to keep it or pass `"attachment": null` to clear it.
+
 **Plane Through Axis And Point** (Model > Construct) creates a plane containing an
 origin or construction axis, straight model edge or sketch line, and a point off that
 line. Pick the axis first, then a vertex, sketch point or construction point. A point
@@ -961,7 +993,10 @@ A feature remembers a picked profile by the curves around it, not by where it wa
 `"profiles": [{"curves": ["l1", "l2", "a1", "l3"]}]` (or `[{"curves": ["c1"]}]` for a circle)
 picks the region whose outer loop is made of exactly those curves, or the pieces of them that
 other curves cut off. It is found again on every recompute, so the feature keeps the same region
-when a parameter moves the geometry. Islands inside the region are its holes. When no region, or
+when a parameter moves the geometry. Islands inside the region are its holes. When a sketch pattern
+gets more or fewer copies, the region has the new number of them along its outline and in its holes:
+a gear picked with 10 teeth is still the gear with 13 or 3. With fewer copies the feature gives a
+warning that names the curves that are gone, because a curve you deleted looks the same. When no region, or
 more than one (both halves of a circle cut by a line), is bounded by exactly those curves, the
 feature reports an error rather than taking another region. Profiles picked by index or by point
 (`[{"point": [x, y]}]`) are stored the same way when the feature is made.

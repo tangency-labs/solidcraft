@@ -1222,7 +1222,7 @@ fn run_ordered(jobs: Vec<Job>, masses: Arc<[MassSlot]>, budget: std::time::Durat
     let mut threads = 0;
     for _ in 0..want {
         let (jobs, masses, next, stop, tx) = (jobs.clone(), masses.clone(), next.clone(), stop.clone(), tx.clone());
-        let spawned = solidcraft_kernel::kernel_thread("solidcraft-interference").spawn(move || {
+        let spawned = solidcraft_kernel::kernel_thread("solidcraft-interference").spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let should_stop = || stop.load(Ordering::Relaxed) || web_time::Instant::now() >= deadline;
             while !should_stop() {
                 let k = next.fetch_add(1, Ordering::Relaxed);
@@ -1236,7 +1236,7 @@ fn run_ordered(jobs: Vec<Job>, masses: Arc<[MassSlot]>, budget: std::time::Durat
                     break;
                 }
             }
-        });
+        }));
         if spawned.is_ok() {
             threads += 1;
         }

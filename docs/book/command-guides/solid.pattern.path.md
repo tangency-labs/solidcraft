@@ -15,7 +15,7 @@ Repeat a hole, a pocket or a body along sketch curves: holes along a curved rail
 | Objects or Features | What to repeat. | The Hole feature for the first hole. |
 | Path | The sketch curves the copies follow. | A line and an arc forming the rail's guide. |
 | Quantity | How many in total, counting the original. | 6 holes along the guide. |
-| Spacing | Distance along the path between neighbouring placements. | 15 mm pitch. |
+| Spacing | Distance along the path between neighbouring placements. Type it, or drag the mark at the second copy along the path. With Extent, Distance is the way from the first copy to the last, and the mark is at the last copy. | 15 mm pitch. |
 | Instances to skip | Choose individual copied openings or bodies by their markers. | Leave out one hole near a mounting bracket. |
 
 #### Skipping copies
