@@ -33,6 +33,9 @@ fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: Deco
     crate::decode::hide_binders(&mut ir);
     crate::decode::fold_freecad_bodies(&mut ir);
     restate_swept_surfaces(&mut ir);
+    // The writer has no form for a trimmed ellipse of a placed solid, which cadmpeg states as a
+    // stretched and then placed circle, and would leave its faces out.
+    crate::cadir::restate_stretched_ellipses(&mut ir);
     if !report.geometry_transferred() {
         return Err(format!("{name}: no geometry could be read from this {format} file"));
     }
