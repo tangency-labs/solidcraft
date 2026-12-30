@@ -1,6 +1,7 @@
 //! Shared controls for editable lists and parameter validation.
 use super::{Accessory, render};
 use crate::ui_kit as kit;
+use kit::BackingTooltipExt as _;
 
 /// Supply the transparent model picture and footprint to the kit's standard animated object view.
 pub(crate) fn register_model_preview(ctx: &egui::Context, resource: &str, image: Option<kit::PreviewImage>) {
@@ -22,16 +23,18 @@ pub(crate) fn register_choice_image(ctx: &egui::Context, key: &str, image: egui:
 pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_rect: &mut Option<egui::Rect>) -> bool {
     match control {
         Accessory::TextAction { label, value, hint, action, target, clicked } => {
+            // The box takes the whole row: a form is only as wide as its labels need, and the
+            // button beside it left a path a few letters wide (#43673).
             let response = kit::row(ui, label, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = kit::button(ui, action, kit::Button::Normal);
-                    super::visible_target(ui, target, button.rect);
-                    *clicked = button.clicked();
-                    kit::text_field_reserving(ui, value, hint, 0.0).1
-                })
-                .inner
+                let response = kit::text_field_reserving(ui, value, hint, 0.0).1;
+                if value.is_empty() { response } else { response.backing_on_hover_text(value.as_str()) }
             });
             *control_rect = Some(response.rect);
+            kit::row(ui, "", |ui| {
+                let button = kit::button(ui, action, kit::Button::Normal);
+                super::visible_target(ui, target, button.rect);
+                *clicked = button.clicked();
+            });
         }
         Accessory::IconChoice { label, options, selected } => {
             *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_icons(ui, id, selected, &options)).rect);
@@ -106,8 +109,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return kit::row(ui, label, |ui| if expression { kit::focused_field(ui, text) } else { kit::focused_text_field(ui, text, "") });
         }
         Accessory::GeometryPick(pick, outcome) => super::geometry_pick::show(ui, id, pick, outcome),
-        Accessory::Readouts { namespace, secondary_label, wrapped, rows, chosen, hovered } => {
-            super::readouts::show(ui, id, namespace, secondary_label, wrapped, &rows, chosen, hovered)
+        Accessory::Readouts { namespace, secondary_label, wrapped, rows, chosen, hovered, acted } => {
+            let mut events = super::readouts::Events { chosen, hovered, acted };
+            super::readouts::show(ui, id, namespace, secondary_label, wrapped, &rows, &mut events)
         }
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);
