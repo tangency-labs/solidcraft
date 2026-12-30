@@ -2767,11 +2767,8 @@ crates/kernel/src/dimension_snap.rs:side dot=1
 crates/kernel/src/dimension_snap.rs:snapped dot=2
 crates/kernel/src/dimension_snap.rs:snaps_working cross=1,dot=2,normalized=2
 crates/kernel/src/distance.rs:clip_segment_to_box components=3
-crates/kernel/src/distance.rs:faces_closest distance=1
 crates/kernel/src/distance.rs:interior_candidates components=3
-crates/kernel/src/distance.rs:parted_by_a_plane vector_fn=1
 crates/kernel/src/distance.rs:polished components=2,distance=4,dot=7
-crates/kernel/src/distance.rs:range_along components=2,dot=1
 crates/kernel/src/distance.rs:segment_closest components=3
 crates/kernel/src/draft_corners.rs:carrier normalized=1
 crates/kernel/src/draft_corners.rs:continued cross=2,dot=1
