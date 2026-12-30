@@ -2266,8 +2266,10 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// with `split_chose` the piece holds the body's name already, and only the others are ordered here.
 /// Returns what the session stores in a record still empty: the body's feature and the key of the piece that kept the name, nothing for the
 /// face order (`Some([])`), or `None` when the cut split no body it can say either of.
-/// `origin` is the feature that made them, for naming their faces.
+/// `origin` is the feature that made them, for naming their faces. A piece that takes another's
+/// name also takes the frame that name stands for, from the offsets of `doc` ([`in_place_of`]).
 pub(crate) fn order_lumps(
+    doc: &crate::Document,
     bodies: &mut [crate::ModelBody],
     origin: &Arc<crate::naming::NamingOrigin>,
     split_chose: bool,
@@ -2318,6 +2320,7 @@ pub(crate) fn order_lumps(
         keys.sort();
         let was = source_body(bodies, &members, &origin.before);
         let source = was.map(|b| b.feature);
+        let offset = was.and_then(|b| doc.model_body_offset(b)).copied();
         let joined =
             members.iter().filter_map(|i| bodies.get(*i)).any(|b| b.separated_from.as_ref().is_some_and(|(_, join)| *join == origin.feature.id));
         // Only for a feature with a record: the face order above stays as older designs have it.
@@ -2340,7 +2343,7 @@ pub(crate) fn order_lumps(
             None => Vec::new(),
         };
         let held = (0..keys.len()).filter(|at| !joined || own.get(*at).is_some_and(|faces| !faces.is_empty())).collect();
-        prepared.push(Prepared { members, had, keys, source, own, held, apart, joined, cuts });
+        prepared.push(Prepared { members, had, keys, source, offset, own, held, apart, joined, cuts });
     }
     // Which piece of each family takes the body's name: the largest when the cut first splits one
     // body, then the one the record names.
@@ -2388,46 +2391,67 @@ pub(crate) fn order_lumps(
     for (p, at) in prepared.into_iter().zip(chosen) {
         // Read before any piece takes another's place.
         let held = if at.is_some() && !p.joined { cut_own_faces(bodies, &p, origin) } else { Vec::new() };
-        let Prepared { members, mut keys, source, own, joined, .. } = p;
+        let Prepared { members, mut keys, source, offset, own, joined, .. } = p;
+        let mut record = Vec::new();
         if let Some((at, ahead)) = at.and_then(|at| keys.get_mut(..=at).map(|ahead| (at, ahead))) {
             ahead.rotate_right(1);
             let key = if joined { own_face(&own, at) } else { keys.first().and_then(|((_, made, _), _)| made.clone()) };
-            kept_by.extend(source.zip(key));
-            kept_by.extend(source.zip(own_face(&held, at)));
+            record.extend(source.zip(key));
+            record.extend(source.zip(own_face(&held, at)));
         }
         // A name moves with the feature it belongs to: in a cut's family the first name is the
         // cut body's own feature's and the rest are the cut's, and `body.rename` stores a name in
         // the `body_names` of the feature a body says made it (#10438). So does the body a name
         // past the first was split off, which gives that piece its material and look, and whether
         // the name's owner is the body's component rather than its feature's (a root cut's piece
-        // of a placed part's body, #21156).
-        let names: Vec<_> = members
-            .iter()
-            .filter_map(|i| {
-                bodies.get(*i).map(|b| (b.name.clone(), b.feature, b.split_from.clone(), b.separated_from.clone(), b.transferred, b.kept_removed))
-            })
-            .collect();
+        // of a placed part's body, #21156). The body's saved offset is found by its name too, so
+        // the piece is put in the frame its new name stands for (#45169).
         // The pieces take the family's places in that order too, so the state lists them as
         // their names run. The session pins a feature's body names in state order, and the next
         // evaluation hands them out in this order: listed in the kernel's order, the pieces
         // swapped names once the design was evaluated again from its pinned names (opened).
-        let moved: Vec<crate::ModelBody> = keys.iter().filter_map(|(_, i)| bodies.get(*i).cloned()).collect();
-        if moved.len() != members.len() || names.len() != members.len() {
-            continue;
-        }
-        for ((mut b, (name, feature, split_from, separated_from, transferred, kept_removed)), place) in moved.into_iter().zip(names).zip(&members) {
-            b.name = name;
-            b.feature = feature;
-            b.split_from = split_from;
-            b.separated_from = separated_from;
-            b.transferred = transferred;
-            b.kept_removed = kept_removed;
+        let moved: Option<Vec<crate::ModelBody>> = keys
+            .iter()
+            .zip(&members)
+            .map(|((_, i), place)| in_place_of(bodies.get(*i)?, bodies.get(*place)?, offset.as_ref(), &origin.feature.name))
+            .collect();
+        // A piece that can't be moved leaves the names where they were: each piece is in place then.
+        let Some(moved) = moved.filter(|moved| moved.len() == members.len()) else { continue };
+        kept_by.extend(record);
+        for (b, place) in moved.into_iter().zip(&members) {
             if let Some(slot) = bodies.get_mut(*place) {
                 *slot = b;
             }
         }
     }
     if face_order { Some(Vec::new()) } else { (!kept_by.is_empty()).then_some(kept_by) }
+}
+
+/// Piece `b` with the name of piece `holder` of the same body, and all that goes with the name.
+///
+/// `offset` is the saved offset of the body they were split from ([`crate::Document::body_offsets`]).
+/// It is found by the body's name, so the piece that holds that name is in the body's own frame. The
+/// others have the offset in their geometry and are marked `transferred`. A piece that takes a name of
+/// the other kind is moved from the one frame to the other, so it stays where it is shown (#45169).
+/// Pieces in one frame, as a join leaves them, are not moved. `None` when the kernel can't move it.
+fn in_place_of(b: &crate::ModelBody, holder: &crate::ModelBody, offset: Option<&crate::Mat>, what: &str) -> Option<crate::ModelBody> {
+    let mut placed = match offset.filter(|_| b.transferred != holder.transferred && b.source_transform != holder.source_transform) {
+        Some(offset) => {
+            let m = if holder.transferred { *offset } else { crate::mat_inverse(offset)? };
+            let mut placed = b.remade(solidcraft_kernel::guard(what, || Ok(b.traced().moved(&m).ok())).ok().flatten()?);
+            placed.source_transform = holder.source_transform.clone();
+            placed.support_frame = holder.support_frame.clone();
+            placed
+        }
+        None => b.clone(),
+    };
+    placed.name = holder.name.clone();
+    placed.feature = holder.feature;
+    placed.split_from = holder.split_from.clone();
+    placed.separated_from = holder.separated_from.clone();
+    placed.transferred = holder.transferred;
+    placed.kept_removed = holder.kept_removed;
+    Some(placed)
 }
 
 /// Puts each body that `feature` split off because it only touched the rest
@@ -2524,6 +2548,8 @@ struct Prepared {
     had: Option<std::collections::BTreeSet<String>>,
     keys: Vec<(PieceKey, usize)>,
     source: Option<u64>,
+    /// The body's saved offset ([`crate::Document::model_body_offset`]).
+    offset: Option<crate::Mat>,
     /// For a join with a record, what [`faces_of_body`] gives each piece, as `keys` lists them;
     /// else empty.
     own: Vec<std::collections::BTreeSet<String>>,
