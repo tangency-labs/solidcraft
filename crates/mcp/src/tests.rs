@@ -4149,8 +4149,8 @@ fn bridged_open_design_flag_follows_explicit_allow_paths() {
 /// implicit expansion after opening or saving a design.
 #[test]
 fn automation_scope_confines_headless_mcp_tools() {
-    let base = std::env::temp_dir().join(format!("solidcraft-mcp-automation-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("solidcraft-mcp-automation");
     let ro = base.join("ro");
     let rw = base.join("rw");
     let outside = base.join("outside");
@@ -4206,14 +4206,27 @@ fn automation_scope_confines_headless_mcp_tools() {
 
     // ui.render refuses a read-only destination before rendering.
     let mut headless = crate::Headless::default();
+    let captures = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let previous_capture = solidcraft_engine::capture::installed();
+    if let Some(renderer) = previous_capture.as_ref() {
+        let capture_count = std::sync::Arc::clone(&captures);
+        let renderer = std::sync::Arc::clone(renderer);
+        solidcraft_engine::capture::install(std::sync::Arc::new(move |scene, cam, w, h| {
+            capture_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            renderer(scene, cam, w, h)
+        }));
+    }
     let render_scope = crate::automation_scope([ro.clone()], [rw.clone()]).unwrap();
     let render_err = solidcraft_engine::io::vfs::scoped(Some(render_scope), || {
         crate::Backend::call(&mut headless, "ui.render", json!({"path": ro.join("shot.png").to_string_lossy()}))
     });
-    assert!(render_err.is_err(), "ui.render into read root must fail before rendering");
+    if let Some(renderer) = previous_capture {
+        solidcraft_engine::capture::install(renderer);
+    }
+    let render_err = render_err.expect_err("ui.render into read root must be refused");
+    assert!(render_err.contains("granted for reading only"), "ui.render must refuse before capture: {render_err}");
+    assert_eq!(captures.load(std::sync::atomic::Ordering::Relaxed), 0, "read-only refusal must happen before capture");
     assert!(!ro.join("shot.png").exists());
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A server started before its first tool call keeps no connection waiting (the app closes one

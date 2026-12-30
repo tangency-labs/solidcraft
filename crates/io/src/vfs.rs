@@ -387,6 +387,7 @@ mod imp {
         let prefix = format!("{}/", path.trim_end_matches('/'));
         Ok(FILES.with(|f| f.borrow().keys().any(|p| p.starts_with(&prefix))))
     }
+    /// List the stored files under `prefix` with their byte lengths.
     pub fn list(prefix: &str) -> Vec<(String, u64)> {
         FILES.with(|f| f.borrow().iter().filter(|(p, _)| p.starts_with(prefix)).map(|(p, b)| (p.clone(), b.len() as u64)).collect())
     }
@@ -498,18 +499,18 @@ fn validate_automation_root(raw: &std::path::Path, flag: &str) -> Result<(std::p
     {
         return Err(invalid(format!("`{text}` is not allowed: {why}")));
     }
-    let meta = std::fs::symlink_metadata(raw).map_err(|e| invalid(format!("`{text}` cannot be accessed ({e})")))?;
+    let normalized: std::path::PathBuf = raw.components().collect();
+    let meta = std::fs::symlink_metadata(&normalized).map_err(|e| invalid(format!("`{text}` cannot be accessed ({e})")))?;
     if meta.file_type().is_symlink() {
         return Err(invalid(format!("`{text}` must not be a symlink")));
     }
     if !meta.file_type().is_dir() {
         return Err(invalid(format!("`{text}` must be an existing directory")));
     }
-    let canon = one_spelling(raw).map_err(|e| invalid(format!("`{text}` cannot be resolved ({e})")))?;
+    let canon = one_spelling(&normalized).map_err(|e| invalid(format!("`{text}` cannot be resolved ({e})")))?;
     if cfg!(windows) && !local_drive_path(&canon) && windows_refusal(&canon.to_string_lossy()).is_some() {
         return Err(invalid(format!("`{text}` resolves to a disallowed location")));
     }
-    let normalized: std::path::PathBuf = raw.components().collect();
     Ok((normalized, canon))
 }
 
@@ -1037,7 +1038,7 @@ impl PathScope {
         }
         if strict_roots {
             for (supplied, canon) in self.strict_aliases.iter().chain(&other.strict_aliases) {
-                if out.roots.contains(canon) {
+                if out.roots.contains(canon) || out.design_roots.contains(canon) {
                     record_strict_alias(&mut out.strict_aliases, supplied.clone(), canon.clone());
                 }
             }
@@ -1337,6 +1338,7 @@ impl PathScope {
         let best_canon = self
             .roots
             .iter()
+            .chain(&self.design_roots)
             .filter_map(|r| req.strip_prefix(r).ok().map(|rel| (r.as_path(), rel, r.components().count())))
             .max_by_key(|(_, _, n)| *n);
         let best_alias = self
@@ -4124,8 +4126,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn automation_roots_fail_closed_and_refuse_escapes() {
-        let base = super::temp_dir().join(format!("solidcraft-vfs-automation-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("solidcraft-vfs-automation");
         let ro = base.join("ro");
         let rw = base.join("rw");
         let ro_nested_rw = ro.join("out");
@@ -4160,6 +4162,14 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
             std::os::unix::fs::symlink(outside.join("never.txt"), &sym_dangling).unwrap();
             assert!(super::PathScope::automation([sym_root.clone()], []).is_err(), "symlink root refused");
+            assert!(
+                super::PathScope::automation([std::path::PathBuf::from(format!("{}/", sym_root.display()))], []).is_err(),
+                "symlink root with trailing slash refused"
+            );
+            assert!(
+                super::PathScope::automation([std::path::PathBuf::from(format!("{}/.", sym_root.display()))], []).is_err(),
+                "symlink root with dot suffix refused"
+            );
             (sym_root, sym_file_out, sym_file_in, sym_dir, sym_dangling)
         };
 
@@ -4167,8 +4177,28 @@ mod tests {
         let scope = super::PathScope::automation([ro.clone()], [rw.clone(), ro_nested_rw.clone()]).unwrap();
         assert!(scope.is_strict());
         assert!(!scope.follows_open_design());
-
         let denied = |r: super::Result<()>| matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+
+        // Intersecting with a hidden-name restriction keeps visible paths reachable under strict roots.
+        let hidden_scope = scope.clone().intersect(&super::PathScope::new([ro.clone()]).without_hidden());
+        super::write(&text(&ro.join("visible.step")), b"visible").unwrap();
+        super::write(&text(&ro.join(".hidden.step")), b"hidden").unwrap();
+        super::scoped(Some(hidden_scope.clone()), || {
+            assert!(super::check(&text(&ro.join("visible.step"))).is_ok());
+            assert!(denied(super::check(&text(&ro.join(".hidden.step")))));
+        });
+
+        // A supplied root through a symlinked parent keeps its spelling after strict intersection.
+        #[cfg(unix)]
+        {
+            let parent_alias = base.join("parent-alias");
+            std::os::unix::fs::symlink(&base, &parent_alias).unwrap();
+            let alias_root = parent_alias.join("ro");
+            let alias_scope = super::PathScope::automation([alias_root.clone()], []).unwrap();
+            let narrowed_alias = alias_scope.intersect(&super::PathScope::new([ro.clone()]).without_hidden());
+            super::scoped(Some(narrowed_alias), || assert!(super::check(&text(&alias_root.join("visible.step"))).is_ok()));
+        }
+
         let expanded = scope
             .clone()
             .with_design(Some(&text(&outside.join("secret.txt"))))
@@ -4225,7 +4255,5 @@ mod tests {
             assert!(narrowed.is_strict());
             assert!(denied(narrowed.check(&format!("{}/../outside/secret.txt", ro.display()))));
         });
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

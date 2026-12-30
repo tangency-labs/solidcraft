@@ -401,6 +401,8 @@ directories:
 - Every tool path must be absolute with no `..` traversal and no symlink component at or
   beneath a granted root. Relative paths, traversal paths, symlinks (inside or outside a
   root), and paths outside the granted roots are refused with `PermissionDenied`.
+- These path checks prevent accidental access. They are not a security boundary against another
+  program changing a path during a file operation; see [SECURITY.md](../SECURITY.md).
 - When `--in FILE` is also supplied, it is checked against the automation roots before loading.
 - Desktop and unconfined CLI behavior is unchanged when neither flag is supplied.
 
