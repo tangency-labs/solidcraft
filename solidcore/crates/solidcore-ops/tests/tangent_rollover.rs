@@ -566,9 +566,11 @@ fn curvature_and_chord_rounds_past_the_flat_roll_onto_the_rim_s_round() {
 }
 
 /// [`solidcore_ops::carry_on`]'s operations straight on ops bodies, as far as a blend built between
-/// its edge's ends needs them: keeping what stands over the face's outline fails.
+/// its edge's ends needs them: keeping what stands over the face's outline fails unless a test gives it.
 #[derive(Default)]
 struct Steps {
+    /// The carried face's outline, where a test keeps what stands over it.
+    outline: Option<(Plane, Region2)>,
     /// The asked body, its edge and how far the blend reaches, where the holes in its bosses are read.
     beside: Option<(Body, usize, f64)>,
 }
@@ -629,8 +631,9 @@ impl CarryOnOps for Steps {
         Err(Error::Argument)
     }
 
-    fn thicken_both_sides(&self, _: &Body, _: f64) -> Result<Body, Error> {
-        Err(Error::Argument)
+    fn thicken_both_sides(&self, _: &Body, thickness: f64) -> Result<Body, Error> {
+        let (plane, outline) = self.outline.as_ref().ok_or(Error::Argument)?;
+        extrude_planar_regions(plane, std::slice::from_ref(outline), -thickness, thickness)
     }
 
     fn exact_bounds(&self, b: &Body) -> Result<Aabb3, Error> {
@@ -732,6 +735,91 @@ fn blends_past_the_flat_on_a_strip_longer_than_the_wall_roll_onto_the_rim_s_roun
     }
 }
 
+/// solidcraft#2269: a tower 10 wide on a block, its side foot chamfered `c`, and then its front foot
+/// blended wider than that. The front foot's edge runs out over the chamfer and ends `c` past the
+/// tower's corner, on the chamfer's slope, which leans in over the tower's front. A slab that ends on
+/// that slope carries the front on nowhere, and one square to the edge does.
+///
+/// The blend has its whole section along the tower's front. At the chamfer it ends on the slope up to
+/// `c` over the block, then flush with the tower's side: `u` over the block it is `w(u)` wide and
+/// reaches `c - u` past the corner, which adds the integral of `(c - u) w(u)` over u in `[0, c]`.
+#[test]
+fn a_foot_s_blend_runs_on_past_a_smaller_chamfer_of_the_next_foot() {
+    fixes();
+    let foot = [15.0, 15.0, 15.0];
+    for (c, r) in [(1.0, 2.0), (1.0, 5.0), (0.3, 2.0)] {
+        let block = make_box([0.0; 3], [30.0, 30.0, 15.0]).unwrap();
+        let tower = make_box([10.0, 15.0, 10.0], [10.0, 15.0, 30.0]).unwrap();
+        let b = boolean(block, tower, BooleanOp::Union).unwrap().unwrap();
+        let side = edge_at(&b, [10.0, 22.5, 15.0]);
+        blend(&b, Blend::Chamfer, &[side], &[c], &[], Corners::Filled).unwrap();
+        // the tower's front y = 15 with the chamfer's end beside it, x across and z up
+        let front = Plane {
+            origin: Vec3::new(0.0, 15.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let corners = [
+            [10.0 - c, 15.0],
+            [20.0, 15.0],
+            [20.0, 40.0],
+            [10.0, 40.0],
+            [10.0, 15.0 + c],
+        ];
+        let outline = Region2 {
+            outer: Loop2::polygon(&corners.map(|[x, z]| Vec2::new(x, z))),
+            holes: vec![],
+        };
+        let steps = Steps {
+            outline: Some((front, outline)),
+            ..Steps::default()
+        };
+        for kind in [Blend::Round, Blend::Chamfer] {
+            let what = format!("{kind:?} {r} beside a chamfer {c}");
+            let build = |b: &Body| {
+                let b = b.copy()?;
+                let e = edge_at(&b, foot);
+                blend(&b, kind, &[e], &[r], &[], Corners::Filled)?;
+                Ok(b)
+            };
+            assert!(build(&b).is_err(), "{what}: built without carrying on");
+            // the tower's front carried on, down into the block, not the block's top
+            let mut found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
+            found.retain(|face| face.across[2].abs() > 0.5);
+            let made = carry_on(&steps, &b, &found, 30.0, section(kind), build)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"))
+                .unwrap_or_else(|| panic!("{what}: refused"))
+                .body;
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            // u = c t^2, as the round's width has a square root at u = 0
+            let past = |t: f64| {
+                let u = c * t * t;
+                let width = match kind {
+                    Blend::Round => r - (r * r - (r - u).powi(2)).max(0.0).sqrt(),
+                    _ => r - u,
+                };
+                (c - u) * width * 2.0 * c * t
+            };
+            let n = 2000;
+            let inner: f64 = (1..n)
+                .map(|i| f64::from(2 + i % 2 * 2) * past(f64::from(i) / f64::from(n)))
+                .sum();
+            let past = (past(0.0) + inner + past(1.0)) / (3.0 * f64::from(n));
+            let section = match kind {
+                Blend::Round => r * r * (1.0 - PI / 4.0),
+                _ => r * r / 2.0,
+            };
+            let added = made.volume(1e-9).unwrap() - b.volume(1e-9).unwrap();
+            let expected = 10.0 * section + past;
+            assert!(
+                (added - expected).abs() < 1e-6,
+                "{what}: adds {added}, expected {expected}"
+            );
+        }
+    }
+}
+
 /// #38792: a slot 2 wide in that strip, from 4 off the wall out through the rim, lies in the blend's
 /// way over the rim's round, so the blend isn't built between the wall's ends either.
 #[test]
@@ -812,6 +900,7 @@ fn a_blend_past_the_flat_that_fills_a_hole_in_a_boss_gives_way() {
                     assert_eq!(found.len(), 1);
                     let steps = Steps {
                         beside: Some((b.copy().unwrap(), edge, r)),
+                        ..Steps::default()
                     };
                     carry_on(&steps, b, &found, 30.0, section(kind), build)
                 };

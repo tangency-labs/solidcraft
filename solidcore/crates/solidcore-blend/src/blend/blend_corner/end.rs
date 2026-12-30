@@ -333,6 +333,9 @@ pub fn end_at_smooth_vertex(
 /// it crosses onto E first, and the End is on E. Without such an E (a ball's rim that
 /// touches the face beyond at a point, #2175) the End stays at the smooth vertex.
 ///
+/// Nor does C close where that other edge leaves `vertex` tangent to the blended edge and bends
+/// away from C ([`face_goes_round_vertex`]): C's corner there is a whole turn, not nothing.
+///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the tangency
 /// and convexity tests.
@@ -382,11 +385,97 @@ fn blend_face_closes_at(
         for &side in all_eus {
             let side_faces = [face_of(target, side)?, radial_face(target, side)?];
             if side_faces.contains(&open) && side_faces.contains(&beyond) {
+                if face_goes_round_vertex(k, target, fil_eu, closing, other, vertex)? {
+                    break;
+                }
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Not the fork's: whether the face `c` of the blended edge (of `fil_eu`) goes all the way round
+/// `vertex` between that edge and its edge `other`, which leaves `vertex` along the blended edge
+/// too (the caller's test). The two leave a sliver between them, and `c` is either that sliver,
+/// closing to a point at `vertex`, or all but it. Where the two touch at `vertex`, the side
+/// `other` bends to tells which: away from `c`, the sliver is not `c`'s (a post that touches the
+/// wall under a plate's edge along a line, the air between the two closing to a point: the
+/// plate's top, `c`, lies on both sides of the blended edge continued). The rail on `c` then
+/// passes `vertex` at its own distance, and the end face's edge turns back from there.
+///
+/// `other` stands off the blended edge, towards `c`, by `first x + second x^2` at the distance
+/// `x` along it, to second order ([`touches_and_bends_away`]). `false` where the two leave
+/// `vertex` at an angle the tolerance tells from none: `c` may close there between two edges
+/// that part before they bend, and past a flat wall that leaves at an angle the End is on that
+/// wall continued. `false` too where the second order does not decide (two edges that touch to a
+/// higher one) or cannot be measured: `c` is then taken to close, as before.
+///
+/// # Errors
+/// Those of the topology walks; a cancelled or unported evaluation.
+fn face_goes_round_vertex(
+    k: &Kernel,
+    target: &mut Brep,
+    fil_eu: EdgeuseId,
+    c: FaceId,
+    other: EdgeId,
+    vertex: VertexId,
+) -> Result<bool> {
+    use crate::blend::run_out::leaving_bend;
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+
+    let fil_edge = edge_of(target, fil_eu)?;
+    let on_c = if face_of(target, fil_eu)? == c {
+        fil_eu
+    } else {
+        radial_of(target, fil_eu)?
+    };
+    let ivl = edge::interval(target, fil_edge)?;
+    let t = if edge::start_vertex(target, fil_edge)? == Some(vertex) {
+        ivl.min()
+    } else {
+        ivl.max()
+    };
+    // over the shorter of the two edges' chords from the vertex
+    let at = vertex::point(target, vertex)?;
+    let mut span = BIG_DOUBLE;
+    for e in [fil_edge, other] {
+        if let Some(far) = edge::other_vertex(target, e, Some(vertex))? {
+            span = span.min(vertex::point(target, far)?.distance(at));
+        }
+    }
+    let (Some(along), Some(leave)) = (
+        leaving_vertex(k, target, fil_edge, vertex)?,
+        leaving_vertex(k, target, other, vertex)?,
+    ) else {
+        return Ok(false);
+    };
+    let measured = evaluate_binormal(k, target, on_c, t, true, &BinormalOptions::default())
+        .and_then(|into| {
+            Ok((
+                into.binormal,
+                leaving_bend(k, target, fil_edge, vertex)?,
+                leaving_bend(k, target, other, vertex)?,
+            ))
+        });
+    let (into, own, others) = match measured {
+        Ok((into, Some(own), Some(others))) => (into, own, others),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(_) | Err(_) => return Ok(false),
+    };
+    let tol = zone_tol3d(k, target.face(c)?.tolerance);
+    let first = leave.dot(into) / leave.dot(along);
+    let second = 0.5 * (others - own).dot(into);
+    Ok(span < BIG_DOUBLE && touches_and_bends_away(first, second, span, tol))
+}
+
+/// Whether a curve that stands `first x + second x^2` off a line at the distance `x` along it
+/// touches the line at 0, within `tol`, and bends to its negative side: it is more than `tol`
+/// off on that side at `span`, by its second order, and its slope at 0 moves it across the line
+/// by no more than `tol` before (or, run on back past 0, after) it turns: `first^2 / (4 second)`
+/// at `x = -first / (2 second)`. `false` for values that are not numbers.
+fn touches_and_bends_away(first: f64, second: f64, span: f64, tol: f64) -> bool {
+    -second * span * span > tol && first * first <= -4.0 * second * tol
 }
 
 /// Classification of a 1-blend End corner by [`end_at_knife_overhang`].
@@ -5992,6 +6081,36 @@ mod tests {
             -det::tan(b),
             1.0 / (2.0 * big * det::powi(det::cos(b), 3)) + 1.0 / (2.0 * rho),
         )
+    }
+
+    #[test]
+    fn a_curve_touches_a_line_and_bends_away_only_where_its_slope_is_within_the_tolerance() {
+        let tol = 4e-5;
+        // the rim of a post of radius 6 that touches the wall: 1 / 12 off per x^2, on its side
+        let post = -1.0 / 12.0;
+        assert!(touches_and_bends_away(0.0, post, 8.5, tol));
+        // on the face's side, the face is the sliver
+        assert!(!touches_and_bends_away(0.0, -post, 8.5, tol));
+        // the post set into the wall by `depth` crosses it at the slope sqrt(4 depth / 12), and
+        // set off from it by as much run on back would: the tolerance tells both from a touch
+        for (depth, touches) in [(0.9 * tol, true), (1.1 * tol, false)] {
+            let slope = (4.0 * depth / 12.0_f64).sqrt();
+            for first in [slope, -slope] {
+                assert_eq!(touches_and_bends_away(first, post, 8.5, tol), touches);
+            }
+        }
+        // a flat wall that leaves at 5 degrees, on either side; and a lens a disc of radius 200
+        // leaves on a 45 degree cut 5 degrees off its tangent, which bends back to the chord
+        for first in [0.0875, -0.0875] {
+            assert!(!touches_and_bends_away(first, 0.0, 34.0, tol));
+        }
+        assert!(!touches_and_bends_away(0.123, -0.0036, 34.9, tol));
+        // off by less than the tolerance all along, and no number
+        assert!(!touches_and_bends_away(0.0, -1e-9, 34.0, tol));
+        for not in [f64::NAN, f64::INFINITY] {
+            assert!(!touches_and_bends_away(not, post, 8.5, tol));
+            assert!(!touches_and_bends_away(0.0, not, 8.5, tol));
+        }
     }
 
     #[test]
