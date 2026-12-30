@@ -9,7 +9,10 @@ use solidcraft_kernel_services::form_pull::form_clearance::{Answer, FormCage, MA
 
 const WANT: Want = Want { offset: 1.0, tolerance: 0.005 };
 
-/// 25 controls over x and y from 0 to 4, all at `z`: the surface is that flat square.
+/// 25 controls over x and y from 0 to 4, all at `z`: the surface is that flat square, its corners
+/// rounded as a cage without sharp corners rounds them. Its edge there is a cubic B-spline whose
+/// corner control is (0, 0) between (1, 0) and (0, 1), so it passes through ((0 + 0 + 1) / 6,
+/// (1 + 0 + 0) / 6) = (1/6, 1/6), and that is its nearest point to the corner.
 fn panel(z: f64) -> FormCage {
     FormCage {
         points: (0..5).flat_map(|y| (0..5).map(move |x| Vec3::new(f64::from(x), f64::from(y), z))).collect(),
@@ -86,9 +89,9 @@ fn a_cage_creased_twice_at_one_place_is_refused() {
 }
 
 /// A ball of radius 10 whose top is at (2, 2, 0), under the panel's middle: the panel is its height
-/// from it there and farther everywhere else (at a corner, (2² + 2² + 11²)^½ - 10 = 1.36 mm for a
-/// height of 1). From inside, a panel through the ball's centre is 10 deep there and at a corner
-/// 10 - 8^½ = 7.17 mm.
+/// from it there and farther everywhere else (at a corner, 2^½ (2 - 1/6) = 2.593 mm from the middle,
+/// (2.593² + 11²)^½ - 10 = 1.301 mm for a height of 1). From inside, a panel through the ball's
+/// centre is 10 deep there and at a corner, where it's the least deep, 10 - 2.593 = 7.407 mm.
 #[test]
 fn a_panel_over_and_in_a_ball_is_measured_to_its_round_face() {
     let looks = &mut { MAX_LOOKS };
@@ -101,7 +104,7 @@ fn a_panel_over_and_in_a_ball_is_measured_to_its_round_face() {
     // from the ball's centre line at the most: (10.755² - 10.75²)^½ = 0.328 mm.
     assert!((0.75 - 1e-9..0.75 + WANT.tolerance).contains(&distance), "{low:?}");
     assert!((at.x - 2.0) * (at.x - 2.0) + (at.y - 2.0) * (at.y - 2.0) < 0.328 * 0.328 && (at.z - 0.75).abs() < 1e-9, "{low:?}");
-    for (deep, answer) in [(7.0, Answer::Kept), (7.3, Answer::Broken)] {
+    for (deep, answer) in [(7.3, Answer::Kept), (7.5, Answer::Broken)] {
         let want = Want { offset: -deep, tolerance: 0.005 };
         let found = ball.form_clearance(&panel(-10.0), &all(), want, looks).unwrap();
         assert_eq!(found.answer, answer, "{deep}: {found:?}");
