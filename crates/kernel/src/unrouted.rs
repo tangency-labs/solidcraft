@@ -247,8 +247,13 @@ pub fn extrude_sheet_tapered(
 
 /// [`solidcraft_kernel_solidcore::split_body_not_continued`]: why Split Body by a face leaves the
 /// body whole where the face's surface ends inside it and can't be continued past that edge.
+/// `None` too for a body another kernel holds, in work on that kernel: solidcore's reasons are not
+/// that kernel's, and the split's own answer stands without them.
 pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<String>> {
     let _ = which(OpKind::Split);
+    if crate::held_kernel::only_solidcore(&[body, sheet], OpKind::Split.name()).is_err() {
+        return Ok(None);
+    }
     solidcraft_kernel_solidcore::split_body_not_continued(body, sheet, face)
 }
 
@@ -256,6 +261,7 @@ pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Resul
 /// body touches itself.
 pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
     let _ = which(OpKind::Split);
+    crate::held_kernel::only_solidcore(&[body], OpKind::Split.name())?;
     solidcraft_kernel_solidcore::touch_on_plane(body, plane)
 }
 
@@ -492,6 +498,7 @@ pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolera
 #[allow(clippy::too_many_arguments)]
 pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
     let _ = which(OpKind::OffsetFaces);
+    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
     solidcraft_kernel_solidcore::offset_on_face(body, face, from, distance, toward, tolerance)
 }
 

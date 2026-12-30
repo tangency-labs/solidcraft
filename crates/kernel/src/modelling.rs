@@ -1625,6 +1625,12 @@ mod tests {
             assert!(!loft(&own).is_err_and(|e| refused(&e)), "solidcore says itself what it thinks of one section");
             assert!(refused(&surface(&probes).unwrap_err()) && refused(&loft(&probes).unwrap_err()));
             assert!(refused(&crate::transform_matrix(&probes, mirror).unwrap_err()));
+            // Why a cut failed: solidcore is asked about its own body only.
+            assert_eq!(crate::touch_on_plane(&own, &middle).unwrap(), None);
+            assert!(refused(&crate::touch_on_plane(&probes, &middle).unwrap_err()));
+            assert_eq!(crate::split_body_not_continued(&probes, &probes, 0).unwrap(), None);
+            let rim = crate::OffsetFrom::Edge(v(5.0, 0.0, 10.0));
+            assert!(refused(&crate::offset_on_face(&probes, 0, rim, 1.0, v(5.0, 5.0, 5.0), 1e-3).unwrap_err()));
         });
         WorkKernel::solidcore().run(|| {
             assert!(refused(&surface(&probes).unwrap_err()) && refused(&loft(&probes).unwrap_err()));
