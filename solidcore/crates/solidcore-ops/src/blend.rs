@@ -18313,7 +18313,10 @@ fn fillet_variable_once(
                         // read along arc length, their radius would change at another rate where
                         // the pieces meet, and the two rounds would end on different circles of
                         // one ball, leaving the body open.
-                        let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
+                        // (a corner of the law itself: a round tried again in strips reads its
+                        // law as the first try did)
+                        let cornered =
+                            !law.own_corner_parameters(&edge.interval, false)?.is_empty();
                         laws.into_iter()
                             .map(|law| {
                                 let law = law

@@ -13,6 +13,7 @@
     clippy::indexing_slicing
 )]
 
+use solidcore::blend::fillet_law::RoundingLetBy;
 use solidcore::blend::fillet_standard_solver::p1::FilletLaw;
 use solidcore::error::SolidError;
 use solidcore::geom::extent1d::Extent1d;
@@ -238,5 +239,76 @@ fn an_edge_interval_or_edge_map_with_no_length_or_not_finite_is_refused() {
             matches!(got, Err(SolidError::InvalidInput { .. })),
             "{map:?}: {got:?}"
         );
+    }
+}
+
+/// The Hermite fit of `r(T) = 2 + T` has slope 1 on both sides of `h = 2^-20`.
+/// Its degree-five control radii are `2 + j h / 5` on the short piece and
+/// `2 + h + j (1 - h) / 5` on the long piece. Rounding the penultimate short-piece
+/// control changes the control-difference slope by about `2^-30`. But the evaluator
+/// sums weighted controls: the short piece's two products round to 10485764 and
+/// 10485765, giving slope 1 exactly. Notification of the omitted join must therefore
+/// follow the smooth-fit decision, even when the evaluated jump cancels. Closed rims
+/// and requested strips must retain the original classifier; continuity alone does
+/// not prove that one face closes or that the pieces stay on their edges. Reversing
+/// the edge or mapping a subset changes neither decision. A real slope jump (-4 to
+/// +4) must remain a corner.
+#[test]
+fn a_fitted_laws_shared_slope_is_not_a_corner_on_a_short_piece() {
+    let h = 1.0_f64 / 1_048_576.0;
+    let mut knots = vec![0.0; 6];
+    knots.extend([h; 5]);
+    knots.extend([1.0; 6]);
+    let mut radii: Vec<f64> = (0..=5).map(|j| 2.0 + f64::from(j) * h / 5.0).collect();
+    radii.extend((1..=5).map(|j| 2.0 + h + f64::from(j) * (1.0 - h) / 5.0));
+    let mut law = spline_law(5, &knots, &radii, false);
+    law.joins_smoothly = true;
+    // An open smooth fit, with no request to build strips.
+    law.divides_at_rounding = false;
+    let edge = Extent1d::from_min_max(10.0, 170.0);
+    for reverse in [false, true] {
+        let law = law
+            .clone()
+            .dividing_at_rounding(false, &RoundingLetBy::default());
+        assert!(law.corner_parameters(&edge, reverse).unwrap().is_empty());
+        let at = if reverse {
+            170.0 - 160.0 * h
+        } else {
+            10.0 + 160.0 * h
+        };
+        // The caller must still be told that one face omitted a split. Otherwise its
+        // existing strip build is unreachable if that face is refused downstream.
+        assert!(law.rounding_let_by.any());
+        let near = law
+            .clone()
+            .dividing_at_rounding(false, &RoundingLetBy::default());
+        assert!(!near.has_corner_within(&edge, reverse, at, 1e-9).unwrap());
+        assert!(near.rounding_let_by.any());
+        // Requested strips keep the original classifier, even when evaluation cancels
+        // this particular short piece's control-difference jump.
+        let mut split = law.clone();
+        split.divides_at_rounding = true;
+        let mut original = split.clone();
+        original.joins_smoothly = false;
+        let want = original.corner_parameters(&edge, reverse).unwrap();
+        assert_eq!(split.corner_parameters(&edge, reverse).unwrap(), want);
+        assert_eq!(
+            split.has_corner_within(&edge, reverse, at, 1e-9).unwrap(),
+            !want.is_empty()
+        );
+    }
+    law.edge_map = Extent1d::from_min_max(0.0, 0.75);
+    assert!(law.corner_parameters(&edge, false).unwrap().is_empty());
+    // Interval validation still applies even when continuity is known.
+    assert!(law
+        .corner_parameters(&Extent1d::from_min_max(0.0, 0.0), false)
+        .is_err());
+    let mut dip = spline_law(1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[4.0, 2.0, 4.0], false);
+    assert_eq!(dip.corner_parameters(&edge, false).unwrap(), vec![90.0]);
+    dip.joins_smoothly = true;
+    dip.divides_at_rounding = true;
+    for reverse in [false, true] {
+        assert_eq!(dip.corner_parameters(&edge, reverse).unwrap(), vec![90.0]);
+        assert!(dip.has_corner_within(&edge, reverse, 90.0, 1e-9).unwrap());
     }
 }
