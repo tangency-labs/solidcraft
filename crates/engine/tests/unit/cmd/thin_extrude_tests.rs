@@ -197,6 +197,88 @@ fn a_thin_wall_of_an_area_follows_its_outline_not_the_whole_curves() {
     assert!(x0 < -19.0 && x1 > 79.0, "{x0} {x1}");
 }
 
+/// #44879: a wall along the outline of the second rectangle of a sketch stays on it when the first
+/// one is deleted, with a third one after it or none, also in a design saved and opened before and
+/// after. The picked 4 x 6 rectangle's wall, 1 thick inside, has the area 24 - 2 x 4; that of the
+/// third one, 10 x 20, would have 200 - 8 x 18.
+#[test]
+fn an_outline_wall_stays_on_its_profile_when_an_earlier_one_is_deleted() {
+    let reopened = |s: &Session| {
+        let mut s = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into());
+        s.refresh();
+        s
+    };
+    let on_the_second = |s: &mut Session, context: &str| {
+        no_errors(s, context);
+        close(volume(s), 16.0 * 10.0);
+        for (got, want) in plan_bounds(s).into_iter().zip([20.0, 0.0, 24.0, 6.0]) {
+            assert!((got - want).abs() < 1e-6, "{context}: {got} for {want}");
+        }
+    };
+    for third in [false, true] {
+        for saved in [false, true] {
+            let context = format!("third {third}, saved {saved}");
+            let mut s = Session::default();
+            let first = rectangles(&mut s, third);
+            let wall = json!({"sketch": "Path", "profiles": [1], "thin": true, "thickness": 1, "side": "inside", "distance": 10, "name": "Wall"});
+            run(&mut s, "solid.extrude", wall);
+            on_the_second(&mut s, &context);
+            if saved {
+                s = reopened(&s);
+                on_the_second(&mut s, &context);
+            }
+            delete_from_path(&mut s, &first);
+            on_the_second(&mut s, &format!("{context}, deleted"));
+            on_the_second(&mut reopened(&s), &format!("{context}, deleted and opened again"));
+        }
+    }
+}
+
+/// #44879: a wall along picked curves uses no profile and stores none: its feature is saved as
+/// before, and stays the same when a rectangle beside it is deleted.
+#[test]
+fn a_wall_along_curves_stores_no_profile() {
+    let mut s = Session::default();
+    let first = rectangles(&mut s, false);
+    let sketch = s.doc.find_feature("Path").unwrap().id;
+    let state = s.model.state();
+    let second: Vec<String> = state.sketch(sketch).unwrap().sketch.curves.iter().map(|c| c.id.clone()).filter(|id| !first.contains(id)).collect();
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Path", "curves": second, "thin": true, "thickness": 1, "side": "inside", "distance": 10, "name": "Wall"}),
+    );
+    let kind = |s: &Session| s.doc.find_feature("Wall").unwrap().kind.clone();
+    let before = kind(&s);
+    let solidcraft_doc::FeatureKind::Extrude { thin: Some(thin), profiles, .. } = &before else { panic!("{before:?}") };
+    assert!(!thin.outline && matches!(profiles, solidcraft_doc::ProfileSel::All), "{before:?}");
+    close(volume(&mut s), 16.0 * 10.0);
+    delete_from_path(&mut s, &first);
+    no_errors(&s, "deleted");
+    assert_eq!(kind(&s), before);
+    close(volume(&mut s), 16.0 * 10.0);
+}
+
+/// The sketch `Path` with a 2 x 3 rectangle, a 4 x 6 one from (20, 0) and, for `third`, a 10 x 20
+/// one from (40, 0): the curves of the first.
+fn rectangles(s: &mut Session, third: bool) -> Vec<String> {
+    let first = ["a", "b", "c", "d"].map(String::from).to_vec();
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(s, "sketch.line", json!({"points": [[10, 0], [12, 0], [12, 3], [10, 3], [10, 0]], "ids": first}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [24, 6]}));
+    if third {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 20]}));
+    }
+    run(s, "sketch.finish", json!({}));
+    first
+}
+
+fn delete_from_path(s: &mut Session, curves: &[String]) {
+    run(s, "sketch.edit", json!({"sketch": "Path"}));
+    run(s, "sketch.delete", json!({ "entities": curves }));
+    run(s, "sketch.finish", json!({}));
+}
+
 #[test]
 fn a_ring_and_a_cross_of_walls_are_one_body() {
     let mut s = Session::default();

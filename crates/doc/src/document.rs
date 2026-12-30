@@ -1666,8 +1666,8 @@ pub enum FeatureKind {
     Extrude {
         /// Feature id of the sketch.
         sketch: SketchId,
-        // A thin extrude follows curves; its profiles are not used.
-        #[walk(profiles_of = sketch, when = thin.is_none())]
+        // A thin wall uses them only when it follows their outline.
+        #[walk(profiles_of = sketch, when = thin.as_ref().is_none_or(|t| t.outline))]
         profiles: ProfileSel,
         extent: Extent,
         #[serde(default)]
