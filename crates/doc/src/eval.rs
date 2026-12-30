@@ -19847,6 +19847,10 @@ fn apply_traced_with(
                     // A tool that meets the body yet leaves nothing is a failed boolean, not an
                     // empty result, unless the two are proved to touch only: one side of a block
                     // parted along the tip of its notch lies against a tool over the other (#38620).
+                    let stop_when_cancelled = || {
+                        let stopped = kernel::watch::cancelled() || kernel::stop_token().is_some_and(|token| token.is_cancelled());
+                        if stopped { Err(DocError::Kernel(kernel::KernelError::Stopped("intersect: cancelled".into()))) } else { Ok(()) }
+                    };
                     let (mut met, mut touched) = (false, false);
                     if !named && !target.body.is_mesh() {
                         for t in local_tools {
@@ -19855,13 +19859,21 @@ fn apply_traced_with(
                             }
                             if kernel::interiors_disjoint(&target.body, &t.body) != Some(true) {
                                 // The proof gives no answer when it is cancelled.
-                                if kernel::watch::cancelled() || kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
-                                    return Err(DocError::Kernel(kernel::KernelError::Stopped("intersect: cancelled".into())));
-                                }
+                                stop_when_cancelled()?;
                                 met = true;
                                 break;
                             }
-                            touched = true;
+                            // The contact test reaches past a hair's clearance: say that they touch
+                            // only where they come within their tolerances of each other.
+                            let reach = target.body.tolerance() + t.body.tolerance();
+                            touched |= match target.body.touches_within(&t.body, reach) {
+                                Ok(near) => near != Some(false),
+                                Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                                Err(_) => {
+                                    stop_when_cancelled()?;
+                                    true
+                                }
+                            };
                         }
                     }
                     if named || met {
