@@ -1,0 +1,1 @@
+blend: a round or chamfer stopped on a wall is built with booleans, which now take two edges that begin within their corners' tolerances as touching there (#40621)

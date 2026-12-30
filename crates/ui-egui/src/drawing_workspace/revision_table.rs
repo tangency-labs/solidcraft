@@ -230,21 +230,27 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
         ui_kit::Grid::refuse(ui.ctx(), ui_kit::Grid::state_of(GRID), error);
     }
     // A revision record kept per sheet isn't a drawing's yet (`Drawing::check`), so a new row needs no sheet.
+    // A refusal keeps the command that refused it, for the status line to name the tool.
+    let edited = edited.map_err(|error| (steps.first().map_or("drawing.revision.edit", |(command, _)| *command), error));
     let ran = edited.and_then(|()| {
         if out.add_row {
-            app.run("drawing.revision.add", json!({"set": revision_dialog::new_row(app, None)})).map(|_| ())
+            app.run("drawing.revision.add", json!({"set": revision_dialog::new_row(app, None)}))
+                .map(|_| ())
+                .map_err(|error| ("drawing.revision.add", error))
         } else if let Some((row, date)) = dated {
             // Like a typed edit, its answer may warn that an issued revision's copy keeps what it read.
             let params = json!({"row": ids::encode(row), "set": {"date": date}});
-            app.run("drawing.revision.edit", params.clone()).map(|reply| show_warnings(app, dates, &params, &reply))
+            app.run("drawing.revision.edit", params.clone())
+                .map(|reply| show_warnings(app, dates, &params, &reply))
+                .map_err(|error| ("drawing.revision.edit", error))
         } else if let Some(row) = removed {
-            app.run("drawing.revision.delete", json!({"row": ids::encode(row)})).map(|_| ())
+            app.run("drawing.revision.delete", json!({"row": ids::encode(row)})).map(|_| ()).map_err(|error| ("drawing.revision.delete", error))
         } else {
             Ok(())
         }
     });
-    if let Err(error) = ran {
-        app.set_status(error, true);
+    if let Err((command, error)) = ran {
+        super::say_refused(app, command, &error);
     } else if let Some(why) = out.refused {
         // A cell the record's rule refused before anything was sent.
         app.set_status(why, true);

@@ -5,6 +5,7 @@ use crate::{
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
 };
 use cad_geom::det::DetMath;
+use solidcraft_engine::schema::surface_analysis::ZebraPattern;
 use solidcraft_engine::status_items::{StatusId, StatusItem as Effect, StatusSetting};
 
 /// An Isolate is in effect and no navigation bar shows an Isolate slot for it (the bar has none,
@@ -148,7 +149,13 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
     }
     let command = solidcraft_engine::find_command(&effect.command)?;
     let setting = match effect.setting {
-        StatusSetting::Zebra { stripes } => formatted("ui.viewport_status_stripes", "count", stripes.to_string()),
+        StatusSetting::Zebra { stripes, pattern, .. } => {
+            let text = match pattern {
+                ZebraPattern::Reflection => "ui.viewport_status_stripes",
+                ZebraPattern::Isophote => "ui.viewport_status_isophotes",
+            };
+            formatted(text, "count", stripes.to_string())
+        }
         StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
             Text::User(format!("{} · {angle_deg}°", direction(pull)))
         }
