@@ -12103,6 +12103,11 @@ fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Whether the two lists hold the same things, in whatever order and however often.
+fn same_members<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+}
+
 fn bounding_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.bounding_solid";
     let margin = optional_expr(p, "margin", cmd)?.unwrap_or_else(|| "0".into());
@@ -12121,7 +12126,15 @@ fn bounding_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let bodies: Vec<BodyName> = string_list(cmd, p, "bodies")?.into_iter().map(BodyName).collect();
     let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     if p.get("component").is_none_or(Value::is_null) {
-        return add_feature(s, p, FeatureKind::BoundingSolid { bodies, body_features, margin, contents: false, margins });
+        let bodies = crate::frames::from_first_placement(s, bodies);
+        // A box saved before it followed the parts it is around stays where it was while an edit
+        // keeps its bodies, in whatever order. Around other bodies it is a new box.
+        let stays = matches!(
+            s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind),
+            Some(FeatureKind::BoundingSolid { bodies: old, body_features: made_by, contents: false, placed: false, .. })
+                if same_members(old, &bodies) && same_members(made_by, &body_features)
+        );
+        return add_feature(s, p, FeatureKind::BoundingSolid { bodies, body_features, margin, contents: false, margins, placed: !stays });
     }
     if !bodies.is_empty() || !body_features.is_empty() {
         return Err(bad(cmd, "give `bodies` or `component`, not both"));
@@ -12138,7 +12151,7 @@ pub(crate) fn envelope_in(s: &mut Session, p: &Value, component: u64, margin: Ex
     if s.doc.features.iter().any(|f| f.component == component && matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })) {
         return Err(bad("solid.bounding_solid", "the component already has an envelope"));
     }
-    let kind = FeatureKind::BoundingSolid { bodies: Vec::new(), body_features: Vec::new(), margin, contents: true, margins };
+    let kind = FeatureKind::BoundingSolid { bodies: Vec::new(), body_features: Vec::new(), margin, contents: true, margins, placed: false };
     // A component a link keeps is its linked design's. `Session::execute` refuses a feature put
     // into one after the command, which made and evaluated the envelope first, then evaluated the
     // design again without it: refused here before anything is made, in the same words (#32461).
