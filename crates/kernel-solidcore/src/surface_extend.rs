@@ -2261,7 +2261,7 @@ fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mod
 
 /// The holes of the one-face sheet `body` made smaller: their edges `picks` extended `distance`
 /// into them ([`moved_within`]). The surface goes on under a hole, so natural and curvature are one
-/// extension, the surface itself, and tangent is it too on a plane. Refused: tangent on a curved
+/// extension, the surface itself, and tangent is it too on a flat face, a flat spline face too. Refused: tangent on a curved
 /// face (the flat run-off is a face of its own) and an edge of the outline picked with a hole's
 /// (that one grows the face past its bounds), neither supported yet.
 fn into_holes(body: &Body, record: &brep::Brep, picks: &[Pick], distance: f64, mode: ExtendMode) -> Result<Body> {
@@ -2270,8 +2270,7 @@ fn into_holes(body: &Body, record: &brep::Brep, picks: &[Pick], distance: f64, m
             "not supported yet: extending an edge of a hole and one of the face's outline together (extend them one after the other)".into(),
         ));
     }
-    let flat =
-        |p: &Pick| record.faces.get(p.face).is_some_and(|f| matches!(f.surface, brep::Surface::Plane { .. } | brep::Surface::PlaneThrough { .. }));
+    let flat = |p: &Pick| body.planar_face(p.face).is_some();
     if mode == ExtendMode::Tangent && !picks.iter().all(flat) {
         return Err(KernelError::Invalid(
             "not supported yet: a tangent extension of an edge of a hole in a curved face (natural keeps to the face's own surface, which goes on under the hole)"
@@ -9421,6 +9420,24 @@ mod tests {
         // A target the extension never reaches (behind the edge).
         let behind = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
+    }
+
+    /// A flat 20 x 20 face stored as a B-spline, with a round hole of radius 3: its rim moved 1 into the
+    /// hole leaves 400 - 4 pi, tangent as natural. The face is flat, whichever surface it is stored as.
+    #[test]
+    fn a_hole_s_edge_in_a_flat_spline_face_is_extended_tangent() {
+        let points = [Vec3::ZERO, Vec3::new(0.0, 20.0, 0.0), Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 0.0)];
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let whole = crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([1, 1], knots, &points, &[1.0; 4]).unwrap()).unwrap();
+        let circle = vec![Seg2::Arc { center: Vec2::new(10.0, 10.0), radius: 3.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], -5.0, 5.0).unwrap();
+        let holed = crate::trim(&whole, &SplitTool::Face { body: &tube, face: 0 }, Vec3::new(1.0, 1.0, 0.0)).unwrap();
+        assert!(matches!(holed.record().faces[0].surface, brep::Surface::Spline { .. } | brep::Surface::RationalSpline { .. }));
+        assert!((area(&holed) - (400.0 - 9.0 * PI)).abs() < 1e-5, "{}", area(&holed));
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent] {
+            let smaller = extend_surface(&holed, &[Vec3::new(13.0, 10.0, 0.0)], &with(mode, ExtendLimit::Distance(1.0), true)).unwrap();
+            assert!((area(&smaller) - (400.0 - 4.0 * PI)).abs() < 1e-5, "{mode:?}: {}", area(&smaller));
+        }
     }
 
     /// Matrix 15 (#32917): a flat strip z = 0 (x 0…10, y −10…130) extended along +x up to a
