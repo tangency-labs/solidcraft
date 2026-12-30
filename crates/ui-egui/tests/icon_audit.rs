@@ -434,7 +434,7 @@ fn sample_harness() -> Harness {
         offer: Box::new(|| Some(solidcraft_ui_egui::install::Offer::Prompt)),
         prompt: Box::new(|| {}),
     });
-    h.app.preferences.radial_context_menu = true;
+    h.app.preferences.navigation.radial_context_menu = true;
     assert_eq!(h.call("ui.icon_audit", json!({"reset":true}))["ok"], true);
     h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
     h.frames(3);
@@ -539,6 +539,11 @@ fn main_design_part() -> BTreeMap<String, bool> {
         click(&mut h, handle);
         h.frames(3);
         collect(&mut h, surface, &mut requested);
+        if handle == "nav:slot:visual_style" {
+            click(&mut h, "nav:style:tangent_edges");
+            h.frames(3);
+            collect(&mut h, "navigation tangent edges", &mut requested);
+        }
         click(&mut h, handle);
     }
 

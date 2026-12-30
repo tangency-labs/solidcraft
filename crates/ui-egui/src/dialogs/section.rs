@@ -1,6 +1,8 @@
 //! Section Analysis builds one temporary frame from the same exact geometry as Construct.
 //! The picker, hover ghost and command all ask the same resolver. No construction features
 //! or names are made by an inspection.
+pub(super) mod follow;
+
 use super::tool_body::{ToolBody, render};
 use super::{Dialog, Hit, Kind, Sel, Session, SolveApp, Vec3, section_cut, section_shown, sels};
 use crate::selection::{self, SelInput};
@@ -14,6 +16,10 @@ use solidcraft_engine::{
 
 #[derive(Clone, Debug, Default)]
 pub struct Placement {
+    follow: Option<follow::Binding>,
+    frame: Option<Plane>,
+    reattach: bool,
+    keep_world: bool,
     pub(crate) normal: bool,
     /// Next point pick: add a reference, locate the pivot, or translate the cut.
     pub(crate) target: usize,
@@ -22,11 +28,18 @@ pub struct Placement {
     /// Text stays as typed until a point or handle moves the centre.
     xy: Option<[String; 2]>,
     replace: Option<usize>,
+    /// The plane already turned to the view ([`face_view`]): each is turned once.
+    pub(super) faced: Option<Plane>,
     /// Point labels live only as long as their picks in this inspection.
     point_types: Vec<(Sel, &'static str)>,
 }
 
 impl Placement {
+    /// Follow reference, or the pivot's Pick choice, asked for the next pick itself.
+    pub(crate) fn waits_for_pick(&self) -> bool {
+        self.reattach || self.target != 0
+    }
+
     pub(super) fn coordinates(&self, s: &Session) -> Result<Option<Vec2>, String> {
         let Some([x, y]) = &self.xy else { return Ok(None) };
         let read = |v: &str| crate::length_input::eval(&s.doc, v, ValueKind::Length).map_err(|e| e.to_string());
@@ -34,7 +47,7 @@ impl Placement {
     }
 
     pub(super) fn for_edit(&self) -> Box<Self> {
-        Box::new(Self { normal: self.normal, last: self.last, point_types: self.point_types.clone(), ..Self::default() })
+        Box::new(Self { follow: self.follow.clone(), normal: self.normal, last: self.last, point_types: self.point_types.clone(), ..Self::default() })
     }
 }
 
@@ -157,6 +170,9 @@ fn resolve(s: &Session, items: &[Sel], placement: &Placement) -> Result<Option<P
 
 pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, String> {
     let Kind::Section { placement, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
+    if let Some(frame) = placement.frame {
+        return Ok(frame);
+    }
     let items = sels(d, 0);
     if items.is_empty()
         && let Some(p) = d.extra.get("plane")
@@ -180,19 +196,49 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
     }
 }
 
-pub(super) fn remove(d: &mut Dialog, row: usize) {
+/// Whether a Section Analysis still needs picks to have a plane: Plane stays the active field.
+pub(super) fn awaits_plane(s: &Session, d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Section { .. }) && base(s, d, false).is_err()
+}
+
+/// Whether the view offers picks for this dialog's active input. A Section Analysis offers them
+/// only while Plane is the active field, or while Follow reference or the pivot waits for a pick
+/// (#44065); every other dialog offers them all along.
+pub(crate) fn offers_picks(d: &Dialog) -> bool {
+    let Kind::Section { placement, .. } = &d.kind else { return true };
+    placement.waits_for_pick() || !d.picks_idle
+}
+
+/// Whether the pivot's Pick choice waits for a point.
+pub(crate) fn picks_pivot(d: &Dialog) -> bool {
+    matches!(&d.kind, Kind::Section { placement, .. } if placement.target != 0)
+}
+
+/// Whether a click or a marquee in the view picks for this Section Analysis: while the view offers
+/// picks, and until there is a plane. Otherwise the plane would change with nothing to show it first.
+pub(crate) fn takes_picks(s: &Session, d: &Dialog) -> bool {
+    offers_picks(d) || awaits_plane(s, d)
+}
+
+pub(super) fn remove(s: &Session, d: &mut Dialog, row: usize) {
     let Kind::Section { placement, .. } = &mut d.kind else { return };
     if let Some(input) = d.inputs.first_mut()
         && row < input.items.len()
     {
         input.items.remove(row);
         placement.point_types.retain(|(sel, _)| input.items.contains(sel));
+        let following = placement.follow.is_some();
+        placement.frame = None;
         placement.replace = Some(row);
         placement.target = 0;
         placement.xy = None;
         d.error = None;
         d.extra.remove("pivot");
+        d.extra.remove("plane");
         sync_list(d);
+        if following {
+            follow::follow(s, d);
+        }
     }
 }
 
@@ -225,6 +271,10 @@ fn proposal(s: &Session, d: &Dialog, sel: Sel) -> Result<Vec<Sel>, String> {
 pub(crate) fn pick(s: &Session, d: &mut Dialog, sel: Sel) {
     let Kind::Section { placement, .. } = &d.kind else { return };
     d.error = None;
+    if placement.reattach {
+        follow::pick(s, d, &sel);
+        return;
+    }
     if placement.target != 0 || (sels(d, 0).is_empty() && d.extra.contains_key("plane") && matches!(reference(s, &sel), Some(Reference::Point(_)))) {
         let Some(Reference::Point(p)) = reference(s, &sel) else {
             d.error = Some(tr!("section.refs_snap").into());
@@ -248,6 +298,16 @@ pub(crate) fn pick(s: &Session, d: &mut Dialog, sel: Sel) {
 pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
     let Kind::Section { placement, .. } = &d.kind else { return };
     d.error = None;
+    if placement.reattach {
+        if let [sel] = items.as_slice() {
+            follow::pick(s, d, sel);
+        }
+        return;
+    }
+    let following = placement.follow.is_some();
+    let previous = sels(d, 0);
+    let removed =
+        if items.len() < previous.len() { previous.iter().position(|old| !items.iter().any(|item| selection::same_item(old, item))) } else { None };
     let frame = match resolve(s, &items, placement) {
         Ok(frame) => frame,
         Err(e) => {
@@ -257,9 +317,10 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
     };
     if let Kind::Section { placement, .. } = &mut d.kind {
         placement.point_types.retain(|(sel, _)| items.contains(sel));
+        placement.frame = None;
         placement.last = frame.or(placement.last);
         placement.xy = None;
-        placement.replace = None;
+        placement.replace = removed;
         if items.is_empty() {
             **placement = Placement::default();
         }
@@ -270,6 +331,44 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
         input.items = items;
     }
     sync_list(d);
+    if following && !sels(d, 0).is_empty() {
+        follow::follow(s, d);
+    }
+}
+
+/// With Face the View on, a new cut keeps the side away from the viewer, so its cut face is in
+/// sight (#30096). Each plane picked is turned once: Keep, the angles and a turn of the view
+/// afterwards leave the side as it is. Seen edge-on, the plane keeps its own side. Whether the
+/// kept side changed.
+pub(super) fn face_view(app: &SolveApp, d: &mut Dialog) -> bool {
+    let on = app.preferences.section_faces_view;
+    let Kind::Section { add, edit, offset, placement, .. } = &d.kind else { return false };
+    let faced = placement.faced;
+    if !on || !*add || edit.is_some() {
+        if faced.is_some()
+            && let Kind::Section { placement, .. } = &mut d.kind
+        {
+            placement.faced = None;
+        }
+        return false;
+    }
+    let s = &app.session;
+    let Ok(picked) = base(s, d, false) else { return false };
+    // A point or line that joins the pick moves the origin within the plane: still the same one.
+    if faced.is_some_and(|last| {
+        solidcraft_kernel::planar::same_plane(&last, &picked) && super::same_cut((Vec3::ZERO, last.normal()), (Vec3::ZERO, picked.normal()))
+    }) {
+        return false;
+    }
+    let (Ok((cut, _)), Ok(depth)) = (section_cut(s, d), crate::length_input::eval_or_zero(&s.doc, offset, ValueKind::Length)) else { return false };
+    let side = super::eye_side(app, cut.offset(-depth).origin, cut.normal());
+    let Kind::Section { flip, slice, placement, .. } = &mut d.kind else { return false };
+    placement.faced = Some(picked);
+    let turned = side.abs() > 1e-9 && !*slice && *flip != (side < 0.0);
+    if turned {
+        *flip = !*flip;
+    }
+    turned
 }
 
 pub(super) fn set_pivot(d: &mut Dialog, p: Vec3) {
@@ -294,7 +393,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
 /// A ghost is deliberately separate from the clipping state. Clipping a bore on
 /// hover could remove the very rim under the pointer before the click arrives.
 pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
-    if d.list_hover.is_some() {
+    if d.list_hover.is_some() || !offers_picks(d) {
         return None;
     }
     d.candidate(&app.session, app.viewport.hover.as_ref()?)
@@ -302,8 +401,11 @@ pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
 
 pub(crate) fn ghost(s: &Session, d: &Dialog, item: &Sel) -> Option<(Plane, bool)> {
     let Kind::Section { placement, offset, flip, slice, .. } = &d.kind else { return None };
-    let depth = crate::length_input::eval(&s.doc, offset, ValueKind::Length).ok()?;
-    let cut = if placement.target != 0
+    let distance = if placement.reattach { follow::replacement_offset(placement).unwrap_or(offset) } else { offset };
+    let depth = crate::length_input::eval(&s.doc, distance, ValueKind::Length).ok()?;
+    let cut = if placement.reattach {
+        super::section_turn(s, d, follow::ghost(s, d, item)?).ok()?.0.offset(-depth)
+    } else if placement.target != 0
         || (sels(d, 0).is_empty() && d.extra.contains_key("plane") && matches!(reference(s, item), Some(Reference::Point(_))))
     {
         let Reference::Point(p) = reference(s, item)? else { return None };
@@ -376,7 +478,13 @@ fn saved_type(d: &Dialog, item: &Sel) -> Option<&'static str> {
 
 pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let s = &app.session;
+    follow::rows(s, d, host);
     let items = sels(d, 0);
+    if matches!(&d.kind, Kind::Section { placement,.. } if placement.follow.is_none() && !placement.reattach)
+        && matches!(items.first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ"))
+    {
+        render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
+    }
     let one_axis = items.iter().filter(|x| matches!(reference(s, x), Some(Reference::Axis(_)))).count() == 1
         && !items.iter().any(|x| matches!(reference(s, x), Some(Reference::Support(_))));
     let reference_pivot = one_axis || items.len() > 1;

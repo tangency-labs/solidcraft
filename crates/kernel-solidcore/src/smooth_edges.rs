@@ -2,7 +2,7 @@
 //! smooth surface (the two faces meet with one tangent plane and one curvature across the edge,
 //! G2), and which it must keep because they are a crease or an authored split. A join that is
 //! only tangent (G1: a fillet's boundary, a plane tangent to a cylinder) is a feature line and is
-//! drawn.
+//! drawn by default. The sharp-edge style hides these joins too.
 //!
 //! One rule for every surface: at stations along the edge, each face's outward normal and its
 //! normal curvature across the edge are evaluated on its exact surface ([`Face::parameters`]) at
@@ -17,9 +17,9 @@
 //! [`crate::topo::seam_flags`]'s business). Unknown geometry (a station that does not evaluate)
 //! keeps its existing presentation.
 //!
-//! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
-//! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
-//! authored split.
+//! Drawings and the sharp-edge style also use the wider set of tangent edges ([`tangent_joins`]).
+//! These include every join whose faces share one tangent plane (G1) at every station, including
+//! a fillet's boundary. Authored splits stay visible.
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -94,16 +94,16 @@ struct Flags {
     tangent: Vec<bool>,
 }
 
-pub(crate) fn flags(body: &Body, mesh: &Mesh) -> (Vec<bool>, Vec<bool>) {
-    let Flags { smooth, sharp, .. } = crate::guard("smooth display edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default();
-    (smooth, sharp)
+pub(crate) fn flags(body: &Body, mesh: &Mesh) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    let Flags { smooth, sharp, tangent } = crate::guard("smooth display edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default();
+    (smooth, sharp, tangent)
 }
 
 /// Per edge of `mesh` (the body's edges, in its record's order): whether its faces meet with one
 /// tangent plane all along it (G1, within [`ANGLE`] at every station), as a fillet's boundary or a
 /// plane tangent to a cylinder does, and it is not an authored split. These are the tangent edges
-/// a drawing view leaves out or draws as its setting says (#24560); the shaded view leaves out
-/// only the smooth (G2) ones among them. Empty where the body's geometry can't be measured.
+/// a drawing view leaves out or draws as its setting says (#24560). The default shaded view
+/// leaves out only the smooth (G2) ones. Empty where the body's geometry can't be measured.
 pub(crate) fn tangent_joins(body: &Body, mesh: &Mesh) -> Vec<bool> {
     crate::guard("tangent drawing edges", || Ok(classify(body, mesh, WORK))).unwrap_or_default().tangent
 }
@@ -194,14 +194,44 @@ fn station(face: &FaceEval, uv: [f64; 2]) -> Option<Option<Station>> {
     Some(Some(Station { point, normal: unit * face.side, su, sv, second, curvature }))
 }
 
+/// Whether edge `e` is a seam: one face lies on both its sides and runs on across it with one
+/// tangent plane (G1, within [`ANGLE`] at every station), as at the line that closes a cylinder's or
+/// a cone's side. Where a face meets itself at a corner, as an extruded drop does, the edge is a
+/// real one, and a sheet's rim has a face on one side only: neither is a seam. Nor is an edge whose
+/// face can't be measured.
+pub(crate) fn closes_smoothly(record: &Brep, e: usize) -> bool {
+    let Some([first, second]) = record.edges.get(e).map(|edge| edge.uses.as_slice()) else { return false };
+    if first.face != second.face {
+        return false;
+    }
+    let Some(surface) = record.faces.get(first.face as usize).and_then(|f| ExactSurface::new(f.parameters()).ok()) else { return false };
+    // Both sides are the one face's, so which way it faces is the same on both. Only the bend is
+    // measured against the edge's length, and it isn't asked for.
+    let face = FaceEval { surface, side: 1.0 };
+    join(record, |_| Some(&face), e, 1.0, &mut (2 * (STATIONS + 2))).tangent
+}
+
+/// Whether edge `e` is the seam ([`closes_smoothly`]) of a turned or an extruded face: it runs down the
+/// face ([`solidcore_ops::axial_section::runs_down`]). A coil's or a bent pipe's seam, which goes along
+/// the way the section went, does not.
+pub(crate) fn runs_down_its_face(record: &Brep, e: usize) -> bool {
+    let Some(edge) = record.edges.get(e) else { return false };
+    let Some(face) = edge.uses.first().and_then(|u| record.faces.get(u.face as usize)) else { return false };
+    let Ok(curve) = ExactCurve::read(edge.parameters()) else { return false };
+    let [a, b] = edge.interval;
+    let points = (0..=8).map(|k| curve.point(a + (b - a) * f64::from(k) / 8.).map(|p| [p.x, p.y, p.z])).collect::<Option<Vec<_>>>();
+    points.is_some_and(|points| solidcore_ops::axial_section::runs_down(&face.surface, &points, edge.tolerance)) && closes_smoothly(record, e)
+}
+
 /// How the two uses of edge `e` meet: their faces' outward normals compared at the middles of
-/// [`STATIONS`] spans and at the edge's two ends, each through its own pcurve.
-fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: &mut usize) -> Join {
+/// [`STATIONS`] spans and at the edge's two ends, each through its own pcurve. `face_of` gives a
+/// face, by its index, ready to evaluate.
+fn join<'a>(record: &Brep, face_of: impl Fn(usize) -> Option<&'a FaceEval>, e: usize, length: f64, work: &mut usize) -> Join {
     let unknown = Join::default();
     let Some(edge) = record.edges.get(e) else { return unknown };
     let [a, b] = edge.uses.as_slice() else { return unknown };
     let side = |u: &solidcore_record::brep::EdgeUseRef| {
-        let face = faces.get(u.face as usize)?.as_ref()?;
+        let face = face_of(u.face as usize)?;
         let Loop::Edges { edges } = record.faces.get(u.face as usize)?.loops.get(u.r#loop as usize)? else { return None };
         let used = edges.get(u.position as usize)?;
         (used.edge as usize == e).then_some((face, &used.pcurve))
@@ -327,7 +357,7 @@ fn classify(body: &Body, mesh: &Mesh, mut work: usize) -> Flags {
             joins.push(current);
             let length: f64 = line.windows(2).map(|w| if let [a, b] = w { a.dist(*b) } else { 0. }).sum();
             let Join { smooth: g2, crease, tangent } =
-                if length > 0. && length.is_finite() { join(&rec, &faces, current, length, &mut work) } else { Join::default() };
+                if length > 0. && length.is_finite() { join(&rec, |f| faces.get(f)?.as_ref(), current, length, &mut work) } else { Join::default() };
             if let (true, Some(flag)) = (g2 && one_kind(&rec, current), smooth.get_mut(current)) {
                 *flag = true;
             }
@@ -604,6 +634,7 @@ mod tests {
         for index in authored {
             assert!(!mesh.smooth_edges[index]);
             assert!(mesh.shaded_edge_visible(index));
+            assert!(mesh.sharp_edge_visible(index), "an authored split stays visible");
         }
     }
 
@@ -641,6 +672,7 @@ mod tests {
             let miter = (corner(a) && (b.z - 10.).abs() < 1e-6) || (corner(b) && (a.z - 10.).abs() < 1e-6);
             assert!(!mesh.smooth_edges[i] && mesh.shaded_edge_visible(i) && mesh.edge_pickable(i), "edge {i} {a:?}..{b:?} is drawn");
             assert_eq!(mesh.sharp_edges[i], bottom || square_upright || miter, "edge {i} {a:?}..{b:?}: only the box's edges are creases");
+            assert_eq!(mesh.sharp_edge_visible(i), bottom || square_upright || miter, "edge {i}: only the fillet joins disappear");
         }
     }
 
@@ -727,6 +759,7 @@ mod tests {
                 .collect();
             assert!(boundaries.len() >= 2, "{name}: the round ends on the top face and on the outer wall: {boundaries:?}");
             for e in boundaries {
+                assert!(!mesh.sharp_edge_visible(e), "{name}: the sharp-edge style hides fillet boundary {e}");
                 assert!(
                     mesh.shaded_edge_visible(e) && mesh.edge_pickable(e),
                     "{name}: boundary {e} is drawn (smooth: {:?})",

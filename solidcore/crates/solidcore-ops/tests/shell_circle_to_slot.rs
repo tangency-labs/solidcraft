@@ -58,7 +58,7 @@ fn sections(s: Shell) -> [Vec<LoftCurve>; 2] {
         joins: vec![false; pieces.len()],
         pieces,
     });
-    let runs = loft_runs(&given, true, true).unwrap();
+    let runs = loft_runs(&given, true, true, true).unwrap();
     let mut out = runs
         .into_iter()
         .map(|runs| runs.into_iter().map(|run| run.curve).collect());
