@@ -599,6 +599,47 @@ fn a_gripper_that_holds_on_is_in_the_way_until_it_lets_go() {
     assert_eq!(r["steps"][1]["contacts_lost"], json!([{"part": "Block:1", "on": "Tool", "kind": "hold"}]));
 }
 
+/// A gripper that holds the parts already carries them out: its jaws go with them, need the room
+/// they need, and let go outside. What it held before and has left is not in its way.
+#[test]
+fn the_gripper_that_holds_a_part_takes_it_out() {
+    let mut s = crate::session();
+    gate(&mut s);
+    let hold = |z: f64| json!({"action": "hold", "parts": ["Bar"], "grip": {"jaws": jaws(z), "withdraw": [[0, 0, 40]]}});
+    let remove = json!({"action": "remove", "parts": ["Bar"], "moves": [[0, 0, 60]]});
+    let ask = |s: &mut Session, steps: Value| check(s, json!({"fixed": ["Left", "Right"], "steps": steps}));
+    // Held above the gate it comes out, jaws and all.
+    let high = ask(&mut s, json!([hold(8.0), remove]));
+    assert_eq!(high["status"], "ok", "{high}");
+    let phases: Vec<&str> = high["steps"][1]["path"].as_array().unwrap().iter().map(|p| p["phase"].as_str().unwrap()).collect();
+    assert_eq!(phases, ["carry", "withdraw"]);
+    assert_eq!(high["steps"][1]["contacts_lost"].as_array().map(Vec::len), Some(2), "{high}");
+    // Held below, the jaws don't pass.
+    let low = ask(&mut s, json!([hold(-18.0), remove]));
+    let mut found: Vec<String> = stops(&low["steps"][1]).into_iter().map(|(jaw, body, _)| format!("{jaw} {body}")).collect();
+    found.sort();
+    assert_eq!((found, &low["first_blocked"]), (vec!["left jaw Left".to_string(), "right jaw Right".to_string()], &json!(1)), "{low}");
+
+    // Two blocks in one gripper: the first is taken by hand, then the gripper lets go of the
+    // other and leaves through where the first one was.
+    let mut s = crate::session();
+    part(&mut s, "Table", [100.0, 100.0, 5.0], [-50.0, -50.0, -5.0]);
+    part(&mut s, "A", [10.0, 10.0, 10.0], [0.0, 0.0, 0.0]);
+    part(&mut s, "B", [10.0, 10.0, 10.0], [13.0, 0.0, 0.0]);
+    let pad = json!({"min": [10, 2, 3], "max": [13, 8, 9]});
+    let steps = json!([
+        {"action": "hold", "parts": ["A", "B"], "grip": {"jaws": [pad], "withdraw": [[-30, 0, 0]]}},
+        {"action": "remove", "parts": ["A"], "moves": [[0, 0, 40]]},
+        {"action": "release", "parts": ["B"]}
+    ]);
+    let r = check(&mut s, json!({"fixed": ["Table"], "steps": steps}));
+    assert_eq!((&r["first_blocked"], &r["status"]), (&Value::Null, &json!("ok")), "{r}");
+    let let_go = |step: usize, part: &str| {
+        r["steps"][step]["contacts_lost"].as_array().unwrap().contains(&json!({"part": part, "on": "jaw 1", "kind": "hold"}))
+    };
+    assert_eq!([let_go(1, "A:1"), let_go(1, "B:1"), let_go(2, "B:1")], [true, false, true], "{r}");
+}
+
 /// Nothing in the design changes, and what makes no sense is refused with where it is.
 #[test]
 fn it_reads_only_and_refuses_what_makes_no_sense() {

@@ -91,42 +91,48 @@ impl Reach {
     }
 }
 
-/// One step's parts and gripper among what is in place.
+/// The parts of a step and what carries them, among what is in place.
 struct Way<'a> {
     site: &'a Site,
     plan: &'a Sequence,
     state: &'a State,
-    /// The step the parts and the gripper are of, by its index.
-    i: usize,
-    step: &'a Step,
+    parts: Vec<usize>,
+    /// The grippers that go with the parts.
+    grips: Vec<&'a Gripper>,
 }
 
-/// The ways step `i` takes, `before` it is done.
-pub(super) fn reach(site: &Site, plan: &Sequence, before: &State, i: usize) -> Result<Reach> {
+/// The ways step `i` takes from `before` to `after`.
+pub(super) fn reach(site: &Site, plan: &Sequence, before: &State, after: &State, i: usize) -> Result<Reach> {
     let mut out = Reach::default();
     let Some(step) = plan.steps.get(i) else { return Ok(out) };
-    let way = Way { site, plan, state: before, i, step };
+    // The grippers that hold on from an earlier step and let go in this one.
+    let ending: Vec<usize> = before.grips.iter().copied().filter(|g| !after.grips.contains(g)).collect();
+    let own = step.grip.as_ref();
     let away = step.moves.iter().flatten().fold(Vec3::ZERO, |sum, m| sum + *m);
+    let way = Way { site, plan, state: before, parts: step.parts.clone(), grips: own.into_iter().collect() };
     match step.action {
         StepAction::Install => {
-            let from = away * -1.0;
-            way.take_hold(from, &mut out)?;
-            way.carry(from, &mut out)?;
+            way.take_hold(own, away * -1.0, &mut out)?;
+            way.carry(step, away * -1.0, &mut out)?;
             if !step.keep_hold {
                 way.let_go(Vec3::ZERO, &mut out)?;
             }
         }
         StepAction::Remove => {
-            way.take_hold(Vec3::ZERO, &mut out)?;
-            way.carry(Vec3::ZERO, &mut out)?;
+            // What holds the parts already goes with them.
+            let mut way = way;
+            way.grips.extend(ending.iter().filter_map(|g| plan.steps.get(*g)?.grip.as_ref()));
+            if own.is_some() || way.grips.is_empty() {
+                way.take_hold(own, Vec3::ZERO, &mut out)?;
+            }
+            way.carry(step, Vec3::ZERO, &mut out)?;
             way.let_go(away, &mut out)?;
         }
-        StepAction::Hold => way.take_hold(Vec3::ZERO, &mut out)?,
+        StepAction::Hold => way.take_hold(own, Vec3::ZERO, &mut out)?,
         StepAction::Release => {
-            let after = plan.after(site, before, i)?;
-            for g in before.grips.iter().filter(|g| !after.grips.contains(g)) {
-                if let Some(step) = plan.steps.get(*g) {
-                    Way { site, plan, state: before, i: *g, step }.let_go(Vec3::ZERO, &mut out)?;
+            for g in ending {
+                if let Some(way) = Way::holding(site, plan, before, g) {
+                    way.let_go(Vec3::ZERO, &mut out)?;
                 }
             }
         }
@@ -139,11 +145,12 @@ pub(super) fn reach(site: &Site, plan: &Sequence, before: &State, i: usize) -> R
 /// What the gripper of step `g` touches where it holds the parts in place.
 pub(super) fn holds(site: &Site, plan: &Sequence, state: &State, g: usize) -> Result<Vec<StepContact>> {
     let mut out = Reach::default();
-    if let Some((step, grip)) = plan.steps.get(g).and_then(|step| Some((step, step.grip.as_ref()?))) {
-        let way = Way { site, plan, state, i: g, step };
-        let around = way.around_the_gripper(Vec3::ZERO, grip, &mut out);
-        let closed = jaws(grip, Vec3::ZERO, false, |_| Vec3::ZERO, &mut out);
-        way.touch(&closed, &around, &mut out)?;
+    if let Some(way) = Way::holding(site, plan, state, g) {
+        for grip in &way.grips {
+            let around = way.around_the_gripper(Vec3::ZERO, grip, &mut out);
+            let closed = jaws(grip, Vec3::ZERO, false, |_| Vec3::ZERO, &mut out);
+            way.touch(&closed, &around, &mut out)?;
+        }
     }
     Ok(out.grip)
 }
@@ -161,9 +168,16 @@ fn jaws<'a>(grip: &'a Gripper, at: Vec3, opened: bool, by: impl Fn(Vec3) -> Vec3
 }
 
 impl<'a> Way<'a> {
+    /// The gripper of step `g` where it holds what is left of that step's parts in place.
+    fn holding(site: &'a Site, plan: &'a Sequence, state: &'a State, g: usize) -> Option<Way<'a>> {
+        let step = plan.steps.get(g)?;
+        let parts = step.parts.iter().copied().filter(|p| state.here.get(*p) == Some(&true)).collect();
+        Some(Way { site, plan, state, parts, grips: vec![step.grip.as_ref()?] })
+    }
+
     /// The gripper comes to the parts, which are `at` their place moved by it, and takes hold.
-    fn take_hold(&self, at: Vec3, out: &mut Reach) -> Result<()> {
-        let Some(grip) = &self.step.grip else {
+    fn take_hold(&self, grip: Option<&Gripper>, at: Vec3, out: &mut Reach) -> Result<()> {
+        let Some(grip) = grip else {
             out.not_checked.push("reaching the parts, holding them and letting go: no gripper is given".into());
             return Ok(());
         };
@@ -190,10 +204,10 @@ impl<'a> Way<'a> {
         Ok(())
     }
 
-    /// The parts move, the gripper with them.
-    fn carry(&self, start: Vec3, out: &mut Reach) -> Result<()> {
-        let Some(moves) = &self.step.moves else {
-            let way = if self.step.action == StepAction::Remove { "out" } else { "in" };
+    /// The parts move as `step` says, the grippers with them.
+    fn carry(&self, step: &Step, start: Vec3, out: &mut Reach) -> Result<()> {
+        let Some(moves) = &step.moves else {
+            let way = if step.action == StepAction::Remove { "out" } else { "in" };
             out.not_checked.push(format!("the way {way}: no `moves` are given"));
             return Ok(());
         };
@@ -207,7 +221,7 @@ impl<'a> Way<'a> {
                     movers.push(Mover { thing, by: *by, jaw: false, opens: false, in_place: Some(&body.body) });
                 }
             }
-            if let Some(grip) = &self.step.grip {
+            for grip in &self.grips {
                 movers.extend(jaws(grip, from, false, |_| *by, out));
             }
             self.pass(Phase::Carry, *by, &movers, &around, out)?;
@@ -216,41 +230,42 @@ impl<'a> Way<'a> {
         Ok(())
     }
 
-    /// The gripper opens and goes, with the parts `at` their place moved by it.
+    /// The grippers open and go, one after the other, with the parts `at` their place moved by it.
     fn let_go(&self, at: Vec3, out: &mut Reach) -> Result<()> {
-        let Some(grip) = &self.step.grip else { return Ok(()) };
-        let around = self.around_the_gripper(at, grip, out);
-        if grip.jaws.iter().any(|j| j.open.is_none()) {
-            out.not_checked.push("letting go, and sliding along the parts while coming and going: a piece of the gripper has no `open`".into());
-        }
-        let mut opening = jaws(grip, at, false, |open| open, out);
-        opening.retain(|j| j.opens);
-        if !opening.is_empty() {
-            self.pass(Phase::Release, Vec3::ZERO, &opening, &around, out)?;
-        }
-        let Some(moves) = &grip.withdraw else {
-            out.not_checked.push("the gripper's way out: no `withdraw` is given".into());
-            return Ok(());
-        };
-        let mut from = at;
-        for by in moves {
-            let open = jaws(grip, from, true, |_| *by, out);
-            self.pass(Phase::Withdraw, *by, &open, &around, out)?;
-            from += *by;
+        for grip in &self.grips {
+            let around = self.around_the_gripper(at, grip, out);
+            if grip.jaws.iter().any(|j| j.open.is_none()) {
+                out.not_checked.push("letting go, and sliding along the parts while coming and going: a piece of the gripper has no `open`".into());
+            }
+            let mut opening = jaws(grip, at, false, |open| open, out);
+            opening.retain(|j| j.opens);
+            if !opening.is_empty() {
+                self.pass(Phase::Release, Vec3::ZERO, &opening, &around, out)?;
+            }
+            let Some(moves) = &grip.withdraw else {
+                out.not_checked.push("the gripper's way out: no `withdraw` is given".into());
+                continue;
+            };
+            let mut from = at;
+            for by in moves {
+                let open = jaws(grip, from, true, |_| *by, out);
+                self.pass(Phase::Withdraw, *by, &open, &around, out)?;
+                from += *by;
+            }
         }
         Ok(())
     }
 
     /// The step's own parts and their bodies.
-    fn own(&self) -> impl Iterator<Item = (usize, usize)> + 'a {
+    fn own(&self) -> impl Iterator<Item = (usize, usize)> {
         let site = self.site;
-        self.step.parts.iter().filter_map(|p| Some((*p, site.atoms.get(*p)?))).flat_map(|(p, a)| a.bodies.iter().map(move |b| (p, *b)))
+        self.parts.iter().filter_map(|p| Some((*p, site.atoms.get(*p)?))).flat_map(|(p, a)| a.bodies.iter().map(move |b| (p, *b)))
     }
 
     /// Everything in place that isn't the step's own: parts, supports and the grippers that hold on.
     fn around(&self, out: &mut Reach) -> Vec<Obstacle<'a>> {
         let (site, plan, state) = (self.site, self.plan, self.state);
-        let there = (0..state.here.len()).filter(|p| state.here.get(*p) == Some(&true) && !self.step.parts.contains(p));
+        let there = (0..state.here.len()).filter(|p| state.here.get(*p) == Some(&true) && !self.parts.contains(p));
         let mut all: Vec<Obstacle> = Vec::new();
         let parts = there.chain(plan.prop_parts(state)).filter_map(|p| Some((p, site.atoms.get(p)?)));
         for (p, b) in parts.flat_map(|(p, a)| a.bodies.iter().map(move |b| (p, b))) {
@@ -258,7 +273,8 @@ impl<'a> Way<'a> {
             let made = out.keep(Thing::at(&body.name, &body.body, seen.bounds, seen.inexact, Vec3::ZERO));
             all.extend(made.map(|thing| Obstacle { thing, part: Some(p), target: false }));
         }
-        for jaw in state.grips.iter().filter(|g| **g != self.i).filter_map(|g| plan.steps.get(*g)?.grip.as_ref()).flat_map(|g| &g.jaws) {
+        let holding = state.grips.iter().filter_map(|g| plan.steps.get(*g)?.grip.as_ref());
+        for jaw in holding.filter(|g| !self.grips.iter().any(|own| std::ptr::eq(*own, *g))).flat_map(|g| &g.jaws) {
             all.extend(out.keep(Thing::jaw(jaw, Vec3::ZERO)).map(|thing| Obstacle { thing, part: None, target: false }));
         }
         all

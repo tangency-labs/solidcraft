@@ -154,7 +154,7 @@ fn check(
     (after, now): (&State, &Picture),
 ) -> Result<StepCheck> {
     let Some(step) = plan.steps.get(i) else { return Err(EngineError::Other(format!("{CMD}: step {i} is missing"))) };
-    let ways = reach::reach(site, plan, before, i)?;
+    let ways = reach::reach(site, plan, before, after, i)?;
     let touched: Vec<usize> = if step.parts.is_empty() {
         step.supports.iter().filter_map(|x| plan.supports.get(*x)).flat_map(|x| x.parts.iter().copied()).collect()
     } else {
@@ -165,13 +165,13 @@ fn check(
         StepAction::Fasten | StepAction::Unfasten => (Vec::new(), Vec::new()),
         _ => (contacts(site, plan, before, step, &touched)?, contacts(site, plan, after, step, &touched)?),
     };
-    // The hold a release ends, the gripper's own included.
-    for g in before.grips.iter().filter(|g| !after.grips.contains(g)) {
+    for g in &before.grips {
         had.extend(reach::holds(site, plan, before, *g)?);
     }
-    if after.grips.contains(&i) {
-        has.extend(ways.grip.iter().cloned());
-    } else if step.action == StepAction::Install {
+    for g in &after.grips {
+        has.extend(reach::holds(site, plan, after, *g)?);
+    }
+    if step.action == StepAction::Install && !step.keep_hold {
         // Held on the way in, let go in place.
         had.extend(if step.grip.is_some() { ways.grip.clone() } else { hand(site, &step.parts) });
     }
