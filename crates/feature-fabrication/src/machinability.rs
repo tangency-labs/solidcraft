@@ -167,6 +167,9 @@ pub struct Gap {
 /// What [`analyse_body`] found, in record order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
+    /// For each judged face, in setup order, (reached, confirmed). The stock underside
+    /// counts as confirmed. Orientation alone can give (true, false).
+    pub reach: Vec<Option<Row>>,
     /// The setups as unit directions, in the order given.
     pub setups: Vec<Vec3>,
     /// Whether faces were tested for shadows by every setup. False when the body has too many
@@ -363,6 +366,7 @@ fn analyse(query: &Query, shape: impl FnOnce() -> Result<Shape>, setups: &[Vec3]
         thin_walls_checked,
         gaps,
         gaps_checked,
+        reach,
         shadows: shadows && !failed.get(),
         setups: units,
     })

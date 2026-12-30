@@ -220,6 +220,7 @@ pub(crate) mod loft_sections;
 pub mod log_file;
 #[cfg(test)]
 mod look_at_tests;
+mod machinability;
 #[cfg(test)]
 mod manage_dialogs_tests;
 mod material_card_review;
@@ -5660,7 +5661,9 @@ impl SolveApp {
                 }
             }
         }
-        if let Some(lit) = kept_measurements::lit(self) {
+        if let Some(faces) = self.dialog.as_ref().and_then(|d| d.milling.as_ref()).and_then(|m| m.lit(&self.session)) {
+            v = faces;
+        } else if let Some(lit) = kept_measurements::lit(self) {
             v.extend(lit.iter().cloned());
         } else if let Some(d) = &self.dialog {
             v.extend(d.highlighted(&self.session));

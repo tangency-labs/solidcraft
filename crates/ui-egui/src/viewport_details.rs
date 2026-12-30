@@ -41,7 +41,7 @@ fn axis(value: [f64; 3]) -> DetailValue {
     };
     DetailValue::Axis { value, current }
 }
-const BUILD_AXES: [([f64; 3], &str); 6] = [
+pub(crate) const BUILD_AXES: [([f64; 3], &str); 6] = [
     ([1.0, 0.0, 0.0], "+X"),
     ([-1.0, 0.0, 0.0], "−X"),
     ([0.0, 1.0, 0.0], "+Y"),
@@ -331,11 +331,20 @@ fn direction_params(effect: &StatusItem, direction: Vec3) -> Option<Value> {
     }
 }
 
+pub(crate) fn reverse_direction(d: Vec3) -> Vec3 {
+    Vec3::ZERO - d
+}
+
 /// The direction the one selected item gives: a planar face's normal (out of the material), a
 /// plane's normal, or the axis of a straight or round edge, a round face, a sketch line or an axis.
 /// All of them are unit vectors.
 fn selected_direction(app: &SolveApp) -> Option<Vec3> {
     let [sel] = app.session.selection.as_slice() else { return None };
+    pick_direction(app, sel)
+}
+
+/// Direction of one reference in either the selection or a tool's pick list.
+pub(crate) fn pick_direction(app: &SolveApp, sel: &Sel) -> Option<Vec3> {
     // A short arc can look straight to the chord check in picked_axis. Use its
     // exact axis first, oriented the same way as other round picks.
     if let Sel::Edge { body, index, .. } = sel
@@ -571,7 +580,7 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
         }
         DetailEvent::Action(id) if id == "direction_selection" || id == "direction_reverse" => {
             // Taken off zero, so that a zero stays 0 and does not become -0.
-            let direction = if id == "direction_reverse" { direction_of(&effect).map(|d| Vec3::ZERO - d) } else { selected_direction(app) };
+            let direction = if id == "direction_reverse" { direction_of(&effect).map(reverse_direction) } else { selected_direction(app) };
             let Some(direction) = direction else {
                 app.set_status(tr!("ui.details_use_selection_none"), true);
                 return;

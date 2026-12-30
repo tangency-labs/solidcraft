@@ -1447,3 +1447,99 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
 }
+
+#[cfg(feature = "solidcore")]
+fn milling(h: &Harness) -> &crate::machinability::Draft {
+    h.app.dialog.as_ref().unwrap().milling.as_deref().unwrap()
+}
+
+#[cfg(feature = "solidcore")]
+fn mill_action(h: &mut Harness, name: &str) {
+    let key = if name == "tools" { String::from("dialog:mill_tools") } else { format!("dialog:action:mill_{name}") };
+    // Only the visible part of an action is clickable. Bring it into the card.
+    for _ in 0..24 {
+        let body = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+        let at = crate::scenario::rect_of(&key).unwrap().center();
+        if body.contains(at) {
+            break;
+        }
+        h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y<body.top(){100}else{-100}}));
+        h.frames(20);
+    }
+    press(h, &key);
+}
+
+#[cfg(feature = "solidcore")]
+fn check_milling(h: &mut Harness) -> &Value {
+    mill_action(h, "run");
+    for _ in 0..200 {
+        if milling(h).result().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.frames(1);
+    }
+    milling(h).result().expect("the milling check finished")
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn milling_a_reachable_plate_still_shows_both_sides_of_the_thin_wall() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    h.app.run("parameters.add", json!({"name":"thick","expression":"1 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length":24,"width":12,"height":"thick","body_name":"Plate"})).unwrap();
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+    h.app.start("inspect.measure");
+    h.frames(4);
+    press(&mut h, "dialog:section:Check Machinability");
+    let r = check_milling(&mut h);
+    assert_eq!(r["summary"]["machinable_in_setups"], true);
+    assert_eq!(r["summary"]["errors"], 0);
+    assert_eq!(r["summary"]["warnings"], 1);
+    assert_eq!(r["issues"][0]["measured_mm"], 1.);
+    assert_eq!(r["issues"][0]["limit"], 1.5);
+    press(&mut h, "dialog:list:mill_2_0");
+    let faces = milling(&h).lit(&h.app.session).unwrap();
+    assert_eq!(faces.len(), 2);
+    assert!(faces.iter().all(|face| h.app.highlighted().contains(face)));
+    h.app.run("parameters.change", json!({"name":"thick","expression":"2 mm"})).unwrap();
+    assert!(milling(&h).lit(&h.app.session).is_none());
+    h.frames(3);
+    assert!(milling(&h).result().is_none());
+    assert_eq!(check_milling(&mut h)["summary"]["warnings"], 0);
+    mill_action(&mut h, "tools");
+    h.step(&json!({"text":"3 6 10"})).unwrap();
+    h.frames(3);
+    assert!(milling(&h).result().is_none(), "a cutter edit expires even a clean report");
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn milling_a_cross_bore_from_above_then_from_a_picked_side() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":960,"height":600}));
+    h.app.run("solid.box", json!({"length":80,"width":40,"height":30,"body_name":"Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius":6,"height":50,"base":[40,-5,15],"axis":[0,1,0],"operation":"cut","targets":["Block"]})).unwrap();
+    h.app.start("inspect.measure");
+    pick_face(&mut h, "Block", [20., 40., 15.]);
+    press(&mut h, "dialog:section:Check Machinability");
+    mill_action(&mut h, "use");
+    let r = check_milling(&mut h);
+    assert_eq!(r["summary"]["undercuts"], 1);
+    assert_eq!(r["setups_used"], json!([[0., 0., 1.]]));
+    assert_eq!(r["issues"][0]["face_reach"][0]["reached"], json!([]));
+    let bore = crate::open_meshing::session_world(&h.app.session);
+    let wall = solidcraft_engine::doc::appearance::face_index_at(bore.body("Block").unwrap(), cad_values::Vec3::new(40., 20., 21.)).unwrap();
+    press(&mut h, "dialog:list:mill_0_0");
+    assert!(matches!(milling(&h).lit(&h.app.session).unwrap().as_slice(),[Sel::Face{body,index,..}] if body=="Block" && *index==wall));
+    mill_action(&mut h, "pick");
+    assert!(milling(&h).result().is_none());
+    assert!(milling(&h).lit(&h.app.session).is_none());
+    mill_action(&mut h, "reverse");
+    let r = check_milling(&mut h);
+    assert_eq!(r["setups_used"], json!([[0., -1., 0.]]));
+    assert_eq!(r["summary"]["undercuts"], 0);
+}

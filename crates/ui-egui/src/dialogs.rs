@@ -1124,6 +1124,8 @@ pub struct Dialog {
     revolve_second_angle: Option<String>,
     mode_drafts: ModeDrafts,
     saved_section_draft: dense::SavedSectionDraft,
+    /// Setup choices and transient findings in Measure.
+    pub(crate) milling: Option<Box<crate::machinability::Draft>>,
     /// The list of kept measurements in the Measure window.
     pub(crate) kept_measurements: crate::kept_measurements::Draft,
     pub(crate) boundary_groups: crate::boundary_curves::Groups,
@@ -1696,6 +1698,7 @@ impl Dialog {
             revolve_second_angle: None,
             mode_drafts: ModeDrafts::default(),
             saved_section_draft: Default::default(),
+            milling: None,
             kept_measurements: Default::default(),
             boundary_groups: Default::default(),
             personal_presets: None,
@@ -2320,6 +2323,9 @@ impl Dialog {
         } else {
             hole_points
         };
+        if matches!(d.kind, Kind::Measure { .. }) {
+            d.milling = Some(Box::new(crate::machinability::Draft::new(&preselection)));
+        }
         let sketch_as_profiles = matches!(d.kind, Kind::Extrude { .. } | Kind::Revolve { .. } | Kind::Emboss { .. })
             && d.inputs.first().is_some_and(|i| i.accept & PROFILES != 0);
         let mut sketch_preselected = false;

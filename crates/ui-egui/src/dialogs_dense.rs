@@ -2977,6 +2977,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if quick != app.preferences.quick_measure {
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
+            if let Some(milling) = &mut d.milling {
+                milling.rows(app, host, d.inputs.first().and_then(|input| input.items.last()));
+            }
             let drawn = labels.hovered_axis;
             let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
