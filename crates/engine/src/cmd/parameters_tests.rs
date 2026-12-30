@@ -3766,6 +3766,37 @@ fn a_parameter_change_that_leaves_a_mate_in_conflict_says_which_and_by_how_much(
     assert_eq!(many["mate_warnings"].as_array().map(Vec::len), Some(1), "{many}");
 }
 
+/// A mate that was saved failing or in conflict is no news of the first change after the design is
+/// opened, whose joints nothing has solved yet (#43993); one that this change breaks is.
+#[test]
+fn the_first_change_after_opening_names_only_the_mates_it_breaks() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    run(&mut s, "parameters.add", json!({"name": "other", "expression": "1 mm"}));
+    let reopened = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let first_changes = [
+        ("parameters.change", json!({"name": "other", "expression": "2 mm"})),
+        ("parameters.change", json!({"changes": {"other": "2 mm"}})),
+        ("parameters.import", json!({"text": "name,expression\nother,2 mm\n"})),
+    ];
+    let broke = run(&mut reopened(&s), "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert_eq!(broke["mate_warnings"].as_array().map(Vec::len), Some(1), "{broke}");
+    let mut in_conflict = reopened(&s);
+    run(&mut in_conflict, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert!(!in_conflict.joint_issues().conflicts.is_empty());
+    let mut failing = reopened(&s);
+    let plate = failing.doc.features[0].id;
+    run(&mut failing, "timeline.suppress", json!({"feature": plate, "suppressed": true}));
+    assert!(!failing.joint_issues().errors.is_empty());
+    for saved in [&in_conflict, &failing] {
+        for (command, params) in &first_changes {
+            let r = run(&mut reopened(saved), command, params.clone());
+            assert!(r.get("mate_warnings").is_none(), "{command} {params}: {r}");
+        }
+    }
+}
+
 #[test]
 fn a_parameter_change_that_keeps_every_mate_is_silent() {
     let mut s = Session::default();

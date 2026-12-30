@@ -1053,6 +1053,21 @@ fn straight_edged(q: &Query, f: usize) -> bool {
     face_edges(q, f).into_iter().all(|e| q.edge_is_line(e))
 }
 
+/// Whether edge `e` is straight: the record names its curve a line, or the two faces it joins are
+/// planes that cross. Their edge lies on the line they meet in, whatever curve a build stored for
+/// it (a tapered extrude's corners are not stored as lines).
+fn straight_edge(body: &Body, q: &Query, e: usize) -> bool {
+    if q.edge_is_line(e) {
+        return true;
+    }
+    let plane = |f: usize| match face_surface(body, f) {
+        Some(FaceSurface::Plane { normal, point }) => Some(OutwardPlane { point: array(point), outward: array(normal.vec()) }),
+        _ => None,
+    };
+    let [f, g] = q.edge_faces(e)[..] else { return false };
+    plane(f).zip(plane(g)).is_some_and(|(a, b)| matches!(planes_meeting(&a, &b), Ok(Some(_))))
+}
+
 /// The exact points of face `f`'s edges: each edge's ends and seven points between (an arc's
 /// bulge shows). `None` when an edge cannot be read.
 fn edge_points(q: &Query, f: usize) -> Option<Vec<[f64; 3]>> {
@@ -4107,10 +4122,12 @@ fn drafted_pair_with_strips(
         notes.push(format!("partial: the faces overlap on only {:.0}% of the smaller one", coverage * 100.0));
     }
     // Probed where both faces have material (their openings left out), as the steep check is:
-    // over a blind pocket's filled footprint the ray would meet the pocket's floor. Where they
-    // share no material, in the sheet.
+    // over a blind pocket's filled footprint the ray would meet the pocket's floor, and between a
+    // tapered window's section and its wider opening the window's own side. Where they share no
+    // material, in the sheet.
     let largest = |rs: &[Region2]| rs.iter().max_by(|x, y| x.area().total_cmp(&y.area())).cloned();
-    let biggest = largest(&material).filter(|r| r.area() > tol * tol).or_else(|| largest(&polygons));
+    let open = if sections.is_empty() { Vec::new() } else { boolean(std::slice::from_ref(&ra), std::slice::from_ref(&rb), BoolOp::Intersect)? };
+    let biggest = [&open, &material].into_iter().find_map(|rs| largest(rs).filter(|r| r.area() > tol * tol)).or_else(|| largest(&polygons));
     let mut blocked = false;
     if let Some(r) = &biggest {
         match between(r.interior_point(), &bore_faces)? {
@@ -4192,7 +4209,7 @@ fn closing_walls(
     rims: [Vec<RimOn>; 2],
     slack: f64,
 ) -> ClosingFaces {
-    let Look { body, q, .. } = *look;
+    let Look { body, q, tol, .. } = *look;
     let mut closing = spanning.to_vec();
     closing.sort_unstable();
     closing.dedup();
@@ -4201,7 +4218,7 @@ fn closing_walls(
     let across = |e: usize| q.edge_faces(e).iter().filter_map(wall_of).collect::<Vec<_>>();
     let sides: Vec<(RimOn, bool)> = {
         let mut lines: HashMap<usize, bool> = HashMap::new();
-        rims.into_iter().flatten().map(|s| (s, *lines.entry(s.0).or_insert_with(|| q.edge_is_line(s.0)))).collect()
+        rims.into_iter().flatten().map(|s| (s, *lines.entry(s.0).or_insert_with(|| straight_edge(body, q, s.0)))).collect()
     };
     // A cylinder or a cone the faces run along (a wall's end rounded over, whose edges are
     // straight) shows no round edge: the bisector cuts it along its axis.
@@ -4235,7 +4252,7 @@ fn closing_walls(
         .collect();
     let edges = spanning_edges
         .iter()
-        .filter(|e| q.edge_is_line(**e))
+        .filter(|e| straight_edge(body, q, **e))
         .filter_map(|e| {
             let both = across(*e);
             let [i, j] = both.as_slice() else { return None };
@@ -4243,8 +4260,9 @@ fn closing_walls(
             if i == j {
                 return None;
             }
-            let [t0, t1] = q.edge_interval(*e)?;
-            Some(ms::SharedEdge { walls: [*i, *j], ends: [array(q.edge_at(*e, t0)?.0), array(q.edge_at(*e, t1)?.0)] })
+            // Its points, not its curve at the ends of its interval: a traced edge has no curve to ask.
+            let points = q.edge_points(*e, tol)?;
+            Some(ms::SharedEdge { walls: [*i, *j], ends: [array(points.first()?.1), array(points.last()?.1)] })
         })
         .collect();
     ClosingFaces { walls, edges, rims: on_walls, curved, slack, polygons: Vec::new() }
@@ -10888,6 +10906,34 @@ pub(crate) mod tests {
             assert!(built[0].holes.len() == 1 && (hole - 400.0 / cos).abs() < 1e-6, "{lean:?}: {hole}");
             assert!(pair.notes.is_empty(), "{pair:?}");
         }
+    }
+
+    #[test]
+    fn a_wall_is_not_blocked_by_the_sloping_sides_of_its_own_window() {
+        // A wall 80 x 100 (x 0 to 80, z -50 to 50), y = 0 to 9.54 thick at x = 0 and drafted 2.55
+        // degrees on that side alone, so its halfway plane is y = (9.54 / tan 2.55 - x) h with
+        // h = tan 1.275. The window is w = 16.0144 by 18.944545 at y = -2 and closes by
+        // t = tan 11.6 on every side: at x it reaches k(x) = t (2 + y) in from there. On the halfway plane its
+        // sides are at x = l and x = r, where x = 29.336491 + k and x = 45.350891 - k; between
+        // them its height 18.944545 - 2 k is linear in x. The sheet is (8000 - (r - l) times the
+        // mean height) / cos 1.275 = 7777.7928. Its middle lies outside that window but inside the
+        // window's wider opening, so straight across the wall from there is the window's own side.
+        let [draft, half, taper] = [2.55_f64, 1.275, 11.6].map(|d| d.to_radians().det_tan());
+        let section = Loop2::polygon(&[Vec2::ZERO, Vec2::new(80.0, 0.0), Vec2::new(80.0, 9.54 - 80.0 * draft), Vec2::new(0.0, 9.54)]);
+        let wall = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], -50.0, 50.0).unwrap().pop().unwrap();
+        let (x0, x1, z0, z1) = (29.336491, 45.350891, -0.931724, 18.012821);
+        let corners = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]].map(|[x, z]| Vec2::new(x, z));
+        let at = Plane { origin: Vec3::new(0.0, -2.0, 0.0), ..Plane::XZ };
+        let outline = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+        let tool = solidcraft_kernel::extrude_tapered(&at, &outline, 13.54, 1.0, -11.6_f64.to_radians(), Default::default()).unwrap();
+        let (pair, built) = drafted_sheet(&cut(&wall, &tool));
+        let k = |x: f64| taper * (2.0 + (9.54 / draft - x) * half);
+        let (l, r) = ((x0 + k(0.0)) / (1.0 + taper * half), (x1 - k(0.0)) / (1.0 - taper * half));
+        let window = (r - l) * (z1 - z0 - k(l) - k(r));
+        let want = (8000.0 - window) / 1.275_f64.to_radians().det_cos();
+        assert!((want - 7777.7928).abs() < 1e-3, "{want}");
+        assert!((sheet_area(&built) - want).abs() < want * 1e-7, "{} against {want}", sheet_area(&built));
+        assert!(pair.notes.is_empty(), "{pair:?}");
     }
 
     #[test]

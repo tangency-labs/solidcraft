@@ -23,7 +23,7 @@ const TOP: Blocks = &[
 ];
 
 /// Below the submenus.
-const END: Blocks = &[&["ui.show", "ui.hide", "ui.delete"]];
+const END: Blocks = &[&["ui.show", "ui.hide", "body.visual_style", "ui.delete"]];
 
 const SELECT: Blocks = &[
     &["select.set", "select.same_look"],
@@ -46,7 +46,7 @@ const MODIFY: Blocks = &[
 const INSPECT: Blocks = &[
     &["ui.properties", "ui.sectionView"],
     &["ui.addNoteHere"],
-    &["ui.isolate", "ui.isolateOccurrence"],
+    &["ui.isolate", "ui.isolateOccurrence", "tab.view.preview_selection"],
     &["body.edge_lines", "body.triangle_edges"],
 ];
 
