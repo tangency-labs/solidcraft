@@ -11026,7 +11026,7 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
 ///
 /// 9.64705 mm^3 at d = 0.00002. A profile `f` times as large has f^2 I and 250 f in their place.
 ///
-/// Whether a row has to build is what the issue saw at 400 mm. A row it did not see may be refused,
+/// Whether a row has to build is what the issue saw at 300, 400, and 500 mm. A row it did not see may be refused,
 /// but no row may give a body that Check Body calls wrong, or one of another size.
 #[test]
 fn close_turned_parts_cut_off_between_two_points_leave_a_sound_shell() {
@@ -11063,9 +11063,11 @@ fn close_turned_parts_cut_off_between_two_points_leave_a_sound_shell() {
         (1.0, 0.000025, Mirrored, false),
         // to both sides of its size
         (0.7, 0.00002, AsDrawn, false),
+        (0.75, 0.00002, AsDrawn, true),
+        (0.75, 0.000015, AsDrawn, true),
         (0.95, 0.00002, AsDrawn, false),
         (1.05, 0.00002, AsDrawn, false),
-        (1.25, 0.00002, AsDrawn, false),
+        (1.25, 0.00002, AsDrawn, true),
         (1.25, 0.000015, AsDrawn, false),
         (2.0, 0.00002, AsDrawn, false),
     ] {
