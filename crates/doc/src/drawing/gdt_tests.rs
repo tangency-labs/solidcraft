@@ -347,6 +347,8 @@ fn model_plane() -> crate::annotations::AnnotationPlane {
             characteristic: Characteristic::Parallelism,
             zone: Zone { value_mm: 0.05, shape: ZoneShape::Width, material: None, projected_height_mm: None },
             datums: vec![DatumReference { identifier: "A".into(), material: None }],
+            filters: Vec::new(),
+            checks: Vec::new(),
         }],
         datums: vec![ModelDatum {
             id: 11,
