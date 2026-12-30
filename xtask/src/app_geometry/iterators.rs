@@ -1,7 +1,7 @@
 //! Which names in an iterator closure stand for elements of a collection.
 
 use syn::visit::{self, Visit};
-use syn::{Expr, ExprMethodCall, Ident, Pat};
+use syn::{Expr, ExprClosure, ExprMethodCall, Ident, Pat};
 
 /// All names a pattern introduces, including ones that hide outer element bindings.
 pub(super) fn bindings(pat: &Pat) -> Vec<Ident> {
@@ -37,7 +37,9 @@ impl Item {
     fn bind(&self, pat: &Pat, out: &mut Vec<Ident>) {
         match (self, pat) {
             (Self::Pair(pair), Pat::Tuple(t)) => {
-                if let (Some(a), Some(b)) = (t.elems.first(), t.elems.get(1)) {
+                // In a pair, `..` stands for zero fields if both fields are explicit.
+                let mut fields = t.elems.iter().filter(|p| t.elems.len() <= 2 || !matches!(p, Pat::Rest(_)));
+                if let (Some(a), Some(b)) = (fields.next(), fields.next()) {
                     pair.0.bind(a, out);
                     pair.1.bind(b, out);
                 }
@@ -75,10 +77,13 @@ fn item(expr: &Expr) -> Option<Item> {
 }
 
 /// The element names bound by the closure in the final argument of `call`.
-pub(super) fn elements(call: &ExprMethodCall) -> Vec<Ident> {
-    let mut names = Vec::new();
-    let Some(Expr::Closure(closure)) = call.args.last() else {
-        return names;
+pub(super) fn elements(call: &ExprMethodCall) -> Option<(&ExprClosure, Vec<Ident>)> {
+    let mut arg = call.args.last()?;
+    while let Expr::Paren(p) = arg {
+        arg = &p.expr;
+    }
+    let Expr::Closure(closure) = arg else {
+        return None;
     };
     let skip = match call.method.to_string().as_str() {
         // The first parameter is an accumulator or state supplied by the caller.
@@ -86,12 +91,12 @@ pub(super) fn elements(call: &ExprMethodCall) -> Vec<Ident> {
         "map" | "filter_map" | "flat_map" | "map_while" | "filter" | "inspect" | "take_while" | "skip_while" | "for_each" | "try_for_each"
         | "find" | "rfind" | "find_map" | "any" | "all" | "position" | "rposition" | "partition" | "reduce" | "min_by" | "max_by" | "min_by_key"
         | "max_by_key" => 0,
-        _ => return names,
+        _ => return None,
     };
-    if let Some(item) = item(&call.receiver) {
-        for pat in closure.inputs.iter().skip(skip) {
-            item.bind(pat, &mut names);
-        }
+    let item = item(&call.receiver)?;
+    let mut names = Vec::new();
+    for pat in closure.inputs.iter().skip(skip) {
+        item.bind(pat, &mut names);
     }
-    names
+    Some((closure, names))
 }

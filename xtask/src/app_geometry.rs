@@ -742,10 +742,7 @@ impl<'ast> Visit<'ast> for Finder {
                 _ => {}
             }
         }
-        let elements = iterators::elements(e);
-        if elements.is_empty() {
-            visit::visit_expr_method_call(self, e);
-        } else if let Some(syn::Expr::Closure(c)) = e.args.last() {
+        if let Some((c, elements)) = iterators::elements(e) {
             self.visit_expr(&e.receiver);
             if let Some(args) = &e.turbofish {
                 self.visit_angle_bracketed_generic_arguments(args);
@@ -754,6 +751,8 @@ impl<'ast> Visit<'ast> for Finder {
                 self.visit_expr(arg);
             }
             self.closure(c, elements);
+        } else {
+            visit::visit_expr_method_call(self, e);
         }
     }
 
@@ -876,15 +875,11 @@ fn site_name(site: &str) -> &str {
     site.rsplit_once('/').map_or(site, |(_, name)| name)
 }
 
-/// Per crate: the lines of `listed` that moved in with their file from another crate. Each is a
-/// line `before` lacks whose site name ([`site_name`]) a line of `before` in another crate has, that
-/// line gone from `listed`; each line of `before` moves once. Also a failure for each moved line
-/// that counts an operation more often than its line at the base.
-fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> (BTreeMap<String, (usize, usize)>, Vec<String>) {
+/// Match lines that moved with their file, each source used at most once.
+fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], dirs: &[&str]) -> BTreeMap<&'a str, &'a Line<'a>> {
     let mut taken = BTreeSet::new();
-    let mut n: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut raised = Vec::new();
-    for (site, ops) in listed {
+    let mut moves = BTreeMap::new();
+    for (site, _) in listed {
         if before.iter().any(|(b, _)| b == site) {
             continue;
         }
@@ -893,9 +888,21 @@ fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> (BTreeMa
         let from = before.iter().find(|(b, _)| {
             site_name(b) == site_name(site) && crate_of(b, dirs) != krate && !taken.contains(b) && !listed.iter().any(|(l, _)| l == b)
         });
-        if let Some((b, was)) = from {
-            taken.insert(*b);
-            let e = n.entry(krate.to_owned()).or_default();
+        if let Some(line) = from {
+            taken.insert(line.0);
+            moves.insert(*site, line);
+        }
+    }
+    moves
+}
+
+/// Count incoming lines and operations per crate, rejecting any increase on a moved line.
+fn moved_in(listed: &[Line<'_>], moves: &BTreeMap<&str, &Line<'_>>, dirs: &[&str]) -> (BTreeMap<String, (usize, usize)>, Vec<String>) {
+    let mut n: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut raised = Vec::new();
+    for (site, ops) in listed {
+        if let Some((b, was)) = moves.get(site) {
+            let e = n.entry(crate_of(site, dirs).to_owned()).or_default();
             e.0 += 1;
             e.1 += ops.values().sum::<usize>();
             let gained: Vec<String> = ops
@@ -965,6 +972,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
     let now = per_crate(&listed, dirs);
     // A base ledger in the format before counts (`dot,cross`) gives no crate totals to hold to.
     if let Some(before) = base.list.and_then(|b| parse_list(b).ok()) {
+        let moves = moved_from(&listed, &before, dirs);
         // When introducing arrays, discount only reads already measured at the same base
         // site. An operation absent from the ledger (e.g. tan) is still subject to growth.
         let mut growth = now.clone();
@@ -973,7 +981,8 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
         {
             listed.retain_mut(|(site, ops)| {
                 if let Some(n) = ops.get_mut("arrays") {
-                    let old = sites.get(*site).and_then(|o| o.get("arrays")).copied().unwrap_or(0);
+                    let source = moves.get(site).map_or(*site, |line| line.0);
+                    let old = sites.get(source).and_then(|o| o.get("arrays")).copied().unwrap_or(0);
                     *n = n.saturating_sub(old);
                     if *n == 0 {
                         ops.remove("arrays");
@@ -983,7 +992,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
             });
             growth = per_crate(&listed, dirs);
         }
-        let (moved, raised) = moved_in(&listed, &before, dirs);
+        let (moved, raised) = moved_in(&listed, &moves, dirs);
         failures.extend(raised);
         let before = per_crate(&before, dirs);
         let (mut extra_lines, mut extra_ops) = (0, 0);
@@ -1189,6 +1198,8 @@ mod tests {
                 p[i] * a + p[i - 1] * (1.0 - a)
             }
             fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() }
+            fn rest(a: &[f64], b: &[f64]) { a.iter().zip(b).map(|(x, .., y)| *x * *y); }
+            fn wrapped(a: &[f64]) { a.iter().map((|x| *x * *x)); }
             fn add(a: &mut [f64], b: &[f64]) { a.iter_mut().enumerate().for_each(|(i, x)| *x += b[i]); }
             fn sum(a: &[f64]) -> f64 { a.iter().fold(0.0, |acc, x| acc + x * x) }
             fn scalar(a: &[f64], i: usize) -> f64 { a[i + 1] * 0.5 }
@@ -1199,10 +1210,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s["insert"], ops(&[("arrays", 3)]), "the division, the knot difference and the weighted sum");
-        for name in ["dot", "add", "sum"] {
+        for name in ["dot", "rest", "wrapped", "add", "sum"] {
             assert_eq!(s[name], ops(&[("arrays", 1)]), "{name}");
         }
-        assert_eq!(s.len(), 4, "{s:?}");
+        assert_eq!(s.len(), 6, "{s:?}");
     }
 
     #[test]
@@ -1285,6 +1296,18 @@ mod tests {
         }
         let previous = list.replace("arrays=2", "arrays=1");
         assert!(check(list, &previous).unwrap_err().contains("GREW: crates/doc"));
+    }
+
+    #[test]
+    fn the_first_array_count_follows_a_moved_file_only_once() {
+        let old = Sites::from([(BOTH[0].to_owned(), ops(&[("arrays", 1), ("dot", 1)]))]);
+        let before = "crates/doc/src/a.rs:tilt dot=1\n";
+        let moved = "crates/ui-egui/src/a.rs:tilt arrays=1,dot=1\n";
+        let now = Sites::from([("crates/ui-egui/src/a.rs:tilt".to_owned(), old[BOTH[0]].clone())]);
+        let check = |list: &str| grade(list, &now, at(&old, Some(before)), &DIRS, &Ceilings::new());
+        assert!(check(moved).is_ok());
+        assert!(check(&moved.replace("arrays=1", "arrays=2")).unwrap_err().contains("more operations"));
+        assert!(check(&format!("{before}{moved}")).unwrap_err().contains("GREW: crates/ui-egui"));
     }
 
     #[test]
