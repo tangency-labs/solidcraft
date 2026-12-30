@@ -5968,6 +5968,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuild once.
         "separate-rib-copies-apart-38232".hash(&mut h);
     }
+    if let FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } = &f.kind
+        && bodies.is_empty()
+        && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
+        && copies_kind(doc, features, |kind| matches!(kind, FeatureKind::Rib { new_body: true, .. }))
+    {
+        // Copies of a separate rib or web beside a body placed in another frame had no history, so
+        // their faces were named by where they lie: they rebuild once.
+        "separate-rib-copies-keep-history-44880".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
         "shell-separated-bodies-30444".hash(&mut h);
