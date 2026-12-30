@@ -11,7 +11,9 @@
 //!   item that is not a feature, is an error. A point the feature doesn't drill is lost, since a
 //!   callout can't tell a deleted point from one that was never there.
 //! - The numbers (diameter, depth, thread, form) come from the feature record, evaluated with
-//!   the design's parameters as the model evaluates it, so the callout follows edits. Only
+//!   the design's parameters as the model evaluates it, so the callout follows edits. A print
+//!   allowance (#36051) is in the diameters, as the hole is drilled and its bore checked; a thread
+//!   is named by its designation all the same. Only
 //!   through or blind is read from the model as it is now, from the hole's own named faces
 //!   (`F<id>:bore:…`, or `F<id>:point:<point>:bore:…` at a sketch point): a hole with a depth
 //!   is blind while its bore keeps a floor on its axis, and through when the depth reaches past
@@ -46,7 +48,8 @@
 //!   reaches the floor of a blind hole is one line.
 //! - A hole in sheet metal reads as failed, not supported yet: the sheet is rebuilt from its own
 //!   record with the hole in it, so no face is named after the hole.
-//! - `count` is the feature's holes, and with them the copies that later Patterns and Mirrors of
+//! - `count` is the feature's holes that cut material (a sketch point off the part, or over a
+//!   hole already there, is no hole), and with them the copies that later Patterns and Mirrors of
 //!   the feature made and that read as this hole does: each copy is read from the faces of its own
 //!   bore (named after the feature, with the copy's mark), once where copies land on one hole,
 //!   not at all where a copy found no material. A copy of another diameter, or through where this
@@ -67,19 +70,20 @@
 //!   saved.
 //!
 //! Holes made by other features, and the copies a pattern or a mirror makes of a hole's body, are
-//! not supported yet: a hole whose body is copied reads as failed, not supported yet.
+//! not supported yet: a hole whose body is copied, or one a later Pattern of picked faces copies
+//! (its copies' faces aren't named after the hole), reads as failed, not supported yet.
 
 use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_holes::ops::bore_copies;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
 
-use crate::display_units::NumberFormat;
+use crate::display_units::{DecimalMarker, NumberFormat};
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
 use crate::tolerance::DIAMETER_SIGN;
@@ -93,6 +97,8 @@ pub use super::dimension::MAX_DECIMALS;
 
 /// The most bytes of a sketch point id a callout takes.
 pub const MAX_POINT_BYTES: usize = 256;
+/// The longest word a through hole's line may end with, in bytes.
+pub const MAX_WORD_BYTES: usize = 64;
 /// The most holes one Hole feature drills (as the feature itself takes).
 const MAX_HOLES: usize = 10_000;
 /// The largest length or diameter a callout shows, in millimetres.
@@ -131,7 +137,7 @@ pub enum Resolution {
 /// A resolved hole callout: what the feature drills there, in millimetres and radians.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HoleCallout {
-    /// How many holes the callout counts: the feature's own, and the copies later Patterns and
+    /// How many holes the callout counts: the feature's own that cut material, and the copies later Patterns and
     /// Mirrors of the feature make that read as this one does (same diameter, through or blind
     /// to the same depth). A copy that lands on a counted hole, or on no material, is no hole.
     pub count: usize,
@@ -212,6 +218,11 @@ pub struct TextStyle {
     pub language: String,
     /// Where the count of holes alike goes.
     pub count: CountPlace,
+    /// The decimal mark its numbers print with: the drawing's, as its dimensions' (#22084).
+    pub marker: DecimalMarker,
+    /// The word a through hole's line ends with, in the content language (`THRU`, `DURCH`): the
+    /// drawing message the engine reads in `language`, as a drawing's other printed words.
+    pub through: String,
 }
 
 /// Where a callout writes how many holes it describes, when more than one.
@@ -244,6 +255,9 @@ impl TextStyle {
         }
         if !super::is_language_tag(&self.language) {
             return Err(DocError::Invalid("the language is not a BCP 47 tag (such as `en` or `de-DE`)".into()));
+        }
+        if self.through.trim().is_empty() || self.through.len() > MAX_WORD_BYTES || self.through.chars().any(char::is_control) {
+            return Err(DocError::Invalid(format!("a through hole's word is 1 to {MAX_WORD_BYTES} bytes, without control characters")));
         }
         Ok(())
     }
@@ -323,6 +337,7 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
     let motion = |body: &str| later_motion(doc, model, &vals, f.id, body);
     let copied = |body: &str| later_body_copy(doc, model, f.id, body);
     let copying = later_feature_copy(doc, model, f.id);
+    let face_copied = later_face_copy(doc, model, f.id);
     let may_add = later_may_add(doc, model, f.id, &|_, _| true);
     let lumps = if may_add { join_lumps(doc, model, f.id, &own) } else { Vec::new() };
     // Only a later feature that can have put material within `reach` of the hole's line (through
@@ -333,7 +348,7 @@ pub fn resolve(doc: &Document, model: &Model, hole: &HoleRef) -> Result<Resoluti
                 now.added_since(was).is_none_or(|boxes| boxes.iter().any(|b| line_meets_box(start, direction, reach, b)))
             })
     };
-    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, &adds_near, copying, &lumps)
+    measure(doc, &vals, &before, &own, &model.state(), f, index, &motion, &copied, &adds_near, copying, face_copied, &lumps)
 }
 
 /// Whether the line through `at` along `dir` passes within `reach` of the box `b`: through the
@@ -420,6 +435,18 @@ fn later_body_copy(doc: &Document, model: &Model, id: u64, body: &str) -> bool {
     later_copiers(doc, model, id).any(|(_, bodies)| bodies.iter().any(|b| *b == body))
 }
 
+/// Whether a Pattern of picked faces after feature `id` copies a face of its holes. A pattern
+/// whose picks can't be followed counts as one that does.
+fn later_face_copy(doc: &Document, model: &Model, id: u64) -> bool {
+    let from = model.results.iter().position(|r| r.id == id).map_or(model.results.len(), |i| i + 1);
+    let prefix = format!("F{id}:");
+    model.results.iter().skip(from).filter(|r| !r.skipped && r.error.is_none()).any(|r| {
+        let Some(g) = doc.feature(r.id).filter(|g| !g.suppressed) else { return false };
+        matches!(&g.kind, FeatureKind::Pattern { faces, .. } if !faces.is_empty())
+            && crate::eval::takes_face_of(doc, &model.state_before(r.id), &r.state, g, &prefix).unwrap_or(true)
+    })
+}
+
 /// Whether a Pattern or Mirror after feature `id` replays it (also through a pattern or mirror
 /// it replays): its copies are holes of their own, named after the feature.
 fn later_feature_copy(doc: &Document, model: &Model, id: u64) -> bool {
@@ -497,6 +524,7 @@ fn measure(
     copied: &dyn Fn(&str) -> bool,
     may_add: &dyn Fn(Vec3, Vec3, f64) -> bool,
     copying: bool,
+    face_copied: bool,
     lumps: &[String],
 ) -> Result<Resolution> {
     let FeatureKind::Hole { diameter, depth, hole, thread, thread_depth, thread_class, hand, modeled, face_as_drawn, to, .. } = &f.kind else {
@@ -532,10 +560,12 @@ fn measure(
         }
         Ok(v)
     };
-    let diameter = length(diameter, "diameter")?;
+    // The sizes it is drilled at, as the bore it is checked against (#36051): with a print
+    // allowance, or a bolt given as a text parameter, they are not the saved ones.
+    let diameter = length(&crate::eval::hole_diameter(doc, vals, f, diameter)?, "diameter")?;
     // A hole measured from its position (#21556) is called out from the face it enters.
     let shift = crate::eval::hole_measure_shifts(doc, vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
-    let hole = &crate::eval::hole_kind_shifted(vals, hole, shift)?;
+    let hole = &crate::eval::hole_kind_shifted(vals, &crate::eval::hole_recess(vals, f, hole)?, shift)?;
     let (form, head_clearance) = match hole {
         HoleKind::Simple => (Form::Simple, 0.0),
         HoleKind::Drilled { tip_angle } => (Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? }, 0.0),
@@ -642,6 +672,9 @@ fn measure(
     if copied(&made.body) {
         return Ok(Resolution::Failed { reason: "not supported yet: the copies a pattern or mirror makes of a hole's body are not counted".into() });
     }
+    if face_copied {
+        return Ok(Resolution::Failed { reason: "not supported yet: the copies a pattern of picked faces makes of the hole are not counted".into() });
+    }
     // A modelled thread's groove is cut into the wall, so the faces of a copy are not the bore's
     // alone, and the check below cannot tell the copy's start face: say so.
     if copying && *modeled {
@@ -651,10 +684,12 @@ fn measure(
     }
     // The face the hole starts on still starts it, just outside its widest rim (the counterbore's
     // or countersink's): a later cut, press-pull or boss there keeps the hole's faces at the old
-    // depth. A ray along the hole from above the rim, on either side where the bore's wall faces,
-    // meets the start face first among the bodies with the hole's faces (a split hole is in two),
-    // as far down as it did just after the hole. It starts twice the rim's radius up, above a
-    // start face curved round the hole (a hole in a cylinder).
+    // depth. A ray along the hole from above the rim, beside a point of the bore's wall or a quarter
+    // turn on, meets the start face first among the bodies with the hole's faces (a split hole is in
+    // two), as far down as it did just after the hole. It starts twice the rim's radius up, above a
+    // start face curved round the hole (a hole in a cylinder). One such place is enough, since the
+    // depth is from that face: a later hole or step may take it away on another side of the rim.
+    // Where the kernel can't place a point in the wall, any direction across the hole does.
     let rim = match form {
         Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
         Form::Simple | Form::Drilled { .. } => 0.0,
@@ -664,15 +699,20 @@ fn measure(
     let start_hit = |st: &ModelState, from: Vec3, along: Vec3| {
         first_face(st, &bore, &[], from, along).filter(|(_, name)| !start_face.is_empty() && *name == start_face).map(|(hit, _)| hit)
     };
-    let beside = made
+    let mut beside = made
         .outward
+        .or_else(|| Plane::from_normal(at, dir).map(|across| across.x))
         .into_iter()
-        .flat_map(|u| [1.0, -1.0].map(|side| at + u * (side * rim) - dir * (2.0 * rim)))
-        .find_map(|from| start_hit(&own, from, dir).map(|hit| (from, hit)));
-    let Some((from, hit)) = beside else {
+        .filter_map(|u| affine::frame_axes(dir.into(), u.into()).ok())
+        .flat_map(|[across, out]| [out, across].map(Vec3::from).into_iter().flat_map(|u| [u, -u]))
+        .map(|out| at + out * rim - dir * (2.0 * rim))
+        .filter_map(|from| start_hit(&own, from, dir).map(|hit| (from, hit)))
+        .peekable();
+    if beside.peek().is_none() {
         return Ok(Resolution::Failed { reason: "could not check the face the hole starts on: it is not just outside the hole's rim".into() });
-    };
-    let still = start_hit(after, crate::apply_point(&m, from), direction).is_some_and(|now| (now - hit).abs() <= 1e-4 * (1.0 + hit));
+    }
+    let still = beside
+        .any(|(from, hit)| start_hit(after, crate::apply_point(&m, from), direction).is_some_and(|now| (now - hit).abs() <= 1e-4 * (1.0 + hit)));
     if !still {
         return Ok(Resolution::Failed { reason: "a later feature moved or covered the face the hole starts on".into() });
     }
@@ -739,7 +779,7 @@ fn measure(
         return Ok(Resolution::Failed { reason: filled.reason().into() });
     }
     let callout = HoleCallout {
-        count: spots.len() + copies.alike,
+        count: cut_holes(&own, f.id, &holes) + copies.alike,
         unlike: copies.unlike,
         diameter,
         thread,
@@ -755,6 +795,29 @@ fn measure(
     Ok(Resolution::Resolved { callout })
 }
 
+/// How many of the feature's `holes` cut material in `own`, the model just after the feature: a
+/// hole that cut none (off the part, or where the same hole already is) left no face of its bore,
+/// counterbore or countersink.
+fn cut_holes(own: &ModelState, id: u64, holes: &[crate::eval::HoleSpot]) -> usize {
+    let start = format!("F{id}:");
+    let mut faces = BTreeSet::new();
+    for b in own.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        faces.extend(crate::naming::face_names(b).iter().filter(|n| n.starts_with(&start) && !n.contains('@')).cloned());
+    }
+    holes
+        .iter()
+        .filter(|spot| {
+            let bore = bore_prefix(id, spot.point);
+            let hole = bore.trim_end_matches("bore:");
+            // Over a hole already drilled, only the recess is new.
+            ["bore", "cbore", "csink"].iter().any(|part| {
+                let start = format!("{hole}{part}:");
+                faces.range(start.clone()..).next().is_some_and(|n| n.starts_with(&start))
+            })
+        })
+        .count()
+}
+
 /// The bore of a hole as a model has it.
 struct Bore {
     /// It keeps a floor (blind).
@@ -764,7 +827,7 @@ struct Bore {
     /// Its wall is not of the feature's diameter, or its flat floor not at the feature's depth: a
     /// later feature changed it and kept its faces' names (an offset face, a scale).
     changed: bool,
-    /// The unit direction from the axis out to a spot on its wall, across the axis.
+    /// The unit direction from the axis out to a point of its wall, across the axis.
     outward: Option<Vec3>,
 }
 
@@ -790,7 +853,7 @@ fn bore_prefix(id: u64, point: Option<&str>) -> String {
 
 /// Whether a face name, after its feature's `F<id>:`, is a bore's: `bore:…`, alone or after a point's
 /// role (`point:<id>:` or `point-digest:<hex>:`, which hold no `:` of their own).
-fn is_bore_role(role: &str) -> bool {
+pub(crate) fn is_bore_role(role: &str) -> bool {
     let role = match role.strip_prefix("point:").or_else(|| role.strip_prefix("point-digest:")) {
         Some(after) => after.split_once(':').map_or("", |(_, rest)| rest),
         None => role,
@@ -1179,7 +1242,7 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
         }
         // One pass over the body's triangles for all its faces, not one per bore face.
         let spots = crate::naming::face_spots(b);
-        for (name, spot) in names.iter().zip(spots.iter()) {
+        for (face, (name, spot)) in names.iter().zip(spots.iter()).enumerate() {
             // A copy a pattern or mirror made (`…@F<pattern>.<instance>`) is another hole, even
             // where it lies on this one's axis: it is read by `count_copies`, not as this one's floor.
             let Some(spot) = spot.filter(|_| name.starts_with(prefix) && !name.contains('@')) else { continue };
@@ -1218,9 +1281,13 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
                 floor = true;
             } else {
                 wall = true;
-                // Out from the axis towards this spot of the wall.
-                if off > r * 0.5 {
-                    outward.get_or_insert((v - dir * along) * (1.0 / off));
+                // Out from the axis towards a point of the wall itself: the spot is on a triangle of
+                // the display mesh, and lies in another direction in another mesh (#42580).
+                if outward.is_none()
+                    && let Ok(p) = b.body.point_inside_face(face)
+                {
+                    let out = p - at - dir * affine::distance_along(at.into(), dir.into(), p.into());
+                    outward = Some(out * (1.0 / out.len())).filter(|u| u.is_finite());
                 }
             }
             body.get_or_insert_with(|| b.name.clone());
@@ -1562,7 +1629,6 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             holes.entry((point.to_string(), copy.to_string())).or_default().push((i, surface, part));
         }
         let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _, _)| *i).collect();
-        let record = b.body.try_record().map_err(|e| e.to_string())?;
         for ((_, copy), faces) in holes {
             let mut cylinders: Vec<(usize, Vec3, Vec3, f64)> = faces
                 .iter()
@@ -1592,12 +1658,17 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                     }
                 }
             }
-            let extent = |faces: &[usize]| bore_copies::extent(record, faces, on.into(), dir.into());
+            // No faces have no extent. A wall whose ends the body doesn't give isn't one without ends,
+            // which would run into every hole on its line.
+            let extent = |faces: &[usize]| match faces {
+                [] => Ok(None),
+                _ => bore_copies::extent(&b.body, faces, on.into(), dir.into()).map(Some).ok_or("a face of a bore could not be read"),
+            };
             for (w, faces) in walls.iter_mut().zip(&pieces) {
-                w.span = extent(faces).map(|e| e.span);
+                w.span = extent(faces)?.map(|e| e.span);
             }
             let cones: Vec<usize> = faces.iter().filter(|(_, _, p)| *p == Part::Countersink).map(|(i, _, _)| *i).collect();
-            if let Some(e) = extent(&cones) {
+            if let Some(e) = extent(&cones)? {
                 walls.push(Wall { radius: e.reach, span: Some(e.span) });
             }
             // A floor is a flat face or a cone across the axis. One that faces up the bore, towards the
@@ -1650,7 +1721,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
                 Reach::Through => {
                     let recess: Vec<usize> = faces.iter().filter(|(_, _, p)| *p != Part::Bore).map(|(i, _, _)| *i).collect();
                     let bore: Vec<usize> = faces.iter().filter(|(_, _, p)| *p == Part::Bore).map(|(i, _, _)| *i).collect();
-                    match (extent(&recess), extent(&bore)) {
+                    match (extent(&recess)?, extent(&bore)?) {
                         (Some(r), Some(w)) => {
                             let up = if r.span[0] + r.span[1] >= w.span[0] + w.span[1] { 1.0 } else { -1.0 };
                             let deepest = if up > 0.0 { r.span[0] } else { r.span[1] };
@@ -1662,13 +1733,21 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             };
             let mut read = Vec::with_capacity(faces.len());
             for (i, surface, part) in &faces {
-                let loops = bore_copies::face_loops(record, *i, &group).ok_or("a face of a bore could not be read")?;
+                let loops = bore_copies::face_loops(&b.body, *i, &group).ok_or("a face of a bore could not be read")?;
                 read.push(HoleFace { part: *part, shape: shape_of(surface, on, dir, start), loops });
             }
             out.push(Seen { on, dir, walls, reach, faces: read, copy: !copy.is_empty() });
         }
     }
     Ok(out)
+}
+
+/// The faces that share an edge with face `face` of `body`, each once, in face order: what
+/// `solidcraft_kernel::face_neighbours` reads from solidcore's record, asked of the body's topology.
+fn faces_beside(body: &solidcraft_kernel::Body, face: usize) -> BTreeSet<usize> {
+    let topology = body.topology();
+    let edges = topology.face_edge_loops(face).unwrap_or_default().into_iter().flatten();
+    edges.flat_map(|(edge, _)| topology.edge_faces(edge as usize)).filter(|f| *f != face).collect()
 }
 
 /// The level on the axis through `on` along `dir` where the hole of the body `b` whose faces are
@@ -1689,7 +1768,7 @@ fn start_level(
 ) -> std::result::Result<f64, String> {
     let mut start_t: Option<f64> = None;
     for g in group {
-        for n in solidcraft_kernel::face_neighbours(&b.body, *g).into_iter().filter(|n| !bores.contains(n)) {
+        for n in faces_beside(&b.body, *g).into_iter().filter(|n| !bores.contains(n)) {
             let surface =
                 solidcraft_kernel::face_surface(&b.body, n).ok_or("the face a hole starts on lies on no plane, cylinder, sphere or cone")?;
             let levels = solidcraft_kernel::meeting_levels_on_axis(&surface, on, dir).ok_or("a bore's direction is degenerate")?;
@@ -2199,7 +2278,7 @@ fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::r
 /// tapped hole whose thread runs its length is one line, the thread in place of the drill.
 pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     style.validate()?;
-    let len = |mm: f64| length(mm, style);
+    let len = |mm: f64| length(mm, style).map(|shown| style.marker.written(&shown).into_owned());
     let diameter = len(c.diameter)?;
     let (count, after) = match (c.count > 1, style.count) {
         (false, _) => (String::new(), String::new()),
@@ -2213,10 +2292,10 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
         (t, _) => t,
     };
     let extent = match c.extent {
-        Extent::Through => format!(" {}", words(&style.language).through),
+        Extent::Through => format!(" {}", style.through),
         Extent::Blind { depth } => format!(" ↧ {}", len(depth)?),
     };
-    let thread = c.thread.as_ref().map(|t| designation(t, c.thread_class.as_deref(), c.hand));
+    let thread = c.thread.as_ref().map(|t| style.marker.written(&designation(t, c.thread_class.as_deref(), c.hand)).into_owned());
     let mut lines = match (thread, thread_depth) {
         (Some(t), Some(depth)) => vec![format!("{count}{t} ↧ {}", len(depth)?), format!("{DIAMETER_SIGN}{diameter}{extent}")],
         (Some(t), None) => vec![format!("{count}{t}{extent}")],
@@ -2225,7 +2304,9 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     match c.form {
         Form::Simple | Form::Drilled { .. } => {}
         Form::Counterbore { diameter, depth } => lines.push(format!("⌴ {DIAMETER_SIGN}{} ↧ {}", len(diameter)?, len(depth)?)),
-        Form::Countersink { diameter, angle } => lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, degrees(angle)?)),
+        Form::Countersink { diameter, angle } => {
+            lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, style.marker.written(&degrees(angle)?)))
+        }
     }
     if let Some(first) = lines.first_mut() {
         first.push_str(&after);
@@ -2236,10 +2317,12 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
 /// A thread's designation with its tolerance class and hand: the class after the size, then `LH`
 /// for a left-hand thread, each after a hyphen (ISO 965-1's designation of a metric thread,
 /// `M22x1-6H-LH`; ASME B1.1's of a Unified one, `1/4-20 UNC-2B-LH`). A right-hand thread has no
-/// mark of its hand.
+/// mark of its hand. A side's one tolerance with no class letter (`internal`, as the thread
+/// service names a G or Rp hole's: [`crate::ScrewThread::unlettered_class`]) is not written: ISO
+/// 228-1 and ISO 7-1 designate such a thread by its size alone (`G 1/4`).
 fn designation(thread: &str, class: Option<&str>, hand: Option<ThreadHand>) -> String {
     let mut out = thread.to_string();
-    if let Some(class) = class {
+    if let Some(class) = class.filter(|class| !crate::thread_forms::unlettered(class)) {
         out.push('-');
         out.push_str(class);
     }
@@ -2291,27 +2374,21 @@ fn degrees(radians: f64) -> Result<String> {
     Ok(text.trim_end_matches('.').to_string())
 }
 
-/// The words of a callout in one content language.
-struct Words {
-    through: &'static str,
-}
-
-/// The words in `language` (its primary subtag); English for a language without its own yet.
-fn words(language: &str) -> Words {
-    let primary = language.split('-').next().unwrap_or_default().to_ascii_lowercase();
-    match primary.as_str() {
-        "de" => Words { through: "DURCH" },
-        _ => Words { through: "THRU" },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
 
     fn style(units: &str, decimals: u8, language: &str) -> TextStyle {
-        TextStyle { units: units.into(), decimals, language: language.into(), count: CountPlace::Before }
+        let through = if language.starts_with("de") { "DURCH" } else { "THRU" };
+        TextStyle {
+            units: units.into(),
+            decimals,
+            language: language.into(),
+            count: CountPlace::Before,
+            marker: DecimalMarker::Point,
+            through: through.into(),
+        }
     }
 
     fn callout(count: usize, extent: Extent, form: Form) -> HoleCallout {
@@ -2394,6 +2471,25 @@ mod tests {
         assert_eq!(designation("M8", None, Some(ThreadHand::Right)), "M8");
     }
 
+    /// A G or Rp tapped hole's one tolerance, which ISO 228-1 and ISO 7-1 give no class letter and
+    /// the thread service names `internal`, is not written after the size: the standards designate
+    /// such an internal thread by its size alone (`G 1/4`), then `-LH` for a left-hand one as any
+    /// thread here. A lettered class is written as before (`G 1/4` takes none, so 6H and A stand
+    /// for any lettered class).
+    #[test]
+    fn a_class_with_no_letter_is_not_written_after_the_size() {
+        let mut c = callout(1, Extent::Blind { depth: 15.0 }, Form::Simple);
+        c.thread = Some("G 1/4".into());
+        c.thread_class = Some("internal".into());
+        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["G 1/4 ↧ 15.00"]);
+        c.hand = Some(ThreadHand::Left);
+        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["G 1/4-LH ↧ 15.00"]);
+        assert_eq!(designation("Rp 1/4", Some("internal"), Some(ThreadHand::Right)), "Rp 1/4");
+        assert_eq!(designation("1/2-14 NPSL", Some("external"), None), "1/2-14 NPSL");
+        assert_eq!(designation("M8", Some("6H"), None), "M8-6H");
+        assert_eq!(designation("G 1/4", Some("A"), None), "G 1/4-A");
+    }
+
     /// BTUSALLC/solidcraft issue 20: the thread's designation is the catalogue's, however typed.
     #[test]
     fn a_metric_thread_is_shown_by_its_standard_designation() {
@@ -2431,13 +2527,36 @@ mod tests {
         assert_eq!(dimension, "⌀6.60");
     }
 
+    /// A through hole ends with the style's word, which the engine reads in the drawing's language
+    /// (#22084); one that is empty, too long or has a control character is refused.
     #[test]
-    fn words_follow_the_content_language() {
+    fn a_through_hole_ends_with_the_styles_word() {
         let through = callout(6, Extent::Through, Form::Simple);
-        assert_eq!(text(&through, &style("mm", 1, "de-DE")).unwrap(), ["6× ⌀6.6 DURCH"]);
-        assert_eq!(text(&through, &style("mm", 1, "en-GB")).unwrap(), ["6× ⌀6.6 THRU"]);
-        // A language without its own words yet is written in English.
-        assert_eq!(text(&through, &style("mm", 1, "ja")).unwrap(), ["6× ⌀6.6 THRU"]);
+        let word = |w: &str| TextStyle { through: w.into(), ..style("mm", 1, "fr") };
+        assert_eq!(text(&through, &word("DÉBOUCHANT")).unwrap(), ["6× ⌀6.6 DÉBOUCHANT"]);
+        assert_eq!(text(&through, &word("貫通")).unwrap(), ["6× ⌀6.6 貫通"]);
+        // A word's own point is a letter's, not a decimal mark: a comma drawing keeps it.
+        let abbreviated = TextStyle { marker: DecimalMarker::Comma, ..word("СКВОЗН.") };
+        assert_eq!(text(&through, &abbreviated).unwrap(), ["6× ⌀6,6 СКВОЗН."]);
+        for bad in ["", "  ", "A\nB", "W".repeat(MAX_WORD_BYTES + 1).as_str()] {
+            assert!(text(&through, &word(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// With the drawing's decimal comma every number of a callout writes a comma, its sizes and
+    /// depths, a thread's pitch and a countersink's angle, as the dimensions beside it (#22084).
+    #[test]
+    fn a_comma_drawings_callout_writes_its_numbers_with_a_comma() {
+        let comma = |units: &str, decimals: u8| TextStyle { marker: DecimalMarker::Comma, ..style(units, decimals, "de") };
+        let mut c = callout(2, Extent::Blind { depth: 15.0 }, Form::Counterbore { diameter: 11.0, depth: 6.8 });
+        c.thread = Some("M6x0.75".into());
+        c.thread_depth = Some(10.0);
+        assert_eq!(text(&c, &comma("mm", 2)).unwrap(), ["2× M6x0,75 ↧ 10,00", "⌀6,60 ↧ 15,00", "⌴ ⌀11,00 ↧ 6,80"]);
+        let cs = callout(1, Extent::Through, Form::Countersink { diameter: 12.0, angle: 82.5_f64.to_radians() });
+        assert_eq!(text(&cs, &comma("mm", 1)).unwrap(), ["⌀6,6 DURCH", "⌵ ⌀12,0 × 82,5°"]);
+        assert_eq!(text(&cs, &comma("in", 0)).unwrap(), ["⌀0,2598 DURCH", "⌵ ⌀0,4724 × 82,5°"]);
+        // The point drawing is as before.
+        assert_eq!(text(&cs, &style("mm", 1, "en")).unwrap(), ["⌀6.6 THRU", "⌵ ⌀12.0 × 82.5°"]);
     }
 
     #[test]
@@ -2551,6 +2670,183 @@ mod tests {
                 HoleFace { part: Part::Counterbore, shape: Some(Shape::Cylinder { radius: cbore_r }), loops: vec![[1, 1, 1]] },
             ],
             copy,
+        }
+    }
+
+    /// What the callout reads of a hole's wall and of how its faces are bounded.
+    #[cfg(feature = "solidcore")]
+    struct Expected {
+        /// Each wall's radius and height.
+        walls: Vec<(f64, f64)>,
+        /// The blind hole's depth.
+        depth: Option<f64>,
+        /// Each face's part and boundaries, and the same of the mirrored copy when it differs.
+        faces: Vec<(Part, Vec<[usize; 3]>)>,
+        copy: Option<Vec<(Part, Vec<[usize; 3]>)>>,
+    }
+
+    /// A plate 120 by 40 by 10 (X from -60 to 60) with a hole of 6 drilled down from its top at
+    /// x = 20, y = 20, `fields` added to the feature, its mirrored copy at x = -20 and then a box cut
+    /// out (its corner and size). The state, and the hole's feature.
+    #[cfg(feature = "solidcore")]
+    fn drilled_plate(fields: &str, cut: Option<(Vec3, [&str; 3])>) -> (ModelState, u64) {
+        let block = |corner: Vec3, [length, width, height]: [&str; 3], operation| FeatureKind::Box {
+            corner: crate::point_expr(corner),
+            length: length.into(),
+            width: width.into(),
+            height: height.into(),
+            operation,
+            centred: false,
+            turn: None,
+        };
+        let mut doc = Document::new("drilled plate");
+        let plate = block(Vec3::new(-60.0, 0.0, 0.0), ["120", "40", "10"], crate::Operation::NewBody);
+        doc.add_feature(plate, Some("Plate")).unwrap();
+        let hole = format!(r#"{{"type": "hole", "position": [20, 20, 10], "direction": [0, 0, -1], "diameter": "6"{fields}}}"#);
+        let hole = doc.add_feature(serde_json::from_str(&hole).unwrap(), Some("Hole")).unwrap();
+        let mirror = format!(r#"{{"type": "mirror", "features": [{hole}], "plane": {{"type": "origin", "name": "YZ"}}}}"#);
+        doc.add_feature(serde_json::from_str(&mirror).unwrap(), Some("Copy")).unwrap();
+        if let Some((corner, size)) = cut {
+            doc.add_feature(block(corner, size, crate::Operation::Cut), Some("Cut")).unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        for f in &doc.features {
+            assert_eq!(model.result(f.id).and_then(|r| r.error.clone()), None, "{}", f.name);
+        }
+        ((*model.state()).clone(), hole)
+    }
+
+    /// Everything `seen` holds, each number to its last bit.
+    #[cfg(feature = "solidcore")]
+    fn written(seen: &[Seen]) -> Vec<String> {
+        let one = |s: &Seen| {
+            let walls: Vec<_> = s.walls.iter().map(|w| (w.radius, w.span)).collect();
+            let reach = match &s.reach {
+                Reach::Through => "through".to_string(),
+                Reach::Blind(b) => format!("{:?} {:?}", b.floor, b.start),
+                Reach::Unread(why) => why.clone(),
+            };
+            let faces: Vec<_> = s.faces.iter().map(|f| (f.part, f.shape, &f.loops)).collect();
+            format!("{:?} {:?} {walls:?} {reach} {faces:?} {}", s.on, s.dir, s.copy)
+        };
+        seen.iter().map(one).collect()
+    }
+
+    /// The walls, the depth and the boundaries of a hole's faces are the ones worked out by hand, for
+    /// a plain, stepped, countersunk, blind and pointed hole, one whose wall a slit parts and a copy a
+    /// later cut notches. The same body in a kernel that gives no record reads the same to the last
+    /// bit, and nobody asks for its record (#42580).
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn the_holes_of_a_body_whose_kernel_gives_no_record_are_read() {
+        use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
+        use Part::{Bore, Counterbore, Countersink};
+        // A boundary is `[runs against the hole's own faces, runs against others, closed by a seam]`.
+        // `mouth` ends a wall on the plate, `step` on the hole's next face.
+        let (mouth, step) = ([0, 1, 1], [1, 0, 1]);
+        let through = || vec![(Bore, vec![mouth, mouth])];
+        let cases = [
+            ("through", "", None, Expected { walls: vec![(3.0, 10.0)], depth: None, faces: through(), copy: None }),
+            (
+                "counterbored",
+                r#", "hole": {"type": "counterbore", "cb_diameter": "11", "cb_depth": "4"}"#,
+                None,
+                Expected {
+                    walls: vec![(3.0, 6.0), (5.5, 4.0)],
+                    depth: None,
+                    faces: vec![(Bore, vec![mouth, step]), (Counterbore, vec![mouth, step]), (Counterbore, vec![[1, 0, 0]; 2])],
+                    copy: None,
+                },
+            ),
+            // At 90 degrees the cone goes from 6 to 3 across in as much depth.
+            (
+                "countersunk",
+                r#", "hole": {"type": "countersink", "cs_diameter": "12", "cs_angle": "90"}"#,
+                None,
+                Expected {
+                    walls: vec![(3.0, 7.0), (6.0, 3.0)],
+                    depth: None,
+                    faces: vec![(Bore, vec![mouth, step]), (Countersink, vec![mouth, step])],
+                    copy: None,
+                },
+            ),
+            (
+                "blind",
+                r#", "depth": "6""#,
+                None,
+                Expected { walls: vec![(3.0, 6.0)], depth: Some(6.0), faces: vec![(Bore, vec![mouth, step]), (Bore, vec![[1, 0, 0]])], copy: None },
+            ),
+            // The depth is to the shoulder; the point's one boundary meets the wall, closed by its seam.
+            (
+                "pointed",
+                r#", "depth": "6", "hole": {"type": "drilled", "tip_angle": "118"}"#,
+                None,
+                Expected { walls: vec![(3.0, 6.0)], depth: Some(6.0), faces: vec![(Bore, vec![mouth, step]), (Bore, vec![step])], copy: None },
+            ),
+            // A slit from z = 4 to 6 parts the wall in two, each ending on the plate at both ends.
+            (
+                "parted",
+                "",
+                Some((Vec3::new(10.0, -1.0, 4.0), ["20", "42", "2"])),
+                Expected {
+                    walls: vec![(3.0, 10.0)],
+                    depth: None,
+                    faces: vec![(Bore, vec![mouth, mouth]), (Bore, vec![mouth, mouth])],
+                    copy: Some(through()),
+                },
+            ),
+            // The notch takes the half of the copy's mouth past y = 20 down to z = 8: the mouth meets the
+            // top, the notch's floor, and between them its side at either end.
+            (
+                "notched copy",
+                "",
+                Some((Vec3::new(-30.0, 20.0, 8.0), ["20", "10", "3"])),
+                Expected { walls: vec![(3.0, 10.0)], depth: None, faces: through(), copy: Some(vec![(Bore, vec![mouth, [0, 4, 1]])]) },
+            ),
+        ];
+        for (what, fields, cut, want) in cases {
+            let (state, hole) = drilled_plate(fields, cut);
+            let seen = seen_holes(&state, hole).unwrap();
+            assert_eq!(seen.iter().filter(|s| s.copy).count(), 1, "{what}");
+            assert_eq!(seen.len(), 2, "{what}");
+            for s in &seen {
+                let walls: Vec<_> = s.walls.iter().map(|w| (w.radius, w.span.map(|[lo, hi]| hi - lo).unwrap())).collect();
+                assert_eq!(walls.len(), want.walls.len(), "{what}: {walls:?}");
+                let near = |(a, b): (&(f64, f64), &(f64, f64))| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+                assert!(walls.iter().zip(&want.walls).all(near), "{what}: {walls:?}");
+                match (&s.reach, want.depth) {
+                    (Reach::Through, None) => {}
+                    (Reach::Blind(b), Some(depth)) => assert!(((b.start - b.floor).len() - depth).abs() < 1e-9, "{what}"),
+                    _ => panic!("{what}: its depth is not {:?}", want.depth),
+                }
+                let mut faces: Vec<_> = s.faces.iter().map(|f| (f.part, f.loops.clone())).collect();
+                let mut wanted = want.copy.clone().filter(|_| s.copy).unwrap_or_else(|| want.faces.clone());
+                for list in [&mut faces, &mut wanted] {
+                    list.sort_by_key(|(part, loops)| (format!("{part:?}"), loops.clone()));
+                }
+                assert_eq!(faces, wanted, "{what}, copy: {}", s.copy);
+            }
+            let copies = count_copies_in_seen(&seen, Vec3::new(20.0, 20.0, 10.0), -Vec3::Z, 3.0).unwrap();
+            let alike = usize::from(want.copy.is_none());
+            assert_eq!(copies, Copies { alike, unlike: 1 - alike }, "{what}");
+
+            // The names stay the ones worked out for the solidcore body: this is about what is read of
+            // the faces they name.
+            let held_giving = |gives: Gives| {
+                let mut held = state.clone();
+                held.bodies.iter_mut().for_each(|b| b.body = hold_giving(&b.body, gives));
+                held
+            };
+            let held = held_giving(Gives { record: false, ..Gives::ALL });
+            let read = seen_holes(&held, hole).unwrap_or_else(|e| panic!("{what}, held: {e}"));
+            assert_eq!(written(&read), written(&seen), "{what}");
+            for b in &held.bodies {
+                assert_eq!(b.body.held_record_reads(), Some((false, 0)), "{what}: {:?}", solidcraft_kernel::record_reads().sites);
+            }
+            // Without the ends of its walls, whether two holes meet isn't known.
+            let refused = seen_holes(&held_giving(Gives { record: false, vertices: false, ..Gives::ALL }), hole).err();
+            assert_eq!(refused.as_deref(), Some("a face of a bore could not be read"), "{what}");
         }
     }
 

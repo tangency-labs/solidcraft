@@ -3,11 +3,11 @@
 //! holds the body first, after solidcore's checks of the inputs (`solidcraft_kernel_solidcore::checks`),
 //! and has the adapter adopt what it made; else it runs the kernel [`which`] names.
 //!
-//! G2 rounds: [`fillet_g2`], [`fillet_g2_corners`], [`fillet_g2_with_g2_corners`]. Other
+//! G2 rounds: [`fillet_g2`], [`fillet_g2_corners`], [`fillet_g2_with_g2_corners_removing`]. Other
 //! sections: [`fillet_two_distances`], [`fillet_chord`]. Varying radii: [`fillet_variable`],
 //! [`fillet_variable_points`], [`fillet_variable_spline`], [`fillet_variable_spline_chain`],
-//! [`fillet_tapered`]. A radius per edge: [`fillet_radii`]. Corners cut off:
-//! [`chamfer_vertices`].
+//! [`fillet_variable_spline_chains`], [`fillet_tapered`]. A radius per edge: [`fillet_radii`].
+//! Corners cut off: [`chamfer_vertices`].
 
 use std::sync::Arc;
 
@@ -72,28 +72,41 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (a radius not finite and positive, a corner it cannot patch).
 pub fn fillet_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+    fillet_g2_corners_removing(body, edges, radius, setbacks).map(|(b, _)| b)
+}
+
+/// [`fillet_g2_corners`], with the picks whose edges a larger, overflowing round removed whole.
+///
+/// # Errors
+/// As [`fillet_g2_corners`].
+pub fn fillet_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<(Body, Vec<Vec3>)> {
     g2_corners(body, edges, radius, setbacks, false)
 }
 
 /// [`fillet_g2`] (curvature-continuous sections) whose corners where three or more rounded edges
-/// meet are G2 patches, as [`fillet_g2_corners`] builds them ([`adapter::fillet_g2_with_g2_corners`]).
+/// meet are G2, set back as [`fillet_g2_corners`] sets them back: solidcore's setback corner, or
+/// where it builds none the patch [`fillet_g2_corners`] fits. Also the picks whose edges a larger,
+/// overflowing round removed whole ([`adapter::fillet_g2_with_g2_corners_removing`]).
 ///
 /// # Errors
 /// As [`fillet_g2_corners`].
-pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
+pub fn fillet_g2_with_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<(Body, Vec<Vec3>)> {
     g2_corners(body, edges, radius, setbacks, true)
 }
 
-/// [`fillet_g2_corners`] (circular sections) or [`fillet_g2_with_g2_corners`] (`curvature`).
-fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<Body> {
+/// [`fillet_g2_corners_removing`] (circular sections) or
+/// [`fillet_g2_with_g2_corners_removing`] (`curvature`).
+fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<(Body, Vec<Vec3>)> {
     let op = OpKind::Fillet;
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_g2_corners(h, edges, radius, setbacks, curvature);
-    if let Some(made) = held_body(body, op, || checks::fillet_g2_corners(radius), ask) {
+    if let Some(made) = held_checked(body, op, || checks::fillet_g2_corners(radius), ask) {
         return made;
     }
     match (which(op), curvature) {
-        (Which::Solidcore, false) => crate::held_kernel::reran(op.name(), || adapter::fillet_g2_corners(body, edges, radius, setbacks)),
-        (Which::Solidcore, true) => crate::held_kernel::reran(op.name(), || adapter::fillet_g2_with_g2_corners(body, edges, radius, setbacks)),
+        (Which::Solidcore, false) => crate::held_kernel::reran(op.name(), || adapter::fillet_g2_corners_removing(body, edges, radius, setbacks)),
+        (Which::Solidcore, true) => {
+            crate::held_kernel::reran(op.name(), || adapter::fillet_g2_with_g2_corners_removing(body, edges, radius, setbacks))
+        }
     }
 }
 
@@ -118,12 +131,20 @@ pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], fl
 /// # Errors
 /// The kernel's refusal (a chord or picks out of range, a round too large).
 pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
+    fillet_chord_removing(body, edges, chord).map(|(b, _)| b)
+}
+
+/// [`fillet_chord`], with the picks whose edges a larger, overflowing round removed whole.
+///
+/// # Errors
+/// As [`fillet_chord`].
+pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<(Body, Vec<Vec3>)> {
     let op = OpKind::Fillet;
-    if let Some(made) = held_body(body, op, || checks::fillet_chord(edges, chord), |k, h| k.fillet_chord(h, edges, chord)) {
+    if let Some(made) = held_checked(body, op, || checks::fillet_chord(edges, chord), |k, h| k.fillet_chord(h, edges, chord)) {
         return made;
     }
     match which(op) {
-        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_chord(body, edges, chord)),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_chord_removing(body, edges, chord)),
     }
 }
 
@@ -173,6 +194,41 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     }
     match which(op) {
         Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline_chain(body, edges, start, spline)),
+    }
+}
+
+/// Fillet several chains of edges in one blend, each of `chains` with the radius `spline` along the
+/// whole of it from its end nearest `start`: chains that meet at a corner have their rounds joined
+/// there, which one blend after another cannot always do.
+///
+/// # Errors
+/// As [`fillet_variable_spline_chain`], for any of the chains, and an edge in two of them.
+pub fn fillet_variable_spline_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    let op = OpKind::Fillet;
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_chains(h, chains, start, spline);
+    if let Some(made) = held_body(body, op, || checks::fillet_variable_chains(chains, start, spline), ask) {
+        return made;
+    }
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline_chains(body, chains, start, spline)),
+    }
+}
+
+/// Round the seam at `edges` (a chain of edges between the same two faces) of a body sewn from two
+/// with the rolling ball whose contact with one of the faces follows the hold line `hold`, a
+/// polyline on or near that face from one end of the seam to the other: the face sewn from body
+/// `first` of the two (where the stitch's history does not say which, the face nearest `at`). The
+/// radius varies along the seam so that the round meets that face along the line
+/// ([`adapter::fillet_hold_line`]). Always solidcore's: a registered kernel is not asked, as its
+/// interface has no round along a line.
+///
+/// # Errors
+/// A hold line no round follows (it touches the other face, turns back along the seam, stops
+/// short of an end or bends too often), refused with why; those of
+/// [`fillet_variable_spline_chain`].
+pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
+    match which(OpKind::Fillet) {
+        Which::Solidcore => adapter::fillet_hold_line(body, edges, hold, first, at),
     }
 }
 
@@ -267,12 +323,15 @@ mod tests {
         let start = Vec3::new(0.0, 0.0, 0.0);
         let want_variable = fillet_variable_spline(&solid, edge[0], start, &law).unwrap();
         let want_chain = fillet_variable_spline_chain(&solid, &edge, start, &law).unwrap();
+        let chains = [edge.to_vec()];
+        let want_chains = fillet_variable_spline_chains(&solid, &chains, start, &law).unwrap();
         let want_tapered = fillet_tapered(&solid, &edge, 2.0).unwrap();
         let want_chord = fillet_chord(&solid, &edge, 3.0).unwrap();
-        let (variable, chain, tapered, chord) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
+        let (variable, chain, chains, tapered, chord) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
             (
                 fillet_variable_spline(&held, edge[0], start, &law).unwrap(),
                 fillet_variable_spline_chain(&held, &edge, start, &law).unwrap(),
+                fillet_variable_spline_chains(&held, &chains, start, &law).unwrap(),
                 fillet_tapered(&held, &edge, 2.0).unwrap(),
                 fillet_chord(&held, &edge, 3.0).unwrap(),
             )
@@ -299,6 +358,7 @@ mod tests {
         for (what, got, want) in [
             ("fillet_variable", &variable, &want_variable),
             ("fillet_variable_chain", &chain, &want_chain),
+            ("fillet_variable_chains", &chains, &want_chains),
             ("fillet_tapered", &tapered.0, &want_tapered.0),
             ("fillet_chord", &chord, &want_chord),
             ("fillet_g2", &g2, &want_g2),

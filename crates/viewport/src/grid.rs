@@ -146,9 +146,71 @@ pub fn grid_ext(half_height: f64, major: f64, slant: f64) -> f64 {
     (ext / slant.abs().max(0.25) / major).ceil() * major
 }
 
+/// The stretch `(from, to)` of the straight line `at + s * along` a picture can show. A piece of the
+/// line that ends before `from` or begins after `to` lies wholly beyond one edge of the picture, so
+/// leaving it out changes no pixel. Both are in clip space, before the division by `w`, where the
+/// line is straight also behind the eye: a piece that passes there is judged like any other.
+/// `margin` is how far a line reaches past its own middle, as a share of the picture's half width
+/// and half height. Where the line only passes a corner of the picture, `from` is after `to`, and a
+/// piece that spans both stays, as does any piece of a line that is not finite.
+pub fn stretch_in_picture(at: [f64; 4], along: [f64; 4], margin: [f64; 2]) -> (f64, f64) {
+    let (mut from, mut to) = (f64::NEG_INFINITY, f64::INFINITY);
+    for axis in 0..2 {
+        for side in [-1.0, 1.0] {
+            // How far inside this edge the line is at 0, and how that grows along it.
+            let inside = |p: [f64; 4]| p[3] * (1.0 + margin[axis]) - side * p[axis];
+            let (start, slope) = (inside(at), inside(along));
+            if slope > 0.0 {
+                from = from.max(-start / slope);
+            } else if slope < 0.0 {
+                to = to.min(-start / slope);
+            } else if start < 0.0 {
+                // All of it is beyond this edge, which it runs along.
+                from = f64::INFINITY;
+            }
+        }
+    }
+    (from, to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether the piece between two points of a line is left out.
+    fn left_out(a: [f64; 4], b: [f64; 4], margin: [f64; 2]) -> bool {
+        let (from, to) = stretch_in_picture(a, std::array::from_fn(|i| b[i] - a[i]), margin);
+        1.0 < from || 0.0 > to
+    }
+
+    /// A piece goes only when both its ends are past the same edge, by more than the margin.
+    #[test]
+    fn only_a_piece_past_one_edge_is_beyond_the_picture() {
+        let at = |x: f64, y: f64| [x, y, 0.0, 1.0];
+        let m = [0.01, 0.02];
+        assert!(left_out(at(1.02, -5.0), at(1.5, 5.0), m), "right of the picture");
+        assert!(left_out(at(1.02, -5.0), at(1.02, 5.0), m), "right of it, along its edge");
+        assert!(left_out(at(-1.02, 0.0), at(-9.0, 0.0), m), "left of it");
+        assert!(left_out(at(0.0, 1.03), at(0.5, 2.0), m), "above it");
+        assert!(left_out(at(0.0, -1.03), at(0.5, -2.0), m), "below it");
+        assert!(!left_out(at(1.005, 0.0), at(1.5, 0.0), m), "a line's width still reaches in");
+        assert!(!left_out(at(1.005, -5.0), at(1.005, 5.0), m), "also along the edge");
+        assert!(!left_out(at(-2.0, 0.0), at(2.0, 0.0), m), "across the picture");
+        assert!(!left_out(at(-2.0, 0.0), at(0.0, 2.0), m), "past a corner: in doubt it stays");
+        assert!(!left_out(at(f64::NAN, 0.0), at(2.0, 0.0), m), "in doubt it stays");
+    }
+
+    /// A piece that passes behind the eye is judged before the division: the part in front of the
+    /// eye counts, not where the division would throw the end behind it.
+    #[test]
+    fn a_piece_that_passes_behind_the_eye_is_kept() {
+        // From the middle of the picture to a point behind the eye, whose divided place (3, 0) is
+        // right of the picture; and one whose both ends divide to the right of it.
+        assert!(!left_out([0.0, 0.0, 0.0, 1.0], [-3.0, 0.0, 0.0, -1.0], [0.0; 2]));
+        assert!(!left_out([2.0, 0.0, 0.0, 1.0], [-2.0, 0.0, 0.0, -1.0], [0.0; 2]), "it crosses the picture in front of the eye");
+        // Wholly to the right on both sides of the eye.
+        assert!(left_out([2.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, -1.0], [0.0; 2]));
+    }
 
     /// Level 0 is the anchor; negative levels subdivide, positive levels multiply by `N`.
     #[test]

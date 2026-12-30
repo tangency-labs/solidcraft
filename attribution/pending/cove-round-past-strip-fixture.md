@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/cove-round-past-strip-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a leaning front, a narrow cove, a round on its side edge and a hole, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

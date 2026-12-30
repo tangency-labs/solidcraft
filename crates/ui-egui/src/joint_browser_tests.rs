@@ -3,12 +3,14 @@
 //! drawing: the joint still constrains and drives. A hidden joint picked in the browser draws
 //! highlighted until the pick goes away.
 
+use cad_values::{Vec2, Vec3};
 use egui::pos2;
 use serde_json::json;
 
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
 use solidcraft_engine::kernel::Body;
@@ -21,7 +23,7 @@ fn joint_shapes(h: &Harness) -> Vec<egui::Shape> {
     let proj = crate::viewport::Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect, bounds: None };
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         let painter = ui.painter().clone();
-        crate::dialogs_assembly::joint_glyphs(&h.app, &painter, &proj);
+        crate::dialogs_assembly::joint_glyphs(&h.app, &painter, &proj, &crate::dialogs_assembly::world_frames(&h.app.session));
     });
     out.textures_delta.clear();
     out.shapes.into_iter().map(|clipped| clipped.shape).collect()
@@ -360,6 +362,49 @@ fn eyes_hide_and_show_joints_and_the_folder_keeps_their_state() {
     // Hiding every joint leaves the folder shown.
     click(&mut h, "eye:Glue");
     assert!(!h.app.session.folder_hidden("c0/joints"));
+}
+
+/// The Cable routes folder: a row per saved route with an eye that hides its centreline, and
+/// the folder's own eye that hides them all and keeps each route's.
+#[test]
+fn eyes_hide_and_show_cable_routes_and_the_folder_keeps_their_state() {
+    let mut h = harness();
+    for (name, x) in [("Lead", 10), ("Spare", 20)] {
+        h.app
+            .run(
+                "route.create",
+                json!({"name": name, "anchors": [{"occurrence": "A:1", "point": [x, 10, 10]}, {"occurrence": "B:1", "point": [x + 30, 10, 10]}]}),
+            )
+            .unwrap();
+    }
+    h.frames(3);
+    let shown = |h: &Harness| h.app.session.shown_routes().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(shown(&h), ["Lead", "Spare"], "every route draws by default");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"], "a hidden route isn't drawn");
+    assert!(crate::scenario::handle_at("row:Lead").is_some(), "a hidden route stays listed");
+    click(&mut h, "eye:Cable routes");
+    assert!(shown(&h).is_empty());
+    assert!(h.app.session.folder_hidden("c0/routes"));
+    click(&mut h, "eye:Cable routes");
+    assert_eq!(shown(&h), ["Spare"], "the folder shown again, Lead stays hidden");
+    // With only a route hidden the view's menu offers Show All, and a swap turns the routes round.
+    let show_all = |h: &Harness| {
+        let menu = context_menu::items(&h.app, &Target::Viewport);
+        menu.into_iter().find(|i| i.id == "ui.showAll").expect("Show All").enabled
+    };
+    assert!(show_all(&h), "Show All brings back a hidden route");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead"], "the hidden route shows and the shown one is hidden");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Spare"], "swapped back");
+    h.app.run("browser.show_all", json!({})).unwrap();
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+    assert!(!show_all(&h), "nothing is hidden any more");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"]);
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
 }
 
 /// #31863: dimming alone cannot distinguish a suppressed joint when every row is dim.
@@ -727,6 +772,94 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     assert_eq!((order[slide - 1].as_str(), order[slide + 1].as_str()), ("Joints", "Origin"), "{order:?}");
 }
 
+/// #38107: a subassembly's Joints row has an eye, as the design's has: it hides the joints the
+/// subassembly owns and no other, keeps each joint's own eye, and is one undo step. The design's
+/// Joints folder still hides them all, and says so at the subassembly's eye.
+#[test]
+fn a_subassemblys_joints_row_has_an_eye_for_its_own_joints() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    let part = |run: &mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value, inside: serde_json::Value, name: &str, x: i32| {
+        run("component.activate", json!({"component": inside}));
+        run("component.create", json!({"name": name}));
+        run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]}));
+        run("component.activate", json!({"component": "root"}));
+    };
+    let s = run("component.create", json!({"name": "S"}));
+    let (component, placed) = (s["component"].as_u64().unwrap(), s["occurrence"].as_u64().unwrap());
+    for (name, x) in [("P", 0), ("Q", 30), ("R", 60)] {
+        part(&mut run, json!(component), name, x);
+    }
+    part(&mut run, json!("root"), "Base", 90);
+    for (name, a, at, b, to) in [
+        ("Slide", "P:1", [10, 10, 10], "Q:1", [40, 10, 0]),
+        ("Pin", "P:1", [10, 0, 5], "R:1", [70, 0, 5]),
+        ("Bolt", "Base:1", [100, 20, 5], "P:1", [10, 20, 5]),
+    ] {
+        run("joint.create", json!({"type": "rigid", "name": name, "a": {"occurrence": a, "face": at}, "b": {"occurrence": b, "face": to}}));
+    }
+    let [slide, pin, bolt] = ["Slide", "Pin", "Bolt"].map(|n| id(&h, n));
+    let folder = format!("o:{placed}/joints");
+    // The same row, reached as a user does: S open, its Joints row the lower of the two.
+    crate::browser::reveal_joint(&mut h.app, slide);
+    h.frames(3);
+    let eye = |h: &Harness| {
+        let rows: Vec<_> = crate::browser::drawn_rows().into_iter().filter(|r| r.0 == "Joints").map(|r| r.1.center().y).collect();
+        assert_eq!(rows.len(), 2, "the design's Joints row and S's");
+        let at = crate::scenario::handle_at("eye:Joints").expect("the lower row has an eye");
+        assert_eq!(at.y, rows[1], "the eye is S's");
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 3);
+        at
+    };
+    let shown = |h: &Harness| drawn(h).into_iter().map(|(j, _)| j).collect::<Vec<_>>();
+    assert_eq!(shown(&h), [slide, pin, bolt]);
+
+    click(&mut h, "eye:Pin");
+    let steps = h.app.session.undo.len();
+    let at = eye(&h);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.folder_hidden(&folder));
+    assert_eq!(shown(&h), [bolt], "S's joints are hidden, the design's stays");
+    assert!([slide, pin, bolt].iter().all(|j| h.app.session.joint_drawn(*j) == (*j == bolt)), "the engine says the same");
+    assert!(h.app.session.joint_visible(slide) && !h.app.session.joint_visible(pin), "each joint keeps its own eye");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [slide, bolt]);
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [bolt]);
+    let at = eye(&h);
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert_eq!(shown(&h), [slide, bolt], "shown again, with Pin still off");
+
+    // A named origin on S goes with S's folder, and its row, in the design's folder, says so.
+    h.app.run("component.activate", json!({"component": component})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 40, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("joint.origin", json!({"occurrence": "S:1", "face": [10, 50, 10], "name": "Tip"})).unwrap();
+    assert_eq!(h.app.session.doc.assembly.origins[0].origin.occurrence, placed, "on S itself");
+    h.frames(3);
+    let tip = |h: &Harness| (crate::dialogs_assembly::origin_drawn(&h.app.session, "Tip"), h.app.session.joint_origin_folders_shown("Tip"));
+    assert_eq!(tip(&h), (true, true));
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": false})).unwrap();
+    assert_eq!(tip(&h), (false, false));
+    assert!(h.app.session.joint_origin_visible("Tip"), "its own eye stays on");
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": true})).unwrap();
+
+    // The design's folder hides S's joints too, whatever S's eye says, and showing every joint
+    // brings S's folder back.
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/joints"], "visible": false})).unwrap();
+    assert!(shown(&h).is_empty() && !h.app.session.folder_hidden(&folder));
+    h.app.run("browser.visibility", json!({"tree_folders": [folder], "visible": false})).unwrap();
+    h.app.run("browser.visibility", json!({"folder": "joints", "visible": true})).unwrap();
+    assert_eq!(shown(&h), [slide, pin, bolt]);
+}
+
 /// An assembly in an assembly: each placement lists only the joints of the assembly it is placed
 /// in, one level up. XY, between X and Y inside A2 (inside A1), is A2's: X and Y list it. Bolt,
 /// from the design's C to X, is the design's: it attaches A1, and neither A2 nor X lists it.
@@ -770,22 +903,69 @@ fn a_nested_subassembly_lists_joints_one_level_deep() {
     let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0));
 
-    // Editing A2 in place, or a part inside it, the top Joints row lists A2's joints instead.
+    // Editing A2 in place, or a part inside it, the top Joints row still lists the design's joints
+    // and none of A2's (#42091). A2's own row lists XY: it opens, and so do the rows down to it.
+    let keys = [format!("o:{a1}"), format!("o:{a1}/{a2}")];
     for (component, path) in [("A2", vec![a1, a2]), ("X", vec![a1, a2, x])] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in &keys {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (0, 0), "A1 is closed");
         h.app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path})).unwrap();
         h.frames(3);
-        assert_eq!((rows("Hinge"), rows("XY")), (0, 1), "editing {component} in place");
+        assert_eq!((rows("Hinge"), rows("Bolt"), rows("XY")), (1, 1, 1), "editing {component} in place");
+        let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
+        let at = |label: &str| order.iter().position(|l| l == label).unwrap_or_else(|| panic!("{label} in {order:?}"));
+        assert!(at("Hinge") < at("A2:1") && at("A2:1") < at("XY") && order[at("XY") - 1] == "Joints", "XY under A2 only: {order:?}");
+        // Closed by hand it stays closed while A2 is edited.
+        let own = format!("{}/own-joints", keys[1]);
+        crate::browser::toggle(&mut h.app, &own, true);
+        h.frames(3);
+        assert_eq!(rows("XY"), 0, "closed by hand");
+        crate::browser::toggle(&mut h.app, &own, true);
+        h.frames(3);
+        assert_eq!(rows("XY"), 1, "and opened again");
+        h.app.tree.expanded.remove(&own);
     }
-    // A link to the design's Bolt (an assistant's answer) still shows its row while X is edited
-    // in place: in A1's "Joints in <design>" folder, as the top row lists A2's joints.
-    assert_eq!(rows("Bolt"), 0);
+    // A link to the design's Bolt (an assistant's answer) shows it in the top row, once.
     let bolt = id(&h, "Bolt");
+    let open = crate::browser::rows_start_open(&h.app);
+    crate::browser::toggle(&mut h.app, "c0/joints", open);
+    h.frames(3);
+    assert_eq!(rows("Bolt"), 0, "the top row is closed");
     crate::browser::reveal_joint(&mut h.app, bolt);
     h.frames(3);
-    assert_eq!((rows("Bolt"), rows("XY")), (1, 1), "the link shows Bolt; the top row still lists A2's XY");
+    assert_eq!((rows("Bolt"), rows("XY")), (1, 1), "the link shows Bolt, and A2's XY stays in A2's row");
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     h.frames(3);
     assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");
+
+    // In a group of components that is closed, the rows down to A2 show only with the group open: by
+    // editing A2 in place, and by a link to its joint.
+    let group = h.app.run("browser.group", json!({"folder": "components", "name": "Units", "items": [a1.to_string()]})).unwrap();
+    let group = format!("c0/g{}", group["group"].as_u64().unwrap());
+    let xy = id(&h, "XY");
+    for by_link in [false, true] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(3);
+        for key in keys.iter().chain([&group]) {
+            h.app.tree.expanded.remove(key);
+            h.app.tree.collapsed.insert(key.clone());
+        }
+        h.frames(3);
+        assert_eq!((rows("Units"), rows("A1:1"), rows("XY")), (1, 0, 0), "the group is closed");
+        if by_link {
+            crate::browser::reveal_joint(&mut h.app, xy);
+        } else {
+            h.app.run("component.activate", json!({"component": "A2", "occurrence": a2, "path": [a1, a2]})).unwrap();
+        }
+        h.frames(3);
+        assert_eq!((rows("A2:1"), rows("XY")), (1, 1), "in the group, by a link: {by_link}");
+    }
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
@@ -957,6 +1137,85 @@ mod delete {
         assert_eq!(features(&h), before);
     }
 
+    /// #38098: Shift-click picks the joints from the one clicked last to this one, either way
+    /// round, as it does for features; Ctrl+Shift adds them. The range starts from a joint in a
+    /// placement's folder too, where a joint listed twice is picked once, and Delete takes it all.
+    #[test]
+    fn shift_click_picks_a_range_of_joints() {
+        let mut h = assembly();
+        for (name, x) in [("D", 90), ("E", 120)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let b = json!({"occurrence": format!("{name}:1"), "face": [x + 10, 10, 0]});
+            let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+            h.app.run("joint.create", json!({"type": "rigid", "name": format!("Fix {name}"), "a": a, "b": b})).unwrap();
+        }
+        h.frames(3);
+        let [hinge, glue, d, e] = ["Hinge", "Glue", "Fix D", "Fix E"].map(|n| joint(&h, n));
+        let shift = |h: &mut Harness, row: &str, ctrl: bool| {
+            h.step(&json!({"click": {"handle": row}, "shift": true, "ctrl": ctrl})).unwrap();
+            h.frames(3);
+        };
+
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d], "from the first to the third");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "the range starts from the same joint again");
+        click(&mut h, "row:Fix E");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [d, e], "upwards, and only the new range");
+        h.step(&json!({"click": {"handle": "row:Hinge"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Glue", true);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "Ctrl+Shift adds the range from the joint Ctrl picked");
+
+        // Shift with an arrow key takes the joints on the way, as on any row.
+        click(&mut h, "row:Glue");
+        h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [glue, d]);
+
+        // The range replaces a selection made since the first click, and hides and deletes as one.
+        click(&mut h, "row:Hinge");
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Fix D", false);
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d]);
+        h.step(&json!({"key": "V"})).unwrap();
+        h.frames(3);
+        assert_eq!([hinge, glue, d, e].map(|j| h.app.session.joint_visible(j)), [false, false, false, true]);
+
+        // From the design's folder down into A's own, which lists all four again: each once.
+        let a = h.app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
+        h.app.tree.expanded.insert(format!("o:{a}"));
+        h.app.tree.expanded.insert(format!("o:{a}/joints"));
+        h.frames(3);
+        let rows =
+            |name: &str| -> Vec<egui::Pos2> { crate::browser::drawn_rows().into_iter().filter(|r| r.0 == name).map(|r| r.1.center()).collect() };
+        // The range starts and ends at Fix D: its two rows are both in it.
+        let (from, to) = (rows("Fix D"), rows("Fix D"));
+        assert_eq!((from.len(), to.len()), (2, 2), "each joint has a row in both folders");
+        h.step(&json!({"click": [from[0].x, from[0].y]})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": [to[1].x, to[1].y], "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "across the two folders");
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "a range inside a placement's folder");
+
+        let before = features(&h);
+        h.step(&json!({"key": "Delete"})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>(), [d, e]);
+        assert_eq!(features(&h), before);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 4, "one undo step brings them back");
+    }
+
     #[test]
     fn picking_a_feature_after_a_joint_replaces_the_joint_selection() {
         for left in [false, true] {
@@ -1015,6 +1274,39 @@ mod delete {
             assert!(h.app.session.doc.assembly.joints.iter().any(|j| j.id == glue));
             assert_eq!(features(&h), before);
         }
+    }
+
+    /// A joint between two parts of an imported assembly says on the status line that they are
+    /// locked together, and what to unlock, as it is made and as it is driven (#40329).
+    #[test]
+    fn a_joint_between_locked_parts_says_so_on_the_status_line() {
+        let path = std::env::temp_dir().join(format!("solidcraft-locked-joint-{}.step", std::process::id()));
+        assembly().app.run("file.export", json!({"path": path.to_string_lossy()})).unwrap();
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("file.insert_step", json!({"path": path.to_string_lossy()})).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let part = |h: &Harness, name: &str| h.app.session.doc.occurrences.iter().find(|o| o.name.starts_with(name)).unwrap().id;
+        let (a, b) = (part(&h, "A"), part(&h, "B"));
+        let told = |h: &Harness| h.app.status.as_ref().is_some_and(|s| s.0.contains("locked together") && s.0.contains("Unlock Contents"));
+        assert!(!told(&h));
+        h.app.run("joint.as_built", json!({"type": "revolute", "a": a, "b": b, "name": "Turn"})).unwrap();
+        assert!(told(&h), "{:?}", h.app.status);
+        // The place it names is there: Placement > Unlock Contents, on the menu of what holds both.
+        let holder = h.app.session.doc.occurrences.iter().find(|o| o.id == a).unwrap().parent;
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: holder });
+        let placement = menu.iter().find(|i| i.label == "Placement").unwrap();
+        assert!(placement.children.iter().any(|i| i.id == "component.unlock" && i.label == "Unlock Contents"));
+        let reply = h.app.run("joint.drive", json!({"joint": "Turn", "value": 30})).unwrap();
+        assert!(crate::dialogs_assembly::drive_stop(&reply).is_some_and(|why| why.contains("Unlock Contents")), "{reply}");
+
+        // A joint that would also have to pull the parts apart doesn't hold: an error, said once.
+        h.app.messages.clear();
+        // A's underside is 10 mm below B's, which stands on A.
+        let (a, b) = (json!({"occurrence": a, "face": [10, 10, 0]}), json!({"occurrence": b, "face": [10, 10, 10]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Pin"})).unwrap();
+        assert!(told(&h) && h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+        assert_eq!(h.app.messages.iter().filter(|m| m.text.contains("locked together")).count(), 1);
     }
 
     #[test]
@@ -1122,6 +1414,152 @@ fn edit_joint_limits_opens_the_limits_and_has_its_own_id() {
         h.frames(3);
         assert!(h.app.dialog.is_some(), "{item} opens the joint's dialog");
         assert_eq!(h.widget("Angle limits").is_some(), limits, "{item}: the Limits section open");
+    }
+}
+
+fn limits_form(h: &mut Harness) -> &mut crate::dialogs_assembly::JointForm {
+    let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &mut h.app.dialog.as_mut().unwrap().kind else {
+        panic!("expected Edit Joint");
+    };
+    form
+}
+
+#[test]
+fn joint_limits_reopens_without_a_frame_gap_and_reach_preserves_the_edit() {
+    let mut h = harness();
+    h.app.start("joint.limits");
+    h.frames(4);
+    let first = limits_form(&mut h).limits_first_frame.unwrap();
+    h.app.start("joint.limits");
+    h.frames(2);
+    assert!(limits_form(&mut h).limits_first_frame.unwrap() > first);
+    h.app.start("joint.reach");
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.reach_finish_edit"));
+    let form = limits_form(&mut h);
+    let original = form.kind;
+    form.kind = crate::dialogs_assembly::TYPES.iter().position(|t| *t == "rigid").unwrap();
+    h.frames(2);
+    assert_eq!(limits_form(&mut h).limits_first_frame, None);
+    limits_form(&mut h).kind = original;
+    h.frames(2);
+    assert_eq!(limits_form(&mut h).limits_first_frame, None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn joint_limits_chooser_keeps_the_tool_in_the_detached_window() {
+    let mut h = harness();
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    let main = h.app.docs.views.active().id;
+    let view = crate::documents::view_duplicate(&mut h.app, main).unwrap();
+    h.app.run("tab.view.move_to_window", json!({"view": view})).unwrap();
+    let window = h.app.docs.views.window_of(view).unwrap();
+    crate::view_windows::with_strip(&mut h.app, Some(window), |app| {
+        let rows = context_menu::items(app, &Target::JointLimits);
+        context_menu::run_item(app, &rows[1], pos2(0.0, 0.0));
+        assert_eq!(app.view_windows.child_tool_owner(app.docs.current_tab()), Some(window));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn suppressed_joints_are_still_editable_but_not_offered_for_motion() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
+    assert!(crate::dialogs_assembly::limit_choices(&h.app).is_empty());
+    assert!(crate::dialogs_assembly::edit_joint_limits(&h.app, hinge).is_some());
+    for command in ["joint.limits", "joint.reach"] {
+        h.app.start(command);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.joints_none_move"));
+    }
+
+    // Picking it gives Reach Point nothing to drag.
+    h.app.tree.picked_joints = vec![hinge];
+    h.app.status = None;
+    h.app.start("joint.reach");
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.joints_none_move"));
+
+    // Joint Limits opens it while it is picked, also beside a joint that moves.
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    let glue = id(&h, "Glue");
+    for (picked, opens) in [(vec![], glue), (vec![hinge], hinge)] {
+        h.app.tree.picked_joints = picked;
+        h.app.start("joint.limits");
+        h.frames(3);
+        assert_eq!(limits_form(&mut h).editing, Some(opens));
+        crate::dialogs::cancel(&mut h.app);
+    }
+}
+
+/// #39151: Joint Limits started from the ribbon has no joint to work on. It opens the limits of the
+/// picked joint, or of the only one that moves, and otherwise lists those that move. Reach Point
+/// says to drag the part. Neither ends in the engine's "must be an id or a name".
+#[test]
+fn joint_limits_and_reach_point_work_from_the_ribbon() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let no_error = |h: &Harness| assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.start("joint.limits");
+    // The scroll is animated.
+    h.frames(30);
+    assert!(h.widget("Angle limits").is_some(), "the hinge is the only joint that moves");
+    let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+    let (form, limits) = (rect("dialog:body:viewport"), rect("dialog:control:Angle limits"));
+    assert!(form.contains_rect(limits), "the form opens scrolled to them: {limits:?} in {form:?}");
+    no_error(&h);
+    crate::dialogs::cancel(&mut h.app);
+
+    // The rigid joint has no limits: picked, it is not swapped for the hinge without asking.
+    h.app.tree.picked_joints = vec![id(&h, "Glue")];
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.menu.target, Target::JointLimits);
+
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    h.app.tree.picked_joints.clear();
+    h.frames(2);
+    let rows = context_menu::items(&h.app, &Target::JointLimits);
+    assert_eq!(rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Hinge (Revolute)", "Glue (Slider)"]);
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "with two that move, the list asks which");
+    let menu = h.call("ui.menu", json!({}));
+    let items = &menu["result"]["items"];
+    assert_ne!(items[0]["id"], items[1]["id"]);
+    assert_eq!(h.call("ui.menuPick", json!({"item": items[1]["id"]}))["ok"], true);
+    let glue = id(&h, "Glue");
+    assert_eq!(limits_form(&mut h).editing, Some(glue));
+    crate::dialogs::cancel(&mut h.app);
+
+    h.app.tree.picked_joints = vec![hinge];
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.widget("Angle limits").is_some(), "the picked joint opens without the list");
+    crate::dialogs::cancel(&mut h.app);
+
+    let hint = |h: &mut Harness, id: &str| {
+        h.app.status = None;
+        h.app.start(id);
+        h.frames(2);
+        no_error(h);
+        assert!(h.app.dialog.is_none(), "{id}");
+        h.app.status.clone().map(|(text, ..)| text).unwrap_or_default()
+    };
+    assert_eq!(hint(&mut h, "joint.reach"), tr!("ui.reach_by_dragging"));
+    h.app.run("assembly.drag_scope", json!({"scope": "none"})).unwrap();
+    assert_eq!(hint(&mut h, "joint.reach"), tr!("ui.reach_enable_drag"));
+    assert!(!crate::drag_scope::moves_parts(&h.app));
+    for joint in ["Hinge", "Glue"] {
+        h.app.run("joint.delete", json!({"joint": joint})).unwrap();
+    }
+    for id in ["joint.limits", "joint.reach"] {
+        assert_eq!(hint(&mut h, id), tr!("ui.joints_none_move"), "{id}");
     }
 }
 
@@ -1242,11 +1680,142 @@ fn with_mate() -> Harness {
     h
 }
 
+/// A name may have one or more copy numbers. The rule (including Center) takes priority over
+/// the type of joint it is stored as. A similar name, or a name from another type, stays as typed.
+#[test]
+fn browser_names_follow_the_actual_joint_and_rule() {
+    use crate::dialogs_assembly::{TYPES, browser_joint_name, joint_look, kind_label};
+    use solidcraft_engine::doc::joints::{Constraint, JointKind};
+    crate::i18n::install();
+    let _ja = solidcraft_ui_text::scope("ja");
+    let doc = solidcraft_engine::doc::Document::default();
+    for ty in TYPES {
+        let kind = JointKind::parse(ty).unwrap();
+        let name = solidcraft_engine::cmd::automatic_joint_name(&doc, kind);
+        let label = solidcraft_ui_text::locale().label(kind_label(kind));
+        assert_ne!(label, kind_label(kind));
+        assert_eq!(browser_joint_name(&name, kind, None), Some(format!("{label}ジョイント1")));
+        assert_eq!(joint_look(kind, None).1, format!("{label}ジョイント"));
+    }
+    for (rule, name) in [
+        (Constraint::Mate, "Mate"),
+        (Constraint::Flush, "Flush"),
+        (Constraint::Distance, "Distance"),
+        (Constraint::Concentric, "Concentric"),
+        (Constraint::Insert, "Insert"),
+        (Constraint::Parallel, "Parallel"),
+        (Constraint::Perpendicular, "Perpendicular"),
+        (Constraint::Angle, "Angle"),
+        (Constraint::Tangent, "Tangent"),
+        (Constraint::PointOnAxis, "Point on axis"),
+        (Constraint::Center, "Center"),
+    ] {
+        let shown = browser_joint_name(&format!("{name}12 (2)(3)"), JointKind::Planar, Some(rule));
+        assert_eq!(shown, Some(format!("{}12 (2)(3)", crate::dialogs_constrain::label(rule))));
+    }
+    for name in ["Mate", "Mate0", "Mate01", "Mate１", "Mate 2", "Mate1(2)", "Mate1 (0)", "Mate1 (2) extra", "My Mate1", "Flush1"] {
+        assert_eq!(browser_joint_name(name, JointKind::Planar, Some(Constraint::Mate)), None, "{name}");
+    }
+    assert_eq!(browser_joint_name("Hinge", JointKind::Revolute, None), None);
+    assert_eq!(browser_joint_name("Rigid Joint1", JointKind::Revolute, None), None);
+    let _en = solidcraft_ui_text::scope("en");
+    assert_eq!(browser_joint_name("Mate1", JointKind::Planar, Some(Constraint::Mate)), None);
+}
+
+/// Changing the language changes what is painted, without renaming the joint or its automation handle.
+#[test]
+fn japanese_browser_shows_the_rule_and_joint_names_without_renaming_them() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30), ("C", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.app
+        .run(
+            "joint.create",
+            json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+    h.app
+        .run(
+            "assembly.constraint.create",
+            json!({"type": "mate", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "C:1", "face": [70, 10, 0]}}),
+        )
+        .unwrap();
+    let mate = id(&h, "Mate1");
+    let hinge = id(&h, "Revolute Joint1");
+    let painted = |h: &Harness, label: &str| {
+        let mut found = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                found |= matches!(shape, egui::Shape::Text(t) if t.galley.text() == label);
+            });
+        }
+        found
+    };
+    h.app.preferences.language = "ja".into();
+    let evidence = std::env::var_os("SOLIDCRAFT_BROWSER_JOINT_NAMES_EVIDENCE");
+    if evidence.is_some() {
+        // The offscreen harness normally installs bundled fonts only. Include the desktop CJK fallback.
+        crate::fonts::setup_fonts_for(&h.ctx, "ja", "");
+    }
+    h.app.preferences.browser_width = 350.0;
+    for (width, height) in [(1280, 720), (900, 600)] {
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.frames(3);
+        h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        h.step(&json!({"move":{"handle":"row:Mate1"}})).unwrap();
+        h.frames(6);
+        if let Some(dir) = &evidence {
+            h.picture().save(std::path::Path::new(dir).join(format!("browser-{width}.png"))).unwrap();
+        }
+        assert!(painted(&h, "合致1"), "missing the Mate label at {width}");
+        assert!(painted(&h, "回転ジョイント1"), "missing the Revolute label at {width}");
+        assert!(crate::scenario::handle_at("row:Mate1").is_some());
+    }
+    assert_eq!(id(&h, "Mate1"), mate);
+    assert_eq!(id(&h, "Revolute Joint1"), hinge);
+    h.app.preferences.language = "en".into();
+    h.frames(3);
+    assert!(painted(&h, "Mate1") && painted(&h, "Revolute Joint1"));
+}
+
+/// The Browser highlights the matching text in the name it paints. A number matches both
+/// spellings, so it can stay highlighted in Japanese. Wildcards have no highlighted span.
+#[test]
+fn a_joint_search_shows_the_stored_match_only_when_the_translation_lacks_it() {
+    use egui::epaint::text::ByteRangeExt;
+
+    let mut h = with_mate();
+    let mate = id(&h, "Mate1");
+    h.app.preferences.language = "ja".into();
+    for (query, label, expected) in
+        [("mAtE", "Mate1", Some("Mate")), ("1", "合致1", Some("1")), ("ing", "Hinge", Some("ing")), ("Mate*", "合致1", None), ("", "合致1", None)]
+    {
+        h.app.tree.search.show();
+        h.app.tree.search.text = query.to_owned();
+        h.frames(3);
+        let mut painted = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(t) = shape
+                    && t.galley.text() == label
+                {
+                    let strong = t.galley.job.sections.iter().find(|s| s.format.font_id == crate::ui_kit::type_face::semibold(s.format.font_id.size));
+                    painted |= strong.map(|s| s.byte_range.slice(label)) == expected;
+                }
+            });
+        }
+        assert!(painted, "{query:?} should show {label} with {expected:?} emphasized");
+        assert_eq!(id(&h, "Mate1"), mate);
+    }
+}
+
 /// Every rule has its own icon (two of them aliases of the sketch constraints' masters) and its own
 /// tooltip; a plain joint keeps the joint icon and names its kind.
 #[test]
 fn a_constraint_row_shows_its_rule() {
     use solidcraft_engine::doc::joints::{Constraint, JointKind};
+    crate::i18n::install();
     let (icon, tip) = crate::dialogs_assembly::joint_look(JointKind::Planar, Some(Constraint::Mate));
     assert_eq!(icon, "constraint_mate");
     assert_eq!(tip, tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(Constraint::Mate)));
@@ -1544,6 +2113,815 @@ fn model_annotations_keep_a_readable_size_on_screen_at_any_zoom() {
     assert!(scaled.iter().zip(&big).all(|(s, b)| s.y > b.y * 1.5), "they follow the UI scale: {scaled:?} vs {big:?}");
 }
 
+/// A design with the timeline away: its buttons are filled in the ink of the annotations.
+fn no_timeline() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_timeline = false;
+    h
+}
+
+/// #39544's plate: 80 × 40 × `height` mm, 10 at first, with an annotation plane on the front view.
+fn plate_with_a_front_plane() -> (Harness, u64) {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "height", "expression": "10", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": "height", "body_name": "Plate"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    (h, plane)
+}
+
+/// Turns `h` to the standard view `view` and lets it draw.
+fn look(h: &mut Harness, view: &str) {
+    h.call("ui.view", json!({"view": view}));
+    h.settle();
+    h.frames(2);
+}
+
+/// The flat face of `body` with normal `normal`, picked at `at`.
+fn flat_face(h: &Harness, body: &str, normal: [f64; 3], at: [f64; 3]) -> Sel {
+    use solidcraft_engine::geom::prelude::*;
+    let world = crate::open_meshing::shown_world(&h.app);
+    let on = world.body(body).unwrap();
+    let faces = |i: &usize| crate::viewport::cover_plane(on, *i).is_some_and(|p| p.normal().dist(normal.into()) < 1e-9);
+    Sel::Face { body: body.into(), index: (0..6).find(faces).unwrap(), point: at.into() }
+}
+
+/// What a leader in `ink` ends with at `at` on the model: a dot there, an arrowhead with its tip there, or a
+/// datum's triangle with the middle of its base there.
+fn leader_sign(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<&'static str> {
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let end = proj.to_screen(at).expect("in front of the camera");
+    let near = |p: egui::Pos2| p.distance(end) < 0.1;
+    h.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Circle(dot) if dot.fill == ink && near(dot.center) => Some("dot"),
+        egui::Shape::Path(path) if path.closed && path.fill == ink => match path.points[..] {
+            [a, b, c] if near(a) || near(b) || near(c) => Some("arrowhead"),
+            [a, b, c] if near(a.lerp(b, 0.5)) || near(b.lerp(c, 0.5)) || near(c.lerp(a, 0.5)) => Some("triangle"),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// The datum triangle drawn in `ink` whose base has its middle at `at` on the model: its apex, then the two
+/// corners of its base.
+fn datum_triangle(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<[egui::Pos2; 3]> {
+    let end = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(at).expect("in front of the camera");
+    h.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Path(path) if path.closed && path.fill == ink => match path.points[..] {
+            [apex, a, b] if a.lerp(b, 0.5).distance(end) < 0.1 => Some([apex, a, b]),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// RFC 0025 §5.3 (#39544): a frame's leader on a face the view sees edge-on ends with an arrowhead, as on
+/// an edge; on one seen as a face, with a dot. The tool's preview ends as the placed one does.
+#[test]
+fn a_frame_on_a_face_seen_edge_on_ends_with_an_arrowhead() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    let mut frame = |face: [f64; 3], at: [f64; 2]| {
+        let frame = json!({"plane": plane, "controls": {"face": face}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap()
+    };
+    let (front, top) = ([15.0, 0.0, 5.0], [70.0, 20.0, 10.0]);
+    let (_, on_top) = (frame(front, [24.0, 19.0]), frame(top, [60.0, 30.0]));
+    let signs = |h: &Harness, ink| [front, top].map(|at| leader_sign(h, ink, at.into()));
+    let ink = solidcraft_theme::Tokens::get().text;
+    // From the front, the front face is seen square on and the top face as a line.
+    look(&mut h, "front");
+    assert_eq!(signs(&h, ink), [Some("dot"), Some("arrowhead")], "from the front");
+    look(&mut h, "iso");
+    assert_eq!(signs(&h, ink), [Some("dot"), Some("dot")], "both faces seen");
+    look(&mut h, "front");
+    // The one on the top face, edited: its own end, then each face picked for it.
+    let accent = solidcraft_theme::Tokens::get().accent;
+    crate::model_gdt::edit(&mut h.app, on_top);
+    h.frames(3);
+    assert_eq!(signs(&h, accent), [None, Some("arrowhead")], "the preview of the placed one");
+    for (at, normal, expected) in [(top, [0.0, 0.0, 1.0], [None, Some("arrowhead")]), (front, [0.0, -1.0, 0.0], [Some("dot"), None])] {
+        let face = flat_face(&h, "Plate", normal, at);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face];
+        h.frames(3);
+        assert_eq!(signs(&h, accent), expected, "the preview with the face at {at:?} picked");
+    }
+}
+
+/// #39544: on a curved face too the tool's preview ends as the placed frame does, by the face's exact normal
+/// where the leader ends. A rod of radius 10 round z, 30 high: from the front the middle of its wall at
+/// (0, -10, 15) has the normal (0, -1, 0), along the look, so a dot, and its outline at (-10, 0, 15) has
+/// (-1, 0, 0), square to the look, so an arrowhead. From above the whole wall is seen as a line, and the first
+/// point has an arrowhead too. Each is picked 0.03 mm inside the wall, as on the flat facets drawn for it, and
+/// its end is looked up once, however the view turns: not again where it was picked before, nor once placed.
+#[test]
+fn a_frame_on_a_curved_face_ends_in_the_preview_as_it_does_once_placed() {
+    let mut h = no_timeline();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Rod"})).unwrap();
+    let mut frame = |view: &str, at: [f64; 2]| {
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": view}})).unwrap()["plane"].as_u64().unwrap();
+        let wall = json!({"face": [6, 8, 15]});
+        let frame = json!({"plane": plane, "controls": wall, "at": at, "characteristic": "cylindricity", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap()
+    };
+    // Each box is on the side of the rod its leader ends on, so the rod doesn't hide the sign.
+    let (front, top) = (frame("front", [-60.0, 40.0]), frame("top", [20.0, -40.0]));
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    let looked_up = solidcraft_engine::doc::annotations::leader_end_calls;
+    let (outline, middle): ([f64; 3], [f64; 3]) = ([-10.0, 0.0, 15.0], [0.0, -10.0, 15.0]);
+    let picks = [("front", front, middle, "dot", 1), ("front", front, outline, "arrowhead", 1), ("top", top, middle, "arrowhead", 0)];
+    for (view, frame, end, expected, asked) in picks {
+        look(&mut h, view);
+        crate::model_gdt::edit(&mut h.app, frame);
+        let wall = crate::open_meshing::shown_world(&h.app).body("Rod").unwrap().body.faces_within(end.into(), 1e-6).unwrap()[0].0;
+        let picked = [end[0] * 0.997, end[1] * 0.997, end[2]];
+        let before = looked_up();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Face { body: "Rod".into(), index: wall, point: picked.into() }];
+        h.frames(3);
+        look(&mut h, "iso");
+        look(&mut h, view);
+        assert_eq!(leader_sign(&h, accent, end.into()), Some(expected), "the preview at {end:?} from the {view}");
+        assert_eq!(looked_up() - before, asked, "look-ups for the pick at {end:?} from the {view}");
+        let d = h.app.dialog.take().unwrap();
+        let crate::dialogs::Kind::ModelGdt(k) = &d.kind else { panic!("the GD&T tool") };
+        crate::model_gdt::run(&mut h.app, k, &d.inputs).unwrap();
+        look(&mut h, view);
+        assert_eq!(leader_sign(&h, ink, end.into()), Some(expected), "placed at {end:?} from the {view}");
+        assert_eq!(looked_up() - before, asked, "the placed one's end is the one the preview looked up");
+    }
+}
+
+/// The placed annotations' ends are looked up again only for a changed body, however often the design changes:
+/// a change to another body looks up none, one to their own looks them all up in one call, and the arrow
+/// follows the face.
+#[test]
+fn a_change_to_another_body_looks_up_no_placed_leader_again() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    h.app.run("parameters.add", json!({"name": "other", "expression": "10", "unit": "mm"})).unwrap();
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 10, "height": "other", "corner": [120, 0, 0], "operation": "new", "body_name": "Other"}))
+        .unwrap();
+    for (face, at) in [([15.0, 0.0, 5.0], [24.0, 45.0]), ([70.0, 20.0, 10.0], [60.0, 55.0])] {
+        let frame = json!({"plane": plane, "controls": {"face": face}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let ink = solidcraft_theme::Tokens::get().text;
+    let looked_up = solidcraft_engine::doc::annotations::leader_end_calls;
+    for (name, value, top, asked) in [("other", "20 mm", 10.0, 0), ("height", "30 mm", 30.0, 1), ("other", "15 mm", 30.0, 0)] {
+        let before = looked_up();
+        h.app.run("parameters.change", json!({"name": name, "expression": value})).unwrap();
+        look(&mut h, "front");
+        let signs = [[15.0, 0.0, 5.0], [70.0, 20.0, top]].map(|at| leader_sign(&h, ink, at.into()));
+        assert_eq!(signs, [Some("dot"), Some("arrowhead")], "{name} at {value}");
+        assert_eq!(looked_up() - before, asked, "look-ups with {name} at {value}");
+    }
+}
+
+/// In perspective a point is seen along its own line from the eye (#39544). With the eye at (0, -100, 10)
+/// and the view towards the origin, a plate's top face at z = 10 is level with the eye: a line, though the
+/// view's direction is atan(10 / 100) = 5.7° off it. The parallel view in that direction sees it as a face.
+#[test]
+fn a_face_level_with_the_eye_is_seen_edge_on_in_perspective_only() {
+    use solidcraft_engine::geom::prelude::*;
+    let (mut h, plane) = plate_with_a_front_plane();
+    let top = [10.0, 20.0, 10.0];
+    let frame = json!({"plane": plane, "controls": {"face": top}, "at": [24, 19], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.cam.target = Vec3::ZERO;
+    h.app.cam.pitch = cad_geom::det::atan2(10.0, 100.0);
+    h.app.cam.distance = 10100f64.sqrt();
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    for (perspective, expected) in [(true, "arrowhead"), (false, "dot")] {
+        h.app.ui.perspective = perspective;
+        h.frames(3);
+        assert_eq!(leader_sign(&h, ink, top.into()), Some(expected), "perspective {perspective}");
+        // The tool's preview: of the placed one, then with the face picked again.
+        crate::model_gdt::edit(&mut h.app, frame);
+        h.frames(3);
+        assert_eq!(leader_sign(&h, accent, top.into()), Some(expected), "its preview, perspective {perspective}");
+        let face = flat_face(&h, "Plate", [0.0, 0.0, 1.0], top);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face];
+        h.frames(3);
+        assert_eq!(leader_sign(&h, accent, top.into()), Some(expected), "the preview with the face picked, perspective {perspective}");
+        assert_eq!(h.app.view_fov() > 0.0, perspective);
+        assert!(h.app.cam.eye().dist(Vec3::new(0.0, -100.0, 10.0)) < 1e-9, "the eye stays level with the face");
+        h.app.dialog = None;
+    }
+}
+
+/// #39544: a datum on a plate's top face stays on it when the plate gets higher, and has no leader when
+/// its box stands on its end.
+#[test]
+fn a_datum_stays_on_its_face_when_a_change_moves_it() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    let datum = json!({"plane": plane, "controls": {"face": [60, 20, 10]}, "at": [60, 19]});
+    let datum = h.app.run("annotation.datum.add", datum).unwrap()["id"].as_u64().unwrap();
+    look(&mut h, "front");
+    let ink = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &Harness| [10.0, 30.0].map(|z| leader_sign(h, ink, Vec3::new(60.0, 20.0, z)));
+    assert_eq!(signs(&h), [Some("triangle"), None], "10 mm high");
+    h.app.run("parameters.change", json!({"name": "height", "expression": "30 mm"})).unwrap();
+    h.frames(3);
+    assert_eq!(signs(&h), [None, Some("triangle")], "30 mm high");
+    h.app.run("annotation.datum.edit", json!({"datum": datum, "set": {"at": [60, 30]}})).unwrap();
+    h.frames(3);
+    assert!(crate::model_annotations::drawn_rect(datum).is_some(), "the box is drawn");
+    assert_eq!(signs(&h), [None, None], "no leader under the box");
+}
+
+/// #39544: an annotation on the outline of what is in front of it is not dimmed, whichever way its point on
+/// screen is rounded, and one that something rises past is, by however little. From the front a plate's top is a
+/// line, and signs with leaders from below it are over the plate's front: a datum's triangle and a frame's
+/// arrowhead on the top, and an arrowhead on its back edge. A dot on the wall behind, level with the top, has its
+/// upper half above the plate. A micrometre is some thousandths of a point here, the rounding a few
+/// ten-thousandths at most.
+#[test]
+fn an_annotation_on_the_outline_is_dimmed_only_behind_a_body_that_rises_past_it() {
+    let (mut h, plane) = plate_with_a_front_plane();
+    h.app.run("parameters.add", json!({"name": "cover", "expression": "5", "unit": "mm"})).unwrap();
+    for (name, depth, y, height) in [("Wall", 10, 60, json!(50)), ("Cover", 10, -20, json!("cover"))] {
+        let body = json!({"length": 80, "width": depth, "height": height, "corner": [0, y, 0], "operation": "new", "body_name": name});
+        h.app.run("solid.box", body).unwrap();
+    }
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [10, 20, 10]}, "at": [10, -20]})).unwrap();
+    for (controls, x) in [(json!({"face": [25, 20, 10]}), 20), (json!({"edge": {"edge": [40, 40, 10]}}), 38), (json!({"face": [70, 60, 30]}), 65)] {
+        let frame = json!({"plane": plane, "controls": controls, "at": [x, -20], "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &mut Harness, change: &str, to: f64, top: f64| {
+        h.app.run("parameters.change", json!({"name": change, "expression": format!("{to} mm")})).unwrap();
+        h.frames(3);
+        let ends = [([10.0, 20.0, top], "triangle"), ([25.0, 20.0, top], "arrowhead"), ([40.0, 40.0, top], "arrowhead"), ([70.0, 60.0, 30.0], "dot")];
+        ends.map(|(at, sign)| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, at.into()) == Some(sign));
+            assert!(shown != faint, "the {sign} at {at:?} with the {change} {to} mm high: full {shown}, dimmed {faint}");
+            faint
+        })
+    };
+    for height in [11.0, 12.7, 17.9, 23.1, 27.3, 30.0] {
+        assert_eq!(dimmed(&mut h, "height", height, height), [false; 4], "the plate {height} mm high");
+    }
+    for (cover, expected) in [(29.999, [false; 4]), (30.0, [false; 4]), (30.001, [true, true, true, false]), (35.0, [true; 4])] {
+        assert_eq!(dimmed(&mut h, "cover", cover, 30.0), expected, "the cover {cover} mm high, the plate 30");
+    }
+}
+
+/// #39544: a hole seen along its axis is an outline too, and an annotation on its wall is not dimmed when its
+/// leader comes through the part. The facets drawn for the wall are up to 0.1% of the block's 53.9 mm inside
+/// its radius of 6 mm, and the front of the block is drawn up to them, over the wall's own line. A cover in
+/// front with a hole of 5.9 mm reaches past every facet, and hides the wall.
+#[test]
+fn an_annotation_on_a_holes_wall_is_dimmed_only_behind_a_smaller_hole() {
+    use cad_geom::det::DetMath;
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "opening", "expression": "7", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    let cover = json!({"length": 40, "width": 5, "height": 30, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    for (body, radius, base) in [("Block", json!(6), [20, -1, 15]), ("Cover", json!("opening"), [20, -21, 15])] {
+        let hole = json!({"radius": radius, "height": 22, "base": base, "axis": "Y", "operation": "cut", "targets": [body]});
+        h.app.run("solid.cylinder", hole).unwrap();
+    }
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    // Round the hole, 10 mm behind the front, each with its box farther out the same way.
+    let ends: Vec<([f64; 3], &str)> = [0.0_f64, 37.0, 90.0, 131.0, 180.0, 223.0, 270.0, 311.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, degrees)| {
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
+            let (end, at) = ([20.0 + 6.0 * cos, 10.0, 15.0 + 6.0 * sin], [20.0 + 40.0 * cos, 15.0 + 40.0 * sin]);
+            let on = json!({"plane": plane, "controls": {"face": end}, "at": at});
+            if i % 2 == 0 {
+                h.app.run("annotation.datum.add", on).unwrap();
+                return (end, "triangle");
+            }
+            let mut frame = on;
+            frame["characteristic"] = json!("cylindricity");
+            frame["tolerance_mm"] = json!(0.05);
+            h.app.run("annotation.frame.add", frame).unwrap();
+            (end, "arrowhead")
+        })
+        .collect();
+    look(&mut h, "front");
+    let full = solidcraft_theme::Tokens::get().text;
+    for (opening, expected) in [(7.0, false), (5.9, true), (6.5, false), (6.0, false)] {
+        h.app.run("parameters.change", json!({"name": "opening", "expression": format!("{opening} mm")})).unwrap();
+        h.frames(3);
+        for (at, sign) in &ends {
+            let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, (*at).into()) == Some(*sign));
+            assert_eq!(signs, [!expected, expected], "the {sign} at {at:?} in full and dimmed, the cover's hole {opening} mm");
+        }
+    }
+}
+
+/// #39544: what is in front of an annotation's end hides it by where its sign is drawn, however far the facets
+/// of a curved face lie off that face. A frame's dot is 2.5 / 16 of the text in radius, and the text 16 points
+/// high or 2.5% of the view: at most 3.9 points in this window, 1000 high. Zoomed in to 100 points a millimetre
+/// on a cylinder 100 mm wide and 800 long, the middle of a facet, from one corner of the wall to the next `gap`
+/// round it, is drawn `50 (1 - cos(gap / 2)) cos(turn)` mm beside the dot. A sheet 8 points wide over the dot
+/// hides it, also as a part of the cylinder's own body, and one 4 points wide leaves both sides of it to be seen.
+#[test]
+fn an_annotation_behind_a_narrow_sheet_is_dimmed_by_where_its_sign_is() {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "wide", "expression": "0.08", "unit": "mm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 50, "height": 800, "body_name": "Rod"})).unwrap();
+    let mesh = crate::open_meshing::shown_world(&h.app).body("Rod").unwrap().mesh();
+    let mut turns: Vec<f64> = mesh.positions.iter().filter(|p| p.y < -1.0).map(|p| cad_geom::det::atan2(-p.y, p.x)).collect();
+    turns.sort_by(f64::total_cmp);
+    let (from, to) = turns.windows(2).map(|w| (w[0], w[1])).find(|(from, to)| to - from > 1e-6 && *to > 42.0_f64.to_radians()).unwrap();
+    let turn = (from + to) / 2.0;
+    let end = Vec3::new(50.0 * cad_geom::det::cos(turn), -50.0 * cad_geom::det::sin(turn), 400.0);
+    let beside = 50.0 * (1.0 - cad_geom::det::cos((to - from) / 2.0)) * cad_geom::det::cos(turn) * 100.0;
+    assert!(beside > 4.1, "the facet is drawn {beside} points beside the dot");
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let face = json!({"face": [end.x, end.y, end.z]});
+    let frame = json!({"plane": plane, "controls": face, "at": [end.x + 1.0, 401.5], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    let left = format!("{} mm - wide / 2", end.x);
+    let sheet = json!({"length": "wide", "width": 5, "height": 420, "corner": [left, -60, 390], "operation": "new", "body_name": "Sheet"});
+    h.app.run("solid.box", sheet).unwrap();
+    look(&mut h, "front");
+    let across = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let [a, b] = [end, Vec3::new(end.x + 1.0, end.y, end.z)].map(|p| proj.to_screen(p).unwrap());
+        f64::from(b.x - a.x)
+    };
+    h.app.cam.target = end;
+    h.app.cam.distance *= across(&h) / 100.0;
+    h.frames(3);
+    assert!((across(&h) - 100.0).abs() < 0.01, "{} points a millimetre", across(&h));
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &mut Harness, wide: f64| {
+        h.app.run("parameters.change", json!({"name": "wide", "expression": format!("{wide} mm")})).unwrap();
+        h.frames(3);
+        let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end) == Some("dot"));
+        assert!(shown != faint, "the sheet {wide} mm wide: full {shown}, dimmed {faint}");
+        faint
+    };
+    assert_eq!([0.08, 0.04].map(|wide| dimmed(&mut h, wide)), [true, false], "a sheet of its own");
+    // Over the top, clear of its rim, for the wall to keep its facets.
+    for (width, y, z, targets) in [(20, -20, 800, json!(["Rod"])), (60, -60, 806, json!(["Rod", "Sheet"]))] {
+        let arm = json!({"length": 4, "width": width, "height": 10, "corner": [end.x - 2.0, y, z], "operation": "join", "targets": targets});
+        h.app.run("solid.box", arm).unwrap();
+    }
+    assert_eq!(crate::open_meshing::shown_world(&h.app).bodies.len(), 1, "the arms join the sheet to the rod");
+    assert_eq!([0.08, 0.04].map(|wide| dimmed(&mut h, wide)), [true, false], "a sheet of the same body");
+}
+
+/// #39544: a datum on a size dimension has its triangle on the dimension line, at the point of it
+/// nearest the box, as on a drawing sheet (#31806), and so has the tool's preview of it. The whole base is on
+/// the slanted line, and the leader comes to the apex, on the box's side. A frame on the dimension keeps its
+/// arrow to the hole's centre.
+#[test]
+fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
+    use solidcraft_engine::geom::prelude::*;
+    let (mut h, _) = plate_with_a_front_plane();
+    let hole = json!({"base": [40, 20, 0], "axis": [0, 0, 1], "diameter": 20, "height": "height", "operation": "cut", "targets": ["Plate"]});
+    h.app.run("solid.cylinder", hole).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "top"}})).unwrap()["plane"].as_u64().unwrap();
+    let size = json!({"sketch": plane, "entities": [{"edge": [50, 20, 10], "body": "Plate"}], "type": "diameter", "text_at": [62, 34]});
+    h.app.run("sketch.dimension", size).unwrap();
+    let dimension = h.app.session.doc.annotations.planes[1].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let on_it = json!({"dimension": dimension});
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": on_it, "at": [66, 8]})).unwrap()["id"].as_u64().unwrap();
+    look(&mut h, "top");
+    let top = crate::model_annotations::plane_of(&h.app, plane).unwrap();
+    let centre = top.to_world(Vec2::new(40.0, 20.0));
+    // The line runs from the hole's centre (40, 20) towards the text at (62, 34), 26.08 mm away, and the
+    // foot of the square from the box, about 17 mm along it, is past the rim (10) and before the text.
+    let foot = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let placed = crate::model_annotations::placed(&h.app);
+        let on_screen = placed.iter().find(|p| p.id == datum).and_then(|p| crate::model_annotations::screen_rect(&h.app, p, &proj)).unwrap();
+        let away = crate::dim_view::on_plane(&proj, &top, on_screen.center()).unwrap();
+        let along = [22.0 / 680f64.sqrt(), 14.0 / 680f64.sqrt()];
+        let reach = (away.x - 40.0) * along[0] + (away.y - 20.0) * along[1];
+        assert!((14.0..20.0).contains(&reach), "{reach}");
+        top.to_world(Vec2::new(40.0 + along[0] * reach, 20.0 + along[1] * reach))
+    };
+    // How far, in points, each corner of the triangle is off the line on screen, to the right of its run from
+    // the centre up to the text: the side the box is on. Its base is 2 x 6 wide and its apex 7 off it, times
+    // how much larger than their smallest the signs are drawn.
+    let square_on_the_line = |h: &Harness, ink| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let [from, to] = [(40.0, 20.0), (62.0, 34.0)].map(|(x, y)| proj.to_screen(top.to_world(Vec2::new(x, y))).unwrap());
+        let run = (to - from).normalized();
+        let right = egui::vec2(-run.y, run.x);
+        let [apex, a, b] = datum_triangle(h, ink, foot(h)).expect("a triangle on the line");
+        let grow = crate::model_annotations::pixels_per_mm(proj.rect, h.app.preferences.ui_scale) * 3.5 / 16.0;
+        for (corner, off) in [(apex, 7.0), (a, 0.0), (b, 0.0)] {
+            assert!(((corner - from).dot(right) - off * grow).abs() < 0.05, "{corner:?} is {} off", (corner - from).dot(right));
+        }
+        assert!((a.distance(b) - 12.0 * grow).abs() < 0.05, "{a:?} to {b:?}");
+        let to_apex = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::LineSegment { points, .. } if points[1].distance(apex) < 0.05);
+        assert!(h.shapes.iter().any(to_apex), "the leader comes to the apex");
+    };
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [Some("triangle"), None]);
+    square_on_the_line(&h, ink);
+    crate::model_gdt::edit(&mut h.app, datum);
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, accent, at)), [Some("triangle"), None], "the preview");
+    square_on_the_line(&h, accent);
+    // Its dimension picked again in Feature: the preview still ends as the placed one does.
+    let picked = solidcraft_engine::Sel::SketchConstraint { id: format!("{plane}:{dimension}") };
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![picked];
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, accent, at)), [Some("triangle"), None], "the preview of a pick");
+    square_on_the_line(&h, accent);
+    h.app.dialog = None;
+
+    let position = json!({"plane": plane, "controls": on_it, "at": [10, 45], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true});
+    h.app.run("annotation.frame.add", position).unwrap();
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [Some("triangle"), Some("arrowhead")], "a frame's line is as it was");
+    // With the plane's dimensions hidden there is no line for the triangle to sit on.
+    h.app.run("browser.visibility", json!({"tree_folders": ["c0/annotations/dimensions"], "visible": false})).unwrap();
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [None, Some("arrowhead")], "without the dimension");
+}
+
+/// RFC 0025 §5.3 (#39544): an annotation whose leader ends behind the model is drawn dimmed, however thin
+/// the part, and one on a face the view sees, or sees edge-on, is not. Wireframe hides nothing.
+#[test]
+fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
+    let mut h = no_timeline();
+    // A sheet 1 mm thick, its large faces to the front and the back.
+    h.app.run("solid.box", json!({"length": 80, "width": 1, "height": 40, "body_name": "Sheet"})).unwrap();
+    // A block 20 mm deep with a hole of 6 mm radius through it, front to back, in a component placed 100 mm
+    // to the right: the hole is round (120, 15).
+    let housing = h.app.run("component.create", json!({"name": "Housing", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    let hole = json!({"radius": 6, "height": 22, "base": [20, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+    h.app.run("solid.cylinder", hole).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": housing["occurrence"], "translate": [100, 0, 0]})).unwrap();
+    let mut plane = |component: &serde_json::Value| {
+        h.app.run("annotation.plane.add", json!({"component": component, "on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap()
+    };
+    let (sheet, block) = (plane(&json!(0)), plane(&housing["component"]));
+    let mut datum = |plane: u64, face: [f64; 3], at: [f64; 2]| {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": at})).unwrap()["id"].as_u64().unwrap()
+    };
+    let front = datum(sheet, [20.0, 0.0, 20.0], [20.0, 60.0]);
+    let back = datum(sheet, [60.0, 1.0, 20.0], [60.0, 60.0]);
+    let top = datum(sheet, [40.0, 0.5, 40.0], [40.0, 60.0]);
+    // The hole's wall, 3 mm in from the front on its left side and 10 mm in on its right.
+    let left = datum(block, [114.0, 3.0, 15.0], [0.0, 60.0]);
+    let right = datum(block, [126.0, 10.0, 15.0], [40.0, 60.0]);
+    let ends =
+        [(front, [20.0, 0.0, 20.0]), (back, [60.0, 1.0, 20.0]), (top, [40.0, 0.5, 40.0]), (left, [114.0, 3.0, 15.0]), (right, [126.0, 10.0, 15.0])];
+    // The ones dimmed: their triangles stand on their ends in 45% of the ink, the others' in all of it.
+    let dimmed = |h: &Harness| {
+        let ink = solidcraft_theme::Tokens::get().text;
+        let has = |ink: egui::Color32, at: [f64; 3]| leader_sign(h, ink, at.into()) == Some("triangle");
+        let mut dimmed = Vec::new();
+        for (id, at) in ends {
+            let (full, faint) = (has(ink, at), has(ink.gamma_multiply(0.45), at));
+            assert!(full != faint, "annotation {id} at {at:?}: full {full}, dimmed {faint}");
+            if faint {
+                dimmed.push(id);
+            }
+        }
+        dimmed
+    };
+    // From the front, upper right, the eye is towards (1, -1, 1). The back is behind the sheet, 1 mm away.
+    // In the hole, the line to the eye from its left side leaves the front at (117, 0, 18),
+    // 4.2 mm from the axis: through the mouth. From its right side it leaves at (136, 0, 25), through the block.
+    look(&mut h, "iso");
+    assert_eq!(dimmed(&h), [back, right], "from the upper right");
+    // Square to the sheet, its top face and the hole's walls are seen as lines: not hidden.
+    look(&mut h, "front");
+    assert_eq!(dimmed(&h), [back], "from the front");
+    look(&mut h, "back");
+    assert_eq!(dimmed(&h), [front], "from the back");
+    look(&mut h, "iso");
+    h.app.ui.visual_style = 2;
+    h.frames(2);
+    assert_eq!(dimmed(&h), Vec::<u64>::new(), "wireframe draws no faces");
+}
+
+/// #39544: an annotation is dimmed behind a body that covers all of the sign its leader ends with, as it is
+/// drawn: the base of a datum's triangle, level under its box, reaches 6 points to each side of its end, and a
+/// frame's dot 2.5. A cover that ends 3 or 5 points past their ends hides the dot and leaves a corner of the
+/// triangle, one that ends 2 points past leaves both, and one that ends 8 points past hides both.
+#[test]
+fn an_annotation_is_dimmed_only_behind_a_body_that_covers_all_of_its_sign() {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "cover", "expression": "50", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+    // 10 mm in front of the plate, from its left side to past the annotations' ends at x = 40.
+    let cover = json!({"length": "cover", "width": 10, "height": 40, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let (triangle, dot) = ([40.0, 0.0, 25.0], [40.0, 0.0, 10.0]);
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": triangle}, "at": [40, 60]})).unwrap();
+    let frame = json!({"plane": plane, "controls": {"face": dot}, "at": [50, -20], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let [from, to] = [40.0, 41.0].map(|x| proj.to_screen(Vec3::new(x, 0.0, 25.0)).unwrap());
+    // How much larger than their smallest the signs are drawn, in mm of the model.
+    let grow = crate::model_annotations::pixels_per_mm(proj.rect, h.app.preferences.ui_scale) * 3.5 / 16.0;
+    let mm = f64::from(grow / from.distance(to));
+    let full = solidcraft_theme::Tokens::get().text;
+    for (past, expected) in [(2.0, [false, false]), (3.0, [false, true]), (5.0, [false, true]), (8.0, [true, true])] {
+        let length = format!("{:.6} mm", 40.0 + past * mm);
+        h.app.run("parameters.change", json!({"name": "cover", "expression": length})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.cam, cam, "the same view");
+        let dimmed = [(triangle, "triangle"), (dot, "dot")].map(|(at, sign)| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, at.into()) == Some(sign));
+            assert!(shown != faint, "the {sign} {past} points past: full {shown}, dimmed {faint}");
+            faint
+        });
+        assert_eq!(dimmed, expected, "the triangle and the dot, the cover ending {past} points past their ends");
+    }
+}
+
+/// #39544: a body at 0% opacity isn't drawn and hides nothing: an annotation behind it is drawn in full from
+/// then on, and dimmed again once the body is back, with the view at rest all the while.
+#[test]
+fn an_annotation_is_dimmed_only_while_the_body_in_front_of_it_is_drawn() {
+    let mut h = no_timeline();
+    h.app.run("solid.box", json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+    // 10 mm in front of the plate.
+    let cover = json!({"length": 80, "width": 10, "height": 40, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let at = [40.0, 0.0, 20.0];
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [40, 60]})).unwrap();
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let full = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &Harness| [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, at.into()));
+    assert_eq!(signs(&h), [None, Some("triangle")], "behind the cover");
+    for (percent, expected) in [(0, [Some("triangle"), None]), (100, [None, Some("triangle")])] {
+        h.app.run("browser.opacity", json!({"percent": percent, "bodies": ["Cover"]})).unwrap();
+        h.frames(2);
+        assert_eq!(signs(&h), expected, "the cover at {percent}%");
+        assert_eq!(h.app.cam, cam, "the view is at rest");
+    }
+}
+
+/// #39544: in perspective a sign is as deep all over as its end, though the rays to its rim are not parallel to
+/// the one to its end. With the eye at (0, -400, 0) and an angle of 45°, the view is 2 · 400 · tan 22.5° =
+/// 331.4 mm high at the plate, the text 2.5% of that, and the dot's rim 2.5 / 16 of the text: 1.29 mm (or more,
+/// in a small window) past its end at (120, 0, 0). The ray to (121.29, 0, 0) meets the plate at 417.985 mm and
+/// a cover 0.2 mm in front of it at 417.776, and its point nearest the dot's end is at 417.610, nearer than
+/// both: measured there, the cover would be behind the dot. The dot is dimmed as in a parallel view, and
+/// without the cover it is seen in both.
+#[test]
+fn an_annotation_beside_the_middle_of_a_perspective_view_is_dimmed_behind_a_thin_cover() {
+    let mut h = no_timeline();
+    let plate = json!({"length": 400, "width": 10, "height": 100, "corner": [-200, 0, -50], "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let end = [120.0, 0.0, 0.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [120, 60], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    h.app.cam.target = Vec3::ZERO;
+    h.app.cam.distance = 400.0;
+    let full = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &mut Harness| {
+        [true, false].map(|perspective| {
+            h.app.ui.perspective = perspective;
+            h.frames(3);
+            assert_eq!(h.app.view_fov() > 0.0, perspective);
+            [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end.into()))
+        })
+    };
+    assert_eq!(signs(&mut h), [[Some("dot"), None]; 2], "on the plate's front, in perspective and in parallel");
+    let cover = json!({"length": 40, "width": 0.1, "height": 40, "corner": [100, -0.2, -20], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    assert_eq!(signs(&mut h), [[None, Some("dot")]; 2], "behind the cover, in perspective and in parallel");
+}
+
+/// #39544: a section's cut face hides what is behind it, as it does for a click. From the front, a section at
+/// y = 45 takes a block 40 mm deep and a plate beside it away, and nothing is in front of an end on either.
+/// Moved to y = 20 with the view at rest, it leaves the back half of the block, with its cut face 20 mm in front
+/// of the end on the block's back and no other face before it; in front of the plate it passes through the air,
+/// and hides nothing there. Nor does the cut of a block that an Isolate left see-through.
+#[test]
+fn an_annotation_is_dimmed_behind_the_cut_face_of_a_section() {
+    let mut h = no_timeline();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 40, "body_name": "Block"})).unwrap();
+    let plate = json!({"length": 40, "width": 10, "height": 40, "corner": [100, 30, 0], "operation": "new", "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let ends = [[40.0, 40.0, 20.0], [120.0, 30.0, 20.0]];
+    for end in ends {
+        let frame = json!({"plane": plane, "controls": {"face": end}, "at": [end[0], 60], "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &Harness| {
+        ends.map(|end| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end.into()) == Some("dot"));
+            assert!(shown != faint, "at {end:?}: full {shown}, dimmed {faint}");
+            faint
+        })
+    };
+    assert_eq!(dimmed(&h), [true, false], "behind the whole block, and on the plate's front");
+    for (y, expected) in [(45, [false, false]), (20, [true, false])] {
+        h.app.run("inspect.section", json!({"plane": {"origin": [0, y, 0], "normal": [0, -1, 0]}})).unwrap();
+        h.frames(3);
+        assert_eq!(dimmed(&h), expected, "with a section at y = {y}");
+        assert_eq!(h.app.cam, cam, "the view is at rest");
+    }
+    h.app.run("view.isolate_others", json!({"show": "transparent"})).unwrap();
+    h.app.run("browser.visibility", json!({"items": ["Plate"], "visible": true, "isolate": true})).unwrap();
+    h.settle();
+    h.frames(2);
+    assert_eq!(dimmed(&h), [false, false], "the block see-through");
+}
+
+/// #39544: the cut face of a section hides an end from an eye in the part the section takes away too. The
+/// block reaches from y = -60 to -20, the section leaves its back half, from y = -40 on, and the end is on its
+/// back. In perspective the eye stands 60 mm in front of the end, before the block, and then 30 mm, at y = -50.
+#[test]
+fn an_annotation_is_dimmed_behind_a_cut_face_seen_from_inside_the_part_cut_away() {
+    let mut h = no_timeline();
+    let block = json!({"length": 80, "width": 40, "height": 40, "corner": [0, -60, 0], "body_name": "Block"});
+    h.app.run("solid.box", block).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let end = [40.0, -20.0, 20.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [40, 30], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, -40, 0], "normal": [0, -1, 0]}})).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.ui.perspective = true;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    h.app.cam.target = end.into();
+    let full = solidcraft_theme::Tokens::get().text;
+    for distance in [60.0, 30.0] {
+        h.app.cam.distance = distance;
+        h.frames(3);
+        assert!(h.app.view_fov() > 0.0);
+        let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, end.into()));
+        assert_eq!(signs, [None, Some("dot")], "from {distance} mm");
+        // A click there finds the cut face as well.
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let cut = crate::view_pick::section_cap_point(&h.app, &proj, proj.to_screen(end.into()).unwrap());
+        assert!(cut.is_some_and(|p| (p.y + 40.0).abs() < 1e-6), "from {distance} mm: {cut:?}");
+    }
+}
+
+/// #39544: a body wholly behind the eye has no cut face in front of it, however many walls the ray goes
+/// through in it. The comb has 40 fins from y = -220 to -102, the eye stands at y = -80.
+#[test]
+fn a_comb_behind_the_eye_has_no_cut_face_in_front_of_it() {
+    let mut h = no_timeline();
+    let mut outline = vec![[80.0, -220.0]];
+    for fin in 0..40 {
+        let y = -220.0 + 3.0 * f64::from(fin);
+        outline.extend([[0.0, y], [0.0, y + 1.0], [60.0, y + 1.0], [60.0, y + 3.0]]);
+    }
+    outline.push([80.0, -100.0]);
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": outline, "closed": true, "infer": false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 40, "body_name": "Comb"})).unwrap();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, -40, 0], "normal": [0, -1, 0]}})).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.ui.perspective = true;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    let ahead = Vec3::new(40.0, -20.0, 20.0);
+    h.app.cam.target = ahead;
+    h.app.cam.distance = 60.0;
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let cut = crate::view_pick::section_cap_point(&h.app, &proj, proj.to_screen(ahead).unwrap());
+    assert!(cut.is_none(), "{cut:?}");
+}
+
+/// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
+/// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
+/// So it is on each placement of the part.
+#[test]
+fn an_annotation_in_a_groove_is_not_dimmed_by_the_grooves_own_facets() {
+    let mut h = no_timeline();
+    let part = h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+    // A round groove 6 mm deep along Y in the middle of the top, its axis in the top face.
+    let groove = json!({"radius": 6, "height": 22, "base": [20, -1, 30], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+    h.app.run("solid.cylinder", groove).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let copy = json!({"occurrence": part["occurrence"], "translate": [50, 0, 0]});
+    let second = h.app.run("occurrence.copy", copy).unwrap()["occurrence"].as_u64().unwrap();
+    let plane = json!({"component": part["component"], "on": {"view": "top"}});
+    let plane = h.app.run("annotation.plane.add", plane).unwrap()["plane"].as_u64().unwrap();
+    // 3° up its side, off the corners between facets, which lie on the exact face.
+    let (across, down) = cad_geom::det::sin_cos(3f64.to_radians());
+    let at = [20.0 + 6.0 * across, 10.0, 30.0 - 6.0 * down];
+    let on_second = [at[0] + 50.0, at[1], at[2]];
+    for (face, x) in [(json!(at), 0), (json!({"point": on_second, "path": [second]}), 90)] {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": [x, 40]})).unwrap();
+    }
+    look(&mut h, "top");
+    for at in [at, on_second] {
+        assert_eq!(leader_sign(&h, solidcraft_theme::Tokens::get().text, at.into()), Some("triangle"), "in the full ink at {at:?}");
+    }
+}
+
+/// #39544: the near wall of a thin rod hides an end on its far wall, though both are one face. The rod is
+/// 2 mm across and 200 mm long, so a face's own facets may be 2.4 mm in front of it (four times 0.3% of the
+/// 200 mm diagonal), and the near wall is no farther. From the back nothing is in front of the end.
+#[test]
+fn an_annotation_on_the_far_wall_of_a_thin_rod_is_dimmed() {
+    let mut h = no_timeline();
+    h.app.run("solid.cylinder", json!({"radius": 1, "height": 200, "body_name": "Rod"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    // 3° round from the middle of the far wall, off the corners between facets, which lie on the exact face.
+    let (across, far) = cad_geom::det::sin_cos(3f64.to_radians());
+    let end = [across, far, 90.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [8, 95], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    let full = solidcraft_theme::Tokens::get().text;
+    for (view, expected) in [("front", [None, Some("dot")]), ("back", [Some("dot"), None])] {
+        look(&mut h, view);
+        // Near enough that the whole dot is over the rod.
+        h.app.cam.target = Vec3::new(0.0, 0.0, 90.0);
+        h.app.cam.distance = 40.0;
+        h.frames(3);
+        let signs = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, end.into()));
+        assert_eq!(signs, expected, "from the {view}");
+    }
+}
+
+/// #39544: a face is hidden by the same face of another placement of its part, however near. A sheet of
+/// 80 x 40 mm without a thickness and its copy 1 mm behind it: a face's own facets may be 1.07 mm in front
+/// of it (four times 0.3% of the sheet's 89.4 mm diagonal), so only which placement it is tells them apart.
+#[test]
+fn an_annotation_is_dimmed_behind_another_placement_of_its_part() {
+    let mut h = no_timeline();
+    let part = h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Line"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [80, 0]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "Line", "curves": ["l1"], "distance": 40, "body_name": "Sheet"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let copy = json!({"occurrence": part["occurrence"], "translate": [0, 1, 0]});
+    let second = h.app.run("occurrence.copy", copy).unwrap()["occurrence"].as_u64().unwrap();
+    let plane = json!({"component": part["component"], "on": {"view": "front"}});
+    let plane = h.app.run("annotation.plane.add", plane).unwrap()["plane"].as_u64().unwrap();
+    let (on_first, on_second) = ([20.0, 0.0, 20.0], [60.0, 1.0, 20.0]);
+    for (face, x) in [(json!(on_first), 20), (json!({"point": on_second, "path": [second]}), 60)] {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": [x, 60]})).unwrap();
+    }
+    let full = solidcraft_theme::Tokens::get().text;
+    let (shown, dimmed) = ([Some("triangle"), None], [None, Some("triangle")]);
+    for (view, expected) in [("front", [shown, dimmed]), ("back", [dimmed, shown])] {
+        look(&mut h, view);
+        let signs = [on_first, on_second].map(|at| [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, at.into())));
+        assert_eq!(signs, expected, "from the {view}");
+    }
+}
+
+/// #39544: on a dimension line a datum's triangle has its whole base on the line and its leader comes to its
+/// apex; on a level line that is the triangle the leader pointed at the box anyway. On screen, y down.
+#[test]
+fn a_datum_triangle_stands_square_on_its_dimension_line() {
+    use crate::model_annotations::{Kind, ScreenEnd, leader};
+    use egui::{Rect, vec2};
+    let ink = solidcraft_theme::Tokens::get().text;
+    let drawn = |centre: egui::Pos2, square: Option<egui::Vec2>| {
+        let rect = Rect::from_center_size(centre, vec2(50.0, 22.0));
+        let (line, sign) = leader(rect, ScreenEnd { at: pos2(0.0, 0.0), square }, Kind::Datum, false, ink, 1.0)?;
+        let egui::Shape::Path(triangle) = sign else { panic!("a triangle") };
+        Some([line.to_vec(), triangle.points].concat())
+    };
+    let near = |points: Option<Vec<egui::Pos2>>, expected: [(f32, f32); 5]| {
+        let points = points.expect("a leader");
+        let close = points.len() == 5 && points.iter().zip(expected).all(|(p, (x, y))| p.distance(pos2(x, y)) < 1e-3);
+        assert!(close, "{points:?}, not {expected:?}");
+    };
+    // A line up to the right along (4, -3)/5; square to it, up to the left, is (-3, -4)/5. The box's centre
+    // is 50 that way from the line's point (0, 0): (-30, -40), so its lower right corner is (-5, -29) and the
+    // leader starts there. The apex is 7 that way, (-4.2, -5.6), and the base's corners are 6 along the line
+    // each way, (4.8, -3.6) and (-4.8, 3.6), both on it: 3x + 4y = 0.
+    near(drawn(pos2(-30.0, -40.0), Some(vec2(-0.6, -0.8))), [(-5.0, -29.0), (-4.2, -5.6), (-4.2, -5.6), (-4.8, 3.6), (4.8, -3.6)]);
+    // A level line under the box: the same triangle as one that points along its leader, which the line ends in.
+    let level = [(0.0, -29.0), (0.0, -7.0), (0.0, -7.0), (-6.0, 0.0), (6.0, 0.0)];
+    near(drawn(pos2(0.0, -40.0), Some(vec2(0.0, -1.0))), level);
+    near(drawn(pos2(0.0, -40.0), None), [level[0], (0.0, 0.0), level[2], level[3], level[4]]);
+    // The box on the line's end draws none, whatever way the triangle would point.
+    assert_eq!(drawn(pos2(0.0, 0.0), Some(vec2(0.0, -1.0))), None);
+}
+
 /// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in
 /// points), the view's share above it, and nothing silly from a bad scale or an empty view.
 #[test]
@@ -1709,7 +3087,6 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
 #[test]
 fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     let mut h = Harness::new();
-    h.app.home.open = false;
     h.app.ui.show_browser = true;
     // a weld is placed on its joint (no weld placed nowhere, 18 Dec): a plate on a base
     let [id] = plated_base(&mut h, 1, 20.0, false)[..] else { panic!("one weld") };
@@ -1912,7 +3289,6 @@ fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
 #[test]
 fn a_weld_rows_eye_hides_only_its_own_symbol() {
     let mut h = Harness::new();
-    h.app.home.open = false;
     h.app.ui.show_browser = true;
     // two welds each placed on a joint of its own (no weld placed nowhere, 18 Dec)
     let [first, second] = plated_base(&mut h, 2, 40.0, false)[..] else { panic!("two welds") };
@@ -1953,30 +3329,24 @@ fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
             )
             .unwrap();
     }
+    (0..n).map(|i| weld_plate(h, "Base", &format!("P{i}"), at(i))).collect()
+}
+
+/// A fillet weld where the plate `plate`, 8 mm thick from `x`, stands on the top (z = 8) of
+/// `base`, on the plate's +x side: the weld id.
+fn weld_plate(h: &mut Harness, base: &str, plate: &str, x: f64) -> u64 {
     let state = h.app.session.model.state();
-    let base = &state.body("Base").unwrap().body;
-    let picks: Vec<_> = (0..n)
-        .map(|i| {
-            let plate = &state.body(&format!("P{i}")).unwrap().body;
-            let side = plate
-                .face_hits_by_ray([at(i) + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0])
-                .unwrap()
-                .into_iter()
-                .find(|hit| (hit.point[0] - at(i) - 8.0).abs() < 1e-6)
-                .unwrap();
-            let top = base
-                .face_hits_by_ray([at(i) + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0])
-                .unwrap()
-                .into_iter()
-                .find(|hit| (hit.point[2] - 8.0).abs() < 1e-6)
-                .unwrap();
-            json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
-                {"face": side.point, "body": format!("P{i}"), "index": side.face},
-                {"face": top.point, "body": "Base", "index": top.face}
-            ]}})
-        })
-        .collect();
-    picks.into_iter().map(|p| h.app.run("weld.create", p).unwrap()["id"].as_u64().unwrap()).collect()
+    let hit = |body: &str, from: [f64; 3], dir: [f64; 3], axis: usize, at: f64| {
+        let hits = state.body(body).unwrap().body.face_hits_by_ray(from, dir).unwrap();
+        hits.into_iter().find(|hit| (hit.point[axis] - at).abs() < 1e-6).unwrap()
+    };
+    let side = hit(plate, [x + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0], 0, x + 8.0);
+    let top = hit(base, [x + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0], 2, 8.0);
+    let weld = json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
+        {"face": side.point, "body": plate, "index": side.face},
+        {"face": top.point, "body": base, "index": top.face}
+    ]}});
+    h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap()
 }
 
 /// Each weld's id and where its symbol stands, as the view works them out now.
@@ -2001,13 +3371,18 @@ fn place_direct(h: &Harness, id: u64) -> Option<Resolved> {
 
 /// A change that touches no weld, or one only of them, finds again only the joints it touches:
 /// adding a parameter finds none; moving a part finds its weld's, equal to asking the kernel
-/// directly, and undoing the move finds it once more. (The part is moved by an edit of its box:
-/// a Move of it would take the base along, and with it the other plate, as welded parts move as
-/// one, #24180.)
+/// directly, and undoing the move finds it once more. The joints are apart, each on a base of its
+/// own: a part takes every part welded to it along (W85), and with one base both joints would move.
 #[test]
 fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     let mut h = Harness::new();
-    let ids = plated_base(&mut h, 2, 20.0, false);
+    let mut ids = plated_base(&mut h, 1, 20.0, false);
+    for (name, corner, size) in [("Base2", [90, -20, 0], [30, 40, 8]), ("P1", [100, -20, 8], [8, 40, 32])] {
+        let [length, width, height] = size;
+        let plate = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+        h.app.run("solid.box", plate).unwrap();
+    }
+    ids.push(weld_plate(&mut h, "Base2", "P1", 100.0));
     let first = places(&h);
     assert!(first.iter().all(|p| p.1.is_some()), "{first:?}");
     let calls = crate::model_weld_symbols::tie_calls();
@@ -2017,7 +3392,7 @@ fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     assert_eq!(places(&h), first, "the same places");
     assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no weld found again");
 
-    h.app.run("timeline.edit", json!({"feature": "p1", "set": {"corner": [23, -20, 8]}})).unwrap();
+    h.app.run("solid.move", json!({"bodies": ["P1"], "translate": [3, 0, 0]})).unwrap();
     let moved = places(&h);
     assert_eq!(crate::model_weld_symbols::tie_calls(), calls + 1, "only the moved part's weld");
     assert_eq!(moved[0], first[0]);

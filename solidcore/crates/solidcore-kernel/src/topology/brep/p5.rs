@@ -1173,7 +1173,19 @@ fn prepare_vertex_join(
         if let Some(analytic) =
             surviving_copy.create_analytic_curve(k, &surviving_copy.natural_interval())?
         {
-            surviving_copy = analytic;
+            // Not upstream (#36787): two arcs of an ellipse whose radii differ by a few 1e-12
+            // (the rim of a wall that leans by a hair) read as a circle there, but are not
+            // one to rounding, and a B-rep's record refuses a circle its own form is off.
+            // Such a curve stays the exact form it was joined as.
+            let is_its_form = match analytic.kind() {
+                crate::curve::curve::CurveKind::Ellipse(e) => {
+                    crate::curve::from_parameters::ellipse_form_is_exact(e)?
+                }
+                _ => true,
+            };
+            if is_its_form {
+                surviving_copy = analytic;
+            }
         }
         // Not upstream (#30988): between curves, where a piece is not straight, a joined curve
         // that is would have dropped it (the B-spline join's line test, made at the gap, takes
@@ -3547,7 +3559,7 @@ pub fn stitch_and_orient_with_identity(
     options: &StitchAndOrientOptions,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, None, true)
+    stitch_and_orient_searching(k, b, options, identity, None, true, false)
 }
 
 /// [`stitch_and_orient_with_identity`] of the faces of one solid, in a B-rep that held
@@ -3571,7 +3583,7 @@ pub(crate) fn stitch_and_orient_one_solid(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
     outside: FaceuseId,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, Some(outside), true)
+    stitch_and_orient_searching(k, b, options, identity, Some(outside), true, false)
 }
 
 /// Not upstream (#18166): the edge tolerances of a B-rep before [`stitch_and_orient`]'s
@@ -3584,11 +3596,11 @@ pub(crate) fn stitch_and_orient_one_solid(
 /// edge the stitch joined (it holds more edge uses than before, or is new with two or more)
 /// covers its UV trims after the orientation, on the trims the B-rep ends with
 /// ([`crate::topology::edgeuse::p3::cover_joined_trims`], #20373).
-struct StitchRaises(BTreeMap<EdgeId, (u64, usize)>);
+pub(super) struct StitchRaises(BTreeMap<EdgeId, (u64, usize)>);
 
 impl StitchRaises {
     /// The tolerance and the number of edge uses of every edge of `b`.
-    fn before(b: &Brep) -> Self {
+    pub(super) fn before(b: &Brep) -> Self {
         Self(
             b.edges()
                 .iter()
@@ -3602,7 +3614,7 @@ impl StitchRaises {
     /// the B-rep's edge order: an edge the join raised (`UpdateObjectTolerance`) but no face
     /// bound did covers its trims nowhere else, and one a face bound raised covered them on
     /// the trims before the orientation; covering again only raises where a trim needs it.
-    fn joined(&self, b: &Brep) -> Vec<EdgeId> {
+    pub(super) fn joined(&self, b: &Brep) -> Vec<EdgeId> {
         b.edges()
             .iter()
             .filter(|(e, rec)| match self.0.get(e) {
@@ -3680,7 +3692,22 @@ pub fn stitch_and_orient_open(
     options: &StitchAndOrientOptions,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, None, false)
+    stitch_and_orient_searching(k, b, options, identity, None, false, false)
+}
+
+/// [`stitch_and_orient`] of a closed solid whose faces' shared edges coincide by construction:
+/// first a pass that matches vertices and edges within the B-rep's tolerance itself and
+/// squeezes out no edge ([`super::p4::stitch_faces_exact_sweep_with`]). Where it leaves an open
+/// edge, the passes of [`stitch_and_orient`] follow. Those start at twice the tolerance and
+/// squeeze out shorter edges, so they glued the opposite sides of a drafted extrusion's far
+/// cap two tolerances wide (#32256). Not upstream.
+///
+/// # Errors
+///
+/// Those of [`stitch_and_orient`].
+pub(crate) fn stitch_and_orient_exact_first(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    let options = StitchAndOrientOptions::default();
+    stitch_and_orient_searching(k, b, &options, None, None, true, true)
 }
 
 /// Stitches a linear sweep whose walls and caps are built from identical profile curves: matches
@@ -3735,7 +3762,8 @@ pub fn stitch_and_orient_exact_sweep_with(
 }
 
 /// The stitch passes and the orientation; with `second_pass`, a second pass at the larger
-/// tolerance when the first leaves more than one lamina edge.
+/// tolerance when the first leaves more than one lamina edge; with `exact_first`, the pass of
+/// [`stitch_and_orient_exact_first`] before them, and them only where it leaves a lamina edge.
 fn stitch_and_orient_searching(
     k: &mut Kernel,
     b: &mut Brep,
@@ -3743,20 +3771,28 @@ fn stitch_and_orient_searching(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
     outside: Option<FaceuseId>,
     second_pass: bool,
+    exact_first: bool,
 ) -> Result<()> {
     k.check_cancelled(OP)?;
     let raises = StitchRaises::before(b);
     let mut lamina = 0;
     let mut tolerance = initial_stitch_tolerance(b.tolerance(), options.stitch_tolerance);
-    stitch_faces(
-        k,
-        b,
-        tolerance,
-        options.allow_spine_edges,
-        &mut lamina,
-        identity,
-        outside,
-    )?;
+    let closed = exact_first && {
+        let tol = b.tolerance();
+        super::p4::stitch_faces_exact_sweep_with(k, b, tol, identity, false, true)?.lamina_edges
+            == 0
+    };
+    if !closed {
+        stitch_faces(
+            k,
+            b,
+            tolerance,
+            options.allow_spine_edges,
+            &mut lamina,
+            identity,
+            outside,
+        )?;
+    }
     if second_pass && lamina > 1 {
         tolerance = if options.stitch_tolerance <= 0.0 {
             tolerance * 20.0
@@ -4242,21 +4278,16 @@ pub fn transform_with_notifications(
 }
 
 /// Not upstream (tangency-labs/solidcraft#34228): [`transform_with_notifications`] for a step
-/// of a matrix's transform that a mirror follows
-/// ([`crate::topology::brep::mirror::transform_matrix`], which takes a reflection apart into
-/// rigid moves and mirrors). The mirror replaces every face's surface and removes and makes
-/// again every UV trim (`RemoveUVTrimCurves`, `CreateUVTrimCurves`), so the trims this step
-/// moves are gone before anything reads them. A rigid move proves each of its trims covered
-/// again ([`crate::topology::edgeuse::p3::cover_moved_trims`]); here that proof would be of
-/// trims about to be dropped, and it was most of the time a reflection took on a body with
-/// many curved faces (an imported part: seconds for each mirror). This step skips it; the
-/// trims the mirror makes raise their edges as any new trim does, and the step after the last
-/// mirror proves them as any rigid move does. Otherwise as [`transform_with_notifications`].
+/// of a reflection ([`crate::topology::brep::mirror::transform_matrix`], which takes one apart
+/// into rigid moves and mirrors). A rigid move proves each of its trims covered again
+/// ([`crate::topology::edgeuse::p3::cover_moved_trims`]), which is most of the time a move takes
+/// on a body with many curved faces. The reflection is proved once, as a whole, after its last
+/// step, so its steps skip that. Otherwise as [`transform_with_notifications`].
 ///
 /// # Errors
 ///
 /// As [`transform_with_notifications`].
-pub(crate) fn transform_ahead_of_mirror(
+pub(crate) fn transform_without_proof(
     k: &mut Kernel,
     b: &mut Brep,
     placement: &Axis2Placement,
@@ -4481,8 +4512,8 @@ fn transform_in(
             )?);
             None
         }
-        // (#34228: not ahead of a mirror, which makes every trim again: `prove_trims` false,
-        // [`transform_ahead_of_mirror`])
+        // (#34228: not for a step of a transform that proves its trims later: `prove_trims` false,
+        // [`transform_without_proof`])
         _ if rigid && prove_trims => {
             crate::topology::edgeuse::p3::trims_before_move(k, b, &brep_edges(b)?)?
         }

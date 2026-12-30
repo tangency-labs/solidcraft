@@ -13,14 +13,22 @@
 //! Two features a small gap apart and curved apart (a rod beside a rod, or along a plate) hardly
 //! turn the points towards each other in a round, so the rounds run out first. Where both features
 //! are known in closed form, such a pair is also measured from the [`Core`] of one (a cylinder's
-//! axis), where the gap is no longer small. Every pair kept is of two points on the bodies, so a
-//! pair found this way can only bring the answer closer to the minimum.
+//! axis), where the gap is no longer small, and by a search along an edge (a pin's rim in a
+//! countersink) or along a face's axis ([`along_spine`]). Where the features also run side by side
+//! along a curve (a rod along the top of a ring), the rounds from the core slow down as well, and go
+//! on in growing steps ([`stride`]), which also find how deep the two reach into each other there.
+//! Every pair kept is of two points on the bodies, so a pair found this way can only bring the
+//! answer closer to the minimum. The answer is exact where no two features tried may come nearer:
+//! not where the rounds between two ran out while the gap was closing towards less, and nothing else
+//! found where those come nearest.
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use cad_geom::facing::{Core, same_way_round};
+use cad_geom::det::DetMath;
+use cad_geom::facing::{Core, Spine, nearest_to_balls, same_way_round, stride};
+use cad_geom::least::{left_to_fall, nearest_on_curve};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -29,7 +37,7 @@ use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::api::BackendError;
-use crate::api::body_values::Penetration;
+use crate::api::body_values::{BodyGap, Penetration};
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
 use crate::{KernelError, Result, guard};
@@ -45,7 +53,8 @@ pub struct DistanceShape<'a> {
     /// Optional column-major rigid transform mapping `mesh` into `body`'s world frame (`None`:
     /// identity), so placed occurrences share one definition mesh without cloning it.
     mesh_transform: Option<[[f64; 4]; 4]>,
-    set: TriangleSet,
+    /// Read only once built, so shapes of one mesh where it stands may share it.
+    set: Arc<TriangleSet>,
     chord: f64,
     faces: OnceLock<Vec<OnceLock<Option<ExactSurface>>>>,
     edges: OnceLock<Vec<OnceLock<Option<(ExactCurve, [f64; 2])>>>>,
@@ -62,6 +71,10 @@ const MAX_ROUNDS: usize = 400;
 const CORE_ROUNDS: usize = 32;
 /// How far behind a plane its [`Core`] lies, in sizes of the larger body.
 const PLANE_CORE_SIZES: f64 = 1e3;
+/// Places along an edge or a [`Spine`] the distance to the other feature is read at, to find each dip.
+const SPINE_SAMPLES: u32 = 32;
+/// Gaps that differ by less than this, in sizes of the larger body, are one gap.
+const SAME_GAP: f64 = 1e-9;
 
 /// Column-major 4x4 affine point transform.
 fn apply_point(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
@@ -86,6 +99,18 @@ impl<'a> DistanceShape<'a> {
         mesh: &'a Mesh,
         mesh_transform: Option<[[f64; 4]; 4]>,
         set: TriangleSet,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        Self::with_shared_triangle_set(body, mesh, mesh_transform, Arc::new(set), chord)
+    }
+
+    /// [`DistanceShape::with_triangle_set`] with a set another shape may hold too: one built
+    /// before from the same mesh and placement, so it is not built again.
+    pub fn with_shared_triangle_set(
+        body: &'a Body,
+        mesh: &'a Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: Arc<TriangleSet>,
         chord: f64,
     ) -> DistanceShape<'a> {
         let chord = if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
@@ -136,6 +161,11 @@ impl<'a> DistanceShape<'a> {
     fn surface(&self, face: usize) -> Option<FaceSurface> {
         let slots = self.surfaces.get_or_init(|| (0..self.body.face_count()).map(|_| OnceLock::new()).collect());
         *slots.get(face)?.get_or_init(|| surface_of(self.body.record(), face))
+    }
+
+    /// Whether feature `f` is a face in a plane.
+    fn is_plane(&self, f: Feature) -> bool {
+        matches!(f, Feature::Face(i) if matches!(self.surface(i), Some(FaceSurface::Plane { .. })))
     }
 
     /// A projected point belongs to a face only when its distance to the trimmed face is
@@ -189,30 +219,13 @@ impl<'a> DistanceShape<'a> {
         }
     }
 
-    /// The point of edge `i` nearest `p`, with the edge's direction there: the nearest of evenly
-    /// spaced points along it (or the last call's), narrowed between its neighbours by golden
-    /// section on the record curve's own points.
+    /// The point of edge `i` nearest `p`, with the edge's direction there ([`nearest_on_curve`], from
+    /// the last call's if there was one), on the record curve's own points.
     fn edge_nearest(&self, i: usize, p: Vec3, hint: &mut Hint) -> Option<(Vec3, Vec3)> {
         let (c, [t0, t1]) = self.edge_eval(i)?;
         let (t0, t1) = (*t0, *t1);
-        let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
-        let n = 32;
-        let step = (t1 - t0) / f64::from(n);
-        let start = match hint.t {
-            Some(t) if dist(t).is_finite() => t,
-            _ => (0..=n).map(|k| t0 + step * f64::from(k)).min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?,
-        };
-        let (mut lo, mut hi) = ((start - step).max(t0), (start + step).min(t1));
-        let golden = 0.5 * (5f64.sqrt() - 1.0);
-        for _ in 0..80 {
-            let (x, y) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
-            if dist(x) <= dist(y) {
-                hi = y;
-            } else {
-                lo = x;
-            }
-        }
-        let t = [0.5 * (lo + hi), t0, t1].into_iter().min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?;
+        let closed_within = 1e-9 * self.body.size().max(1.0);
+        let t = nearest_on_curve(&|t| c.point(t), [t0, t1], p, SPINE_SAMPLES, hint.t, closed_within)?;
         hint.t = Some(t);
         let q = c.point(t)?;
         let h = (t1 - t0) * 1e-6;
@@ -268,30 +281,43 @@ struct Pair {
     distance: f64,
     on_a: Vec3,
     on_b: Vec3,
+    /// Whether the features come no nearer round here: `false` where a search ran out on the way.
+    least: bool,
 }
 
 impl Pair {
-    fn new(on_a: Vec3, on_b: Vec3) -> Option<Pair> {
+    fn new(on_a: Vec3, on_b: Vec3, least: bool) -> Option<Pair> {
         let distance = on_a.dist(on_b);
-        distance.is_finite().then_some(Pair { distance, on_a, on_b })
+        distance.is_finite().then_some(Pair { distance, on_a, on_b, least })
     }
 
     /// The same points with the bodies' places exchanged.
     fn swapped(self) -> Pair {
-        Pair { distance: self.distance, on_a: self.on_b, on_b: self.on_a }
+        Pair { on_a: self.on_b, on_b: self.on_a, ..self }
     }
 }
 
-/// Settle a pair of points on features `fa` of `a` and `fb` of `b`, starting from `pb` on `b`:
-/// the pair, and whether it came to rest before the rounds ran out.
-fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<(Pair, bool)> {
+/// Two features' nearest points as the rounds leave them.
+#[derive(Clone, Copy)]
+struct Settled {
+    pair: Pair,
+    /// Whether the points came to rest before the rounds ran out.
+    rested: bool,
+    /// What the gap was closing towards, going by the rounds: its own where it came to rest or
+    /// closed no more, and where it wasn't slowing down, less by its last quarter's fall.
+    towards: f64,
+}
+
+/// Settle a pair of points on features `fa` of `a` and `fb` of `b`, starting from `pb` on `b`.
+fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<Settled> {
     let (mut ha, mut hb) = (Hint::default(), Hint::default());
     let size = a.body.size().max(b.body.size()).max(1.0);
     let scale = size.max(pb.len());
     let mut q = b.project(fb, pb, &mut hb)?;
     let mut p = a.project(fa, q, &mut ha)?;
     let mut moved = f64::INFINITY;
-    for _ in 0..MAX_ROUNDS {
+    let mut gaps = [f64::INFINITY; 3];
+    for round in 1..=MAX_ROUNDS {
         let q2 = b.project(fb, p, &mut hb)?;
         let p2 = a.project(fa, q2, &mut ha)?;
         moved = p2.dist(p).max(q2.dist(q));
@@ -300,9 +326,18 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
         if moved <= 1e-12 * scale {
             break;
         }
+        // Halfway, after three quarters of the rounds and after the last.
+        if round * 2 >= MAX_ROUNDS && round % (MAX_ROUNDS / 4) == 0 {
+            gaps = [gaps[1], gaps[2], p.dist(q)];
+        }
     }
     // Far from the origin `scale` stops the rounds at a step that is not yet small for the bodies.
-    Some((Pair::new(p, q)?, moved <= 1e-12 * size))
+    let rested = moved <= 1e-12 * size;
+    // A step no larger than the coordinates' rounding is none.
+    let still = rested || moved <= 64.0 * f64::EPSILON * scale;
+    let left = if still { 0.0 } else { left_to_fall(gaps, 1e-12 * size).unwrap_or((gaps[1] - gaps[2]).max(0.0)) };
+    let pair = Pair::new(p, q, still)?;
+    Some(Settled { pair, rested, towards: pair.distance - left })
 }
 
 /// Whether feature `f` of `s` is known in closed form: an analytic surface, or a line, a circle or
@@ -322,7 +357,8 @@ fn closed_form(s: &DistanceShape, f: Feature) -> bool {
 /// The pairs of points on features `fa` of `a` and `fb` of `b` found from the features' cores, for
 /// a pair `slow` whose rounds ran out: none unless both are known in [`closed_form`]. Where one
 /// lies on the other side of the faces from `slow`, the faces cross between the two, and the
-/// crossing is given too.
+/// crossing is given too. With them come those along an edge, or along a face's axis where no core
+/// gave the least ([`along_spine`]).
 fn settle_from_cores(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, slow: Pair) -> Vec<Pair> {
     if !closed_form(a, fa) || !closed_form(b, fb) {
         return Vec::new();
@@ -332,7 +368,64 @@ fn settle_from_cores(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feat
         out.extend(crossing(a, fa, b, fb, slow, pair));
         out.push(pair);
     }
+    if matches!((fa, fb), (Feature::Face(_), Feature::Face(_))) && out.iter().any(|pair| pair.least) {
+        return out;
+    }
+    out.extend(along_spine(a, fa, b, fb));
     out
+}
+
+/// Where one of the features comes nearest the other along an edge, or along the axis or the ring of
+/// a turned face ([`Spine`]), a pair for each such place: none where neither is either.
+///
+/// The gap is there a function of one parameter, so each dip of it is closed in on from both sides
+/// ([`nearest_to_balls`]). The rounds have no such hold: a rim of radius `r` that stands `o` to one
+/// side in a countersink turns by about `o / r` of what is left each round, and the point of the
+/// countersink nearest the rim's centre, its [`Core`], may be far from both.
+fn along_spine(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature) -> Vec<Pair> {
+    let of_b = || nearest_along((b, fb), (a, fa)).into_iter().map(Pair::swapped).collect::<Vec<_>>();
+    // An edge first: it is all on its body, where a face's nearest point may lie past its boundary.
+    if matches!((fa, fb), (Feature::Face(_), Feature::Edge(_))) {
+        return of_b();
+    }
+    let along = nearest_along((a, fa), (b, fb));
+    if along.is_empty() { of_b() } else { along }
+}
+
+/// The balls face `i` of `s` is the outside of, as far along its axis as the face goes.
+fn spine_of(s: &DistanceShape, i: usize) -> Option<Spine> {
+    let surface = s.surface(i)?;
+    // The face lies between its parameters' corners. A corner without a normal is at the apex.
+    let corners = |apex: Vec3| {
+        let at = s.body.with_trimmed_face(i, |face| {
+            let [[u0, u1], [v0, v1]] = face.uv_bounds();
+            [[u0, v0], [u1, v0], [u0, v1], [u1, v1]].map(|uv| face.sample(uv).map_or(apex.into(), |at| at.point))
+        });
+        at.ok().flatten()
+    };
+    match surface {
+        FaceSurface::Cylinder { origin, axis, radius } => Spine::of_cylinder(origin, axis, radius, &corners(origin)?),
+        FaceSurface::Cone { apex, axis, half_angle } => Spine::of_cone(apex, axis, half_angle, &corners(apex)?),
+        FaceSurface::Torus { center, axis, major, minor } if major > 0.0 => Some(Spine::Ring { center, axis, radius: major, ball: minor }),
+        FaceSurface::Plane { .. } | FaceSurface::Sphere { .. } | FaceSurface::Torus { .. } => None,
+    }
+}
+
+/// The pairs on features `fa` of `a` and `fb` of `b` where `fa` comes nearest `fb`, going along it
+/// if it is an edge, or else along its [`Spine`] ([`nearest_to_balls`]). None where it has neither,
+/// or where `fb` reaches into one of the spine's balls: they overlap, or `fa` is the hollow side of
+/// its surface.
+fn nearest_along((a, fa): (&DistanceShape, Feature), (b, fb): (&DistanceShape, Feature)) -> Vec<Pair> {
+    // One that only touches a ball may read as this far in.
+    let inside = SAME_GAP * a.body.size().max(b.body.size()).max(1.0);
+    let facing = |ball: &dyn Fn(f64) -> Option<(Vec3, f64)>, range: [f64; 2]| {
+        nearest_to_balls(ball, range, SPINE_SAMPLES, &|p| b.project(fb, p, &mut Hint::default()), inside)
+    };
+    let on_b = match fa {
+        Feature::Edge(i) => a.edge_eval(i).map(|(curve, range)| facing(&|t| curve.point(t).map(|p| (p, 0.0)), *range)),
+        Feature::Face(i) => spine_of(a, i).map(|spine| facing(&|t| spine.ball(t), spine.range())),
+    };
+    on_b.into_iter().flatten().filter_map(|q| Pair::new(a.project(fa, q, &mut Hint::default())?, q, true)).collect()
 }
 
 /// The pairs whose point on feature `fa` of `a` is the one nearest a core of feature `fb` of `b`,
@@ -346,17 +439,26 @@ fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Featur
     let from = |core: Core| {
         let mut hint = Hint::default();
         let mut p = a.project(fa, core.nearest(start)?, &mut hint)?;
+        let mut moved = f64::INFINITY;
         for _ in 0..CORE_ROUNDS {
             let next = a.project(fa, core.nearest(p)?, &mut hint)?;
-            let moved = next.dist(p);
+            moved = next.dist(p);
             p = next;
             if moved <= 1e-10 * size {
                 break;
             }
         }
-        Pair::new(p, b.project(fb, p, &mut Hint::default())?)
+        let rested = moved <= 1e-10 * size;
+        let nearest_on = |p: Vec3, mut hint: Hint| a.project(fa, p, &mut hint).map(|q| (q, hint));
+        let further = if rested { None } else { stride(&core, (p, hint), size, CORE_ROUNDS, nearest_on) };
+        let further = further.and_then(|p| Pair::new(p, b.project(fb, p, &mut Hint::default())?, false));
+        let q = b.project(fb, p, &mut Hint::default())?;
+        // The point nearest a core need not be the one nearest the feature (a countersink's, from the
+        // centre of a rim in it): it is where the one nearest the feature's point is the same.
+        let stays = a.project(fa, q, &mut hint)?.dist(p) <= SAME_GAP * size;
+        Some([Pair::new(p, q, rested && stays), further])
     };
-    cores_of(b, fb, size).into_iter().flatten().filter_map(from).collect()
+    cores_of(b, fb, size).into_iter().flatten().filter_map(from).flatten().flatten().collect()
 }
 
 /// Where the features cross between the pairs `outside` and `inside`, when the bodies lie the
@@ -372,7 +474,7 @@ fn crossing(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, outs
     for _ in 0..64 {
         let p = a.project(fa, (lo + hi) * 0.5, &mut ha)?;
         let q = b.project(fb, p, &mut hb)?;
-        let pair = Pair::new(p, q)?;
+        let pair = Pair::new(p, q, true)?;
         if pair.distance < best.distance {
             best = pair;
         }
@@ -414,7 +516,7 @@ enum Search {
 
 fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, search: Search) -> Result<BodyDistance> {
     let slack = 2.0 * (a.chord + b.chord);
-    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
+    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false, unproved: 0.0 };
     if a.body.is_mesh() || b.body.is_mesh() {
         return Ok(mesh);
     }
@@ -430,35 +532,51 @@ fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, sear
     let mut seeds: Vec<((u32, u32), MeshClosest)> = seeds.into_iter().collect();
     seeds.sort_by(|x, y| x.1.distance.total_cmp(&y.1.distance).then(x.0.cmp(&y.0)));
     seeds.truncate(MAX_FACE_PAIRS);
-    let contact_tol = 1e-12 * a.body.size().max(b.body.size()).max(1.0);
+    let size = a.body.size().max(b.body.size()).max(1.0);
+    let (contact_tol, same_gap) = (1e-12 * size, SAME_GAP * size);
+    let tolerance = a.body.tolerance().max(b.body.tolerance());
     let best = guard("body distance", || {
         let mut best: Option<BodyDistance> = None;
         let mut tried = std::collections::HashSet::new();
-        'search: for ((fa, fb), c) in &seeds {
+        // The least that two features whose nearest points weren't found may still come to.
+        let mut nearest_open = f64::INFINITY;
+        for ((fa, fb), c) in &seeds {
             for xa in a.features(*fa, c.a) {
                 for xb in b.features(*fb, c.b) {
                     if !tried.insert((xa, xb)) {
                         continue;
                     }
-                    let Some((settled, rested)) = settle(a, xa, b, xb, c.b) else { continue };
+                    let Some(Settled { pair: settled, rested, towards }) = settle(a, xa, b, xb, c.b) else { continue };
                     let holds = |s: &DistanceShape, f: Feature, x: Vec3| match f {
                         Feature::Face(i) => s.on_face(i as u32, x),
                         Feature::Edge(_) => Ok(true),
                     };
                     let more = if rested || search == Search::RoundsOnly { Vec::new() } else { settle_from_cores(a, xa, b, xb, settled) };
-                    for Pair { distance, on_a, on_b } in std::iter::once(settled).chain(more) {
+                    // The least of the two features is known where the rounds gave it, or another search
+                    // gave one as near. Two planes come nearest at an edge of one of the faces, and as
+                    // their meshes lie in them, that edge is at the nearest mesh points and is tried too.
+                    let known = settled.least
+                        || (a.is_plane(xa) && b.is_plane(xb))
+                        || more.iter().any(|pair| pair.least && pair.distance <= settled.distance + same_gap);
+                    if !known && holds(a, xa, settled.on_a)? && holds(b, xb, settled.on_b)? {
+                        // Nothing says how near two features in closed form come where no search found
+                        // it. A spline is a fit, and is where it is to the bodies' tolerance.
+                        let closed = closed_form(a, xa) && closed_form(b, xb);
+                        nearest_open = nearest_open.min(if closed { 0.0 } else { towards + tolerance });
+                    }
+                    for Pair { distance, on_a, on_b, .. } in std::iter::once(settled).chain(more) {
                         // Whether a point is on its face is the dear part: asked only of a nearer pair.
                         if best.is_none_or(|bd| distance < bd.distance) && holds(a, xa, on_a)? && holds(b, xb, on_b)? {
-                            best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true });
+                            best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true, unproved: 0.0 });
                             if distance <= contact_tol {
-                                break 'search;
+                                return Ok(best);
                             }
                         }
                     }
                 }
             }
         }
-        Ok(best)
+        Ok(best.map(|bd| BodyDistance { exact: bd.distance <= nearest_open + same_gap, ..bd }))
     })?;
     // The exact minimum lies within the chords of the mesh's; an answer outside that went astray.
     let chords = a.chord + b.chord + 1e-9 * a.body.size().max(b.body.size()).max(1.0);
@@ -677,7 +795,8 @@ pub use solidcraft_kernel_api::body_values::Members;
 /// # Errors
 ///
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
-/// closest points or refuses the solve.
+/// closest points or refuses the solve; [`KernelError::Stopped`] and [`KernelError::Internal`]
+/// where the solve was stopped or failed inside the kernel.
 pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result<Option<BodyDistance>> {
     let (Some(form_a), Some(form_b)) = (exact_body(a)?, exact_body(b)?) else { return Ok(None) };
     let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
@@ -687,19 +806,25 @@ pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result
         let curve = ops_a.edge_curve(order_a, edge).map_err(|e| failed(&e))?;
         let c = ops_b.closest_to_curve(order_b, faces, to_edges, &curve).map_err(|e| failed(&e))?;
         let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
-        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true };
-        if best.is_none_or(|bd| found.distance < bd.distance) {
-            best = Some(found);
-        }
+        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: c.unproved };
+        best = Some(best.map_or(found, |bd| nearer(bd, found)));
     }
     Ok(best)
+}
+
+/// The nearer of two found distances, with how much less the least of both could still be.
+fn nearer(best: BodyDistance, found: BodyDistance) -> BodyDistance {
+    let least = (found.distance - found.unproved).min(best.distance - best.unproved);
+    let near = if found.distance < best.distance { found } else { best };
+    BodyDistance { unproved: near.distance - least, ..near }
 }
 
 /// The closest points between trimmed faces of two B-rep bodies, including their exact
 /// boundary curves and vertices. `None` for a mesh body, whose triangles are its geometry.
 ///
 /// # Errors
-/// [`KernelError::Failed`] when the kernel cannot take either body or answer the solve.
+/// [`KernelError::Failed`] when the kernel cannot take either body or answer the solve; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Result<Option<BodyDistance>> {
     if a.is_mesh() || b.is_mesh() {
         return Ok(None);
@@ -707,7 +832,7 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     let (Some(form_a), Some(form_b)) = (exact_body(a)?, exact_body(b)?) else { return Ok(None) };
     let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
     let c = ops_a.closest_faces(order_a, faces, ops_b, order_b, to).map_err(|e| failed(&e))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 impl Body {
@@ -771,20 +896,35 @@ impl Body {
 /// # Errors
 ///
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
-/// closest point or refuses the solve.
+/// closest point or refuses the solve; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistance>> {
     // A body another kernel holds: its kernel's nearest point, when it gives one, so no record
     // is made.
     if let Some(given) = b.held_closest_to_point(p, to) {
         let found = given?.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true }));
+        return Ok(Some(BodyDistance { distance: found.1, from: p, to: found.0, exact: true, unproved: 0.0 }));
     }
     let Some(form_b) = exact_body(b)? else { return Ok(None) };
     let (ops_b, order_b) = &*form_b;
     let (faces, edges) = members(to);
     let c = ops_b.closest_to_point(order_b, faces, edges, [p.x, p.y, p.z]).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
+}
+
+/// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is
+/// `p`. `None` for a mesh body, and for a body with an edge or a face the kernel can't bound (an
+/// offset surface).
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a B-rep body the kernel can't take or a search it refuses.
+pub fn point_farthest(p: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
+    let Some(form) = exact_body(b)? else { return Ok(None) };
+    let (ops, _) = &*form;
+    let found = ops.farthest_from_point([p.x, p.y, p.z]).map_err(|e| failed(&e))?;
+    Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
 /// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
@@ -814,14 +954,79 @@ pub(crate) fn points_to_every_face(points: &[Vec3], b: &Body) -> Result<Option<V
 ///
 /// # Errors
 ///
-/// [`KernelError::Failed`] when the kernel cannot take the body or measure the segment.
+/// [`KernelError::Failed`] when the kernel cannot take the body or measure the segment; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Result<Option<BodyDistance>> {
     let Some(form) = exact_body(body)? else { return Ok(None) };
     let (ops, order) = &*form;
     let (faces, edges) = members(to);
     let c = ops.closest_to_segment(order, faces, edges, start.into(), end.into()).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+    Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
+}
+
+/// The wire body of `path`, one edge for each of its pieces, with its edges' order.
+fn path_wire(path: &[crate::PathSeg]) -> Result<(solidcore_ops::Body, solidcore_ops::Order)> {
+    let curves = path.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<Vec<_>>>()?;
+    let wire = solidcore_ops::body::make_wire(&curves).map_err(|e| failed(&e))?;
+    let order = wire.own_order();
+    Ok((wire, order))
+}
+
+/// The nearest of the closest points `solve` finds for each edge of `path`'s wire.
+fn nearest_of_path(
+    path: &[crate::PathSeg],
+    mut solve: impl FnMut(&solidcore_ops::EdgeCurve) -> solidcore_ops::Result<Option<solidcore_ops::MembersClosest>>,
+) -> Result<BodyDistance> {
+    let (wire, order) = path_wire(path)?;
+    let mut best: Option<BodyDistance> = None;
+    for edge in 0..path.len() {
+        let curve = wire.edge_curve(&order, edge).map_err(|e| failed(&e))?;
+        let c = solve(&curve).map_err(|e| failed(&e))?;
+        let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
+        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: c.unproved };
+        best = Some(best.map_or(found, |b| nearer(b, found)));
+    }
+    best.ok_or_else(|| KernelError::Invalid("measure: the curve has no pieces".into()))
+}
+
+/// The closest points of `path`, a connected run of exact curves (a sketch spline's pieces), and
+/// the selected faces or edges of `body`. `from` lies on the path. A mesh body gives `None`.
+///
+/// # Errors
+///
+/// [`KernelError`] when the pieces don't connect, or the kernel cannot take the body or answer
+/// the solve.
+pub fn path_closest(path: &[crate::PathSeg], body: &Body, to: Members) -> Result<Option<BodyDistance>> {
+    let Some(form) = exact_body(body)? else { return Ok(None) };
+    let (ops, order) = &*form;
+    let (faces, edges) = members(to);
+    nearest_of_path(path, |curve| ops.closest_to_curve(order, faces, edges, curve)).map(Some)
+}
+
+/// The closest points of two connected runs of exact curves. `from` lies on `a`, `to` on `b`.
+///
+/// # Errors
+///
+/// As [`path_closest`]'s.
+pub fn paths_closest(a: &[crate::PathSeg], b: &[crate::PathSeg]) -> Result<BodyDistance> {
+    let (wire, order) = path_wire(b)?;
+    let edges: Vec<usize> = (0..b.len()).collect();
+    nearest_of_path(a, |curve| wire.closest_to_curve(&order, &[], &edges, curve))
+}
+
+/// The closest points of a connected run of exact curves and the point `p`. `from` lies on the
+/// path, `to` is `p`.
+///
+/// # Errors
+///
+/// As [`path_closest`]'s.
+pub fn path_point_closest(path: &[crate::PathSeg], p: Vec3) -> Result<BodyDistance> {
+    let (wire, order) = path_wire(path)?;
+    let edges: Vec<usize> = (0..path.len()).collect();
+    let c = wire.closest_to_point(&order, &[], &edges, p.into()).map_err(|e| failed(&e))?;
+    let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
+    Ok(BodyDistance { distance: c.distance, from: Vec3::from(c.to), to: p, exact: true, unproved: 0.0 })
 }
 
 /// Certified non-boolean test for whether two solid B-rep bodies share no interior volume
@@ -831,6 +1036,13 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
 /// `Some(false)` when real interior overlap is proved, and `None` for mesh bodies, conversion
 /// errors, or undecided geometry.
 pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
+    interiors_disjoint_within(a, b, None).unwrap_or_default()
+}
+
+/// [`interiors_disjoint`] with at most `polls` of the kernel's work, no limit when `None`. The outer
+/// `None` says that ran out before the answer; `Some(None)` is a pair left undecided. A kernel that
+/// holds both bodies answers without a limit.
+fn interiors_disjoint_within(a: &Body, b: &Body, polls: Option<usize>) -> Option<Option<bool>> {
     // Two bodies one other kernel holds: its answer, when it gives one, so no record is made.
     if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
         && ha.backend() == hb.backend()
@@ -840,13 +1052,430 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
                 None
             })
     {
-        return given;
+        return Some(given);
     }
-    let (Some(form_a), Some(form_b)) = (exact_body(a).ok()?, exact_body(b).ok()?) else {
-        return None;
+    let (Ok(Some(form_a)), Ok(Some(form_b))) = (exact_body(a), exact_body(b)) else {
+        return Some(None);
     };
     let ((ops_a, _), (ops_b, _)) = (&*form_a, &*form_b);
-    ops_a.interiors_disjoint(ops_b).ok().flatten()
+    let answer = match polls {
+        None => ops_a.interiors_disjoint(ops_b),
+        Some(mut polls) => ops_a.interiors_disjoint_within(ops_b, &mut polls),
+    };
+    match answer {
+        Err(solidcore_ops::Error::OutOfFuel { .. }) => None,
+        answer => Some(answer.ok().flatten()),
+    }
+}
+
+/// The first two of `bodies` (their positions, the lower first) that are solids sharing material.
+/// `None` where no two do, or where it could not be worked out: only an overlap found counts.
+/// Surface and mesh bodies are passed over, and only solids whose exact boxes meet are compared.
+///
+/// A body in several pieces is compared piece by piece, as the boolean often
+/// fails on pieces that touch; where its pieces can't be told, it is compared whole. The pieces of
+/// one body are not compared with each other.
+///
+/// Bodies that touch share no material, nor do ones into each other by so little that sewing them at
+/// `tol` (0: none given) still gives a body of the right volume ([`only_touch`]).
+///
+/// # Errors
+///
+/// The watch's or the caller's stop.
+pub fn first_overlap(bodies: &[&Body], tol: f64) -> Result<Option<[usize; 2]>> {
+    let (mut pieces, mut of) = (Vec::new(), Vec::new());
+    for (at, body) in bodies.iter().enumerate().filter(|(_, b)| !b.is_mesh() && !b.is_surface()) {
+        let own = solid_pieces(body)?.unwrap_or_else(|| vec![(*body).clone()]);
+        of.resize(of.len() + own.len(), at);
+        pieces.extend(own);
+    }
+    let mut pairs: Vec<_> = crate::ops::overlapping_piece_pairs(&pieces)
+        .into_iter()
+        .filter_map(|[i, j]| Some(([*of.get(i)?, *of.get(j)?], pieces.get(i)?, pieces.get(j)?)))
+        .filter(|([a, b], ..)| a != b)
+        .collect();
+    pairs.sort_by_key(|&(at, ..)| at);
+    for (at, a, b) in pairs {
+        if share_material(a, b, tol)? {
+            return Ok(Some(at));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether two pieces of `body` share material: a solid closed inside another's by a stitch of
+/// loose faces at `tol`. `false` too where they only touch or it could not be worked out, as for
+/// [`first_overlap`].
+///
+/// # Errors
+///
+/// The watch's or the caller's stop.
+pub fn pieces_overlap(body: &Body, tol: f64) -> Result<bool> {
+    let Some(pieces) = solid_pieces(body)? else { return Ok(false) };
+    for [i, j] in crate::ops::overlapping_piece_pairs(&pieces) {
+        if let (Some(a), Some(b)) = (pieces.get(i), pieces.get(j))
+            && share_material(a, b, tol)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The solids `body` is made of, each with its voids, or `None` where they can't be told. Errors
+/// only on a stop.
+fn solid_pieces(body: &Body) -> Result<Option<Vec<Body>>> {
+    match pieces_with_voids(body) {
+        Err(e) if stop(&e) => Err(e),
+        Err(e) => {
+            log::debug!("overlap: a body could not be cut into its solids: {e}");
+            Ok(None)
+        }
+        Ok(pieces) => Ok(Some(pieces)),
+    }
+}
+
+/// [`solid_pieces`], an error where they can't be told.
+///
+/// The record of a stitched hollow solid can list a void's shell as a material region of its own,
+/// so [`Body::lumps`] gives the solid without its void and the shell alone, facing inward (a
+/// negative volume). Such a shell is put back with the smallest solid around it.
+fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
+    let lumps = body.lumps()?;
+    if lumps.len() < 2 {
+        return Ok(lumps);
+    }
+    let volumes = lumps.iter().map(signed_volume).collect::<Result<Vec<f64>>>()?;
+    let (sum, size) = volumes.iter().fold((0.0f64, 0.0f64), |(sum, size), v| (sum + v, size + v.abs()));
+    // A piece missing, or one measured the wrong way round.
+    let whole = body.validated_volume()?;
+    let astray = (sum - whole).abs();
+    if !astray.is_finite() || astray > 1e-6 * size {
+        return Err(KernelError::Failed(format!("the pieces' volumes {volumes:?} do not add up to the body's, {whole}")));
+    }
+    if volumes.iter().all(|v| *v > 0.0) {
+        return Ok(lumps);
+    }
+    let (mut solids, voids): (Vec<_>, Vec<_>) = volumes.into_iter().zip(&lumps).enumerate().partition(|(_, (volume, _))| *volume > 0.0);
+    solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
+    let mut groups: Vec<Vec<usize>> = solids.iter().map(|&(k, _)| vec![k]).collect();
+    for (k, (_, void)) in voids {
+        let samples = void.area_samples(void.size().max(1e-6) / 4.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
+        let points: Vec<Vec3> = samples.points.iter().map(|p| Vec3::from(p.point)).collect();
+        let mut around = None;
+        for (group, (_, (_, solid))) in groups.iter_mut().zip(&solids) {
+            if surrounds(solid, void, &points)? {
+                around = Some(group);
+                break;
+            }
+        }
+        let Some(group) = around else { return Err(KernelError::Failed("no solid lies around a void".into())) };
+        group.push(k);
+    }
+    body.parts(&groups)
+}
+
+/// The volume `piece` encloses, negative where its shell faces inward: the integration of a curved
+/// one refuses that, so it is measured turned over.
+fn signed_volume(piece: &Body) -> Result<f64> {
+    match piece.validated_volume() {
+        Err(e) if !stop(&e) => Ok(-crate::repair::turned_over(piece)?.validated_volume()?),
+        volume => volume,
+    }
+}
+
+/// Whether the shell of `void`, on which `points` lie, is in the material of `solid`: it may touch
+/// the solid's skin.
+fn surrounds(solid: &Body, void: &Body, points: &[Vec3]) -> Result<bool> {
+    let (inner, outer) = (void.exact_bounds()?, solid.exact_bounds()?.inflated(solid.tolerance().max(void.tolerance())));
+    if !outer.contains(inner.min) || !outer.contains(inner.max) {
+        return Ok(false);
+    }
+    let classes = solid.classify_points(points)?;
+    Ok(classes.contains(&PointClass::Inside) && !classes.contains(&PointClass::Outside))
+}
+
+/// Whether `e`, or the watch, says to stop.
+fn stop(e: &KernelError) -> bool {
+    crate::watch::stopped() || matches!(e, KernelError::Stopped(_))
+}
+
+/// The most material two solids that touch share, as a share of their volumes together: a stitch
+/// counts it twice, so its volume is wrong by as much.
+const TOUCH_SHARE: f64 = 1e-5;
+
+/// How far (mm) two solids that touch may be into each other whatever the tolerance.
+const TOUCH_DEPTH: f64 = 0.01;
+
+/// Whether two solids sharing the material `shared`, measured as `part`, only touch: they are into
+/// each other by no more than a stitch takes for one place anyway (a millionth of their size, or
+/// their own tolerance where that is wider), or by no more than [`TOUCH_DEPTH`] or `tol` and so
+/// little that the sewn body has the right volume. Parts of an import are often that far off.
+///
+/// The volume alone can't tell: a thin wire right through a plate shares little with it. Nor can how
+/// thick the shared part is: that wire's is as thin as the wire. So no point taken on it may be
+/// deeper under the skin of either solid, nor, for a tolerance as wide as a plate is thick, deeper
+/// than a quarter of that solid's mean thickness: a pin right through is half the plate deep. Where
+/// the depth can't be measured they are taken to overlap.
+fn only_touch(part: &crate::MassMeasure, shared: &Body, (a, b): (&Body, &Body), tol: f64) -> Result<bool> {
+    let one_place = (1e-6 * a.size().max(b.size()) + 1e-6).max(a.tolerance()).max(b.tolerance());
+    // A thin part's area is twice its face's, so it is `2 volume / area` thick.
+    if 2.0 * part.volume <= one_place * part.area {
+        return Ok(true);
+    }
+    let depth = if tol.is_finite() { tol.max(TOUCH_DEPTH) } else { TOUCH_DEPTH };
+    let (Ok(ma), Ok(mb)) = (crate::measure_mass(a), crate::measure_mass(b)) else { return Ok(false) };
+    if part.volume > TOUCH_SHARE * (ma.volume.abs() + mb.volume.abs()) {
+        return Ok(false);
+    }
+    for (solid, m) in [(a, &ma), (b, &mb)] {
+        // Its mean thickness is `2 volume / area`, as a thin part's.
+        let depth = depth.min(0.5 * m.volume.abs() / m.area);
+        match deepest(shared, solid) {
+            // As deep as that, to rounding, is within it.
+            Ok(d) if d <= depth * (1.0 + 1e-6) + 1e-9 => {}
+            Ok(_) => return Ok(false),
+            Err(e) if stop(&e) => return Err(e),
+            Err(e) => {
+                log::debug!("overlap: how deep two solids are into each other could not be measured: {e}");
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// How deep `shared`, material of `solid`, lies under its skin: the greatest exact distance to its
+/// faces from a corner of `shared` or a point taken on its faces. An error where a face gives no
+/// point or a point no distance.
+fn deepest(shared: &Body, solid: &Body) -> Result<f64> {
+    let mut points: Vec<[f64; 3]> = shared.record().vertices.iter().map(|v| Vec3::from(v.point).into()).collect();
+    let samples = shared.area_samples(shared.size().max(1e-6) / 8.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
+    points.extend(samples.points.iter().map(|p| p.point));
+    let faces: Vec<usize> = (0..solid.face_count()).collect();
+    let found: Option<Vec<f64>> = solid.closest_to_points(&faces, &points)?.into_iter().map(|c| c.map(|c| c.distance)).collect();
+    found
+        .filter(|_| samples.unsampled.is_empty())
+        .and_then(|d| d.into_iter().reduce(f64::max))
+        .ok_or_else(|| KernelError::Failed("a face of the shared part gave no point, or a point no distance".into()))
+}
+
+/// The kernel polls the certificate may take before the boolean is asked. Blocks that touch are settled
+/// in under 256 and a flat lid of 40 sides in under 512, several times sooner than by the boolean; rods
+/// a few millimetres apart whose boxes touch in under 640, no sooner. Round walls that all but touch,
+/// and bodies with many faces, can take millions, many seconds, and may be left open even so (#42836).
+const FIRST_LOOK_POLLS: usize = 768;
+
+/// Whether two solids share material when sewn at `tol` ([`first_overlap`]).
+fn share_material(a: &Body, b: &Body, tol: f64) -> Result<bool> {
+    let first_look = interiors_disjoint_within(a, b, Some(FIRST_LOOK_POLLS));
+    if first_look == Some(Some(true)) {
+        return Ok(false);
+    }
+    // Where the first look ran out, the whole certificate is asked only about an overlap found, or
+    // where neither order below gives an answer.
+    let disjoint = || first_look.unwrap_or_else(|| interiors_disjoint(a, b));
+    // The certificate leaves most curved overlaps open: the part the two share decides. The boolean
+    // can fail or misread a pair in one order of the two only (#31908), so the other is tried too.
+    for (first, second) in [(a, b), (b, a)] {
+        let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(first, second, crate::BoolOp::Intersect)).0;
+        match shared.and_then(|part| part.map(|p| crate::measure_mass(&p).map(|m| (m, p))).transpose()) {
+            Ok(Some((part, body))) if !only_touch(&part, &body, (a, b), tol)? => match misread(&part, &body, a, b) {
+                None => return Ok(disjoint() != Some(true)),
+                Some(why) => log::debug!("overlap: {why}"),
+            },
+            Ok(_) => return Ok(false),
+            Err(e) if stop(&e) => return Err(e),
+            Err(e) => log::debug!("overlap: the part two solids share could not be made: {e}"),
+        }
+    }
+    Ok(disjoint() == Some(false))
+}
+
+/// Why `shared`, measured as `part`, can't be what `a` and `b` share, or can't be checked. One as
+/// big as the smaller of them is looked at itself: what they share has all its material in both.
+fn misread(part: &crate::MassMeasure, shared: &Body, a: &Body, b: &Body) -> Option<String> {
+    let (Ok(ma), Ok(mb)) = (crate::measure_mass(a), crate::measure_mass(b)) else {
+        return Some("not checked: one of the two solids could not be measured".into());
+    };
+    if let Some(why) = overlap_out_of_bounds(part.volume, &part.bbox, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox)) {
+        return Some(why);
+    }
+    let whole = part.volume >= ma.volume.abs().min(mb.volume.abs()) * WHOLE_BODY_SHARE;
+    match whole.then(|| material_in_both(shared, a, b)).flatten() {
+        Some(true) => None,
+        Some(false) => Some("not checked: the shared part has material outside one of the two bodies; the boolean misread this pair".into()),
+        None => whole_body_overlap_contradicted(part.volume, part.centroid, (ma.volume, mb.volume), a, b),
+    }
+}
+
+/// Whether the points taken in the material of `shared` all lie inside both `a` and `b` (`true`),
+/// or one lies outside either (`false`). `None` when they can't tell: there are none, one lies on
+/// a face, or the kernel fails.
+fn material_in_both(shared: &Body, a: &Body, b: &Body) -> Option<bool> {
+    let points = shared.material_points(WHOLE_BODY_PROBE_FACES).ok()?;
+    let mut classes = a.classify_points(&points).ok()?;
+    classes.extend(b.classify_points(&points).ok()?);
+    if classes.contains(&PointClass::Outside) {
+        return Some(false);
+    }
+    (!classes.is_empty() && classes.iter().all(|&c| c == PointClass::Inside)).then_some(true)
+}
+
+/// Why a shared part of this volume and box can't be that of two bodies of these volumes and
+/// boxes: it is no bigger than the smaller body and lies inside both boxes. A boolean that
+/// misreads a pair can hand back a whole body (#21553). `None`: the part fits.
+pub fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3)) -> Option<String> {
+    let smaller = va.abs().min(vb.abs());
+    let size = ba.diagonal().max(bb.diagonal()).max(1.0);
+    if volume > smaller * (1.0 + 1e-6) + 1e-9 * size.det_powi(3) {
+        return Some(format!(
+            "not checked: the shared part measured {volume:.3} mm³, more than the smaller body's {smaller:.3} mm³; the boolean misread this pair"
+        ));
+    }
+    let tol = 1e-6 * size;
+    let axes = [
+        (bbox.min.x, bbox.max.x, ba.min.x.max(bb.min.x), ba.max.x.min(bb.max.x)),
+        (bbox.min.y, bbox.max.y, ba.min.y.max(bb.min.y), ba.max.y.min(bb.max.y)),
+        (bbox.min.z, bbox.max.z, ba.min.z.max(bb.min.z), ba.max.z.min(bb.max.z)),
+    ];
+    if !axes.iter().all(|&(min, max, low, high)| min >= low - tol && max <= high + tol) {
+        return Some("not checked: the shared part reaches outside where the two bodies' boxes overlap; the boolean misread this pair".into());
+    }
+    None
+}
+
+/// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
+pub const WHOLE_BODY_PROBE_FACES: usize = 64;
+
+/// The share of the smaller body's volume from which an overlap claims the whole of it.
+const WHOLE_BODY_SHARE: f64 = 1.0 - 1e-3;
+
+/// Verifies a claimed whole-body overlap (`volume >= 0.999 * min(va, vb)`) via exact point
+/// classification: if the boolean claims that essentially all of the smaller body sits inside the
+/// other body, at least one point in the smaller body's material must not classify strictly
+/// [`PointClass::Outside`] the enclosing body.
+///
+/// The points are the kernel's, one just under each face of the smaller body
+/// ([`Body::material_points`]), so they lie in its material whatever its
+/// shape: in the walls of a hollow tube, whose centre and box quarter points all fall in the hole.
+/// For these input-body probes only `all_outside` refuses the overlap, because a single outside
+/// probe under a tiny protrusion (such as a stem or chamfer tip clearing a plate) does not
+/// contradict a genuine 99.99%+ overlap. When the overlap claims 99.99%+ of the smaller body, the
+/// measured overlap's own `centroid` is also checked: it speaks against the claim if it lies
+/// strictly inside the smaller body yet strictly outside the other body.
+///
+/// Such points do not refuse an overlap that is short of the whole smaller body when they may lie
+/// in just the part it leaves out, such as a thin bore of the other body through a ball's centre
+/// ([`centre_left_out`]).
+///
+/// When no material point can be sampled (or `material_points` fails), the pair is reported as not
+/// checked rather than silently accepted.
+pub fn whole_body_overlap_contradicted(volume: f64, centroid: Vec3, (va, vb): (f64, f64), a: &Body, b: &Body) -> Option<String> {
+    let smaller_vol = va.abs().min(vb.abs());
+    if !smaller_vol.is_finite() || smaller_vol <= 0.0 || volume < smaller_vol * WHOLE_BODY_SHARE {
+        return None;
+    }
+    let (inner, outer) = if va.abs() <= vb.abs() { (a, b) } else { (b, a) };
+    if inner.is_mesh() || outer.is_mesh() || inner.is_surface() || outer.is_surface() {
+        return None;
+    }
+    let interior = match inner.material_points(WHOLE_BODY_PROBE_FACES) {
+        Ok(points) if !points.is_empty() => points,
+        Ok(_) => {
+            return Some(
+                "not checked: the shared part equals the whole smaller body, yet no material point of the smaller body could be sampled to verify it"
+                    .into(),
+            );
+        }
+        Err(e) => {
+            return Some(format!("not checked: the shared part equals the whole smaller body, and sampling its material points failed ({e})"));
+        }
+    };
+    // A failed or cancelled classification leaves the claim unverified, like failed sampling above; no
+    // exact body reaches this error in a test without a stub kernel.
+    let outer_classes = match outer.classify_points(&interior) {
+        Ok(classes) => classes,
+        Err(e) => {
+            return Some(format!(
+                "not checked: the shared part equals the whole smaller body, and classifying its material points against the other body failed ({e})"
+            ));
+        }
+    };
+    let all_outside = outer_classes.iter().all(|&c| c == PointClass::Outside);
+    let centroid_outside = (all_outside || volume >= smaller_vol * (1.0 - 1e-4))
+        && centroid.is_finite()
+        && inner.classify_point(centroid).ok() == Some(PointClass::Inside)
+        && outer.classify_point(centroid).ok() == Some(PointClass::Outside);
+    let may_be_left_out = centroid_outside && centre_left_out(centroid, smaller_vol - volume, inner, outer);
+    if (all_outside || centroid_outside) && !may_be_left_out {
+        return Some(
+            "not checked: the shared part equals the whole smaller body, yet its interior points classify outside the other body; the boolean misread this pair"
+                .into(),
+        );
+    }
+    None
+}
+
+/// Whether `centre`, inside `inner` and outside `outer`, may lie in just the volume `left_out` of
+/// `inner` that their overlap leaves out. A face of `outer` must then lie in the material of
+/// `inner`, so nearer than any of `inner` (none does for a pin in its bore), and the ball up to
+/// it, which they surely do not share, must fit in `left_out`: twice as much, for rounding, as a
+/// closed ball-shaped void is just such a ball. `false` too when nothing is left out, to the
+/// accuracy of measured volumes, or a distance can't be found.
+fn centre_left_out(centre: Vec3, left_out: f64, inner: &Body, outer: &Body) -> bool {
+    let to_faces = |body: &Body| {
+        let faces: Vec<usize> = (0..body.face_count()).collect();
+        point_closest(centre, body, Members::Faces(&faces)).ok().flatten().map(|d| d.distance)
+    };
+    let (Some(to_inner), Some(to_outer)) = (to_faces(inner), to_faces(outer)) else { return false };
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * to_outer.det_powi(3);
+    to_outer < to_inner * (1.0 - 1e-6) && ball <= 2.0 * left_out
+}
+
+/// Find the gap between two placed solids to an absolute precision in millimetres.
+/// The returned points are in world coordinates. A gap within the precision of zero
+/// can be reported as zero, including when the two solids overlap.
+pub fn solid_gap_at(
+    (a, frame_a): (&Body, &[[f64; 4]; 4]),
+    (b, frame_b): (&Body, &[[f64; 4]; 4]),
+    precision: f64,
+    cutoff: f64,
+    remaining: &mut usize,
+) -> Result<BodyGap> {
+    guard("solid_gap_at", || {
+        if a.is_mesh() || b.is_mesh() {
+            return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
+        }
+        let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
+            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?;
+        if cutoff.is_finite()
+            && placement
+                .boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance()))
+                .map_err(|e| KernelError::Failed(format!("measure: {e}")))?
+        {
+            return Ok(BodyGap::Apart);
+        }
+        if *remaining == 0 || !placement.can_measure() {
+            return Ok(BodyGap::WorkLimit);
+        }
+        let [local_a, local_b] = placement.frames();
+        let a = crate::transform_matrix(a, local_a)?;
+        let b = crate::transform_matrix(b, local_b)?;
+        let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {
+            return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
+        };
+        match a.0.solid_gap(&b.0, &placement, remaining) {
+            Ok(Some(gap)) => {
+                let (distance, error, witness) = gap.into_parts();
+                Ok(BodyGap::Within { distance, error, at: witness.map(Vec3::from) })
+            }
+            Ok(None) => Ok(BodyGap::Apart),
+            Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => Ok(BodyGap::WorkLimit),
+            Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("gap measurement cancelled".into())),
+            Err(e) => Err(failed(&e)),
+        }
+    })
 }
 
 /// Bound the penetration of two placed solids. The box check distinguishes
@@ -931,8 +1560,15 @@ fn members<'a>(to: Members<'a>) -> (&'a [usize], &'a [usize]) {
     }
 }
 
+/// A measurement's error `e`: a panic the kernel caught and work that was stopped keep their kinds,
+/// so a caller that goes on without the measurement where it is refused passes them on; the rest is
+/// [`KernelError::Failed`].
 fn failed(e: &solidcore_ops::Error) -> KernelError {
-    KernelError::Failed(format!("measure: {e}"))
+    match e {
+        solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("measure: {message}")),
+        e if crate::body::ops_stopped(e) => KernelError::Stopped(format!("measure: {e}")),
+        e => KernelError::Failed(format!("measure: {e}")),
+    }
 }
 
 #[cfg(test)]

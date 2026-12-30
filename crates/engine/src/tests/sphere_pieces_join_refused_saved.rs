@@ -26,8 +26,9 @@ fn refusal(s: &Session, name: &str) -> Option<String> {
 /// through Lower's, and it refused the join and saved the two pieces.
 ///
 /// Together they are 1/8 + 1/2 of the ball whichever way Upper is turned: one body with the
-/// sphere, the quarter's two sides and the rest of the flat face. The design opens as saved, the
-/// note says it came out differently, and Undo shows the pieces joined.
+/// sphere, the quarter's two sides and the rest of the flat face. The design opens as saved, then
+/// shows them joined, the note naming the step that builds now; Undo shows the two pieces as saved
+/// and Redo the joined one.
 #[test]
 fn sphere_pieces_join_refused_saved_by_0_69_0() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sphere-pieces-join-refused-0.69.0.sc");
@@ -37,10 +38,9 @@ fn sphere_pieces_join_refused_saved_by_0_69_0() {
     holds(&mut s, "shown as saved", &saved);
     assert!(refusal(&s, "Joined").is_some(), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Lower came out differently"), "{said}");
-    assert_eq!(refusal(&s, "Joined"), None, "it builds now");
-    holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Lower");
+    holds(&mut s, "undone: as saved", &saved);
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let ball = 4.0 / 3.0 * PI * 480.0 * 480.0 * 480.0;
     assert!(rel(saved[0].1, ball / 8.0) < 1e-9 && rel(saved[1].1, ball / 2.0) < 1e-9);

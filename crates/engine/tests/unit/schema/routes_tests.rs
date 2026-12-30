@@ -7,8 +7,8 @@ use crate::schema::{input_schema_for, output_schema_for};
 
 #[test]
 fn route_params_list_their_keys() {
-    assert_keys(input_schema_for::<RouteCreateParams>(), &["anchors", "cut_length", "lengths", "name", "od", "section"]);
-    assert_keys(input_schema_for::<RouteEditParams>(), &["anchors", "cut_length", "lengths", "name", "od", "route", "section"]);
+    assert_keys(input_schema_for::<RouteCreateParams>(), &["anchors", "cut_length", "guide", "lengths", "name", "od", "section"]);
+    assert_keys(input_schema_for::<RouteEditParams>(), &["anchors", "cut_length", "guide", "lengths", "name", "od", "route", "section"]);
     let list = input_schema_for::<RouteListParams>();
     assert_eq!(list.as_value()["type"], "object");
     assert_keys(list, &[]);

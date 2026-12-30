@@ -1,4 +1,6 @@
 use super::*;
+use cad_values::Vec3;
+use serde_json::json;
 
 #[test]
 fn piece_names_parse_into_stem_and_bounding_faces() {
@@ -20,6 +22,17 @@ fn piece_names_parse_into_stem_and_bounding_faces() {
         let _ = (strip_piece(n), parent_piece(n), piece_parts(n), strip_edge_piece(n));
     }
     assert_eq!(strip_piece("#[]"), "#[]");
+}
+
+/// The pieces a Split Face or a Fold makes had names told by the rims around them, and are told by
+/// their side of the cut now: those rims are no earlier name of a converted sheet's rim (#42684).
+#[test]
+fn a_cut_pieces_neighbours_are_no_rim_by_the_bend() {
+    let piece = "F2:top#[F3:end0:F1:-y]";
+    assert!(names_rim_by_bend(piece, "F2:top#[F3:side(F1:+x|F1:-y)]"));
+    assert!(!names_rim_by_bend(piece, "F2:top:split:1"));
+    assert!(!names_rim_by_bend(piece, "F2:top:fold:3"));
+    assert!(names_rim_by_bend("F3:far:F1:-y", "F3:side(F1:+z|F1:-y)"));
 }
 
 fn named(names: &[&str]) -> Vec<Named> {
@@ -180,6 +193,74 @@ fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
     // name finds no more than it did then.
     let names = qualify(named(&["F5:blend(F2:+x#[F6:-y]|F2:+z)", "F2:+x#[F6:-y]", "F2:+z"]), &[]);
     assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
+}
+
+/// A shell's inner wall over a piece of a face that an earlier feature split names that piece inside
+/// its parentheses (`F4:inner(F1:side#[F1:top])`); the older form wrote the qualifier at the end
+/// (`F4:inner:F1:side#[F1:top]`), where it made the wall a piece of the wall over the whole face. A
+/// name saved as the wall over the whole face finds each wall over a piece, and only those (#38864).
+#[test]
+fn a_shell_wall_name_finds_the_walls_over_the_pieces_of_a_face_split_since() {
+    let names = qualify(
+        named(&[
+            "F4:inner(F1:side#[F1:top])",
+            "F4:inner(F1:side#[F1:bottom])",
+            "F4:inner(F1:side#[F1:top])#[F6:+x]",
+            "F1:side#[F1:top]",
+            "F4:inner(F2:side)",
+            "F1:top",
+        ]),
+        &[(0, 5)],
+    );
+    for face in [0, 1, 2] {
+        assert_eq!(matches(&names, face, "F4:inner(F1:side)"), Some(Match::Piece), "face {face}");
+        assert_eq!(matches(&names, face, "F4:inner:F1:side"), Some(Match::Piece), "face {face} by the older form");
+    }
+    // The face the wall offsets, the wall over another face, another shell's wall and a copy's
+    // wall are not that face.
+    assert_eq!(matches(&names, 3, "F4:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 4, "F4:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 0, "F7:inner(F1:side)"), None);
+    assert_eq!(matches(&names, 0, "F4:inner(F1:side)@F9.1"), None);
+    // The face index answers as the comparison does.
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces("F4:inner(F1:side)", names.faces.len()), [0, 1, 2]);
+}
+
+/// The other way round: a name saved as the wall over a piece (`F4:inner(F1:side#[F1:top])`) finds
+/// the wall over the face whole again since, and its pieces, when the faces that told the piece
+/// apart still bound it, as a piece of a face whole again does (#38864).
+#[test]
+fn a_shell_wall_name_over_a_piece_finds_the_wall_over_the_face_whole_again() {
+    let names = qualify(named(&["F4:inner(F1:side)", "F1:top", "F1:bottom", "F4:inner(F1:side)#[F6:+x]"]), &[(0, 1), (3, 1)]);
+    for face in [0, 3] {
+        assert_eq!(matches(&names, face, "F4:inner(F1:side#[F1:top])"), Some(Match::Piece), "face {face}");
+        assert_eq!(matches(&names, face, "F4:inner:F1:side#[F1:top]"), Some(Match::Piece), "face {face} by the older form");
+        // F1:bottom does not bound it.
+        assert_eq!(matches(&names, face, "F4:inner(F1:side#[F1:bottom])"), None, "face {face}");
+    }
+    assert_eq!(matches(&names, 1, "F4:inner(F1:side#[F1:top])"), None);
+    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
+    assert_eq!(lookup.matching_faces("F4:inner(F1:side#[F1:top])", names.faces.len()), [0, 3]);
+    assert!(lookup.matching_faces("F4:inner(F1:side#[F1:bottom])", names.faces.len()).is_empty());
+}
+
+/// A name saved as the wall over a numbered piece (`F4:inner(F1:side#1)`, a piece nothing around it
+/// told apart) says nothing about which part of the face it was: whatever its number, it finds no
+/// piece of the wall over the face whole again, nor that wall.
+#[test]
+fn a_shell_wall_name_over_a_numbered_piece_finds_no_wall_over_the_face_whole_again() {
+    let pieces = qualify(named(&["F4:inner(F1:side)#[F6:+x]", "F4:inner(F1:side)#[F6:-x]", "F6:+x", "F6:-x"]), &[(0, 2), (1, 3)]);
+    let whole = qualify(named(&["F4:inner(F1:side)", "F6:+x"]), &[(0, 1)]);
+    for saved in ["F4:inner(F1:side#1)", "F4:inner(F1:side#2)"] {
+        for names in [&pieces, &whole] {
+            for face in 0..names.faces.len() {
+                assert_eq!(matches(names, face, saved), None, "{saved} on {}", names.faces[face]);
+            }
+            let lookup = crate::name_lookup::FaceNameLookup::new(names);
+            assert!(lookup.matching_faces(saved, names.faces.len()).is_empty(), "{saved}");
+        }
+    }
 }
 
 #[test]
@@ -865,7 +946,7 @@ mod one_pass_lineage {
     /// A lineage over bodies of the model whose history is `history`.
     fn over_bodies(history: History) -> Lineage {
         let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
-        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
     }
 
     fn of(body: &Body, name: &str) -> Lineage {
@@ -1066,4 +1147,39 @@ mod one_pass_lineage {
         assert_eq!(same(&meeting, &[&nothing]), None);
         assert_eq!(same(&history(1, vec![prov(vec![face(0, 3)], Change::Kept)], Vec::new()), &[&identity]), None);
     }
+}
+
+/// The names kept without meshing (a cache entry's, and what a saved design holds of its model) are
+/// the ones naming gives: a Stitch's round wall answers to its place in the result there too
+/// (#20633), the name a design saved before the Stitch kept its history may use.
+#[test]
+fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
+    let circle = json!({
+        "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "c1.center", "pos": [0.0, 0.0], "fixed": false}],
+        "curves": [{"id": "c1", "type": "circle", "c": 1, "r": 10.0, "construction": false}],
+        "constraints": [{"id": "k1", "type": "coincident", "p": 0, "q": 1}],
+        "counters": {"c": 1, "k": 1},
+    });
+    let xy = json!({"type": "origin", "name": "XY"});
+    let doc = json!({"format": "solidcraft/102", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
+        {"id": 1, "name": "Low", "type": "sketch", "plane": xy, "sketch": circle},
+        {"id": 2, "name": "High", "type": "sketch", "plane": {"type": "offset", "base": xy, "distance": "10"}, "sketch": circle},
+        {"id": 3, "name": "Walls", "type": "surface_extrude", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Walls"],
+         "extent": {"convention": "total_distance", "direction": "positive", "distance": "10"}},
+        {"id": 4, "name": "Floor", "type": "patch", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Floor"]},
+        {"id": 5, "name": "Roof", "type": "patch", "sketch": 2, "profiles": {"type": "all"}, "body_names": ["Roof"]},
+        {"id": 6, "name": "Sewn", "type": "stitch", "bodies": ["Walls", "Floor", "Roof"], "tolerance": "0"},
+    ]});
+    let mut model = crate::Model::new();
+    model.evaluate(&crate::Document::from_json(&doc.to_string()).unwrap());
+    let state = model.state();
+    let body = state.body("Walls").unwrap();
+    let (o, lineage) = (body.names.origin.as_ref().unwrap(), body.names.lineage().unwrap());
+    let (named, kept) = (derive(body, o, lineage).unwrap(), derive_exact_no_mesh(body, o, lineage).unwrap());
+    let wall = (0..body.body.face_count()).find(|f| body.body.planar_face(*f).is_none()).unwrap();
+    for names in [&named, &kept] {
+        assert!(names.info[wall].verified);
+        assert_eq!(names.info[wall].synonyms, [format!("F6:face:{wall}")]);
+    }
+    assert_eq!(named.faces, kept.faces);
 }
