@@ -77,6 +77,7 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "file.apps"
                 | "tolerance.study.evaluate"
                 | "tolerance.study.simulate"
+                | "timeline.inspect_pick"
         )
 }
 
