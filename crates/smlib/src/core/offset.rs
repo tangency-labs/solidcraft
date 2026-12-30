@@ -259,6 +259,14 @@ pub(crate) fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) ->
     Ok(w)
 }
 
+/// Whether two faces of `body` touch at an end of an edge they meet sharply along
+/// ([`solidcore_ops::Body::faces_touch_at_edge_end`]).
+pub(crate) fn faces_touch_at_edge_end(body: &Body) -> Result<bool> {
+    const CALL: &str = "smlib_faces_touch_at_edge_end";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || body.faces_touch_at_edge_end())
+}
+
 /// Whether a rim edge of `body` has a joint inside it ([`solidcore_ops::offset::has_rim_joints`]).
 pub(crate) fn has_rim_joints(body: &Body) -> Result<bool> {
     const CALL: &str = "smlib_has_rim_joints";

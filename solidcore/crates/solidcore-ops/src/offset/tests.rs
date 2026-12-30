@@ -11,7 +11,8 @@ use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
     offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
-    shell_with, thicken, thicken_closed, transform_face, transform_face_with, Motion,
+    shell_with, thicken, thicken_closed, thicken_with, transform_face, transform_face_with, Motion,
+    ShellRules, ThickenOptions,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
@@ -4968,33 +4969,30 @@ fn a_shell_moves_a_balls_rim_past_its_poles() {
 }
 
 /// A ball r 5 centred on a corner of the block of
-/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined: placed about its rims'
-/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, and gives no
-/// such body: the two faces whose offsets part, and a gap past what the kernel joins
-/// (solidcraft#37063).
+/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined, is placed about its rims'
+/// axis. That left its old poles on its face as vertices no edge ends at, 1 mm off the face once
+/// it moved, and the shell was refused (solidcraft#37063); they go with the old seam
+/// (solidcraft#41978).
+///
+/// The wall is what lies within 1 of the outside, so the room is the block less 1 all round and
+/// the ball of radius 4 about the same corner. With the ball's centre as the origin that block is
+/// the octant from (1, 1, 1) out, and the ball reaches no other side of it. A ball of radius `r`
+/// takes from the octant from `(a, a, a)` out, summed over its flat sections of radius
+/// `q = sqrt(r^2 - w^2)`, `(q^2 (asin(t / q) - asin(a / q))) / 2 - a (t - a)`, `t = sqrt(q^2 - a^2)`:
+/// an eighth of it for `a = 0`, and 7.342830159573 for `r = 4`, `a = 1` (Gauss's rule, the same at 80
+/// and at 200 points).
 #[test]
-fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
+fn a_ball_on_the_corner_of_a_block_shells_to_its_volume() {
     all_fixes();
     let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
     let ball = make_sphere([30.0, -20.0, 30.0], 5.0).unwrap();
     let b = crate::boolean::boolean(blk, ball, crate::BooleanOp::Union)
         .unwrap()
         .unwrap();
-    let e = shell_with(&b, &order(&b), &[], -1.0, Contract::Closed).unwrap_err();
-    assert!(
-        matches!(
-            &e,
-            Error::OffsetRefused {
-                face: Some(face),
-                why: crate::OffsetRefusal::LoopGapOpen {
-                    beside: Some(beside),
-                    off,
-                    tolerance,
-                },
-            } if face != beside && off > tolerance
-        ),
-        "{e}"
-    );
+    let whole = |r: f64| 4.0 / 3.0 * PI * r * r * r;
+    let outside = 72000.0 + whole(5.0) * 7.0 / 8.0;
+    let room = 58.0 * 38.0 * 28.0 + whole(4.0) - 7.342_830_159_573;
+    shells_to(&b, &[], 1.0, outside - room, "a ball on the corner");
 }
 
 /// The half space `n . (p - at) >= 0` as a box, `n` being `(1, 0, -lean)` turned by `turn`
@@ -21841,6 +21839,86 @@ fn a_circle_to_long_rectangle_loft_sheet_thickens_into_a_solid() {
             .fold(f64::INFINITY, f64::min);
         assert!(d < 1e-6, "{p:?} at {d} from the thickened sheet's faces");
     }
+}
+
+/// The sheet between a regular polygon of `sides` corners, `outline` from its centre, and the
+/// circle of `radius` 40 above it: a wall ruled from each side to its arc. Beside a corner two
+/// walls meet sharply at the polygon and touch at the circle.
+#[allow(clippy::disallowed_methods)] // the test's corners, not ops geometry
+fn polygon_to_circle(sides: usize, outline: f64, radius: f64) -> Body {
+    let angle = |i: usize| std::f64::consts::TAU * i as f64 / sides as f64;
+    let corner = |i: usize| [outline * angle(i).cos(), outline * angle(i).sin(), 0.0];
+    let low = (0..sides)
+        .map(|i| crate::sweep::Curve::Line {
+            start: corner(i),
+            end: corner((i + 1) % sides),
+        })
+        .collect();
+    let high = (0..sides)
+        .map(|i| crate::sweep::Curve::Arc {
+            center: [0.0, 0.0, 40.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: angle(i),
+            end: angle(i + 1),
+        })
+        .collect();
+    crate::sweep::loft_sheet(&[low, high], 1).unwrap().0
+}
+
+/// tangency-labs/solidcraft#41241: the walls of a loft from a polygon to a circle, 1 thick, by the
+/// rules for walls that touch. Their offsets cross in two branches where the walls touch, and a
+/// wall came out with a rim that turned from the one onto the other within the tolerance.
+///
+/// Each volume is the walls' slabs by Steiner's formula, the integral of
+/// `(d - H d^2 + K d^3 / 3) |S_u x S_v|` over each wall. Outward, the wedges where the slabs open
+/// at the edges come on top, the integral of `d^2 tan(theta / 2)` along each (theta the angle
+/// between the walls' normals); that takes the offsets' tangent planes for the offsets. Inward,
+/// each slab ends at the mirror planes through its edges.
+#[test]
+fn a_loft_from_a_polygon_to_a_circle_thickens_by_the_rules_for_touching_walls() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    for (sides, radius, t, want) in [
+        (6, 15.0, -1.0, 4136.198),
+        (7, 12.0, 1.0, 4021.9873 + 76.5068),
+        (7, 17.0, 1.0, 4604.4210 + 68.7290),
+        (8, 12.0, 1.0, 4051.8296 + 75.7511),
+    ] {
+        let what = format!("{sides} sides to {radius}, by {t}");
+        let sheet = polygon_to_circle(sides, 20.0, radius);
+        assert!(sheet.faces_touch_at_edge_end().unwrap(), "{what}");
+        // the sheet faces inward, so a wall `t` outward is a thickness of -t
+        let touching = ThickenOptions {
+            rules: ShellRules::TouchingWalls,
+            ..ThickenOptions::default()
+        };
+        thicken_with(&sheet, -t, false, touching).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        assert!(sheet.is_manifold_solid().unwrap(), "{what}");
+        // the walls, their offsets, and a side wall at the outline and at the circle of each
+        assert_eq!(sheet.counts().unwrap()[0], 4 * sides, "{what}");
+        let v = volume(&sheet);
+        assert!(rel(v, want) < 2e-5, "{what}: {v} vs {want}");
+    }
+}
+
+/// Flat walls touch nowhere, so the rules for touching walls are not theirs to ask for.
+#[test]
+fn walls_that_touch_nowhere_have_no_rules_for_touching_walls() {
+    let sheet = flat_walls(
+        &[[20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]],
+        &[[22.0, 0.0, 20.0], [22.0, 21.0, 20.0], [0.0, 21.0, 20.0]],
+    );
+    assert!(!sheet.faces_touch_at_edge_end().unwrap());
+    let touching = ThickenOptions {
+        rules: ShellRules::TouchingWalls,
+        ..ThickenOptions::default()
+    };
+    let refused = thicken_with(&sheet, 1.0, false, touching);
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
 }
 
 /// The sheet of flat walls between two polylines of as many points, ruled from `low` to `high`.

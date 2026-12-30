@@ -1126,6 +1126,12 @@ impl Brep {
         r
     }
 
+    /// Whether two faces touch at an end of an edge they meet sharply along: only then can
+    /// [`crate::ShellRules::TouchingWalls`] thicken this sheet otherwise than the usual rules.
+    pub fn faces_touch_at_edge_end(&self) -> Result<bool> {
+        core::offset::faces_touch_at_edge_end(self.core())
+    }
+
     /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
     pub fn has_rim_joints(&self) -> Result<bool> {
         core::offset::has_rim_joints(self.core())
@@ -1139,12 +1145,14 @@ impl Brep {
         r
     }
 
-    /// [`Self::thicken`] built as `options` say.
+    /// [`Self::thicken`] built as `options` say; [`crate::ShellRules::TouchingWalls`] is for a sheet
+    /// with [`Brep::faces_touch_at_edge_end`] the usual rules gave no wall that stands.
     pub fn thicken_with(&self, thickness: f64, symmetric: bool, options: solidcore_ops::offset::ThickenOptions) -> Result<Brep> {
         let r = core::offset::thicken_with(self.core(), thickness, symmetric, options).map(Brep::made_core);
         trace::made("thicken_with", &[self], &r, || {
             json!({"thickness": thickness, "symmetric": symmetric,
-            "by_joints": options.by_joints, "exact": options.exact, "rims_wider": options.rims_wider})
+            "by_joints": options.by_joints, "exact": options.exact, "rims_wider": options.rims_wider,
+            "touching_walls": options.rules == crate::ShellRules::TouchingWalls})
         });
         r
     }
