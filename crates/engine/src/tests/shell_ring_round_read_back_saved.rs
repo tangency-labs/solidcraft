@@ -31,6 +31,8 @@ fn a_shelled_ring_0_76_0_read_back_needing_repair_is_rebuilt_with_nothing_to_rep
     assert_eq!(verdict(&mut s), "sound", "shown as saved");
     s.settle_recheck(true);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let warned = s.model.results.iter().any(|r| r.warning.as_deref().is_some_and(|w| w.contains("needs repair")));
+    assert!(!warned, "rebuilt: {:?}", s.model.results);
     assert_eq!(verdict(&mut s), "sound", "rebuilt");
     let rebuilt = ring(&mut s);
     assert!(rel(rebuilt, VOLUME) < 1e-8, "rebuilt: {rebuilt}");
