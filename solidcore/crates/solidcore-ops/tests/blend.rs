@@ -26874,6 +26874,65 @@ fn a_wing_through_its_cusps_rolls_over_alike_on_either_side() {
     }
 }
 
+/// A stadium-shaped base `h` high, its ends of radius `r` about (-20, 0) and (20, 0), and a boss
+/// as wide as the base standing on its left end up to `top`. The base's top rim is rounded `rim`
+/// and the boss's foot `foot`, in one blend: the rounds run into one another at the two points
+/// (-20, +-r), where the boss is tangent to the base's sides (#24642).
+fn boss_as_wide_as_its_base(r: f64, h: f64, top: f64, rim: f64, foot: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let mut b = make_box([-20.0, -r, 0.0], [40.0, 2.0 * r, h]).unwrap();
+    for (at, high) in [
+        ([-20.0, 0.0, 0.0], h),
+        ([20.0, 0.0, 0.0], h),
+        ([-20.0, 0.0, h], top - h),
+    ] {
+        let post = make_cylinder(at, r, high).unwrap();
+        b = boolean(b, post, BooleanOp::Union).unwrap().unwrap();
+    }
+    let edges: Vec<usize> = [
+        [20.0 + r, 0.0, h],
+        [10.0, -r, h],
+        [10.0, r, h],
+        [r - 20.0, 0.0, h],
+    ]
+    .iter()
+    .map(|&p| nearest_edge(&b, p))
+    .collect();
+    let radii = [rim, rim, rim, foot];
+    blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    b
+}
+
+/// #24642: the rolling ball's round closes to a point where the boss runs tangentially into the
+/// base's side, and every shell of the part was refused there: the tip was creased by a degree
+/// or so. It now lies in the walls' common tangent plane. The part shelled `t`, open at the
+/// bottom, is valid and leaves the part less its cavity, which is the same kind of part `t`
+/// smaller all round, the rim's round `t` smaller and the foot's `t` larger.
+#[test]
+fn a_part_whose_rounds_run_into_one_another_is_shelled() {
+    rig_fixes();
+    for (rim, foot, t) in [
+        (2.0, 2.0, 1.5),
+        (2.0, 2.0, 0.5),
+        (1.0, 3.0, 0.3),
+        (2.0, 1.0, 1.5),
+    ] {
+        let at = format!("rim {rim}, foot {foot}, wall {t}");
+        let b = boss_as_wide_as_its_base(12.0, 8.0, 16.0, rim, foot);
+        let cavity = boss_as_wide_as_its_base(12.0 - t, 8.0 - t, 16.0 - t, rim - t, foot + t);
+        let left = b.volume(1e-9).unwrap() - cavity.volume(1e-9).unwrap();
+        let (_, order) = b.to_record().unwrap();
+        let bottom = b.face_at(&order, [0.0; 3], 1e-6).unwrap().unwrap();
+        solidcore_ops::shell(&b, &order, &[bottom], -t).unwrap_or_else(|e| panic!("{at}: {e}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{at}: {report}");
+        let got = b.volume(1e-9).unwrap();
+        // (both rounds are fitted, to about 0.0001 mm, over some 100 mm^2)
+        assert!((got - left).abs() < 1e-3, "{at}: {got}, expected {left}");
+    }
+}
+
 /// The plate of tangency-labs/solidcore#3750 (a public test case from the in-app reporter): its
 /// kernel case's operand `b250` and the edges the case's blend picks, every edge of the plate's
 /// top face.

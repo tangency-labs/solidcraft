@@ -74,6 +74,10 @@
 //!   each circle of fewer arcs again with the most (`ArcCounts`), as the approximated
 //!   arcs' second pass does with knots; and each point section takes the nearest
 //!   circle's arcs and weights (`collapse_point_sections`).
+//! - **Tips between walls that run into one another.** (#24642, not upstream) Where a round
+//!   closes to a point though its ball keeps its size, the point section's weights are 1 and
+//!   the skin's row next to it is laid in the walls' common tangent plane
+//!   (`flatten_closing_tips`), so an offset passes the tip.
 //! - **Mirrored sections mirrored once.** (WR-21288, not upstream) With mirrored
 //!   approximated arcs of equal radii, the second pass keeps a section that already has
 //!   the most knots as the first pass mirrored it; upstream mirrors it a second time,
@@ -173,6 +177,7 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType, SkinnedSurfaceOptions};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
+use crate::nurbs::crv_nurb::greville_abscissa;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Direction as NurbDirection;
@@ -3151,9 +3156,15 @@ impl ArcCounts {
 /// arcs and weights. The point is the limit of the circles beside it; as a point curve
 /// its weights were 1 where theirs are `cos(a/4)`, and the skin's weights swung between
 /// them (a variable round that ends in a point was 3.4e-4 off its balls, 8.1e-5 with
-/// the circle's).
+/// the circle's). That is a ball shrinking to nothing, its arc's angle kept. Where the ball
+/// keeps its size (`sized`, one per section: two walls that run into one another), the arc's
+/// angle closes instead, and the limit's weights are 1 (#24642).
 /// Returns whether a point was replaced.
-fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Result<bool> {
+fn collapse_point_sections(
+    sections: &mut [BSplineCurve],
+    params: &[f64],
+    sized: &[bool],
+) -> Result<bool> {
     let mut collapsed = false;
     let is_circle = |c: &BSplineCurve| ArcCounts::arcs_of(c).map(|n| n.is_some());
     for i in 0..sections.len() {
@@ -3178,8 +3189,10 @@ fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Res
         let Some(mut circle) = nearest.and_then(|(_, j)| sections.get(j).cloned()) else {
             continue;
         };
+        let closes = sized.get(i).copied().unwrap_or_default();
         for j in 0..circle.number_control_points()? {
             let (_, w) = circle.control_point(ControlPointForm::EuclideanRational, j)?;
+            let w = if closes { 1.0 } else { w };
             circle.set_control_point(ControlPointForm::EuclideanRational, j, start, w)?;
         }
         if let Some(slot) = sections.get_mut(i) {
@@ -3339,6 +3352,61 @@ fn equalise_singular_rows(
                 // fork 66b02de passes this on (SER)
                 surface.set_control_point(form, idx_u, ii, pt1, w1)?;
             }
+        }
+    }
+    Ok(surface)
+}
+
+/// Not upstream (#24642): makes a round tangent to one plane at an end where it closes to a
+/// point while its ball keeps its size (`sized`, the `u` ends): the walls beside it run into one
+/// another there. The ball's arc closes on its chord, so the surface leaves the point along
+/// directions spread evenly between its rails': the row next to the point lies on the segment
+/// between its two ends. The skin takes the rails' directions but works out the row's inside from
+/// the sections beyond, which left it off that segment (0.0009 mm, 0.5 mm from the point): a
+/// creased tip, which no offset passes. The rows beyond stay, and with them the surface past its
+/// first span. An end that is not one point is left alone.
+fn flatten_closing_tips(
+    mut surface: BSplineSurface,
+    sized: [bool; 2],
+    op: &'static str,
+) -> Result<BSplineSurface> {
+    let home = ControlPointForm::HomogeneousRational;
+    let num_u = surface.number_control_points(SurfParamType::U);
+    let num_v = surface.number_control_points(SurfParamType::V);
+    if num_u < 4 || num_v < 3 {
+        return Ok(surface);
+    }
+    let degree = surface.degree(SurfParamType::V);
+    let (values, mults) = surface.knots(SurfParamType::V, None)?;
+    let knots: Vec<f64> = values
+        .iter()
+        .zip(&mults)
+        .flat_map(|(&t, &m)| std::iter::repeat_n(t, m))
+        .collect();
+    let (low, high) = (
+        greville_abscissa(&knots, degree, 0)?,
+        greville_abscissa(&knots, degree, num_v - 1)?,
+    );
+    for (closes, tip, next) in [(sized[0], 0, 1), (sized[1], num_u - 1, num_u - 2)] {
+        if !closes {
+            continue;
+        }
+        let (point, weight) = surface.control_point(home, tip, 0)?;
+        let mut one_point = true;
+        for j in 1..num_v {
+            one_point &= surface.control_point(home, tip, j)? == (point, weight);
+        }
+        if !one_point {
+            continue;
+        }
+        let (a, wa) = surface.control_point(home, next, 0)?;
+        let (b, wb) = surface.control_point(home, next, num_v - 1)?;
+        for j in 1..num_v - 1 {
+            let f = (greville_abscissa(&knots, degree, j)? - low) / (high - low);
+            if !f.is_finite() {
+                return Err(defect(op, "a round's sections have no parameter range"));
+            }
+            surface.set_control_point(home, next, j, a + (b - a) * f, wa + (wb - wa) * f)?;
         }
     }
     Ok(surface)
@@ -3729,9 +3797,16 @@ impl CircularCrossSectionFsg {
             }
         }
 
-        // a point section takes the nearest circle's arcs and weights (WR-711)
+        // a point section takes the nearest circle's arcs, and its weights where the ball
+        // vanishes there (WR-711, #24642)
+        let mut sized = Vec::with_capacity(params.len());
+        for &t in &params {
+            let centre = center_line.evaluate_point(k, t)?;
+            let radius = centre.distance(rail1.evaluate_point(t)?);
+            sized.push(radius > approx_tol_3d && !self.mirror && !self.complement);
+        }
         if arcs.on
-            && collapse_point_sections(&mut sections, &params)?
+            && collapse_point_sections(&mut sections, &params, &sized)?
             && arcs.most == 2
             && !ball_radius_varies
             && !self.mirror
@@ -3845,6 +3920,8 @@ impl CircularCrossSectionFsg {
         // by making them all the same.  This means that all of the u-derivatives at the
         // singularity will be parallel: that's legal and doesn't cause problems. [B597]
         let fillet_surface = equalise_singular_rows(k, fillet_surface, OP)?;
+        let ends = [sized.first(), sized.last()].map(|s| s.copied().unwrap_or_default());
+        let fillet_surface = flatten_closing_tips(fillet_surface, ends, OP)?;
         equalise_closed_seam_rows(k, fillet_surface, approx_tol_3d, OP)
     }
 

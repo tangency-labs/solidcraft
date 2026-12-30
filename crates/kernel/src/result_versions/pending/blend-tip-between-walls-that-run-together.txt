@@ -1,0 +1,1 @@
+blend: a round that closes to a point where its two walls run into one another ends in the walls' common tangent plane, where its tip was creased and up to 0.0002 mm off (#24642)
