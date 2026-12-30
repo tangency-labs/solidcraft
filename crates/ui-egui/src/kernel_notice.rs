@@ -5,6 +5,9 @@
 //! names keep a warning mark after it is answered ([`step_warning`], [`body_warning`]). The marks are
 //! the window's own: no result of the design changes, so nothing else counts them as warnings.
 //!
+//! Only a design saved with the old kernel is ever spoken of ([`SavedWith`]): one the new kernel made is
+//! never offered the old one, and a step that fails there shows as any failed step does.
+//!
 //! What opens a design calls [`say`]. Nothing does yet: the app has one kernel until the code that
 //! connects the new one lands.
 use std::cell::Cell;
@@ -28,6 +31,13 @@ pub struct Finding {
     pub name: String,
     /// The kernel's refusal, or what differs from the saved shape. For the report and the mark's tooltip.
     pub detail: String,
+}
+
+/// The kernel a design was last saved with, as its file says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedWith {
+    OldKernel,
+    NewKernel,
 }
 
 /// How a design opened.
@@ -90,7 +100,12 @@ struct Standing {
 /// Says how the design `uid` opened, while its tab is the one shown. A design that keeps its bodies
 /// as they were saved needs it too: this takes the place of the app's own message about them
 /// ([`replaces_status`]).
-pub fn say(app: &mut SolveApp, uid: u64, opened: Opened) {
+///
+/// Says and marks nothing for a design saved with the new kernel, whatever `opened` is.
+pub fn say(app: &mut SolveApp, uid: u64, saved_with: SavedWith, opened: Opened) {
+    if saved_with == SavedWith::NewKernel {
+        return;
+    }
     // What was said of designs closed since goes with them.
     let known: Vec<u64> = marked_mut(app).keys().chain(app.kernel_notices.said.keys()).copied().collect();
     for uid in known {
@@ -375,7 +390,7 @@ mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let uid = h.app.session.uid;
-        say(&mut h.app, uid, opened);
+        say(&mut h.app, uid, SavedWith::OldKernel, opened);
         h.frames(3);
         h
     }
@@ -430,7 +445,7 @@ mod tests {
         // Another session in its place: the first design is closed.
         h.app.session.uid += 1;
         let uid = h.app.session.uid;
-        say(&mut h.app, uid, other_shape(vec![finding("Bracket", "smaller")]));
+        say(&mut h.app, uid, SavedWith::OldKernel, other_shape(vec![finding("Bracket", "smaller")]));
         assert!(h.app.kernel_notices.said.keys().eq([&uid]));
     }
 
@@ -490,7 +505,7 @@ mod tests {
     fn a_body_kept_as_saved_has_one_message_with_use_rebuilt_body_on_it() {
         let mut h = kept_plate();
         let uid = h.app.session.uid;
-        say(&mut h.app, uid, other_shape(vec![finding("Body1", "smaller")]));
+        say(&mut h.app, uid, SavedWith::OldKernel, other_shape(vec![finding("Body1", "smaller")]));
         h.frames(3);
         let shown = feed(&mut h);
         assert!(shown.contains("notices/kernel:") && !shown.contains("notices/status:"), "{shown}");
@@ -515,7 +530,7 @@ mod tests {
     fn use_rebuilt_body_leaves_no_second_message_up_while_it_computes() {
         let mut h = kept_plate();
         let uid = h.app.session.uid;
-        say(&mut h.app, uid, other_shape(vec![finding("Body1", "smaller")]));
+        say(&mut h.app, uid, SavedWith::OldKernel, other_shape(vec![finding("Body1", "smaller")]));
         h.frames(3);
         assert!(h.app.status.is_some(), "the app's own is still there, behind this one");
         h.app.apply_off_thread = Some(std::time::Duration::ZERO);
@@ -547,13 +562,41 @@ mod tests {
         };
         let before = warning(&h);
         let differs = Finding { feature: base, name: "Body1".into(), detail: "100 mm³ saved, 90 mm³ now".into() };
-        say(&mut h.app, uid, other_shape(vec![differs]));
+        say(&mut h.app, uid, SavedWith::OldKernel, other_shape(vec![differs]));
         respond(&mut h.app, "dismiss");
         h.frames(3);
         let marked = warning(&h).unwrap();
         assert!(marked.ends_with("different shape than it was saved with: 100 mm³ saved, 90 mm³ now"), "{marked}");
         h.app.run("timeline.use_rebuilt", json!({})).unwrap();
         assert_eq!(warning(&h), before, "the rebuilt body has none");
+    }
+
+    /// Nothing of the old kernel is said of a design the new one saved: no message, no mark, no button.
+    #[test]
+    fn a_design_saved_with_the_new_kernel_is_never_spoken_of() {
+        crate::i18n::install();
+        for saved_with in [SavedWith::NewKernel, SavedWith::OldKernel] {
+            let spoken_of = saved_with == SavedWith::OldKernel;
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"})).unwrap();
+            let (uid, step) = (h.app.session.uid, h.app.session.doc.features[0].id);
+            let found = Finding { feature: step, name: "Box1".into(), detail: "no such edge".into() };
+            let marks = h.app.kernel_notices.revision();
+            for opened in [
+                Opened::WithOldKernel { steps: vec![found.clone()], why: String::new() },
+                Opened::TookTooLong { why: "no answer in 60 s".into() },
+                other_shape(vec![found.clone()]),
+            ] {
+                let marked = matches!(opened, Opened::WithOldKernel { .. });
+                say(&mut h.app, uid, saved_with, opened);
+                assert_eq!(current(&h.app).is_some(), spoken_of);
+                assert_eq!(step_warning(&h.app, step).is_some(), spoken_of && marked);
+                respond(&mut h.app, "dismiss");
+                assert!(current(&h.app).is_none());
+            }
+            assert_eq!(h.app.kernel_notices.revision() != marks, spoken_of);
+        }
     }
 
     /// #37253's wheel, whose hub and rim 0.69.0 saved as one body: the pattern that joined them keeps
@@ -577,7 +620,7 @@ mod tests {
         assert_eq!(marks(&h), 0);
         let uid = h.app.session.uid;
         let found = Finding { feature: join, name: name.clone(), detail: "one body saved, two now".into() };
-        say(&mut h.app, uid, other_shape(vec![found]));
+        say(&mut h.app, uid, SavedWith::OldKernel, other_shape(vec![found]));
         assert_eq!(marks(&h), 1);
         h.app.run("timeline.use_rebuilt", json!({})).unwrap();
         assert_eq!(marks(&h), 0, "two bodies now");
@@ -593,7 +636,7 @@ mod tests {
         // Said in another order than the history's.
         let steps = [second, first].map(|id| Finding { feature: *id, name: "Box".into(), detail: "refused".into() });
         assert_eq!(first_step(&h.app), None);
-        say(&mut h.app, uid, old_kernel(steps.to_vec()));
+        say(&mut h.app, uid, SavedWith::OldKernel, old_kernel(steps.to_vec()));
         h.frames(3);
         assert!(feed(&mut h).contains("/show\""), "the message offers it");
         h.app.run("select.set", json!({"items": []})).unwrap();
@@ -608,7 +651,7 @@ mod tests {
     fn closing_the_message_closes_the_one_it_replaced() {
         let mut h = kept_plate();
         let uid = h.app.session.uid;
-        say(&mut h.app, uid, other_shape(vec![finding("Body1", "smaller")]));
+        say(&mut h.app, uid, SavedWith::OldKernel, other_shape(vec![finding("Body1", "smaller")]));
         h.frames(3);
         respond(&mut h.app, "dismiss");
         h.frames(3);
@@ -619,7 +662,7 @@ mod tests {
     fn an_edit_a_kept_body_ignores_is_still_said_beside_the_message() {
         let mut h = kept_plate();
         let uid = h.app.session.uid;
-        say(&mut h.app, uid, other_shape(vec![finding("Body1", "smaller")]));
+        say(&mut h.app, uid, SavedWith::OldKernel, other_shape(vec![finding("Body1", "smaller")]));
         h.app.run("parameters.change", json!({"name": "d1", "expression": "60 mm"})).unwrap();
         h.frames(3);
         let shown = feed(&mut h);

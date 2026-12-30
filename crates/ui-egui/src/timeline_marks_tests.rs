@@ -98,7 +98,7 @@ fn a_failed_feature_is_marked_in_the_history_grid() {
 /// The sample, its fillet's body picked by name, with `names` marked as steps the new geometry kernel
 /// can't build (#42580).
 fn sample_with_the_old_kernel(names: &[&str]) -> SolveApp {
-    use crate::kernel_notice::{Finding, Opened, say};
+    use crate::kernel_notice::{Finding, Opened, SavedWith, say};
     crate::i18n::install();
     let mut s = solidcraft_engine_app::session();
     let mut script = solidcraft_engine::sample::script();
@@ -112,7 +112,7 @@ fn sample_with_the_old_kernel(names: &[&str]) -> SolveApp {
     };
     let steps: Vec<Finding> = names.iter().map(step).collect();
     let uid = app.session.uid;
-    say(&mut app, uid, Opened::WithOldKernel { steps, why: String::new() });
+    say(&mut app, uid, SavedWith::OldKernel, Opened::WithOldKernel { steps, why: String::new() });
     app
 }
 
