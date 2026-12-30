@@ -1052,6 +1052,52 @@ mod tests {
     }
 
     #[test]
+    fn report_filters_change_the_rows_and_the_export_without_editing_a_placement() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Motor"})).unwrap();
+        h.app.run("component.metadata.set", json!({"component":"Motor","bom_type":"purchased"})).unwrap();
+        h.app.run("component.create", json!({"name":"Rotor"})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.app.run("component.create", json!({"name":"Spare"})).unwrap();
+        h.app.run("solid.box", json!({"length":5,"width":5,"height":5})).unwrap();
+        let spare = h.app.session.doc.features.last().unwrap().id;
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.app.run("timeline.suppress", json!({"feature":spare,"suppressed":true})).unwrap();
+        open_report(&mut h);
+        let undo = h.app.session.undo.len();
+        let revision = h.app.session.revision;
+        let panel = h.app.bom.as_mut().unwrap();
+        assert!(!panel.show_suppressed_parts && !panel.show_purchased_contents);
+        panel.view = super::View::AllLevels;
+        h.frames(3);
+        let purchased = "Show purchased contents (All levels)";
+        let suppressed = "Show suppressed parts";
+        for (toggle, contents, off) in [(purchased, true, false), (suppressed, true, true), (purchased, false, true), (suppressed, false, false)] {
+            h.step(&json!({"widget":toggle})).unwrap();
+            h.frames(2);
+            let d = h.app.bom.as_ref().unwrap();
+            let shown = d.cache.as_ref().unwrap().2.clone();
+            assert_eq!(shown["show_purchased_contents"], contents);
+            assert_eq!(shown["show_suppressed_parts"], off);
+            let rows = shown["rows"].as_array().unwrap();
+            // All levels lists each child on its own row with a dotted item number.
+            assert_eq!(rows.len(), 1 + usize::from(off) + usize::from(contents));
+            assert_eq!(rows.iter().any(|r| r["item"].as_str().is_some_and(|n| n.contains('.'))), contents);
+            assert_eq!(rows.iter().any(|r| r["definition"] == "Spare"), off);
+            let path = h.dir.join(format!("report-{contents}-{off}.json"));
+            let mut params = d.params();
+            params["path"] = json!(path);
+            params["format"] = json!("json");
+            h.app.run("assembly.bom", params).unwrap();
+            let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(exported["rows"], shown["rows"]);
+            assert_eq!(exported["total_occurrences"], shown["total_occurrences"]);
+            assert_eq!((h.app.session.undo.len(), h.app.session.revision), (undo, revision));
+        }
+    }
+
+    #[test]
     fn all_levels_lists_subassemblies_and_nested_parts() {
         let mut h = Harness::new();
         let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap();

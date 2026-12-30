@@ -1033,6 +1033,54 @@ mod tests {
     use crate::scenario::Harness;
 
     #[test]
+    fn a_placement_can_leave_and_rejoin_the_count_from_properties() {
+        use solidcraft_engine::{Sel, doc::BomType};
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":1100}));
+        let first = h.app.run("component.create", json!({"name":"Seat"})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let second = h.app.run("occurrence.copy", json!({"component":"Seat","translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        let count = |h: &mut Harness| h.app.session.execute("assembly.bom", &json!({})).unwrap()["rows"][0]["count"].as_u64().unwrap();
+        assert_eq!(count(&mut h), 2);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![second] }];
+        super::open_selected(&mut h.app);
+        h.frames(4);
+        let pick = |h: &mut Harness, name: &str| {
+            h.step(&json!({"widget":"Override"})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click":{"handle":format!("dialog:Override:{name}")}})).unwrap();
+            h.frames(4);
+        };
+        let undo = h.app.session.undo.len();
+        pick(&mut h, "Reference");
+        assert_eq!(count(&mut h), 1);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let doc = &h.app.session.doc;
+        assert_eq!(doc.occurrences.iter().find(|o| o.id == first).unwrap().bom_type, None);
+        assert_eq!(doc.occurrences.iter().find(|o| o.id == second).unwrap().bom_type, Some(BomType::Reference));
+        assert_eq!(doc.components.iter().find(|c| c.name == "Seat").unwrap().metadata.bom_type(), BomType::Normal);
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![first] }];
+        h.frames(3);
+        assert!(h.widget("Same as component").is_some());
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![second] }];
+        h.frames(3);
+        assert!(h.widget("Reference").is_some());
+        pick(&mut h, "Same as component");
+        assert_eq!(count(&mut h), 2);
+        assert_eq!(h.app.session.doc.occurrences.iter().find(|o| o.id == second).unwrap().bom_type, None);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(count(&mut h), 1);
+        let path = h.dir.join("Seats.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        let mut reopened = solidcraft_engine_app::session();
+        reopened.execute("doc.open", &json!({"path":path})).unwrap();
+        assert_eq!(reopened.execute("assembly.bom", &json!({})).unwrap()["total_occurrences"], 1);
+        assert_eq!(reopened.doc.occurrences.iter().find(|o| o.id == second).unwrap().bom_type, Some(BomType::Reference));
+    }
+
+    #[test]
     fn properties_note_a_mass_override_next_to_the_computed_mass() {
         let mut h = Harness::new();
         h.app.run("component.create", json!({"name": "Motor"})).unwrap();
