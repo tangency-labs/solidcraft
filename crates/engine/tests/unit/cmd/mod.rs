@@ -139,6 +139,11 @@ pub(crate) mod file {
     }
 }
 #[path = "."]
+pub(crate) mod formats {
+    #[path = "formats_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod free_occurrences {
     #[path = "free_occurrences_tests.rs"]
     mod tests;

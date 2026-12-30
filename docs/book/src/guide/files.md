@@ -31,6 +31,10 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | Airfoil coordinates (`.dat`, Selig or Lednicer) | into a sketch, as one spline at the chord you set | |
 | PNG, JPEG | canvases and decals | |
 
+**Help (?) › About SolidCraft › File formats** lists what the version you run opens and writes, without a
+network. Typing "file formats" in the command search opens it. In the web app the list also says which
+formats need the desktop app, and why. Scripts and agents get the same list from `engine.formats`.
+
 **File → Export GLB…** (`file.export` with a `.glb` path) writes one binary glTF file for web viewers,
 renderers such as Blender, and game engines. Each body is a node named after it, where the design places
 it. Its colour, metallic and roughness become a glTF material, and a face with a look of its own gets that

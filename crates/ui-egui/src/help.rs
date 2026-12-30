@@ -31,12 +31,17 @@ pub const DOCS_URL: &str = "https://docs.solidcraft.io/";
 const ATTRIBUTION: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/ATTRIBUTION.md"));
 /// ATTRIBUTION.md as Markdown, parsed once: its tables run to a thousand rows (#7776).
 static ATTRIBUTION_BLOCKS: std::sync::LazyLock<Vec<crate::update::Block>> = std::sync::LazyLock::new(|| crate::update::parse_markdown(ATTRIBUTION));
+use solidcraft_engine::cmd::formats::info;
+use solidcraft_engine::io::formats::{FORMATS, Gap, IN_BROWSER};
 use solidcraft_engine::licences;
+use solidcraft_engine::schema::formats::{Becomes, FormatInfo, WriteOf};
 
 #[derive(Default)]
 pub struct HelpState {
     pub menu: bool,
     pub about: bool,
+    /// About is about to show its file formats: they are unfolded in the next frame.
+    pub formats: bool,
     /// Connect AI assistants, while its window is open.
     pub connect: Option<ConnectView>,
     /// The GPU the window renders with (set by the host).
@@ -369,6 +374,11 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
                 ctx.copy_text(diagnostics(app));
             }
             egui::ScrollArea::vertical().max_height(solidcraft_theme::Tokens::get().control_height * 15.0).show(ui, |ui| {
+                let formats = egui::Id::unique("sc_about_formats");
+                if std::mem::take(&mut app.help.formats) {
+                    ui.data_mut(|d| d.insert_persisted(formats, true));
+                }
+                ui_kit::section_with_key(ui, formats, tr!("help.formats"), false, |ui| file_formats(app, ui, IN_BROWSER));
                 ui_kit::section(ui, "attributions", tr!("help.attributions"), false, |ui| {
                     crate::update::markdown_blocks(ui, &ATTRIBUTION_BLOCKS, &solidcraft_theme::Tokens::get());
                 });
@@ -403,6 +413,89 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// Opens About with its file formats unfolded: what File Formats does when a person starts it.
+pub fn show_formats(app: &mut SolveApp) {
+    if available(app, "about") {
+        app.help.about = true;
+        app.help.formats = true;
+    }
+}
+
+/// The files this build opens and writes, one row a format with the endings of its files below it,
+/// from the registry the commands use (`engine.formats`), so it needs no network. What a browser
+/// leaves out follows below the table.
+fn file_formats(app: &SolveApp, ui: &mut egui::Ui, browser: bool) {
+    let list: Vec<(FormatInfo, Option<Gap>)> = FORMATS.iter().map(|f| (info(f, browser), f.gap(browser))).collect();
+    ui_kit::text(ui, tr!("help.formats.intro"), ui_kit::Text::Note("formats_intro"));
+    let columns = [
+        ui_kit::Column::new(tr!("help.formats.name"), 1.52).flex(),
+        ui_kit::Column::new(tr!("help.formats.opens"), 1.79).flex(),
+        ui_kit::Column::new(tr!("help.formats.writes"), 1.03).flex(),
+    ];
+    ui_kit::table_fitted(ui, "about_formats", &columns, "", |ui, table| {
+        table.headers(ui, |_, _| false);
+        for (format, _) in &list {
+            table.row(ui, format.id, false, |row| {
+                let read = format.read.as_ref().map(|read| opens_as(&read.becomes)).unwrap_or_default();
+                let written = format.write.as_ref().map(|write| writes(write.of)).unwrap_or_default();
+                row.cell(|ui| ui_kit::text(ui, solidcraft_ui_text::tr_label(format.label), ui_kit::Text::NameCell(false)));
+                row.cell(|ui| ui_kit::text(ui, &read, ui_kit::Text::Cell));
+                row.cell(|ui| ui_kit::text(ui, written, ui_kit::Text::Cell));
+            });
+            // Some have too many endings for a cell, and every one of them has to be read here.
+            ui_kit::Table::row_note(ui, |ui| {
+                ui_kit::text(ui, &dotted(&format.extensions), ui_kit::Text::Note(format.id));
+            });
+        }
+    });
+    for (format, gap) in &list {
+        let name = solidcraft_ui_text::tr_label(format.label);
+        let text = match gap {
+            None => continue,
+            Some(Gap::Unread) => tr!("help.formats.gap.unread", format = name),
+            Some(Gap::PartsOnly) => tr!("help.formats.gap.parts_only", format = name),
+            Some(Gap::Unwritten) => tr!("help.formats.gap.unwritten", format = name),
+        };
+        ui_kit::text(ui, &text, ui_kit::Text::Note(&format!("{}_gap", format.id)));
+    }
+    for (name, extensions) in solidcraft_engine::plugin::open_filters(&app.session) {
+        ui_kit::text(ui, &tr!("help.formats.plugin", name = &name, files = &dotted(&extensions)), ui_kit::Text::Report("formats_plugin", false));
+    }
+    ui_kit::text(ui, tr!("help.formats.other"), ui_kit::Text::Note("formats_other"));
+    // The web app runs no plugins.
+    if !browser {
+        ui_kit::text(ui, tr!("help.formats.plugins"), ui_kit::Text::Note("formats_plugins"));
+    }
+}
+
+/// `.step, .stp`: the endings as they stand in a file name.
+fn dotted(extensions: &[impl std::fmt::Display]) -> String {
+    extensions.iter().map(|extension| format!(".{extension}")).collect::<Vec<_>>().join(", ")
+}
+
+/// What an opened file becomes, and what it can become instead.
+fn opens_as(becomes: &[Becomes]) -> String {
+    let name = |becomes: &Becomes| match becomes {
+        Becomes::Design => tr!("help.formats.becomes.design"),
+        Becomes::Drawing => tr!("help.formats.becomes.drawing"),
+        Becomes::ExactBodies => tr!("help.formats.becomes.exact"),
+        Becomes::Board => tr!("help.formats.becomes.board"),
+        Becomes::MeshBodies => tr!("help.formats.becomes.mesh"),
+        Becomes::PointCloud => tr!("help.formats.becomes.points"),
+        Becomes::Sketch => tr!("help.formats.becomes.sketch"),
+    };
+    becomes.iter().map(name).collect::<Vec<_>>().join(" / ")
+}
+
+fn writes(of: WriteOf) -> &'static str {
+    match of {
+        WriteOf::Everything => tr!("help.formats.writes.everything"),
+        WriteOf::Bodies => tr!("help.formats.writes.bodies"),
+        WriteOf::Design => tr!("help.formats.writes.design"),
+        WriteOf::View => tr!("help.formats.writes.view"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,6 +521,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn painted(ctx: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        laid_out(ctx, draw).into_iter().map(|(text, _)| text).collect()
+    }
+
+    /// Every text painted, and whether it was cut short to fit.
+    fn laid_out(ctx: &egui::Context, draw: impl FnMut(&mut egui::Ui)) -> Vec<(String, bool)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
+            time: Some(ctx.input(|i| i.time) + 1e-4),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, draw);
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_string(), t.galley.elided)) } else { None })
+            .collect()
+    }
+
+    /// #36653: File Formats, started from the command search, shows its list in About, unfolded and
+    /// in the app's language, also when the section was folded before.
+    #[test]
+    fn file_formats_opens_about_with_the_list_unfolded_in_the_apps_language() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", serde_json::json!({"width": 1280, "height": 720}));
+        h.app.home.open = false;
+        for (language, section, exact) in [("en", "File formats", "Exact bodies"), ("de", "Dateiformate", "Exakte Körper")] {
+            h.call("ui.prefs", serde_json::json!({"language": language}));
+            h.app.help.about = true;
+            h.frames(3);
+            let heading = format!("dialog:section:{section}");
+            assert!(solidcraft_ui_registry::rect_of(&heading).is_some(), "{language}: About has the section");
+            assert!(h.widget(exact).is_none(), "{language}: folded until it is asked for");
+            h.app.help.about = false;
+            h.frames(2);
+            h.app.start("engine.formats");
+            h.frames(3);
+            assert!(h.app.help.about, "{language}: About opens");
+            assert!(h.widget("STEP").is_some() && h.widget(exact).is_some(), "{language}: the list is unfolded");
+            h.step(&serde_json::json!({"click": {"handle": heading}})).unwrap();
+            h.frames(2);
+            assert!(h.widget(exact).is_none(), "{language}: it folds again");
+            h.app.help.about = false;
+            h.frames(2);
+        }
+    }
+
+    /// The list has a row for every format the commands know, on the desktop and in a browser. Only
+    /// the browser's says what needs the desktop app, and only the desktop's names plugins.
+    #[test]
+    fn the_format_list_says_what_a_browser_leaves_out() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        for (language, needs_desktop, plugins) in
+            [("en", "The desktop app", "Preferences › Plugins"), ("de", "Die Desktop-App", "Einstellungen › Erweiterungen")]
+        {
+            let _language = solidcraft_ui_text::scope(language);
+            for browser in [false, true] {
+                let ctx = egui::Context::default();
+                let mut texts = Vec::new();
+                for _ in 0..3 {
+                    texts = painted(&ctx, |ui| file_formats(&app, ui, browser));
+                }
+                for format in FORMATS {
+                    let label = solidcraft_ui_text::tr_label(format.label);
+                    assert!(texts.iter().any(|t| t == label), "{language}, browser {browser}: no row for {label} in {texts:?}");
+                }
+                let notes: Vec<&String> = texts.iter().filter(|t| t.contains(needs_desktop)).collect();
+                let named = ["STEP XML", "Creo", "Rhino"].map(|name| notes.iter().filter(|t| t.starts_with(&format!("{name}: "))).count());
+                assert_eq!((notes.len(), named), if browser { (3, [1; 3]) } else { (0, [0; 3]) }, "{language}, browser {browser}: {notes:?}");
+                assert_eq!(texts.iter().any(|t| t.contains(plugins)), !browser, "{language}, browser {browser}");
+            }
+        }
+    }
+
+    /// Nothing in the list is cut off at the width About has, every ending of every format can be
+    /// read, and a format whose name is more than a proper name has it in each language.
+    #[test]
+    fn the_format_list_can_be_read_in_full_in_every_language() {
+        const NAMES: [&str; 13] =
+            ["STEP", "STEP XML", "IGES", "FreeCAD", "Rhino", "Creo", "KiCad PCB", "STL", "3MF", "OBJ", "SprutCAM OSD", "glTF", "OpenUSD"];
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let mut cut = Vec::new();
+        for language in ["en", "de", "ar", "he", "ja", "vi", "zh", "ko"] {
+            let _language = solidcraft_ui_text::scope(language);
+            let ctx = crate::fonts::test_context();
+            let mut shown = Vec::new();
+            for _ in 0..3 {
+                shown = laid_out(&ctx, |ui| {
+                    let t = solidcraft_theme::Tokens::get();
+                    ui.set_max_width(t.form_card_width * 2.0 - t.space_14 * 2.0);
+                    file_formats(&app, ui, false);
+                });
+            }
+            cut.extend(shown.iter().filter(|(_, elided)| *elided).map(|(text, _)| format!("{language}: {text}")));
+            for format in FORMATS {
+                assert!(shown.iter().any(|(text, _)| *text == dotted(format.extensions)), "{language}: the endings of {}", format.id);
+                let translated = solidcraft_ui_text::tr_label(format.label) != format.label;
+                assert_eq!(translated, language != "en" && !NAMES.contains(&format.label), "{language}: {}", format.label);
+            }
+        }
+        assert!(cut.is_empty(), "cut off: {cut:?}");
     }
 
     /// #14388: the licences inside Licences are indented under its heading, so they read as its

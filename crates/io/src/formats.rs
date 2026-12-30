@@ -162,7 +162,58 @@ pub struct FormatSpec {
     pub export: Option<ExportSpec>,
 }
 
+/// Whether this build runs in a browser, which reads and writes less ([`FormatSpec::gap`]).
+pub const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
+
+/// What the browser leaves out of a format that the desktop app and the command line read and write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// Not read: such a file only names the files its parts are in.
+    Unread,
+    /// Parts are read; an assembly's parts, in files beside it, are not.
+    PartsOnly,
+    /// Read and not written ([`solidcraft_cadmpeg::RHINO_IN_BROWSER`]).
+    Unwritten,
+}
+
+impl Gap {
+    /// What is left out and why, in English.
+    #[must_use]
+    pub const fn why(self) -> &'static str {
+        match self {
+            Self::Unread => "not read in a browser, which hands over only the file you pick: the parts are in files beside it",
+            Self::PartsOnly => {
+                "in a browser only parts are read: an assembly's parts are in files beside it, and a browser hands over only the file you pick"
+            }
+            Self::Unwritten => "not written in a browser: the writer needs a temporary file",
+        }
+    }
+}
+
 impl FormatSpec {
+    /// What is left out of this format in a browser; `None` when nothing is, and outside one.
+    #[must_use]
+    pub fn gap(&self, browser: bool) -> Option<Gap> {
+        match self.id {
+            "step-xml" if browser => Some(Gap::Unread),
+            "creo" if browser => Some(Gap::PartsOnly),
+            "3dm" if browser => Some(Gap::Unwritten),
+            _ => None,
+        }
+    }
+
+    /// How a file of this format is read; `None` when it isn't.
+    #[must_use]
+    pub fn read(&self, browser: bool) -> Option<&ImportSpec> {
+        self.import.as_ref().filter(|_| self.gap(browser) != Some(Gap::Unread))
+    }
+
+    /// How a file of this format is written; `None` when it isn't, or is only saved ([`Role::Design`]).
+    #[must_use]
+    pub fn written(&self, browser: bool) -> Option<&ExportSpec> {
+        self.export.as_ref().filter(|_| self.gap(browser) != Some(Gap::Unwritten))
+    }
+
     /// Whether a file of this format can be read as `target`.
     pub fn reads_as(&self, target: ImportTarget) -> bool {
         self.import.as_ref().is_some_and(|i| i.target == target || i.also_as.contains(&target))
@@ -828,6 +879,21 @@ mod tests {
             let name = export.format.unwrap_or(f.extensions[0]);
             assert!(crate::Format::from_name(name).is_ok(), "{}: file.export does not resolve {name}", f.id);
         }
+    }
+
+    /// The desktop app and the command line leave nothing out; a browser has no files beside the
+    /// ones a person picks, and no temporary files.
+    #[test]
+    fn a_browser_says_what_it_leaves_out_of_a_format() {
+        let gaps = |browser| -> Vec<(&str, Gap)> { FORMATS.iter().filter_map(|f| Some((f.id, f.gap(browser)?))).collect() };
+        assert_eq!(gaps(false), []);
+        let mut browser = gaps(true);
+        browser.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(browser, [("3dm", Gap::Unwritten), ("creo", Gap::PartsOnly), ("step-xml", Gap::Unread)]);
+        let (xml, rhino, creo) = (find("step-xml").unwrap(), find("3dm").unwrap(), find("creo").unwrap());
+        assert!(xml.read(true).is_none() && xml.read(false).is_some());
+        assert!(rhino.read(true).is_some() && rhino.written(true).is_none() && rhino.written(false).is_some());
+        assert!(creo.read(true).is_some(), "a part opens in the browser too");
     }
 
     /// Save As offers each type a design is saved as today, the name's own first; a drawing file

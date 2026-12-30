@@ -67,6 +67,7 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "document.inspect"
                 | "engine.commands"
                 | "engine.describe"
+                | "engine.formats"
                 | "browser.find"
                 | "annotation.graphics.read"
                 | "component.links"

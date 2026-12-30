@@ -159,6 +159,8 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
         h.app.bom = None;
         // Properties (Inspect → Measure) opens the Properties card.
         h.app.menu.props = None;
+        // File Formats opens About.
+        h.app.help.about = false;
         if spec.id == "material.properties.validate" {
             h.step(&json!({"click":{"handle":"dialog:close"}})).unwrap();
         }

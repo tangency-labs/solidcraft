@@ -117,6 +117,7 @@ The full list, with what each term must not be confused with, is in the
 ## Finding help
 
 - **Help (?) › Documentation** in the title bar opens this manual.
+- **Help (?) › About SolidCraft › File formats** lists the files your version opens and writes.
 - **Help (?) › Keyboard Shortcuts** lists the shortcuts; see also
   [Keyboard shortcuts](shortcuts.md).
 - The [command reference](../reference/commands.md) describes every command and its parameters.
