@@ -85,7 +85,8 @@ fn end_section(
                     Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
                 ) =>
         {
-            FilletBrep::line_between_points(k, [from, to], [fillet, end], tol)?.ok_or(err)
+            let line = FilletBrep::line_between_points(k, [from, to], [fillet, end], tol);
+            FilletBrep::line_or(line, err)
         }
         traced => traced,
     }

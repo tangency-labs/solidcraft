@@ -767,6 +767,24 @@ impl FilletBrep {
         ends.line_on_both_fillets(k, [start?, end?], surfaces, tol)
     }
 
+    /// The curve of `line`, or `refused`, the refusal it was to take the place of. A line that cannot
+    /// be drawn, for an unported callee too, leaves that refusal as it was: the other ways to build
+    /// the blend are tried on it. Only a cancellation is passed on.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation, and `refused`.
+    pub(crate) fn line_or(
+        line: Result<Option<SrfSrfCurves>>,
+        refused: SolidError,
+    ) -> Result<SrfSrfCurves> {
+        match line {
+            Ok(Some(line)) => Ok(line),
+            Err(e) if e.is_cancelled() => Err(e),
+            Ok(None) | Err(_) => Err(refused),
+        }
+    }
+
     /// [`Self::line_on_both_fillets`] drawn on the fillet surface `on`: the curve, its trim there
     /// and its trim proved on `across`.
     fn line_on_one_fillet(

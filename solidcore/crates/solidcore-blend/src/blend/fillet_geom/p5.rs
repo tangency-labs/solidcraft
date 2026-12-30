@@ -2770,13 +2770,13 @@ impl FilletBrep {
                             ) =>
                     {
                         let surfaces = [fillet_surface, surface];
-                        self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol)?
-                            .map(|line| SrfSrfCurves {
-                                curve_3d: line.curve_3d,
-                                uv_curve1: line.uv_curve1,
-                                uv_curve2: line.uv_curve2,
-                            })
-                            .ok_or(err)
+                        let line =
+                            self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol);
+                        Self::line_or(line, err).map(|line| SrfSrfCurves {
+                            curve_3d: line.curve_3d,
+                            uv_curve1: line.uv_curve1,
+                            uv_curve2: line.uv_curve2,
+                        })
                     }
                     traced => traced,
                 }
