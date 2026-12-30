@@ -78,7 +78,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "Makes the two halves of a mold round a part, as two new bodies: the core, then the cavity (`body_names` names them in that order); \
              the part stays as it is, and what fills a hollow open only at the plane goes with the half it stands on. body? (the part; default: the only body); plane: the flat parting plane (XY|XZ|YZ|plane name|{origin?, normal}); \
              pull?: [x,y,z] (the way the cavity leaves the part; default: the plane's normal); flip?: bool (the pull the other way); \
-             the stock is a box: margin? (past the part on every side, default 10 mm), or margins? [-X,+X,-Y,+Y,-Z,+Z], or corners? [[x,y,z],[x,y,z]]; \
+             the stock is a box: margin? (past the part on every side, default 10 mm), or margins? [-X,+X,-Y,+Y,-Z,+Z], or corners? [[x,y,z],[x,y,z]] (opposite, square to the design; or one corner and its three neighbours, at any turn); \
              shrinkage? (percent the part's shape is larger in the mold, 0 to 50, default 0). \
              `warning` names the faces the pull cannot release (undercuts)",
             feature_common_doc!(),
@@ -312,22 +312,25 @@ fn core_cavity(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let corners = match given("corners") {
         Some(v) => {
-            let two: Option<Vec<Vec3>> = v.as_array().map(|a| a.iter().filter_map(vec3).collect());
-            let Some([a, b]) = two.as_deref() else {
-                return Err(bad(cmd, "`corners` must be two opposite corners of the stock, [[x, y, z], [x, y, z]]"));
+            let points: Option<Vec<Vec3>> = v.as_array().map(|a| a.iter().filter_map(vec3).collect());
+            let points = points.filter(|points| v.as_array().is_some_and(|a| a.len() == points.len()));
+            let stock = match points.as_deref() {
+                // The box between two corners is square to the design, which its component may not be.
+                Some([a, b]) => {
+                    let frame = s.active_component_frame();
+                    let back = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the component's placement cannot be inverted"))?;
+                    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+                    bounds.add(solidcraft_doc::apply_point(&frame, *a));
+                    bounds.add(solidcraft_doc::apply_point(&frame, *b));
+                    cad_geom::corner_box::corners(&bounds).map(|p| solidcraft_doc::apply_point(&back, p))
+                }
+                Some([o, x, y, z]) => [*o, *x, *y, *z],
+                _ => return Err(bad(cmd, CORNERS)),
             };
-            // The stock is square to its component: two corners say which box only where the
-            // component's axes run along the design's.
-            let turned = solidcraft_doc::mat_inverse(&s.active_component_frame()).is_none_or(|back| {
-                [Vec3::X, Vec3::Y, Vec3::Z].into_iter().any(|axis| {
-                    let d = solidcraft_doc::apply_vector(&back, axis);
-                    [d.x, d.y, d.z].into_iter().filter(|c| c.abs() > 1e-9).count() != 1
-                })
-            });
-            if turned {
-                return Err(bad(cmd, "`corners` needs a component whose axes run along the design's: give `margin` or `margins` here"));
+            if cad_geom::corner_box::corner_box(stock).is_none() {
+                return Err(bad(cmd, "the `corners` do not make a box: the edges from the first must be square to each other and longer than 0"));
             }
-            Some([Position(*a), Position(*b)])
+            Some(stock.map(Position))
         }
         None => None,
     };
@@ -346,6 +349,7 @@ fn core_cavity(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 const MARGINS: &str = "`margins` must have six values: -X, +X, -Y, +Y, -Z, +Z";
+const CORNERS: &str = "`corners` must be two opposite corners of the stock, or one corner and its three neighbours, each [x, y, z]";
 
 fn checked(s: &Session, p: &Value, k: &str, kind: Kind, cmd: &str) -> Result<Option<solidcraft_doc::Expr>> {
     match expr(p, k) {
@@ -1219,6 +1223,66 @@ mod tests {
         assert!((max[2].as_f64().unwrap_or(f64::NAN) - 100.0).abs() < 1e-6, "{m}");
     }
 
+    /// A stock given by its corners stays the box it is whatever its component's turn: two corners
+    /// are read square to the design in a component turned by 30°, and once the component turns
+    /// further, the four corners Edit Feature sends keep the box while the shrinkage changes.
+    #[test]
+    fn a_molds_stock_keeps_its_turn_with_its_component() {
+        let mut s = Session::default();
+        let tool = run(&mut s, "component.create", json!({"name": "Tool"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": tool["occurrence"], "grounded": false}));
+        let turn = |s: &mut Session, angle: &str| {
+            run(s, "occurrence.move", json!({"occurrence": tool["occurrence"], "axis": [0, 0, 1], "angle": angle}));
+        };
+        turn(&mut s, "30 deg");
+        run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 20}));
+        // Square to the design: 100 by 80, from z = -20 to 40.
+        run(&mut s, "plastic.core_cavity", json!({"plane": "XY", "corners": [[60, 40, 40], [-40, -40, -20]], "name": "Mold"}));
+        let (core, cavity) = (100.0 * 80.0 * 20.0, 100.0 * 80.0 * 40.0 - 24000.0);
+        mold_is(&mut s, core, cavity);
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Core"]}));
+        let max: Vec<f64> = m["bodies"][0]["bbox"]["max"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        assert!((max[0] - 60.0).abs() < 1e-6 && (max[1] - 40.0).abs() < 1e-6, "square to the design: {m}");
+
+        turn(&mut s, "45 deg");
+        mold_is(&mut s, core, cavity);
+        let frame = s.active_component_frame();
+        let solidcraft_doc::FeatureKind::CoreCavity { corners: Some(saved), .. } = &s.doc.features.last().unwrap().kind else {
+            panic!("the corners are kept")
+        };
+        let shown = saved.map(|c| solidcraft_doc::apply_point(&frame, c.0)).map(|p| [p.x, p.y, p.z]);
+        let p = json!({"plane": "XY", "corners": shown, "shrinkage": 2});
+        run(&mut s, "timeline.redefine", json!({"feature": "Mold", "command": "plastic.core_cavity", "params": p, "world": true}));
+        mold_is(&mut s, core, 100.0 * 80.0 * 40.0 - 24000.0 * 1.061208);
+        // As the timeline prints them, in the component's own coordinates.
+        let solidcraft_doc::FeatureKind::CoreCavity { corners: Some(saved), .. } = &s.doc.features.last().unwrap().kind else {
+            panic!("the corners are kept")
+        };
+        let p = json!({"plane": "XY", "corners": saved.map(|c| [c.0.x, c.0.y, c.0.z])});
+        run(&mut s, "timeline.redefine", json!({"feature": "Mold", "command": "plastic.core_cavity", "params": p}));
+        mold_is(&mut s, core, cavity);
+    }
+
+    /// A mold copied with its part into a component turned another way keeps its stock.
+    #[test]
+    fn a_mold_copied_into_a_turned_component_keeps_its_stock() {
+        for angle in ["10 deg", "45 deg"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-10, -10, -10], "length": 20, "width": 20, "height": 20, "body_name": "Part", "name": "Pad"}));
+            run(&mut s, "plastic.core_cavity", json!({"plane": "XY", "corners": [[-20, -20, -20], [20, 20, 20]], "name": "Mold"}));
+            run(&mut s, "timeline.copy", json!({"features": ["Pad", "Mold"]}));
+            let other = run(&mut s, "component.create", json!({"name": "Other"}));
+            run(&mut s, "occurrence.ground", json!({"occurrence": other["occurrence"], "grounded": false}));
+            run(&mut s, "occurrence.move", json!({"occurrence": other["occurrence"], "axis": [0, 0, 1], "angle": angle}));
+            run(&mut s, "timeline.paste", json!({}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{angle}: {:?}", s.model.results.iter().find_map(|r| r.error.clone()));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let halves: Vec<f64> = m["bodies"].as_array().unwrap().iter().filter_map(|b| b["volume_mm3"].as_f64()).filter(|v| *v > 8001.0).collect();
+            // Each half 40 by 40 by 20, less half the part.
+            assert!(halves.len() == 4 && halves.iter().all(|v| rel(*v, 28000.0) < 1e-9), "{angle}: {m}");
+        }
+    }
+
     #[test]
     fn a_mold_that_cannot_be_made_says_why() {
         let mut s = leaning(20.0);
@@ -1231,6 +1295,8 @@ mod tests {
             (json!({"plane": "XY", "shrinkage": 80}), "from 0 to 50 percent"),
             (json!({"plane": "XY", "margin": 5, "margins": [1, 1, 1, 1, 1, 1]}), "takes one of"),
             (json!({"plane": "XY", "margins": [1, 1, 1]}), "six values"),
+            (json!({"plane": "XY", "corners": [[-10, -10, -20], [50, -10, -20], [-10, 40, -20]]}), "one corner and its three neighbours"),
+            (json!({"plane": "XY", "corners": [[-10, -10, -20], [50, 0, -20], [-10, 40, -20], [-10, -10, 40]]}), "do not make a box"),
             (json!({"plane": "XY", "body": "Nope"}), "no body `Nope`"),
         ] {
             let error = s.execute("plastic.core_cavity", &p).err().map(|e| e.to_string()).unwrap_or_default();

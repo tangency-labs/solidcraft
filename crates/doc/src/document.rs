@@ -4224,9 +4224,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = ["-X margin", "+X margin", "-Y margin", "+Y margin", "-Z margin", "+Z margin"])]
         margins: Option<[Expr; 6]>,
-        /// The stock box itself, by two opposite corners, instead of margins round the part.
+        /// The stock box itself instead of margins round the part: one corner and its three
+        /// neighbours, so a copy in a turned component keeps the box as it stands.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        corners: Option<[Position; 2]>,
+        corners: Option<[Position; 4]>,
         /// How much larger the part's shape is in the mold, in percent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(unitless = "Shrinkage")]

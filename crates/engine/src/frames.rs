@@ -2878,7 +2878,8 @@ fn world_vectors(cmd: &str) -> &'static [(&'static str, &'static str, bool)] {
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("/direction", "/direction", false), ("/hook", "/hook", false), ("/along", "/along", false)]
         }
-        "plastic.core_cavity" => &[("/pull", "/pull", false), ("/corners/0", "/corners/0", true), ("/corners/1", "/corners/1", true)],
+        // The corners go together: one of them read apart from the rest makes no box.
+        "plastic.core_cavity" => &[("/pull", "/pull", false), ("/corners", "/corners", true)],
         _ => &[],
     }
 }

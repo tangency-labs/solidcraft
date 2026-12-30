@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::FRAC_PI_2;
 
+use cad_geom::corner_box::corner_box;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel as kernel;
@@ -22,7 +23,6 @@ use solidcraft_kernel::BoolOp;
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::history::FaceOrigin;
 use solidcraft_kernel::pull_side::{Catch, Lie, NormalsPast, Pull, Shape};
-use solidcraft_kernel::{FaceSurface, face_surface};
 
 use crate::eval::{body_world, construction_planes_in_frame, half_traced, rebuild_stopped, square_to_axes, unique_body_name, val};
 use crate::expr::{Kind, Value};
@@ -48,7 +48,7 @@ pub(crate) struct Inputs<'a> {
     pub flip: bool,
     pub margin: &'a Expr,
     pub margins: Option<&'a [Expr; 6]>,
-    pub corners: Option<&'a [Position; 2]>,
+    pub corners: Option<&'a [Position; 4]>,
     pub shrinkage: Option<&'a Expr>,
 }
 
@@ -98,9 +98,7 @@ pub(crate) fn evaluate(
         return Err(refused(format!("the shrinkage must be from 0 to {MOST_SHRINKAGE} percent, not {percent}")));
     }
     let molded = if percent > 0.0 {
-        let bounds = part.body.exact_bounds()?;
-        let middle = (bounds.min + bounds.max) * 0.5;
-        let fixed = middle - normal * plane.height(middle);
+        let fixed = plane.to_world(plane.to_local(part.body.exact_bounds()?.center()));
         let k = 1.0 + percent / 100.0;
         let grown = kernel::affine::scaling_along(fixed.into(), [k, k, k], None);
         Traced::step(kernel::transform_matrix(&part.body, grown)?, &[&part.traced()])
@@ -108,7 +106,8 @@ pub(crate) fn evaluate(
         part.traced()
     };
 
-    let stock = crate::lineage::numbered_tool(stock_box(vals, inputs, &molded.body)?);
+    let placed_stock = Stock::new(vals, inputs, &molded.body)?;
+    let stock = crate::lineage::numbered_tool(placed_stock.body()?);
     let mut halves = Vec::with_capacity(2);
     for (what, side) in [("core", !cavity_side), ("cavity", cavity_side)] {
         let half = half_traced(&stock, &plane, side)?
@@ -123,8 +122,8 @@ pub(crate) fn evaluate(
         };
         halves.push(half);
     }
-    let room = molded.body.exact_bounds()?;
-    let mut halves: Vec<Half> = halves.into_iter().map(|half| Half::of(half, room)).collect::<Result<_>>()?;
+    let room = placed_stock.box_of(&molded.body)?;
+    let mut halves: Vec<Half> = halves.into_iter().map(|half| Half::of(half, &placed_stock, room)).collect::<Result<_>>()?;
     if let [core, cavity] = halves.as_mut_slice() {
         hand_over(core, cavity)?;
         hand_over(cavity, core)?;
@@ -168,26 +167,56 @@ pub(crate) fn evaluate(
     Ok(())
 }
 
-/// The stock: the box between the given corners, or the part's exact box grown by the margins.
-/// The part must lie inside it, clear of every side: a mold open at a side does not fill.
-fn stock_box(vals: &BTreeMap<String, Value>, inputs: &Inputs<'_>, molded: &kernel::Body) -> Result<kernel::Body> {
-    let part = molded.exact_bounds()?;
-    let (min, max) = match inputs.corners {
-        Some([a, b]) => (a.0.min(b.0), a.0.max(b.0)),
-        None => {
+/// The stock: a box along its own axes. `placed` is their placement in the feature's component,
+/// none where they are the component's own.
+struct Stock {
+    bounds: Aabb3,
+    placed: Option<crate::Mat>,
+}
+
+impl Stock {
+    /// The box the given corners say, or the part's exact box grown by the margins. The part must
+    /// lie inside it, clear of every side: a mold open at a side does not fill.
+    fn new(vals: &BTreeMap<String, Value>, inputs: &Inputs<'_>, molded: &kernel::Body) -> Result<Stock> {
+        let mut stock = match inputs.corners {
+            Some(corners) => {
+                let given = corner_box(corners.map(|c| c.0)).ok_or_else(|| refused("the stock's corners do not make a box"))?;
+                Stock { bounds: given.bounds, placed: given.placed }
+            }
+            None => Stock { bounds: molded.exact_bounds()?, placed: None },
+        };
+        let part = stock.box_of(molded)?;
+        if inputs.corners.is_none() {
             let all = val(vals, inputs.margin, Kind::Length)?;
-            let side = |i: usize| inputs.margins.and_then(|m| m.get(i)).map_or(Ok(all), |e| val(vals, e, Kind::Length));
-            (part.min - Vec3::new(side(0)?, side(2)?, side(4)?), part.max + Vec3::new(side(1)?, side(3)?, side(5)?))
+            let mut margins = [all; 6];
+            for (margin, given) in margins.iter_mut().zip(inputs.margins.into_iter().flatten()) {
+                *margin = val(vals, given, Kind::Length)?;
+            }
+            stock.bounds = part.grown(margins);
         }
-    };
-    let clear = 1e-6 * (1.0 + molded.size());
-    let (below, above) = (part.min - min, max - part.max);
-    let sides = [("-X", below.x), ("+X", above.x), ("-Y", below.y), ("+Y", above.y), ("-Z", below.z), ("+Z", above.z)];
-    let short: Vec<&str> = sides.iter().filter(|(_, room)| !(*room > clear)).map(|(name, _)| *name).collect();
-    if !short.is_empty() {
-        return Err(refused(format!("the stock must reach past the part on every side; it does not on {}", short.join(", "))));
+        let clear = 1e-6 * (1.0 + molded.size());
+        let sides = ["-X", "+X", "-Y", "+Y", "-Z", "+Z"].into_iter().zip(part.room_in(&stock.bounds));
+        let short: Vec<&str> = sides.filter(|(_, room)| !(*room > clear)).map(|(name, _)| name).collect();
+        if !short.is_empty() {
+            return Err(refused(format!("the stock must reach past the part on every side; it does not on {}", short.join(", "))));
+        }
+        Ok(stock)
     }
-    Ok(kernel::box_solid(min, max)?)
+
+    /// The exact box of `body` along the stock's axes.
+    fn box_of(&self, body: &kernel::Body) -> Result<Aabb3> {
+        let Some(placed) = &self.placed else { return Ok(body.exact_bounds()?) };
+        let back = crate::mat_inverse(placed).ok_or_else(|| refused("the stock's placement cannot be inverted"))?;
+        Ok(kernel::transform_matrix(body, back)?.exact_bounds()?)
+    }
+
+    fn body(&self) -> Result<kernel::Body> {
+        let along = kernel::box_solid(self.bounds.min, self.bounds.max)?;
+        match self.placed {
+            Some(placed) => Ok(kernel::transform_matrix(&along, placed)?),
+            None => Ok(along),
+        }
+    }
 }
 
 /// One half of the mold in its pieces: the stock less the part on one side of the plane.
@@ -205,9 +234,9 @@ struct Half {
 }
 
 impl Half {
-    /// `cut` in its pieces; `room` is the part's box. The stock reaches past the part on every
-    /// side, so all of it outside that box is one piece.
-    fn of(cut: Traced, room: Aabb3) -> Result<Half> {
+    /// `cut` in its pieces; `room` is the part's box along the stock's axes. The stock reaches
+    /// past the part on every side, so all of it outside that box is one piece.
+    fn of(cut: Traced, stock: &Stock, room: Aabb3) -> Result<Half> {
         let pieces = cut.body.lumps()?;
         if pieces.len() < 2 {
             return Ok(Half { outer: cut.clone(), cut, inner: Vec::new(), handed: Vec::new(), changed: false });
@@ -216,9 +245,7 @@ impl Half {
         let slack = 1e-9 * (1.0 + cut.body.size());
         let (mut outer, mut inner) = (None, Vec::new());
         for (body, lineage) in pieces.into_iter().zip(lineages) {
-            let b = body.exact_bounds()?;
-            let (low, high) = (b.min - room.min, room.max - b.max);
-            let inside = [low.x, low.y, low.z, high.x, high.y, high.z].into_iter().all(|gap| gap >= -slack);
+            let inside = stock.box_of(&body)?.room_in(&room).into_iter().all(|gap| gap >= -slack);
             let piece = Traced { body, lineage, recipe: None };
             if inside || outer.is_some() { inner.push(piece) } else { outer = Some(piece) }
         }
@@ -329,7 +356,12 @@ fn held_faces(part: &ModelBody, plane: &Plane, side: bool, away: Vec3, handed: &
                         // A whole turn of a cylinder faces every way round its axis, so no range
                         // is proved for it: a hole or a boss that runs across the pull.
                         None if fact.is_some_and(|f| f.shape == Shape::Cylinder && matches!(f.catch, Catch::Hole | Catch::FacesBack)) => Some(true),
-                        _ => round_face_held(&piece, k, away),
+                        // The rounds and corners of a filleted part, a ball.
+                        _ => match kernel::face_leans_back(&piece, k, away, HELD_SLACK).map_err(DocError::from) {
+                            Ok(leans) => leans,
+                            Err(e) if rebuild_stopped(&e) => return Err(e),
+                            Err(_) => None,
+                        },
                     }
                 }
             };
@@ -345,53 +377,6 @@ fn held_faces(part: &ModelBody, plane: &Plane, side: bool, away: Vec3, handed: &
         }
     }
     Ok(())
-}
-
-/// Whether face `k` of `piece` leans back against a move along `away`, for a face whose range of
-/// normals does not say: the rounds and corners of a filleted part, a ball. `None` when the
-/// kernel does not settle it.
-fn round_face_held(piece: &kernel::Body, k: usize, away: Vec3) -> Option<bool> {
-    if let Ok(Some([least, most])) = piece.face_normal_angle_interval_on_rounds(k, away) {
-        if most <= FRAC_PI_2 + HELD_SLACK {
-            return Some(false);
-        }
-        if least > FRAC_PI_2 + HELD_SLACK {
-            return Some(true);
-        }
-    }
-    let lean = |v: Vec3| kernel::form_maths::component_along(v, away);
-    // Points of the face itself, with the normals of its exact surface: one that leans back is
-    // proof. Four on each of eight lines leave no gap of a quarter turn on a ball.
-    let samples = piece
-        .with_trimmed_face(k, |face| {
-            let [[u0, u1], _] = face.uv_bounds();
-            let mut samples = Vec::new();
-            for i in 0..8 {
-                let u = u0 + (u1 - u0) * (f64::from(i) + 0.5) / 8.0;
-                for [v0, v1] in face.v_spans(u).unwrap_or_default() {
-                    samples.extend((0..4).filter_map(|j| face.sample([u, v0 + (v1 - v0) * (f64::from(j) + 0.5) / 4.0])));
-                }
-            }
-            samples
-        })
-        .ok()
-        .flatten()?;
-    if samples.iter().any(|s| lean(s.normal.into()) < -HELD_SLACK) {
-        return Some(true);
-    }
-    // On a ball the lean goes with the height over its centre. Its least is on the face's edges,
-    // or at the ball's own end, and a face that holds the end holds the half ball round it,
-    // which the points above would have found.
-    let Some(FaceSurface::Sphere { center, radius }) = face_surface(piece, k) else { return None };
-    let first = samples.first()?;
-    let outward = lean_sense(first.normal.into(), Vec3::from(first.point) - center);
-    let ends = piece.face_boundary_ends(&[k], away).ok().flatten()?;
-    Some(ends.into_iter().any(|p| outward * lean(p - center) < -HELD_SLACK * radius))
-}
-
-/// 1 where a ball's face looks away from its centre, -1 where it looks at it.
-fn lean_sense(normal: Vec3, from_centre: Vec3) -> f64 {
-    kernel::form_maths::component_along(normal, from_centre).signum()
 }
 
 /// `F1:side:l2, F3:cap and 4 more`.

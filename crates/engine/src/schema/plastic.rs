@@ -478,9 +478,11 @@ pub struct CoreCavityParams {
     /// A margin for each side instead, in this order: -X, +X, -Y, +Y, -Z, +Z.
     #[serde(default)]
     pub margins: Option<[LengthExpr; 6]>,
-    /// The stock itself instead, as two opposite corners of a box round the part.
+    /// The stock itself instead, a box round the part: two opposite corners of a box square to
+    /// the design, or one corner and its three neighbours for a box at any turn.
     #[serde(default)]
-    pub corners: Option<[Point3; 2]>,
+    #[schemars(length(min = 2, max = 4))]
+    pub corners: Option<Vec<Point3>>,
     /// How much larger the part's shape is in the mold, in percent, from 0 to 50: 0.5 makes it
     /// 1.005 times as large, about the middle of the part on the parting plane. Default: 0.
     #[serde(default)]

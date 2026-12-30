@@ -100,6 +100,12 @@ pub trait Measures: Backend {
         pull: &crate::pull_side::Pull,
         angle: f64,
     ) -> Result<Vec<crate::pull_side::NormalsPast>, Self::Error>;
+    /// Whether face `face` of `body` (its face order) leans back against a move along `direction`
+    /// by more than `slack` (radians past square) anywhere on it, for a face
+    /// [`Measures::normals_past`] does not settle: a round, a corner, a ball. Exact, never a mesh;
+    /// `None` where neither is proved. Refused for a direction with no length, a slack outside a
+    /// quarter turn and a face the body doesn't have.
+    fn face_leans_back(&self, body: &Self::Form, face: usize, direction: Vec3, slack: f64) -> Result<Option<bool>, Self::Error>;
 }
 
 /// Why a turn about an axis cannot make a side parallel to a line (`turn_to_parallel`).

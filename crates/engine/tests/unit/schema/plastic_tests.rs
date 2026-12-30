@@ -438,6 +438,7 @@ fn the_feature_schemas_take_what_the_handlers_take() {
     for (p, takes) in [
         (mold.clone(), true),
         (with(&mold, "corners", json!([[0, 0, 0], [1, 1, 1]])), true),
+        (with(&mold, "corners", json!([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])), true),
         (with(&mold, "corners", json!([[0, 0, 0]])), false),
         (with(&mold, "margins", json!([1, 2, 3, 4, 5, "6 mm"])), true),
         (with(&mold, "margins", json!([1, 2, 3])), false),

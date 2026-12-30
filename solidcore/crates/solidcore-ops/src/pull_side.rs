@@ -207,4 +207,30 @@ impl Body {
             })
         })
     }
+
+    /// Whether this body's face `face` (a record number, its surface `surface`) leans back
+    /// against a move along `direction` by more than `slack` (radians past square) anywhere on it
+    /// (the kernel's [`ps::leans_back`]); `None` where neither is proved.
+    ///
+    /// # Errors
+    /// [`crate::Error::Argument`] for a face number the body doesn't have; the kernel's refusal
+    /// of a direction with no length or not finite and a slack outside a quarter turn; those of
+    /// the kernel's query and the session.
+    pub fn face_leans_back(
+        &self,
+        order: &Order,
+        face: usize,
+        surface: Option<Analytic>,
+        direction: [f64; 3],
+        slack: f64,
+    ) -> Result<Option<bool>> {
+        let face = Face {
+            face: order::face(order, face)?,
+            surface: surface.map(Analytic::kernel),
+        };
+        let direction = Vec3::from_array(direction);
+        with_body("face_leans_back", self, |k, b| {
+            ps::leans_back(k, b, &face, direction, slack)
+        })
+    }
 }

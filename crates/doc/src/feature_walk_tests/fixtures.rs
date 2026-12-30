@@ -619,7 +619,7 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "sheet_convert" | "sheet_surface_convert" | "sheet_recognize" => json!({"bends": [p(6.0)]}),
         "sheet_fold" | "sheet_jog" => json!({"fixed": p(7.0)}),
         "rest" => json!({"along": [0.6, 0.8, 0.0]}),
-        "core_cavity" => json!({"pull": [0.0, 0.6, 0.8], "corners": [p(13.0), p(14.0)]}),
+        "core_cavity" => json!({"pull": [0.0, 0.6, 0.8], "corners": [p(13.0), p(14.0), p(15.0), p(16.0)]}),
         "align" => json!({"from_normal": [0.0, 0.0, 1.0], "to_normal": [1.0, 0.0, 0.0]}),
         "scale" => json!({"origin": p(8.0)}),
         "transform_face" => json!({"origin": p(8.0)}),

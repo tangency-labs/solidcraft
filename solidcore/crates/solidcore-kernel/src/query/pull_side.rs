@@ -10,7 +10,8 @@
 //! The caller gives each face's analytic surface ([`Analytic`], `None` for any other) with
 //! the plane and the pull ([`Pull`]). [`faces_on_side`] reads the body too, [`faces_on_plane`]
 //! its box; [`lie`] and [`full_round`] read the surfaces alone. [`normals_past`] asks, face by
-//! face, whether a face's normals truly turn past an angle from the pull somewhere on it.
+//! face, whether a face's normals truly turn past an angle from the pull somewhere on it, and
+//! [`leans_back`] whether a round face, whose range of normals does not say, leans back.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -18,23 +19,26 @@
 //! |------|----------|
 //! | [`faces_on_side`], [`FaceFacts`], [`Catch`], [`Tangent`], [`Pull`], [`Face`] | (none) |
 //! | [`lie`], [`Lie`], [`Shape`], [`faces_on_plane`], [`faces_in_plane`], [`InPlane`], [`full_round`] | (none) |
-//! | [`normals_past`] | (none) |
+//! | [`normals_past`], [`leans_back`] | (none) |
 //!
 //! Deviations: no upstream counterpart.
 
 use crate::error::ErrorClass;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_zone_tol_3d, xsect_tol_3d_from_zones, zone_tol3d, SmallTopoType};
+use crate::math::det;
 use crate::query::api_queries::{
     brep_bounding_box, closest_to_members, face_normal_at_uv, face_parameters_at_point, Probe,
 };
 use crate::query::brep::{face_hits, Ray};
 use crate::query::face_normal_angle::{
-    normal_angle_interval_on_arc, normal_angle_past, NormalPast,
+    normal_angle_interval_on_arc, normal_angle_interval_on_rounds, normal_angle_past, NormalPast,
 };
 use crate::query::same_surface::{same_surface, Analytic};
 use crate::topology::face::p2::outer_faceuse;
+use crate::topology::face::p4::TrimmedFace;
 use crate::topology::topology_traverser::face_edges;
+use crate::topology::FaceuseId;
 use crate::{Brep, BrepId, FaceId, Kernel, Point3, Result, SolidError, Vec3};
 
 /// The operation name of [`faces_on_side`]'s refusal.
@@ -352,6 +356,111 @@ pub fn normals_past(
         out.push(normal_angle_past(k, b, f, fu, direction, angle)?);
     }
     Ok(out)
+}
+
+/// Whether `face` leans back against a move along `direction` by more than `slack` (radians past
+/// square, below a quarter turn) anywhere on it, for a face whose range of normals does not say:
+/// the rounds and corners of a filleted part, a ball. `true` is proved by a point of the face,
+/// `false` by its range of normals or, on a ball, by its ends along the move. `None` where
+/// neither is proved or its outer use is unknown.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a direction with no length or not finite, or a slack that is
+/// not in `0..pi/2`; a cancel, and the kernel's own faults ([`no_answer`] says which).
+pub fn leans_back(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: &Face,
+    direction: Vec3,
+    slack: f64,
+) -> Result<Option<bool>> {
+    let quarter = core::f64::consts::FRAC_PI_2;
+    let Some(away) = unit(direction).filter(|_| (0.0..quarter).contains(&slack)) else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a direction with no length, or a slack outside a quarter turn",
+        ));
+    };
+    k.check_cancelled(OP)?;
+    let f = face.face;
+    let Some(fu) = answer(outer_faceuse(b, f))?.flatten() else {
+        return Ok(None);
+    };
+    if let Some([least, most]) =
+        answer(normal_angle_interval_on_rounds(k, b, f, fu, away))?.flatten()
+    {
+        if most <= quarter + slack {
+            return Ok(Some(false));
+        }
+        if least > quarter + slack {
+            return Ok(Some(true));
+        }
+    }
+    // Points of the face itself, with the normals of its exact surface: one that leans back is
+    // proof. Four on each of eight lines leave no gap of a quarter turn on a ball.
+    let limit = -det::sin(slack);
+    let Some(samples) = answer(lined_samples(k, b, f, fu))? else {
+        return Ok(None);
+    };
+    if samples.iter().any(|(_, normal)| normal.dot(away) < limit) {
+        return Ok(Some(true));
+    }
+    // On a ball the lean goes with the height over its centre. Its least is on the face's edges,
+    // or at the ball's own end, and a face that holds the end holds the half ball round it,
+    // which the points above would have found.
+    let (Some(Analytic::Sphere { centre, radius }), Some((point, normal))) =
+        (face.surface, samples.first())
+    else {
+        return Ok(None);
+    };
+    let outward = normal.dot(*point - centre).signum();
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    for e in edges {
+        k.check_cancelled(OP)?;
+        let edge = b.edge(e)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            return Ok(None);
+        };
+        let Some(ends) = answer(curve.directional_ends(k, &edge.interval, away))? else {
+            return Ok(None);
+        };
+        if ends
+            .iter()
+            .any(|end| outward * (*end - centre).dot(away) < limit * radius)
+        {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
+}
+
+/// Points of face `f` with its outward unit normals there: four on each span of eight lines
+/// across it. A line or a point the kernel gives no answer for is left out.
+fn lined_samples(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+) -> Result<Vec<(Point3, Vec3)>> {
+    let mut face = TrimmedFace::new(k, b, f, fu)?;
+    let [[u0, u1], _] = face.uv_bounds();
+    let mut samples = Vec::new();
+    for i in 0..8 {
+        let u = u0 + (u1 - u0) * (f64::from(i) + 0.5) / 8.0;
+        for [v0, v1] in answer(face.v_spans(u))?.unwrap_or_default() {
+            for j in 0..4 {
+                let v = v0 + (v1 - v0) * (f64::from(j) + 0.5) / 4.0;
+                if let Some(at) = answer(face.sample([u, v]))? {
+                    samples.push((at.point, at.normal));
+                }
+            }
+        }
+    }
+    Ok(samples)
 }
 
 /// The faces of `faces` (a body's, with their surfaces) in the plane `pull` starts from, as

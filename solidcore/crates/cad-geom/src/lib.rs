@@ -43,6 +43,7 @@ pub mod circle_points;
 pub mod close_points;
 pub mod conic_segment;
 pub mod constraint;
+pub mod corner_box;
 pub mod correlation;
 pub mod cover;
 pub mod curve_joins;

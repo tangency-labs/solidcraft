@@ -6866,7 +6866,7 @@ fn carry_revolve_axis(shown: &Session, whole: &Session, redefine: &mut Value) {
     }
 }
 
-/// A Coil's saved axis line in world coordinates, its origin still written as the expressions it
+/// A saved line (a Coil's axis, a plane's x axis) in world coordinates, its origin still written as the expressions it
 /// was given so that editing another field leaves it following its parameters.
 fn coil_line_axis_value(frame: &solidcraft_engine::doc::Mat, origin: &solidcraft_engine::doc::PointExpr, dir: Vec3) -> Value {
     let mut origin = origin.clone();
@@ -16323,6 +16323,14 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
     let pick = match base {
         PlaneRef::Custom { plane } => {
             d.extra.insert(extra_key.into(), fixed_plane_value(&feature_frame(s, component), plane));
+            None
+        }
+        // Its origin follows parameters: kept as the expressions it was given by.
+        PlaneRef::Placed { origin, x_dir, y_dir } => {
+            let frame = feature_frame(s, component);
+            let line = coil_line_axis_value(&frame, origin, *x_dir);
+            let y = pt(solidcraft_engine::doc::apply_vector(&frame, *y_dir));
+            d.extra.insert(extra_key.into(), json!({"origin": line["origin"], "x_dir": line["dir"], "y_dir": y}));
             None
         }
         PlaneRef::Origin { name } => {

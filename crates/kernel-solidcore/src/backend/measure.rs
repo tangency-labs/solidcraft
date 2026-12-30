@@ -52,4 +52,8 @@ impl Measures for Solidcore {
     fn normals_past(&self, body: &Body, faces: &[usize], pull: &Pull, angle: f64) -> Result<Vec<solidcraft_kernel_api::pull_side::NormalsPast>> {
         crate::pull_side::normals_past(body, faces, pull, angle)
     }
+
+    fn face_leans_back(&self, body: &Body, face: usize, direction: Vec3, slack: f64) -> Result<Option<bool>> {
+        crate::pull_side::face_leans_back(body, face, direction, slack)
+    }
 }
