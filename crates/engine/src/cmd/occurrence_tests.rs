@@ -4261,6 +4261,52 @@ fn activate_parent_goes_up_one_level_through_the_active_placement() {
     assert_eq!(active(&s), (assembly, Some(vec![first])));
 }
 
+#[test]
+fn browser_body_paths_keep_manual_owners_and_first_feature_matches_on_long_timelines() {
+    let mut s = Session::default();
+    let (a, first) = created(&mut s, "Left");
+    run(&mut s, "solid.box", json!({"length":1, "width":1, "height":1, "body_name":"Seed"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let (b, second) = created(&mut s, "Right");
+    let mut state = s.model.state();
+    let seed = state.bodies[0].clone();
+    let doc = s.doc_mut();
+    let feature = doc.feature(seed.feature).unwrap().clone();
+    doc.features.clear();
+    Arc::make_mut(&mut state).bodies.clear();
+    for i in 1..=256 {
+        let mut f = feature.clone();
+        f.id = i;
+        f.component = if i % 2 == 0 { a } else { b };
+        let mut body = seed.clone();
+        body.feature = i;
+        body.name = format!("Body{i}");
+        body.component = if f.component == a { b } else { a };
+        match i % 11 {
+            0 => body.transferred = true,
+            1 => body.source_name = Some("linked".to_string()),
+            2 => {
+                doc.body_components.insert(body.name.clone(), body.component);
+            }
+            _ => {}
+        }
+        doc.features.push(f);
+        Arc::make_mut(&mut state).bodies.push(body);
+    }
+    // A repeated feature id must still take its first definition.
+    let mut duplicate = doc.feature(248).unwrap().clone();
+    duplicate.component = b;
+    doc.features.push(duplicate);
+    let names = solidcraft_doc::WorldNameIndex::new(&s.doc, &state);
+    let paths = crate::occurrences::body_paths(&s.doc, &state);
+    assert_eq!(paths.len(), state.bodies.len());
+    for body in &state.bodies {
+        let owner = s.doc.model_body_component(body);
+        let path = vec![if owner == a { first } else { second }];
+        assert_eq!(paths.get(&names.name(&s.doc, &body.name, owner, &path)), Some(&path));
+    }
+}
+
 /// The Browser's index of placed bodies (their path, by world name) makes the design's name
 /// index once for the whole walk, not once at every placement: naming each placement on its own
 /// built the index for every placement, and on a 100-printer assembly that was 14 s inside one

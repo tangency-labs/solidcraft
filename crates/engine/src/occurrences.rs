@@ -282,8 +282,8 @@ pub(crate) struct PlacementIndex {
     parent_by_id: std::collections::HashMap<u64, u64>,
     /// The occurrence ids of each parent component's children, in document order.
     children: std::collections::HashMap<u64, Vec<u64>>,
-    /// The source body names of each component.
-    bodies: std::collections::HashMap<u64, Vec<String>>,
+    /// Body slots by component, built only when a caller needs names.
+    bodies: Option<std::collections::HashMap<u64, Vec<usize>>>,
     /// The ids of the design's components.
     components: std::collections::HashSet<u64>,
     /// Each placement path already named: its bodies' world names.
@@ -355,21 +355,48 @@ impl PlacementIndex {
             by_parent_id.insert((o.parent, o.id), i);
             children.entry(o.parent).or_default().push(o.id);
         }
-        let mut bodies: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
-        for b in &state.bodies {
-            bodies.entry(doc.model_body_component(b)).or_default().push(b.name.clone());
-        }
         PlacementIndex {
             doc: doc.clone(),
             state: state.clone(),
             by_parent_id,
             parent_by_id,
             children,
-            bodies,
+            bodies: None,
             components: doc.components.iter().map(|c| c.id).collect(),
             placed: std::collections::HashMap::new(),
             names: None,
         }
+    }
+
+    fn source_bodies(doc: &solidcraft_doc::Document, state: &solidcraft_doc::ModelState) -> std::collections::HashMap<u64, Vec<usize>> {
+        let mut bodies: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+        // Charge only features inspected, and only when ownership really needs the timeline.
+        // For a short timeline, or one much larger than the body list, keep the direct lookup.
+        let count = doc.features.len();
+        let mut left = if count >= 128 && count <= state.bodies.len().saturating_mul(4) { count.saturating_mul(32) } else { usize::MAX };
+        let mut owners = std::collections::HashMap::new();
+        let mut owner_for = |id| {
+            if left == 0 {
+                if owners.is_empty() {
+                    if owners.try_reserve(count).is_err() {
+                        left = usize::MAX;
+                        return doc.feature(id).map(|f| f.component);
+                    }
+                    // The first feature of an id wins, as in Document::feature.
+                    owners.extend(doc.features.iter().rev().map(|f| (f.id, f.component)));
+                }
+                return owners.get(&id).copied();
+            }
+            let mut iter = doc.features.iter();
+            let found = iter.find(|f| f.id == id);
+            left = left.saturating_sub(count - iter.len());
+            found.map(|f| f.component)
+        };
+        for (slot, b) in state.bodies.iter().enumerate() {
+            let owner = doc.model_body_component_with(b, &mut owner_for);
+            bodies.entry(owner).or_default().push(slot);
+        }
+        bodies
     }
 
     fn matches(&self, session: &Session, model: &std::sync::Arc<solidcraft_doc::ModelState>) -> bool {
@@ -396,9 +423,11 @@ impl PlacementIndex {
         let empty = Vec::new();
         let bodies: std::sync::Arc<[OccurrenceBody]> = self
             .bodies
+            .get_or_insert_with(|| Self::source_bodies(&self.doc, &self.state))
             .get(&component)
             .unwrap_or(&empty)
             .iter()
+            .filter_map(|&slot| self.state.bodies.get(slot).map(|b| &b.name))
             .map(|source| OccurrenceBody { source: source.clone(), world: names.name(source, component, path) })
             .collect();
         if self.placed.len() < PLACEMENT_PATHS_CACHED {
@@ -423,9 +452,11 @@ impl PlacementIndex {
         let empty = Vec::new();
         let bodies: std::sync::Arc<[OccurrenceBody]> = self
             .bodies
+            .get_or_insert_with(|| Self::source_bodies(&self.doc, &self.state))
             .get(&component)
             .unwrap_or(&empty)
             .iter()
+            .filter_map(|&slot| self.state.bodies.get(slot).map(|b| &b.name))
             .map(|source| OccurrenceBody { source: source.clone(), world: names.name(&self.doc, source, component, path) })
             .collect();
         if self.placed.len() < PLACEMENT_PATHS_CACHED {
