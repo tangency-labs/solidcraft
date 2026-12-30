@@ -8,7 +8,7 @@
 //! blends leave is their common section along the line between the edges.
 //!
 //! [`plan`] finds such pairs before the blends are made; the application makes the blends and
-//! cuts the section between them, from the middle of one edge to the middle of the other, where
+//! cuts the section between them, from midway along the one blend to midway along the other, where
 //! only the fin is left of it.
 
 use crate::blend::fill_up_rise::{Section, SectionArc};
@@ -17,7 +17,7 @@ use crate::blend::run_out::{line_span, one_prism, Span};
 use crate::blend::straight_wedge::{flat_wedge, StraightWedge};
 use crate::query::api_queries::{closest_on_faces, edge_bounding_box};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
-use crate::topology::{edge, BrepId, EdgeId, FaceId};
+use crate::topology::{edge, vertex, BrepId, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 const OP: &str = "blend::cut_across_slot::plan";
@@ -25,14 +25,14 @@ const OP: &str = "blend::cut_across_slot::plan";
 /// What the blends of two edges in one line leave between them: the prism of `section`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CutAcrossSlot {
-    /// The blends' section at the middle of the first edge: the corner, then its contacts with
+    /// The blends' section midway along the first blend: the corner, then its contacts with
     /// the two faces.
     pub section: [Point3; 3],
     /// A round's section from the first contact to the second; `None` for a chamfer's, a line.
     pub arc: Option<SectionArc>,
     /// The unit direction of the edges, from the first to the second.
     pub along: Vec3,
-    /// How far along it the prism runs: to the middle of the second edge.
+    /// How far along it the prism runs: to midway along the second blend.
     pub length: f64,
     /// Points of the two blends' own faces, on the blended body's boundary.
     pub on_blends: [Point3; 2],
@@ -156,7 +156,13 @@ fn between(
     if !back || !slot_is_clear(k, b, a, &section, [from, to], faces_of, tol)? {
         return Ok(None);
     }
-    let start = on_line((begins + from) * 0.5);
+    // midway between where the blends end on the slot's walls and the edges' far ends
+    let [low, high] = walls_reach(k, b, a, &section, [from, to], tol)?;
+    if low - begins <= tol || ends - high <= tol {
+        return Ok(None);
+    }
+    let (starts, stops) = ((begins + low) * 0.5, (high + ends) * 0.5);
+    let start = on_line(starts);
     let Some(section) = Section::of(a, start, size, round) else {
         return Ok(None);
     };
@@ -166,7 +172,7 @@ fn between(
     }
     let [one, two] = section.contacts();
     let on = section.face_middle();
-    let length = (to + ends - begins - from) * 0.5;
+    let length = stops - starts;
     Ok(Some(CutAcrossSlot {
         section: [start, one, two],
         arc,
@@ -175,6 +181,69 @@ fn between(
         on_blends: [on, on + a.along * length],
         open,
     }))
+}
+
+/// How far the slot's two walls lean over the edges beside it, along `a`'s line: the lowest place of
+/// the wall at `from` and the highest of the one at `to`, as deep as the blend of `section` goes. A
+/// blend ends on the wall carried on, so a wall is followed along its edges on the two faces.
+fn walls_reach(
+    k: &mut Kernel,
+    b: &mut Brep,
+    a: &StraightWedge,
+    section: &Section,
+    [from, to]: [f64; 2],
+    tol: f64,
+) -> Result<[f64; 2]> {
+    let [mut low, mut high] = [from, to];
+    let along = |p: Point3| (p - a.start).dot(a.along);
+    let leg = (section.contacts()[0] - section.corner()).length();
+    let corners = [from, to].map(|t| a.start + a.along * t);
+    for e in b.edge_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let (Some(v), Some(w)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            continue;
+        };
+        let (p, q) = (vertex::point(b, v)?, vertex::point(b, w)?);
+        for (side, corner) in corners.into_iter().enumerate() {
+            let far = match [p, q].map(|end| (end - corner).length() <= tol) {
+                [true, false] => q,
+                [false, true] => p,
+                _ => continue,
+            };
+            let run = far - corner;
+            let deep = a.into.iter().map(|i| run.dot(*i)).fold(0.0, f64::max);
+            if deep <= tol {
+                continue;
+            }
+            let straight = line_span(
+                Span::Certified,
+                k,
+                b,
+                e,
+                corner,
+                run * run.length().recip(),
+                tol,
+            )?;
+            let reached = if straight.is_some() {
+                let at = along(corner) + run.dot(a.along) * (leg / deep);
+                [at, at]
+            } else {
+                edge_bounding_box(k, b, e, false)?
+                    .corners()
+                    .into_iter()
+                    .map(along)
+                    .fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], t| {
+                        [l.min(t), h.max(t)]
+                    })
+            };
+            if side == 0 {
+                low = low.min(reached[0]);
+            } else {
+                high = high.max(reached[1]);
+            }
+        }
+    }
+    Ok([low, high])
 }
 
 /// Whether nothing stands in the slot where the blends of `section` run on across it, from `from`

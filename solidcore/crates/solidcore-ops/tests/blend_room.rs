@@ -7210,6 +7210,118 @@ fn a_blend_of_two_edges_in_one_line_runs_on_across_the_block_above_a_slot() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The slot's walls may lean, over a short leg too, and its ceiling may hang down in the middle. The
+/// blend across it ended midway along each edge, and a wall that leans further out left a piece of
+/// the fin there. In a front 60 wide, legs `w` and `60 - w - g` stand beside a slot 5 high whose
+/// walls lean by `a` and `b` in x over z; `hang` is the radius of a half cylinder under its ceiling.
+///
+/// Expected: a blend of size 10 takes `d(z)` off the front at the height `z`, `10 - z` for a chamfer
+/// and `10 - sqrt(100 - (10 - z)^2)` for a round, over the front's width there, added up in strips.
+#[allow(clippy::disallowed_methods)] // the expected volume, not ops geometry
+#[test]
+fn a_blend_across_a_slot_reaches_its_leaning_walls_and_a_ceiling_that_hangs() {
+    use solidcore_ops::sweep::{extrude, Curve as Seg, DraftCorner};
+    use std::f64::consts::PI;
+    all_fixes();
+    let (length, high, r) = (60.0, 5.0, 10.0_f64);
+    let mut wrong = Vec::new();
+    for (w, g, [a, b], hang) in [
+        (10.0, 10.0, [0.75, 0.75], 0.0),
+        (10.0, 38.0, [0.75, 0.75], 0.0),
+        (12.0, 38.0, [-0.75, -0.75], 0.0),
+        (20.0, 20.0, [0.75, -0.75], 0.0),
+        (10.0, 38.0, [-0.75, 0.75], 0.0),
+        (10.0, 10.0, [0.0, 0.0], 2.0),
+        (20.0, 20.0, [0.0, 0.0], 1.0),
+    ] {
+        let (left, right) = (w + a * high, w + g + b * high);
+        let middle = 0.5 * (left + right);
+        let mut corners = vec![[0.0, 0.0], [w, 0.0], [left, high]];
+        if hang > 0.0 {
+            corners.extend([[middle - hang, high], [middle + hang, high]]);
+        }
+        corners.extend([
+            [right, high],
+            [w + g, 0.0],
+            [length, 0.0],
+            [length, 45.0],
+            [0.0, 45.0],
+        ]);
+        let at = |i: usize| {
+            let [x, z] = corners[i % corners.len()];
+            [x, 0.0, z]
+        };
+        let front: Vec<Seg> = (0..corners.len())
+            .map(|i| match i {
+                3 if hang > 0.0 => Seg::Arc {
+                    center: [middle, 0.0, high],
+                    axis: [0.0, -1.0, 0.0],
+                    reference: [-1.0, 0.0, 0.0],
+                    radius: hang,
+                    start: 0.0,
+                    end: PI,
+                },
+                _ => Seg::Line {
+                    start: at(i),
+                    end: at(i + 1),
+                },
+            })
+            .collect();
+        for kind in [Blend::Round, Blend::Chamfer] {
+            let b0 = extrude(
+                &front,
+                [0.0, 1.0, 0.0],
+                40.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let before = b0.volume(1e-10).unwrap();
+            let edges = [
+                edge_at(&b0, [0.5 * w, 0.0, 0.0]),
+                edge_at(&b0, [0.5 * (w + g + length), 0.0, 0.0]),
+            ];
+            let case = format!(
+                "{kind:?}, legs {w} and {}, {a} and {b}, {hang}",
+                length - w - g
+            );
+            if let Err(e) = blend(&b0, kind, &edges, &[r; 2], &[], Corners::Filled) {
+                wrong.push(format!("{case}: refused, {e:?}"));
+                continue;
+            }
+            let strips = 200_000;
+            let step = r / f64::from(strips);
+            let want: f64 = (0..strips)
+                .map(|i| {
+                    let z = (f64::from(i) + 0.5) * step;
+                    let deep = match kind {
+                        Blend::Chamfer => r - z,
+                        _ => r - (r * r - (r - z).powi(2)).sqrt(),
+                    };
+                    let below = high - z;
+                    let hangs = 2.0 * (hang * hang - below * below).max(0.0).sqrt();
+                    let open = if below > 0.0 {
+                        g + (b - a) * z - hangs
+                    } else {
+                        0.0
+                    };
+                    (length - open) * deep * step
+                })
+                .sum();
+            let took = before - b0.volume(1e-10).unwrap();
+            let report = b0.check(CheckLevel::All).unwrap();
+            if !report.is_valid() || (took - want).abs() > 1e-4 {
+                wrong.push(format!(
+                    "{case}: took {took}, expected {want}, valid {}",
+                    report.is_valid()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Two legs with a slot between them, their lower front edges rounded 10 together (#42010). The
 /// round runs on across the block above the slot also where the slot is not through to the back,
 /// and where the legs are each other's mirror image, so their edges point apart or towards each
