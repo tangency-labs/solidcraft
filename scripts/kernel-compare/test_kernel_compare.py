@@ -180,11 +180,13 @@ class Grading(unittest.TestCase):
         self.assertEqual(f(right, right, 0.2, 0.5), "slower")
 
 
-    def test_a_volume_that_moved_and_a_body_that_cannot_be_shown(self):
+    def test_a_volume_that_moved_and_a_body_without_a_proved_mesh(self):
         old = {"verdict": compare.RIGHT, "seconds": 1.0, "volume_mm3": 1000.0, "mesh": {"unmeshed": 0}}
         self.assertEqual(compare.finding(old, {**old, "volume_mm3": 1000.0005}), "as good")
         self.assertEqual(compare.finding(old, {**old, "volume_mm3": 1000.5}), compare.DIFFERS)
-        self.assertEqual(compare.finding(old, {**old, "mesh": {"unmeshed": 1}}), "wrong shape")
+        bare = {**old, "mesh": {"unmeshed": 1}}
+        self.assertEqual((compare.finding(old, bare), bare["why"]), (compare.OTHER, "no proved mesh"))
+        self.assertEqual(compare.finding(old, {**bare, "verdict": compare.WRONG}), "wrong shape")
         self.assertEqual(compare.finding(old, {**old, "volume_mm3": 0.0}), compare.DIFFERS)
         sheet = {**old, "volume_mm3": 0.0, "area_mm2": 100.0, "body_count": 1, "centre": [0.0, 0.0, 0.0]}
         self.assertEqual(compare.finding(sheet, {**sheet, "volume_mm3": 1e-13}), "as good")

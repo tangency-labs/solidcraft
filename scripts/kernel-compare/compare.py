@@ -28,7 +28,8 @@ here. A round in an inside corner that runs past its faces is still to be refuse
 good, such as a chamfer's distance measured straight or along a curved face, both volumes are accepted
 (ALSO_RIGHT). Where SolidCraft has chosen one of the two, the other is listed apart, as differing from the
 chosen behaviour (CHOSEN). Three cases mean a setting that they don't name, and get it by name on both builds (STATED).
-A body that cannot be shown (no display mesh) is a wrong shape.
+The mesh counted here is the proved one (Body::mesh): GLB export uses it with "Certify geometry" on. The window
+and a plain export may draw another. So a body without a proved mesh is listed under "another check fails".
 
 A CASE may also be a saved design (.sc), or a folder of them. Both builds open it and rebuild it from its
 steps, and the rebuilt bodies are compared: number, volume, area and place. The app may keep a body as it was
@@ -369,7 +370,7 @@ def slower(old, new):
 
 
 def mesh_opened(old, new):
-    """Whether the new build's display mesh has open or overlapping edges, and the old build's none."""
+    """Whether the new build's proved mesh has open or overlapping edges, and the old build's none."""
     a, b = old.get("mesh"), new.get("mesh")
     if not a or not b:
         return False
@@ -405,10 +406,11 @@ def finding_by_shape(old, new):
     was, now = old["verdict"], new["verdict"]
     if NOT_RUN in (was, now):
         return "not run"
-    if (new.get("mesh") or {}).get("unmeshed") and not (old.get("mesh") or {}).get("unmeshed"):
-        return "wrong shape"
     if now == WRONG:
         return "wrong shape" if was != WRONG else "wrong on both"
+    if now == RIGHT and (new.get("mesh") or {}).get("unmeshed") and not (old.get("mesh") or {}).get("unmeshed"):
+        new["why"] = "no proved mesh"
+        return OTHER
     if new.get("not_chosen") and not old.get("not_chosen"):
         return NOT_CHOSEN
     if now == REWORDED:
@@ -502,7 +504,7 @@ def report(rows, names):
         out += ["", "Our case is outdated, graded by the volume of the whole round: " + ", ".join(outdated)]
     opened = [r["case"] for r in rows if r["mesh_opened"]]
     if opened:
-        out += ["", f"The display mesh is open on {new} only: " + ", ".join(f"`{c}`" for c in opened[:40])]
+        out += ["", f"The proved mesh is open or missing on {new} only: " + ", ".join(f"`{c}`" for c in opened[:40])]
     both = [r for r in rows if r["old"]["verdict"] == r["new"]["verdict"] == RIGHT and r["old"]["seconds"] and r["new"]["seconds"]]
     if both:
         a, b = (sum(r[k]["seconds"] for r in both) for k in ("old", "new"))
@@ -529,7 +531,7 @@ def report(rows, names):
             elif k == DIFFERS:
                 what = f"{b['moved']}, expected volume {short(r['worked_out_mm3'])}"
             else:
-                what = b["why"].replace("\n", " ")[:260] or "no display mesh"
+                what = b["why"].replace("\n", " ")[:260]
             out.append(f"- `{r['case']}`{' (common)' if r['common'] else ''}: {what}")
         if len(some) > 200:
             out.append(f"- and {len(some) - 200} more, in results.jsonl")
