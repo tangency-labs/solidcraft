@@ -57,7 +57,105 @@ fn chamfer_and_fillet_explain_how_to_blend_an_open_rim() {
         let error = s.execute(command, &params).unwrap_err().to_string();
         assert!(error.contains("This open rim belongs to only one face."), "{command}: {error}");
         assert!(error.contains("thicken the surface first"), "{command}: {error}");
+        // one edge alone; only a fillet rounds a corner of the outline
+        assert_eq!(error.contains("pick the two edges that meet there"), command == "solid.fillet", "{command}: {error}");
     }
+}
+
+/// A flat surface over the polygon `outline` in the XY plane, named Plate.
+fn flat_surface(outline: &[[f64; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    let mut points = outline.to_vec();
+    points.extend(outline.first());
+    run(&mut s, "sketch.line", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Outline", "body_name": "Plate"}));
+    s
+}
+
+/// The number of `body`'s faces and their area together.
+fn faces_and_area(s: &mut Session, body: &str) -> (usize, f64) {
+    let faces = run(s, "model.faces", json!({"body": body}))["faces"].as_array().unwrap().len();
+    let area = (0..faces).map(|face| run(s, "inspect.face_kernel_info", json!({"body": body, "face": face}))["area"].as_f64().unwrap()).sum();
+    (faces, area)
+}
+
+/// What a round of `radius` takes off a corner of `degrees` in a plane: the kite between the
+/// corner, the arc's ends and its centre, without the arc's sector.
+fn corner_tip(radius: f64, degrees: f64) -> f64 {
+    let half = degrees.to_radians() / 2.0;
+    radius * radius * (1.0 / half.det_tan() - (PI / 2.0 - half))
+}
+
+/// The corner of a flat surface is rounded where both outline edges that meet there are picked
+/// (#16196), the outline's other corners one after another, and the radius edited afterwards.
+#[test]
+fn a_flat_surfaces_corners_are_rounded_between_two_picked_edges() {
+    let mut s = flat_surface(&[[0.0, 0.0], [30.0, 0.0], [30.0, 20.0], [0.0, 20.0]]);
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 20, 0], [30, 10, 0]], "radius": 4, "name": "First"}));
+    let (faces, area) = faces_and_area(&mut s, "Plate");
+    assert_eq!(faces, 1);
+    assert!((area - (600.0 - corner_tip(4.0, 90.0))).abs() < 1e-6, "{area}");
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 0], [15, 0, 0]], "radius": 6}));
+    let both = 600.0 - corner_tip(4.0, 90.0) - corner_tip(6.0, 90.0);
+    assert!((faces_and_area(&mut s, "Plate").1 - both).abs() < 1e-6);
+    run(&mut s, "timeline.edit", json!({"feature": "First", "set": {"radius": 7}}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    let edited = 600.0 - corner_tip(7.0, 90.0) - corner_tip(6.0, 90.0);
+    assert!((faces_and_area(&mut s, "Plate").1 - edited).abs() < 1e-6);
+}
+
+/// All four edges picked round all four corners, up to the radius where two rounds meet on the
+/// short sides; a larger one is refused with that radius named.
+#[test]
+fn every_corner_of_a_flat_surface_is_rounded_up_to_half_its_short_side() {
+    let all = json!([[15, 20, 0], [30, 10, 0], [0, 10, 0], [15, 0, 0]]);
+    for radius in [5.0, 9.99, 10.0] {
+        let mut s = flat_surface(&[[0.0, 0.0], [30.0, 0.0], [30.0, 20.0], [0.0, 20.0]]);
+        run(&mut s, "solid.fillet", json!({"edges": all, "radius": radius}));
+        let (faces, area) = faces_and_area(&mut s, "Plate");
+        assert_eq!(faces, 1);
+        assert!((area - (600.0 - 4.0 * corner_tip(radius, 90.0))).abs() < 1e-6, "{radius}: {area}");
+    }
+    let mut s = flat_surface(&[[0.0, 0.0], [30.0, 0.0], [30.0, 20.0], [0.0, 20.0]]);
+    let error = s.execute("solid.fillet", &json!({"edges": all, "radius": 11})).unwrap_err().to_string();
+    assert!(error.contains("the largest radius that fits is 10 mm"), "{error}");
+}
+
+/// A sharp and a blunt corner; a corner that points into the surface is refused, where a round
+/// would have to add to it.
+#[test]
+fn slanted_corners_of_a_flat_surface_are_rounded_and_inner_ones_refused() {
+    // a parallelogram, 60 degrees at (0, 0) and (40, h) and 120 at the others
+    let h = 20.0 * (PI / 3.0).det_sin();
+    let mut s = flat_surface(&[[0.0, 0.0], [30.0, 0.0], [40.0, h], [10.0, h]]);
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0], [5, h / 2.0, 0], [35, h / 2.0, 0]], "radius": 3}));
+    let area = faces_and_area(&mut s, "Plate").1;
+    assert!((area - (30.0 * h - corner_tip(3.0, 60.0) - corner_tip(3.0, 120.0))).abs() < 1e-6, "{area}");
+
+    let mut s = flat_surface(&[[0.0, 0.0], [30.0, 0.0], [30.0, 10.0], [10.0, 10.0], [10.0, 30.0], [0.0, 30.0]]);
+    let error = s.execute("solid.fillet", &json!({"edges": [[20, 10, 0], [10, 20, 0]], "radius": 2})).unwrap_err().to_string();
+    assert!(error.contains("(10.000, 10.000, 0.000)") && error.contains("points into the surface"), "{error}");
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 10, 0], [30, 5, 0]], "radius": 2}));
+    assert!((faces_and_area(&mut s, "Plate").1 - (500.0 - corner_tip(2.0, 90.0))).abs() < 1e-6);
+}
+
+/// A folded surface keeps its other faces when a corner of one is rounded, and the end of its
+/// fold is no such corner.
+#[test]
+fn a_folded_surfaces_free_corner_is_rounded_and_the_end_of_its_fold_is_not() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let bend = run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"curves": bend["curves"], "distance": 40, "body_name": "Fold", "operation": "new"}));
+    let error = s.execute("solid.fillet", &json!({"edges": [[15, 0, 40], [30, 10, 40]], "radius": 3})).unwrap_err().to_string();
+    assert!(error.contains("another edge of the surface meets it"), "{error}");
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 40], [0, 0, 20]], "radius": 3}));
+    let (faces, area) = faces_and_area(&mut s, "Fold");
+    assert_eq!(faces, 2);
+    assert!((area - (2000.0 - corner_tip(3.0, 90.0))).abs() < 1e-6, "{area}");
 }
 
 /// The report's design: a 20 mm cube with a 10 mm square opening into each of three faces,

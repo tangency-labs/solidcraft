@@ -1086,7 +1086,10 @@ mod imp {
             let (r, extra) = blended.map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
                 SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { reason: solidcore_ops::Unblendable::NotTwoFaces, .. }) => {
-                    KernelError::Invalid("This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first.".into())
+                    let corner = if matches!(input, BlendInput::Round) { " To round a corner of a flat surface, pick the two edges that meet there." } else { "" };
+                    KernelError::Invalid(format!(
+                        "This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first.{corner}"
+                    ))
                 }
                 // solidcore's refusals of an edge, named by a point on it (its record edge, by `order`).
                 SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { edge, reason: solidcore_ops::Unblendable::Smooth }) => KernelError::Invalid(format!(
