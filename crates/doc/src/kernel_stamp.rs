@@ -79,13 +79,17 @@ impl KernelKey {
     }
 }
 
-/// The bodies of a design that runs on one kernel, as they are before a feature: what
-/// [`BodiesBefore::none_changed_hands`] compares the feature's bodies with. Empty elsewhere.
+/// The bodies of a design that runs on one kernel which another kernel holds, as they are before a
+/// feature: what [`BodiesBefore::none_changed_hands`] compares the feature's bodies with. The
+/// design's own kernel's are left out, so an ordinary design copies and compares none.
 pub(crate) struct BodiesBefore(Option<(WorkKernel, Vec<ModelBody>)>);
 
 impl BodiesBefore {
     pub(crate) fn of(bodies: &[ModelBody]) -> BodiesBefore {
-        BodiesBefore(held_to().map(|kernel| (kernel, bodies.to_vec())))
+        BodiesBefore(held_to().map(|kernel| {
+            let others = bodies.iter().filter(|b| holder(b).is_some_and(|by| by != kernel.name())).cloned().collect();
+            (kernel, others)
+        }))
     }
 
     /// Whether every body `f` made or changed is the design's kernel's: the one place each
@@ -93,14 +97,21 @@ impl BodiesBefore {
     /// of the other kernel's body, does not enter the design unseen. A body made from one that
     /// another kernel held already may stay with that kernel. A body of triangles is no kernel's.
     ///
+    /// Not seen: which of a feature's inputs a body was made from. Where a feature also names a
+    /// body solidcore holds, a body of the design's own kernel that solidcore changed past the
+    /// router passes.
+    ///
     /// # Errors
     /// [`solidcraft_kernel::KernelError::Refused`], naming the body and whose it is.
     pub(crate) fn none_changed_hands(&self, f: &Feature, after: &[ModelBody]) -> crate::Result<()> {
         let Some((kernel, before)) = &self.0 else { return Ok(()) };
         let has = |all: &[ModelBody], b: &ModelBody| all.iter().any(|other| other.body.same_shape(&b.body));
         let inputs = f.kind.input_bodies();
-        for made in after.iter().filter(|made| !has(before, made)) {
+        for made in after {
             let Some(by) = holder(made).filter(|by| *by != kernel.name()) else { continue };
+            if has(before, made) {
+                continue;
+            }
             // A feature that repeats others names no body it works on.
             let repeats = inputs.is_empty() && matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. });
             let from_its_own =
