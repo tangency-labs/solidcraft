@@ -167,6 +167,7 @@ pub mod torus_view;
 pub mod touch;
 pub mod track;
 pub mod turned_wall;
+pub mod turning_point;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
