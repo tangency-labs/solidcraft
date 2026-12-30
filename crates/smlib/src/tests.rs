@@ -237,6 +237,7 @@ const ANSWERING: &[&str] = &[
     "shell_faces",
     "shell_faces_with_walls",
     "curved_wall_at_four_face_corner",
+    "rest_of_flat_ends",
     "rounds_left_on_edges",
     "offset_faces_by_index",
     "offset_faces",
@@ -245,6 +246,8 @@ const ANSWERING: &[&str] = &[
     "thicken_lifting_exactly",
     "thicken_closed",
     "thicken_by_joints",
+    "thicken_with",
+    "faces_touch_at_edge_end",
     "has_rim_joints",
     "offset_solid",
     "merge_faces",
@@ -297,6 +300,7 @@ const ANSWERING: &[&str] = &[
     "face_flat_corners",
     "has_trim_pole_at_middle",
     "check_owned",
+    "check_owned_stitched",
     "check_stitched",
     "make_cylinder",
     "make_sphere",
@@ -312,6 +316,7 @@ const ANSWERING: &[&str] = &[
     "sweep",
     "sweep_placed",
     "project_curves",
+    "drop_path",
     "project_curves_with_turns",
     "project_curves_past_face",
     "face_section",
@@ -457,6 +462,7 @@ fn every_entry_point_answers() {
     says("shell_faces", a.shell_faces(&[0], 1.0));
     says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0, crate::ShellRules::Usual).map(|(made, _)| made));
     says("curved_wall_at_four_face_corner", a.curved_wall_at_four_face_corner());
+    says("rest_of_flat_ends", a.rest_of_flat_ends(&[0], 1.0));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
@@ -467,6 +473,8 @@ fn every_entry_point_answers() {
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("thicken_by_joints", a.thicken_by_joints(1.0, false));
+    says("thicken_with", a.thicken_with(1.0, false, false, crate::ShellRules::TouchingWalls));
+    says("faces_touch_at_edge_end", a.faces_touch_at_edge_end());
     says("has_rim_joints", a.has_rim_joints());
     says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
@@ -537,6 +545,7 @@ fn every_entry_point_answers() {
     says("face_flat_corners", a.face_flat_corners(0));
     says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
+    says("check_owned_stitched", a.try_clone().and_then(|c| c.check_owned_stitched(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
     says("make_cone", Brep::make_cone([0.0; 3], 2.0, 1.0, 1.0));
@@ -551,6 +560,7 @@ fn every_entry_point_answers() {
     says("sweep", Brep::sweep(&lines, &run, SweepFrame::Follow, true));
     says("sweep_placed", Brep::sweep_placed(&lines, &run, SweepFrame::Follow, true));
     says("project_curves", a.project_curves(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
+    says("drop_path", a.drop_path(top[0], 0.1, &lines, 0.01));
     says("project_curves_with_turns", a.project_curves_with_turns(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("project_curves_past_face", a.project_curves_past_face(top[0], 0.1, &lines, p(0.0, 0.0, -1.0), 0.01));
     says("face_section", a.face_section(top[0], 0.1, top[0], p(1.0, 0.0, 0.0), 0.01));

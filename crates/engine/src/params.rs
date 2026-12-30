@@ -394,6 +394,16 @@ pub fn string_list(cmd: &str, p: &Value, k: &str) -> Result<Vec<String>> {
     }
 }
 
+/// The entries of a list of names as [`string_list`] takes it, unread: one name given without a
+/// list is a list of one. Anything else has none.
+pub fn name_entries(v: Option<&Value>) -> &[Value] {
+    match v {
+        Some(one @ Value::String(_)) => std::slice::from_ref(one),
+        Some(Value::Array(list)) => list,
+        _ => &[],
+    }
+}
+
 /// A list of keys, where an entry is a name or an id: a feature can be named or numbered, and
 /// both kinds can sit in one list (#6651). The entries keep their JSON types, so a name that
 /// looks like a number stays a name and resolves before an id (#9748).
