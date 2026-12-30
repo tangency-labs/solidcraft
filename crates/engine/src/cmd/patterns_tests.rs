@@ -18701,10 +18701,15 @@ fn a_mirror_over_a_skipped_instance_saved_by_0_69_0_is_built() {
 
 /// Where the copies' middles are placed, copy by copy, and what the pattern's handle moves on.
 fn copies_and_guide(s: &Session, command: &str, p: &Value) -> (Vec<crate::Vec3>, Option<solidcraft_doc::PatternGuide>) {
-    let info = s.pattern_marker_info_for_edit(command, p, None).unwrap_or_else(|e| panic!("{p}: {e}"));
+    copies_and_guide_of(s, command, p, None)
+}
+
+/// [`copies_and_guide`] of the pattern `editing`, as its Edit Feature window shows them.
+fn copies_and_guide_of(s: &Session, command: &str, p: &Value, editing: Option<u64>) -> (Vec<crate::Vec3>, Option<solidcraft_doc::PatternGuide>) {
+    let info = s.pattern_marker_info_for_edit(command, p, editing).unwrap_or_else(|e| panic!("{p}: {e}"));
     let mut markers: Vec<_> = info.markers.iter().map(|m| (m.slot, m.positions[0])).collect();
     markers.sort_by_key(|(slot, _)| *slot);
-    let guide = s.pattern_guide_for_edit(command, p, None).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let guide = s.pattern_guide_for_edit(command, p, editing).unwrap_or_else(|e| panic!("{p}: {e}"));
     (markers.into_iter().map(|(_, at)| at).collect(), guide)
 }
 
@@ -18753,6 +18758,36 @@ fn the_guide_of_a_total_angle_spans_the_copies() {
         assert!((arc.end - arc.start - 2.0 * PI).abs() < 1e-12 && arc.start.abs() < 1e-12, "{arc:?}");
         let one = json!({"bodies": ["Peg"], "axis": "Z", "count": 1, "angle": 360});
         assert_eq!(s.pattern_guide_for_edit("solid.pattern.circular", &one, None).unwrap(), None, "one instance has no arc");
+    }
+}
+
+/// The handle of a Pattern on Path (#41262) along a body's edge stays on that edge, with the copies,
+/// when an earlier change has moved the edge from where it was picked: the back top edge of a block
+/// 60 deep, picked at (70, 60, 20), with the block then 80 deep.
+#[test]
+fn the_guide_of_a_path_pattern_follows_its_edge_by_name() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "60"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": "D", "height": 20, "body_name": "Block"}));
+    let peg = json!({"length": 4, "width": 4, "height": 4, "corner": [78, 50, 20], "operation": "join", "name": "Peg"});
+    run(&mut s, "solid.box", peg);
+    let command = "solid.pattern.path";
+    let p = json!({"features": ["Peg"], "path_body": "Block", "path_edges": [[70, 60, 20]], "count": 3, "spacing": 20});
+    let id = run(&mut s, command, p.clone())["feature"].as_u64().unwrap();
+    for depth in [60.0, 80.0] {
+        run(&mut s, "parameters.change", json!({"name": "D", "expression": format!("{depth}")}));
+        let (copies, guide) = copies_and_guide_of(&s, command, &p, Some(id));
+        let Some(solidcraft_doc::PatternGuide::Run(guide)) = guide else { panic!("{depth}: {guide:?}") };
+        // The peg stands beside the edge at x = 80, and the path runs from x = 100 to x = 0.
+        for (i, copy) in copies.iter().enumerate() {
+            let value = 20.0 * (i + 1) as f64;
+            assert!(copy.dist(crate::Vec3::new(80.0 - value, 52.0, 22.0)) < 1e-6, "{depth}: copy {i} at {copy:?}");
+            let k = guide.points.partition_point(|(v, _)| *v < value).clamp(1, guide.points.len() - 1);
+            let ((v0, p0), (v1, p1)) = (guide.points[k - 1], guide.points[k]);
+            let mark = p0 + (p1 - p0) * ((value - v0) / (v1 - v0));
+            assert!(mark.dist(crate::Vec3::new(copy.x, depth, 20.0)) < 1e-6, "{depth}: the mark for copy {i} at {mark:?}");
+        }
+        assert_eq!(copies.len(), 2, "{depth}");
     }
 }
 
