@@ -65,7 +65,7 @@ impl AxialTurn {
     fn turn_from(&self, from: Vec3, p: Point3) -> Option<f64> {
         let w = p - self.on;
         let (x, y) = (w.dot(from), w.dot(self.axis.cross(from)));
-        let on_axis = !(x * x + y * y > 1e-24 * w.length_squared().max(1.0));
+        let on_axis = x * x + y * y <= 1e-24 * w.length_squared().max(1.0);
         if on_axis || !(x.is_finite() && y.is_finite()) {
             return None;
         }
@@ -263,17 +263,14 @@ impl AxialTurn {
                     next = Some((on, to, q));
                 }
             }
-            match next {
-                Some((_, to, q)) => {
-                    if over.is_none() && self.crosses(p, q) {
-                        over = Some((at, p, to));
-                    }
-                    (at, p) = (to, q);
+            if let Some((_, to, q)) = next {
+                if over.is_none() && self.crosses(p, q) {
+                    over = Some((at, p, to));
                 }
-                None => {
-                    step = step.map(|s| s * 0.5);
-                    halved += 1;
-                }
+                (at, p) = (to, q);
+            } else {
+                step = step.map(|s| s * 0.5);
+                halved += 1;
             }
         }
         (at, p, over)
