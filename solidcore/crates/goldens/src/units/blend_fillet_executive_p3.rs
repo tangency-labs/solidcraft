@@ -898,6 +898,7 @@ fn rust_with_fixes(
         piecewise_merge: *piecewise != 0.0,
         topology_insertion: *insertion != 0.0,
         global_merge: *global != 0.0,
+        merge_of_planned_ends: false,
         trimming: *trimming != 0.0,
         classification: *classification != 0.0,
         keep_in_fills: false,
