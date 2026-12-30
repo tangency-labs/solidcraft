@@ -55,8 +55,16 @@ impl Package {
 }
 
 impl Drop for Package {
+    /// Windows can hold a program's file for a moment after the program has ended, so this tries
+    /// again for up to 10 s: the app's copy is several hundred MB.
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        eprintln!("could not remove {}", self.0.display());
     }
 }
 
