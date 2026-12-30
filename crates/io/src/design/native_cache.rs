@@ -1237,24 +1237,6 @@ pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, docum
     Ok((manifest, standing))
 }
 
-/// The names of the bodies in the model saved with `document`, whichever build saved it, where the
-/// design does not say in which order its tied pieces took them. As for [`release_pieces`], only a
-/// finished model of exactly this document says anything. The bodies themselves are not read.
-pub(super) fn model_names<R: Read + Seek>(
-    reader: &mut PackageReader<R>,
-    document: &[u8],
-    text: &str,
-) -> Option<std::sync::Arc<solidcraft_doc::saved_pieces::SavedPieces>> {
-    if !solidcraft_doc::format::may_hold_tied_pieces(text) {
-        return None;
-    }
-    let (mut manifest, _) = read_manifest(reader, document).ok()?;
-    if manifest.get("evaluation").and_then(Value::as_str).is_none_or(|e| e.ends_with("/unchecked")) {
-        return None;
-    }
-    solidcraft_doc::saved_pieces::SavedPieces::read(manifest.get_mut("model")?.take()).map(std::sync::Arc::new)
-}
-
 /// What the model a release on solidcore saved with `document` says of the pieces its walls were
 /// in, where a name in the design may be of one. Only a model that is whole, was finished and is of
 /// exactly this document says anything: any other counts as none, and is no error.

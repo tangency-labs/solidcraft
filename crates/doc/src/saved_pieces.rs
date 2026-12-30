@@ -56,9 +56,6 @@ struct SavedState {
 struct SavedBody {
     name: String,
     names: usize,
-    /// Which build of the body it is: the same in two states while no feature changed it.
-    #[serde(default)]
-    key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,30 +98,6 @@ impl SavedPieces {
         let held = |&(first, count): &(usize, usize)| self.model_bodies.get(first..first.checked_add(count)?);
         let body = state.bodies.iter().filter_map(held).flatten().find(|b| b.name == body)?;
         self.names.get(body.names).map(|n| n.faces.as_slice())
-    }
-
-    /// The bodies feature `id` made or changed that have their least face name in common, in the
-    /// order the model lists them, which is that of their names ([`crate::tied_pieces`]). Where two
-    /// have the same faces the model says no more: it has no place for a body. Empty where the
-    /// feature did not build, and where no two are tied.
-    pub(crate) fn tied(&self, id: u64) -> Vec<crate::tied_pieces::TiedPiece> {
-        let bodies = |at: usize| -> Option<Vec<&SavedBody>> {
-            let state = self.states.get(self.features.get(at).filter(|f| !f.errored)?.state?)?;
-            let run = |&(first, count): &(usize, usize)| self.model_bodies.get(first..first.checked_add(count)?);
-            Some(state.bodies.iter().map(run).collect::<Option<Vec<_>>>()?.into_iter().flatten().collect())
-        };
-        let Some(at) = self.features.iter().position(|f| f.id == id && f.ran()) else { return Vec::new() };
-        let Some(after) = bodies(at) else { return Vec::new() };
-        let before = at.checked_sub(1).and_then(bodies).unwrap_or_default();
-        let kept = |b: &SavedBody| b.key.is_some() && before.iter().any(|was| was.name == b.name && was.key == b.key);
-        let made = after.into_iter().filter(|b| !kept(b)).filter_map(|b| {
-            let names: std::collections::BTreeSet<String> =
-                self.names.get(b.names)?.faces.iter().map(|n| crate::tied_pieces::steady_name(n)).collect();
-            Some(names.into_iter().collect::<Vec<_>>())
-        });
-        let made: Vec<Vec<String>> = made.collect();
-        let tied = |own: &Vec<String>| !own.is_empty() && made.iter().filter(|other| other.first() == own.first()).count() > 1;
-        made.iter().filter(|own| tied(own)).map(|own| crate::tied_pieces::TiedPiece { faces: own.clone(), at: None }).collect()
     }
 
     /// What the release had, on `body` as feature `id` was given it, of the walls that `faces` are, or

@@ -2032,18 +2032,6 @@ Each entry says:
 - **Decided:** the port coordinator, 2026-12-29.
 - **Tests:** kernel `a_notch_at_a_corner_of_the_other_body_is_never_passed_over`, `a_stretch_past_a_cut_passes_just_inside_twice_the_reach_and_not_outside`, `stretches_past_an_end_are_measured_together_over_all_faces`, `a_small_face_a_tenth_of_a_micron_away_is_found_on_any_record`, `a_wall_in_one_face_is_the_wall_in_two_halves`, `a_bulged_wall_in_pieces_cannot_be_proved_the_same_yet` (a limit, not the right answer), `a_body_read_back_is_the_same_for_a_look_at_its_records`.
 
-### 236. Pieces with the same first face name are named by all their faces, and the design keeps that order (APP-155)
-- **SolidCraft on solidcore:** the bodies one step makes, or parts one into, take their names in the order of their first face name. Where several have the same one, as three points of a star have a side on one line, the kernel's own order decides. It follows no rule that could be stated: a star turned by 17 degrees gets another order.
-- **Before (the port):** the same rule, with scx's own order in such a tie. `Body2` was another point of the star than in the saved design, and a Remove of `Body2` took it away. A new design said nothing; a saved one said that it came out differently.
-- **Now, in a new design:** in a tie all the names of a piece's faces are compared. The order is written into the step (`tied_pieces`) the first time it is built, and holds from then on. An edit that gives a piece a face, or takes one, leaves the others their names.
-- **Pieces whose faces all have the same names** stay in the kernel's order the first time. That order is not guaranteed from one scx version to the next, so their centres are written down with it: from then on a piece is known by its place, if exactly one lies there.
-- **Now, in a saved design:** the order comes from the model saved in the file, whichever build saved it: the piece with the same face names gets the saved name. Numbers that a kernel gives its own way (`F8:face:11`, `F2:side#1`) don't count as names. The saved model has no place for a body.
-- **What can't be told is said by name, and nothing is chosen for it:** "the pieces `Body2`, `Body3` have the same face names, and which one had which name before can't be told: check the steps that use them". A file without a saved model gets the order of a new design, and says so where a later step uses such a piece.
-- **Existing designs saved by our own builds:** treated alike; they keep the names they were saved with.
-- **File format:** `format/pending/tied-piece-order.rs`. An older version opens the file with its warning about a newer format and names the pieces by its kernel's order.
-- **Decided:** the port coordinator, 2026-12-29.
-- **Tests:** doc `tied_pieces::tests`, `the_saved_model_gives_the_order_of_tied_pieces`; engine `a_stars_points_keep_the_names_a_release_saved`, `the_pieces_of_a_split_keep_the_names_a_release_saved`, `a_new_stars_points_are_named_by_their_faces_and_stay_so`, `a_star_saved_without_its_order_says_so_where_a_step_uses_a_point`.
-
 ### 237. An older revolved sheet turned a whole turn, and an older loft between closed outlines, face the way solidcore faced them (APP-163)
 - **What it is about:** a Surface Revolve saved before its `faced` mark, turned by 360 or -360 degrees. Partial turns and new designs are not touched.
 - **SolidCraft on solidcore:** the whole sheet faces one way, the way most of its walls would face on their own. If as many would face the other way, the first wall of the chain decides. The chain runs the way the first curve listed in the step is drawn (an arc counts as drawn counter-clockwise).

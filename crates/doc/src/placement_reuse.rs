@@ -1344,8 +1344,6 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         midsurface_facing_unsaid: _,
         // Said beside a feature's result, never an input.
         regions_to_check: _,
-        // What the file left unsaid: read only while a feature has no record of its own.
-        tied_pieces_unsaid: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
         body_name_log: _,
@@ -1584,7 +1582,6 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         guessed_side_names,
         numbered_piece_order,
         name_kept_by,
-        tied_pieces,
         section_face_order,
         section_whole_sides,
         continuous_pipe_seat,
@@ -1636,7 +1633,6 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
         && *name_kept_by == b.name_kept_by
-        && *tied_pieces == b.tied_pieces
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
         && *continuous_pipe_seat == b.continuous_pipe_seat
