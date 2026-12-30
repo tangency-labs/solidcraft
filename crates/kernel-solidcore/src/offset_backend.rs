@@ -1456,8 +1456,8 @@ mod tests {
     }
 
     /// The radius of the bore moved `d` (see [`bore_moved`]) at height `z`, by bisection on the
-    /// profile; above the moved profile's top end, on its tangent line there (where the line
-    /// past the bore's end lies once moved).
+    /// profile; above the moved profile's top end, on the tangent line there moved with it (one
+    /// way to run the bore on past its end; the kernel's own extension is not taken from it).
     fn bore_radius(z: f64, d: f64) -> f64 {
         let ([r1, z1], [dr1, dz1]) = bore_moved(1.0, d);
         if z > z1 {
@@ -1532,10 +1532,11 @@ mod tests {
     /// and 10 along the diagonal: a rigid move keeps the result. Along the diagonal the root
     /// search for the bore's corner with y = 0.5 and z = −3 started 15° from the root, on the
     /// other side of the turn's seam than along x, stopped there, and the corner was refused.
-    /// The moved bore ends 0.02 below the top, and above that the kernel runs it on as its
-    /// profile's tangent line moved; the volume of that closed form is 76.1582420, and the body
-    /// built here is 3.2e-7 below it (where that comes from was not traced), so the bound is
-    /// 1e-6. The two placements agree far closer than that.
+    /// The moved bore ends 0.02 below the top, and the kernel runs it on past its end to meet
+    /// the top. With the profile's tangent line run on there, the closed form is 76.1582420,
+    /// 3.2e-7 above the body built; with the cubic itself run on, 76.1582416, 7.1e-8 below
+    /// it. The volume depends on that rule at this size, and the kernel's rule was not
+    /// identified, so the bound is 1e-6. The two placements agree far closer than that.
     #[test]
     fn a_ring_quarters_bore_moved_builds_the_same_body_wherever_the_part_lies() {
         let h = std::f64::consts::FRAC_1_SQRT_2;
