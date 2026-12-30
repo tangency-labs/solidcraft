@@ -1075,6 +1075,9 @@ pub struct RuntimeManifest {
 #[serde(deny_unknown_fields)]
 pub struct RibbonGroup {
     pub label: String,
+    /// A built-in Design ribbon tab; omission preserves the Model placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
     /// A package-relative SVG path, checked and loaded by the host like an entry icon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -1092,6 +1095,10 @@ impl RibbonGroup {
         self.entries.iter().filter(|name| *name != Self::SEPARATOR)
     }
 }
+
+/// Stable Design ribbon tab names accepted by plugin manifests (not translated labels).
+pub const DESIGN_RIBBON_TABS: &[&str] =
+    &["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments", "Sketch"];
 
 /// The package-relative SVG paths a host may read for plugin icons.
 pub fn valid_icon_path(path: &str) -> bool {
@@ -1282,6 +1289,14 @@ impl RuntimeManifest {
             }
             if !labels.insert(group.label.trim()) {
                 return Err(invalid(format!("{field}.label"), format!("ribbon group `{}` is listed twice", group.label.trim())));
+            }
+            if let Some(tab) = &group.tab
+                && !DESIGN_RIBBON_TABS.iter().any(|valid| valid.eq_ignore_ascii_case(tab))
+            {
+                return Err(invalid(
+                    format!("{field}.tab"),
+                    format!("ribbon group `{}` names unknown tab `{tab}`; valid Design tabs: {}", group.label, DESIGN_RIBBON_TABS.join(", ")),
+                ));
             }
             if group.icon.as_deref().is_some_and(|icon| !valid_icon_path(icon)) {
                 return Err(invalid(format!("{field}.icon"), "must be a relative .svg path inside the package, at most 128 characters"));

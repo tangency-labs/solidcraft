@@ -380,6 +380,24 @@ fn ribbon_group_separators_parse_between_entries_and_are_not_entries() {
 }
 
 #[test]
+fn ribbon_groups_accept_design_tabs_and_refuse_unknown_tabs() {
+    let mut value = manifest();
+    for tab in DESIGN_RIBBON_TABS.iter().copied().chain(["ASSEMBLE"]) {
+        value["runtime"]["ribbon_groups"] = json!([{"label":"Gears","tab":tab,"entries":["make"]}]);
+        let runtime = parse(&value).unwrap().runtime.unwrap();
+        assert_eq!(runtime.ribbon_groups[0].tab.as_deref(), Some(tab));
+    }
+    value["runtime"]["ribbon_groups"][0]["tab"] = json!("Missing");
+    let error = parse(&value).unwrap_err();
+    assert!(matches!(&error, HostError::InvalidManifest { field, .. } if field == "runtime.ribbon_groups.0.tab"));
+    let message = error.to_string();
+    assert!(message.contains("Gears") && message.contains("Missing"), "{message}");
+    for tab in DESIGN_RIBBON_TABS {
+        assert!(message.contains(tab), "{message}");
+    }
+}
+
+#[test]
 fn ribbon_groups_refuse_unknown_entries_empty_groups_and_duplicates() {
     for (groups, field, message) in [
         (json!([{"label":"Gears","entries":["missing"]}]), "0.entries", "unknown entry `missing`"),
