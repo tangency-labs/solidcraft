@@ -364,6 +364,8 @@ def run_design(cli, path, timeout):
         return {"verdict": LATE if why.startswith("over ") else REFUSED, "why": why, "seconds": seconds}
     errors = opened.get("errors") or 0
     said = [w for w in opened.get("warnings", []) if "Saved Model" not in w and "kernel route" not in w]
+    if errors:
+        said = failing_steps(cli, path, timeout) or said
     if bodies is None:
         late = why.startswith("over ")
         why = why or "its bodies could not be measured"
@@ -371,6 +373,21 @@ def run_design(cli, path, timeout):
         return {"verdict": LATE if late else REFUSED, "why": f"{' '.join(said)[:600]} Last command: {why}" if said and not late else why, "seconds": seconds, "errors": errors}
     return {"verdict": REFUSED if errors else RIGHT, "why": f"{errors} steps fail: {' '.join(said)}"[:600] if errors else "", "seconds": seconds, "errors": errors, "bodies": bodies,
             "volume_mm3": sum(b.get("volume_mm3") or 0 for b in bodies), "area_mm2": sum(b.get("area_mm2") or 0 for b in bodies)}
+
+
+def failing_steps(cli, path, timeout):
+    """The steps that fail and why, which only a run that stops at them says."""
+    with tempfile.TemporaryDirectory(prefix="kernel-compare-") as home:
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": home, "TMPDIR": home, "SOLIDCRAFT_SETTINGS_DIR": home, "SOLIDCRAFT_NO_MODEL_CACHE": "1"}
+        recipe = Path(home) / "open.json"
+        recipe.write_text(json.dumps({"commands": [{"command": "doc.open", "params": {"path": str(Path(path).resolve())}}]}))
+        try:
+            p = subprocess.run([str(cli), "run", str(recipe)], capture_output=True, text=True, timeout=timeout, errors="replace", env=env)
+        except subprocess.TimeoutExpired:
+            return []
+    lines = [line.strip() for line in p.stderr.splitlines()]
+    first = next((i for i, line in enumerate(lines) if line.startswith("error:") and "failed" in line), len(lines))
+    return [line for line in lines[first + 1:] if line]
 
 
 def design_bodies(cli, path, timeout, home, env, extra):

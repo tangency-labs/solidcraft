@@ -355,6 +355,22 @@ else:
             r = compare.run_design(cli, saved, 30)
             self.assertEqual((r["verdict"], r["why"]), (compare.REFUSED, "Loft1 can't be rebuilt (the wall turns over) Last command: timeline.use_rebuilt: no longer builds `B`"))
 
+    def test_a_failing_step_is_named_with_its_message(self):
+        fake = """#!/usr/bin/env python3
+import json, sys
+if "--allow-errors" in sys.argv:
+    print(json.dumps({"results": [{"errors": 1, "warnings": []}, {"bodies": []}]}))
+else:
+    sys.exit("step 1: warning: units\\nerror: 1 timeline feature(s) failed, so nothing was written:\\n  Loft1: the wall turns over")
+"""
+        with tempfile.TemporaryDirectory() as d:
+            cli, saved = Path(d) / "cli", Path(d) / "part.sc"
+            cli.write_text(fake)
+            cli.chmod(0o755)
+            saved.write_bytes(b"")
+            r = compare.run_design(cli, saved, 30)
+        self.assertEqual((r["verdict"], r["why"]), (compare.REFUSED, "1 steps fail: Loft1: the wall turns over"))
+
     def test_a_harmless_warning_does_not_hide_why_a_design_is_refused(self):
         said = {"errors": 0, "warnings": ["the units were read as mm"]}
         real = compare.design_bodies
