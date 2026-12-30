@@ -1029,7 +1029,7 @@ fn a_small_lengths_tolerance_is_written_beside_the_number_it_shows() {
         let shown = profiled_label(LabelKind::Length, mm, "m", d.decimals, LengthFormat::Decimal, point);
         let measured = Measured { value: mm, foreshortened: false };
         let (text, _, warnings) =
-            resolve_display(d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), "m", LengthFormat::Decimal);
+            resolve_display(d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), "", "m", LengthFormat::Decimal);
         (text.unwrap(), warnings)
     };
     let allowed = |d: &Dimension, mm: f64| limits_shown_mm(d, d.tolerance.as_ref(), mm, "m", LengthFormat::Decimal, &point).unwrap();
