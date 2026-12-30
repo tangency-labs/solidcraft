@@ -2142,3 +2142,13 @@ these ends only, where Run on was refused.
 - **Existing designs:** the same rule: rebuilt, such a round is refused with that message.
 - **Decided:** the port coordinator and scx, 2026-12-30.
 - **Tests:** kernel `a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits`, `a_round_longer_than_one_leg_builds`, `a_face_level_with_a_leg_elsewhere_does_not_let_a_round_past_both_legs_through`, `a_round_that_rolls_on_from_the_wall_onto_its_rounded_top_builds`, `an_outside_round_past_both_far_edges_still_builds`, `a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends`.
+
+### 257. A reduced round keeps its saved size though solidcore rounded its edge in pieces (APP-197)
+- **The case:** a round with "reduce" keeps the size it was saved with, while its edge and the faces near it are the same. solidcore ends an edge where a cylinder's seam meets it and rounds the pieces one by one; scx has one edge there.
+- **Before:** the pieces were counted, two then and one now, so the round was taken for another one and made as large as fits: 1.5 mm for the saved 0.999 (131214.783 mm³ for 131198.455). SolidCraft said that the body came out differently.
+- **Now:** the pieces of one edge, and the arcs of one circle that run on from each other between the same two faces, count as one round, if they were saved with one radius. Pieces saved with different radii are worked out again, as before.
+- **Also:** a face's boundary is the same one while its length is within 5e-6 mm for each of its edges, not 5e-6 mm in all: fitted edges came out 8.3e-6 mm longer than 0.69.0 had them.
+- **Still open:** the tunnel rounds of 0.0039 mm saved by 0.69.0 (`a_reduced_tunnel_round_saved_by_0_69_0_keeps_its_size_and_the_steps_after_it`) are found again, but scx 0.4.0 refuses them at 0.05 mm and less ("the corner does not close"), so they are made as large as fits, as before.
+- **Unchanged:** another edge picked, another radius asked or another shape beside the edge still works the size out again.
+- **Decided:** this port, 2026-12-30.
+- **Tests:** doc `the_pieces_of_a_parted_edge_are_one_round`; engine `a_reduced_foot_round_saved_by_0_69_0_keeps_its_size_though_a_new_one_is_reduced_too`, `a_reduced_round_saved_by_0_69_0_whose_radius_parameter_changes_says_so`, and doc `a_boundary_is_the_same_wherever_its_edges_end`, `the_arcs_of_a_parted_circle_are_one_run`.

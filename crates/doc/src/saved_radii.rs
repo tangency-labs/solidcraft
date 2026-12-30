@@ -127,7 +127,14 @@ impl NearFace {
         let ([m0, a0, b0], [m1, a1, b1]) = (self.centre, other.centre);
         let bounds = match (&self.outline, &other.outline) {
             (Some(a), Some(b)) => {
-                a.beside == b.beside && near(a.length, b.length) && near(a.away, b.away) && near_pair(a.along, b.along, faces_swapped)
+                // Each of its edges may be off by as much as one length is: the rim of a round wall that a
+                // tunnel leaves, five edges, two of them fitted, came out 8.3e-6 mm longer than 0.69.0 had it.
+                #[allow(clippy::cast_precision_loss)]
+                let edges = a.beside.max(1) as f64;
+                a.beside == b.beside
+                    && (a.length - b.length).abs() <= edges * SAME + SAME_PART * a.length.max(b.length)
+                    && near(a.away, b.away)
+                    && near_pair(a.along, b.along, faces_swapped)
             }
             _ => {
                 self.rim.0 == other.rim.0
@@ -200,23 +207,129 @@ pub(crate) fn rounded_shapes(body: &Body, picks: &[Vec3], asked: f64) -> crate::
     }
 }
 
+/// `body` as its rounds are told by: one kernel splits a round wall, and the edges round it, at a
+/// seam where another leaves them whole.
+fn without_seams(body: &Body) -> Body {
+    kernel::one_face_per_surface(body).unwrap_or_else(|_| body.clone())
+}
+
+/// Edge `edge` of `body` with the edges that run on from it on its circle between the same faces,
+/// from end to end. Healing leaves the arcs of one circle apart where they meet at the place its
+/// parameter starts, so a boss's foot that solidcore parted at the wall's seam is still two edges.
+/// An edge that is no arc is alone, and so is one of a ring, which has no ends to go by.
+fn run_of(body: &Body, edge: usize) -> Vec<usize> {
+    let topology = body.topology();
+    let (Some(mut ends), Ok(own)) = (topology.edge_vertices(edge), kernel::datum::edge_circle(body, edge)) else { return vec![edge] };
+    let sorted = |e: usize| {
+        let mut faces = topology.edge_faces(e);
+        faces.sort_unstable();
+        faces
+    };
+    let beside = sorted(edge);
+    let Some(&face) = beside.first() else { return vec![edge] };
+    let around: BTreeSet<usize> =
+        topology.face_edge_loops(face).into_iter().flatten().flatten().filter_map(|(e, _)| usize::try_from(e).ok()).collect();
+    let on_it = |e: usize| {
+        kernel::datum::edge_circle(body, e).is_ok_and(|(centre, axis, radius)| {
+            near(radius, own.2) && centre.dist(own.0) <= IN_PLACE && axis.dist(own.1).min(axis.dist(-own.1)) <= SAME_TURN
+        })
+    };
+    let mut run = std::collections::VecDeque::from([edge]);
+    for last in [true, false] {
+        loop {
+            let [start, end] = ends;
+            if start == end {
+                return vec![edge];
+            }
+            let from = if last { end } else { start };
+            let next = around.iter().copied().filter(|e| !run.contains(e)).find_map(|e| {
+                let [a, b] = topology.edge_vertices(e)?;
+                let far = if a == from { b } else { a };
+                ((a == from || b == from) && a != b && sorted(e) == beside && on_it(e)).then_some((e, far))
+            });
+            let Some((e, far)) = next else { break };
+            if last {
+                run.push_back(e);
+                ends = [start, far];
+            } else {
+                run.push_front(e);
+                ends = [far, end];
+            }
+        }
+    }
+    run.into()
+}
+
+/// The point halfway along the edges `run` ([`run_of`]) by their length, and the run's two ends.
+fn middle_and_ends(body: &Body, run: &[usize]) -> kernel::Result<Option<[Vec3; 3]>> {
+    let query = kernel::query::Query::of(body);
+    let ends = |e: usize| {
+        let [t0, t1] = query.edge_interval(e)?;
+        Some([query.edge_at(e, t0)?.0, query.edge_at(e, t1)?.0])
+    };
+    if let [edge] = run {
+        let (Some(at), Some([a, b])) = (halfway(body, *edge)?, ends(*edge)) else { return Ok(None) };
+        return Ok(Some([at, a, b]));
+    }
+    let topology = body.topology();
+    // Each edge as the run goes along it: its curve's interval, the other way round where it runs
+    // against the run, and its length.
+    let pieces = || {
+        let mut pieces = Vec::with_capacity(run.len());
+        let (first, second) = (topology.edge_vertices(*run.first()?)?, topology.edge_vertices(*run.get(1)?)?);
+        let mut from = if second.contains(&first[1]) { first[0] } else { first[1] };
+        for &e in run {
+            let ([start, end], [t0, t1]) = (topology.edge_vertices(e)?, query.edge_interval(e)?);
+            let (curve, interval) = body.edge_exact(e)?;
+            let (length, _) = kernel::curves::length_and_midpoint(&curve, Some(interval))?;
+            let forward = start == from;
+            from = if forward { end } else { start };
+            pieces.push((e, if forward { [t0, t1] } else { [t1, t0] }, length));
+        }
+        Some(pieces)
+    };
+    let Some(pieces) = pieces() else { return Ok(None) };
+    let mut left = pieces.iter().map(|(.., length)| length).sum::<f64>() / 2.0;
+    let point = |e: usize, t: f64| query.edge_at(e, t).map(|(p, _)| p);
+    let mut at = None;
+    for &(e, [t0, t1], length) in &pieces {
+        if left <= length {
+            // An arc's length goes evenly with its parameter.
+            at = point(e, t0 + (t1 - t0) * (left / length));
+            break;
+        }
+        left -= length;
+    }
+    let a = pieces.first().and_then(|(e, [t, _], _)| point(*e, *t));
+    let b = pieces.last().and_then(|(e, [_, t], _)| point(*e, *t));
+    Ok(at.zip(a).zip(b).map(|((at, a), b)| [at, a, b]))
+}
+
+/// How many edges of `body` `picks` take, the pieces a seam parts one into counted once.
+pub(crate) fn edges_rounded(body: &Body, picks: &[Vec3]) -> usize {
+    if body.is_mesh() {
+        return picks.len();
+    }
+    let body = without_seams(body);
+    kernel::blend_edges(&body, picks)
+        .map_or(picks.len(), |edges| edges.into_iter().map(|e| run_of(&body, e).into_iter().min()).collect::<BTreeSet<_>>().len())
+}
+
 fn read_shapes(body: &Body, picks: &[Vec3], asked: f64) -> kernel::Result<Option<Vec<(Vec3, RoundedShape)>>> {
     if body.is_mesh() {
         return Ok(None);
     }
-    // One kernel splits a round wall along its seam where another leaves it whole.
-    let joined = kernel::one_face_per_surface(body).unwrap_or_else(|_| body.clone());
+    let joined = without_seams(body);
     let body = &joined;
     let edges = kernel::blend_edges(body, picks)?;
-    let (topology, query) = (body.topology(), kernel::query::Query::of(body));
+    let topology = body.topology();
     let Some(boxes) = body.face_boxes() else { return Ok(None) };
     let mut shapes = Vec::with_capacity(edges.len());
     // Each face is measured once, however many of the edges it is near.
     let mut measured: BTreeMap<usize, FaceFacts> = BTreeMap::new();
     for &edge in &edges {
-        let Some(at) = halfway(body, edge)? else { return Ok(None) };
-        let Some([t0, t1]) = query.edge_interval(edge) else { return Ok(None) };
-        let (Some((a, _)), Some((b, _))) = (query.edge_at(edge, t0), query.edge_at(edge, t1)) else { return Ok(None) };
+        let run = run_of(body, edge);
+        let Some([at, a, b]) = middle_and_ends(body, &run)? else { return Ok(None) };
         let (a, b) = if at.dist(b) < at.dist(a) { (b, a) } else { (a, b) };
         let mut beside = topology.edge_faces(edge);
         beside.dedup();
@@ -237,11 +350,15 @@ fn read_shapes(body: &Body, picks: &[Vec3], asked: f64) -> kernel::Result<Option
                 Some(_) if beside.contains(&face) => 0.0,
                 Some(r) if face_box.distance_to_box(&edge_box) > r => continue,
                 Some(r) => {
-                    let Some(closest) = body.closest_to_edge_of(&[face], &[], body, edge)? else { return Ok(None) };
-                    if closest.distance > r {
+                    let mut away = f64::INFINITY;
+                    for &piece in &run {
+                        let Some(closest) = body.closest_to_edge_of(&[face], &[], body, piece)? else { return Ok(None) };
+                        away = away.min(closest.distance);
+                    }
+                    if away > r {
                         continue;
                     }
-                    closest.distance
+                    away
                 }
                 // Every face counts, so its distance decides nothing: it is not measured, which
                 // on a body of many faces takes longer than the rest together.
@@ -353,6 +470,13 @@ fn near_face(facts: &FaceFacts, away: f64, from: [Vec3; 3], normals: [Vec3; 2]) 
     }
 }
 
+/// Whether two rounds with these middles and shapes are on one edge: solidcore ends an edge where a
+/// seam meets it, and rounds the pieces one by one, where scx has the whole edge. Both are measured
+/// on the body without seams ([`without_seams`], [`run_of`]), so the pieces have the whole edge's middle.
+fn on_one_edge(a: (Vec3, &RoundedShape), b: (Vec3, &RoundedShape)) -> bool {
+    a.0.dist(b.0) <= IN_PLACE && a.1.same(b.1)
+}
+
 impl SavedRadii {
     /// `edges` for a fillet asking for `asked`; `None` unless they are sizes a reduced round can
     /// have, at least one of them reduced.
@@ -368,27 +492,48 @@ impl SavedRadii {
             && self.edges.iter().any(|e| e.radius < self.asked)
     }
 
+    /// The rounds, those of the pieces of one edge told once. Pieces with several radii stay apart:
+    /// the whole edge has none of them.
+    fn rounds(&self) -> Vec<&SavedRound> {
+        let mut rounds: Vec<&SavedRound> = Vec::with_capacity(self.edges.len());
+        for e in &self.edges {
+            let own =
+                |r: &&SavedRound| r.radius.to_bits() == e.radius.to_bits() && on_one_edge((Vec3::from(r.at), &r.shape), (Vec3::from(e.at), &e.shape));
+            if !rounds.iter().any(own) {
+                rounds.push(e);
+            }
+        }
+        rounds
+    }
+
     /// The radius of each edge of `now` (its middle and shape), where every one of them is an
-    /// edge these radii were saved for, each taken once. Edges of one shape have one radius as a
+    /// edge these radii were saved for, each taken once but by the pieces of one edge, which have
+    /// one radius. Edges of one shape have one radius as a
     /// rule; where they have several, only an edge in the saved place has its own.
     fn radii_for(&self, now: &[(Vec3, RoundedShape)]) -> Option<Vec<f64>> {
-        let mut free: Vec<&SavedRound> = self.edges.iter().collect();
+        let mut free = self.rounds();
+        let mut taken: Vec<(Vec3, &RoundedShape, f64)> = Vec::with_capacity(now.len());
         now.iter()
             .map(|(at, shape)| {
+                if let Some(&(.., radius)) = taken.iter().find(|(a, s, _)| on_one_edge((*a, *s), (*at, shape))) {
+                    return Some(radius);
+                }
                 let away = |e: &SavedRound| at.dist(Vec3::from(e.at));
                 let alike: Vec<usize> = free.iter().enumerate().filter(|(_, e)| e.shape.same(shape)).map(|(i, _)| i).collect();
                 let of = |i: &usize| free.get(*i).copied();
                 let nearest = alike.iter().copied().filter_map(|i| Some((i, of(&i)?))).min_by(|(_, a), (_, b)| away(a).total_cmp(&away(b)))?;
                 let one_radius = alike.iter().filter_map(of).all(|e| e.radius.to_bits() == nearest.1.radius.to_bits());
-                (one_radius || away(nearest.1) <= IN_PLACE).then(|| free.remove(nearest.0).radius)
+                let radius = (one_radius || away(nearest.1) <= IN_PLACE).then(|| free.remove(nearest.0).radius)?;
+                taken.push((*at, shape, radius));
+                Some(radius)
             })
             .collect()
     }
 
-    /// The radii `saved` has for a fillet of `edges` edges in all asking for `asked`, on the body
+    /// The radii `saved` has for a fillet of `edges` edges in all ([`edges_rounded`]) asking for `asked`, on the body
     /// whose edges are `now`: the newest whose shape is theirs.
     pub(crate) fn held(saved: &[Self], asked: f64, edges: usize, now: &[(Vec3, RoundedShape)]) -> Option<Vec<f64>> {
-        let for_it = |s: &&Self| (s.asked - asked).abs() <= 1e-9 * asked.abs() && s.edges.len() == edges && s.sound();
+        let for_it = |s: &&Self| (s.asked - asked).abs() <= 1e-9 * asked.abs() && s.sound() && s.rounds().len() == edges;
         saved.iter().rev().filter(for_it).find_map(|s| s.radii_for(now))
     }
 
@@ -396,7 +541,7 @@ impl SavedRadii {
     /// and the one it has. A round is told by its shape, then by the nearest place; each saved one
     /// is taken once, so a round that got the shape of another is not taken for it.
     fn changes(&self, now: &[NowRound]) -> Vec<(f64, f64)> {
-        let mut free: Vec<&SavedRound> = self.edges.iter().collect();
+        let mut free = self.rounds();
         let mut pairs = Vec::with_capacity(now.len());
         let mut left = Vec::new();
         for round in now {
@@ -429,7 +574,7 @@ impl SavedRadii {
     /// Whether `self` was saved for the same round as `other`.
     fn same_round(&self, other: &Self) -> bool {
         let now: Vec<(Vec3, RoundedShape)> = other.edges.iter().map(|e| (Vec3::from(e.at), e.shape.clone())).collect();
-        self.asked.to_bits() == other.asked.to_bits() && self.edges.len() == now.len() && self.radii_for(&now).is_some()
+        self.asked.to_bits() == other.asked.to_bits() && self.rounds().len() == other.rounds().len() && self.radii_for(&now).is_some()
     }
 }
 
@@ -669,6 +814,24 @@ mod tests {
         assert_eq!(held(&[at(20.5, 3.0), at(0.5, 3.0)]), None);
     }
 
+    /// An edge a seam parted in two when it was saved, and rounded as two, is one edge here and
+    /// keeps their radius, and the other way round. Pieces saved with two radii give it none.
+    #[test]
+    fn the_pieces_of_a_parted_edge_are_one_round() {
+        let halves = [SavedRadii::new(1.5, vec![round(0.999, 0.0, 3.0), round(0.999, 0.0, 3.0), round(1.5, 9.0, 7.0)]).unwrap()];
+        let held = |saved: &[SavedRadii], edges: usize, now: &[(Vec3, RoundedShape)]| SavedRadii::held(saved, 1.5, edges, now);
+        assert_eq!(held(&halves, 2, &[at(9.0, 7.0), at(0.0, 3.0)]), Some(vec![1.5, 0.999]));
+        assert_eq!(held(&halves, 2, &[at(0.0, 3.0), at(0.0, 3.0), at(9.0, 7.0)]), Some(vec![0.999, 0.999, 1.5]), "parted here too");
+        assert_eq!(held(&halves, 3, &[at(0.0, 3.0), at(9.0, 7.0), at(30.0, 3.0)]), None, "an edge more");
+        let whole = [SavedRadii::new(1.5, vec![round(0.999, 0.0, 3.0)]).unwrap()];
+        assert_eq!(held(&whole, 1, &[at(0.0, 3.0), at(0.0, 3.0)]), Some(vec![0.999, 0.999]), "parted here only");
+        let two = [SavedRadii::new(1.5, vec![round(0.999, 0.0, 3.0), round(0.5, 0.0, 3.0)]).unwrap()];
+        assert_eq!(held(&two, 1, &[at(0.0, 3.0)]), None, "two radii on one edge");
+        let now = NowRound { at: Vec3::ZERO, shape: Some(shape(3.0)), radius: 0.999 };
+        let there = NowRound { at: Vec3::new(9.0, 0.0, 0.0), shape: Some(shape(7.0)), radius: 1.5 };
+        assert_eq!(SavedRadii::changed(&halves, &[now, there]), None);
+    }
+
     /// A shape told from the other end or the other face is the same one; a face mirrored to the
     /// other side of the edge is not.
     #[test]
@@ -702,6 +865,7 @@ mod tests {
             told
         };
         assert!(with(4, Some(outline(9.0))).same(&with(5, Some(outline(9.0)))), "a seam ends an edge");
+        assert!(with(4, Some(outline(9.0))).same(&with(4, Some(outline(9.000_012)))), "three edges, each off by less than 5e-6");
         assert!(!with(4, Some(outline(9.0))).same(&with(4, Some(outline(9.00002)))), "another boundary");
         assert!(with(4, None).same(&with(4, Some(outline(9.0)))) && !with(4, None).same(&with(5, Some(outline(9.0)))), "saved without");
     }
@@ -721,6 +885,27 @@ mod tests {
         assert!((found.length - 100.0).abs() < 1e-9 && (found.away - mean.sqrt()).abs() < 1e-9, "{found:?}");
         let along = found.along[0].max(found.along[1]);
         assert!((along - 360.0_f64.sqrt()).abs() < 1e-9 && found.along[0].min(found.along[1]) < 1e-9, "{found:?}");
+    }
+
+    /// The rim of a D of radius 5, whose arc of 300 degrees is drawn in two, is one arc: from either
+    /// piece its middle is opposite the flat, and its ends are 2 x 5 sin(75 degrees) from that.
+    #[test]
+    fn the_arcs_of_a_parted_circle_are_one_run() {
+        use solidcraft_math::det::DetMath;
+        use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
+        let at = |degrees: f64| Vec2::new(5.0 * degrees.to_radians().det_cos(), 5.0 * degrees.to_radians().det_sin());
+        let arc = |from: f64, to: f64| Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: from.to_radians(), sweep: (to - from).to_radians() };
+        let outer = Loop2 { segs: vec![arc(-150.0, -40.0), arc(-40.0, 150.0), Seg2::Line { a: at(150.0), b: at(-150.0) }] };
+        let body = kernel::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 4.0).unwrap().remove(0);
+        let picks = [-100.0, 60.0].map(|d| Vec3::new(at(d).x, at(d).y, 4.0));
+        assert_eq!(edges_rounded(&body, &picks), 1);
+        let shapes = rounded_shapes(&body, &picks, 1.0).unwrap().unwrap();
+        let away = 10.0 * 75.0_f64.to_radians().det_sin();
+        for (middle, shape) in &shapes {
+            assert!(middle.dist(Vec3::new(5.0, 0.0, 4.0)) < 1e-9, "{middle:?}");
+            assert!(shape.ends.iter().all(|e| (e - away).abs() < 1e-9), "{:?}", shape.ends);
+        }
+        assert!(shapes[0].1.same(&shapes[1].1));
     }
 
     /// How far a round reaches: its radius on a right or a blunt edge, further on a sharp one.
