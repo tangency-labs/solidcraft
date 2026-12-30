@@ -1349,6 +1349,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         prepared.coalesce_undo("Align");
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
+    } else if matches!(d.kind, Kind::OffsetFaces { .. }) && single_body(sels(d, 0)).is_none() {
+        // One feature for each body (#36833), one Undo for all of them.
+        prepared.coalesce_undo("Offset Face");
     } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }))
         && crate::sketch_modify_ui::several_destinations(&d.inputs, &d.extra)
     {
@@ -13505,7 +13508,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 sels(d, 0).iter().filter_map(|sel| if let Sel::Face { body, .. } = sel { Some(body.as_str()) } else { None }).collect();
             bodies.sort_unstable();
             bodies.dedup();
-            if bodies.len() > 1 {
+            // New, it makes one feature per body (below); an edit changes one feature.
+            if bodies.len() > 1 && d.editing.is_some() {
                 return Err(tr!("ui.offset_face_several_bodies", bodies = &bodies.join(", ")));
             }
             ("solid.offset_face", with_single_body(json!({"faces": faces}), sels(d, 0)))
@@ -14272,7 +14276,43 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 .collect();
         }
     }
+    if matches!(d.kind, Kind::OffsetFaces { .. }) && single_body(sels(d, 0)).is_none() {
+        return Ok(offset_faces_by_body(cmd, &params, sels(d, 0)));
+    }
     Ok(vec![(cmd.to_string(), params)])
+}
+
+/// An Offset Face of faces on several bodies: one command per body in the order they were picked,
+/// each with that body's faces (#36833). `params` names the faces in the order of `picks`. A distance
+/// typed as `l = 5` makes the parameter with the first, and the others take `l`.
+fn offset_faces_by_body(cmd: &str, params: &Value, picks: &[Sel]) -> Vec<(String, Value)> {
+    let mut groups: Vec<(&str, Vec<Value>)> = Vec::new();
+    for (pick, name) in picks.iter().zip(params["faces"].as_array().into_iter().flatten()) {
+        let Sel::Face { body, .. } = pick else { continue };
+        match groups.iter_mut().find(|(b, _)| b == body) {
+            Some((_, names)) => names.push(name.clone()),
+            None => groups.push((body.as_str(), vec![name.clone()])),
+        }
+    }
+    let defined = params["distance"].as_str().and_then(solidcraft_engine::doc::expr::definition).map(|(name, _)| json!(name));
+    let of_body = |(i, (body, names)): (usize, (&str, Vec<Value>))| {
+        let mut p = params.clone();
+        if i > 0
+            && let Some(name) = &defined
+        {
+            p["distance"] = name.clone();
+        }
+        // One name is for one feature: of several made at once, the first takes it.
+        if i > 0
+            && let Some(map) = p.as_object_mut()
+        {
+            map.remove("name");
+        }
+        p["faces"] = Value::Array(names);
+        p["body"] = json!(body);
+        (cmd.to_string(), p)
+    };
+    groups.into_iter().enumerate().map(of_body).collect()
 }
 
 /// The corner of a box placed at `p`: standing on a face whose normal is along an axis (centred

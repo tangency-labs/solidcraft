@@ -4102,8 +4102,8 @@ fn offset_face_dialog_moves_the_body_clicked_where_two_bodies_touch_flush() {
     assert!((volume("Big") - 24000.0).abs() < 1e-6, "{}", volume("Big"));
 }
 
-/// #38788: a face picked before its body was hidden is not taken, and faces of two bodies are
-/// refused by naming the bodies.
+/// #38788: a face picked before its body was hidden is not taken. Faces of two bodies make one
+/// feature for each (#36833), and are refused by naming the bodies where one feature is edited.
 #[test]
 fn offset_face_dialog_leaves_hidden_picks_and_names_several_bodies() {
     let mut h = Harness::new();
@@ -4113,7 +4113,11 @@ fn offset_face_dialog_leaves_hidden_picks_and_names_several_bodies() {
         .unwrap();
     let face = |body: &str| Sel::Face { body: body.into(), index: 0, point: Vec3::ZERO };
     h.app.session.selection = vec![face("A"), face("B")];
-    let d = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.offset_face").unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let sent: Vec<_> = commands.iter().map(|(cmd, p)| (cmd.as_str(), p["body"].as_str().unwrap(), p["faces"].as_array().unwrap().len())).collect();
+    assert_eq!(sent, [("solid.offset_face", "A", 1), ("solid.offset_face", "B", 1)]);
+    d.editing = Some((1, None));
     assert_eq!(apply_commands(&h.app, &d).unwrap_err(), "The faces are on A, B. Pick faces of one body.");
     h.app.run("browser.visibility", json!({"items": ["B"], "visible": false})).unwrap();
     h.app.session.selection = vec![face("A"), face("B")];

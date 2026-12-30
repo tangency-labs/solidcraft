@@ -11,12 +11,12 @@ fn flat(s: &Session, pick: &Sel) -> bool {
     matches!(pick, Sel::Face { body, index, .. } if planar_face(s, body, *index).is_some())
 }
 
-/// Whether Press Pull moves `picks` rather than extruding them: flat faces of one solid. An open
-/// body's face is only extruded, and Offset Face takes one body's faces at a time.
+/// Whether Press Pull moves `picks` rather than extruding them: flat faces of solids, of one or of
+/// several (#36833). An open body's face is only extruded.
 fn moves(s: &Session, picks: &[Sel]) -> bool {
-    let Some(Sel::Face { body, .. }) = picks.first() else { return false };
-    picks.iter().all(|pick| flat(s, pick) && matches!(pick, Sel::Face { body: b, .. } if b == body))
-        && crate::open_meshing::session_world(s).body(body).is_some_and(|b| b.is_closed())
+    let world = crate::open_meshing::session_world(s);
+    let of_solid = |pick: &Sel| matches!(pick, Sel::Face { body, .. } if world.body(body).is_some_and(|b| b.is_closed()));
+    !picks.is_empty() && picks.iter().all(|pick| flat(s, pick) && of_solid(pick))
 }
 
 /// Opens the Press Pull window on the selected faces and profiles, or with nothing picked yet.
@@ -42,7 +42,7 @@ fn picks(d: &Dialog) -> &[Sel] {
 }
 
 /// Opens a Press Pull window again as the kind its picks ask for once they change (a flat face
-/// picked first, or another body's face added), with the same picks and distance; Cancel still puts
+/// picked first, or an open body's face added), with the same picks and distance; Cancel still puts
 /// back the selection from before the first one. An extrude's start distance, not changed yet, gives
 /// way to Offset Face's: it is often more than the face can move.
 pub(crate) fn sync(app: &mut SolveApp) {

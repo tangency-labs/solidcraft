@@ -1893,7 +1893,7 @@ fn press_pull_on_a_side_of_a_flanged_sheet_keeps_its_flat_pattern() {
 /// Which picks Press Pull moves (#20226): flat faces of one solid. Faces of two bodies (Offset Face
 /// takes one body's), an open body's and a profile are extruded as before.
 #[test]
-fn press_pull_moves_only_flat_faces_of_one_solid() {
+fn press_pull_moves_only_flat_faces_of_solids() {
     let moves = |app: &mut SolveApp, picks: Vec<Sel>| {
         let d = start(app, picks, "solid.press_pull");
         assert!(d.press_pull && (matches!(d.kind, Kind::OffsetFaces { .. }) || matches!(d.kind, Kind::Extrude { .. })));
@@ -1920,9 +1920,10 @@ fn press_pull_moves_only_flat_faces_of_one_solid() {
     assert!(moves(&mut app, vec![a.clone()]));
     let two = vec![a.clone(), on(&app, "Body1", side)];
     assert!(moves(&mut app, two));
-    assert!(!moves(&mut app, vec![a, b]), "two bodies");
+    assert!(moves(&mut app, vec![a.clone(), b]), "two bodies");
     let sketch = app.session.doc.features.last().unwrap().id;
     assert!(!moves(&mut app, vec![Sel::Profile { sketch, index: 0 }]), "a profile");
+    assert!(!moves(&mut app, vec![a, Sel::Profile { sketch, index: 0 }]), "a face and a profile");
 
     let mut app = app_with(json!([cube, {"command": "face.delete", "params": {"faces": [[5, 5, 0]], "heal": false}}]));
     let open = on(&app, "Body1", top);
@@ -1974,7 +1975,7 @@ fn press_pull_moves_a_flat_face_clicked_in_its_window() {
 #[test]
 fn press_pull_moves_the_visible_face_beside_one_on_a_hidden_body() {
     for visible_first in [true, false] {
-        let (mut h, first, second) = press_pull_on_a_top();
+        let (mut h, first, second) = press_pull_on_a_top(false);
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         h.frames(2);
         let Sel::Face { body: hidden, .. } = second.clone() else { panic!("{second:?}") };
@@ -1992,6 +1993,98 @@ fn press_pull_moves_the_visible_face_beside_one_on_a_hidden_body() {
     }
 }
 
+/// Flat faces of two bodies move together, each on its own body (#36833): the preview shows both, OK
+/// makes one Offset Face for each and one Undo takes both back. A typed name goes to the first. The
+/// feature made for one body takes no face of the other when it is edited.
+#[test]
+fn press_pull_moves_flat_faces_of_two_bodies_in_one_step() {
+    let volumes = |st: &solidcraft_engine::doc::ModelState| -> Vec<f64> {
+        st.bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).collect()
+    };
+    let near =
+        |got: Vec<f64>, want: [f64; 2]| assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "{got:?}, not {want:?}");
+    let (mut h, _, other) = press_pull_on_a_top(false);
+    // A side of the first body picked last goes with that body's top, not after the second's.
+    let side = face(&h.app, Vec3::new(0.0, 10.0, 5.0));
+    toggle_pick(&mut h, &other, true);
+    toggle_pick(&mut h, &side, true);
+    type_distance(&mut h, "3 mm");
+    h.app.dialog.as_mut().unwrap().extra.insert("feature_edit_name".into(), json!("Raise"));
+    let commands = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    // The first is 23 x 20 x 13, the second 20 x 20 x 13.
+    near(volumes(&h.app.session.preview(&commands).unwrap().after), [5980.0, 5200.0]);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    near(volumes(&h.app.session.model.state()), [5980.0, 5200.0]);
+    let features = &h.app.session.doc.features;
+    assert_eq!(features.len(), 4, "one Offset Face for each body");
+    assert_eq!(features[2].name, "Raise");
+    assert_ne!(features[3].name, "Raise");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+
+    let made = features[2].id;
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": made}})).unwrap();
+    h.frames(3);
+    let other = crate::dialogs::face_sel(&h.app.session, Vec3::new(50.0, 10.0, 10.0)).unwrap_or(other);
+    let mut d = h.app.dialog.clone().expect("the feature opens");
+    d.pick(&h.app.session, other);
+    let refused = crate::dialogs::apply_commands(&h.app, &d).unwrap_err();
+    assert!(refused.contains("Pick faces of one body"), "{refused}");
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.settle();
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    near(volumes(&h.app.session.model.state()), [4000.0, 4000.0]);
+    assert_eq!(h.app.session.doc.features.len(), 2, "one Undo takes both back");
+}
+
+/// A distance that names a parameter as it is typed makes it once, and it drives both bodies (#36833).
+#[test]
+fn a_parameter_typed_for_two_bodies_drives_both() {
+    let (mut h, _, other) = press_pull_on_a_top(false);
+    toggle_pick(&mut h, &other, true);
+    type_distance(&mut h, "lift = 3 mm");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.preview.error);
+    let total = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((total(&mut h) - 10400.0).abs() < 1e-6);
+    h.app.run("parameters.change", json!({"name": "lift", "expression": "5 mm"})).unwrap();
+    assert!((total(&mut h) - 12000.0).abs() < 1e-6);
+}
+
+/// Where one of the bodies can't take the distance, none of them moves (#36833), whichever was
+/// picked first.
+#[test]
+fn press_pull_on_two_bodies_moves_neither_when_one_refuses() {
+    for low_first in [true, false] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 30, "corner": [40, 0, 0], "operation": "new"})).unwrap();
+        let mut tops = vec![
+            crate::dialogs::face_sel(&h.app.session, Vec3::new(10.0, 10.0, 10.0)).unwrap(),
+            crate::dialogs::face_sel(&h.app.session, Vec3::new(50.0, 10.0, 30.0)).unwrap(),
+        ];
+        if !low_first {
+            tops.reverse();
+        }
+        h.app.session.selection = tops;
+        h.step(&json!({"start": "solid.press_pull"})).unwrap();
+        h.frames(3);
+        // Down by 12: more than the low box has, and less than the high one's 30.
+        type_distance(&mut h, "-12 mm");
+        let undo = h.app.session.undo.len();
+        let d = h.app.dialog.clone().unwrap();
+        assert_eq!(crate::dialogs::apply_commands(&h.app, &d).unwrap().len(), 2);
+        assert!(crate::dialogs::run_dialog(&mut h.app, &d).is_err(), "low first: {low_first}");
+        let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 16000.0).abs() < 1e-6, "low first {low_first}: {volume}");
+        assert_eq!((h.app.session.doc.features.len(), h.app.session.undo.len()), (2, undo), "low first: {low_first}");
+    }
+}
+
 /// Whether the Press Pull window moves its faces, its distance and how many picks it has.
 fn press_pull_form(h: &crate::scenario::Harness) -> (bool, String, usize) {
     let d = h.app.dialog.as_ref().expect("the window is open");
@@ -2005,11 +2098,15 @@ fn press_pull_form(h: &crate::scenario::Harness) -> (bool, String, usize) {
 }
 
 /// Two 20 × 20 × 10 boxes with the first one's top selected and Press Pull started on it. The tops
-/// of both: with the second's picked too the window extrudes, without it the window moves (#20226).
-fn press_pull_on_a_top() -> (crate::scenario::Harness, Sel, Sel) {
+/// of both. With the second box `open` (its bottom deleted), the window extrudes once that top is
+/// picked too, and moves without it (#20226).
+fn press_pull_on_a_top(open: bool) -> (crate::scenario::Harness, Sel, Sel) {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new"})).unwrap();
+    if open {
+        h.app.run("face.delete", json!({"faces": [[50, 10, 0]], "heal": false})).unwrap();
+    }
     let top = face(&h.app, Vec3::new(10.0, 10.0, 10.0));
     let other = crate::dialogs::face_sel(&h.app.session, Vec3::new(50.0, 10.0, 10.0)).unwrap();
     h.app.session.selection = vec![top.clone()];
@@ -2039,7 +2136,7 @@ fn type_distance(h: &mut crate::scenario::Harness, text: &str) {
 #[test]
 fn cancel_after_the_picks_switch_press_pull_restores_the_first_selection() {
     for instead in [false, true] {
-        let (mut h, top, other) = press_pull_on_a_top();
+        let (mut h, top, other) = press_pull_on_a_top(true);
         toggle_pick(&mut h, &other, false);
         if instead {
             toggle_pick(&mut h, &top, true);
@@ -2055,7 +2152,7 @@ fn cancel_after_the_picks_switch_press_pull_restores_the_first_selection() {
 /// A Press Pull window dragged aside stays there when its picks switch it (#20226).
 #[test]
 fn a_dragged_window_stays_put_when_the_picks_switch_press_pull() {
-    let (mut h, _, other) = press_pull_on_a_top();
+    let (mut h, _, other) = press_pull_on_a_top(true);
     let title = crate::scenario::handle_at("dialog:title").unwrap();
     h.call("ui.drag", json!({"x0": title.x, "y0": title.y, "x1": title.x - 300.0, "y1": title.y, "steps": 8}));
     h.frames(4);
@@ -2068,10 +2165,10 @@ fn a_dragged_window_stays_put_when_the_picks_switch_press_pull() {
 }
 
 /// A distance typed for a move that reads as Extrude's start distance is still a typed one: it
-/// stays when another body's face turns the window to Extrude, and back (#20226).
+/// stays when an open body's face turns the window to Extrude, and back (#20226).
 #[test]
 fn a_typed_distance_like_extrude_s_start_survives_the_switch() {
-    let (mut h, _, other) = press_pull_on_a_top();
+    let (mut h, _, other) = press_pull_on_a_top(true);
     let start = crate::dialogs::extrude_start_distance(&h.app);
     type_distance(&mut h, &start);
     toggle_pick(&mut h, &other, false);
@@ -2083,7 +2180,7 @@ fn a_typed_distance_like_extrude_s_start_survives_the_switch() {
 /// (#20226).
 #[test]
 fn a_reversed_formula_distance_is_negated_for_move() {
-    let (mut h, _, other) = press_pull_on_a_top();
+    let (mut h, _, other) = press_pull_on_a_top(true);
     toggle_pick(&mut h, &other, false);
     h.step(&json!({"widget": "Reverse Direction"})).unwrap();
     h.frames(2);
