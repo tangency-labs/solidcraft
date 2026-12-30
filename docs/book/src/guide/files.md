@@ -250,7 +250,8 @@ again. Later edits and stand-up rotations are never stored in it, and your remem
 stand-up answer still applies when you reopen. The cache keeps at most 512 MiB and 500 entries,
 removing the oldest first, in SolidCraft's data folder across updates. Preferences › Design ›
 **Reuse imports I've opened before** is on by default; turn it off to import every time,
-or use **Clear** beside it to remove cached imports without forgetting stand-up answers.
+or use **Clear** beside it to remove cached imports and local copies of evaluated designs.
+Your stand-up answers are kept.
 
 Every imported file (STEP, IGES, 3MF, STL, OBJ, glTF or OpenUSD) comes in as a new component named after the
 file, so its bodies never mix with yours. A STEP assembly keeps its structure: its parts and
@@ -592,9 +593,11 @@ A local save keeps the editable timeline and imported data in the design. It omi
 evaluated model, thumbnail and automatic 3D preview. SolidCraft keeps the model in its
 local store when possible. If the copy is missing or unusable, opening rebuilds the model
 from the timeline. **Local cache (MiB)** sets the desktop store's size, initially 512 MiB.
-You can delete the local copies without losing your work.
+To reclaim the space, use **Clear** beside **Reuse imports I've opened before** in
+**Preferences → Design**. This also clears the import cache. Your design files are unchanged.
 
-For one save, add `--embed-cache` or `--no-cache` to `solidcraft-cli run script.json --save part.sc`.
+For one save with `solidcraft-cli run script.json --save part.sc`, add `--embed-cache`
+to include the model in the file or `--no-cache` to keep the model locally.
 The raw `file.save` and `file.save_as` commands still embed the model for existing scripts
 unless the design says otherwise. Use `"cache_location": "auto"` to follow the design
 and otherwise keep the model locally. Use `"local"` or `"file"` to override the design.
@@ -967,8 +970,20 @@ check described above.
 ## Designs in Git
 
 To keep a `.sc` file small for everyone who checks it out, choose **On this computer**
-in **Design Properties → Saved model location**. Commit the design file. Other computers
-rebuild the model the first time they open it. Older releases may embed a model on save.
+in **Design Properties → Saved model location**. Other computers rebuild the model the
+first time they open it. Older releases may embed a model on save.
+
+For a design that already contains a model, open it and save it once. Opening alone
+leaves the file unchanged. Commit the `.sc` file and leave the backup and lock file out
+of Git. The first backup can still contain the entire old model. For example, add these
+patterns to `.gitignore` for `.sc` designs.
+
+```text
+*.sc.bak
+.~*.sc.lock
+```
+
+A smaller save reduces the size of future revisions. Earlier commits keep their original files.
 
 A design saved as `.json` is plain text, so Git shows what changed in it with no setup. A design
 saves as the same text each time, with a short list of numbers such as a point `[40.0, 6.0]` on one

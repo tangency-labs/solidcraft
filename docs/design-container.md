@@ -163,20 +163,23 @@ An explicit `cache` overrides both choices. True embeds the model and false skip
 SolidCraft keeps local models in `imports/opened-designs` under the system's per-user
 cache folder for SolidCraft (`~/Library/Caches/SolidCraft` on macOS). The
 `SOLIDCRAFT_IMPORT_CACHE_DIR` override still applies. Clearing reused imports also
-clears models in the earlier application data folder. Its key uses the same container content and format as Open.
+clears locally cached designs, including those in the earlier application data folder.
+The cache key uses the same container content and format as Open.
 A self-contained design can reuse this copy in another checkout. Designs with links,
 sketch text or external frame profiles keep a path-specific key. Signed designs always
 rebuild. The local store is disposable and subject to eviction. A missing or damaged
 entry costs a rebuild. The desktop budget starts at 512 MiB and 500 entries. Raising
-the budget allows more entries too. Each entry still has to fit the design file limit.
+the budget allows more entries too. Headless saves use the default budget. Each
+entry still has to fit the design file limit.
 
 The raw `file.save` and `file.save_as` commands still embed the model when neither
 the design nor the caller specifies a location. With `cache_location: "auto"` they
-follow the design and otherwise use local storage. Embedded models use two entries
-(`cache: true`; `cache: false` leaves it out): `cache/model.json` and
-`cache/bodies.bin`. Plain JSON, recovery/autosave and browser downloads do not
-carry it. Saving never forces placement, evaluation or tessellation: the model is
-the session's own evaluation, and only when it is the evaluation of the document
+follow the design and otherwise use local storage. An embedded model uses two entries,
+`cache/model.json` and `cache/bodies.bin`. Plain JSON and recovery files leave
+the model out. Browser hosts retain their own save defaults.
+
+Saving never forces placement, evaluation or tessellation. A save can reuse the
+session's own evaluation only when it matches the document
 being saved (`Model::is_current`). An active sketch, or a timeline in which every
 feature fails, leaves the cache out; the design saves as before. A failing feature
 is kept with its outcome: its error, the code of the kernel call it failed in, its
