@@ -1,0 +1,1 @@
+offset: Surface Extend lets a narrowing non-turning sheet pass beside a side rib to the wall behind it

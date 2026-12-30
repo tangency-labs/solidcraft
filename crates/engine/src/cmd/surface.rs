@@ -12241,6 +12241,75 @@ mod tests {
         }
     }
 
+    /// SolidCraft #44304: a flat sheet narrowing from 12 mm wide at x = 0 to 10 mm at x = 10
+    /// (y = +/-(6 - 0.1 x)), extended Natural up to a wall at x = 40 with a side rib at y = 3..5.5
+    /// starting at x = 18, 24 or 27, passes beside the rib and stops at the wall instead of
+    /// cutting off at the rib's front. The exact area is 320 - 0.05 * (30 - rib_x)^2 mm^2. An
+    /// arc-ended narrowing sheet with the rib at x = 21 builds to the wall too (315.95 mm^2),
+    /// while a short side block ending at x = 25 is still refused.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_narrowing_sheet_passes_beside_a_side_rib_to_the_wall() {
+        for (rib_x, want_area) in [(18.0, 312.8), (24.0, 318.2), (27.0, 319.55)] {
+            for sign in [1.0, -1.0] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"name": "SP", "plane": "XY"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, -6.0], [10, -5.0], [10, 5.0], [0, 6.0]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "SP", "body_name": "P"}));
+
+                let (y0, y1) = if sign > 0.0 { (3.0, 5.5) } else { (-5.5, -3.0) };
+                run(&mut s, "sketch.create", json!({"name": "SB", "plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+                run(&mut s, "sketch.line", json!({"points": [[rib_x, y0], [42, y0], [42, y1], [rib_x, y1]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "SB", "distance": 10, "operation": "new", "body_name": "B"}));
+
+                run(&mut s, "sketch.create", json!({"name": "SB2", "plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+                run(&mut s, "sketch.line", json!({"points": [[40, -90], [45, -90], [45, 90], [40, 90]], "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "SB2", "distance": 10, "operation": "new", "body_name": "B2"}));
+                run(&mut s, "solid.combine", json!({"target": "B", "tools": ["B2"], "operation": "join"}));
+
+                run(&mut s, "surface.extend", json!({"body": "P", "edges": [[10, 0, 0]], "mode": "natural", "up_to": {"body": "B"}}));
+                let got = area(&s, "P");
+                assert!((got - want_area).abs() < 1e-3, "rib_x={rib_x} sign={sign}: got {got}, want {want_area}");
+                let bb = bbox(&s, "P");
+                assert!((bb.max.x - 40.0).abs() < 1e-5, "rib_x={rib_x} sign={sign}: {bb:?}");
+            }
+        }
+
+        // Arc-ended narrowing sheet with the rib at x = 21: 320 - 0.05 * (30 - 21)^2 = 315.95 mm^2.
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SA", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 5.0], [0, 6.0], [0, -6.0], [10, -5.0]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [10, -5.0], "through": [11, 0.0], "end": [10, 5.0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SA", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [21, 3, -5], "length": 21, "width": 2.5, "height": 10, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": [40, -90, -5], "length": 5, "width": 180, "height": 10, "operation": "join", "targets": ["B"]}));
+        run(&mut s, "surface.extend", json!({"body": "P", "edges": [[11, 0, 0]], "mode": "natural", "up_to": {"body": "B"}}));
+        let got = area(&s, "P");
+        assert!((got - 315.95).abs() < 1e-3, "arc-ended rib_x=21: got {got}, want 315.95");
+        assert!((bbox(&s, "P").max.x - 40.0).abs() < 1e-5);
+
+        // A short side block ending at x = 25 (before the sheet clears y = 3 at x = 30) cannot
+        // continue behind the block to x = 40: up_to_body falls back to the block's front plane
+        // at x = 18 (exact area 18 * (12 - 1.8) = 183.6 mm^2).
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SP", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -6.0], [10, -5.0], [10, 5.0], [0, 6.0]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "SP", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [18, 3, -5], "length": 7, "width": 2.5, "height": 10, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"corner": [40, -90, -5], "length": 5, "width": 180, "height": 10, "operation": "new", "body_name": "Wall"}));
+        run(&mut s, "solid.box", json!({"corner": [18, 3, -5], "length": 27, "width": 2.5, "height": 4, "operation": "new", "body_name": "Bar"}));
+        run(&mut s, "solid.combine", json!({"target": "B", "tools": ["Wall", "Bar"], "operation": "join"}));
+        run(&mut s, "surface.extend", json!({"body": "P", "edges": [[10, 0, 0]], "mode": "natural", "up_to": {"body": "B"}}));
+        let got = area(&s, "P");
+        assert!((got - 183.6).abs() < 1e-3, "short block must stop at x = 18, got {got}");
+        assert!((bbox(&s, "P").max.x - 18.0).abs() < 1e-5);
+    }
+
     /// Extend up to a whole body: the sheet 0…10 × 0…10 extended in x under two blocks made one
     /// body, whose near faces are at x = 15 (y up to 5) and x = 18 (y from 5): it stops on both,
     /// 5 · 15 + 5 · 18 = 165. A face of the same body alone takes its one plane: 150. Reopening
