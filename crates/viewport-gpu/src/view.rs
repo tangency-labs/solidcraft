@@ -1773,6 +1773,10 @@ pub struct Frame {
     pub slot: SceneSlot,
     pub sketch_key: u64,
     pub sketch_slot: SceneSlot,
+    /// The ground or sketch grid ([`GpuScene::under`] alone), a scene of its own: it follows the
+    /// view exactly, also while the sketch scene is kept.
+    pub grid_key: u64,
+    pub grid_slot: SceneSlot,
     /// The highlight scene and its key.
     pub hl_key: u64,
     pub hl_slot: SceneSlot,
@@ -4028,6 +4032,7 @@ struct Picture {
     moving: Batches,
     moving_on: bool,
     sketch: Batches,
+    grid: Batches,
     highlight: Batches,
     ground_ao_key: Option<(u64, u64, bool, u32, bool)>,
     /// The frame's own ground ([`Frame::ground`]) the receiver was last built for.
@@ -5748,6 +5753,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
     cb.product_lights.as_ref().map(|lights| lights.iter().take(21).map(|light| light.map(f32::to_bits)).collect::<Vec<_>>()).hash(&mut h);
     cb.key.hash(&mut h);
     cb.sketch_key.hash(&mut h);
+    cb.grid_key.hash(&mut h);
     cb.hl_key.hash(&mut h);
     cb.pv_key.hash(&mut h);
     cb.pv_hide.hash(&mut h);
@@ -6025,6 +6031,7 @@ impl Renderer {
             None => {}
         }
         uploads.push(res.pic.sketch.take(device, queue, &res.uniform, &res.uniform_bgl, cb.sketch_key, &cb.sketch_slot, None, oit));
+        uploads.push(res.pic.grid.take(device, queue, &res.uniform, &res.uniform_bgl, cb.grid_key, &cb.grid_slot, None, oit));
         // The highlight evaluates plans of its own where the model has none to draw again (in
         // Wireframe, a whole lit body's faces).
         let tess = res.tess.as_ref().map(|t| (t, &mut *encoder));
@@ -6348,6 +6355,10 @@ impl Renderer {
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         lines(pass, &res.overlay, &m.under);
         in_moving(pass, &|pass, mv| lines(pass, &res.overlay, &mv.under));
+        if !cb.product {
+            pass.set_bind_group(0, scene_bind(&res.pic.grid, &res.bind), &[]);
+            lines(pass, &res.overlay, &res.pic.grid.under);
+        }
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         lines(pass, &res.overlay, &sk.under);
         pass.set_bind_group(1, &res.access_bind, &[]);
@@ -8317,6 +8328,8 @@ mod tests {
             slot: slot(),
             sketch_key: 2,
             sketch_slot: slot(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 3,
             hl_slot: slot(),
             pv_key: 4,
@@ -8550,6 +8563,7 @@ mod tests {
             ("product", key(|f| f.product = true)),
             ("model", key(|f| f.key += 1)),
             ("sketch", key(|f| f.sketch_key += 1)),
+            ("grid", key(|f| f.grid_key += 1)),
             ("highlight", key(|f| f.hl_key += 1)),
             ("preview", key(|f| f.pv_key += 1)),
             ("preview hidden", key(|f| f.pv_hide = true)),
@@ -9094,6 +9108,59 @@ mod glass_tests {
             assert_eq!(over, Some(preview_alone), "the preview covers the pick it grows from ({at})");
             assert_ne!(covered[0], covered[1], "a body in front of both still shows the pick through it ({at})");
             assert_ne!(no_preview[0], no_preview[1], "with no preview the pick shows as before ({at})");
+        }
+    }
+
+    /// A selected profile's fill is drawn twice (#36849): most of it behind the bodies (`trans`) and a
+    /// quarter of it through them (`xray`). With nothing in front, the two make the whole colour; under a
+    /// body, only the quarter shows. Skipped without a GPU.
+    #[test]
+    fn a_fill_drawn_behind_and_through_is_faint_only_under_a_body() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], add: fn(&mut GpuScene, [f32; 3], PaletteIndex)| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for p in [at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0), at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)] {
+                add(sc, p, c);
+            }
+        };
+        // The eye looks down from +z: the face the profile lies on at z 0, and a body over it at z 10.
+        let model = |cover: bool| {
+            let mut sc = GpuScene::default();
+            for z in if cover { [0.0, 10.0].as_slice() } else { &[0.0] } {
+                square(&mut sc, *z, [128, 128, 128, 255], |sc, p, c| sc.tri(p, [0.0, 0.0, 1.0], c));
+            }
+            sc
+        };
+        // The whole fill drawn once, over everything.
+        let once = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [26, 84, 167, 255], |sc, p, c| sc.xray_tri(p, [0.0, 0.0, 1.0], c));
+            Some(sc)
+        };
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [26, 84, 167, 255], |sc, p, c| sc.trans_tri(p, [0.0, 0.0, 1.0], c));
+            square(&mut sc, 0.1, [26, 84, 167, 64], |sc, p, c| sc.xray_tri(p, [0.0, 0.0, 1.0], c));
+            Some(sc)
+        };
+        for oit in [false, true] {
+            let pixel = |cover: bool, highlight: Option<GpuScene>| {
+                let layers = [highlight, None];
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), layers, oit, 1, [0.0; 4])
+            };
+            let [Some(whole), Some(open), Some(covered), Some(body)] =
+                [pixel(false, once()), pixel(false, pick()), pixel(true, pick()), pixel(true, None)]
+            else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            assert!(whole[0].abs_diff(body[0]) > 40, "the fill and the body differ: {whole:?}, {body:?}");
+            for i in 0..3 {
+                let [whole, open, covered, body] = [whole, open, covered, body].map(|p| f64::from(p[i]));
+                assert!((open - whole).abs() <= 2.0, "whole in the open (oit {oit}, channel {i}): {open}, expected {whole}");
+                let quarter = body + (whole - body) * 64.0 / 255.0;
+                assert!((covered - quarter).abs() <= 2.0, "faint under a body (oit {oit}, channel {i}): {covered}, expected {quarter}");
+            }
         }
     }
 
@@ -9694,6 +9761,8 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 2,
             sketch_slot: Arc::new(Mutex::new(Some(sketch))),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: if highlight.is_some() { 3 } else { 0 },
             hl_slot: Arc::new(Mutex::new(highlight)),
             pv_key: if preview.is_some() { 4 } else { 0 },
@@ -9906,6 +9975,8 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 0,
             sketch_slot: none(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 0,
             hl_slot: none(),
             pv_key: 0,

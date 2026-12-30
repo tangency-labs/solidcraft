@@ -2,12 +2,13 @@
 //! The Sketch payload stays the shared type. Links, patterns and offsets await the
 //! receiver-aware store: refusing them here is explicit, never silent data loss.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
+use solidcraft_geom::paper::line::{LineChoice, Pen};
 use solidcraft_sketch::{ConstraintKind, CurveKind, MAX_CONSTRAINTS, MAX_COORD, MAX_CURVES, MAX_POINTS, MAX_SPLINE_POINTS, Sketch};
 
 use super::{Drawing, MAX_DRAWING_BYTES, check_name, require};
@@ -61,6 +62,44 @@ pub struct SheetSketch {
     /// sheet, read-only to the sketch commands, and replaced when a template is applied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub format: bool,
+    /// What its lines are drawn with (#25625): none, the drawing's `sketch` layer.
+    #[serde(default, skip_serializing_if = "SketchWeights::is_empty")]
+    pub weights: SketchWeights,
+}
+
+/// What a sketch's lines are drawn with: the whole sketch's choice, and each curve's own by its id,
+/// which wins. A curve neither names is on the `sketch` layer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SketchWeights {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<LineChoice>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub curves: BTreeMap<String, LineChoice>,
+}
+
+impl SketchWeights {
+    pub fn is_empty(&self) -> bool {
+        self.line.is_none() && self.curves.is_empty()
+    }
+
+    /// What curve `id` is drawn with.
+    pub fn of(&self, id: &str) -> LineChoice {
+        self.own(id).unwrap_or(LineChoice::Pen(Pen::Sketch))
+    }
+
+    /// What curve `id` was given to be drawn with, its own or the whole sketch's; none when it
+    /// follows the default (the `sketch` layer, a centerline the `centre` one).
+    pub fn own(&self, id: &str) -> Option<LineChoice> {
+        self.curves.get(id).copied().or(self.line)
+    }
+
+    /// Drops the choices of curves `sketch` no longer has: whether any was dropped.
+    pub fn prune(&mut self, sketch: &Sketch) -> bool {
+        let before = self.curves.len();
+        self.curves.retain(|id, _| sketch.curves.iter().any(|curve| &curve.id == id));
+        self.curves.len() != before
+    }
 }
 
 impl SheetSketch {
