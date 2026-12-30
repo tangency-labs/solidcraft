@@ -212,11 +212,12 @@ fn newton(s: &EvalSurface, dom: &Domain, p: Vec3, start: [f64; 2]) -> Option<([f
         }
         // Keep the isotropic step in native parameters. On a long knot
         // interval one column can be so slow that even the minimum damping
-        // overwhelms it. Cap its initial damping at its own squared speed,
-        // letting later changes of lambda scale both penalties together.
-        // A zero column needs a positive pivot to move away from a pole.
+        // overwhelms it. Cap its initial damping at its own squared speed only
+        // when the knot intervals themselves are skewed, letting later changes
+        // of lambda scale both penalties together. A zero column needs a
+        // positive pivot to move away from a pole.
         let damp = |x: f64| {
-            let weight = if x > 0.0 {
+            let weight = if skewed_spans && x > 0.0 {
                 scale.min(x / INITIAL_DAMPING)
             } else {
                 scale
