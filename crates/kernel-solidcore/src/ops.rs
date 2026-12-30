@@ -575,6 +575,14 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     } else {
         None
     };
+    // Work held to one kernel does not take the body over to solidcore by moving its record.
+    if held.is_none()
+        && body.own().is_none()
+        && let Some(h) = body.held_body()
+        && solidcraft_kernel_api::asked::held_to().is_some()
+    {
+        return Err(KernelError::Refused { op: "transform".into(), kernel: h.backend().0.into(), why: "does not take it".into() });
+    }
     let exact = match Rigid::of_matrix(&m) {
         _ if held.is_some() => None,
         // (a body with a blend by its definition is moved by the kernel, the definition with it)

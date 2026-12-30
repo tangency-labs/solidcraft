@@ -42,7 +42,7 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
 /// [`solidcraft_kernel_solidcore::closed_loft`], marking the Loft operation's family used.
 pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<(Body, bool)> {
     let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
+    crate::held_kernel::only_solidcore(&section_bodies(sections), OpKind::Loft.name())?;
     solidcraft_kernel_solidcore::closed_loft(sections, orders, crown, samples)
 }
 
@@ -187,14 +187,14 @@ pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Resu
 #[allow(clippy::too_many_arguments)]
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
+    crate::held_kernel::only_solidcore(&curve_bodies(u, v), OpKind::Loft.name())?;
     solidcraft_kernel_solidcore::boundary_surface(u, v)
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_surface_noted`], marking the Loft operation's family used.
 pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<crate::BoundaryNote>)> {
     let _ = which(OpKind::Loft);
-    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
+    crate::held_kernel::only_solidcore(&curve_bodies(u, v), OpKind::Loft.name())?;
     solidcraft_kernel_solidcore::boundary_surface_noted(u, v)
 }
 
@@ -370,6 +370,7 @@ pub fn untrim(
         }
     }
     let _ = which(OpKind::Split);
+    crate::held_kernel::only_solidcore(&[body], OpKind::Split.name())?;
     crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::untrim(body, face, holes, outer, in_place))
 }
 
@@ -389,10 +390,33 @@ pub fn faceted_boolean(a: &Body, b: &Mesh, op: BoolOp, tol: f64) -> Result<Optio
     solidcraft_kernel_solidcore::faceted_boolean(a, b, op, tol)
 }
 
+/// The bodies whose edges the sections of a closed loft are.
+fn section_bodies<'a>(sections: &[ClosedLoftSection<'a, Body>]) -> Vec<&'a Body> {
+    sections
+        .iter()
+        .filter_map(|section| match section {
+            ClosedLoftSection::Edges { body, .. } => Some(*body),
+            ClosedLoftSection::Curves { .. } => None,
+        })
+        .collect()
+}
+
+/// The bodies whose edges the curves of a boundary surface are.
+fn curve_bodies<'a>(u: &[BoundaryCurve<'a>], v: &[BoundaryCurve<'a>]) -> Vec<&'a Body> {
+    u.iter()
+        .chain(v)
+        .filter_map(|curve| match &curve.source {
+            solidcraft_kernel_api::op_values::CurveSource::Edges { body, .. } => Some(*body),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `body`, which another kernel holds, met with `tool`, a box or a region of planes solidcore just
 /// made for the cut. The tool crosses to the kernel of `body` by design: its flat faces cross
-/// exactly, and it is dropped after the cut.
+/// exactly, and it is dropped after the cut. `body` itself does not cross.
 fn cut_by_own(body: &Body, tool: &Body) -> Result<Option<Body>> {
+    crate::held_kernel::one_kernel(&[body], OpKind::Boolean.name())?;
     crate::held_kernel::crossing(|| crate::boolean(body, tool, BoolOp::Intersect))
 }
 

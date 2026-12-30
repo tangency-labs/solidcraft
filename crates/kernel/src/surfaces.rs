@@ -55,5 +55,6 @@ pub fn emboss_slab_under(
     hi: f64,
 ) -> Result<std::result::Result<Body, NoCroppedSlab>> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    crate::held_kernel::only_solidcore(&[body], solidcraft_kernel_api::OpKind::OffsetFaces.name())?;
     solidcraft_kernel_solidcore::surfaces::emboss_slab_under(body, face, at, plane, regions, lo, hi)
 }

@@ -611,6 +611,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
 /// The kernel's refusal (a gap the neighbours cannot close, a check of the heal that fails or
 /// cannot run).
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     solidcraft_kernel_solidcore::delete_faces(body, faces)
 }
@@ -621,6 +622,7 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 /// # Errors
 /// The plain pick's refusal, where no grown pick heals either.
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<solidcraft_kernel_solidcore::Grown> {
+    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     solidcraft_kernel_solidcore::delete_faces_grown(body, faces)
 }
@@ -674,6 +676,7 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
 /// # Errors
 /// A face number past the body's faces; the kernel's refusal (neighbours that cannot follow).
 pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::OffsetFaces.name())?;
     match which(OpKind::OffsetFaces) {
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::OffsetFaces.name(), || solidcraft_kernel_solidcore::offset_faces_numbered(b, faces, distance))
@@ -735,6 +738,7 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
 /// # Errors
 /// A face number past the body's faces; the kernel's refusal (a face it cannot tilt).
 pub fn draft_faces(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Draft.name())?;
     match which(OpKind::Draft) {
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::Draft.name(), || solidcraft_kernel_solidcore::draft_faces(b, faces, neutral, pull, angle))
@@ -1250,6 +1254,7 @@ fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (a motion it cannot follow).
 pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Sweep.name())?;
     match which(OpKind::Sweep) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume(b, motion)),
     }
@@ -1261,6 +1266,7 @@ pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion
 /// # Errors
 /// The kernel's refusal (a motion it cannot follow, parts that do not join directly).
 pub fn swept_volume_direct(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Sweep.name())?;
     match which(OpKind::Sweep) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_direct(b, motion)),
     }
@@ -1272,6 +1278,7 @@ pub fn swept_volume_direct(b: &Body, motion: &solidcraft_kernel_api::sweep::Soli
 /// # Errors
 /// The kernel's refusal (a motion it cannot follow).
 pub fn swept_parts(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Vec<Body>> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Sweep.name())?;
     match which(OpKind::Sweep) {
         Which::Solidcore => Solidcore.swept_parts(b, motion),
     }
@@ -1283,6 +1290,7 @@ pub fn swept_parts(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion)
 /// # Errors
 /// The kernel's refusal (a body or a path it cannot sweep, a path that comes back on itself).
 pub fn swept_volume_along(b: &Body, path: &[PathSeg]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::Sweep.name())?;
     match which(OpKind::Sweep) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_along(b, path)),
     }
@@ -1584,6 +1592,45 @@ mod tests {
             does_not_take(fillet(&boxed, &[v(5.0, 0.0, 0.0)], 2.0).unwrap_err());
         });
         assert!(WorkKernel::solidcore().run(tetra).is_ok() && tetra().is_ok());
+    }
+
+    /// Bodies an operation finds inside its arguments, and bodies cut at a plane, are held to the
+    /// rule too: solidcore's are taken in the probe's work, the probe's are refused in
+    /// solidcore's. A mirrored body does not change hands without a word.
+    #[test]
+    fn bodies_inside_the_arguments_are_held_to_the_rule_too() {
+        use crate::held_kernel::WorkKernel;
+        use crate::{BoundaryCurve, ClosedLoftSection};
+        use solidcraft_kernel_api::op_values::CurveSource;
+        use solidcraft_kernel_probe::ProbeKernel;
+        let v = Vec3::new;
+        let probe = WorkKernel::only(std::sync::Arc::new(ProbeKernel));
+        let make = || box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap();
+        let (own, probes) = (make(), probe.run(make));
+        let refused = |e: &crate::KernelError| matches!(e, crate::KernelError::Refused { .. });
+        let side = |body, y: f64| BoundaryCurve {
+            label: String::new(),
+            source: CurveSource::Edges { body, at: vec![v(5.0, y, 10.0)] },
+            continuity: solidcraft_kernel_api::Continuity::G0,
+            strength: 1.0,
+        };
+        let surface = |body| crate::boundary_surface(&[side(body, 0.0), side(body, 10.0)], &[]);
+        let edge = [v(5.0, 0.0, 10.0)];
+        let loft =
+            |body| crate::closed_loft(&[ClosedLoftSection::Edges { body, edges: &edge }], [solidcraft_kernel_api::Continuity::G0; 2], [1.0; 2], 8);
+        let middle = Plane { origin: v(0.0, 0.0, 5.0), ..Plane::XY };
+        let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        probe.run(|| {
+            assert!((crate::measure::measure_mass(&surface(&own).unwrap()).unwrap().area - 100.0).abs() < 1e-6);
+            assert!(!loft(&own).is_err_and(|e| refused(&e)), "solidcore says itself what it thinks of one section");
+            assert!(refused(&surface(&probes).unwrap_err()) && refused(&loft(&probes).unwrap_err()));
+            assert!(refused(&crate::transform_matrix(&probes, mirror).unwrap_err()));
+        });
+        WorkKernel::solidcore().run(|| {
+            assert!(refused(&surface(&probes).unwrap_err()) && refused(&loft(&probes).unwrap_err()));
+            assert!(refused(&crate::half_space_part(&probes, &middle, true).unwrap_err()));
+            assert!(refused(&delete_faces(&probes, &[0]).unwrap_err()));
+        });
     }
 
     /// Where bodies cross by design the work's kernel takes the other's in: named by the caller,
