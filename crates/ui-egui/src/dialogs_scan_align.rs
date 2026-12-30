@@ -1038,7 +1038,7 @@ end_header
         }
         let dir = unique_tmp_dir("fit");
         std::fs::write(dir.join("part.stl"), stl + "endsolid part\n").unwrap();
-        let (sin, cos) = 1.2_f64.to_radians().sin_cos();
+        let (sin, cos) = cad_geom::det::sin_cos(1.2_f64.to_radians());
         let rows: String = home.iter().map(|p| format!("{} {} {}\n", p.x * cos - p.y * sin + 1.1, p.x * sin + p.y * cos - 0.6, p.z + 0.8)).collect();
         let head = "property float x\nproperty float y\nproperty float z\nend_header\n";
         std::fs::write(dir.join("scan.ply"), format!("ply\nformat ascii 1.0\nelement vertex {}\n{head}{rows}", home.len())).unwrap();
