@@ -1,6 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Replace model</title>
-  <path d="M11 14L24 14Q27 14 27 17L27 30Q27 33 24 33L11 33Q8 33 8 30L8 17Q8 14 11 14Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M40 32L53 32Q56 32 56 35L56 48Q56 51 53 51L40 51Q37 51 37 48L37 35Q37 32 40 32Z" fill="#b9ddf8" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M22 45L13 45L13 38M37 20L50 20L50 27M44 22L50 28L56 22" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M9.5 7L28.5 7A2.5 2.5 0 0 1 31 9.5L31 28.5A2.5 2.5 0 0 1 28.5 31L9.5 31A2.5 2.5 0 0 1 7 28.5L7 9.5A2.5 2.5 0 0 1 9.5 7Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M35.5 33L54.5 33A2.5 2.5 0 0 1 57 35.5L57 54.5A2.5 2.5 0 0 1 54.5 57L35.5 57A2.5 2.5 0 0 1 33 54.5L33 35.5A2.5 2.5 0 0 1 35.5 33Z" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M39 14L42 14A7 7 0 0 1 49 21" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M49 30L42.5 19L55.5 19Z" fill="#236ead"/>
+  <path d="M25 50L22 50A7 7 0 0 1 15 43" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M15 34L21.5 45L8.5 45Z" fill="#236ead"/>
 </svg>

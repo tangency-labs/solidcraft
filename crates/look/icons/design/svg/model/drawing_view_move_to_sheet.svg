@@ -1,6 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Move view to sheet</title>
-  <path d="M10 12L26 12Q29 12 29 15L29 49Q29 52 26 52L10 52Q7 52 7 49L7 15Q7 12 10 12Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M38 12L54 12Q57 12 57 15L57 49Q57 52 54 52L38 52Q35 52 35 49L35 15Q35 12 38 12Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M16 32L47 32M40 25L47 32L40 39" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.5 10L26.5 10A2.5 2.5 0 0 1 29 12.5L29 51.5A2.5 2.5 0 0 1 26.5 54L8.5 54A2.5 2.5 0 0 1 6 51.5L6 12.5A2.5 2.5 0 0 1 8.5 10Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M37.5 10L55.5 10A2.5 2.5 0 0 1 58 12.5L58 51.5A2.5 2.5 0 0 1 55.5 54L37.5 54A2.5 2.5 0 0 1 35 51.5L35 12.5A2.5 2.5 0 0 1 37.5 10Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13 32L40 32" fill="none" stroke="#ffffff" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M13 32L41 32" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M52 32L39 39.5L39 24.5Z" fill="#236ead"/>
 </svg>

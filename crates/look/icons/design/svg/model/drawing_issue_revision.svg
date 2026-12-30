@@ -1,6 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Issue revision</title>
-  <path d="M11 10L40 10Q43 10 43 13L43 51Q43 54 40 54L11 54Q8 54 8 51L8 13Q8 10 11 10Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M16 22L34 22M16 32L32 32" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M29 43L55 43M47 35L55 43L47 51" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M9.5 8L40.5 8A2.5 2.5 0 0 1 43 10.5L43 53.5A2.5 2.5 0 0 1 40.5 56L9.5 56A2.5 2.5 0 0 1 7 53.5L7 10.5A2.5 2.5 0 0 1 9.5 8Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M15 18L30 18" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M23 25L33 41L13 41Z" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27 47L50 47" fill="none" stroke="#ffffff" stroke-width="7.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M27 47L49 47" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M59 47L47 53.5L47 40.5Z" fill="#236ead"/>
 </svg>

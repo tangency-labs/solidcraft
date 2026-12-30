@@ -1,5 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Tidy dimensions</title>
-  <path d="M12 15L12 49M52 15L52 49" fill="none" stroke="currentColor" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M12 22L52 22M12 32L52 32M12 42L52 42M17 18L12 22L17 26M47 38L52 42L47 46" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8 7L8 45M22 24L22 45M42 24L42 45M56 7L56 45" fill="none" stroke="#6f879c" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8.5 42L55.5 42A0.5 0.5 0 0 1 56 42.5L56 56.5A0.5 0.5 0 0 1 55.5 57L8.5 57A0.5 0.5 0 0 1 8 56.5L8 42.5A0.5 0.5 0 0 1 8.5 42Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M18 13L46 13" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M9 13L20 7L20 19Z" fill="#236ead"/>
+  <path d="M55 13L44 19L44 7Z" fill="#236ead"/>
+  <path d="M29.5 30L34.5 30" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M23 30L31.5 24L31.5 36Z" fill="#236ead"/>
+  <path d="M41 30L32.5 36L32.5 24Z" fill="#236ead"/>
 </svg>
