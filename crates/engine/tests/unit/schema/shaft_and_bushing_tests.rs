@@ -1,6 +1,9 @@
 use solidcraft_derive::json;
 
-use super::{ForceQuantity, MomentQuantity, ShaftAndBushingCheck, ShaftAndBushingParams, SlidingQuantity, StressQuantity, TurningQuantity};
+use super::{
+    ExpansionQuantity, ForceQuantity, MomentQuantity, ShaftAndBushingCheck, ShaftAndBushingParams, SlidingQuantity, StressQuantity, TiltQuantity,
+    TurningQuantity, ViscosityQuantity, WarmingQuantity,
+};
 use crate::schema::tests::{assert_keys, conforms, session_at};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
@@ -8,7 +11,7 @@ const CMD: &str = "inspect.shaft_and_bushing";
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ShaftAndBushingParams>(), &["bushing", "previous", "shaft"]);
+    assert_keys(input_schema_for::<ShaftAndBushingParams>(), &["bearings", "bushing", "previous", "shaft"]);
 }
 
 #[test]
@@ -26,11 +29,30 @@ fn full_and_empty_replies_match_the_schema() {
         "bushing": {"force": 700, "diameter": pick, "length": pick, "speed": "25 rev/s", "revolutions": 1e6, "allowable_pressure": 10, "allowable_speed": 2},
         "previous": "none"
     });
-    for p in [full, json!({"shaft": {}}), json!({"bushing": {}})] {
+    let more = json!({
+        "shaft": {"sections": [{"length": 100, "diameter": pick}, {"length": 110, "diameter": 30, "bore": 5}], "sections_from": -5, "supports": [0, 200],
+            "load": [{"at": 60, "force": "1 kN"}, {"at": 205, "axial": -300, "moment": "5 N·m"}], "axial_support": "second", "torque": 0,
+            "elastic_modulus": "210 GPa", "allowable_deflection": "1 mm", "allowable_tilt": "2 mrad"},
+        "bushing": {"force": 20, "diameter": 20, "length": 10, "speed": 3000,
+            "clearance": {"bore": 20.1, "shaft": pick, "bushing_expansion": "18 ppm/K", "shaft_expansion": 12e-6, "bushing_rise": 10, "shaft_rise": "10 °C",
+                "required": 0.01},
+            "film": {"viscosity": "50 mPa·s", "required": "5 µm"}},
+        "bearings": [
+            {"support": "first", "kind": "ball", "rating": "14 kN", "speed": 1500, "reliability_factor": 1, "condition_factor": 1.1, "required_hours": 1000},
+            {"support": "second", "kind": "roller", "x": 0.5, "y": 2, "rating": "14 kN"},
+            {"equivalent_load": 500}
+        ]
+    });
+    for p in [full, more, json!({"shaft": {}}), json!({"bushing": {}}), json!({"bearings": [{}]})] {
         let r = s.execute(CMD, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     }
-    for bad in [json!({"shaft": {}, "shafts": {}}), json!({"shaft": {"diametre": 5}}), json!({"bushing": {"load": 5}})] {
+    for bad in [
+        json!({"shaft": {}, "shafts": {}}),
+        json!({"shaft": {"diametre": 5}}),
+        json!({"bushing": {"load": 5}}),
+        json!({"shaft": {"load": [{"at": 0, "froce": 5}]}}),
+    ] {
         assert!(s.execute(CMD, &bad).is_err(), "{bad}");
     }
 }
@@ -55,6 +77,10 @@ fn typed_quantities_are_read_in_their_units() {
         "1 ksi" => pound * 1000.0 / 645.16);
     reads!(TurningQuantity, "1500 rpm" => 1500.0, "1500 rev/min" => 1500.0, "25 rev/s" => 1500.0, "1 rad/s" => 30.0 / std::f64::consts::PI);
     reads!(SlidingQuantity, "2 m/s" => 2.0, "2000 mm/s" => 2.0, "120 m/min" => 2.0, "1000 ft/min" => 5.08);
+    reads!(TiltQuantity, "2" => 2.0, "2 mrad" => 2.0, "0.002 rad" => 2.0, "0.18 deg" => std::f64::consts::PI, "0.18°" => std::f64::consts::PI);
+    reads!(ExpansionQuantity, "12e-6" => 12e-6, "12e-6 1/K" => 12e-6, "12 ppm/K" => 12e-6, "12 µm/m/K" => 12e-6, "10 ppm/°F" => 18e-6);
+    reads!(WarmingQuantity, "-40" => -40.0, "40 K" => 40.0, "40 °C" => 40.0, "90 °F" => 50.0);
+    reads!(ViscosityQuantity, "50" => 50.0, "50 mPa·s" => 50.0, "50 cP" => 50.0, "0.05 Pa·s" => 50.0);
     let plain: ForceQuantity = serde_json::from_value(json!(-12)).unwrap();
     assert_eq!((plain.0.value, plain.0.given), (-12.0, None));
     for wrong in

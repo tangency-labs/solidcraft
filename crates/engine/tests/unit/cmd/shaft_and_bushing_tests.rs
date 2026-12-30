@@ -20,6 +20,10 @@ fn bushing(s: &mut Session, p: Value) -> Value {
     run(s, CMD, json!({"bushing": p}))
 }
 
+fn bearing(s: &mut Session, p: Value) -> Value {
+    run(s, CMD, json!({"bearings": [p]}))
+}
+
 fn refusal(s: &mut Session, p: Value) -> String {
     s.execute(CMD, &p).map_or_else(|e| e.to_string(), |r| panic!("accepted {p}: {r}"))
 }
@@ -390,10 +394,463 @@ fn hostile_values_are_refused_and_the_design_stays_as_it_is() {
         json!({"bushing": {"length": 1e300}}),
         json!({"bushing": {"force": 1e12, "diameter": 1e-300, "length": 1e-300}}),
         json!({"shaft": {}, "previous": "x".repeat(300)}),
+        json!({"shaft": {"load": []}}),
+        json!({"shaft": {"load": [{"at": 0}]}}),
+        json!({"shaft": {"load": {"at": 0, "moment": "5 N"}}}),
+        json!({"shaft": {"load": vec![json!({"at": 0, "force": 1}); 101]}}),
+        json!({"shaft": {"supports": [0, 200], "load": [{"at": 1, "force": 1e12}, {"at": 1e300, "force": 1}]}}),
+        json!({"shaft": {"sections": []}}),
+        json!({"shaft": {"sections": [{"length": 10}]}}),
+        json!({"shaft": {"sections": [{"length": 0, "diameter": 20}]}}),
+        json!({"shaft": {"sections": [{"length": 10, "diameter": 20, "bore": 20}]}}),
+        json!({"shaft": {"sections": vec![json!({"length": 1, "diameter": 20}); 101]}}),
+        json!({"shaft": {"axial_support": "third"}}),
+        json!({"shaft": {"elastic_modulus": 0}}),
+        json!({"shaft": {"allowable_deflection": 0}}),
+        json!({"shaft": {"allowable_tilt": "5 mm"}}),
+        json!({"bushing": {"clearance": {"bore": 0}}}),
+        json!({"bushing": {"clearance": {"shaft_expansion": 12}}}),
+        json!({"bushing": {"clearance": {"bushing_rise": "20 MPa"}}}),
+        json!({"bushing": {"clearance": {"bore": 20, "shaft": 20, "bushing_expansion": 1e-2, "bushing_rise": -1000, "shaft_rise": 0}}}),
+        json!({"bushing": {"film": {"viscosity": 0}}}),
+        json!({"bearings": []}),
+        json!({"bearings": vec![json!({}); 17]}),
+        json!({"bearings": [{"kind": "magnetic"}]}),
+        json!({"bearings": [{"rating": 0}]}),
+        json!({"bearings": [{"x": -1}]}),
+        json!({"bearings": [{"reliability_factor": 1.5}]}),
+        json!({"bearings": [{"condition_factor": 0}]}),
+        json!({"bearings": [{"required_hours": -5}]}),
+        json!({"bearings": [{"kind": "ball", "rating": 1e12, "equivalent_load": 1e-300}]}),
     ] {
         refusal(&mut s, bad);
     }
     let r = shaft(&mut s, json!({"diameter": 20, "bore": 0, "supports": [-9e8, 9e8], "load": {"at": 0, "force": "1e6 kN"}, "torque": 0}));
     assert!(r["shaft"]["equivalent_stress_mpa"].as_f64().unwrap().is_finite());
     assert_eq!(s.doc_revision(), revision);
+}
+
+/// By hand, supports 200 mm apart with 600 N at 50 mm and 1000 N at 150 mm: moments about the first
+/// give (600·50 + 1000·150)/200 = 900 N on the second, so 700 N on the first, and 900 N · 50 mm =
+/// 45 N·m at 150 mm. A moment of 40 N·m alone pushes both with 40 000/200 = 200 N, one each way.
+#[test]
+fn several_loads_and_a_moment_add_up() {
+    let mut s = crate::session();
+    let r = shaft(&mut s, json!({"supports": [0, 200], "load": [{"at": 50, "force": 600}, {"at": "15 cm", "force": "1 kN"}]}));
+    assert_eq!(r["shaft"]["reactions"], json!([{"at_mm": 0.0, "force_n": 700.0}, {"at_mm": 200.0, "force_n": 900.0}]));
+    assert_eq!((&r["shaft"]["max_bending_moment_nm"], &r["shaft"]["max_bending_at_mm"]), (&json!(45.0), &json!(150.0)));
+    assert_eq!((&input(&r, "shaft.load[1].force")["value"], &input(&r, "shaft.load[1].at")["value"]), (&json!(1000.0), &json!(150.0)));
+    let r = shaft(&mut s, json!({"supports": [0, 200], "load": {"at": 50, "moment": "40000 N mm"}}));
+    assert_eq!(r["shaft"]["reactions"], json!([{"at_mm": 0.0, "force_n": -200.0}, {"at_mm": 200.0, "force_n": 200.0}]));
+    assert_eq!((&r["shaft"]["max_bending_moment_nm"], &r["shaft"]["max_bending_at_mm"]), (&json!(30.0), &json!(50.0)));
+}
+
+/// By hand: a 20 mm shaft has 100π mm², so 10 kN along it are 100/π MPa beside the 200/π MPa of
+/// 1000 N in the middle, 300/π together. The support that holds it takes all of it.
+#[test]
+fn a_force_along_the_shaft_needs_a_support_that_holds_it() {
+    let mut s = crate::session();
+    let mut p = json!({"diameter": 20, "supports": [0, 200], "load": {"at": 100, "force": 1000, "axial": "10 kN"}, "torque": 0});
+    let r = shaft(&mut s, p.clone());
+    assert!(why(&r, "not_calculated", "shaft.axial_stress_mpa").contains("`axial_support`"));
+    assert_eq!(why(&r, "not_calculated", "shaft.equivalent_stress_mpa"), "not given: the axial stress");
+    close(&r["shaft"]["bending_stress_mpa"], 200.0 / PI);
+    let mut bases = vec![r["basis"].clone()];
+    for (support, axial, on) in [("first", 1e4, [-1e4, 0.0]), ("second", -1e4, [0.0, 1e4]), ("first", -1e4, [1e4, 0.0])] {
+        p["axial_support"] = json!(support);
+        p["load"]["axial"] = json!(axial);
+        let r = shaft(&mut s, p.clone());
+        close(&r["shaft"]["axial_stress_mpa"], 100.0 / PI);
+        close(&r["shaft"]["equivalent_stress_mpa"], 300.0 / PI);
+        assert_eq!(r["shaft"]["critical_at_mm"], 100.0);
+        for (reaction, held) in r["shaft"]["reactions"].as_array().unwrap().iter().zip(on) {
+            assert_eq!((&reaction["force_n"], &reaction["axial_n"]), (&json!(500.0), &json!(held)));
+        }
+        // Pushed towards the support that holds it, it can buckle; pulled away from it, it can't.
+        let pushed = r["not_checked"].as_array().unwrap().iter().any(|row| row["what"] == "buckling");
+        assert_eq!(pushed, (support == "first") == (axial < 0.0), "{support} {axial}");
+        bases.push(r["basis"].clone());
+    }
+    bases.sort_by_key(Value::to_string);
+    bases.dedup();
+    assert_eq!(bases.len(), 4, "each choice of the support is another basis");
+}
+
+/// By hand, 1000 N in the middle of 200 mm of 20 mm steel (E 210 GPa, I = 2500π mm⁴): the middle
+/// goes `F·l³/(48·E·I)` = 0.10105 mm out, and the ends lean `F·l²/(16·E·I)` = 1.5157 mrad.
+#[test]
+fn a_shaft_bends_out_and_leans_in_its_supports() {
+    let mut s = crate::session();
+    let mut p = json!({"diameter": 20, "supports": [0, 200], "load": {"at": 100, "force": 1000}});
+    let r = shaft(&mut s, p.clone());
+    assert_eq!(why(&r, "not_calculated", "shaft.max_deflection_mm"), "not given: `elastic_modulus`");
+    assert!(!why(&r, "not_checked", "deflection").is_empty());
+    p["elastic_modulus"] = json!("210 GPa");
+    p["allowable_deflection"] = json!("0.1 mm");
+    p["allowable_tilt"] = json!("0.1 deg");
+    let r = shaft(&mut s, p.clone());
+    let stiff = 210_000.0 * 2500.0 * PI;
+    let (out, lean) = (1000.0 * 8e6 / (48.0 * stiff), 1000.0 * 1000.0 * 40_000.0 / (16.0 * stiff));
+    assert!((out - 0.101_05).abs() < 1e-5 && (lean - 1.5157).abs() < 1e-4, "{out} {lean}");
+    close(&r["shaft"]["max_deflection_mm"], out);
+    assert_eq!((&r["shaft"]["max_deflection_at_mm"], &r["shaft"]["deflections"][0]["at_mm"]), (&json!(100.0), &json!(100.0)));
+    close(&r["shaft"]["deflections"][0]["deflection_mm"], out);
+    close(&r["shaft"]["reactions"][0]["tilt_mrad"], lean);
+    close(&r["shaft"]["reactions"][1]["tilt_mrad"], -lean);
+    close(&r["shaft"]["max_tilt_mrad"], lean);
+    assert_eq!(check(&r, "shaft.max_deflection_mm")["status"], "over_allowable");
+    let tilt = check(&r, "shaft.max_tilt_mrad");
+    assert_eq!(tilt["status"], "within_allowable");
+    close(&tilt["allowable"], 0.1 * PI / 0.18);
+    assert!(r["not_checked"].as_array().unwrap().iter().all(|row| row["what"] != "deflection"), "it is looked at now");
+    // Turned round, it bends the other way and is held to the same value.
+    p["load"]["force"] = json!(-1000);
+    let r = shaft(&mut s, p);
+    close(&r["shaft"]["max_deflection_mm"], -out);
+    assert_eq!(check(&r, "shaft.max_deflection_mm")["status"], "over_allowable");
+}
+
+/// By hand: 20 mm up to a shoulder 40 mm from the first support, 40 mm from there on, 1000 N in the
+/// middle. 500 N · 40 mm on 250π mm³ are 80/π MPa at the shoulder, 50 N·m on 2000π mm³ only 25/π
+/// in the middle.
+#[test]
+fn a_stepped_shaft_is_worst_where_it_is_thin() {
+    let mut s = crate::session();
+    let sections = json!([{"length": 50, "diameter": 20}, {"length": "17 cm", "diameter": 40}]);
+    let p = json!({"sections": sections, "sections_from": -10, "supports": [0, 200], "load": {"at": 100, "force": 1000}, "torque": 0});
+    let r = shaft(&mut s, p.clone());
+    assert_eq!((&r["shaft"]["max_bending_moment_nm"], &r["shaft"]["second_moment_mm4"]), (&json!(50.0), &Value::Null));
+    close(&r["shaft"]["bending_stress_mpa"], 80.0 / PI);
+    close(&r["shaft"]["equivalent_stress_mpa"], 80.0 / PI);
+    assert_eq!(r["shaft"]["critical_at_mm"], 40.0);
+    let mut says = |change: &dyn Fn(&mut Value), part: &str| {
+        let mut p = p.clone();
+        change(&mut p);
+        let e = refusal(&mut s, json!({"shaft": p}));
+        assert!(e.contains(part), "{e}");
+    };
+    says(&|p| p["supports"][1] = json!(211), "`shaft.supports[1]`: 211 mm is beyond the sections, which go from -10 to 210 mm");
+    says(&|p| p["load"]["at"] = json!(-20), "`shaft.load.at`: -20 mm is beyond the sections");
+    says(&|p| p["diameter"] = json!(20), "`shaft.sections` with one of each per section");
+    says(&|p| p["sections"][1]["bore"] = json!(40), "`shaft.sections[1].bore`: 40 mm is not smaller");
+    let alone = refusal(&mut s, json!({"shaft": {"sections_from": 5}}));
+    assert!(alone.contains("goes with `shaft.sections`"), "{alone}");
+}
+
+/// A shaft of 20 mm with its middle half 30 mm thick, by the work a unit load does:
+/// `F/(6E)·(50³/I₁ + (100³ − 50³)/I₂)` out in the middle, with I₁ = 2500π and I₂ = 12656.25π mm⁴.
+#[test]
+fn a_stepped_shaft_measured_on_the_model_bends_by_each_section() {
+    let mut s = crate::session();
+    for (name, from, length, radius) in [("End", 0, 50, 10), ("Middle", 50, 100, 15)] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, from], "axis": [0, 0, 1], "radius": radius, "height": length, "operation": "new", "body_name": name}),
+        );
+    }
+    let mut section = |body: &str| {
+        let pick = json!({"body": body, "face": round(&mut s, body).0});
+        json!({"length": pick, "diameter": pick})
+    };
+    let sections = json!([section("End"), section("Middle"), section("End")]);
+    let r = shaft(&mut s, json!({"sections": sections, "supports": [0, 200], "load": {"at": 100, "force": 1000}, "elastic_modulus": 210_000}));
+    let out = 1000.0 / (6.0 * 210_000.0) * (125_000.0 / (2500.0 * PI) + 875_000.0 / (12_656.25 * PI));
+    close(&r["shaft"]["max_deflection_mm"], out);
+    assert_eq!((&input(&r, "shaft.sections[1].length")["source"], &r["warnings"]), (&json!("measured"), &Value::Null));
+}
+
+/// By hand: 50 K more make 20 mm of steel (12e-6 1/K) 0.012 mm larger and a 20.05 mm bronze bore
+/// (18e-6 1/K) 0.018 045 mm: 0.05 mm of clearance become 0.056 045. With the shaft alone 250 K
+/// warmer, its 0.06 mm use up more than there is.
+#[test]
+fn a_warm_bushing_and_shaft_leave_another_clearance() {
+    let mut s = crate::session();
+    let clearance = json!({
+        "bore": 20.05, "shaft": 20, "bushing_expansion": "18 ppm/K", "shaft_expansion": 12e-6, "bushing_rise": "90 °F", "shaft_rise": 50, "required": 0.05
+    });
+    let r = bushing(&mut s, json!({"clearance": clearance}));
+    close(&r["bushing"]["clearance_mm"], 0.05);
+    close(&r["bushing"]["running_clearance_mm"], 0.056_045);
+    let running = check(&r, "bushing.running_clearance_mm");
+    assert_eq!((&running["status"], &running["required"], &running["allowable"]), (&json!("within_allowable"), &json!(0.05), &Value::Null));
+    // A part that gets no warmer needs no coefficient.
+    let clearance = json!({"bore": 20.05, "shaft": 20, "shaft_expansion": 12e-6, "bushing_rise": 0, "shaft_rise": 250, "required": 0.01});
+    let r = bushing(&mut s, json!({"clearance": clearance}));
+    close(&r["bushing"]["running_clearance_mm"], -0.01);
+    assert_eq!((&r["status"], &check(&r, "bushing.running_clearance_mm")["status"]), (&json!("under_required"), &json!("under_required")));
+    assert!(r["warnings"][0].as_str().unwrap().contains("binds"));
+    // Whether it gets warmer is asked, not taken for no.
+    let r = bushing(&mut s, json!({"clearance": {"bore": 20.05, "shaft": 20, "shaft_rise": 0}}));
+    close(&r["bushing"]["clearance_mm"], 0.05);
+    let says = "not given: `clearance.bushing_expansion`, `clearance.bushing_rise` (0 when it gets no warmer)";
+    assert_eq!(why(&r, "not_calculated", "bushing.running_clearance_mm"), says);
+}
+
+/// By hand from the solution for a short bushing: 10 mm long on 20 mm, 0.1 mm of clearance, 50 mPa·s
+/// and 3000 rpm (π m/s = 1000π mm/s) with the shaft halfway to the wall carry
+/// `μ·U·l³/(4c²) · e/(1 − e²)² · √(16e² + π²(1 − e²))` with c 0.05 mm, and leave 0.05 · (1 − 0.5) mm of
+/// film, less the sixth it may be too thick by.
+#[test]
+fn a_short_bushings_film_and_where_none_is_named() {
+    let mut s = crate::session();
+    let load = 50e-9 * 1000.0 * PI * 1000.0 / 0.01 * (0.5 / 0.5625) * (4.0 + PI * PI * 0.75).sqrt();
+    assert!((load - 47.15).abs() < 0.01, "{load}");
+    let clearance = json!({"bore": 20.1, "shaft": 20, "bushing_rise": 0, "shaft_rise": 0});
+    let film = json!({"viscosity": "0.05 Pa·s", "required": 0.02});
+    let base = json!({"force": load, "diameter": 20, "length": 10, "speed": -3000, "clearance": clearance, "film": film});
+    let r = bushing(&mut s, base.clone());
+    close(&r["bushing"]["off_centre"], 0.5);
+    close(&r["bushing"]["least_film_mm"], 0.025 / 1.2);
+    assert_eq!(check(&r, "bushing.least_film_mm")["status"], "within_allowable");
+    let assumed = r["assumptions"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().contains("no longer than half its diameter"));
+    assert!(assumed, "{}", r["assumptions"]);
+    for (field, value, part) in [
+        ("length", json!(10.1), "no longer than 0.5 of its diameter"),
+        ("force", json!(1000), "more than 0.7 of the way to the wall"),
+        ("speed", json!(0), "standstill"),
+        ("clearance", json!({"bore": 20, "shaft": 20, "bushing_rise": 0, "shaft_rise": 0}), "no clearance is left"),
+        ("clearance", Value::Null, "the running clearance (`clearance`)"),
+        ("film", json!({}), "`film.viscosity`"),
+    ] {
+        let mut p = base.clone();
+        p[field] = value;
+        let r = bushing(&mut s, p);
+        assert_eq!((&r["bushing"]["least_film_mm"], &r["bushing"]["off_centre"]), (&Value::Null, &Value::Null), "{field}");
+        assert!(why(&r, "not_calculated", "bushing.least_film_mm").contains(part), "{field}: {}", r["not_calculated"]);
+    }
+}
+
+/// By hand: a rating of 10 kN over 1 kN is 10, so balls last 10³ = 1000 million turns, at 1000 rpm
+/// 1e9/60 000 = 16 666.7 h. Rollers at eight times their load last 8^(10/3) = 2^10 million.
+#[test]
+fn a_bearings_basic_and_adjusted_life() {
+    let mut s = crate::session();
+    let mut p = json!({"kind": "ball", "equivalent_load": "1 kN", "rating": "10 kN", "speed": 1000, "required_hours": 16_000});
+    let r = bearing(&mut s, p.clone());
+    let life = &r["bearings"][0];
+    assert_eq!((&life["equivalent_load_n"], &life["basic_life_mrev"]), (&json!(1000.0), &json!(1000.0)));
+    close(&life["basic_life_h"], 1e9 / 60_000.0);
+    // The adjusted life is another one, and is there only with both its factors.
+    assert_eq!((&life["adjusted_life_mrev"], &life["adjusted_life_h"]), (&Value::Null, &Value::Null));
+    let says = "not given: `reliability_factor`, `condition_factor` (1 to leave the conditions out)";
+    assert_eq!(why(&r, "not_calculated", "bearings[0].adjusted_life_mrev"), says);
+    assert_eq!((&r["status"], &check(&r, "bearings[0].basic_life_h")["required"]), (&json!("within_allowable"), &json!(16_000.0)));
+    p["reliability_factor"] = json!(0.5);
+    p["condition_factor"] = json!(1.2);
+    let r = bearing(&mut s, p);
+    assert_eq!((&r["bearings"][0]["basic_life_mrev"], &r["bearings"][0]["adjusted_life_mrev"]), (&json!(1000.0), &json!(600.0)));
+    close(&r["bearings"][0]["adjusted_life_h"], 10_000.0);
+    assert_eq!((&r["status"], &check(&r, "bearings[0].adjusted_life_h")["status"]), (&json!("under_required"), &json!("under_required")));
+    let r = bearing(&mut s, json!({"kind": "roller", "radial": -1000, "axial": 0, "rating": 8000, "speed": 60}));
+    close(&r["bearings"][0]["basic_life_mrev"], 1024.0);
+}
+
+/// By hand with factors of 0.5 and 2: 0.5·900 + 2·500 = 1450 N; of 100 N along the shaft they would
+/// make 650 N, less than the radial load alone, which then counts.
+#[test]
+fn a_bearings_equivalent_load_needs_the_catalogues_factors() {
+    let mut s = crate::session();
+    for (axial, load) in [(-500, 1450.0), (100, 900.0)] {
+        let r = bearing(&mut s, json!({"radial": 900, "axial": axial, "x": 0.5, "y": 2}));
+        assert_eq!(r["bearings"][0]["equivalent_load_n"], load);
+    }
+    let r = bearing(&mut s, json!({"radial": 900, "axial": 100}));
+    let says = "not given: `x`, the catalogue's radial factor, `y`, the catalogue's axial factor";
+    assert_eq!(why(&r, "not_calculated", "bearings[0].equivalent_load_n"), says);
+    let r = bearing(&mut s, json!({"radial": 900}));
+    assert!(why(&r, "not_calculated", "bearings[0].equivalent_load_n").contains("`axial` (0 when nothing pushes along the shaft)"));
+}
+
+/// Without a rating, a kind, a load or a speed there is no life, and the reply says why.
+#[test]
+fn a_bearing_without_a_rating_has_no_life() {
+    let mut s = crate::session();
+    let whole = json!({"kind": "ball", "equivalent_load": 1000, "rating": 10_000, "speed": 1000, "reliability_factor": 1, "condition_factor": 1});
+    for (field, value, missing) in [
+        ("rating", Value::Null, "`rating`, the supplier's dynamic load rating"),
+        ("kind", Value::Null, "`kind` (ball or roller)"),
+        ("equivalent_load", Value::Null, "the equivalent load"),
+        ("equivalent_load", json!(0), "nothing loads the bearing"),
+    ] {
+        let mut p = whole.clone();
+        p[field] = value;
+        let r = bearing(&mut s, p);
+        for result in ["basic_life_mrev", "basic_life_h", "adjusted_life_mrev", "adjusted_life_h"] {
+            assert_eq!(r["bearings"][0][result], Value::Null, "{field}: {result}");
+            why(&r, "not_calculated", &format!("bearings[0].{result}"));
+        }
+        assert!(why(&r, "not_calculated", "bearings[0].basic_life_mrev").contains(missing), "{field}: {}", r["not_calculated"]);
+        assert_eq!(r["status"], "not_checked");
+    }
+    let mut p = whole;
+    p["speed"] = json!(0);
+    let r = bearing(&mut s, p);
+    assert_eq!((&r["bearings"][0]["basic_life_mrev"], &r["bearings"][0]["basic_life_h"]), (&json!(1000.0), &Value::Null));
+    assert!(why(&r, "not_calculated", "bearings[0].adjusted_life_h").contains("standstill"));
+    // So heavy a load is worked out, and pointed out.
+    let r = bearing(&mut s, json!({"kind": "ball", "equivalent_load": 6000, "rating": 10_000}));
+    assert!(r["warnings"][0].as_str().unwrap().contains("more than half the rating"), "{r}");
+}
+
+/// The bearings take what the shaft puts on their supports (700 and 900 N, and 500 N along it on the
+/// second), and say so. By hand 9 kN over 900 N make 1000 million turns, and 0.5·900 + 2·500 =
+/// 1450 N with the push.
+#[test]
+fn bearings_take_their_loads_from_the_shaft() {
+    let mut s = crate::session();
+    let loads = json!([{"at": 50, "force": 600}, {"at": 150, "force": 1000}]);
+    let ball = |support: &str| json!({"support": support, "kind": "ball", "rating": 9000});
+    let mut p = json!({"shaft": {"supports": [0, 200], "load": loads}, "bearings": [ball("first"), ball("second")]});
+    let r = run(&mut s, CMD, p.clone());
+    assert_eq!((&r["bearings"][0]["equivalent_load_n"], &r["bearings"][1]["equivalent_load_n"]), (&json!(700.0), &json!(900.0)));
+    close(&r["bearings"][1]["basic_life_mrev"], 1000.0);
+    let taken = input(&r, "bearings[1].radial");
+    assert_eq!((&taken["source"], &taken["calculated_from"]), (&json!("calculated"), &json!("shaft.reactions[1].force_n")));
+
+    let along = input(&r, "bearings[1].axial");
+    assert_eq!((&along["value"], &along["calculated_from"]), (&json!(0.0), &json!("shaft.load")));
+
+    p["shaft"]["load"][0]["axial"] = json!(500);
+    p["bearings"][1]["x"] = json!(0.5);
+    p["bearings"][1]["y"] = json!(2);
+    let r = run(&mut s, CMD, p.clone());
+    let says = "not given: what the shaft's `support` holds along its axis (or `axial`)";
+    assert!(why(&r, "not_calculated", "bearings[0].equivalent_load_n").starts_with(says), "{}", r["not_calculated"]);
+    p["shaft"]["axial_support"] = json!("second");
+    let r = run(&mut s, CMD, p.clone());
+    assert_eq!((&r["bearings"][0]["equivalent_load_n"], &r["bearings"][1]["equivalent_load_n"]), (&json!(700.0), &json!(1450.0)));
+    // A load named in the call goes before the shaft's; without a shaft there is none to take.
+    p["bearings"][1]["axial"] = json!(100);
+    assert_eq!(run(&mut s, CMD, p.clone())["bearings"][1]["equivalent_load_n"], 900.0);
+    let r = run(&mut s, CMD, json!({"bearings": [ball("first")]}));
+    assert!(why(&r, "not_calculated", "bearings[0].equivalent_load_n").contains("the shaft's reaction at `support` (or `radial`)"));
+    let e = refusal(&mut s, json!({"bearings": [{"support": "first", "equivalent_load": 5}]}));
+    assert!(e.contains("`bearings[0]`: give `equivalent_load`, or the loads and factors"), "{e}");
+}
+
+/// What a result was worked out from counts in its basis, the choices beside the values too.
+#[test]
+fn another_choice_outdates_the_result() {
+    let mut s = crate::session();
+    let mut p = json!({
+        "shaft": {"supports": [0, 200], "load": {"at": 50, "force": 600}, "hypothesis": "distortion_energy"},
+        "bearings": [{"support": "first", "kind": "ball", "rating": 9000}]
+    });
+    p["previous"] = run(&mut s, CMD, p.clone())["basis"].clone();
+    assert_eq!(run(&mut s, CMD, p.clone())["outdated"], false);
+    for (part, field, value) in [("shaft", "hypothesis", "maximum_shear"), ("shaft", "axial_support", "first"), ("bearings", "kind", "roller")] {
+        let mut other = p.clone();
+        let on = if part == "shaft" { &mut other["shaft"] } else { &mut other["bearings"][0] };
+        on[field] = json!(value);
+        assert_eq!(run(&mut s, CMD, other)["outdated"], true, "{field}");
+    }
+}
+
+/// The issue's third acceptance test: a pin of ⌀20 × 25 mm and a bushing with a bore of ⌀20.1 × 10 mm
+/// go out as STEP with their own diameter and length dimensions. Read back, the file's dimensions say
+/// what the check measures on the faces they are on, and the check gives what it gave before.
+#[test]
+fn a_shaft_and_bushing_are_the_same_after_step_with_their_dimensions() {
+    use solidcraft_kernel::{PmiItem, PmiMeasured, PmiSize};
+
+    let mut s = crate::session();
+    let round_part = |s: &mut Session, name: &str, x: f64, radius: f64, height: f64, more: Value| {
+        let mut p = json!({"base": [x, 0, 0], "axis": [0, 0, 1], "radius": radius, "height": height});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(s, "solid.cylinder", p);
+        name.to_string()
+    };
+    round_part(&mut s, "Pin", 0.0, 10.0, 25.0, json!({"operation": "new", "body_name": "Pin"}));
+    round_part(&mut s, "Bushing", 100.0, 15.0, 10.0, json!({"operation": "new", "body_name": "Bushing"}));
+    round_part(&mut s, "Bushing", 100.0, 10.05, 10.0, json!({"operation": "cut", "bodies": ["Bushing"]}));
+    for (view, body, kind, picks) in [
+        ("top", "Pin", "diameter", json!([{"edge": [0, 10, 25]}])),
+        ("top", "Bushing", "diameter", json!([{"edge": [100, 10.05, 10]}])),
+        ("front", "Pin", "vertical", json!([{"vertex": [10, 0, 0]}, {"vertex": [10, 0, 25]}])),
+        ("front", "Bushing", "vertical", json!([{"vertex": [110.05, 0, 0]}, {"vertex": [110.05, 0, 10]}])),
+    ] {
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": view}}))["plane"].clone();
+        let named = |pick: &Value| {
+            let mut pick = pick.clone();
+            pick["body"] = json!(body);
+            pick
+        };
+        let picks: Vec<Value> = picks.as_array().unwrap().iter().map(named).collect();
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": picks, "type": kind, "text_at": [50, 40]}));
+    }
+    // The hole of the bushing, not its outside.
+    let wall = |s: &mut Session, body: &str, diameter: f64| {
+        let faces = run(s, "model.faces", json!({"body": body}))["faces"].clone();
+        let walls = faces.as_array().unwrap().iter().filter(|f| f["surface_type"] == "cylinder").map(|f| f["index"].clone());
+        walls.into_iter().find(|index| {
+            let r = run(s, CMD, json!({"bushing": {"diameter": {"body": body, "face": index}}}));
+            (input(&r, "bushing.diameter")["value"].as_f64().unwrap() - diameter).abs() < 1e-9
+        })
+    };
+    let check_parts = |s: &mut Session, [pin, bushing]: [&str; 2], previous: Value| {
+        let shaft = json!({"body": pin, "face": wall(s, pin, 20.0).unwrap()});
+        let bore = json!({"body": bushing, "face": wall(s, bushing, 20.1).unwrap()});
+        run(
+            s,
+            CMD,
+            json!({
+                "shaft": {"diameter": shaft, "supports": [0, 25], "load": {"at": 12.5, "force": 1000}, "torque": 0},
+                "bushing": {
+                    "force": 1000, "diameter": shaft, "length": bore, "speed": 3000,
+                    "clearance": {"bore": bore, "shaft": shaft, "bushing_rise": 0, "shaft_rise": 0}
+                },
+                "previous": previous
+            }),
+        )
+    };
+    let before = check_parts(&mut s, ["Pin", "Bushing"], Value::Null);
+    // By hand: 1000 N · 25 mm / 4 on 250π mm³, and 1000 N on 20 × 10 mm.
+    close(&before["shaft"]["bending_stress_mpa"], 25.0 / PI);
+    close(&before["bushing"]["pressure_mpa"], 5.0);
+    close(&before["bushing"]["clearance_mm"], 0.1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shaft.step");
+    let written = run(&mut s, "file.export_step", json!({"path": path, "pmi": true}))["pmi"].clone();
+    assert_eq!((&written["dimensions"], &written["not_written"]), (&json!(4), &Value::Null), "{written}");
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    let read = solidcraft_kernel::step_import(&text).unwrap();
+    let pmi = solidcraft_kernel::step_read_pmi(&text, &read.bodies).unwrap();
+    assert!(pmi.not_read.is_empty(), "{:?}", pmi.not_read);
+    let mut s = crate::session();
+    let opened = run(&mut s, "file.insert_step", json!({"path": path, "pmi": true}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let mut seen = Vec::new();
+    for dimension in &pmi.pmi.dimensions {
+        let (what, items) = match &dimension.measured {
+            PmiMeasured::Size { size: PmiSize::Diameter, items } => ("diameter", items),
+            PmiMeasured::Distance { from, .. } => ("length", from),
+            other => panic!("{other:?}"),
+        };
+        let body = match &items[0] {
+            PmiItem::Face(f) => f.body,
+            PmiItem::Edge(e) => e.body,
+            PmiItem::Vertex(v) => v.body,
+            PmiItem::Centre(f) => f.body,
+        };
+        // The dimension is on this body: what it says is what is measured there.
+        let diameter = if names[body].contains("Pin") { 20.0 } else { 20.1 };
+        let pick = json!({"body": names[body], "face": wall(&mut s, &names[body], diameter).unwrap()});
+        let r = bushing(&mut s, json!({"diameter": pick, "length": pick}));
+        close(&input(&r, &format!("bushing.{what}"))["value"], dimension.value);
+        seen.push((what, (dimension.value * 1e6).round() / 1e6));
+    }
+    seen.sort_by(|a, b| a.0.cmp(b.0).then(a.1.total_cmp(&b.1)));
+    assert_eq!(seen, [("diameter", 20.0), ("diameter", 20.1), ("length", 10.0), ("length", 25.0)]);
+
+    let named = |part: &str| names.iter().find(|n| n.contains(part)).unwrap().as_str();
+    let after = check_parts(&mut s, [named("Pin"), named("Bushing")], before["basis"].clone());
+    assert_eq!((&after["outdated"], &after["basis"]), (&json!(false), &before["basis"]));
+    close(&after["shaft"]["bending_stress_mpa"], 25.0 / PI);
+    close(&after["bushing"]["pressure_mpa"], 5.0);
+    // The dimensions themselves are not brought in as annotations yet, and the import says so.
+    let left = opened["pmi"]["not_read"].as_array().unwrap();
+    assert_eq!(left.iter().filter(|l| l.as_str().unwrap().contains("dimensions are not brought in yet")).count(), 4, "{opened}");
 }

@@ -1,26 +1,29 @@
-//! `inspect.shaft_and_bushing` (#36659): the reactions, the greatest bending moment and the
-//! stresses of a round shaft on two supports, and the pressure and sliding speed of a plain
-//! bushing. It changes nothing.
+//! `inspect.shaft_and_bushing` (#36659): what loads do to a round shaft on two supports
+//! ([`shaft`]), to a plain bushing ([`bushing`]) and to rolling bearings ([`bearing`]). It changes
+//! nothing.
 //!
-//! Every value is typed in or measured on a cylindrical face, and the reply says which. The
-//! formulas are solidcore's ([`cad_geom::machine_elements`]). A result whose values are not all
-//! there is named as not calculated, and one without an allowable value as not checked: neither
-//! is ever filled in with a guess.
+//! Every value is typed in, measured on a cylindrical face or taken from another result of the
+//! same reply, and the reply says which. The formulas are solidcore's
+//! ([`cad_geom::machine_elements`]). A result whose values are not all there is named as not
+//! calculated, and one without an allowable value as not checked: neither is ever filled in with a
+//! guess. What the formulas leave out is in [`scope`].
 
-use cad_geom::machine_elements::{
-    RoundSection, StressHypothesis, equivalent_stress, load_on_two_supports, projected_area, projected_pressure, round_sizes, running_hours,
-    share_of_cylinder, sliding_speed,
-};
+mod bearing;
+mod bushing;
+mod scope;
+mod shaft;
+
+use cad_geom::machine_elements::{round_sizes, share_of_cylinder};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use solidcraft_doc::expr::Kind;
 
+use self::scope::Scope;
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::shaft_and_bushing::{
-    BushingParams, BushingResult, CylinderPick, FaceKey, ForceQuantity, Hypothesis, InputUsed, LeftOpen, LimitCheck, LimitStatus, MeasuredFace,
-    MomentQuantity, Reaction, ShaftAndBushingCheck, ShaftAndBushingParams, ShaftParams, ShaftResult, SizeParam, SlidingQuantity, StressQuantity,
-    TurningQuantity, Typed, ValueSource,
+    CylinderPick, FaceKey, InputUsed, LeftOpen, LimitCheck, LimitStatus, MeasuredFace, ShaftAndBushingCheck, ShaftAndBushingParams, SizeParam,
+    StressQuantity, Typed, ValueSource,
 };
 use crate::schema::{LengthExpr, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -28,12 +31,10 @@ use crate::{EngineError, Result, Session};
 const CMD: &str = "inspect.shaft_and_bushing";
 const CONTRACT: TypedContract<ShaftAndBushingParams> = TypedContract::new();
 
-/// Two supports closer than this are at one place (mm).
+/// Two places closer than this are one (mm).
 const SAME_PLACE_MM: f64 = 1e-6;
 /// The longest length taken (mm).
 const MAX_LENGTH_MM: f64 = 1e9;
-/// The most revolutions taken.
-const MAX_REVOLUTIONS: f64 = 1e15;
 /// How far over the allowable value a result may be by rounding alone.
 const ROUNDING: f64 = 1e-12;
 /// A measured face that covers less of its cylinder than this is pointed out.
@@ -51,38 +52,61 @@ pub static COMMANDS: &[CommandSpec] =
         .contract(&CONTRACT)
         .output(output_schema_for::<ShaftAndBushingCheck>)
         .params(
-            "shaft?: {diameter?, bore? (default: solid), supports?: [where, where] (along the shaft, from any zero), load?: {at, force} (between the supports or beyond one, \
-             force negative: the other way), torque? (0 when there is none), allowable_stress?, hypothesis?: distortion_energy (von Mises, default)|maximum_shear (Tresca)}; \
-             bushing?: {force?, diameter?, length?, speed? (0: standstill), revolutions?, allowable_pressure?, allowable_speed?}; previous?: basis of an earlier reply. At least one of shaft and bushing. \
+            "shaft?: {diameter?, bore? (default: solid), or sections?: [{length, diameter, bore?}] end to end, sections_from? (default 0); \
+             supports?: [where, where] (along the shaft, from any zero), load?: {at, force?, moment?, axial?} or a list of them (between the supports or beyond one, all in one plane; \
+             force negative: the other way; axial positive towards greater places), axial_support?: first|second (holds the axial forces), torque? (0 when there is none), \
+             elastic_modulus? (for the deflection), allowable_stress?, allowable_deflection?, allowable_tilt?, hypothesis?: distortion_energy (von Mises, default)|maximum_shear (Tresca)}; \
+             bushing?: {force?, diameter?, length?, speed? (0: standstill), revolutions?, allowable_pressure?, allowable_speed?, \
+             clearance?: {bore?, shaft?, bushing_expansion?, shaft_expansion?, bushing_rise?, shaft_rise? (how much warmer than where the diameters hold), required?}, \
+             film?: {viscosity?, required?} (only for a bushing no longer than half its diameter)}; \
+             bearings?: [{kind?: ball|roller, support?: first|second (takes its loads from the shaft), radial?, axial?, x?, y? (the catalogue's factors), or equivalent_load?; \
+             rating? (the supplier's dynamic load rating), speed?, reliability_factor?, condition_factor?, required_hours?}]; previous?: basis of an earlier reply. \
+             At least one of shaft, bushing and bearings. \
              diameter, bore, length: a length (a number in the design's unit or an expression) or {body, face: index or name} of a cylindrical face, measured exactly; supports, at: a length; \
-             force: N or \"5 kN\"; torque: N·m or \"500 N mm\"; stresses and pressures: MPa or \"10 ksi\"; speed: rpm or \"25 rev/s\"; allowable_speed: m/s \
-             → status: over_allowable|not_checked|within_allowable (the worst of checks), inputs: [{input, value, unit, source: typed|measured, given?, measured_on?: {body, face, name?, internal}}], \
-             shaft?: {reactions: [{at_mm, force_n}], max_bending_moment_nm, max_bending_at_mm, second_moment_mm4, bending_stress_mpa, torsion_stress_mpa, equivalent_stress_mpa, hypothesis}, \
-             bushing?: {projected_area_mm2, pressure_mpa, sliding_speed_m_s, running_hours}, checks: [{result, status, value?, allowable?, why?}], not_calculated: [{what, why}], \
-             assumptions: [text], not_checked: [{what, why}] (notches, fatigue, deflection, lubrication, life …), basis, outdated?: bool (with previous). \
+             force: N or \"5 kN\"; torque, moment: N·m or \"500 N mm\"; stresses, pressures, modulus: MPa or \"210 GPa\"; speed: rpm or \"25 rev/s\"; allowable_speed: m/s; \
+             allowable_tilt: mrad or \"0.1 deg\"; expansion: 1/K or \"12 ppm/K\"; rise: K; viscosity: mPa·s \
+             → status: over_allowable|under_required|not_checked|within_allowable (the worst of checks), \
+             inputs: [{input, value, unit, source: typed|measured|calculated, given?, measured_on?: {body, face, name?, internal}, calculated_from?}], \
+             shaft?: {reactions: [{at_mm, force_n, axial_n?, tilt_mrad?}], max_bending_moment_nm, max_bending_at_mm, second_moment_mm4, bending_stress_mpa, axial_stress_mpa?, \
+             torsion_stress_mpa, equivalent_stress_mpa, critical_at_mm?, max_deflection_mm, max_deflection_at_mm, deflections: [{at_mm, deflection_mm}], max_tilt_mrad, hypothesis}, \
+             bushing?: {projected_area_mm2, pressure_mpa, sliding_speed_m_s, running_hours, clearance_mm, running_clearance_mm, off_centre, least_film_mm}, \
+             bearings?: [{equivalent_load_n, basic_life_mrev, basic_life_h, adjusted_life_mrev, adjusted_life_h}], \
+             checks: [{result, status, value?, allowable?, required?, why?}], not_calculated: [{what, why}], \
+             assumptions: [text], not_checked: [{what, why}] (notches, fatigue, lubrication, life …), basis, outdated?: bool (with previous). \
              What is left out is named, never assumed (reads only: nothing changes)",
         )];
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let params: ShaftAndBushingParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    if params.shaft.is_none() && params.bushing.is_none() {
-        return Err(bad(CMD, "give `shaft`, `bushing` or both"));
+    if params.shaft.is_none() && params.bushing.is_none() && params.bearings.is_none() {
+        return Err(bad(CMD, "give at least one of `shaft`, `bushing` and `bearings`"));
     }
     if params.previous.as_ref().is_some_and(|b| b.len() > MAX_BASIS) {
         return Err(bad(CMD, "`previous` must be the `basis` of an earlier reply"));
     }
-    let mut sheet = Sheet { s, inputs: Vec::new(), checks: Vec::new(), not_calculated: Vec::new(), warnings: Vec::new() };
+    let mut sheet = Sheet {
+        s,
+        inputs: Vec::new(),
+        choices: Vec::new(),
+        checks: Vec::new(),
+        not_calculated: Vec::new(),
+        warnings: Vec::new(),
+        unheld: false,
+        scope: Scope::default(),
+    };
     let shaft = params.shaft.as_ref().map(|shaft| sheet.shaft(shaft)).transpose()?;
     let bushing = params.bushing.as_ref().map(|bushing| sheet.bushing(bushing)).transpose()?;
-    let basis = basis(&sheet.inputs, shaft.as_ref().map(|s| s.hypothesis));
+    let bearings = params.bearings.as_ref().map(|bearings| sheet.bearings(bearings, shaft.as_ref())).transpose()?;
+    let basis = basis(&sheet.inputs, &sheet.choices);
     let reply = ShaftAndBushingCheck {
         status: sheet.checks.iter().map(|c| c.status).min().unwrap_or(LimitStatus::NotChecked),
-        assumptions: assumptions(shaft.is_some(), bushing.is_some()),
-        not_checked: open_questions(shaft.is_some(), bushing.is_some()),
+        assumptions: sheet.scope.assumptions(),
+        not_checked: sheet.scope.open_questions(),
         outdated: params.previous.map(|earlier| earlier.trim() != basis),
         basis,
         shaft,
         bushing,
+        bearings,
         inputs: sheet.inputs,
         checks: sheet.checks,
         not_calculated: sheet.not_calculated,
@@ -90,6 +114,22 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The least a plain number may be.
+#[derive(Clone, Copy)]
+enum Least {
+    Zero,
+    MoreThanZero,
+}
+
+/// Which way a result is compared with the value given for it.
+#[derive(Clone, Copy)]
+enum Limit {
+    /// It may be no more.
+    Allowable(f64),
+    /// It has to be no less.
+    Required(f64),
 }
 
 /// What a measured cylindrical face gives.
@@ -103,154 +143,25 @@ enum Reading {
     Diameter,
     /// How far it reaches along its axis.
     Length,
+    /// How far an outside face does.
+    OutsideLength,
 }
 
 /// The calculation as it is filled in.
 struct Sheet<'a> {
     s: &'a Session,
     inputs: Vec<InputUsed>,
+    /// What was chosen beside the values, such as the hypothesis.
+    choices: Vec<String>,
     checks: Vec<LimitCheck>,
     not_calculated: Vec<LeftOpen>,
     warnings: Vec<String>,
+    /// Something pushes the shaft along its axis, and which support holds it isn't said.
+    unheld: bool,
+    scope: Scope,
 }
 
 impl Sheet<'_> {
-    fn shaft(&mut self, given: &ShaftParams) -> Result<ShaftResult> {
-        let diameter = self.size("shaft.diameter", given.diameter.as_ref(), Reading::Outside)?;
-        let bore = self.size("shaft.bore", given.bore.as_ref(), Reading::Hole)?;
-        let section = match (diameter, bore) {
-            (Some(outer), bore) => {
-                let inner = bore.unwrap_or(0.0);
-                let section = RoundSection::new(outer, inner);
-                Some(section.ok_or_else(|| bad(CMD, format!("`shaft.bore`: {inner} mm is not smaller than the diameter of {outer} mm")))?)
-            }
-            (None, _) => None,
-        };
-        let supports = match &given.supports {
-            None => None,
-            Some([a, b]) => {
-                let places = [self.length("shaft.supports[0]", a)?, self.length("shaft.supports[1]", b)?];
-                if (places[0] - places[1]).abs() <= SAME_PLACE_MM {
-                    return Err(bad(CMD, format!("`shaft.supports`: both are at {} mm; the shaft needs two that lie apart", places[0])));
-                }
-                Some(places)
-            }
-        };
-        let load = match &given.load {
-            None => None,
-            Some(load) => Some((self.length("shaft.load.at", &load.at)?, self.typed("shaft.load.force", ForceQuantity::UNIT, &load.force.0))),
-        };
-        let torque = given.torque.as_ref().map(|t| self.typed("shaft.torque", MomentQuantity::UNIT, &t.0));
-        let allowable = self.allowable("shaft.allowable_stress", MPA, given.allowable_stress.as_ref().map(|a| &a.0))?;
-        let hypothesis = given.hypothesis.unwrap_or_default();
-        let mut out = ShaftResult { hypothesis, ..ShaftResult::default() };
-
-        // The greatest bending moment, N·mm.
-        let moment = match (supports, load) {
-            (Some(supports), Some((at, force))) => {
-                let bent = load_on_two_supports(supports, at, force).ok_or_else(too_large)?;
-                let [first, second] = supports;
-                let [on_first, on_second] = bent.reactions;
-                out.reactions = Some(vec![Reaction { at_mm: first, force_n: on_first }, Reaction { at_mm: second, force_n: on_second }]);
-                out.max_bending_at_mm = bent.at;
-                Some(bent.moment)
-            }
-            _ => {
-                let no_supports = (supports.is_none(), "`supports`");
-                let no_load = (load.is_none(), "`load` (0 N when nothing pushes across the shaft)");
-                self.left_out("shaft.reactions", &[no_supports, no_load]);
-                // Nothing bends a shaft that nothing pushes, wherever it is held.
-                let unloaded = load.is_some_and(|(_, force)| force == 0.0);
-                if !unloaded {
-                    self.left_out("shaft.max_bending_moment_nm", &[no_supports, no_load]);
-                }
-                unloaded.then_some(0.0)
-            }
-        };
-        out.max_bending_moment_nm = moment.map(|m| m / 1000.0);
-        out.second_moment_mm4 = section.map(|s| s.second_moment());
-        let without_size = (section.is_none(), "`diameter`");
-        out.bending_stress_mpa = match (section, moment) {
-            (Some(section), Some(moment)) => Some(section.bending_stress(moment).ok_or_else(too_large)?),
-            _ => {
-                self.left_out("shaft.bending_stress_mpa", &[without_size, (moment.is_none(), "the bending moment")]);
-                None
-            }
-        };
-        out.torsion_stress_mpa = match (section, torque) {
-            (Some(section), Some(torque)) => Some(section.torsion_stress(torque * 1000.0).ok_or_else(too_large)?),
-            _ => {
-                self.left_out("shaft.torsion_stress_mpa", &[without_size, (torque.is_none(), "`torque` (0 when the shaft carries none)")]);
-                None
-            }
-        };
-        out.equivalent_stress_mpa = match (out.bending_stress_mpa, out.torsion_stress_mpa) {
-            (Some(bending), Some(torsion)) => {
-                let by = match hypothesis {
-                    Hypothesis::DistortionEnergy => StressHypothesis::DistortionEnergy,
-                    Hypothesis::MaximumShear => StressHypothesis::MaximumShear,
-                };
-                Some(equivalent_stress(bending, torsion, by).ok_or_else(too_large)?)
-            }
-            (bending, torsion) => {
-                self.left_out("shaft.equivalent_stress_mpa", &[(bending.is_none(), "the bending stress"), (torsion.is_none(), "the torsion stress")]);
-                None
-            }
-        };
-        self.compare("shaft.equivalent_stress_mpa", out.equivalent_stress_mpa, allowable, "`shaft.allowable_stress`");
-        Ok(out)
-    }
-
-    fn bushing(&mut self, given: &BushingParams) -> Result<BushingResult> {
-        let force = given.force.as_ref().map(|f| self.typed("bushing.force", ForceQuantity::UNIT, &f.0));
-        let diameter = self.size("bushing.diameter", given.diameter.as_ref(), Reading::Diameter)?;
-        let length = self.size("bushing.length", given.length.as_ref(), Reading::Length)?;
-        let speed = given.speed.as_ref().map(|n| self.typed("bushing.speed", TurningQuantity::UNIT, &n.0));
-        let revolutions = match given.revolutions {
-            Some(n) if !(0.0..=MAX_REVOLUTIONS).contains(&n) => {
-                return Err(bad(CMD, format!("`bushing.revolutions` must be between 0 and {MAX_REVOLUTIONS:e}")));
-            }
-            Some(n) => Some(self.typed("bushing.revolutions", "", &Typed { value: n, given: None })),
-            None => None,
-        };
-        let allowable_pressure = self.allowable("bushing.allowable_pressure", MPA, given.allowable_pressure.as_ref().map(|a| &a.0))?;
-        let allowable_speed = self.allowable("bushing.allowable_speed", SlidingQuantity::UNIT, given.allowable_speed.as_ref().map(|a| &a.0))?;
-        let mut out = BushingResult::default();
-
-        let no_diameter = (diameter.is_none(), "`diameter`");
-        match (diameter, length) {
-            (Some(diameter), Some(length)) => {
-                out.projected_area_mm2 = Some(projected_area(diameter, length).ok_or_else(too_large)?);
-                out.pressure_mpa = force.map(|force| projected_pressure(force, diameter, length).ok_or_else(too_large)).transpose()?;
-            }
-            _ => self.left_out("bushing.projected_area_mm2", &[no_diameter, (length.is_none(), "`length`")]),
-        }
-        if out.pressure_mpa.is_none() {
-            self.left_out("bushing.pressure_mpa", &[(force.is_none(), "`force`"), no_diameter, (length.is_none(), "`length`")]);
-        }
-        match (diameter, speed) {
-            (Some(diameter), Some(speed)) => out.sliding_speed_m_s = Some(sliding_speed(diameter, speed).ok_or_else(too_large)?),
-            _ => self.left_out("bushing.sliding_speed_m_s", &[no_diameter, (speed.is_none(), "`speed`")]),
-        }
-        match (revolutions, speed) {
-            (Some(revolutions), Some(speed)) => {
-                out.running_hours = running_hours(revolutions, speed);
-                if out.running_hours.is_none() {
-                    let why = if speed == 0.0 {
-                        "the speed is 0: at a standstill no number of hours gives any revolutions"
-                    } else {
-                        "the speed is so low that the hours are no finite number"
-                    };
-                    self.not_calculated.push(LeftOpen { what: "bushing.running_hours".into(), why: why.into() });
-                }
-            }
-            _ => self.left_out("bushing.running_hours", &[(speed.is_none(), "`speed`"), (revolutions.is_none(), "`revolutions`")]),
-        }
-        self.compare("bushing.pressure_mpa", out.pressure_mpa, allowable_pressure, "`bushing.allowable_pressure`");
-        self.compare("bushing.sliding_speed_m_s", out.sliding_speed_m_s, allowable_speed, "`bushing.allowable_speed`");
-        Ok(out)
-    }
-
     /// A value with a unit as it was typed.
     fn typed(&mut self, input: &str, unit: &str, typed: &Typed) -> f64 {
         let value = typed.value + 0.0;
@@ -261,6 +172,34 @@ impl Sheet<'_> {
             source: ValueSource::Typed,
             given: typed.given.clone(),
             measured_on: None,
+            calculated_from: None,
+        });
+        value
+    }
+
+    /// A plain number: from 0 up to `most`, without 0 where it makes no sense.
+    fn number(&mut self, input: &str, unit: &str, given: Option<f64>, least: Least, most: f64) -> Result<Option<f64>> {
+        let Some(value) = given else { return Ok(None) };
+        let (enough, from) = match least {
+            Least::Zero => (value >= 0.0, "from 0"),
+            Least::MoreThanZero => (value > 0.0, "more than 0 and"),
+        };
+        if !enough || value > most {
+            return Err(bad(CMD, format!("`{input}` must be {from} up to {most:e}")));
+        }
+        Ok(Some(self.typed(input, unit, &Typed { value, given: None })))
+    }
+
+    /// A value of this reply that another one is worked out from.
+    fn taken(&mut self, input: &str, unit: &str, value: f64, from: String) -> f64 {
+        self.inputs.push(InputUsed {
+            input: input.into(),
+            value,
+            unit: unit.into(),
+            source: ValueSource::Calculated,
+            given: None,
+            measured_on: None,
+            calculated_from: Some(from),
         });
         value
     }
@@ -269,6 +208,13 @@ impl Sheet<'_> {
     fn allowable(&mut self, input: &str, unit: &str, typed: Option<&Typed>) -> Result<Option<f64>> {
         let Some(typed) = typed else { return Ok(None) };
         if typed.value > 0.0 { Ok(Some(self.typed(input, unit, typed))) } else { Err(bad(CMD, format!("`{input}` must be more than 0"))) }
+    }
+
+    /// An allowable or required length: more than 0, mm.
+    fn limit_length(&mut self, input: &str, given: Option<&LengthExpr>) -> Result<Option<f64>> {
+        let Some(given) = given else { return Ok(None) };
+        let value = self.length(input, given)?;
+        if value > 0.0 { Ok(Some(value)) } else { Err(bad(CMD, format!("`{input}` must be more than 0 mm; it is {value} mm"))) }
     }
 
     /// A length typed as a number or an expression, mm.
@@ -325,7 +271,9 @@ impl Sheet<'_> {
             return Err(wrong(format!("{on} is no cylinder that can be measured exactly")));
         };
         match reading {
-            Reading::Outside if cylinder.internal => return Err(wrong(format!("{on} is the wall of a hole; pick an outside face of the shaft"))),
+            Reading::Outside | Reading::OutsideLength if cylinder.internal => {
+                return Err(wrong(format!("{on} is the wall of a hole; pick an outside face of the shaft")));
+            }
             Reading::Hole if !cylinder.internal => return Err(wrong(format!("{on} is an outside face; pick the wall of the bore"))),
             _ => {}
         }
@@ -340,7 +288,7 @@ impl Sheet<'_> {
                 self.warnings.push(warning);
             }
         }
-        let value = if reading == Reading::Length { length } else { diameter };
+        let value = if matches!(reading, Reading::Length | Reading::OutsideLength) { length } else { diameter };
         self.inputs.push(InputUsed {
             input: input.into(),
             value,
@@ -353,6 +301,7 @@ impl Sheet<'_> {
                 name: names.get(face).filter(|n| !n.is_empty()).cloned(),
                 internal: cylinder.internal,
             }),
+            calculated_from: None,
         });
         Ok(value)
     }
@@ -363,15 +312,35 @@ impl Sheet<'_> {
         self.not_calculated.push(LeftOpen { what: what.into(), why: format!("not given: {}", missing.join(", ")) });
     }
 
-    /// Compares a result with its allowable value, when both are there.
-    fn compare(&mut self, result: &str, value: Option<f64>, allowable: Option<f64>, limit: &str) {
-        let (status, why) = match (value, allowable) {
-            (Some(value), Some(allowable)) if value <= allowable * (1.0 + ROUNDING) => (LimitStatus::WithinAllowable, None),
-            (Some(_), Some(_)) => (LimitStatus::OverAllowable, None),
-            (Some(_), None) => (LimitStatus::NotChecked, Some(format!("{limit} is not given"))),
+    /// Names a result that is not there for another reason than a missing value.
+    fn no_result(&mut self, what: &str, why: impl Into<String>) {
+        self.not_calculated.push(LeftOpen { what: what.into(), why: why.into() });
+    }
+
+    /// Compares a result with the value given for it, when both are there. `name` is that of the
+    /// value in the call.
+    fn compare(&mut self, result: &str, value: Option<f64>, limit: Option<Limit>, name: &str) {
+        let (status, why) = match (value, limit) {
+            (Some(value), Some(Limit::Allowable(most))) if value > most * (1.0 + ROUNDING) => (LimitStatus::OverAllowable, None),
+            (Some(value), Some(Limit::Required(least))) if value < least * (1.0 - ROUNDING) => (LimitStatus::UnderRequired, None),
+            (Some(_), Some(_)) => (LimitStatus::WithinAllowable, None),
+            (Some(_), None) => (LimitStatus::NotChecked, Some(format!("`{name}` is not given"))),
             (None, _) => (LimitStatus::NotChecked, Some("the value is not calculated (see `not_calculated`)".to_string())),
         };
-        self.checks.push(LimitCheck { result: result.into(), status, value, allowable, why });
+        let (allowable, required) = match limit {
+            Some(Limit::Allowable(most)) => (Some(most), None),
+            Some(Limit::Required(least)) => (None, Some(least)),
+            None => (None, None),
+        };
+        self.checks.push(LimitCheck { result: result.into(), status, value, allowable, required, why });
+    }
+
+    /// As [`Self::compare`], for a result that isn't asked for in every call: nothing is said
+    /// when there is neither a value nor a limit.
+    fn compare_if_asked(&mut self, result: &str, value: Option<f64>, limit: Option<Limit>, name: &str) {
+        if value.is_some() || limit.is_some() {
+            self.compare(result, value, limit, name);
+        }
     }
 }
 
@@ -379,59 +348,19 @@ fn too_large() -> EngineError {
     bad(CMD, "the values are too large or too small to work with")
 }
 
-/// Stands for the values a result is worked out from: another one as soon as one of them, or the
-/// hypothesis, is another. A typed value counts to its last digit: far from zero a support moves
+/// Stands for the values a result is worked out from: another one as soon as one of them, or one of
+/// the `choices` beside them, is another. A typed value counts to its last digit: far from zero a support moves
 /// by the span in few of them. A measured one counts to ten, so that the rounding of a rebuilt
 /// model doesn't.
-fn basis(inputs: &[InputUsed], hypothesis: Option<Hypothesis>) -> String {
+fn basis(inputs: &[InputUsed], choices: &[String]) -> String {
     let mut h = Sha256::new();
-    h.update(format!("{CMD} 1 {hypothesis:?}\n"));
+    h.update(format!("{CMD} 2 {}\n", choices.join(" ")));
     for x in inputs {
         let value = match x.source {
             ValueSource::Typed => x.value,
-            ValueSource::Measured => format!("{:.9e}", x.value).parse().unwrap_or(x.value),
+            ValueSource::Measured | ValueSource::Calculated => format!("{:.9e}", x.value).parse().unwrap_or(x.value),
         };
         h.update(format!("{} {value:e} {}\n", x.input, x.unit));
     }
     h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
-}
-
-fn assumptions(shaft: bool, bushing: bool) -> Vec<String> {
-    let of_shaft = [
-        "The shaft is straight and elastic and has the same round section all along.",
-        "Each support holds at one point and lets the shaft tilt; the load acts at one point, square to the axis. Weight is not counted.",
-        "The torque counts where the bending moment is greatest, wherever it goes in and out.",
-        "All loads are steady.",
-    ];
-    let of_bushing = ["The load spreads evenly over the bushing's diameter times its length."];
-    let pick = |on: bool, lines: &[&str]| if on { lines.iter().map(ToString::to_string).collect() } else { Vec::new() };
-    [pick(shaft, &of_shaft), pick(bushing, &of_bushing)].concat()
-}
-
-/// What the check says nothing about, with either part.
-fn open_questions(shaft: bool, bushing: bool) -> Vec<LeftOpen> {
-    let always = [
-        ("notch_effect", "shoulders, grooves, keyways, cross holes and press fits raise the stress; the plain section is counted"),
-        ("fatigue", "a turning shaft bends to and fro with every turn; only the steady stress is worked out"),
-        ("deflection", "how far the shaft bends and tilts in its bearings is not worked out"),
-        ("lubrication", "whether a film carries the load, and the friction and heat without one, are not looked at"),
-        ("life", "neither wear nor the life of a bearing is worked out; running hours only convert a number of revolutions"),
-    ];
-    let of_shaft = [
-        ("transverse_shear", "the shear stress of the load across the shaft is left out; it matters on a short, thick one"),
-        ("critical_speed", "whether the shaft swings at its speed is not looked at"),
-    ];
-    let of_bushing = [
-        ("edge_pressure", "a bent or tilted shaft presses harder on the bushing's ends than the mean pressure"),
-        ("pressure_times_speed", "pressure and sliding speed are each compared alone, not their product"),
-    ];
-    let named = |rows: &[(&str, &str)]| rows.iter().map(|(what, why)| LeftOpen { what: (*what).into(), why: (*why).into() }).collect::<Vec<_>>();
-    let mut out = named(&always);
-    if shaft {
-        out.extend(named(&of_shaft));
-    }
-    if bushing {
-        out.extend(named(&of_bushing));
-    }
-    out
 }

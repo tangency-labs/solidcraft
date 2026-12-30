@@ -1,12 +1,24 @@
-//! Textbook strength of two round machine parts, from plain numbers: a shaft of one round section
-//! on two supports under a load across it and a torque, and a plain bushing under a load.
+//! Textbook strength of round machine parts, from plain numbers: a shaft on two supports under
+//! loads and a torque ([`CarriedShaft`]), a plain bushing with its warm clearance and its oil film
+//! ([`ShortBushing`]), and the life of a rolling bearing ([`basic_rating_life`]).
 //!
 //! Lengths are in mm, forces in N, moments in N·mm and stresses in N/mm². The shaft is a
 //! straight elastic beam (statics, bending `M·r/I`, torsion of a round bar `T·r/J`), the bushing's
 //! load spreads evenly over its projected area. Sizes that make no part, and results that are no
 //! finite number, give `None`.
 
+mod journal;
+mod rolling;
+mod shaft;
+
 use std::f64::consts::PI;
+
+pub use journal::{
+    NoFilm, OilFilm, SHORT_LENGTH, SHORT_OFF_CENTRE, SHORT_TOO_THICK, ShortBushing, WarmPart,
+    warm_clearance,
+};
+pub use rolling::{RollingElement, basic_rating_life, equivalent_load};
+pub use shaft::{BentShaft, CarriedShaft, ShaftLoad, ShaftPiece};
 
 /// A round section, solid or with a round bore on the same axis.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,51 +55,18 @@ impl RoundSection {
         finite(moment.abs() * (self.outer / 2.0) / self.second_moment())
     }
 
+    /// The stress of a force along the shaft on the whole section, `|N|/A`.
+    #[must_use]
+    pub fn axial_stress(&self, force: f64) -> Option<f64> {
+        let area = PI / 4.0 * (self.outer + self.inner) * (self.outer - self.inner);
+        finite(force.abs() / area)
+    }
+
     /// The shear stress at the outside under a torque, `|T|·(D/2)/J`.
     #[must_use]
     pub fn torsion_stress(&self, torque: f64) -> Option<f64> {
         finite(torque.abs() * (self.outer / 2.0) / self.polar_moment())
     }
-}
-
-/// How a shaft on two supports carries a load across it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TwoSupports {
-    /// What each support puts against the load, in the order the supports are given: positive
-    /// against a positive load. One is negative when the load is beyond the other support.
-    pub reactions: [f64; 2],
-    /// The bending moment of the greatest size, with its sign: positive where a positive load
-    /// between the supports bends the shaft, negative beyond a support.
-    pub moment: f64,
-    /// Where that moment is along the shaft. `None` when nothing bends it.
-    pub at: Option<f64>,
-}
-
-/// The reactions and the greatest bending moment of a shaft on `supports` with one `force` across
-/// it `at` a place, all along one axis; the load may lie between the supports or beyond one.
-/// `None` when the supports are at one place.
-#[must_use]
-pub fn load_on_two_supports(supports: [f64; 2], at: f64, force: f64) -> Option<TwoSupports> {
-    let [a, b] = supports;
-    let (low, high) = (a.min(b), a.max(b));
-    // Moments about each support in turn.
-    let reactions = [
-        finite(force * ((b - at) / (b - a)))?,
-        finite(force * ((at - a) / (b - a)))?,
-    ];
-    let (arm, place) = if at < low {
-        (at - low, low)
-    } else if at > high {
-        (high - at, high)
-    } else {
-        ((at - low) * ((high - at) / (high - low)), at)
-    };
-    let moment = finite(force * arm)?;
-    Some(TwoSupports {
-        reactions,
-        moment,
-        at: (moment != 0.0).then_some(place),
-    })
 }
 
 /// How a bending stress and a shear stress at one point are taken as one stress to compare with
@@ -174,6 +153,29 @@ fn finite(x: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shaft on two supports under one load across it.
+    #[derive(Debug, PartialEq)]
+    struct TwoSupports {
+        reactions: [f64; 2],
+        moment: f64,
+        at: Option<f64>,
+    }
+
+    fn load_on_two_supports(supports: [f64; 2], at: f64, force: f64) -> Option<TwoSupports> {
+        let load = ShaftLoad {
+            at,
+            force,
+            ..ShaftLoad::default()
+        };
+        let shaft = CarriedShaft::new(supports, &[load], None, &[])?;
+        let (moment, at) = shaft.greatest_moment();
+        Some(TwoSupports {
+            reactions: shaft.reactions,
+            moment,
+            at,
+        })
+    }
 
     fn close(got: Option<f64>, want: f64) {
         let got = got.expect("a value");
@@ -321,6 +323,7 @@ mod tests {
         let hollow = RoundSection::new(20.0, 10.0).unwrap();
         close(Some(hollow.polar_moment()), 5000.0 * PI * 15.0 / 16.0);
         close(hollow.bending_stress(-50_000.0), 200.0 / PI * 16.0 / 15.0);
+        close(hollow.axial_stress(-3000.0), 3000.0 / (75.0 * PI));
         // A thin wall: I is close to π·d³·t/8 with d its middle and t its thickness.
         let wall = 1e-9;
         let thin = RoundSection::new(20.0 + wall, 20.0 - wall).unwrap();
