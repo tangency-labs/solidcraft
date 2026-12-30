@@ -839,7 +839,12 @@ fn untie_faces(e: &mut crate::persistent_name::EdgeName, depth: usize) -> bool {
         for suffix in &mut f.suffixes {
             let Suffix::Piece(q) = suffix else { continue };
             let mut around = q.around().to_vec();
-            if around.iter_mut().fold(false, |any, a| untie(a, depth + 1) || any) {
+            // each one is untied, so no `any`, which would stop at the first
+            let mut changed = false;
+            for a in &mut around {
+                changed |= untie(a, depth + 1);
+            }
+            if changed {
                 around.sort_by_cached_key(ToString::to_string);
                 if let Some(now) = Qualifier::new(around, q.tie) {
                     *q = now;
@@ -860,7 +865,10 @@ fn untie_faces(e: &mut crate::persistent_name::EdgeName, depth: usize) -> bool {
         }
         tied
     }
-    let tied = e.faces.iter_mut().fold(false, |any, f| untie(f, depth) || any);
+    let mut tied = false;
+    for f in &mut e.faces {
+        tied |= untie(f, depth);
+    }
     if tied {
         e.faces.sort_by_cached_key(ToString::to_string);
     }

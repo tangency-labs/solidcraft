@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::{box_solid, cylinder, display_tolerance, sphere, torus};
+use solidcraft_values::Plane;
 
 fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)
@@ -475,7 +476,7 @@ fn blocks_that_touch_are_settled_by_the_first_look() {
 /// budget for a first look ([`CERTIFY_WORK`]).
 #[test]
 fn solids_whose_round_walls_all_but_touch_are_compared_with_little_work() {
-    use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcraft_values::{Loop2, Region2, Seg2, Vec2};
     use std::f64::consts::FRAC_PI_2;
     let star = |x: f64| {
         let side = |(k, (dx, y)): (i32, (f64, f64))| Seg2::Arc {
