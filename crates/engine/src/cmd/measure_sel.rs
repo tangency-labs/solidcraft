@@ -1670,7 +1670,7 @@ pub(super) fn measure_items(
             out.center_delta = Some((c.to - c.from).into());
         }
         out.measure = Some(if c.is_some() { MeasureKind::Center } else { MeasureKind::Min });
-        out.part_offsets = part_offsets(s, &world, &sels, &out);
+        out.part_offsets = part_offsets(s, st, &sels, &out);
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
             let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
