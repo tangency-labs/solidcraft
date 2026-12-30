@@ -1712,8 +1712,8 @@ fn equal_diameter_perpendicular_intersecting_holes_are_written_valid_and_right_s
 }
 
 /// STEP export and re-import of filleted solids containing `TightCorner` faces (#17346 concave
-/// pocket and convex rounded box): ISO 10303-42 signed volume matches closed form, and
-/// re-importing through `solidcore_step` preserves exact face count, manifoldness, and volume.
+/// pocket and convex rounded box): ISO 10303-42 signed volume matches the volume worked out by hand,
+/// and re-importing through `solidcore_step` preserves exact face count, manifoldness, and volume.
 #[test]
 fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volume() {
     use solidcore::blend::fillet_executive::api::fillet_edges;
@@ -1758,8 +1758,10 @@ fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volu
         pick(&k1, &concave, at(30.0 - d2, 10.0 - d2, 10.0)),
     ];
     fillet_edges(&mut k1, &mut concave, &f_edges, 5.0, 1, 1, 1.0).unwrap();
-    let concave_want =
-        14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0 + 20.0 * (1.0 - 0.25 * PI) * 25.0 + 2.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+    // what a corner's round adds or takes, by Simpson's rule over the ball's stations
+    // (`ball_corner` in solidcore-ops' tests/blend.rs)
+    let ball_corner = 40.141_618_558_653_96;
+    let concave_want = 14_000.0 + 2.0 * 10.0 * (1.0 - 0.25 * PI) * 4.0 + 20.0 * (1.0 - 0.25 * PI) * 25.0 + 2.0 * ball_corner;
 
     // 2. Convex rounded box (r = 2, R = 5): 18 faces.
     let mut k2 = Kernel::default();
@@ -1782,10 +1784,7 @@ fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volu
         pick(&k2, &convex, at(d2, 20.0 - d2, 20.0)),
     ];
     fillet_edges(&mut k2, &mut convex, &t_edges, 5.0, 1, 1, 1.0).unwrap();
-    let convex_want = 16_000.0
-        - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0
-        - (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0
-        - 4.0 * (5.0 / 3.0) * (25.0 - (1.0 - 0.25 * PI) * 4.0);
+    let convex_want = 16_000.0 - 4.0 * 20.0 * (1.0 - 0.25 * PI) * 4.0 - (120.0 - 40.0) * (1.0 - 0.25 * PI) * 25.0 - 4.0 * ball_corner;
 
     for (name, k, body, want_faces, want_vol) in [
         ("tight-corner concave #17346", &mut k1, &mut concave, 17usize, concave_want),

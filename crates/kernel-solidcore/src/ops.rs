@@ -575,6 +575,14 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
     } else {
         None
     };
+    // Work held to one kernel does not take the body over to solidcore by moving its record.
+    if held.is_none()
+        && body.own().is_none()
+        && let Some(h) = body.held_body()
+        && solidcraft_kernel_api::asked::held_to().is_some()
+    {
+        return Err(KernelError::Refused { op: "transform".into(), kernel: h.backend().0.into(), why: "does not take it".into() });
+    }
     let exact = match Rigid::of_matrix(&m) {
         _ if held.is_some() => None,
         // (a body with a blend by its definition is moved by the kernel, the definition with it)
@@ -864,11 +872,20 @@ pub fn intersect_prism(
     start: f64,
     end: f64,
 ) -> Result<Option<Body>> {
-    let tool = crate::build::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false)?
-        .pop()
-        .ok_or_else(|| KernelError::Failed("section prism".into()))?
-        .with_face_sources(None);
-    boolean(body, &tool, BoolOp::Intersect)
+    let prism = || crate::build::extrude_whole_sides(plane, std::slice::from_ref(region), start, end, &|_, _| false);
+    intersect_prism_with(body, prism, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`intersect_prism`], the region's prism made by `prism` and the body's intersection with it by
+/// `intersect` (the router's extrusion and boolean, for a body another kernel holds: that kernel
+/// makes both).
+pub fn intersect_prism_with(
+    body: &Body,
+    prism: impl FnOnce() -> Result<Vec<Body>>,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<Option<Body>> {
+    let tool = prism()?.pop().ok_or_else(|| KernelError::Failed("section prism".into()))?.with_face_sources(None);
+    intersect(body, &tool)
 }
 
 /// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the
