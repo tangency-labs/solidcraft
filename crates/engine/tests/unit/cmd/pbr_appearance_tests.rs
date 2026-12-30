@@ -1089,3 +1089,80 @@ fn deleting_a_component_from_an_imported_step_assembly_prunes_its_appearances() 
         assert_eq!(chain["active"], "body", "{name}: {chain}");
     }
 }
+
+/// A glow goes with its look: listed, picked up, pasted, undone, saved, and cleared.
+#[test]
+fn a_glow_is_listed_copied_saved_and_cleared_with_its_look() {
+    let mut s = fixture();
+    let glow = json!({"color": "#ff2800", "strength": 2.5});
+    s.execute("appearance.assign", &json!({"bodies":["Specimen"],"color":"#c81e1e","emissive":{"color":[255,40,0],"strength":2.5}})).unwrap();
+    s.execute("solid.box", &json!({"body_name":"Other","length":4,"width":4,"height":4,"corner":[40,0,0]})).unwrap();
+    let list = s.execute("appearance.list", &json!({})).unwrap();
+    assert_eq!(list["bodies"]["Specimen"]["emissive"], glow);
+    assert_eq!(list["in_design"][0]["emissive"], glow);
+    let copied = s.execute("appearance.copy", &json!({"target":{"body":"Specimen"}})).unwrap();
+    assert_eq!(copied["look"]["emissive"], glow);
+    s.execute("appearance.paste", &json!({"bodies":["Other"]})).unwrap();
+    let look = s.doc.appearances.bodies["Specimen"].clone();
+    assert_eq!(s.doc.appearances.bodies["Other"], look);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.doc.appearances.bodies.contains_key("Other"));
+    let reopened = crate::doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.appearances.bodies["Specimen"], look);
+    // An assignment gives the whole look, so one without a glow has none, and strength 0 is off.
+    for params in [
+        json!({"bodies":["Specimen"],"color":"#c81e1e"}),
+        json!({"bodies":["Specimen"],"color":"#c81e1e","emissive":null}),
+        json!({"bodies":["Specimen"],"color":"#c81e1e","emissive":{"color":"#ff2800","strength":0}}),
+    ] {
+        s.execute("appearance.assign", &params).unwrap();
+        assert_eq!(s.doc.appearances.bodies["Specimen"].emissive, None, "{params}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.appearances.bodies["Specimen"], look);
+    }
+    s.execute("appearance.assign", &json!({"bodies":["Specimen"]})).unwrap();
+    assert!(!s.doc.appearances.bodies.contains_key("Specimen"));
+}
+
+#[test]
+fn a_glow_that_cannot_be_is_refused_and_changes_nothing() {
+    let mut s = fixture();
+    let doc = s.doc.clone();
+    for (emissive, message) in [
+        (json!({"color":"#ffffff","strength":-1}), "`emissive.strength` must be a number from 0 (off) to 10000"),
+        (json!({"color":"#ffffff","strength":1e300}), "`emissive.strength` must be a number from 0 (off) to 10000"),
+        (json!({"color":"#ffffff","strength":f64::NAN}), "`emissive.strength` must be a finite number"),
+        (json!({"color":"#ffffff","strength":"2"}), "`emissive.strength` must be a finite number"),
+        (json!({"color":[256,0,0],"strength":1}), "`emissive.color` must be"),
+        (json!({"color":"#ffffff"}), "`emissive` requires exactly color and strength"),
+        (json!({"color":"#ffffff","strength":1,"range":2}), "`emissive` requires exactly color and strength"),
+        (json!(1), "`emissive` requires exactly color and strength"),
+    ] {
+        let error = s.execute("appearance.assign", &json!({"bodies":["Specimen"],"color":"#ffffff","emissive":emissive.clone()})).unwrap_err();
+        assert!(error.to_string().contains(message), "{emissive}: {error}");
+        assert!(Arc::ptr_eq(&doc, &s.doc), "{emissive}");
+    }
+    let error = s.execute("appearance.assign", &json!({"bodies":["Specimen"],"emissive":{"color":"#ffffff","strength":1}})).unwrap_err();
+    assert!(error.to_string().contains("`emissive` requires a color or appearance"), "{error}");
+    assert!(Arc::ptr_eq(&doc, &s.doc));
+}
+
+/// `appearance-saved-by-0.72.0.sc` is a box with a look on the body and one on its top face. Its
+/// looks open without a glow and are saved as 0.72.0 wrote them.
+#[test]
+fn looks_saved_by_0_72_0_are_saved_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/appearance-saved-by-0.72.0.sc");
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(s.doc.appearances.bodies["Led"].emissive.is_none());
+    let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(
+        saved["appearances"],
+        json!({
+            "bodies": {"Led": {"color": [200, 30, 30], "name": "Red lens", "opacity": 1.0,
+                "pbr": {"dielectric_ior": 1.5, "metallic": 0.0, "roughness": 0.4}}},
+            "faces": [{"body": "Led", "look": {"color": [32, 32, 32], "name": "Custom", "opacity": 0.5},
+                "name": "F1:+z", "point": [0.0, 0.0, 2.0]}]
+        })
+    );
+}
