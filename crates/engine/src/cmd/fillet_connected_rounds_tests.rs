@@ -290,6 +290,65 @@ fn rounding_the_upright_between_unequal_rims_matches_its_mirror() {
     }
 }
 
+/// #43664. A 30 x 20 x 12 block with a 4 mm hole, its top rim rounded 5 and its bottom rim 2.5, and
+/// then its uprights rounded 5 one Fillet after another, each of which blends the earlier rounds
+/// again. The rims take what the closed form at solidcore-ops' `uprights_between_rims` gives, and
+/// every upright the same 52.881904 mm3 more, whichever comes first and however many stand already.
+#[test]
+fn uprights_between_unequal_rims_one_fillet_after_another() {
+    use std::f64::consts::PI;
+    let (k, t) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    let rims = |a: f64, b: f64| 12.0 * (600.0 - 4.0 * PI) - 100.0 * k * (a * a + b * b) + 4.0 * t * (a * a * a + b * b * b);
+    let zone = |r: f64| 25.0 * r - 10.0 * k * r * r + t * r * r * r;
+    let corner = k * (zone(5.0) + zone(2.5) + 25.0 * 4.5);
+    assert!((corner - 52.881904).abs() < 1e-6, "{corner}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":12,"body_name":"P"}));
+    run(&mut s, "solid.cylinder", json!({"base":[15,10,-1],"radius":2,"height":14,"operation":"cut","targets":["P"]}));
+    for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+        let edges = [[15.0, 0.0, z], [30.0, 10.0, z], [15.0, 20.0, z], [0.0, 10.0, z]];
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+    }
+    let mut want = rims(5.0, 2.5);
+    let got = valid_volume(&mut s, "P");
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    for [x, y] in [[30, 20], [0, 0], [0, 20], [30, 0]] {
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":5,"tangent_chain":true}));
+        want -= corner;
+        let got = valid_volume(&mut s, "P");
+        assert!((got - want).abs() < 1e-6, "{x} {y}: {got} against {want}");
+    }
+}
+
+/// The same with uprights smaller than a rim (#43664): 2.5 mm meets the small rim in a ball, 1.5 mm
+/// neither. Where the rim is the larger, the ball rolls on up between the rim's rounds, whatever is
+/// rounded at the other end: what it leaves off there is the integral at solidcore-ops'
+/// `rolled_under_a_rim`, whose values these are.
+#[test]
+fn uprights_smaller_than_a_rim_one_fillet_after_another() {
+    use std::f64::consts::PI;
+    let (k, t) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":12,"body_name":"P"}));
+    for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+        let edges = [[15.0, 0.0, z], [30.0, 10.0, z], [15.0, 20.0, z], [0.0, 10.0, z]];
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+    }
+    let mut want = 7200.0 - 100.0 * k * (25.0 + 6.25) + 4.0 * t * (125.0 + 15.625);
+    let rest = |r: f64, rim: f64| k * (r * r * rim - 2.0 * k * r * rim * rim + t * rim * rim * rim);
+    let ends = [
+        ([30, 20], 2.5, 4.347995036864 + rest(2.5, 2.5)),
+        ([0, 0], 1.5, 1.547583988772 + 0.787062662760),
+        ([0, 20], 5.0, rest(5.0, 5.0) + rest(5.0, 2.5)),
+    ];
+    for ([x, y], r, corners) in ends {
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":r,"tangent_chain":true}));
+        want -= corners + k * r * r * 4.5;
+        let got = valid_volume(&mut s, "P");
+        assert!((got - want).abs() < 1e-6, "{x} {y}: {got} against {want}");
+    }
+}
+
 /// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
 /// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
 /// must retain that bound without offering it as a size that builds.

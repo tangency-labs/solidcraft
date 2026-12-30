@@ -1700,6 +1700,11 @@ given.
   three quarters of the equal rounds' radius on at some drafts, where the check for a round that
   breaks through a wall looks for the ball past the end of theirs): the Setback would take off more
   than the ball does, without a word.
+  Others are the uprights between two whole rims of unequal radii, square to both faces: the
+  uprights go first, each by its own radius, and a rim of the upright's own radius closes the
+  corner with a ball, a smaller one with a torus, and a larger one with the corner a ball of the
+  upright's radius rolls out between the rim's rounds (`blend_corner/tight_corner.rs`). Holes in the two faces don't matter. All
+  the uprights picked have to be such, or none is built so.
   One more is built in two passes only where the single pass and every other route refuse the
   selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
   the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
