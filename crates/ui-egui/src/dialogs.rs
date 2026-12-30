@@ -929,7 +929,8 @@ pub struct HoleOpts {
     /// the hole keeps following it.
     pub clearance_follows: Option<(String, String)>,
     pub(crate) clearance_drafts: std::collections::BTreeMap<(String, usize), String>,
-    pub(crate) recess_drafts: crate::dialogs_hole::RecessDrafts,
+    /// Boxed: it would make the Hole window by far the largest of the dialogs.
+    pub(crate) recess_drafts: Box<crate::dialogs_hole::RecessDrafts>,
     /// A clearance counterbore's cap screw head, an index into
     /// [`crate::dialogs_hole::SCREW_HEADS`] (the command's `head`); 0: none, typed by hand.
     pub head: usize,
