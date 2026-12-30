@@ -248,7 +248,7 @@ fn sizes_measured_on_the_model_follow_it_and_outdate_the_result() {
     assert_eq!(run(&mut s, CMD, p.clone())["outdated"], false);
     run(&mut s, "parameters.change", json!({"name": "l", "expression": "40 mm"}));
     let longer = run(&mut s, CMD, p.clone());
-    assert_eq!((&longer["outdated"], &longer["basis"] == &r["basis"]), (&json!(true), false));
+    assert_eq!((&longer["outdated"], longer["basis"] == r["basis"]), (&json!(true), false));
     close(&longer["bushing"]["pressure_mpa"], 1.25);
     // The values typed in instead give the same basis: only values count.
     let typed = json!({"bushing": {"force": "1 kN", "diameter": "d", "length": "l"}, "previous": longer["basis"]});
@@ -270,7 +270,7 @@ fn a_shaft_is_measured_outside_and_its_bore_inside() {
     let e = refusal(&mut s, json!({"shaft": {"diameter": 40, "bore": pin}}));
     assert!(e.contains("`shaft.bore`") && e.contains("outside face"), "{e}");
     let r = shaft(&mut s, json!({"diameter": 40, "bore": hole}));
-    close(&r["shaft"]["second_moment_mm4"], PI * (40.0_f64.powi(4) - 20.0_f64.powi(4)) / 64.0);
+    close(&r["shaft"]["second_moment_mm4"], PI * (40.0 * 40.0 * 40.0 * 40.0 - 20.0 * 20.0 * 20.0 * 20.0) / 64.0);
     // A bushing runs on either.
     let r = bushing(&mut s, json!({"diameter": hole, "length": hole, "force": 480}));
     close(&r["bushing"]["pressure_mpa"], 2.0);
