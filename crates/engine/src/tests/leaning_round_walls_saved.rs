@@ -38,12 +38,19 @@ fn a_boss_0_70_0_raised_from_a_leaning_hole_opens_as_saved_and_rebuilds_without_
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
-/// A plug 1.1e-5 thinner than the blind hole it stands in, or 1.3e-5 thinner and leaning, joined to
-/// the block. Taken as one, the two walls give a body the check refuses, and kept apart one that
-/// touches itself in a way no record holds. The refusal names what is wrong with the two walls, not
-/// how handing the second body on failed, and the block stays as it was.
+/// A plug 1.1e-5 thinner than the blind hole it stands in, or 1.3e-5 thinner with the hole leaning,
+/// joined to the block: it joins with its gap (#44039). The gap is past the distance taken as one,
+/// so the plug's wall never touches the hole's.
+///
+/// The block is 30 x 30 x 9 = 8100 mm³ with a hole of radius `R`, 5 deep. The plug, `R - e` thick,
+/// starts at the block's bottom and is `h` high, so outside the uncut block's lower 4 mm it adds
+/// `h - 4` of its height: `V = 8100 - 5πR² + (h - 4)π(R - e)²`, 8099.99930982 mm³ for `R` = 2 and
+/// `h` = 9, 8492.69503503 for `R` = 5 and `h` = 14. With the gap closed it would be 8100 and
+/// 8492.69908170, with 6 and 8 faces. The lean of 1.2e-7 moves the hole's wall by 6e-7 at most and
+/// leaves its volume but for its square. The 10 faces are the block's 6, the hole's wall and
+/// ring-shaped floor, and the plug's wall and top.
 #[test]
-fn a_plug_a_hair_thinner_than_its_hole_is_refused_for_its_walls() {
+fn a_plug_a_hair_thinner_than_its_hole_joins_with_its_gap() {
     let turn = 1.873_384_168_375_521_f64;
     for (radius, thinner, lean, height) in
         [(2.0, 1.098_452_842_569_832_5e-5, 0.0, 9.0), (5.0, 1.288_096_386_366_556e-5, 1.229_795_554_821_103e-7, 14.0)]
@@ -60,9 +67,16 @@ fn a_plug_a_hair_thinner_than_its_hole_is_refused_for_its_walls() {
             "solid.cylinder",
             json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": radius - thinner, "height": height, "operation": "new", "body_name": "T"}),
         );
-        let before = volume(&mut s);
-        let refused = s.execute("solid.combine", &json!({"target": "A", "tools": ["T"], "operation": "join"})).unwrap_err().to_string();
-        assert!(refused.contains("Coincident Edges") && !refused.contains("export"), "{radius}: {refused}");
-        assert!((volume(&mut s) - before).abs() < 1e-9, "{radius}: the parts are as they were");
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["T"], "operation": "join"}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let [body] = m["bodies"].as_array().unwrap().as_slice() else { panic!("{radius}: one body: {m}") };
+        let plug = std::f64::consts::PI * (radius - thinner) * (radius - thinner);
+        let exact = 8100.0 - 5.0 * std::f64::consts::PI * radius * radius + (height - 4.0) * plug;
+        let volume = body["volume_mm3"].as_f64().unwrap();
+        assert!((volume - exact).abs() < 1e-6, "{radius}: {volume} for {exact}");
+        assert_eq!(body["kernel"]["faces"], 10, "{radius}: {m}");
+        let state = s.model.state();
+        let joined = state.bodies.iter().find(|b| b.name == "A").unwrap();
+        solidcraft_kernel::check_kept(&joined.body).unwrap_or_else(|e| panic!("{radius}: {e}"));
     }
 }
