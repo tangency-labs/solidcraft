@@ -1,5 +1,6 @@
 {
   "document.link_check_incomplete": "The link check for {name} reached its limit. No cycle was found in the links checked. You can continue using the design.",
+  "document.old_links_not_read": "Part numbers and quantities may be out of date: not every linked design could be read again as this design opened. Fix the problem, then use Update Links. {links}",
   "nav.arcball_orbit.help": "Use FreeCAD's rounded arcball for orbit drags: moving the pointer near a screen corner rolls the model.",
   "nav.arcball_orbit.label": "Rounded Arcball (FreeCAD)",
   "nav.buttons.as_preset": "Preset",

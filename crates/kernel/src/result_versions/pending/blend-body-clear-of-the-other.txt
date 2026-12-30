@@ -1,0 +1,1 @@
+blend: a body wholly outside the other one is no longer read as inside it and dropped by a join, in the booleans a fillet or chamfer runs

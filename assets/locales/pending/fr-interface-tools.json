@@ -2890,8 +2890,6 @@
     "ui.weld.notice.stops_at_gap": "Le cordon s’interrompt à une discontinuité du joint (trou, découpe d’ajustement ou encoche). Il est construit en {stretches} tronçons d’une longueur totale de {length} mm.",
     "ui.weld.notice.stops_past_fillet_angle": "Le cordon s’arrête là où l’angle entre les faces des tubes dépasse {degrees}°. Au-delà, une soudure sur chanfrein est nécessaire ({source}).",
     "ui.weld.notice.stops_where_leg_leaves_face": "Le cordon s’arrête là où l’un de ses côtés dépasse de la face correspondante. L’angle entre les faces y est de {degrees}°.",
-    "ui.weld.passes_layout": "Passes par couche",
-    "ui.weld.passes_layout.hint": "Depuis la racine, par ex. 1, 2, 3",
     "ui.weld.passes_layout.invalid": "Passes par couche : indiquez des entiers strictement positifs, par exemple 1, 2, 3",
     "ui.weld.path.one_sketch": "Une soudure flottante suit les courbes d’une seule esquisse. Sélectionnez-les toutes dans la même esquisse.",
     "ui.weld.pick.edge": "{body} · arête {index}",

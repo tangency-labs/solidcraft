@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
-use crate::body_values::Penetration;
+use crate::body_values::{Penetration, UseCurveInfo};
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]): what a viewport draws and picks. A
@@ -639,6 +639,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// What a pick at `point` within `tolerance` of an edge means for an extrusion along
+    /// `direction` ([`crate::points::EdgeEnd`]). Name the face as [`HeldBody::ray`] does.
+    /// `None` lets the record answer. A refusal stands, as does a pick on no edge.
+    fn edge_end(&self, _point: [f64; 3], _direction: [f64; 3], _tolerance: f64) -> Option<Result<crate::points::EdgeEnd, BackendError>> {
+        None
+    }
+
     /// Where `point` is, without naming a face: in the material, outside it, or within the
     /// body's tolerance of its boundary. What a test of which side a point lies on asks
     /// (`Body::classify_point`) when [`HeldBody::classify`] gives no answer. `None`: the router
@@ -768,6 +775,23 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// The curve edge `edge` (its id in [`HeldBody::topology`]) runs on, over the edge. `None`:
     /// the router reads the record's.
     fn edge_curve(&self, _edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
+        None
+    }
+
+    /// The UV curve of one edge use, by face id and zero-based loop and use positions in
+    /// [`HeldBody::topology`] order. `None` if unavailable, without exporting the body.
+    fn use_curve_info(&self, _face: u64, _loop_index: usize, _use_index: usize) -> Option<UseCurveInfo> {
+        None
+    }
+
+    /// The same use as [`HeldBody::use_curve_info`], evaluated at the edge's parameter
+    /// regardless of loop direction. `None` if unavailable, without exporting the body.
+    ///
+    /// The answer is in the (u, v) the face is parameterised on: of `form` where
+    /// [`HeldBody::face_exact`] gives one, else of `surface`. The two can differ, as an angle and
+    /// a spline parameter do round a cylinder. It stays on this use's own branch, so the two uses
+    /// of a seam lie a period apart; it is not folded back into one period.
+    fn use_curve_uv(&self, _face: u64, _loop_index: usize, _use_index: usize, _parameter: f64) -> Option<[f64; 2]> {
         None
     }
 
@@ -1795,6 +1819,22 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _keep_b: crate::TrimKeep<'_>,
         _extend: bool,
     ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>), BackendError>> {
+        None
+    }
+
+    /// As [`Self::mutual_trim`], except `b` is extended only when its gap all along the nearest
+    /// boundary edge(s) is at most `max_second_gap` mm (`0.0` never extends it). Returns
+    /// [`crate::op_values::SecondTrim::Short`] with the measured gap when `b` stops short beyond
+    /// that limit. `None`: the router runs solidcore's.
+    fn mutual_trim_extending_first(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _keep_a: crate::TrimKeep<'_>,
+        _keep_b: crate::TrimKeep<'_>,
+        _extend_a: bool,
+        _max_second_gap: f64,
+    ) -> Option<Result<crate::op_values::SecondTrim<std::sync::Arc<dyn HeldBody>>, BackendError>> {
         None
     }
 
