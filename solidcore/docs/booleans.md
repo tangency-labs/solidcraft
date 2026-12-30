@@ -171,6 +171,34 @@ the corner when every face holds it, and otherwise the one that minimises the la
 its tangent line); otherwise the vertex stays. It runs after the cleanup because
 the faces and edges the vertex keeps are final there.
 
+In the cleanup of step 5, the two faces across a common edge become one where one surface covers
+the other within a tenth of the smaller face tolerance (`is_topological_without_growth`,
+`topology/edge.rs`). The face that gives up its surface gives up its seam with it: its seam edge
+is the merged face's seam only where its curve lies on the kept surface's seam, within the near
+miss the seam test reads (`is_topological_unless_on_seam`). Beside that seam it is an operand edge
+left inside the face, removed like any other, and the seam is completed on the kept surface
+(`complete_merged_face_seam`, `topology/face/p1.rs`). A closed circular rim the removed edge
+ended on is first turned about its axis until it starts on the kept seam
+(`seat_rim_vertex_on_seam`, `boolean/merge/p1.rs`), so the completed seam ends on the seam and not
+on a vertex a hair beside it. That is done only where the rim runs exactly once round, its vertex
+has no other edge, and the vertex moves by at most half its tolerance; any other rim stays as it
+is. The edge's UV trims do not tell the two apart: within the tolerance of a seam they are made on
+it. Two cylinders of one radius, stacked
+with their axes 1e-7 apart, are one cylinder so; the upper one's seam edge was kept 1e-7 beside the
+merged wall's seam, and the seam test refused the union
+(`stacked_cylinders_whose_seams_are_a_hair_apart_join_into_one_cylinder`,
+`solidcore-ops/tests/boolean.rs`). The edges are looked at again only where the seam test finds a
+near miss on the merged face, and then every edge the face that gave up its surface brought in,
+also one tested before (two halves of a split cylinder, one slid along the cut, as SolidCraft
+hands them over). The near miss is the check's own floor (`seam_near_miss_floor`, `geom/tol.rs`),
+which grows with a vertex's distance from the origin, and the edge's curve is measured at its two
+ends and at points along it. Its vertices are not: one can stand beside the seam by up to its
+tolerance where the curve runs on it, and that edge is the seam. Both read that distance where
+the body lies in the model while the boolean has it moved about the origin
+(`Kernel::size_in_model`). The offset construction moves its bodies itself
+(`arrangement_frame`, `solidcore-offset`) and reads it at the moved place: there a seam edge more
+than 1000 from the origin is judged by the floor near the origin.
+
 Ops never computes a geometric quantity here: `boolean` takes the operands, calls
 `api_brep::boolean`, and `finish` asks the kernel whether the result is a solid
 (`is_outward_touching_solids`, `solidcore/src/topology/brep.rs`). Which `UpstreamFixes` run is the
@@ -1613,11 +1641,27 @@ What the port does today:
   differ by (γ₃₂ of the largest coordinate), as two points are one unless proved apart ("One
   point or two", §5). Every site that decides a contact reads it: the circle/circle and
   line/circle intersections in contact (`geom/geom_utility/p1.rs`), and through them the walls
-  of parallel cylinders, the edge/curve circles, the classifier's osculating circles and the
-  touching point of two edges (`touch_of_edges`); the plane's section touching a side of its
+  of parallel cylinders, the edge/curve circles, the classifier's osculating circles, the
+  touching point of two edges (`touch_of_edges`) and the sector a curve leaves that point into
+  (`sector_classify_curve_on`, `query/face/p3.rs`); the plane's section touching a side of its
   domain (`surface/plane/p2.rs`); and the plane's tangent line on a cylinder or a cone's
   generator (`surface/cone/p3.rs`, with the faces' zone tolerance). A contact at the tolerance
-  is a touch at every site; one proved past it crosses at every site. What remains open (§10):
+  is a touch at every site; one proved past it crosses at every site. Where two nested circles
+  (one inside the other) touch by this rule, they stay within the contact tolerance of each other
+  over a long arc either side of the touch, and the ends of their edges at a vertex there lie up
+  to that tolerance apart. The sector then reads the second edge's and the curve's steps from
+  their own ends (only there: everywhere else every step is read from the first edge's end): read
+  from the first edge's end, the offset leans them to the side of the overlap, and two nested
+  circles part so slowly that the steps never get past it. A hole 3e-5 wider than a round pocket
+  of radius 73.66 with its axis 4e-5 beside the pocket's overlaps it by 1e-5, and the rim lies
+  outside the hole's circle, by up to that, for 53 mm either side of the touch. Read from the
+  rim's end, the hole's circle left the touch inside the rim, it split the top face with the rim
+  outside it, and the cut kept the pocket's wall and floor: the body came out the pocket's volume
+  short. Two circles touching from outside part as fast as their curvatures add, and keep the
+  first edge's end: read from their own ends, two equal cylinders of radius 794 overlapping by
+  7.8e-6, the seam of one 1.8 half widths of the overlap from the touch, found a sector for the
+  rim at the touch where the steps from the first end find none, and the cut built a body with no
+  material where the boolean is refused. What remains open (§10):
   circles overlapping by more than the contact tolerance and up to the intersection tolerance
   cross at every site, as above, and two such holes are refused as not a solid; and at a small
   zone tolerance the marching intersection of a wall with the other face can trace a curve
