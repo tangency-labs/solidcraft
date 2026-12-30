@@ -1507,6 +1507,379 @@ fn the_x_ring_sets_x_angle() {
     assert_eq!(section_angles(&h).0, "30 deg");
 }
 
+/// A 60 x 40 x 30 mm box with Section Analysis open on YZ, cutting at X = 20: what lies beyond X = 20
+/// is hidden. Looked at from `from`, 0.25 mm a pixel at the middle of the cut. The plane's square is
+/// 72 mm wide there, about that middle, so it reaches past the 40 x 30 mm cut face.
+fn plane_in_view(from: [f64; 3], perspective: bool) -> Harness {
+    let mut h = harness();
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 30})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "-20 mm");
+    let mut cam = h.app.cam.looking_from(from.into());
+    (cam.target, cam.distance, cam.fov) = (MIDDLE.into(), 150.0, if perspective { 0.7 } else { 0.0 });
+    h.app.cam = cam;
+    h.frames(3);
+    let covered = |h: &Harness| crate::gizmo::mm_per_px(&crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()), MIDDLE.into()).unwrap();
+    h.app.cam.distance *= 0.25 / covered(&h);
+    h.frames(3);
+    assert!((covered(&h) - 0.25).abs() < 2e-5);
+    h
+}
+
+const MIDDLE: [f64; 3] = [20.0, 20.0, 15.0];
+/// A point of the cut face clear of the rings and the arrow, one of the square beside the body, and
+/// one of the plane beside the square.
+const ON_CUT: [f64; 3] = [20.0, 5.0, 4.0];
+const ON_SQUARE: [f64; 3] = [20.0, 50.0, 40.0];
+const BESIDE: [f64; 3] = [20.0, 62.0, 40.0];
+const ASLANT: [f64; 3] = [1.0, -0.8, 0.6];
+
+fn seen(h: &Harness, at: [f64; 3]) -> egui::Pos2 {
+    crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(at.into()).unwrap()
+}
+
+fn primary(h: &mut Harness, at: egui::Pos2, pressed: bool, modifiers: egui::Modifiers) {
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(at)], modifiers);
+    h.frame_with_modifiers(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers }], modifiers);
+}
+
+fn point_to(h: &mut Harness, at: egui::Pos2, modifiers: egui::Modifiers) {
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(at)], modifiers);
+}
+
+/// Drags with the left button from `from` by `by` in 20 moves and lets go. Whether a selection box
+/// was drawn on the way.
+fn left_drag(h: &mut Harness, from: egui::Pos2, by: egui::Vec2, modifiers: egui::Modifiers) -> bool {
+    primary(h, from, true, modifiers);
+    let mut boxed = false;
+    for k in 1..=20 {
+        point_to(h, from + by * (k as f32 / 20.0), modifiers);
+        boxed |= h.app.viewport.boxsel.is_some();
+    }
+    primary(h, from + by, false, modifiers);
+    h.frames(2);
+    boxed
+}
+
+fn distance_mm(h: &Harness) -> f64 {
+    crate::length_input::eval(&h.app.session.doc, &section_dialog(h).0, solidcraft_engine::doc::expr::Kind::Length).unwrap()
+}
+
+/// The screen direction a growing distance takes the point `at` of the plane in, and how far 1 mm goes.
+fn inward(h: &Harness, at: [f64; 3]) -> egui::Vec2 {
+    seen(h, [at[0] - 1.0, at[1], at[2]]) - seen(h, at)
+}
+
+/// A drag that starts on the cut face or on the plane's square takes the plane along its normal: the
+/// point pressed stays under the pointer, whichever field is active. It draws no box, and leaves the
+/// selection and the picked plane alone (#40896).
+#[test]
+fn a_drag_on_a_sections_plane_moves_it() {
+    for perspective in [false, true] {
+        for from in [ON_CUT, ON_SQUARE] {
+            for field in [None, Some("dialog:Distance"), Some("dialog:X Angle"), Some("dialog:field:Plane")] {
+                let case = format!("perspective {perspective}, from {from:?}, {field:?} active");
+                let mut h = plane_in_view(ASLANT, perspective);
+                if let Some(field) = field {
+                    let row = crate::scenario::rect_of(field).map(|r| r.center());
+                    h.step(&json!({"click": row.map_or_else(|| json!({"handle": field}), |at| json!([at.x, at.y]))})).unwrap();
+                    h.frames(3);
+                }
+                h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: h.app.session.world_state().unwrap().bodies[0].name.clone() }];
+                h.frames(2);
+                let before = (section_dialog(&h).2, h.app.session.selection.clone());
+                let press = seen(&h, from);
+                let way = inward(&h, from).normalized() * 80.0;
+                primary(&mut h, press, true, Default::default());
+                point_to(&mut h, press + way * 0.2, Default::default());
+                for k in 5..=20 {
+                    point_to(&mut h, press + way * (k as f32 / 20.0), egui::Modifiers::CTRL);
+                    assert!(h.app.viewport.boxsel.is_none(), "{case}: no selection box");
+                }
+                let moved = distance_mm(&h) + 20.0;
+                assert!(moved > 10.0, "{case}: moved {moved}");
+                let now = seen(&h, [from[0] - moved, from[1], from[2]]);
+                assert!((now - (press + way)).length() < 0.2, "{case}: {now:?} under {:?}", press + way);
+                let [cut] = crate::viewport::section_planes(&h.app)[..] else { panic!("one cut") };
+                assert!((cut.origin.x - (20.0 - moved)).abs() < 1e-6, "{case}: the view cuts there: {cut:?}");
+                primary(&mut h, press + way, false, Default::default());
+                h.frames(2);
+                assert_eq!((section_dialog(&h).2, h.app.session.selection.clone()), before, "{case}: nothing is picked or let go");
+                let left = distance_mm(&h);
+                point_to(&mut h, press, Default::default());
+                assert_eq!(distance_mm(&h), left, "{case}: let go");
+            }
+        }
+    }
+}
+
+/// Looking straight at the cut, a drag up and to the left makes the distance larger: 100 pixels at
+/// 0.25 mm are 25 mm, on the grid and off it. The other way it gets smaller (#40896).
+#[test]
+fn a_drag_on_a_sections_plane_works_looking_straight_at_it() {
+    let up_left = egui::Vec2::splat(-std::f32::consts::FRAC_1_SQRT_2) * 100.0;
+    for perspective in [false, true] {
+        for from in [[1.0, 0.0, 0.0], [1.0, -0.06, 0.05]] {
+            for on in [ON_CUT, ON_SQUARE] {
+                for (by, want) in [(up_left, 25.0), (-up_left, -25.0)] {
+                    for modifiers in [Default::default(), egui::Modifiers::CTRL] {
+                        let mut h = plane_in_view(from, perspective);
+                        let press = seen(&h, on);
+                        primary(&mut h, press, true, Default::default());
+                        point_to(&mut h, press + by * 0.1, Default::default());
+                        for k in 3..=20 {
+                            point_to(&mut h, press + by * (k as f32 / 20.0), modifiers);
+                        }
+                        primary(&mut h, press + by, false, modifiers);
+                        let moved = distance_mm(&h) + 20.0;
+                        assert!(
+                            (moved - want).abs() < 0.02,
+                            "perspective {perspective}, seen from {from:?}, on {on:?}, {modifiers:?}: moved {moved}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// From straight at the cut to square to its normal, one pixel of a drag on the plane takes it at
+/// most as far as 6 pixels cover (#40896).
+#[test]
+fn no_pixel_of_a_drag_on_a_sections_plane_is_worth_more_than_six() {
+    for perspective in [false, true] {
+        for degrees in [0.0_f64, 5.0, 9.5, 10.5, 15.0, 30.0, 60.0, 85.0] {
+            use cad_geom::det::DetMath;
+            let (s, c) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
+            for sign in [1.0, -1.0] {
+                let mut h = plane_in_view([c, -s * 0.8, s * 0.6], perspective);
+                // On the wall of the cut face, 10 mm off the middle, where perspective counts little.
+                let press = seen(&h, [20.0, 11.0, 6.0]);
+                let way = if degrees < 10.0 { egui::Vec2::splat(-std::f32::consts::FRAC_1_SQRT_2) } else { inward(&h, MIDDLE).normalized() } * sign;
+                primary(&mut h, press, true, Default::default());
+                let (mut last, mut at) = (-20.0, 0);
+                // The first move past the click's reach counts from the press.
+                point_to(&mut h, press + way * 7.0, Default::default());
+                for k in 7..=40 {
+                    point_to(&mut h, press + way * k as f32, egui::Modifiers::CTRL);
+                    let now = distance_mm(&h);
+                    if now != last {
+                        let most = 6.0 * 0.26 * f64::from(k - at);
+                        assert!((now - last).abs() <= most, "perspective {perspective}, {degrees} degrees, pixel {k}: {last} to {now}");
+                        (last, at) = (now, k);
+                    }
+                }
+                primary(&mut h, press + way * 40.0, false, Default::default());
+                assert!((last + 20.0).abs() > 0.4 * 40.0 * 0.25, "perspective {perspective}, {degrees} degrees: 40 pixels only to {last}");
+            }
+        }
+    }
+}
+
+/// A short click on the cut face, the hand trembling a little, does what it did before: the click is
+/// the picker's and the distance keeps its text (#40896).
+#[test]
+fn a_short_click_on_a_sections_cut_face_leaves_the_distance() {
+    for perspective in [false, true] {
+        let mut h = plane_in_view(ASLANT, perspective);
+        set_offset(&mut h, "-(10 + 10) mm");
+        h.frames(3);
+        let press = seen(&h, ON_CUT);
+        primary(&mut h, press, true, Default::default());
+        for by in [(2.0, 1.0), (-4.0, 2.0), (3.0, -3.0)] {
+            for modifiers in [egui::Modifiers::CTRL, Default::default()] {
+                point_to(&mut h, press + egui::Vec2::from(by), modifiers);
+                assert_eq!(section_dialog(&h).0, "-(10 + 10) mm", "still a click");
+            }
+        }
+        primary(&mut h, press + egui::vec2(1.0, -2.0), false, Default::default());
+        h.frames(3);
+        assert_eq!(section_dialog(&h).0, "-(10 + 10) mm");
+    }
+}
+
+/// Beside the plane, and on it with a modifier held as it starts, a drag is a selection box, as ever.
+/// With Show Planes off no square is there to take: only the cut face (#40896).
+#[test]
+fn a_drag_beside_a_sections_plane_is_a_selection_box() {
+    let by = egui::vec2(-60.0, 45.0);
+    for perspective in [false, true] {
+        let mut h = plane_in_view(ASLANT, perspective);
+        let (cut, square, beside) = (seen(&h, ON_CUT), seen(&h, ON_SQUARE), seen(&h, BESIDE));
+        assert!(left_drag(&mut h, beside, by, Default::default()), "perspective {perspective}: a box from beside the plane");
+        assert_eq!(section_dialog(&h).0, "-20 mm");
+        assert!(left_drag(&mut h, cut, by, egui::Modifiers::SHIFT), "perspective {perspective}: a box with Shift held");
+        assert_eq!(section_dialog(&h).0, "-20 mm");
+
+        let mut h = plane_in_view(ASLANT, perspective);
+        h.app.dialog.as_mut().unwrap().extra.insert("planes_hidden".into(), json!(true));
+        h.frames(2);
+        assert!(left_drag(&mut h, square, by, Default::default()), "perspective {perspective}: no square is drawn");
+        assert_eq!(section_dialog(&h).0, "-20 mm");
+        let mut h = plane_in_view(ASLANT, perspective);
+        h.app.dialog.as_mut().unwrap().extra.insert("planes_hidden".into(), json!(true));
+        h.frames(2);
+        assert!(!left_drag(&mut h, cut, by, Default::default()), "perspective {perspective}: the cut face is there");
+        assert_ne!(section_dialog(&h).0, "-20 mm");
+    }
+}
+
+/// The rings and their centre lie over the plane and go before it: with a pointer that hovers first
+/// they take the press, and with a press that comes at once the plane still leaves it (#40896).
+#[test]
+fn a_sections_rings_and_centre_go_before_its_plane() {
+    for hovers in [true, false] {
+        for handle in ["move_rx", "move_ry", "centre"] {
+            let mut h = plane_in_view(ASLANT, false);
+            let from = if handle == "centre" { seen(&h, MIDDLE) } else { crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle}")) };
+            let angles = section_angles(&h);
+            if hovers {
+                point_to(&mut h, from, Default::default());
+                h.frames(2);
+            }
+            let press = egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+            h.frame_with(vec![egui::Event::PointerMoved(from), press]);
+            for k in 1..=20 {
+                point_to(&mut h, from + egui::vec2(-2.0, 1.5) * k as f32, Default::default());
+                assert!(h.app.viewport.section_plane_drag.is_none(), "{handle}, hovers {hovers}");
+            }
+            primary(&mut h, from + egui::vec2(-40.0, 30.0), false, Default::default());
+            h.frames(2);
+            let d = h.app.dialog.as_ref().unwrap();
+            if handle != "centre" {
+                assert_eq!(section_angles(&h) != angles, hovers, "{handle}, hovers {hovers}");
+                assert!(hovers || section_dialog(&h).0 == "-20 mm", "{handle}");
+            } else if hovers {
+                // The Distance arrow's tip lies on the centre too.
+                assert!(d.extra.contains_key("pivot") || section_dialog(&h).0 != "-20 mm");
+            }
+        }
+    }
+}
+
+/// Turning, panning and zooming the view work over the plane as beside it, and leave it where it is
+/// (#40896).
+#[test]
+fn a_sections_plane_leaves_navigation_alone() {
+    use egui::PointerButton::{Middle, Primary, Secondary};
+    let camera = |h: &Harness| (h.app.cam.target, h.app.cam.distance, h.app.cam.eye());
+    for (button, modifiers, space) in [
+        (Middle, egui::Modifiers::default(), false),
+        (Middle, egui::Modifiers::SHIFT, false),
+        (Secondary, egui::Modifiers::default(), false),
+        (Primary, egui::Modifiers::default(), true),
+    ] {
+        let case = format!("{button:?}, {modifiers:?}, Space {space}");
+        let mut h = plane_in_view(ASLANT, false);
+        let (before, from) = (camera(&h), seen(&h, ON_SQUARE));
+        let key = |pressed| egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers };
+        h.ctx.memory_mut(|m| m.stop_text_input());
+        point_to(&mut h, from, modifiers);
+        if space {
+            h.frame_with(vec![key(true)]);
+        }
+        let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers };
+        h.frame_with_modifiers(vec![press(from, true)], modifiers);
+        for k in 1..=10 {
+            point_to(&mut h, from + egui::vec2(-6.0, 4.0) * k as f32, modifiers);
+        }
+        h.frame_with_modifiers(vec![press(from + egui::vec2(-60.0, 40.0), false)], modifiers);
+        if space {
+            h.frame_with(vec![key(false)]);
+        }
+        h.frames(2);
+        assert_ne!(camera(&h), before, "{case}: the view moves");
+        assert_eq!(section_dialog(&h).0, "-20 mm", "{case}");
+    }
+    let mut h = plane_in_view(ASLANT, false);
+    let (before, from) = (camera(&h), seen(&h, ON_SQUARE));
+    point_to(&mut h, from, Default::default());
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 2.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Default::default(),
+    };
+    h.frame_with(vec![wheel]);
+    h.frames(20);
+    assert_ne!(camera(&h), before, "the wheel zooms");
+    assert_eq!(section_dialog(&h).0, "-20 mm");
+}
+
+/// Back at the press, the distance is the one from before the drag, as it was typed, on the grid and
+/// off it. One drag is one Undo step of the dialog (#40896).
+#[test]
+fn a_drag_on_a_sections_plane_back_at_its_start_gives_the_distance_typed() {
+    const TYPED: &str = "-20.37 mm + 1/8 mm";
+    for (from, perspective) in [([1.0, 0.0, 0.0], false), ([1.0, 0.0, 0.0], true), (ASLANT, false), (ASLANT, true)] {
+        let mut h = plane_in_view(from, perspective);
+        set_offset(&mut h, TYPED);
+        h.frames(3);
+        let press = seen(&h, ON_SQUARE);
+        let away = egui::vec2(-60.0, -40.0);
+        primary(&mut h, press, true, Default::default());
+        h.frames(3);
+        assert_eq!(section_dialog(&h).0, TYPED, "the press alone");
+        for modifiers in [Default::default(), egui::Modifiers::CTRL] {
+            point_to(&mut h, press + away, modifiers);
+            assert_ne!(section_dialog(&h).0, TYPED, "{from:?}: it moves");
+            point_to(&mut h, press, modifiers);
+            assert_eq!(section_dialog(&h).0, TYPED, "{from:?}, {modifiers:?}: back at the press");
+        }
+        for k in 1..=10 {
+            point_to(&mut h, press + away * (k as f32 / 10.0), Default::default());
+        }
+        primary(&mut h, press + away, false, Default::default());
+        h.frames(2);
+        assert_ne!(section_dialog(&h).0, TYPED);
+        let features = h.app.session.doc.features.len();
+        h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_eq!(section_dialog(&h).0, TYPED, "{from:?}: one Undo takes the drag back");
+        assert_eq!(h.app.session.doc.features.len(), features, "and nothing of the design");
+    }
+}
+
+/// Either wall of a slice takes the slab along, its thickness as it was; another section's cut face
+/// is not the plane being edited (#40896).
+#[test]
+fn a_drag_on_a_slices_walls_moves_the_slab_and_only_that_section() {
+    for wall in [23.0, 17.0] {
+        let mut h = plane_in_view(ASLANT, false);
+        if let Some(crate::dialogs::Kind::Section { slice, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (*slice, *thickness) = (true, "6 mm".into());
+        }
+        h.frames(3);
+        // Where only that wall's square is: past the end of the other one's.
+        let side = if wall > 20.0 { -14.5 } else { 54.5 };
+        let from = seen(&h, [wall, side, if wall > 20.0 { 0.0 } else { 40.0 }]);
+        let by = inward(&h, MIDDLE).normalized() * 40.0;
+        assert!(!left_drag(&mut h, from, by, Default::default()), "wall at {wall}");
+        let distance = distance_mm(&h);
+        assert!(distance > -14.0, "wall at {wall}: {distance}");
+        let cuts: Vec<f64> = crate::viewport::section_planes(&h.app).iter().map(|c| c.origin.x).collect();
+        assert!(cuts.len() == 2 && (cuts[0] - cuts[1] - 6.0).abs() < 1e-9 && (cuts[0] + distance - 3.0).abs() < 1e-9, "{cuts:?}, {distance}");
+    }
+
+    let mut h = box_in_view();
+    corner(&mut h);
+    let first = h.app.session.section[0];
+    menu_at(&mut h, [20.0, first.origin.y, 10.0]);
+    pick(&mut h, "Edit Section View");
+    h.app.dialog.as_mut().unwrap().extra.insert("planes_hidden".into(), json!(true));
+    h.frames(3);
+    let before = section_dialog(&h).0;
+    let other = seen(&h, [h.app.session.section[1].origin.x, 28.5, 1.5]);
+    assert!(crate::view_pick::section_plane_at(&h.app, other).is_some_and(|c| c.id != first.id), "the other plane's cut face");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(!crate::canvas::owns_pointer(&h.app, &proj, other), "clear of the rings");
+    assert!(left_drag(&mut h, other, egui::vec2(30.0, 30.0), Default::default()), "a selection box, as before");
+    assert_eq!(section_dialog(&h).0, before);
+}
+
 /// #32599: Delete on a row of the dialog's Saved sections list dropped the saved section and
 /// left its plane cutting the model, with no row left to name it; the next preview and Apply
 /// joined that plane. `inspect.section.delete` takes the section's planes off show with it.

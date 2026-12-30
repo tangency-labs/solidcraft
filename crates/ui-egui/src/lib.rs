@@ -454,6 +454,7 @@ mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
 pub(crate) mod section_look_at;
+pub(crate) mod section_plane_drag;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;

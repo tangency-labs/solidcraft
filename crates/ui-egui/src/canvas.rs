@@ -1338,6 +1338,30 @@ fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj:
     }
 }
 
+/// The thickness of an open Section Analysis that cuts a slice.
+fn slice_thickness(app: &SolveApp, d: &Dialog) -> Option<f64> {
+    let Kind::Section { slice: true, thickness, .. } = &d.kind else { return None };
+    crate::length_input::eval(&app.session.doc, thickness, ValueKind::Length).ok().filter(|t| t.is_finite() && *t >= 0.0)
+}
+
+/// The see-through squares that show where an open Section Analysis cuts, as they lie in the view,
+/// each with its middle: one centred on the rings, or a slice's two walls. None with Show Planes off.
+pub(crate) fn section_squares(app: &SolveApp, d: &Dialog, proj: &Proj) -> Vec<(Vec3, Vec<Pos2>)> {
+    if d.extra.get("planes_hidden").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
+    let Some((centre, n)) = crate::dialogs::section_shown(app, d) else { return Vec::new() };
+    let walls = match slice_thickness(app, d) {
+        Some(t) => {
+            let half = t.max(solidcraft_engine::SLICE_MIN_MM) / 2.0;
+            vec![half, -half]
+        }
+        None => vec![0.0],
+    };
+    let size = app.cam.half_height() * 0.4;
+    walls.into_iter().map(|wall| centre + n * wall).filter_map(|middle| Some((middle, offset_plane_quad(proj, middle, n, size)?))).collect()
+}
+
 fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>> {
     let u = n.cross(if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X }).normalized()?;
     let v = n.cross(u);
@@ -1640,29 +1664,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
     }
-    // A section shows the plane it places or moves as a see-through white square where it cuts,
-    // centred on the rings; a slice shows its two walls. Show Planes off hides them.
-    let slice = match &d.kind {
-        Kind::Section { slice: true, thickness, .. } => {
-            crate::length_input::eval(&app.session.doc, thickness, ValueKind::Length).ok().filter(|t| t.is_finite() && *t >= 0.0)
-        }
-        _ => None,
-    };
-    let planes_shown = d.extra.get("planes_hidden").and_then(serde_json::Value::as_bool) != Some(true);
-    if planes_shown && let Some((centre, n)) = crate::dialogs::section_shown(app, d) {
-        let walls = match slice {
-            Some(t) => {
-                let half = t.max(solidcraft_engine::SLICE_MIN_MM) / 2.0;
-                vec![half, -half]
-            }
-            None => vec![0.0],
-        };
-        for wall in walls {
-            if let Some(q) = offset_plane_quad(proj, centre + n * wall, n, half_height * 0.4) {
-                painter.extend(projected_polygon(&q, t.text.gamma_multiply(0.09), Stroke::new(1.2, t.text.gamma_multiply(0.43))));
-            }
-        }
+    // A section shows the plane it places or moves as a see-through white square where it cuts.
+    for (_, square) in section_squares(app, d, proj) {
+        painter.extend(projected_polygon(&square, t.text.gamma_multiply(0.09), Stroke::new(1.2, t.text.gamma_multiply(0.43))));
     }
+    let slice = slice_thickness(app, d);
     // A slice: a dimension arrow beside the Distance arrow, from wall to wall, drags its
     // thickness; both walls move, the slab staying centred on the plane.
     if let Some(t_mm) = slice
