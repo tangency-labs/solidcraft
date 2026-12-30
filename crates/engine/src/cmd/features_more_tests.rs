@@ -2924,6 +2924,38 @@ fn a_rib_ending_a_hair_inside_a_post_does_not_cross_a_gap_just_past_its_face() {
     assert!(!in_body(&s, "Body1", [9.999, 0.0, 9.0]) && !in_body(&s, "Body1", [9.999, 2.5, 9.0]), "the gap");
 }
 
+/// Slanted ribs that run on to a boss with a round at its foot and at its top. Where a rib's end
+/// comes near the end of a round, the round's torus carried on lies a hair from the boss's side or
+/// top. Taken for a second face there, it gave the rib slivers, and its join was refused. The
+/// volumes are those of 0.76.0, which looked for the rib's end without the exact faces.
+#[test]
+#[cfg(feature = "solidcore")]
+fn slanted_ribs_beside_a_boss_rounded_at_its_foot_and_top_join() {
+    // plate radius and height; boss radius and height; foot and top round; the rib's line and thickness
+    for (plate, boss, rounds, line, thickness, want) in [
+        ([38.7003, 2.5], [5.8206, 11.482], [0.9927, 5.2385], [[13.7352, 0.845], [6.8682, 10.2992]], 0.846, 12863.0518),
+        ([39.2789, 2.4902], [5.7744, 11.3888], [0.9876, 5.2995], [[13.6523, 0.8587], [6.8084, 10.4016]], 0.8433, 13139.1878),
+        ([38.0196, 2.5], [5.9131, 22.9363], [1.3655, 2.9566], [[13.0398, 2.2245], [6.561, 16.6741]], 1.1406, 13909.6924),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": plate[0], "height": plate[1], "base": [0, 0, -plate[1]], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"radius": boss[0], "height": boss[1], "base": [0, 0, 0], "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[boss[0], 0, 0]], "radius": rounds[0]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[boss[0], 0, boss[1]]], "radius": rounds[1]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSketch"}));
+        run(&mut s, "sketch.line", json!({"points": line, "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": thickness, "extend": true}));
+        assert_eq!(measure(&mut s)["body_count"], 1);
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-6, "{got} against {want}");
+    }
+}
+
 /// A round post barely thicker than the rib, r 3.005 against 6: at the rib's faces it is only
 /// 2 sqrt(3.005^2 - 9) = 0.35 deep, so the end stops inside it and not past its far side. The rib adds
 /// 40 x 6 x 10 less the half of the post it runs into: 10 times 3 sqrt(r^2 - 9) + r^2 asin(3 / r).
@@ -5956,6 +5988,87 @@ fn a_loft_of_three_or_more_sections_closes_at_a_point() {
     let m = solidcraft_kernel::measure(hull).unwrap();
     assert!(m.volume > cone * 1.02 && m.volume < PI * 225.0 * 30.0, "a bowed rail: {} against the cone's {cone}", m.volume);
     assert_ne!(before, s.doc.to_json(), "the rail sketches were added");
+}
+
+/// A sweep's guide rail is followed from its end by the path's start, in whatever order its curves
+/// were picked (#12106): a right triangle 8 across and 6 tall along 40, a quarter turn of radius 20
+/// and 20 more, its far corner on the outline 8 inside. From either end, and with the path picked
+/// from its far end too, it is the area, 24, times the way its middle goes, a third of the 8 inside.
+#[test]
+fn a_sweeps_guide_rail_is_followed_from_either_end() {
+    use std::f64::consts::PI;
+    let half = 0.5f64.sqrt();
+    let turn = |r: f64| json!([40.0 + r * half, 20.0 - r * half]);
+    let volume = 24.0 * (60.0 + (20.0 - 8.0 / 3.0) * PI / 2.0);
+    for (path, rail) in [(["p1", "p2", "p3"], ["r1", "r2", "r3"]), (["p1", "p2", "p3"], ["r3", "r2", "r1"]), (["p3", "p2", "p1"], ["r1", "r2", "r3"])]
+    {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        for (name, inside) in [("p", 0.0), ("r", 8.0)] {
+            let id = |i: usize| format!("{name}{i}");
+            run(&mut s, "sketch.line", json!({"points": [[0, inside], [40, inside]], "ids": [id(1)]}));
+            run(
+                &mut s,
+                "sketch.arc.three_point",
+                json!({"start": [40, inside], "through": turn(20.0 - inside), "end": [60.0 - inside, 20], "id": id(2)}),
+            );
+            run(&mut s, "sketch.line", json!({"points": [[60.0 - inside, 20], [60.0 - inside, 40]], "ids": [id(3)]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Wedge"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [8, 0], [0, 6], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sweep =
+            json!({"sketch": "Wedge", "path_sketch": "Path", "path": path, "rails": [{"curves": rail}], "operation": "new", "body_name": "Trim"});
+        run(&mut s, "solid.sweep", sweep);
+        let got = body_volume(&s, "Trim");
+        assert!(rel(got, volume) < 1e-3, "{path:?} {rail:?}: {got}, want {volume}");
+    }
+}
+
+/// A sweep along a guide rail joins a wall that the rail follows (#12106). An L of two walls 2 thick
+/// and 20 tall, 62 and 72 long, meets in a corner of radius 8 outside and 6 inside. A right triangle
+/// 2 wide and 10 tall runs along the inside at the top: the path 2 off the wall, the rail on it. The
+/// railed walls are splines a few micrometres off the corner, and the join was refused. Beside a
+/// path at one distance the rail changes nothing, so it is the wall, 2 (134 + 7 pi/2) 20, and the
+/// triangle's 10 along 134 and a quarter turn of radius 16/3 (its middle is 4/3 off the path).
+#[test]
+fn a_sweep_joins_the_wall_its_guide_rail_follows() {
+    use std::f64::consts::PI;
+    let half = 0.5f64.sqrt();
+    // from (60 - inside, -30) round the corner about (52, 32) to (-20, 40 - inside)
+    let outline = |s: &mut Session, name: &str, inside: f64| {
+        let (r, id) = (8.0 - inside, |i: usize| format!("{name}{i}"));
+        run(s, "sketch.line", json!({"points": [[60.0 - inside, -30], [60.0 - inside, 32]], "ids": [id(1)]}));
+        let through = [52.0 + r * half, 32.0 + r * half];
+        run(s, "sketch.arc.three_point", json!({"start": [60.0 - inside, 32], "through": through, "end": [52, 40.0 - inside], "id": id(2)}));
+        run(s, "sketch.line", json!({"points": [[52, 40.0 - inside], [-20, 40.0 - inside]], "ids": [id(3)]}));
+    };
+    let wall = 40.0 * (134.0 + 7.0 * PI / 2.0);
+    let strip = 10.0 * (134.0 + 16.0 / 3.0 * PI / 2.0);
+    for (y, rail) in [(-30, ["r1", "r2", "r3"]), (0, ["r1", "r2", "r3"]), (-30, ["r3", "r2", "r1"])] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+        outline(&mut s, "o", 0.0);
+        outline(&mut s, "i", 2.0);
+        run(&mut s, "sketch.line", json!({"points": [[60, -30], [58, -30]]}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 40], [-20, 38]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Wall", "profiles": [0], "distance": 20, "operation": "new", "body_name": "Wall"}));
+        assert!(rel(body_volume(&s, "Wall"), wall) < 1e-9);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+        outline(&mut s, "p", 4.0);
+        outline(&mut s, "r", 2.0);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Strip"}));
+        run(&mut s, "sketch.line", json!({"points": [[56, 20], [58, 20], [58, 10], [56, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sweep = json!({"sketch": "Strip", "path_sketch": "Path", "path": ["p1", "p2", "p3"], "rails": [{"curves": rail}], "operation": "join"});
+        run(&mut s, "solid.sweep", sweep);
+        let got = body_volume(&s, "Wall");
+        assert!(rel(got, wall + strip) < 1e-9, "{y} {rail:?}: {got}, want {}", wall + strip);
+        assert_eq!(s.model.state().bodies.len(), 1);
+    }
 }
 
 /// #34991 review: a loft to a point whose point is not past its last section is refused, with

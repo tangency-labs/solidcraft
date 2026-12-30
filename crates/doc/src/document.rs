@@ -2799,6 +2799,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = ["-X margin", "+X margin", "-Y margin", "+Y margin", "-Z margin", "+Z margin"])]
         margins: Option<[Expr; 6]>,
+        /// Bound the bodies where their parts stand, seen from the feature's component, each
+        /// further placement in `bodies` (`Block (Part:2)`) where it stands. Off in a feature
+        /// saved without it: its box is around the bodies as their own components have them, so a
+        /// box in an old design stays where it was.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
     },
     /// A tube along a chain of sketch curves, or along a chain of a body's edges (solid, or
     /// hollow with a wall thickness).
@@ -8020,6 +8026,12 @@ pub struct Feature {
     /// keeps a face per segment, so the faces its later features picked keep their names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_whole_sides: bool,
+    /// Where a Frame Member's fitted end leaves two pieces equally far from it, the one lying higher is
+    /// kept (then the one farther along +Y, then +X, #44401), where older builds let rounding tell them
+    /// apart, which changed with the way the line was drawn. Set on a Frame Member when it is made; one
+    /// without it (saved before then) keeps the piece it was built with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub equal_piece_by_place: bool,
     /// A Trim/Extend made with several rails can follow one continuous cylinder across a
     /// pipe splice. Earlier trims used a tangent plane, whose face later features can name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -8041,6 +8053,14 @@ pub struct Feature {
     /// after the face of another body it lies on, where it lies on one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_face_history: bool,
+    /// A Stitch saved before #40540 (format 105 or older) names its faces from geometry
+    /// (`ModelBody::new`) instead of from history, preserving the spatial tie order of
+    /// multi-profile Patch facets and positional `F<stitch>:face:<k>` names (#44858). Marked as
+    /// designs of format 105 or older are read and saved with the design so later saves keep it;
+    /// Stitches from 0.77.0, 0.78.0 and new designs stay unmarked and keep exact face history
+    /// (#20633).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub geometry_face_names: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -8228,6 +8248,13 @@ impl Feature {
             [one] => one.strip_prefix(PART_SCOPE)?.parse().ok(),
             _ => None,
         }
+    }
+
+    /// The names of every body this feature makes: its own, the pieces a join leaves apart and the
+    /// material a cut keeps.
+    pub(crate) fn made_names(&self) -> impl Iterator<Item = &str> {
+        let kept = if self.keep_removed { self.kept_names.as_slice() } else { &[] };
+        self.body_names.iter().chain(&self.split_names).chain(kept).map(|n| n.trim())
     }
 
     /// Every body name stored in the feature: of the bodies it makes, of the material a cut kept
@@ -9312,6 +9339,10 @@ pub struct Document {
     /// it saves.
     #[serde(default, skip_serializing_if = "Visibility::is_empty")]
     pub visibility: Visibility,
+    /// Per-placement Browser order. A top-level key survives a save in an older
+    /// build even if it removes the last visibility setting it understands.
+    #[serde(default, skip_serializing_if = "crate::placement_order::Orders::is_empty")]
+    pub placement_orders: crate::placement_order::Orders,
     /// Kept at the top level so older builds preserve these paths even when an edit removes
     /// the last setting they know about and they omit the whole visibility record.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -9369,6 +9400,9 @@ impl PartialEq for Document {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Visibility {
+    /// Live Browser order. The design carries it at the top level on disk.
+    #[serde(skip)]
+    pub placement_orders: crate::placement_order::Orders,
     /// Bodies by name.
     pub hidden_bodies: Vec<String>,
     /// Exact occurrence placements hidden with all descendants.
@@ -9467,7 +9501,8 @@ impl Visibility {
 impl Visibility {
     /// Nothing hidden or shown one by one (the default view).
     pub fn is_empty(&self) -> bool {
-        self.hidden_bodies.is_empty()
+        self.placement_orders.is_empty()
+            && self.hidden_bodies.is_empty()
             && self.hidden_occurrences.is_empty()
             && self.hidden_origin.is_empty()
             && self.hidden_sketches.is_empty()
@@ -9801,12 +9836,14 @@ impl Document {
     /// Move the saved view into the session, where the sketch eyes and paths travel together.
     pub fn take_visibility(&mut self) -> Visibility {
         let mut view = std::mem::take(&mut self.visibility);
+        view.placement_orders = std::mem::take(&mut self.placement_orders);
         view.hidden_sketch_copies.append(&mut self.hidden_sketch_copies);
         view
     }
 
     /// Store the view in the design for saving. See [`Self::hidden_sketch_copies`].
     pub fn set_visibility(&mut self, mut view: Visibility) {
+        self.placement_orders = std::mem::take(&mut view.placement_orders);
         self.hidden_sketch_copies = std::mem::take(&mut view.hidden_sketch_copies);
         self.visibility = view;
     }
@@ -10009,6 +10046,7 @@ impl Document {
             design_notes: Default::default(),
             visibility: Visibility::default(),
             hidden_sketch_copies: Default::default(),
+            placement_orders: Default::default(),
             weld_sequence: Vec::new(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
@@ -10560,6 +10598,7 @@ impl Document {
             design_notes,
             visibility,
             hidden_sketch_copies,
+            placement_orders,
             weld_sequence,
             drawings,
             plugin_data,
@@ -10578,6 +10617,7 @@ impl Document {
                 || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
+            && *placement_orders == other.placement_orders
             && *view_frame == other.view_frame
             && *home_view == other.home_view
             && *named_views == other.named_views
@@ -11770,10 +11810,12 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             section_whole_sides: false,
+            equal_piece_by_place: false,
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
+            geometry_face_names: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,
             pattern_names_in_order: false,

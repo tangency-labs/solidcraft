@@ -793,6 +793,37 @@ pub(crate) fn delete_checked_features(app: &mut SolveApp, ids: Vec<u64>, groups:
     }
 }
 
+/// How many names the Dependents button writes out; the others are counted.
+const DEPENDENTS_NAMED: usize = 8;
+
+/// The Dependents button (INSPECT ▸ HISTORY): name in the status line what uses the features
+/// `ids`, in timeline order (#6549). It reads the graph the 2D Timeline draws its outlines from,
+/// so both give the same answer and nothing is evaluated. Images that take their size from one of
+/// these features come last.
+pub(crate) fn show_dependents(app: &mut SolveApp, ids: &[u64]) {
+    let doc = &app.session.doc;
+    let graph = crate::timeline_2d::deps::DependencyGraph::from_doc(doc);
+    let using: std::collections::BTreeSet<u64> = ids.iter().filter_map(|id| graph.dependents_of(*id)).flatten().copied().collect();
+    let picked: Vec<String> = doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| crate::i18n::tr_name(&f.name)).collect();
+    let features = doc.features.iter().filter(|f| using.contains(&f.id) && !ids.contains(&f.id)).map(|f| f.name.as_str());
+    let sized_by = |sketch: u64| ids.contains(&sketch) || using.contains(&sketch);
+    let images = doc.canvases.iter().filter(|c| c.anchor.as_ref().is_some_and(|a| sized_by(a.sketch))).map(|c| c.name.as_str());
+    let mut names: Vec<String> = features.chain(images).map(crate::i18n::tr_name).collect();
+    let picked = picked.join(", ");
+    let text = if names.is_empty() {
+        tr!(app, "ui.dependents_none", name = &picked).to_string()
+    } else {
+        let more = names.len().saturating_sub(DEPENDENTS_NAMED);
+        names.truncate(DEPENDENTS_NAMED);
+        let mut list = names.join(", ");
+        if more > 0 {
+            list = format!("{list} {}", tr!(app, "delete.and_more", count = &more.to_string()));
+        }
+        tr!(app, "ui.dependents_used_by", name = &picked, list = &list).to_string()
+    };
+    app.set_localized_status(text, false);
+}
+
 /// `timeline.delete`'s parameters for these features and timeline folders.
 pub(crate) fn delete_params(features: &[u64], groups: &[ObjectId]) -> Value {
     if groups.is_empty() { json!({ "features": features }) } else { json!({ "features": features, "groups": groups }) }

@@ -47,6 +47,7 @@ mod profiles3d;
 pub mod profiling;
 mod quantities;
 mod region_offset;
+mod released_offset;
 mod rounds;
 mod shape;
 mod solver;

@@ -2316,6 +2316,9 @@ pub struct Session {
     /// Bodies' contact meshes (shared with scratch copies): a joint driven again meshes no body
     /// that did not change.
     contact_meshes: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ContactMeshes>>,
+    /// The pairs of bodies the last joint drive with contact sets on found clear, and where (shared with
+    /// scratch copies): the next drive does not decide them again where both bodies still stand there.
+    contact_clear: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ClearPairs>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
     /// Successful undo and redo steps, including steps that only change visibility.
@@ -3671,6 +3674,7 @@ impl Session {
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
+            contact_clear: Default::default(),
             doc_generation: 0,
             history_traversals: 0,
             clipboard: Vec::new(),
@@ -5709,7 +5713,12 @@ impl Session {
     pub(crate) fn record_joints_placed(&mut self, solved: &solidcraft_doc::joints::Solution) {
         self.joints_placed();
         self.joint_issues_known = true;
-        let issues = JointIssues::of(solved);
+        let mut issues = JointIssues::of(solved);
+        if let Some(hint) = solidcraft_doc::joints::flip_that_fits(&self.doc, &self.model.state(), solved) {
+            for why in issues.conflicts.values_mut() {
+                why.push_str(&hint);
+            }
+        }
         if *self.joint_issues != issues {
             self.joint_issues = Arc::new(issues);
         }
@@ -8517,6 +8526,7 @@ impl Session {
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
+            contact_clear: self.contact_clear.clone(),
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
@@ -8828,6 +8838,7 @@ impl Session {
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
+            contact_clear: Default::default(),
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
@@ -10315,6 +10326,7 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
                     && start.hidden_sketch_copies.get(id) == live.hidden_sketch_copies.get(id))
         })
         .collect();
+    live.placement_orders.merge(&start.placement_orders, ran.placement_orders);
     live.hidden_sketches.retain(|id| !moved.contains(id));
     live.hidden_sketch_copies.retain(|id, _| !moved.contains(id));
     live.hidden_sketch_copies.extend(ran.hidden_sketch_copies.into_iter().filter(|(id, _)| moved.contains(id)));
@@ -10753,6 +10765,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         design_notes,
         visibility,
         hidden_sketch_copies,
+        placement_orders,
         weld_sequence,
         drawings,
         next_component_color_index,
@@ -10838,6 +10851,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *design_notes == b.design_notes
         && *visibility == b.visibility
         && *hidden_sketch_copies == b.hidden_sketch_copies
+        && *placement_orders == b.placement_orders
         && *weld_sequence == b.weld_sequence
         && *drawings == b.drawings
         && *next_component_color_index == b.next_component_color_index
