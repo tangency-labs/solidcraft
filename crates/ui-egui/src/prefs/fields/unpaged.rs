@@ -81,6 +81,13 @@ macro_rules! unpaged_preferences {
             /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
             /// references, for the next new Hole. Set by the app; no page reset discards it.
             hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();
+            /// A Single hole's pick near a sketch point that lies off the picked face (a sketch on
+            /// another plane, a projected circle centre) takes the point, where it lands on the face
+            /// along the face's normal, and the hole follows it (#34771). A mode of the Hole tool, set
+            /// in the Options of its dialog and kept for the next time, across restarts too; no
+            /// Preferences page shows or resets it. Off by default: such a pick stays where it was
+            /// clicked.
+            hole_off_face_points: bool = false;
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
@@ -105,6 +112,12 @@ macro_rules! unpaged_preferences {
             /// with `entry`), newest first, by qualified id. No page reset discards them.
             #[serde(deserialize_with = "strings_that_read")]
             library_recent: std::collections::VecDeque<String> = Default::default();
+            /// In the Line tool, the way the pointer leaves the chain's last point says how an arc
+            /// starts there: tangent to the last line, or square to it (#41399). It also offers a
+            /// switch between lines and arcs. A mode of the Line tool, set in the Sketch Palette
+            /// while it runs and kept for the next time; no Preferences page shows or resets it. Off
+            /// (the default): every arc of the chain is tangent, as before.
+            line_arc_by_direction: bool = false;
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
@@ -153,6 +166,9 @@ macro_rules! unpaged_preferences {
             /// in any design and across restarts, so a name is typed once. Set by the window; no
             /// Preferences page shows or resets it. Empty until a row is added with one.
             revision_drawn_last: String = String::new();
+            /// Save as mesh: how flat faces were last meshed (`shaped`, the default, or `compact`: each
+            /// flat face from its boundary alone, so a solid converted from a mesh keeps its triangle count).
+            save_mesh_flat_faces: String = "shaped".into();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
@@ -183,6 +199,9 @@ macro_rules! unpaged_preferences {
             /// that is already there keeps it; no Preferences page shows or resets this. Off (the default): a
             /// new sketch shows its grid.
             sketch_grid_hidden: bool = false;
+            /// Line's Infer constraints option in the Sketch Palette. Point snaps still connect
+            /// the endpoints when it is off.
+            sketch_infer_constraints: bool = true;
             /// While a sketch is edited, clicks, tool picks, snaps and Select Other in the view find only
             /// that sketch's own curves, points and profiles, and an origin axis that is its own x or y
             /// axis (#29459). Project, Intersect, Include 3D Geometry, Project To Surface, Intersection
@@ -207,6 +226,9 @@ macro_rules! unpaged_preferences {
             slicer_copy_overwrite: bool = false;
             /// The line about sending again replacing the slicer's file has been shown.
             slicer_resend_hint_seen: bool = false;
+            /// Send to Slicer: each body of a 3MF sent as an object of its own, not a placed component's
+            /// bodies as one (#35939); the Send window's choice, kept for the next send.
+            slicer_separate_objects: bool = false;
             /// The 3D mice read through smed (`smed V:P`) that are done taking over what was saved for them
             /// read directly (`space_mouse::adopt_direct_settings`): they have a calibration or button jobs of
             /// their own, carried over or set before, so a later reset of those stays a reset. Kept when settings

@@ -1,8 +1,8 @@
 //! Moving timeline features (sketches included) into another component.
 //!
 //! It is an organisational change: ids, names and timeline positions stay, nothing is copied, and
-//! the geometry stays where it is in the world (a moved feature's picks, planes and directions are
-//! re-expressed in the new component's frame). Bodies follow the feature that made them. The move
+//! the geometry stays where it is in the world. Picks, planes and directions are re-expressed in
+//! the frame that owns them: the feature's or the edited body's. Bodies follow the feature that made them. The move
 //! is made on a scratch copy and the whole timeline is evaluated; the result is adopted only when
 //! no feature, moved or left behind, gained an error and every body is where it was in the world.
 //! Otherwise nothing changes.
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, ModelBody, is_identity, mat_inverse, mat_mul};
 use solidcraft_sketch::LinkSource;
 
-use super::super::clipboard::{explicit_planes, external_plane_placement};
+use super::super::clipboard::{CopiedProfile, Turned, explicit_planes, external_plane_placement, keep_axes_with_profiles};
 use super::*;
 use crate::params::name_or_id_values;
 
@@ -80,21 +80,13 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     let dest_path = s.doc.first_path(dest);
     let before_errors: BTreeMap<u64, bool> = s.doc.features.iter().map(|f| (f.id, s.model.result(f.id).is_some_and(|r| r.error.is_some()))).collect();
 
-    // Points kept on a body (an extension's, #32918; a surface fillet's, #37978) move with that body, whichever feature
-    // moves: re-expressed in the new component where the body moves (its origin moves), left as
-    // they are where it stays.
+    // Points kept on a body (an extension's, #32918; a surface fillet's, #37978; a surface match's,
+    // #36313) move with that body, whichever feature moves: re-expressed in the new component where
+    // the body moves (its origin moves), left as they are where it stays.
     let body_delta = |name: &str| -> Option<solidcraft_doc::Mat> {
         let origin = origins.get(name).filter(|id| moving.contains(*id))?;
         let from = s.doc.feature(*origin)?.component;
         Some(mat_mul(&to_dest, &s.doc.component_transform(from)))
-    };
-    let picks_on_bodies = |k: &FeatureKind| {
-        matches!(
-            k,
-            FeatureKind::SurfaceExtend { picks_on_bodies: true, .. }
-                | FeatureKind::SurfaceFillet { picks_on_bodies: true, .. }
-                | FeatureKind::SurfaceChamfer { picks_on_bodies: true, .. }
-        )
     };
 
     // How far the bodies a Scale works on move: its point and directions are in their frame. Read
@@ -107,6 +99,17 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             if moving.contains(&of.id) { mat_mul(&to_dest, &s.doc.component_transform(of.component)) } else { solidcraft_doc::IDENTITY }
         };
         Some(made.and_then(|id| s.doc.feature(id)).map_or_else(|| delta(f), delta))
+    };
+
+    let turned: Vec<Turned> = {
+        let state = s.model.state();
+        let of = |old: &Feature| Turned {
+            id: old.id,
+            original: old.kind.clone(),
+            before: CopiedProfile::of(&s.doc, &state, old),
+            moved: mat_mul(&to_dest, &s.doc.component_transform(old.component)),
+        };
+        moved.iter().filter(|old| old.kind.turning_axis().is_some()).map(of).collect()
     };
 
     let mut scratch = s.scratch();
@@ -124,9 +127,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
-            f.kind.transform_geometry_with_bodies(&delta, &body_delta);
-        } else if picks_on_bodies(&f.kind) {
-            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
+            s.model.state_before(old.id).reframe_feature_geometry(&mut f.kind, &delta, &body_delta);
+        } else if f.kind.keeps_picks_on_bodies() {
+            s.model.state_before(f.id).reframe_feature_geometry(&mut f.kind, &solidcraft_doc::IDENTITY, &body_delta);
         }
         // A Boundary Fill's cells are in its first tool's frame: they move with the tool, below.
         if let (FeatureKind::BoundaryFill { cells, .. }, FeatureKind::BoundaryFill { cells: kept, .. }) = (&mut f.kind, &old.kind) {
@@ -158,8 +161,8 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         if moving.contains(&f.id) {
             continue;
         }
-        if picks_on_bodies(&f.kind) {
-            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
+        if f.kind.keeps_picks_on_bodies() {
+            s.model.state_before(f.id).reframe_feature_geometry(&mut f.kind, &solidcraft_doc::IDENTITY, &body_delta);
         }
         if let Some(bodies) = scaled_delta(f) {
             f.kind.transform_geometry_on_bodies(&solidcraft_doc::IDENTITY, &bodies);
@@ -345,6 +348,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_doc::project::capture_missing_sketch_references(doc, sketch, None)?;
     }
     scratch.refresh();
+    keep_axes_with_profiles(&mut scratch, &turned);
     // Any feature that gains an error, moved or left behind, stops the move.
     let broken = scratch
         .doc
