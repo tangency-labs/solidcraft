@@ -835,7 +835,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("solid.pattern.rectangular", &["20", "20", "100", "100"]),
         ("solid.pattern.path", &["20", ""]),
         ("solid.pipe", &["5", ""]),
-        ("solid.bounding_solid", &["2"]),
+        // The one margin, then the margin of each side (#17043).
+        ("solid.bounding_solid", &["2", "2", "2", "2", "2", "2", "2"]),
         ("solid.move", &["0", "0", "0"]),
         ("construct.plane.offset", &["0"]),
         ("inspect.section", &["0"]),
