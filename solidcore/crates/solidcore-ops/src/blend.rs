@@ -165,6 +165,7 @@ mod round_into_wall;
 mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
+mod touching_sphere_rims;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
@@ -7558,6 +7559,11 @@ fn blend_routes(
                     made,
                 });
             }
+        }
+        if let Some(made) = crate::attempts::run_opt("ops.blend.touching_sphere_rims", || {
+            touching_sphere_rims::round_touching_sphere_rims(body, asked, options)
+        })? {
+            return Ok(made);
         }
         if let Some(made) = crate::attempts::run_opt("ops.blend.touching_faces_first", || {
             touching_faces_first(body, asked, options)

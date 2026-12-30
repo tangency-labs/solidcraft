@@ -5095,3 +5095,70 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
 }
+
+/// #44267: a sphere of radius `10 * sqrt(2)` cut flat by two orthogonal planes at distance 10
+/// from the centre (touching at one point on the sphere), with both circular rims rounded at `r`.
+/// Each plane cuts a cap of height `R - 10`; a round of radius `r` on a rim of radius `10` at
+/// height `h = 10` is a torus of major radius `rho = sqrt((R - r)^2 - (h - r)^2)` and tube radius
+/// `r`, removing `pi * (V_cap(R, h) -> rounded cap)` from the ball. The two flats touch at one
+/// point and share no edge, so each rim keeps its own torus round intersected with the solid
+/// (rather than rolling an extra cylinder between the two flats):
+/// - before rounding: `V0 = 4/3 * pi * R^3 - 2 * pi/3 * (R - 10)^2 * (2*R + 10) = 10471.975512 mm^3`
+/// - one rim at `r = 1`: `10470.537641 mm^3`
+/// - both rims at `r = 0.25, 1, 3`: `10471.805737`, `10469.137914`, `10442.337729 mm^3`.
+#[test]
+fn two_touching_round_rims_on_a_sphere_keep_their_exact_volume() {
+    let r_ball = 200.0_f64.sqrt();
+    let placements: [(&str, [f64; 3], [f64; 3], [f64; 3], [f64; 3]); 3] = [
+        ("yz", [-30.0, 10.0, -30.0], [-30.0, -30.0, 10.0], [0.0, 10.0, -10.0], [0.0, -10.0, 10.0]),
+        ("xz", [10.0, -30.0, -30.0], [-30.0, -30.0, 10.0], [10.0, 0.0, -10.0], [-10.0, 0.0, 10.0]),
+        ("xy", [10.0, -30.0, -30.0], [-30.0, 10.0, -30.0], [10.0, -10.0, 0.0], [-10.0, 10.0, 0.0]),
+    ];
+    let make = |c1: [f64; 3], c2: [f64; 3]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": r_ball, "body_name": "Ball"}));
+        for corner in [c1, c2] {
+            let size =
+                [if corner[0] > 0.0 { 30.0 } else { 60.0 }, if corner[1] > 0.0 { 30.0 } else { 60.0 }, if corner[2] > 0.0 { 30.0 } else { 60.0 }];
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": "cut", "targets": ["Ball"]}),
+            );
+        }
+        s
+    };
+
+    for (name, c1, c2, p1, p2) in placements {
+        for (radius, want) in [(0.25, 10_471.805_737), (1.0, 10_469.137_914), (3.0, 10_442.337_729)] {
+            let mut s = make(c1, c2);
+            let reply = run(&mut s, "solid.fillet", json!({"body": "Ball", "edges": [p1, p2], "radius": radius}));
+            assert!(reply["warning"].is_null(), "{name} r={radius}: {reply}");
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-3, "{name} r={radius}: got {got}, want {want}");
+            let state = s.model.state();
+            let body = &state.body("Ball").unwrap().body;
+            assert_eq!(body.shell_count(), 1, "{name} r={radius}");
+            assert!(body.validity().is_empty(), "{name} r={radius}: {:?}", body.validity());
+        }
+    }
+
+    // Sequential: one flat's rim first (`faces` with `tangent_chain: false` so the chain does not
+    // cross the tangent touch point onto the second rim), then the second flat's rim (with default
+    // `tangent_chain: true`).
+    for (name, c1, c2, f1, f2) in [
+        ("yz", placements[0].1, placements[0].2, [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]),
+        ("xy", placements[2].1, placements[2].2, [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]),
+    ] {
+        let mut s = make(c1, c2);
+        run(&mut s, "solid.fillet", json!({"body": "Ball", "faces": [f1], "radius": 1.0, "tangent_chain": false}));
+        assert!((volume(&mut s) - 10_470.537_641).abs() < 1e-3, "{name} first: {}", volume(&mut s));
+        let r2 = run(&mut s, "solid.fillet", json!({"body": "Ball", "faces": [f2], "radius": 1.0}));
+        assert!(r2["warning"].is_null(), "{name} second: {r2}");
+        assert!((volume(&mut s) - 10_469.137_914).abs() < 1e-3, "{name} second: {}", volume(&mut s));
+        let state = s.model.state();
+        let body = &state.body("Ball").unwrap().body;
+        assert_eq!(body.shell_count(), 1, "{name} sequential");
+        assert!(body.validity().is_empty(), "{name} sequential: {:?}", body.validity());
+    }
+}

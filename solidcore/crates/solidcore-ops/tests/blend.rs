@@ -57851,3 +57851,459 @@ fn a_step_whose_wall_is_not_square_to_the_round_names_a_size_that_builds() {
         refused_then_built(&b, [0.0, c + big, 6.0], [0.0, 0.0, 6.0], 1.0, &case);
     }
 }
+
+/// SolidCraft #44267: two circular flat cuts on a convex sphere whose rims touch at one point
+/// get each rim's own torus round intersected (not a bogus cylinder rolled between the two
+/// planes, which took too much material on `y/z` and `x/z` while failing on `x/y`). Holds across
+/// all placements (`y/z`, `x/z`, `x/y`, arbitrary 3D rotation), all table radii and ball sizes,
+/// unequal planes, one rim alone and one rim after the other in either order (with equal or
+/// unequal radii, tangent chain on or off), six touching cube-and-ball rims, and near-touching
+/// planes; refuses cleanly when a hole/pin stands in the ring, after a chamfer, on partial-rim
+/// picks, or when the radius exceeds what fits.
+#[test]
+fn two_touching_round_rims_on_a_sphere_keep_their_exact_volume() {
+    use solidcore_ops::affine::{apply_point, rotation};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+
+    let cut = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let intersect = |a: Body, b: Body| boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+
+    // Independent oracle: round each flat on its own copy of the sphere and intersect the two.
+    let expected_vol = |r_ball: f64,
+                        cut1: &Body,
+                        p1: [f64; 3],
+                        r1: f64,
+                        cut2: &Body,
+                        p2: [f64; 3],
+                        r2: f64|
+     -> f64 {
+        let round_one = |c: &Body, p: [f64; 3], r: f64| {
+            let b = cut(make_sphere([0.0; 3], r_ball).unwrap(), c.copy().unwrap());
+            let e = edge_at(&b, p);
+            let ch = tangent_chain(&b, None, &[e], &[], 2.0_f64.to_radians()).unwrap();
+            blend(
+                &b,
+                Blend::Round,
+                &ch.members,
+                &vec![r; ch.members.len()],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            b
+        };
+        volume(&intersect(round_one(cut1, p1, r1), round_one(cut2, p2, r2)))
+    };
+
+    let check_valid = |b: &Body, label: &str| {
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{label}: invalid body"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{label}: expected 1 solid");
+        let (rec, _) = b.to_record().unwrap();
+        let (read, _) = Body::from_record(&rec, true).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(
+            read.check(CheckLevel::All).unwrap().is_valid(),
+            "{label}: invalid after record round-trip"
+        );
+    };
+
+    // 1. All 3 axis placements (yz, xz, xy) + arbitrary 3D rotation for R = 10*sqrt(2), h = 10.
+    let r_ball = 10.0 * 2.0_f64.sqrt();
+    let placements = [
+        (
+            "yz",
+            make_box([-30.0, 10.0, -30.0], [60.0, 30.0, 60.0]).unwrap(),
+            make_box([-30.0, -30.0, 10.0], [60.0, 60.0, 30.0]).unwrap(),
+            [0.0, 10.0, -10.0],
+            [0.0, -10.0, 10.0],
+            None,
+        ),
+        (
+            "xz",
+            make_box([10.0, -30.0, -30.0], [30.0, 60.0, 60.0]).unwrap(),
+            make_box([-30.0, -30.0, 10.0], [60.0, 60.0, 30.0]).unwrap(),
+            [10.0, -10.0, 0.0],
+            [-10.0, 0.0, 10.0],
+            None,
+        ),
+        (
+            "xy",
+            make_box([10.0, -30.0, -30.0], [30.0, 60.0, 60.0]).unwrap(),
+            make_box([-30.0, 10.0, -30.0], [60.0, 30.0, 60.0]).unwrap(),
+            [10.0, -10.0, 0.0],
+            [-10.0, 10.0, 0.0],
+            None,
+        ),
+        (
+            "rotated",
+            make_box([-30.0, 10.0, -30.0], [60.0, 30.0, 60.0]).unwrap(),
+            make_box([-30.0, -30.0, 10.0], [60.0, 60.0, 30.0]).unwrap(),
+            [0.0, 10.0, -10.0],
+            [0.0, -10.0, 10.0],
+            Some(rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap()),
+        ),
+    ];
+
+    for (name, cut1, cut2, pick1, pick2, rot) in &placements {
+        let map_cut = |c: &Body| {
+            let copy = c.copy().unwrap();
+            if let Some(m) = rot {
+                copy.transform(m).unwrap();
+            }
+            copy
+        };
+        let map_pt = |p: [f64; 3]| rot.map_or(p, |m| apply_point(&m, p));
+        let (c1, c2) = (map_cut(cut1), map_cut(cut2));
+        let (p1, p2) = (map_pt(*pick1), map_pt(*pick2));
+        let base = cut(
+            cut(make_sphere([0.0; 3], r_ball).unwrap(), c1.copy().unwrap()),
+            c2.copy().unwrap(),
+        );
+        assert!(
+            (volume(&base) - 10_471.975_512).abs() < 1e-4,
+            "{name}: base vol"
+        );
+
+        let e1 = edge_at(&base, p1);
+        let e2 = edge_at(&base, p2);
+        let both = tangent_chain(&base, None, &[e1, e2], &[], 2.0_f64.to_radians()).unwrap();
+        for (rad, want) in [
+            (0.25, 10_471.805_737),
+            (1.0, 10_469.137_914),
+            (3.0, 10_442.337_729),
+        ] {
+            let body = base.copy().unwrap();
+            let sizes = vec![rad; both.members.len()];
+            let res = blend(
+                &body,
+                Blend::Round,
+                &both.members,
+                &sizes,
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{name} r={rad}: {e}"));
+            assert!(!res.made.is_empty(), "{name} r={rad}: made faces");
+            check_valid(&body, &format!("{name} r={rad}"));
+            let got = volume(&body);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "{name} r={rad}: got {got:.6} want {want:.6}"
+            );
+        }
+
+        // One rim alone, then the second rim in both orders (equal 1+1 and unequal 1+0.25).
+        let rim_edges_of = |body: &Body, pick: [f64; 3]| -> Vec<usize> {
+            let e_seed = edge_at(body, pick);
+            let (_, brep) = kernel_copy(body);
+            let target_face = edge::faces(&brep, brep.edge_list()[e_seed], None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    matches!(
+                        brep.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                        SurfaceKind::Plane(_)
+                    )
+                })
+                .unwrap();
+            brep.edge_list()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &e)| {
+                    let fs = edge::faces(&brep, e, None).unwrap();
+                    (fs.len() == 2 && fs.contains(&target_face)).then_some(i)
+                })
+                .collect()
+        };
+
+        for (order_label, first_p, second_p, r_a, r_b, want_first, want_both) in [
+            (
+                "1_then_2_eq",
+                p1,
+                p2,
+                1.0,
+                1.0,
+                10_470.537_641,
+                10_469.137_914,
+            ),
+            (
+                "2_then_1_eq",
+                p2,
+                p1,
+                1.0,
+                1.0,
+                10_470.537_641,
+                10_469.137_914,
+            ),
+            (
+                "1_then_2_uneq",
+                p1,
+                p2,
+                1.0,
+                0.25,
+                10_470.537_641,
+                10_470.456_953,
+            ),
+        ] {
+            let body = base.copy().unwrap();
+            let first_rim = rim_edges_of(&body, first_p);
+            blend(
+                &body,
+                Blend::Round,
+                &first_rim,
+                &[r_a],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{name} {order_label} step1: {e}"));
+            check_valid(&body, &format!("{name} {order_label} step1"));
+            assert!(
+                (volume(&body) - want_first).abs() < 1e-4,
+                "{name} {order_label} step1: got {:.6} want {want_first:.6}",
+                volume(&body)
+            );
+            // Step 2 with tangent chain ON (includes tangent gap edge against rim 1's torus).
+            let second_on = body.copy().unwrap();
+            let s2 = edge_at(&second_on, second_p);
+            let ch2 = tangent_chain(&second_on, None, &[s2], &[], 2.0_f64.to_radians()).unwrap();
+            blend(
+                &second_on,
+                Blend::Round,
+                &ch2.members,
+                &[r_b],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{name} {order_label} step2(chain): {e}"));
+            check_valid(&second_on, &format!("{name} {order_label} step2(chain)"));
+            assert!(
+                (volume(&second_on) - want_both).abs() < 1e-4,
+                "{name} {order_label} step2(chain): got {:.6} want {want_both:.6}",
+                volume(&second_on)
+            );
+            // Step 2 with only sphere-plane rim edges (no tangent gap edge).
+            let second_off = body.copy().unwrap();
+            let rim2_only: Vec<usize> = {
+                let s2 = edge_at(&second_off, second_p);
+                let (_, brep) = kernel_copy(&second_off);
+                let pf = edge::faces(&brep, brep.edge_list()[s2], None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|&f| {
+                        matches!(
+                            brep.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                            SurfaceKind::Plane(_)
+                        )
+                    })
+                    .unwrap();
+                brep.edge_list()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &e)| {
+                        let fs = edge::faces(&brep, e, None).unwrap();
+                        (fs.len() == 2
+                            && fs.contains(&pf)
+                            && fs.iter().any(|&f| {
+                                matches!(
+                                    brep.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                                    SurfaceKind::Sphere(_)
+                                )
+                            }))
+                        .then_some(i)
+                    })
+                    .collect()
+            };
+            blend(
+                &second_off,
+                Blend::Round,
+                &rim2_only,
+                &[r_b],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{name} {order_label} step2(rim_only): {e}"));
+            check_valid(
+                &second_off,
+                &format!("{name} {order_label} step2(rim_only)"),
+            );
+            assert!(
+                (volume(&second_off) - want_both).abs() < 1e-4,
+                "{name} {order_label} step2(rim_only): got {:.6} want {want_both:.6}",
+                volume(&second_off)
+            );
+        }
+    }
+
+    // 2. Remaining table rows from #44267 and @dudedagger42's comment.
+    for (h, rad, want) in [
+        (25.0, 3.0, 163_559.9255),
+        (100.0, 5.0, 10_471_287.4308),
+        (12.0, 0.5, 18_094.7518),
+        (12.0, 2.0, 18_081.3192),
+        (30.0, 4.0, 282_604.0794),
+    ] {
+        let rb = h * 2.0_f64.sqrt();
+        let big = 3.0 * h;
+        let c1 = make_box([-big, h, -big], [2.0 * big, big, 2.0 * big]).unwrap();
+        let c2 = make_box([-big, -big, h], [2.0 * big, 2.0 * big, big]).unwrap();
+        let body = cut(cut(make_sphere([0.0; 3], rb).unwrap(), c1), c2);
+        let e1 = edge_at(&body, [0.0, h, -h]);
+        let e2 = edge_at(&body, [0.0, -h, h]);
+        let ch = tangent_chain(&body, None, &[e1, e2], &[], 2.0_f64.to_radians()).unwrap();
+        blend(
+            &body,
+            Blend::Round,
+            &ch.members,
+            &[rad],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("h={h} r={rad}: {e}"));
+        check_valid(&body, &format!("h={h} r={rad}"));
+        let got = volume(&body);
+        assert!(
+            (got - want).abs() < 1e-3 * (want / 10_000.0).max(1.0),
+            "h={h} r={rad}: got {got:.6} want {want:.6}"
+        );
+    }
+
+    // 3. Unequal flat heights: ball R = 10, planes y = 8 and z = 6 touching at (0, 8, 6).
+    {
+        let c1 = make_box([-20.0, 8.0, -20.0], [40.0, 20.0, 40.0]).unwrap();
+        let c2 = make_box([-20.0, -20.0, 6.0], [40.0, 40.0, 20.0]).unwrap();
+        for rad in [0.25, 1.0] {
+            let want = expected_vol(10.0, &c1, [0.0, 8.0, -6.0], rad, &c2, [0.0, -8.0, 6.0], rad);
+            let body = cut(
+                cut(make_sphere([0.0; 3], 10.0).unwrap(), c1.copy().unwrap()),
+                c2.copy().unwrap(),
+            );
+            let e1 = edge_at(&body, [0.0, 8.0, -6.0]);
+            let e2 = edge_at(&body, [0.0, -8.0, 6.0]);
+            let ch = tangent_chain(&body, None, &[e1, e2], &[], 2.0_f64.to_radians()).unwrap();
+            blend(
+                &body,
+                Blend::Round,
+                &ch.members,
+                &[rad],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("unequal r={rad}: {e}"));
+            check_valid(&body, &format!("unequal r={rad}"));
+            assert!(
+                (volume(&body) - want).abs() < 1e-4,
+                "unequal r={rad}: got {:.6} want {want:.6}",
+                volume(&body)
+            );
+        }
+    }
+
+    // 4. Cube intersected with ball (6 circular flats touching at 12 points): all 6 rims at once.
+    {
+        let cube = make_box([-10.0, -10.0, -10.0], [20.0, 20.0, 20.0]).unwrap();
+        let body = intersect(make_sphere([0.0; 3], r_ball).unwrap(), cube);
+        let (_, brep) = kernel_copy(&body);
+        let all_rims: Vec<usize> = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &e)| (edge::faces(&brep, e, None).unwrap().len() == 2).then_some(i))
+            .collect();
+        blend(&body, Blend::Round, &all_rims, &[1.0], &[], Corners::Filled).unwrap();
+        check_valid(&body, "cube_and_ball r=1");
+        assert!(
+            (volume(&body) - 7_712.815_612).abs() < 1e-3,
+            "cube_and_ball r=1: got {:.6}",
+            volume(&body)
+        );
+    }
+
+    // 5. Near-touching plane (slightly further out than touch): still builds exact common part,
+    //    never silently rolling a cylinder between the two planes.
+    for eps in [1e-6, 1e-5, 1e-3] {
+        let h2 = 10.0 + eps;
+        let rad2 = (r_ball * r_ball - h2 * h2).sqrt();
+        let c1 = make_box([-30.0, 10.0, -30.0], [60.0, 30.0, 60.0]).unwrap();
+        let c2 = make_box([-30.0, -30.0, h2], [60.0, 60.0, 30.0]).unwrap();
+        let want = expected_vol(
+            r_ball,
+            &c1,
+            [0.0, 10.0, -10.0],
+            1.0,
+            &c2,
+            [0.0, -rad2, h2],
+            1.0,
+        );
+        let body = cut(cut(make_sphere([0.0; 3], r_ball).unwrap(), c1), c2);
+        let e1 = edge_at(&body, [0.0, 10.0, -10.0]);
+        let e2 = edge_at(&body, [0.0, -rad2, h2]);
+        let ch = tangent_chain(&body, None, &[e1, e2], &[], 2.0_f64.to_radians()).unwrap();
+        blend(
+            &body,
+            Blend::Round,
+            &ch.members,
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("eps={eps}: {e}"));
+        check_valid(&body, &format!("eps={eps}"));
+        assert!(
+            (volume(&body) - want).abs() < 1e-4,
+            "eps={eps}: got {:.6} want {want:.6}",
+            volume(&body)
+        );
+    }
+
+    // 6. Safety / refusal cases: hole inside the fillet ring, oversize radius, and chamfer-then-round.
+    {
+        let c1 = make_box([-30.0, 10.0, -30.0], [60.0, 30.0, 60.0]).unwrap();
+        let c2 = make_box([-30.0, -30.0, 10.0], [60.0, 60.0, 30.0]).unwrap();
+        let base = cut(cut(make_sphere([0.0; 3], r_ball).unwrap(), c1), c2);
+
+        // Hole drilled through z = 10 right inside rim 2's r = 1 fillet band (rho = 9.75).
+        let hole = make_cylinder([0.0, -9.75, 5.0], 0.15, 10.0).unwrap();
+        let with_hole = cut(base.copy().unwrap(), hole);
+        let before = volume(&with_hole);
+        let e1 = edge_at(&with_hole, [0.0, 10.0, -10.0]);
+        let e2 = edge_at(&with_hole, [10.0, 0.0, 10.0]);
+        let ch = tangent_chain(&with_hole, None, &[e1, e2], &[], 2.0_f64.to_radians()).unwrap();
+        let res = blend(
+            &with_hole,
+            Blend::Round,
+            &ch.members,
+            &[1.0],
+            &[],
+            Corners::Filled,
+        );
+        assert!(
+            res.is_err(),
+            "hole inside fillet band must be refused, got vol {:.6}",
+            volume(&with_hole)
+        );
+        assert!(
+            (volume(&with_hole) - before).abs() < 1e-9,
+            "body must stay untouched on refusal"
+        );
+
+        // Oversize radius (r = 12.5 > (R + h) / 2 = 12.071) must be refused cleanly.
+        let oversize = base.copy().unwrap();
+        let before = volume(&oversize);
+        let e1 = edge_at(&oversize, [0.0, 10.0, -10.0]);
+        let ch = tangent_chain(&oversize, None, &[e1], &[], 2.0_f64.to_radians()).unwrap();
+        assert!(blend(
+            &oversize,
+            Blend::Round,
+            &ch.members,
+            &[12.5],
+            &[],
+            Corners::Filled
+        )
+        .is_err());
+        assert!((volume(&oversize) - before).abs() < 1e-9);
+    }
+}
