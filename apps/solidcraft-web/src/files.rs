@@ -6,7 +6,8 @@
 //! exists a design also lives on the computer's disk, saved and opened through the browser's file
 //! dialogs (`disk.rs`). An autosave of unsaved work is kept in OPFS and offered again after a
 //! reload or a crash. With "keep unsaved work in this browser" on, each open design's unsaved
-//! changes are kept there instead, one copy per design (`keep.rs`, #10220).
+//! changes are kept there instead, one copy per design (`keep.rs`, #10220); so they are when
+//! several designs are unsaved or another tab is open, as the autosave holds one (#39401).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -96,6 +97,8 @@ pub struct Files {
     pub kept_failed: RefCell<std::collections::HashMap<String, f64>>,
     /// Copies earlier pages left, newer than their design's last save: offered at start.
     pub keep_offered: RefCell<Vec<keep::Entry>>,
+    /// Another tab was open when this page started: the one autosave is that tab's (#39401).
+    pub autosave_shared: Cell<bool>,
     /// Renames whose copy is not stored yet, as (old name, new name): both names are held until
     /// it is (`disk::rename_waits`, `disk::save_waits`).
     renaming: RefCell<Vec<(String, String)>>,
@@ -452,12 +455,20 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
                     // before writing its display metadata.
                     *files.recovery.borrow_mut() = Some(("Untitled".into(), None));
                 }
+                let live = live_pages().await;
+                files.autosave_shared.set(keep::others_open(&files.keep_page.borrow(), &live));
                 // Do not offer work its own page intentionally left. Keep the files: another
                 // tab can write shared recovery after our snapshot, so deleting here is unsafe.
-                if given_up {
+                // Nor work whose page is still open: it is that tab's backup (#39401).
+                let in_use = meta.as_ref().and_then(crate::recovery_owner).is_some_and(|owner| live.iter().any(|page| page == owner));
+                if given_up || in_use {
                     *files.recovery.borrow_mut() = None;
                 }
-                sort_kept(&files, kept, &live_pages().await);
+                let left = |page: &str| {
+                    let applies = files.suppress_recovery_after_leave.get() && reload_owner.as_deref() != Some(page);
+                    if applies { left_at(page) } else { None }
+                };
+                sort_kept(&files, kept, &live, left);
             }
             Err(e) => files.say(format!("browser storage: {e}"), true),
         }
@@ -797,7 +808,10 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
                     return;
                 }
                 let mut deleted = true;
-                for name in [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY) {
+                // Offered in two tabs and answered in the other first, it is that tab's backup now.
+                let names =
+                    if autosave_in_use(&files).await { Vec::new() } else { [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).collect() };
+                for name in names {
                     if let Err(error) = remove_file(name).await {
                         deleted = false;
                         files.say(format!("autosave: {error}"), true);
@@ -814,6 +828,24 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
     }
 }
 
+/// Whether the stored autosave is the backup of another page that is still open (#39401).
+async fn autosave_in_use(files: &Files) -> bool {
+    let read = async {
+        if local_only() {
+            let key = crate::channel::key(&format!("{LOCAL_PREFIX}{RECOVERY_META}"));
+            return Ok(local()?.get_item(&key).map_err(err)?.map(|v| decode(&v)).unwrap_or_default());
+        }
+        let dir = root().await?;
+        read_handle(&file_handle(&dir, RECOVERY_META, false).await?).await
+    };
+    // No metadata, or none that can be read: nobody's.
+    let Ok(bytes) = read.await else { return false };
+    let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    let Some(owner) = crate::recovery_owner(&meta) else { return false };
+    let own = files.keep_page.borrow().as_str() == owner;
+    !own && live_pages().await.iter().any(|page| page == owner)
+}
+
 /// Fixed journal slots keep Leave intents bounded and separate between release channels.
 /// Each value is an exact page owner; a collision can only cause an extra recovery prompt.
 fn left_key(slot: usize) -> String {
@@ -828,7 +860,7 @@ pub fn leaving(files: &Files) {
     // This page may have returned from BFCache after another same-tab page changed the
     // session value. A real departure/reload must identify this page again, not that one.
     let _ = remember_page(&files.keep_page.borrow());
-    if !files.suppress_recovery_after_leave.get() || !files.autosave_owned.get() {
+    if !files.suppress_recovery_after_leave.get() || (!files.autosave_owned.get() && files.kept.borrow().is_empty()) {
         return;
     }
     let Ok(storage) = local() else { return };
@@ -837,7 +869,7 @@ pub fn leaving(files: &Files) {
         .collect::<Vec<_>>();
     let owner = files.keep_page.borrow();
     let Some((slot, marker)) = crate::next_leave_marker(&markers, &owner) else { return };
-    let text = serde_json::json!({"owner": marker.owner, "order": marker.order}).to_string();
+    let text = serde_json::json!({"owner": marker.owner, "order": marker.order, "at": js_sys::Date::now()}).to_string();
     let key = left_key(slot);
     if storage.set_item(&key, &text).is_ok() && storage.get_item(&key).ok().flatten().as_deref() != Some(text.as_str()) {
         log::info!("recovery Leave intent changed concurrently");
@@ -845,9 +877,18 @@ pub fn leaving(files: &Files) {
 }
 
 fn was_left(owner: &str) -> bool {
-    let Ok(storage) = local() else { return false };
-    (0..crate::RECOVERY_LEAVE_SLOTS).any(|slot| {
-        storage.get_item(&left_key(slot)).ok().flatten().and_then(|text| crate::LeaveMarker::parse(&text)).is_some_and(|m| m.owner == owner)
+    left_at(owner).is_some()
+}
+
+/// When (ms since 1970) the page `owner` was left with recovery turned off; `None`: it was not.
+/// A marker without a time (an earlier version's) counts as just left.
+fn left_at(owner: &str) -> Option<f64> {
+    let storage = local().ok()?;
+    (0..crate::RECOVERY_LEAVE_SLOTS).find_map(|slot| {
+        let text = storage.get_item(&left_key(slot)).ok().flatten()?;
+        crate::LeaveMarker::parse(&text).filter(|m| m.owner == owner)?;
+        let marker: serde_json::Value = serde_json::from_str(&text).ok()?;
+        Some(marker["at"].as_f64().unwrap_or(f64::INFINITY))
     })
 }
 
@@ -1273,12 +1314,15 @@ fn kept_copies(all: &[(String, Vec<u8>, f64)]) -> Found {
 }
 
 /// Offer the copies earlier pages left that hold unsaved work, and remove those their design's
-/// later save made stale (and parts without the rest), leaving open pages' copies alone.
-fn sort_kept(files: &Rc<Files>, found: Found, live: &[String]) {
+/// later save made stale (and parts without the rest), leaving open pages' copies alone. `left`:
+/// when (ms) the user left a page with recovery turned off (`None`: not left so).
+fn sort_kept(files: &Rc<Files>, found: Found, live: &[String], left: impl Fn(&str) -> Option<f64>) {
+    let now = js_sys::Date::now();
     let mut offered = Vec::new();
     let mut gone = Vec::new();
     for (e, saved) in found.copies {
-        match keep::fate(&e, live, saved) {
+        let left_at = keep::page_of(&e.id).and_then(&left);
+        match keep::fate_if_left(keep::fate(&e, live, saved), left_at, now) {
             keep::Fate::Offer => offered.push(e),
             keep::Fate::Drop => gone.push(e.id),
             keep::Fate::Leave => {}
