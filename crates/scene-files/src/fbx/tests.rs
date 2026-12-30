@@ -1,10 +1,10 @@
-use super::tree::{self, Element, Value};
+use super::tree::{self, Element, MAGIC, Value};
 use super::*;
-use crate::tests::{hostile, nothing, same, sample};
+use crate::tests::{hostile, same, sample};
 use crate::*;
 
 fn back(bytes: &[u8]) -> Result<Scene> {
-    super::read(bytes, &mut nothing)
+    super::read(bytes)
 }
 
 #[test]
@@ -329,6 +329,50 @@ fn a_value_keeps_within_its_element() {
     assert_eq!(bytes[length - 1], b'R');
     bytes[length] = 41;
     assert!(tree::read(&bytes).is_err());
+}
+
+/// A small file that stands for far more: numbers that grow as they are read, and a few objects
+/// linked to each other again and again.
+#[test]
+fn a_small_file_does_not_grow_past_the_limits() {
+    let element = |values: &[u8], count: u32| {
+        let mut out = MAGIC.to_vec();
+        out.extend([0x1a, 0]);
+        out.extend(7400u32.to_le_bytes());
+        let end = (out.len() + 14 + values.len()) as u32;
+        out.extend([end, count, values.len() as u32].into_iter().flat_map(u32::to_le_bytes));
+        out.extend([1, b'V']);
+        out.extend(values);
+        out.extend([0; 13]);
+        out
+    };
+    // One byte each in the file, eight in memory.
+    let bytes = [&b"b"[..], &200_000_000u32.to_le_bytes(), &1u32.to_le_bytes(), &0u32.to_le_bytes()].concat();
+    assert!(matches!(back(&element(&bytes, 1)), Err(Error::Limit(_))));
+    let shape = "Deformer: 500, \"Deformer::\", \"BlendShape\" {\n}\nDeformer: 501, \"SubDeformer::Key\", \"BlendShapeChannel\" {\n}\nGeometry: 502, \"Geometry::Key\", \"Shape\" {\n}\n";
+    let linked = |times: usize| {
+        let links = "\tC: \"OO\",500,100\n\tC: \"OO\",501,500\n".repeat(times) + "\tC: \"OO\",502,501\n";
+        let text = TEXT.replace("Objects:  {\n", &format!("Objects:  {{\n{shape}"));
+        back(text.replace("\tC: \"OO\",200,0\n", &format!("\tC: \"OO\",200,0\n{links}")).as_bytes())
+    };
+    assert_eq!(linked(3).unwrap().meshes[0].keys.len(), 9);
+    assert!(matches!(linked(1000), Err(Error::Limit(_))));
+}
+
+/// Unity's root is one object more above all others: a file its own reader refuses is not written.
+#[test]
+fn a_scene_too_deep_with_unitys_root_is_refused() {
+    let mut scene = sample();
+    for _ in 0..limits::MAX_DEPTH {
+        let parent = scene.nodes.iter().rposition(|n| n.name == "Deep");
+        scene.nodes.push(Node { parent, ..Node::new("Deep") });
+    }
+    let deep = |scene: &Scene, target| write(scene, &Options { target, custom: true }).map(|(bytes, _)| back(&bytes).unwrap());
+    deep(&scene, Target::Unity).unwrap();
+    let parent = Some(scene.nodes.len() - 1);
+    scene.nodes.push(Node { parent, ..Node::new("Deep") });
+    deep(&scene, Target::Blender).unwrap();
+    assert!(matches!(deep(&scene, Target::Unity), Err(Error::Limit(_))));
 }
 
 #[test]

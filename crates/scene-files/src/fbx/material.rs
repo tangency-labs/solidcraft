@@ -113,6 +113,14 @@ fn physical_map(channel: Channel) -> &'static str {
     }
 }
 
+/// The channel whose image drives the setting `name` of a physical material.
+pub(super) fn physical_channel(name: &str) -> Option<Channel> {
+    let own = name.strip_prefix("3dsMax|Parameters|")?;
+    [Channel::Color, Channel::Opacity, Channel::Metallic, Channel::Roughness, Channel::Normal, Channel::Emission, Channel::Occlusion]
+        .into_iter()
+        .find(|channel| physical_map(*channel) == own)
+}
+
 /// The settings of a physical material, laid out as 3ds Max writes them.
 fn physical(m: &Material, alpha: Alpha, light: [f64; 3], strength: f64) -> Vec<Element> {
     let real = |name: &str, value: f64| p(&parameter(name), "Float", "", "A", [value.into()]);

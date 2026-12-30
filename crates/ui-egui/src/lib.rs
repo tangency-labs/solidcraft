@@ -7536,6 +7536,8 @@ impl SolveApp {
         file_load::show(self, ui.ctx());
         // A file's import options are asked on Home too, where Open and Import start.
         import_options::show(self, ui.ctx());
+        // An export may end when its user is on Home again.
+        export_report::show(self, ui.ctx());
         insert_design_options::show(self, ui.ctx());
         revision_dialog::show(self, ui.ctx());
         parts_gallery::show(self, ui.ctx());
@@ -7641,7 +7643,6 @@ impl SolveApp {
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
         import_report::show(self, ui.ctx());
-        export_report::show(self, ui.ctx());
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());

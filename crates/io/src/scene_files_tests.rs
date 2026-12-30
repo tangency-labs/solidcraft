@@ -90,31 +90,6 @@ fn an_fbx_file_brings_the_box_in_where_it_is() {
     }
 }
 
-/// An FBX file that names an image outside its own folder, by both ways there are.
-#[test]
-fn a_file_gets_no_image_from_outside_its_folder() {
-    let mut scene = scene();
-    scene.textures[0].bytes = Vec::new().into();
-    for path in ["../../private.png", "/home/me/priv.png", "C:\\Users\\priv.png"] {
-        scene.textures[0].file = "x".repeat(path.len() - 4) + ".png";
-        let mut bytes = write_fbx(&scene, &FbxOptions::default()).unwrap().0;
-        let from = scene.textures[0].file.clone().into_bytes();
-        for at in 0..bytes.len() - from.len() {
-            if bytes[at..].starts_with(&from) {
-                bytes[at..at + from.len()].copy_from_slice(path.as_bytes());
-            }
-        }
-        let mut asked = Vec::new();
-        let read = read_fbx(&bytes, "store.fbx", &mut |name| {
-            asked.push(name.to_string());
-            Ok(vec![1])
-        });
-        // Only its name beside the file is looked for.
-        assert_eq!(asked, [path.rsplit(['/', '\\']).next().unwrap()]);
-        assert_eq!(&*read.unwrap().textures[0].bytes, [1]);
-    }
-}
-
 /// Parts that are open anyway, or closed on their own, are a body for each material.
 #[test]
 fn a_mesh_is_cut_up_by_material_when_that_opens_nothing() {

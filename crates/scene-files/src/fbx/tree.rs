@@ -154,8 +154,29 @@ struct Reader<'a> {
     /// Element headers are 64-bit ([`WIDE`]).
     wide: bool,
     elements: usize,
-    /// Bytes values may still expand to.
-    budget: usize,
+    /// What its values may still take.
+    budget: Budget,
+}
+
+/// The bytes a file's values may still take in memory, which are more than they take in the file.
+pub(super) struct Budget(usize);
+
+impl Budget {
+    pub fn new() -> Self {
+        Self(limits::MAX_BYTES)
+    }
+
+    #[cfg(test)]
+    pub fn of(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    /// Takes room for `count` things of type `T` before they are read.
+    pub fn take<T>(&mut self, count: usize) -> Result<()> {
+        let left = count.checked_mul(size_of::<T>()).and_then(|bytes| self.0.checked_sub(bytes));
+        self.0 = left.ok_or_else(|| Error::Limit("the FBX file's values are too large together".into()))?;
+        Ok(())
+    }
 }
 
 fn cut() -> Error {
@@ -185,25 +206,25 @@ impl<'a> Reader<'a> {
         usize::try_from(u64::from_le_bytes(self.array()?)).map_err(|_| cut())
     }
 
-    fn spend(&mut self, bytes: usize) -> Result<()> {
-        self.budget = self.budget.checked_sub(bytes).ok_or_else(|| Error::Limit("the FBX file's arrays are too large".into()))?;
-        Ok(())
-    }
-
-    /// An array of `width`-byte numbers, expanded when it is compressed.
-    fn numbers(&mut self, width: usize) -> Result<Vec<u8>> {
+    /// An array of `N`-byte numbers, expanded when it is compressed, each kept as `f` makes it.
+    fn numbers<const N: usize, T>(&mut self, f: impl Fn([u8; N]) -> T) -> Result<Vec<T>> {
         let (count, encoding, stored) = (self.u32()?, self.u32()?, self.u32()?);
-        let size = count.checked_mul(width).ok_or_else(cut)?;
-        self.spend(size)?;
+        let size = count.checked_mul(N).ok_or_else(cut)?;
+        self.budget.take::<T>(count)?;
+        let each = |bytes: &[u8]| bytes.as_chunks::<N>().0.iter().map(|b| f(*b)).collect::<Vec<T>>();
         match encoding {
-            0 => Ok(self.take(size)?.to_vec()),
+            0 => Ok(each(self.take(size)?)),
             1 => {
+                // The bytes are there beside the numbers for a while.
+                let before = self.budget.0;
+                self.budget.take::<u8>(size)?;
                 let mut out = Vec::new();
                 flate2::read::ZlibDecoder::new(self.take(stored)?).take(size as u64).read_to_end(&mut out).map_err(|_| cut())?;
                 if out.len() != size {
                     return Err(cut());
                 }
-                Ok(out)
+                self.budget.0 = before;
+                Ok(each(&out))
             }
             _ => Err(Error::Unsupported("an FBX array packed in an unknown way".into())),
         }
@@ -211,9 +232,6 @@ impl<'a> Reader<'a> {
 
     fn value(&mut self) -> Result<Value> {
         let [kind] = self.array()?;
-        fn each<const N: usize, T>(bytes: &[u8], f: impl Fn([u8; N]) -> T) -> Vec<T> {
-            bytes.as_chunks::<N>().0.iter().map(|b| f(*b)).collect()
-        }
         Ok(match kind {
             b'C' | b'B' => Value::Int(i64::from(self.array::<1>()?[0])),
             b'Y' => Value::Int(i16::from_le_bytes(self.array()?).into()),
@@ -226,11 +244,11 @@ impl<'a> Reader<'a> {
                 let bytes = self.take(n)?.to_vec();
                 if kind == b'S' { Value::Text(bytes) } else { Value::Raw(bytes) }
             }
-            b'f' => Value::Reals(each(&self.numbers(4)?, |b| f32::from_le_bytes(b).into())),
-            b'd' => Value::Reals(each(&self.numbers(8)?, f64::from_le_bytes)),
-            b'i' => Value::Ints(each(&self.numbers(4)?, |b| i32::from_le_bytes(b).into())),
-            b'l' => Value::Ints(each(&self.numbers(8)?, i64::from_le_bytes)),
-            b'b' | b'c' => Value::Ints(self.numbers(1)?.into_iter().map(i64::from).collect()),
+            b'f' => Value::Reals(self.numbers(|b| f32::from_le_bytes(b).into())?),
+            b'd' => Value::Reals(self.numbers(f64::from_le_bytes)?),
+            b'i' => Value::Ints(self.numbers(|b| i32::from_le_bytes(b).into())?),
+            b'l' => Value::Ints(self.numbers(i64::from_le_bytes)?),
+            b'b' | b'c' => Value::Ints(self.numbers(|[b]| i64::from(b))?),
             _ => return Err(cut()),
         })
     }
@@ -255,7 +273,7 @@ impl<'a> Reader<'a> {
             let mut element = Element { name, ..Default::default() };
             let outside = std::mem::replace(&mut self.end, stop);
             for _ in 0..count {
-                self.spend(size_of::<Value>())?;
+                self.budget.take::<Value>(1)?;
                 element.values.push(self.value()?);
             }
             if self.at < stop {
@@ -274,7 +292,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(u32, Element)> {
     if !bytes.starts_with(MAGIC) {
         return super::ascii::read(bytes);
     }
-    let mut r = Reader { bytes, at: MAGIC.len() + 2, end: bytes.len(), wide: false, elements: 0, budget: limits::MAX_BYTES };
+    let mut r = Reader { bytes, at: MAGIC.len() + 2, end: bytes.len(), wide: false, elements: 0, budget: Budget::new() };
     let version = u32::from_le_bytes(r.array()?);
     if version < 7000 {
         return Err(old(version));

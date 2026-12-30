@@ -1,6 +1,6 @@
 //! The text form of an FBX file, read into the same tree as the binary one.
 
-use super::tree::{Element, MAX_ELEMENTS, MAX_LEVELS, Value, old};
+use super::tree::{Budget, Element, MAX_ELEMENTS, MAX_LEVELS, Value, old};
 use crate::{Error, Result};
 
 /// The version a text file names, when it is an FBX one.
@@ -17,6 +17,8 @@ struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     elements: usize,
+    /// What its values may still take, as in the binary form.
+    budget: Budget,
 }
 
 fn wrong(at: usize) -> Error {
@@ -121,6 +123,47 @@ impl Reader<'_> {
         }
     }
 
+    /// The numbers of `*24 { a: 1,2,... }`, from after its brace, as one array: whole numbers when
+    /// all of them are.
+    fn numbers(&mut self) -> Result<Value> {
+        let (mut whole, mut real): (Vec<i64>, Vec<f64>) = (Vec::new(), Vec::new());
+        self.skip(true);
+        if self.eat(b'}') {
+            return Ok(Value::Ints(whole));
+        }
+        let start = self.at;
+        let named = !self.word().is_empty();
+        self.skip(false);
+        if !named || !self.eat(b':') {
+            return Err(wrong(start));
+        }
+        let mut more = true;
+        loop {
+            self.skip(true);
+            if self.eat(b'}') {
+                return Ok(if real.is_empty() { Value::Ints(whole) } else { Value::Reals(real) });
+            }
+            if self.eat(b',') {
+                more = true;
+                continue;
+            }
+            if !std::mem::take(&mut more) {
+                return Err(wrong(self.at));
+            }
+            self.budget.take::<f64>(1)?;
+            match self.value()? {
+                Value::Int(n) if real.is_empty() => whole.push(n),
+                value => {
+                    if real.is_empty() {
+                        self.budget.take::<f64>(whole.len())?;
+                        real = std::mem::take(&mut whole).into_iter().map(|n| n as f64).collect();
+                    }
+                    real.push(value.real().unwrap_or(f64::NAN));
+                }
+            }
+        }
+    }
+
     fn element(&mut self, name: String, level: usize) -> Result<Element> {
         let mut element = Element { name, ..Default::default() };
         self.skip(false);
@@ -131,9 +174,7 @@ impl Reader<'_> {
             if !self.eat(b'{') {
                 return Err(wrong(self.at));
             }
-            let inside = self.list(level + 1)?;
-            let numbers = inside.into_iter().next().map(|a| a.values).unwrap_or_default();
-            element.values.push(array(&numbers));
+            element.values.push(self.numbers()?);
             return Ok(element);
         }
         let mut more = true;
@@ -153,6 +194,7 @@ impl Reader<'_> {
                 }
                 None | Some(b'\n' | b'\r' | b'}') => return Ok(element),
                 Some(_) if more => {
+                    self.budget.take::<Value>(1)?;
                     element.values.push(self.value()?);
                     more = false;
                 }
@@ -162,17 +204,34 @@ impl Reader<'_> {
     }
 }
 
-/// Numbers as one array: whole numbers when all of them are.
-fn array(values: &[Value]) -> Value {
-    let whole: Option<Vec<i64>> = values.iter().map(|v| if let Value::Int(n) = v { Some(*n) } else { None }).collect();
-    whole.map_or_else(|| Value::Reals(values.iter().map(|v| v.real().unwrap_or(f64::NAN)).collect()), Value::Ints)
-}
-
 pub(super) fn read(bytes: &[u8]) -> Result<(u32, Element)> {
     let version = version(bytes).ok_or_else(|| Error::Invalid("not an FBX file".into()))?;
     if version < 7000 {
         return Err(old(version));
     }
-    let mut r = Reader { bytes: bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes), at: 0, elements: 0 };
+    let mut r = Reader { bytes: bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes), at: 0, elements: 0, budget: Budget::new() };
     Ok((version, Element { children: r.list(0)?, ..Default::default() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the text's values take in memory counts, not what they take in the file.
+    #[test]
+    fn values_stay_within_what_they_may_take() {
+        let read = |text: &str, budget: usize| {
+            let mut r = Reader { bytes: text.as_bytes(), at: 0, elements: 0, budget: Budget::of(budget) };
+            r.list(0).map(|list| list.into_iter().flat_map(|e| e.values).collect::<Vec<_>>())
+        };
+        let array = "V: *4 {\n\ta: 1,2,3,\n4\n}\n";
+        assert_eq!(read(array, 32).unwrap(), [Value::Ints(vec![1, 2, 3, 4])]);
+        assert!(matches!(read(array, 31), Err(Error::Limit(_))));
+        assert_eq!(read("V: *2 {\n\ta: 1,2.5\n}\n", 24).unwrap(), [Value::Reals(vec![1.0, 2.5])]);
+        assert_eq!(read("V: *0 {\n\ta: \n}\nW: *0 {\n}\n", 0).unwrap(), [Value::Ints(vec![]), Value::Ints(vec![])]);
+        let values = "P: 1,2\n";
+        assert_eq!(read(values, 2 * size_of::<Value>()).unwrap().len(), 2);
+        assert!(matches!(read(values, size_of::<Value>()), Err(Error::Limit(_))));
+        assert!(read("V: *2 {\n\ta: 1 2\n}\n", 100).is_err(), "no comma");
+    }
 }

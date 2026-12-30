@@ -14,10 +14,6 @@ pub(crate) const PNG: &[u8] = &[
     0x60, 0x82,
 ];
 
-pub(crate) fn nothing(name: &str) -> std::result::Result<Vec<u8>, String> {
-    Err(format!("{name}: not here"))
-}
-
 /// A 200 × 400 × 600 box with all a mesh can hold, a turned and stretched child with a pyramid on
 /// five sides, and a second, hidden pyramid under an empty object.
 pub(crate) fn sample() -> Scene {
@@ -53,7 +49,7 @@ pub(crate) fn sample() -> Scene {
     red.color = [1.0; 3];
     red.roughness = 0.4;
     red.maps.insert(Channel::Color, Map { offset: [0.25, 0.5], scale: [2.0, 4.0], uv: Some("UVMap".into()), ..Map::new(0) });
-    red.maps.insert(Channel::Normal, Map { strength: 0.5, ..Map::new(1) });
+    red.maps.insert(Channel::Normal, Map { strength: 0.5, turn: 0.75, uv: Some("Lightmap".into()), ..Map::new(1) });
     let steel = Material { color: [0.5, 0.25, 0.125], metallic: 1.0, roughness: 0.25, ..Material::new("Steel") };
     let glow = Material { color: [0.125, 0.25, 0.75], opacity: 0.5, emission: [0.0, 2.0, 1.0], ..Material::new("Glow") };
     let image = |name: &str, extra: u8| Texture {
@@ -156,11 +152,12 @@ pub(crate) fn same(got: &Scene, want: &Scene, root: bool) {
         assert_eq!(a.maps.keys().collect::<Vec<_>>(), b.maps.keys().collect::<Vec<_>>(), "{}", a.name);
         for (s, t) in a.maps.values().zip(b.maps.values()) {
             near(
-                &[s.offset[0], s.offset[1], s.scale[0], s.scale[1], s.strength],
-                &[t.offset[0], t.offset[1], t.scale[0], t.scale[1], t.strength],
+                &[s.offset[0], s.offset[1], s.scale[0], s.scale[1], s.turn, s.strength],
+                &[t.offset[0], t.offset[1], t.scale[0], t.scale[1], t.turn, t.strength],
                 1e-6,
                 &a.name,
             );
+            assert_eq!(s.uv, t.uv, "{}", a.name);
             assert_eq!(got.textures[s.texture].bytes, want.textures[t.texture].bytes, "{}", a.name);
         }
     }
@@ -236,6 +233,29 @@ fn a_scene_that_is_not_whole_is_refused() {
     sample().check().unwrap();
 }
 
+/// A shape key's normals go with it, and a scene too large for its numbers is refused.
+#[test]
+fn a_posed_mesh_is_shaded_as_it_is_shaped() {
+    let mut mesh = sample().meshes.swap_remove(0);
+    mesh.normals = mesh.shown_normals();
+    let before = mesh.clone();
+    mesh.keys[0].weight = 0.0;
+    let mut still = mesh.clone();
+    still.pose();
+    assert!(still.keys.is_empty() && still.normals == before.normals);
+    mesh.keys[0].weight = 1.0;
+    mesh.pose();
+    // Two of its faces lean; the point stays in the plane of the third at it.
+    let turned = mesh.normals.iter().zip(&before.normals).filter(|(now, then)| now != then).count();
+    assert_eq!(turned, 8);
+    let bare = Mesh { normals: Vec::new(), ..mesh.clone() };
+    near(mesh.normals.as_flattened(), bare.shown_normals().as_flattened(), 1e-12, "as its flat faces are");
+    let mut scene = sample();
+    scene.meshes[0].points[0] = [1e308, 0.0, 0.0];
+    let grow = cad_geom::trs::scale_matrix([2.0; 3]);
+    assert!(scene.in_frame(&grow).is_err());
+}
+
 #[test]
 fn empty_objects_go_and_the_ones_above_a_mesh_stay() {
     let mut scene = sample();
@@ -274,28 +294,11 @@ fn many_of_one_name_are_numbered_in_order() {
 }
 
 #[test]
-fn a_path_leads_no_further_than_the_top_folder() {
-    for (folder, name, want) in [
-        ("", "a.png", Some("a.png")),
-        ("", "textures\\.\\a.png", Some("textures/a.png")),
-        ("Assets/Models", "../Textures/a.png", Some("Assets/Textures/a.png")),
-        ("Assets", "../../a.png", None),
-        ("", "../a.png", None),
-        ("Assets", "/etc/passwd", None),
-        ("", "\\\\server\\a.png", None),
-        ("", "C:\\a.png", None),
-        ("", "a/..", None),
-    ] {
-        assert_eq!(inside(folder, name).as_deref(), want, "{name} in {folder}");
-    }
-}
-
-#[test]
 fn room_is_taken_before_a_mesh_is_copied() {
-    use crate::scene::Room;
+    use crate::scene::{KEY_COST, LAYER_COST, Room};
     // The box has 8 points, 24 corners in two UV layers and one of colours, and keys at 1 and 2 points.
     let mut meshes = sample().meshes[..1].to_vec();
-    let one = Room { points: 8, corners: 24, layer_corners: 72, key_points: 3 };
+    let one = Room { points: 8, corners: 24, layer_corners: 72 + 3 * LAYER_COST, key_points: 3 + 2 * KEY_COST };
     let less = |change: fn(&mut Room)| {
         let mut room = Room { ..one };
         change(&mut room);
@@ -347,7 +350,7 @@ fn what_is_hidden_alone_does_not_hide_what_is_below_it() {
     for target in [fbx::Target::Any, fbx::Target::Blender, fbx::Target::Unity] {
         for custom in [false, true] {
             let (bytes, _) = fbx::write(&scene, &fbx::Options { target, custom }).unwrap();
-            files.push((format!("FBX for {target:?}, custom: {custom}"), fbx::read(&bytes, &mut nothing).unwrap()));
+            files.push((format!("FBX for {target:?}, custom: {custom}"), fbx::read(&bytes).unwrap()));
         }
     }
     for (what, read) in files {

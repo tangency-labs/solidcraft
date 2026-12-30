@@ -1277,7 +1277,7 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
     // These formats write bodies, and `file.export` refuses them without one: say so before
     // asking for options or a file, in its words. Not SDF: it writes the links and joints too,
     // as URDF and MJCF do, so a design without bodies has something to export.
-    if matches!(ext, "step" | "igs" | "obj" | "glb" | "usd" | "3dm") && app.session.model.state().bodies.is_empty() {
+    if matches!(ext, "step" | "igs" | "obj" | "glb" | "usd" | "3dm" | "fbx") && app.session.model.state().bodies.is_empty() {
         app.set_status("nothing to export: the design has no bodies", true);
         return;
     }

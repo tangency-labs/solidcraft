@@ -89,6 +89,9 @@ fn what_is_left_out_is_said_in_the_chosen_language() {
     let say = |text: &str| crate::export_report::translated(japanese, text);
     let tubes = say("the curves of Path, Rim are written as tubes 0.05 mm across").unwrap();
     assert!(tubes.contains("Path, Rim") && tubes.contains("0.05 mm") && !tubes.contains("curves"), "{tubes}");
+    // A name with the note's own words in it stays whole.
+    let tubes = say("the curves of A are written as tubes B, Rim are written as tubes 0.05 mm across").unwrap();
+    assert!(tubes.contains("A are written as tubes B, Rim") && tubes.contains("0.05 mm"), "{tubes}");
     let glass = say("Lens: Unity shows glass as a see-through surface, which doesn't bend light").unwrap();
     assert!(glass.starts_with("Lens") && !glass.contains("see-through"), "{glass}");
     assert!(say("joints left out (3): FBX holds where the parts are, not how they move").unwrap().contains('3'));

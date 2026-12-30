@@ -150,7 +150,7 @@ fn a_custom_fbx_has_the_folders_hidden_bodies_sketches_and_pictures() {
     for program in ["blender", "unity"] {
         let plain = export(&mut s, json!({"fbx_preset": program})).unwrap();
         assert!(plain.get("warnings").is_none(), "{plain}");
-        let read = |path: &str| fbx::read(&std::fs::read(path).unwrap(), &mut |name| Err(name.to_string())).unwrap();
+        let read = |path: &str| fbx::read(&std::fs::read(path).unwrap()).unwrap();
         let shapes = |scene: &Scene| scene.nodes.iter().filter(|n| n.mesh.is_some()).map(|n| (n.name.clone(), n.visible)).collect::<Vec<_>>();
         assert_eq!(shapes(&read(&path)), [(plate.clone(), true), (pin.clone(), true)]);
 
@@ -168,9 +168,11 @@ fn a_custom_fbx_has_the_folders_hidden_bodies_sketches_and_pictures() {
         assert_eq!(scene.textures.len(), 1, "the picture is in the file");
         let warnings = reply["warnings"].to_string();
         assert!(warnings.contains("Path") && warnings.contains("tubes"), "{warnings}");
-        // Chosen bodies come alone.
-        export(&mut s, json!({"fbx_preset": program, "fbx_custom": true, "bodies": [plate]})).unwrap();
-        assert_eq!(shapes(&read(&path)).len(), 1);
+        // Chosen bodies come alone, by a list of names or one name.
+        for bodies in [json!([plate]), json!(plate)] {
+            export(&mut s, json!({"fbx_preset": program, "fbx_custom": true, "bodies": bodies})).unwrap();
+            assert_eq!(shapes(&read(&path)).len(), 1);
+        }
     }
     for (bad, said) in [
         (json!({"fbx_custom": true}), "fbx_preset"),
@@ -179,5 +181,22 @@ fn a_custom_fbx_has_the_folders_hidden_bodies_sketches_and_pictures() {
     ] {
         let error = export(&mut s, bad).unwrap_err().to_string();
         assert!(error.contains(said), "{error}");
+    }
+}
+
+/// The threads that are only drawn are named, but not the ones on bodies that are not written.
+#[test]
+fn a_custom_fbx_names_the_threads_it_writes_smooth() {
+    let dir = Folder::new("threads");
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"width": 20, "length": 10, "height": 5, "name": "Plate"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [40, 0, 0], "radius": 5, "height": 30, "operation": "new", "name": "Pin"})).unwrap();
+    s.execute("solid.thread", &json!({"face": [45, 0, 15], "size": "M10", "name": "Pin thread"})).unwrap();
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let [plate, pin] = names.as_slice() else { panic!("{names:?}") };
+    for (bodies, named) in [(json!(null), true), (json!([pin]), true), (json!([plate]), false)] {
+        let params = json!({"path": dir.file("d.fbx"), "fbx_preset": "blender", "fbx_custom": true, "bodies": bodies});
+        let reply = s.execute("file.export", &params).unwrap();
+        assert_eq!(reply["warnings"].to_string().contains("smooth faces (Pin thread)"), named, "{bodies}: {reply}");
     }
 }

@@ -2,6 +2,7 @@
 //! right-handed, X to the right, Y away from the viewer, Z up.
 
 use cad_geom::affine::{self, Matrix};
+use cad_geom::vector;
 
 /// A coordinate system: where SolidCraft's X, Y and Z axes point in it, and how long its unit is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,7 +20,7 @@ impl Frame {
 
     /// The change from a scene's frame to this one.
     pub fn from_scene(self) -> Matrix {
-        affine::from_axes(self.axes.map(|row| row.map(|v| v / self.unit)), [0.0; 3])
+        affine::from_axes(self.axes.map(|row| vector::scaled(row, 1.0 / self.unit)), [0.0; 3])
     }
 }
 

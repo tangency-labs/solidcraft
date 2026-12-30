@@ -87,6 +87,8 @@ pub fn write(scene: &Scene, options: &Options) -> Result<(Vec<u8>, Vec<String>)>
     // Blender and Unity don't read display layers, so what one hides says so itself.
     let (mut scene, mut notes) = scene.clone().hidden_without_layers().in_frame(&preset.frame.from_scene())?.without_shear("FBX")?;
     preset.fit(&mut scene, &mut notes);
+    // One object more, above all others, may be one too many.
+    scene.check()?;
     let mut out = Objects::default();
     let images = videos(&scene.textures, &mut out);
     let mut materials = Vec::with_capacity(scene.materials.len());

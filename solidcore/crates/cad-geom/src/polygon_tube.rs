@@ -103,7 +103,7 @@ pub fn tube(path: &[[f64; 3]], radius: f64, sides: u32) -> Option<Tube> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::polygon_shell::is_closed;
+    use crate::polygon_shell::groups_close;
 
     fn volume((points, faces): &Tube) -> f64 {
         let at = |i: u32| points[i as usize];
@@ -125,7 +125,7 @@ mod tests {
                 Some(*at)
             }))
             .collect();
-        is_closed(points, &starts, &faces.concat(), |_| true)
+        groups_close(points, &starts, &faces.concat(), |_| 0)
     }
 
     /// A square tube's volume is its section, 2 r², times its length.

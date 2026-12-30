@@ -31,19 +31,43 @@ impl UvFrame {
     }
 
     /// The map back. `None` when this one flattens the coordinates, or when it is not a scale, a
-    /// turn and a shift: one that turns after scaling U and V differently skews them on the way back.
+    /// turn and a shift: one that turns after scaling U and V to different lengths skews them on the
+    /// way back, unless it turns by quarters.
     #[must_use]
     pub fn inverse(&self) -> Option<Self> {
         let [u, v] = self.scale;
-        if u == 0.0 || v == 0.0 || (self.turn != 0.0 && u != v) {
+        if u == 0.0 || v == 0.0 {
             return None;
         }
-        let scale = [1.0 / u, 1.0 / v];
-        let [x, y] = turned(self.offset, -self.turn);
+        let (scale, turn) = if self.turn == 0.0 || u == v {
+            ([1.0 / u, 1.0 / v], -self.turn)
+        } else {
+            // Where the turn back, then the scales back, take U and V. A scale and a turn leave them
+            // square to each other.
+            let [to_u, to_v] = [[1.0, 0.0], [0.0, 1.0]].map(|axis| {
+                let [x, y] = turned(axis, -self.turn);
+                [x / u, y / v]
+            });
+            let lengths = [to_u, to_v].map(|[x, y]| x.det_hypot(y));
+            let dot = to_u[0] * to_v[0] + to_u[1] * to_v[1];
+            if dot.abs() > 1e-9 * lengths[0] * lengths[1] {
+                return None;
+            }
+            // V turned over is a scale below zero.
+            let over = to_u[0] * to_v[1] - to_u[1] * to_v[0] < 0.0;
+            let v = if over { -lengths[1] } else { lengths[1] };
+            ([lengths[0], v], to_u[1].det_atan2(to_u[0]))
+        };
+        let [x, y] = Self {
+            scale,
+            turn,
+            offset: [0.0; 2],
+        }
+        .apply(self.offset);
         let out = Self {
             scale,
-            turn: -self.turn,
-            offset: [-x * scale[0], -y * scale[1]],
+            turn,
+            offset: [-x, -y],
         };
         out.is_finite().then_some(out)
     }
@@ -97,6 +121,22 @@ mod tests {
                 scale: [4.0, 4.0],
                 turn: 0.7,
                 offset: [0.25, -3.0],
+            },
+            // One side turned over, and quarter turns of sides of different lengths.
+            UvFrame {
+                scale: [2.0, -2.0],
+                turn: 0.7,
+                offset: [0.25, -3.0],
+            },
+            UvFrame {
+                scale: [2.0, 5.0],
+                turn: FRAC_PI_2,
+                offset: [1.0, 2.0],
+            },
+            UvFrame {
+                scale: [-2.0, 5.0],
+                turn: -FRAC_PI_2,
+                offset: [1.0, 2.0],
             },
         ] {
             let back = map.inverse().unwrap();

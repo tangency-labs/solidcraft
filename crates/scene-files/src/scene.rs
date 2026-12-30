@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cad_geom::affine::{self, IDENTITY, Matrix};
 use cad_geom::uv_frame::UvFrame;
-use cad_geom::{polygon_normals, trs};
+use cad_geom::{polygon_normals, trs, vector};
 
 use crate::{Error, Result, limits};
 
@@ -241,7 +241,7 @@ impl Mesh {
             }
             for (at, offset) in &key.offsets {
                 if let Some(p) = points.get_mut(*at as usize) {
-                    *p = affine::translated_point(*p, offset.map(|v| v * w));
+                    *p = affine::translated_point(*p, vector::scaled(*offset, w));
                 }
             }
         }
@@ -310,6 +310,16 @@ impl Mesh {
         }
     }
 
+    /// Puts every shape key into the shape at its weight, the normals with it.
+    pub fn pose(&mut self) {
+        let points = self.posed(|key| key.weight);
+        if points != self.points && !self.normals.is_empty() {
+            self.normals = polygon_normals::moved_normals(&self.points, &points, &self.starts, &self.corners, &self.normals);
+        }
+        self.points = points;
+        self.keys.clear();
+    }
+
     /// The mesh moved by `m`: its points, shape keys and normals, turned over when `m` mirrors.
     pub(crate) fn moved(&mut self, m: &Matrix) {
         let mut turn = *m;
@@ -323,7 +333,7 @@ impl Mesh {
         let axes = [0, 1, 2].map(|i| [m[i][0], m[i][1], m[i][2]]);
         let normal = affine::normal_matrix(axes);
         for n in &mut self.normals {
-            *n = cad_geom::vector::unit_or_z(affine::apply_point(&normal, *n));
+            *n = vector::unit_or_z(affine::apply_point(&normal, *n));
         }
         if affine::linear_determinant(m) < 0.0 {
             self.reverse();
@@ -379,7 +389,7 @@ impl Scene {
     /// The scene in another frame: `change` takes a point of this one to the other.
     ///
     /// # Errors
-    /// `change` flattens space, or a placement is too large to hold.
+    /// `change` flattens space, or a placement or a point is too large to hold.
     pub fn in_frame(mut self, change: &Matrix) -> Result<Self> {
         for node in &mut self.nodes {
             node.local = trs::in_frame(&node.local, change)
@@ -389,6 +399,7 @@ impl Scene {
         for mesh in &mut self.meshes {
             mesh.moved(change);
         }
+        self.check()?;
         Ok(self)
     }
 
@@ -562,6 +573,11 @@ impl Scene {
     }
 }
 
+/// What a layer of texture coordinates or colours counts as beside its values, and a shape key beside
+/// its points. Very many that say nothing are large too: this is a million layers, and 200,000 keys.
+pub(crate) const LAYER_COST: usize = 160;
+pub(crate) const KEY_COST: usize = 450;
+
 /// What a scene's meshes may still hold. A file can show one mesh many times in ways that each need
 /// a copy, so room is taken before a copy is made.
 #[derive(Debug, PartialEq)]
@@ -600,7 +616,7 @@ impl Room {
     /// There is not as much.
     pub fn take(&mut self, mesh: &Mesh) -> Result<()> {
         self.take_shape(mesh.points.len(), mesh.corners.len())?;
-        self.take_layer(mesh.corners.len().saturating_mul(mesh.uvs.len() + mesh.colors.len()))?;
+        (0..mesh.uvs.len() + mesh.colors.len()).try_for_each(|_| self.take_layer(mesh.corners.len()))?;
         mesh.keys.iter().try_for_each(|key| self.take_key(key.offsets.len()))
     }
 
@@ -619,7 +635,7 @@ impl Room {
     /// # Errors
     /// There is not as much.
     pub fn take_layer(&mut self, corners: usize) -> Result<()> {
-        let left = self.layer_corners.checked_sub(corners);
+        let left = self.layer_corners.checked_sub(corners.saturating_add(LAYER_COST));
         self.layer_corners = left.ok_or_else(|| Error::Limit("its texture coordinates and colours together are too large".into()))?;
         Ok(())
     }
@@ -629,7 +645,7 @@ impl Room {
     /// # Errors
     /// There is not as much.
     pub fn take_key(&mut self, points: usize) -> Result<()> {
-        let left = self.key_points.checked_sub(points);
+        let left = self.key_points.checked_sub(points.saturating_add(KEY_COST));
         self.key_points = left.ok_or_else(|| Error::Limit("its shape keys together are too large".into()))?;
         Ok(())
     }
@@ -646,25 +662,6 @@ impl Room {
         meshes.push(mesh);
         Ok(meshes.len() - 1)
     }
-}
-
-/// `name`, as a file in `folder` writes it, as a path from the top folder; `None` when it leads out
-/// of that folder.
-pub fn inside(folder: &str, name: &str) -> Option<String> {
-    if name.starts_with(['/', '\\']) || name.contains([':', '\0']) {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for part in folder.split('/').chain(name.split(['/', '\\'])) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            _ => parts.push(part),
-        }
-    }
-    Some(parts.join("/")).filter(|path| !path.is_empty())
 }
 
 /// Names that differ from each other: the first of a name keeps it, later ones get a number

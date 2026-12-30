@@ -7,17 +7,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_geom::affine;
-use cad_geom::polygon_shell::{group_areas, is_closed};
+use cad_geom::polygon_shell::{group_areas, groups_close};
 use cad_geom::polygon_tube::tube;
 use solidcraft_doc::{Document, ModelState};
-use solidcraft_scene_files::{Channel, Map, Material, Mesh, Node, Pick, Texture, UvLayer, fbx, inside};
+use solidcraft_scene_files::{Channel, Map, Material, Mesh, Node, Pick, Texture, UvLayer, fbx};
 
 pub use solidcraft_scene_files::Scene;
 pub use solidcraft_scene_files::fbx::{Options as FbxOptions, Target as FbxTarget};
 
 use crate::glb::{GlbBody, GlbMaterial, GlbNode, GlbOptions};
 use crate::urdf::DECAL_LIFT_MM;
-use crate::{GltfImport, IoError, Loader, Result};
+use crate::{GltfImport, IoError, Result};
 
 mod as_gltf;
 
@@ -27,14 +27,13 @@ impl From<solidcraft_scene_files::Error> for IoError {
     }
 }
 
-/// Reads an FBX file at `path`. `load` reads the files beside it, and is asked for none outside
-/// their folder: the file may be anyone's.
+/// Reads an FBX file at `path`. No file beside it is read: a design has no place for the images it
+/// may name.
 ///
 /// # Errors
 /// Why the file can't be read, in words for its user.
-pub fn read_fbx(bytes: &[u8], path: &str, load: Loader<'_>) -> Result<Scene> {
-    let mut beside = |name: &str| load(&inside("", name).ok_or("it is outside the folder of the file")?);
-    let mut scene = fbx::read(bytes, &mut beside)?;
+pub fn read_fbx(bytes: &[u8], path: &str) -> Result<Scene> {
+    let mut scene = fbx::read(bytes)?;
     if scene.name.trim().is_empty() {
         scene.name = crate::mesh_stem(path);
     }
@@ -84,8 +83,7 @@ pub fn import(mut scene: Scene, file: &str) -> Result<GltfImport> {
     }
     let mut scene = scene.without_empty_nodes();
     for mesh in &mut scene.meshes {
-        mesh.points = mesh.posed(|k| k.weight);
-        mesh.keys.clear();
+        mesh.pose();
         mesh.uvs.clear();
         mesh.colors.clear();
     }
@@ -117,8 +115,8 @@ fn keep_whole(scene: &mut Scene) -> usize {
     let mut chosen: BTreeMap<usize, usize> = BTreeMap::new();
     for (at, mesh) in scene.meshes.iter_mut().enumerate() {
         let areas = group_areas(&mesh.points, &mesh.starts, &mesh.corners, |f| mesh.slot(f));
-        let closed = |faces: &dyn Fn(usize) -> bool| is_closed(&mesh.points, &mesh.starts, &mesh.corners, faces);
-        if areas.len() < 2 || areas.keys().all(|slot| closed(&|f| mesh.slot(f) == *slot)) || !closed(&|_| true) {
+        let close = |group: &dyn Fn(usize) -> u32| groups_close(&mesh.points, &mesh.starts, &mesh.corners, group);
+        if areas.len() < 2 || close(&|f| mesh.slot(f)) || !close(&|_| 0) {
             continue;
         }
         let Some((most, _)) = areas.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))) else { continue };

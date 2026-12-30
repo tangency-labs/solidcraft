@@ -40,7 +40,7 @@ struct Reader;
 
 impl FormatReader for Reader {
     fn read(&self, file: &mut SourceFile<'_>, _want: ImportTarget, _options: &ReadOptions) -> Result<Imported> {
-        let scene = scene_files::read_fbx(file.bytes, file.path, file.load)?;
+        let scene = scene_files::read_fbx(file.bytes, file.path)?;
         let import = scene_files::import(scene, file.path)?;
         Ok(Imported::Mesh(Box::new(MeshRead { import, y_up: Some(false), prepared: None })))
     }

@@ -24,21 +24,21 @@ pub(crate) fn translated(locale: Locale, text: &str) -> Option<String> {
     NOTES.iter().find_map(|id| Some(locale.format(id, &filled(english.text(id), text)?)))
 }
 
-/// What stands in `text` for each `{name}` of `template`, when it is the template filled in.
+/// What stands in `text` for each `{name}` of `template`, when it is the template filled in. A name
+/// of the design may hold words of the template too, so a number has to be one.
 fn filled<'a>(template: &'a str, text: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
-    let (start, mut template) = template.split_once('{')?;
-    let mut text = text.strip_prefix(start)?;
-    let mut out = Vec::new();
-    loop {
-        let (name, rest) = template.split_once('}')?;
-        let Some((between, next)) = rest.split_once('{') else {
-            out.push((name, text.strip_suffix(rest)?));
-            return Some(out);
-        };
-        let (value, after) = text.split_once(between)?;
-        out.push((name, value));
-        (template, text) = (next, after);
-    }
+    let (start, template) = template.split_once('{')?;
+    let text = text.strip_prefix(start)?;
+    let (name, rest) = template.split_once('}')?;
+    let fits = |value: &str| !matches!(name, "count" | "width" | "bytes") || value.parse::<f64>().is_ok();
+    let Some((between, _)) = rest.split_once('{') else {
+        return Some(vec![(name, text.strip_suffix(rest).filter(|value| fits(value))?)]);
+    };
+    text.match_indices(between).filter_map(|(at, _)| text.split_at_checked(at)).filter(|(value, _)| fits(value)).find_map(|(value, after)| {
+        let mut out = vec![(name, value)];
+        out.extend(filled(rest, after)?);
+        Some(out)
+    })
 }
 
 /// A file written, and what its writer says of it.

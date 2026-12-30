@@ -13,14 +13,15 @@ fn faces<'a>(starts: &'a [u32], corners: &'a [u32]) -> impl Iterator<Item = &'a 
         .map(|(&from, &to)| corners.get(from as usize..to as usize).unwrap_or_default())
 }
 
-/// Whether the faces `chosen` picks close: along every edge as many run one way as the other.
-/// Points at one place are one point, however often the mesh lists them.
+/// Whether each group of faces closes, `group` giving a face's: along every edge as many of its faces
+/// run one way as the other. Points at one place are one point, however often the mesh lists them.
+/// `false` too for a mesh with no faces, or with a face corner at no point.
 #[must_use]
-pub fn is_closed(
+pub fn groups_close(
     points: &[[f64; 3]],
     starts: &[u32],
     corners: &[u32],
-    chosen: impl Fn(usize) -> bool,
+    group: impl Fn(usize) -> u32,
 ) -> bool {
     let mut places: HashMap<[u64; 3], u32> = HashMap::new();
     let mut place = |point: u32| {
@@ -29,19 +30,17 @@ pub fn is_closed(
         let next = places.len() as u32;
         Some(*places.entry(key).or_insert(next))
     };
-    let mut balance: BTreeMap<(u32, u32), i64> = BTreeMap::new();
+    let mut balance: HashMap<(u32, u32, u32), i64> = HashMap::new();
     let mut any = false;
-    for (_, face) in faces(starts, corners)
-        .enumerate()
-        .filter(|(i, _)| chosen(*i))
-    {
+    for (i, face) in faces(starts, corners).enumerate() {
         any = true;
+        let of = group(i);
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
             let (Some(a), Some(b)) = (place(a), place(b)) else {
                 return false;
             };
             if a != b {
-                *balance.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+                *balance.entry((of, a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
             }
         }
     }
@@ -84,16 +83,23 @@ mod tests {
         let corners = [
             0, 4, 6, 2, 1, 3, 7, 5, 0, 1, 5, 4, 2, 6, 7, 3, 0, 2, 3, 1, 8, 9, 10, 11,
         ];
-        assert!(is_closed(&points, &starts, &corners, |_| true));
-        assert!(!is_closed(&points, &starts, &corners, |f| f < 5));
-        assert!(!is_closed(&points, &starts, &corners, |_| false));
-        assert!(!is_closed(&points[..8], &starts, &corners, |_| true));
+        assert!(groups_close(&points, &starts, &corners, |_| 0));
+        assert!(!groups_close(&points, &starts, &corners, |f| u32::from(
+            f < 5
+        )));
+        assert!(!groups_close(&points, &[0], &[], |_| 0));
+        assert!(!groups_close(&points[..8], &starts, &corners, |_| 0));
         let turned: Vec<u32> = corners[..20]
             .iter()
             .copied()
             .chain([11, 10, 9, 8])
             .collect();
-        assert!(!is_closed(&points, &starts, &turned, |_| true));
+        assert!(!groups_close(&points, &starts, &turned, |_| 0));
+        // Two boxes, each a group of its own.
+        let both: Vec<u32> = corners.iter().chain(&corners).copied().collect();
+        let twice: Vec<u32> = (0..=12).map(|i| i * 4).collect();
+        assert!(groups_close(&points, &twice, &both, |f| f as u32 / 6));
+        assert!(!groups_close(&points, &twice, &both, |f| f as u32 / 4));
         // Sides across X, across Y and across Z.
         let areas = group_areas(&points, &starts, &corners, |f| f as u32 / 2);
         assert_eq!(areas, BTreeMap::from([(0, 12.0), (1, 6.0), (2, 4.0)]));

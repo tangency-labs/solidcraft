@@ -8,10 +8,17 @@ use cad_geom::uv_frame::UvFrame;
 
 use solidcraft_color::srgb;
 
-use super::material::{ALPHA_FROM_BRIGHTNESS, PHYSICAL, parameter};
+use super::material::{ALPHA_FROM_BRIGHTNESS, PHYSICAL, parameter, physical_channel};
 use super::tree::{self, Element, Value};
-use crate::scene::{Names, Room, file_name, last_part};
-use crate::{Channel, ColorLayer, Error, Layer, Loader, Map, Material, Mesh, Node, Result, Scene, ShapeKey, Texture, UvLayer};
+use crate::scene::{Room, cut, file_name, last_part};
+use crate::{Channel, ColorLayer, Error, Layer, Map, Material, Mesh, Node, Result, Scene, ShapeKey, Texture, UvLayer, limits};
+
+/// Longest name kept, in bytes: many objects may be named after one.
+const LONGEST_NAME: usize = 512;
+/// Most links followed. A few links to shared objects can stand for very many ways through a file.
+const MAX_FOLLOWED: usize = 20_000_000;
+/// Most things a file is said to leave out.
+const MAX_NOTES: usize = 100;
 
 /// `Properties70`, by name.
 type Settings<'a> = HashMap<&'a str, &'a [Value]>;
@@ -61,10 +68,16 @@ fn settings(element: &Element) -> Settings<'_> {
 /// before.
 fn plain_name(value: Option<&Value>) -> String {
     let text = value.and_then(Value::text).unwrap_or_default();
-    match text.split_once("\0\u{1}") {
-        Some((name, _)) => name.to_string(),
-        None => text.split_once("::").map_or(text.as_str(), |(_, name)| name).to_string(),
-    }
+    let name = match text.split_once("\0\u{1}") {
+        Some((name, _)) => name,
+        None => text.split_once("::").map_or(text.as_str(), |(_, name)| name),
+    };
+    cut(name, LONGEST_NAME).to_string()
+}
+
+/// The name of a mesh's layer, which a texture names it by.
+fn layer_name(text: Option<String>) -> String {
+    text.map(|name| cut(&name, LONGEST_NAME).to_string()).unwrap_or_default()
 }
 
 /// Links from a child object to its parent, by id, each with the parent's setting it drives.
@@ -96,6 +109,8 @@ struct Reader<'a> {
     /// Ids in the order of the file.
     order: Vec<i64>,
     links: Links,
+    /// Links that may still be followed.
+    follow: usize,
     scene: Scene,
     /// What its meshes may still hold.
     room: Room,
@@ -107,14 +122,13 @@ struct Reader<'a> {
     /// The file says what Blender's do: a material's reflection is how metallic it is, and a
     /// texture's shift is the one of the texture coordinates.
     blender: bool,
-    notes: Names,
 }
 
-/// Reads an FBX file. `load` finds the images it names but does not hold.
+/// Reads an FBX file. Of an image that is not in the file the scene has only the name.
 ///
 /// # Errors
 /// The file is not an FBX one of version 7, is damaged, or is over the size limits.
-pub fn read(bytes: &[u8], load: Loader<'_>) -> Result<Scene> {
+pub fn read(bytes: &[u8]) -> Result<Scene> {
     if bytes.len() > super::MAX_FBX_BYTES {
         return Err(Error::Limit("the FBX file is over 1 GB".into()));
     }
@@ -144,6 +158,7 @@ pub fn read(bytes: &[u8], load: Loader<'_>) -> Result<Scene> {
         objects,
         order,
         links: Links::read(&top),
+        follow: MAX_FOLLOWED,
         scene: Scene::default(),
         room: Room::default(),
         meshes: HashMap::new(),
@@ -154,9 +169,8 @@ pub fn read(bytes: &[u8], load: Loader<'_>) -> Result<Scene> {
             .into_iter()
             .flatten()
             .any(|c| c.starts_with("Blender") || c.starts_with("SolidCraft")),
-        notes: Names::default(),
     };
-    let alone = r.nodes(load)?;
+    let alone = r.nodes()?;
     r.layers(&alone);
     let global = top.child("GlobalSettings").map(settings).unwrap_or_default();
     let scene = r.scene.in_frame(&frame(&global)?)?.without_unit_scale()?;
@@ -196,6 +210,8 @@ fn frame(global: &Settings<'_>) -> Result<Matrix> {
 fn placement(o: &Object<'_>) -> (Matrix, Matrix) {
     let vector = |name: &str| o.vector(name).unwrap_or([0.0; 3]);
     let back = |name: &str| vector(name).map(|v| -v);
+    // The FBX SDK takes a file that does not say for one that has no turns beside its own; but one
+    // that writes such turns and does not say means them, as ufbx reads it too.
     let turned = o.real("RotationActive") != Some(0.0);
     let order = match o.real("RotationOrder").map(|n| n as i64) {
         Some(1) => TurnOrder::Xzy,
@@ -256,9 +272,8 @@ fn mesh_placement(o: &Object<'_>) -> Option<Matrix> {
 
 impl Reader<'_> {
     fn note(&mut self, text: &str) {
-        let before = text.to_string();
-        if self.notes.unique(text, "") == before {
-            self.scene.notes.push(before);
+        if self.scene.notes.len() < MAX_NOTES && !self.scene.notes.iter().any(|note| note == text) {
+            self.scene.notes.push(text.to_string());
         }
     }
 
@@ -266,15 +281,27 @@ impl Reader<'_> {
         self.objects.get(&id).is_some_and(|o| o.element.name == class && (kind.is_empty() || o.kind == kind))
     }
 
+    /// The objects of a class linked below `id`, in the order of the file, each with the setting it
+    /// drives.
+    fn driving(&mut self, id: i64, class: &str, kind: &str) -> Result<Vec<(i64, Option<String>)>> {
+        let below = self.links.below(id);
+        let left = self.follow.checked_sub(below.len());
+        self.follow = left.ok_or_else(|| Error::Limit("the FBX file links its objects in too many ways".into()))?;
+        Ok(below.iter().filter(|(child, _)| self.is(*child, class, kind)).cloned().collect())
+    }
+
     /// The objects of a class linked below `id`, in the order of the file.
-    fn linked(&self, id: i64, class: &str, kind: &str) -> Vec<(i64, Option<String>)> {
-        self.links.below(id).iter().filter(|(child, _)| self.is(*child, class, kind)).cloned().collect()
+    fn linked(&mut self, id: i64, class: &str, kind: &str) -> Result<Vec<i64>> {
+        Ok(self.driving(id, class, kind)?.into_iter().map(|(child, _)| child).collect())
     }
 
     /// The nodes, each after its parent; gives whether each is shown whatever is above it.
-    fn nodes(&mut self, load: Loader<'_>) -> Result<Vec<bool>> {
+    fn nodes(&mut self) -> Result<Vec<bool>> {
         let mut alone = Vec::new();
         let models: Vec<i64> = self.order.iter().copied().filter(|id| self.is(*id, "Model", "")).collect();
+        if models.len() > limits::MAX_NODES {
+            return Err(Error::Limit(format!("more than {} objects", limits::MAX_NODES)));
+        }
         // A node hangs from the first node it is linked to, and from the scene without one.
         let parent_of: HashMap<i64, i64> =
             models.iter().filter_map(|id| Some((*id, *self.links.above.get(id)?.iter().find(|p| self.is(**p, "Model", ""))?))).collect();
@@ -303,16 +330,16 @@ impl Reader<'_> {
             let offset = mesh_placement(object);
             bones |= matches!(kind.as_str(), "LimbNode" | "Limb" | "Root");
             views |= matches!(kind.as_str(), "Camera" | "CameraStereo" | "CameraSwitcher" | "Light");
-            for (material, _) in self.linked(id, "Material", "") {
-                let at = self.material(material, &mut *load);
+            for material in self.linked(id, "Material", "")? {
+                let at = self.material(material)?;
                 node.slots.push(Some(at));
             }
-            if let Some((geometry, _)) = self.linked(id, "Geometry", "Mesh").first() {
+            if let Some(geometry) = self.linked(id, "Geometry", "Mesh")?.first() {
                 node.mesh = self.mesh(*geometry)?;
                 if let (Some(mesh), Some(m)) = (node.mesh, offset) {
                     node.mesh = Some(self.room.copy(&mut self.scene.meshes, mesh, |mesh| mesh.moved(&m))?);
                 }
-            } else if !self.linked(id, "Geometry", "").is_empty() {
+            } else if !self.linked(id, "Geometry", "")?.is_empty() {
                 self.note("curves and surfaces in the FBX file are not read, only its meshes");
             }
             self.places.insert(id, self.scene.nodes.len());
@@ -349,7 +376,7 @@ impl Reader<'_> {
         if let Some(mesh) = &mut mesh {
             self.keys(id, mesh)?;
         }
-        if !self.linked(id, "Deformer", "Skin").is_empty() {
+        if !self.linked(id, "Deformer", "Skin")?.is_empty() {
             self.note("bone weights are not read");
         }
         let at = mesh.map(|mesh| {
@@ -362,12 +389,12 @@ impl Reader<'_> {
 
     /// The mesh's blend shapes as shape keys.
     fn keys(&mut self, mesh_id: i64, mesh: &mut Mesh) -> Result<()> {
-        for (deformer, _) in self.linked(mesh_id, "Deformer", "BlendShape") {
-            for (channel, _) in self.linked(deformer, "Deformer", "BlendShapeChannel") {
-                let shapes = self.linked(channel, "Geometry", "Shape");
+        for deformer in self.linked(mesh_id, "Deformer", "BlendShape")? {
+            for channel in self.linked(deformer, "Deformer", "BlendShapeChannel")? {
+                let shapes = self.linked(channel, "Geometry", "Shape")?;
                 let Some(object) = self.objects.get(&channel) else { continue };
                 // The last shape of a channel is the one at full weight.
-                let Some(shape) = shapes.last().and_then(|(id, _)| self.objects.get(id)) else { continue };
+                let Some(shape) = shapes.last().and_then(|id| self.objects.get(id)) else { continue };
                 let percent = object.real("DeformPercent").or_else(|| object.element.reals("DeformPercent").first().copied()).unwrap_or(0.0);
                 let (points, moved) = (shape.element.ints("Indexes"), shape.element.reals("Vertices"));
                 // Several channels may name one shape.
@@ -387,31 +414,33 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn material(&mut self, id: i64, load: Loader<'_>) -> usize {
+    fn material(&mut self, id: i64) -> Result<usize> {
         if let Some(done) = self.materials.get(&id) {
-            return *done;
+            return Ok(*done);
         }
         let mut material = Material::new("");
         if let Some(o) = self.objects.get(&id) {
             material = look(o, self.blender);
         }
-        for (texture, drives) in self.linked(id, "Texture", "") {
-            let channel = match drives.as_deref() {
-                Some("DiffuseColor" | "DiffuseFactor" | "Maya|baseColor" | "Maya|TEX_color_map") => Channel::Color,
-                Some("NormalMap" | "Bump" | "BumpFactor" | "Maya|normalCamera" | "Maya|TEX_normal_map") => Channel::Normal,
-                Some("EmissiveColor" | "EmissiveFactor" | "Maya|emissionColor" | "Maya|TEX_emissive_map") => Channel::Emission,
-                Some("TransparentColor" | "TransparencyFactor" | "Opacity" | "Maya|opacity") => Channel::Opacity,
-                Some("ReflectionFactor" | "ReflectionColor" | "Maya|metalness" | "Maya|TEX_metallic_map") => Channel::Metallic,
-                Some("Shininess" | "ShininessExponent" | "Maya|specularRoughness" | "Maya|TEX_roughness_map") => Channel::Roughness,
-                Some("AmbientColor" | "AmbientFactor" | "Maya|TEX_ao_map") => Channel::Occlusion,
-                Some(other) => {
-                    let text = format!("a texture on \"{}\" ({other}) is not read", material.name);
-                    self.note(&text);
-                    continue;
-                }
-                None => continue,
+        for (texture, drives) in self.driving(id, "Texture", "")? {
+            let Some(drives) = drives else { continue };
+            let channel = match drives.as_str() {
+                "DiffuseColor" | "DiffuseFactor" | "Maya|baseColor" | "Maya|TEX_color_map" => Some(Channel::Color),
+                "NormalMap" | "Bump" | "BumpFactor" | "Maya|normalCamera" | "Maya|TEX_normal_map" => Some(Channel::Normal),
+                "EmissiveColor" | "EmissiveFactor" | "Maya|emissionColor" | "Maya|TEX_emissive_map" => Some(Channel::Emission),
+                "TransparentColor" | "TransparencyFactor" | "Opacity" | "Maya|opacity" => Some(Channel::Opacity),
+                "ReflectionFactor" | "ReflectionColor" | "Maya|metalness" | "Maya|TEX_metallic_map" => Some(Channel::Metallic),
+                "Shininess" | "ShininessExponent" | "Maya|specularRoughness" | "Maya|TEX_roughness_map" => Some(Channel::Roughness),
+                "AmbientColor" | "AmbientFactor" | "Maya|TEX_ao_map" => Some(Channel::Occlusion),
+                // A physical material's, which it has beside FBX's own or in their place.
+                other => physical_channel(other),
             };
-            if let Some(map) = self.map(texture, channel, &mut *load) {
+            let Some(channel) = channel else {
+                let text = format!("a texture on \"{}\" ({}) is not read", material.name, cut(&drives, LONGEST_NAME));
+                self.note(&text);
+                continue;
+            };
+            if let Some(map) = self.map(texture, channel)? {
                 material.maps.entry(channel).or_insert(map);
             }
         }
@@ -422,11 +451,12 @@ impl Reader<'_> {
         }
         self.scene.materials.push(material);
         self.materials.insert(id, self.scene.materials.len() - 1);
-        self.scene.materials.len() - 1
+        Ok(self.scene.materials.len() - 1)
     }
 
-    fn map(&mut self, id: i64, channel: Channel, load: Loader<'_>) -> Option<Map> {
-        let o = self.objects.get(&id)?;
+    fn map(&mut self, id: i64, channel: Channel) -> Result<Option<Map>> {
+        let videos = self.linked(id, "Video", "")?;
+        let Some(o) = self.objects.get(&id) else { return Ok(None) };
         let mut map = Map::new(0);
         // The file places the texture on the coordinates; a map places the coordinates on the texture.
         let [width, height, _] = o.vector("Scaling").unwrap_or([1.0; 3]).map(|v| if v == 0.0 { 1.0 } else { v });
@@ -439,7 +469,7 @@ impl Reader<'_> {
         }
         .filter(UvFrame::is_finite);
         map.place(placed.unwrap_or(UvFrame::IDENTITY));
-        map.uv = o.setting("UVSet").and_then(|v| v.first()).and_then(Value::text).filter(|s| !s.is_empty() && s != "default");
+        map.uv = o.setting("UVSet").and_then(|v| v.first()).map(|v| layer_name(v.text())).filter(|s| !s.is_empty() && s != "default");
         // A material has one alpha: its colour texture's own, unless a separate image is given,
         // whose brightness it is when the file says so.
         let brightness = o.setting("AlphaSource").and_then(|v| v.first()).and_then(Value::int) == Some(ALPHA_FROM_BRIGHTNESS)
@@ -448,46 +478,29 @@ impl Reader<'_> {
             map.pick = crate::Pick::Alpha;
         }
         let name = o.name.clone();
-        let paths = ["RelativeFilename", "FileName"].map(|n| o.element.child_text(n).unwrap_or_default());
+        let mut paths: Vec<String> = ["RelativeFilename", "FileName"].iter().filter_map(|n| o.element.child_text(n)).collect();
         if placed.is_none() {
             self.note(&format!("the image \"{name}\" is turned and stretched in a way that is not read"));
         }
-        let videos = self.linked(id, "Video", "");
         // Several textures may show one image.
-        let key = videos.first().map_or(id, |(v, _)| *v);
+        let key = videos.first().copied().unwrap_or(id);
         if let Some(done) = self.textures.get(&key) {
             map.texture = *done;
-            return Some(map);
+            return Ok(Some(map));
         }
         let mut bytes = Vec::new();
-        let mut paths: Vec<String> = paths.into();
         if let Some(video) = self.objects.get(&key).filter(|_| !videos.is_empty()) {
             if let Some(Value::Raw(raw)) = video.element.child("Content").and_then(|c| c.value(0)) {
                 bytes = raw.clone();
             }
             paths.extend(["RelativeFilename", "Filename", "FileName"].iter().filter_map(|n| video.element.child_text(n)));
         }
-        paths.retain(|p| !p.is_empty());
-        let shown = paths.first().map(|p| last_part(p).to_string()).unwrap_or_default();
-        if bytes.is_empty() {
-            // Where the file says it is, else beside the file.
-            let near = paths.iter().map(|p| p.replace('\\', "/")).chain((!shown.is_empty()).then(|| shown.clone()));
-            for path in near.collect::<Vec<_>>() {
-                if let Ok(found) = load(&path) {
-                    bytes = found;
-                    break;
-                }
-            }
-            if bytes.is_empty() {
-                let text = format!("the image \"{shown}\" was not found");
-                self.note(&text);
-            }
-        }
+        let shown = paths.iter().find(|p| !p.is_empty()).map(|p| last_part(p)).unwrap_or_default();
+        let file = file_name(shown, "Texture.png");
         map.texture = self.scene.textures.len();
-        let file = file_name(&shown, "Texture.png");
         self.scene.textures.push(Texture { name: if name.is_empty() { file.clone() } else { name }, file, bytes: bytes.into() });
         self.textures.insert(key, map.texture);
-        Some(map)
+        Ok(Some(map))
     }
 
     /// Display layers, by the objects linked to them. Of a node in `alone`, what is above it hides
@@ -667,7 +680,7 @@ fn layers(element: &Element, mesh: &mut Mesh, corners: usize, kept: &[usize], ke
         .all("LayerElementUV")
         .filter_map(|l| {
             let coords = pick(PerCorner::new(l, "UVIndex").values::<2>("UV", shape), kept)?;
-            Some(UvLayer { name: l.child_text("Name").unwrap_or_default(), coords })
+            Some(UvLayer { name: layer_name(l.child_text("Name")), coords })
         })
         .collect();
     let colors: Vec<ColorLayer> = element
@@ -676,7 +689,7 @@ fn layers(element: &Element, mesh: &mut Mesh, corners: usize, kept: &[usize], ke
             let colors = pick(PerCorner::new(l, "ColorIndex").values::<4>("Colors", shape), kept)?;
             // Colours are as a picker shows them (sRGB).
             let linear = |[r, g, b, a]: [f64; 4]| [srgb::decode(r), srgb::decode(g), srgb::decode(b), a];
-            Some(ColorLayer { name: l.child_text("Name").unwrap_or_default(), colors: colors.into_iter().map(linear).collect() })
+            Some(ColorLayer { name: layer_name(l.child_text("Name")), colors: colors.into_iter().map(linear).collect() })
         })
         .collect();
     let mut slots = Vec::new();

@@ -13,7 +13,7 @@ use solidcraft_io::Format;
 use solidcraft_io::scene_files::{self as scenes, DrawnSketch, FbxOptions, FbxTarget, Picture, Scene, Shown};
 
 use super::file::{self, write_export_file};
-use crate::params::bad;
+use crate::params::{bad, string_list};
 use crate::schema::file::{ExportResult, FbxPresetParam, ModelThreads};
 use crate::view::{sketch_shown, sketch_shown_at};
 use crate::{EngineError, Result, Session};
@@ -31,10 +31,8 @@ pub(super) fn export(s: &Session, cmd: &str, path: &str, bodies: &[String], p: &
     let quality = file::mesh_quality(p, cmd)?;
     let mut warnings = Vec::new();
     // A custom FBX holds all the design shows; chosen bodies are written without what is beside them.
-    let shown = match custom {
-        true => Some(shown(s, p.get("bodies").and_then(Value::as_array).is_none_or(Vec::is_empty), &mut warnings)?),
-        false => None,
-    };
+    let whole = string_list(cmd, p, "bodies")?.is_empty();
+    let shown = if custom { Some(shown(s, whole, bodies, &mut warnings)?) } else { None };
     let scene = design_scene(s, cmd, path, bodies, quality.quality, file::hierarchy(p, cmd, format)?, shown.as_ref())?;
     warnings.extend(scene.notes.iter().cloned());
     let bound = super::render::bound_bodies(s, cmd)?;
@@ -48,17 +46,29 @@ pub(super) fn export(s: &Session, cmd: &str, path: &str, bodies: &[String], p: &
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// What the design shows beside its bodies' meshes: which bodies are hidden and, for the `whole`
-/// design, the curves of the sketches and the pictures the view shows. `warnings` gets what the
-/// design has that no FBX file can hold.
-fn shown(s: &Session, whole: bool, warnings: &mut Vec<String>) -> Result<Shown> {
+/// What the design shows beside the meshes of `bodies` (none: all of them): which are hidden and, for
+/// the `whole` design, the curves of the sketches and the pictures the view shows. `warnings` gets
+/// what of this no FBX file can hold.
+fn shown(s: &Session, whole: bool, bodies: &[String], warnings: &mut Vec<String>) -> Result<Shown> {
     let world = s.world_state()?;
     let hidden = world.bodies.iter().filter(|b| !s.body_visible(&b.name)).map(|b| b.name.clone()).collect();
     let mut shown = Shown { hidden, ..Default::default() };
     if whole {
         shown.sketches = drawn_sketches(s, &world)?;
         shown.pictures = pictures(s, warnings);
-        left_out(s, warnings)?;
+        if !s.doc.point_clouds.is_empty() {
+            warnings.push(format!("point clouds left out ({}): FBX holds surfaces, not points", s.doc.point_clouds.len()));
+        }
+        if !s.doc.assembly.joints.is_empty() {
+            warnings.push(format!("joints left out ({}): FBX holds where the parts are, not how they move", s.doc.assembly.joints.len()));
+        }
+    }
+    // The threads on the bodies that are written.
+    let written = |feature: u64| world.threads.iter().any(|t| t.feature == feature && bodies.contains(&t.body));
+    let threads = file::cosmetic_threads(s, &ModelThreads::All)?;
+    let names: Vec<&str> = threads.iter().filter(|(id, _)| bodies.is_empty() || written(*id)).map(|(_, name)| name.as_str()).collect();
+    if !names.is_empty() {
+        warnings.push(format!("cosmetic threads are written as smooth faces ({}): model_threads: all models them in the file", names.join(", ")));
     }
     Ok(shown)
 }
@@ -110,22 +120,6 @@ fn pictures(s: &Session, warnings: &mut Vec<String>) -> Vec<Picture> {
             }
         })
         .collect()
-}
-
-/// Says in `warnings` what the design has that an FBX file has no place for.
-fn left_out(s: &Session, warnings: &mut Vec<String>) -> Result<()> {
-    if !s.doc.point_clouds.is_empty() {
-        warnings.push(format!("point clouds left out ({}): FBX holds surfaces, not points", s.doc.point_clouds.len()));
-    }
-    let threads = file::cosmetic_threads(s, &ModelThreads::All)?;
-    if !threads.is_empty() {
-        let names: Vec<&str> = threads.iter().map(|(_, name)| name.as_str()).collect();
-        warnings.push(format!("cosmetic threads are written as smooth faces ({}): model_threads: all models them in the file", names.join(", ")));
-    }
-    if !s.doc.assembly.joints.is_empty() {
-        warnings.push(format!("joints left out ({}): FBX holds where the parts are, not how they move", s.doc.assembly.joints.len()));
-    }
-    Ok(())
 }
 
 /// The design's bodies as a scene named after the file, with the rest it shows when `shown` has it.

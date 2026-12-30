@@ -12,7 +12,7 @@ pub mod fbx;
 pub mod frame;
 pub mod scene;
 
-pub use scene::{Channel, ColorLayer, Layer, Map, Material, Mesh, Node, Pick, Scene, ShapeKey, Texture, UvLayer, inside};
+pub use scene::{Channel, ColorLayer, Layer, Map, Material, Mesh, Node, Pick, Scene, ShapeKey, Texture, UvLayer};
 
 /// What a file may hold.
 pub mod limits {
@@ -45,10 +45,6 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// Reads a file beside the one being read that it names, by a path relative to it. The caller
-/// keeps this within the folders and the size it allows.
-pub type Loader<'a> = &'a mut dyn FnMut(&str) -> std::result::Result<Vec<u8>, String>;
 
 #[cfg(test)]
 mod tests;
