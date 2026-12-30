@@ -37,7 +37,8 @@
 //! ([`slide_with_curvature_fillets`]). One can lie on an outside corner too. It then moves with the
 //! flat over the body, and the space swept is empty or all material as above. Beside one, a leaning
 //! neighbour is cut back on the way in, where it reaches deeper than the move and the body widens
-//! along it ([`cut_back_beside`]).
+//! along it ([`cut_back_beside`]). A piece of curvature fillet that slots cut free of the flat leaves
+//! the move alone as a round one does ([`curvature_fillet_cut_free`]).
 //!
 //! In or out is the sign of `reach`, the length of the move along the flat's outward normal.
 //!
@@ -48,7 +49,7 @@
 //! Deviations: clearance subdivision stops after twelve bisections along a branch. Every
 //! unresolved cell is a refusal of this construction, never an assumed clearance.
 
-use super::curvature_fillets::{curvature_fillets, off_its_plane};
+use super::curvature_fillets::{curvature_fillet_cut_free, curvature_fillets, off_its_plane};
 use super::{
     face_across, face_edges, holes, identify_along, rises_from, IdentifyFilletOptions, OP,
     TANGENCY_TOL_DEG,
@@ -136,8 +137,8 @@ pub fn slide_with_fillets(k: &mut Kernel, b: &mut Brep, picked: FaceId, by: Vec3
 /// cylinder again, each a point on it and its direction, as
 /// [`OffsetFacesExecutive::rounds_kept`](super::OffsetFacesExecutive::rounds_kept) does; `None`,
 /// with `b` as it came in, where no curvature fillet is beside the face, a piece of fillet stands on
-/// its plane cut free of it ([`fillet_cut_free`]), or no such move or clearance is proved. The
-/// caller checks the body made.
+/// its plane cut free of it ([`fillet_cut_free`], [`curvature_fillet_cut_free`]), or no such move or
+/// clearance is proved. The caller checks the body made.
 ///
 /// # Errors
 ///
@@ -166,7 +167,8 @@ pub fn slide_with_curvature_fillets(
         Err(_) => vec![picked],
     };
     moving.extend(fillets);
-    if fillet_cut_free(k, b, picked, &moving)? {
+    if fillet_cut_free(k, b, picked, &moving)? || curvature_fillet_cut_free(k, b, picked, &moving)?
+    {
         return Ok(None);
     }
     let leaning = leaning_beside(k, b, &moving, along, reach)?;
@@ -369,7 +371,7 @@ fn rolled_as_one(k: &Kernel, b: &Brep, f: FaceId, g: FaceId, tol: f64) -> Result
 }
 
 /// The cylinder or torus face `f` lies on ([`analytic_of`]), `None` for any other surface.
-fn rolled_on(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Analytic>> {
+pub(super) fn rolled_on(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Analytic>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -552,7 +554,13 @@ fn crosses_its_contact(
 /// # Errors
 ///
 /// Those of the topology queries and of the boxes.
-fn on_the_plane(k: &Kernel, b: &Brep, f: FaceId, plane: consumed::Plane, tol: f64) -> Result<bool> {
+pub(super) fn on_the_plane(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    plane: consumed::Plane,
+    tol: f64,
+) -> Result<bool> {
     let flat = Analytic::Plane {
         point: plane.origin,
         normal: plane.normal,

@@ -9611,6 +9611,52 @@ fn a_piece_of_round_cut_free_stops_the_flat_beside_a_curvature_fillet() {
     }
 }
 
+/// solidcraft#43144: a piece of the curvature fillet itself that slots cut free of the flat stops the move
+/// too, as a round one does in [`a_piece_of_round_cut_free_stops_the_flat_beside_a_curvature_fillet`].
+/// Moved in, the flat left it standing where it was between the two that went along. The step's inside
+/// corner at x = 20 has a curvature fillet of 4, and two slots across it, 2 wide at y = 10 and y = 28,
+/// from x = 19 to 25 and down to z = 18: the three pieces go along with the flat's plan, `40 x 40`
+/// less the slots' `2 x 5 x 2`. A third slot, from x = 21.5 to 26 and y = 9 to 31, takes the foot of
+/// the middle piece away, and the part is left as it was.
+#[test]
+fn a_piece_of_curvature_fillet_cut_free_stops_the_flat_beside_the_others() {
+    use solidcore::offset::offset_faces::slide_with_curvature_fillets;
+    all_fixes();
+    let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let low = make_box([0.0; 3], [60.0, 40.0, 20.0]).unwrap();
+    let high = make_box([0.0; 3], [20.0, 40.0, 40.0]).unwrap();
+    let b = join(low, high, crate::BooleanOp::Union);
+    let corner = edge_at(&b, [20.0, 20.0, 20.0]);
+    let kind = Blend::Curvature;
+    blend(&b, kind, &[corner], &[4.0], &[], Corners::Filled).unwrap();
+    let (b, nets, _) = read_back(&b);
+    assert_eq!(nets, 1, "the fillet as written");
+    let across = [10.0, 28.0]
+        .into_iter()
+        .map(|y| make_box([19.0, y, 18.0], [6.0, 2.0, 32.0]).unwrap());
+    let held = across.fold(b, |b, slot| join(b, slot, crate::BooleanOp::Subtract));
+    let along = make_box([21.5, 9.0, 17.0], [4.5, 22.0, 33.0]).unwrap();
+    let free = join(held.copy().unwrap(), along, crate::BooleanOp::Subtract);
+    for (what, part, moves) in [("held", held, true), ("cut free", free, false)] {
+        let (before, counts) = (volume(&part), part.counts().unwrap());
+        for d in [-0.5, 1.0] {
+            let b = part.copy().unwrap();
+            let o = order(&b);
+            let flat = o.faces[through(&b, &o, [40.0, 20.0, 20.0])];
+            let slid = session::with_body("SlideWithFillets", &b, |k, b| {
+                slide_with_curvature_fillets(k, b, flat, Point3::new(0.0, 0.0, d))
+            })
+            .unwrap();
+            assert_eq!(slid.is_some(), moves, "{what}, moved {d}");
+            b.check_solid().unwrap();
+            let want = before + if moves { d * 1_580.0 } else { 0.0 };
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-8, "{what}, moved {d}: {got} not {want}");
+            assert_eq!(b.counts().unwrap(), counts, "{what}, moved {d}");
+        }
+    }
+}
+
 /// solidcraft#43144: a chamfer on another edge of the flat is continued on its own plane while the
 /// curvature fillet goes up as it is. The issue's block with a 4 x 4 chamfer on the top edge at
 /// x = 0, on the plane z = x + 26, goes 2 up: the chamfer's triangle has legs of 6 then, so the

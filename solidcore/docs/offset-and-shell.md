@@ -1271,7 +1271,9 @@ flat's plane (`fillet_cut_free`), nothing moves as one.
 
 A flat face moved straight out or in takes the curvature fillets beside it along the same way, on an
 outside edge as in an inside corner, together with the pieces of round fillet in its inside corners,
-cut or not, and under the same rule for a piece cut free (`slide_with_curvature_fillets`). Their section is no circle, so
+cut or not, and under the same rule for a piece cut free (`slide_with_curvature_fillets`). A piece of
+curvature fillet cut free is told by its net: one border of it lies on the flat's plane and runs smoothly
+into it, and the piece has no edge on a face there (`curvature_fillet_cut_free`). Their section is no circle, so
 no radius is read off them, and one read from a file has no definition: nothing could be put back. Such a face is
 known by its two contact lines (`offset_faces/curvature_fillets.rs`). The far one runs level with the flat on a plane
 or cylinder parallel to the move, as far from the flat as the near one is from that wall. That it is level

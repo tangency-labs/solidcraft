@@ -14,7 +14,7 @@
 //! ([`slide_with_curvature_fillets`](super::slide_with_curvature_fillets)), on an outside corner as
 //! on an inside one.
 
-use super::slide::is_upright;
+use super::slide::{is_upright, on_the_plane, rolled_on};
 use super::{consumed, face_across, face_edges, holes, OP};
 use crate::blend::fillet_section::definition_box::definition_enclosable;
 use crate::curve::curve::{Curve, CurveKind};
@@ -25,11 +25,12 @@ use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::crv_basic::Curve as NurbsCurve;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::offset::offset_executive::overhang::points_on_plane;
 use crate::offset::offset_executive::spurs::hull;
 use crate::query::tangent_edge::{bends_as_support, g2_all_along, Support, G2};
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
 /// The largest angle between a curvature fillet's normal and its neighbour's along a contact line,
@@ -129,6 +130,112 @@ pub(super) fn curvature_fillets(
         }
     }
     Ok(found)
+}
+
+/// Whether a face of `b` but `taken` is on a spline net that runs into the plane of the flat face
+/// `picked` along its own border ([`runs_into_along_its_border`]) and has no edge on a face lying in that
+/// plane ([`on_the_plane`]): a piece of a curvature fillet whose foot a slot took away, on an inside
+/// corner or an outside one. It is none of [`curvature_fillets`], and a move of `picked` that takes the
+/// faces `taken` along would leave it where it is, as [`fillet_cut_free`](super::fillet_cut_free) says
+/// of a round one. The bend at the border is not asked: a spline drawn into the plane counts too, and
+/// only stops that move. `false` for a face that is no plane. A face that cannot be read is none.
+///
+/// # Errors
+///
+/// A cancellation; those of the topology queries.
+pub(super) fn curvature_fillet_cut_free(
+    k: &Kernel,
+    b: &Brep,
+    picked: FaceId,
+    taken: &[FaceId],
+) -> Result<bool> {
+    let Some(flat) = consumed::plane(b, picked)? else {
+        return Ok(false);
+    };
+    let tol = b.tolerance();
+    for &f in b.face_list() {
+        k.check_cancelled(OP)?;
+        if f == picked || taken.contains(&f) {
+            continue;
+        }
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+            continue;
+        }
+        // (a round one held as a net: `fillet_cut_free` tells of it)
+        let free = || -> Result<bool> {
+            let plane = [flat.origin, flat.normal];
+            Ok(runs_into_along_its_border(k, surface, plane, tol)?
+                && rolled_on(k, b, f, tol)?.is_none()
+                && !on_the_plane(k, b, f, flat, tol)?)
+        };
+        match free() {
+            Ok(true) => return Ok(true),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one border of the net `surface` lies on the plane through `on` with the unit normal
+/// `normal`, all of it within `tol` ([`level_over`]), and the net is smooth with the plane there
+/// ([`ALIKE`], at [`PLACES`]) and leaves it towards the border across.
+///
+/// # Errors
+///
+/// Those of the evaluations and of taking the border off the net.
+fn runs_into_along_its_border(
+    k: &Kernel,
+    surface: &Surface,
+    [on, normal]: [Vec3; 2],
+    tol: f64,
+) -> Result<bool> {
+    let whole = surface.natural_uv_domain_with_nurb(k)?;
+    for param in [SurfParamType::U, SurfParamType::V] {
+        let at = |across: f64, share: f64| {
+            if param == SurfParamType::U {
+                whole.evaluate(across, share)
+            } else {
+                whole.evaluate(share, across)
+            }
+        };
+        let is_on = |across: f64| -> Result<bool> {
+            let p = surface.evaluate_point(k, at(across, 0.5))?;
+            Ok(normal.dot(p - on).abs() <= tol)
+        };
+        for (here, across) in [(0.0, 1.0), (1.0, 0.0)] {
+            // (a net with both borders there lies in the plane, or bulges over it: no fillet)
+            if !is_on(here)? || is_on(across)? {
+                continue;
+            }
+            let place = at(here, 0.5);
+            let iso = if param == SurfParamType::U {
+                place.x
+            } else {
+                place.y
+            };
+            let row = surface
+                .create_iso_parametric_curve(k, param, iso, EFF_ZERO, None, false)?
+                .curve;
+            let level = level_over(k, &row, &row.natural_interval(), [on, normal], tol)?;
+            if level.is_none_or(|height| height.abs() > tol) {
+                continue;
+            }
+            let mut smooth = true;
+            for share in PLACES {
+                let n = surface.evaluate_normal(k, at(here, share), Side::Left, Side::Left)?;
+                // (where the net has no normal it is given as zero)
+                smooth &= n.cross(normal).length() <= ALIKE && n.dot(normal).abs() > 0.5;
+            }
+            if smooth {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `f`, the face beside the flat face `picked` along `rail`, is a curvature fillet between it
@@ -424,7 +531,6 @@ mod tests {
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as NurbSurface;
-    use crate::surface::surface::Surface;
 
     /// The line `v = 1` of the net `S(t, v) = (-4 (1 - v)^3, 40 t, -b(t) v^3)`, its `y` along `y` and
     /// its `z` along `z`: `b = 4 - dip (4 u (1 - u))^3` with `u = 4 t` up to `t = 1/4`, and 4 from
@@ -520,6 +626,48 @@ mod tests {
         let past = on_border(&k, &far_line(2.0, frame), Vec3::X, [0.25, 1.0]);
         let height = level(&past).unwrap();
         assert!((height + 4.0).abs() < 1e-12, "{height}");
+    }
+
+    /// The quarter bend `S(u, v) = (40 u, x(v), z(v))` with the section's points (4, 0), (2, 0), (1, 0),
+    /// (0, 1), (0, 2), (0, 4) runs into the plane z = 0 along its border v = 0, and into x = 0 along the
+    /// other. It meets z = 4 square, crosses z = 1 inside, and leaves z = 0 with a crease where its second
+    /// point is 0.2 up. The flat net in the plane is none.
+    #[test]
+    fn a_net_that_runs_into_a_plane_along_its_border_is_told() {
+        let k = Kernel::default();
+        let net = |section: [[f64; 2]; 6]| {
+            let row = |along: f64| {
+                let point = |[x, z]: [f64; 2]| CPoint::from_point(Vec3::new(along, x, z));
+                section.into_iter().map(point).collect()
+            };
+            let across = [[0.0; 6], [1.0; 6]].concat();
+            let along = vec![0.0, 0.0, 1.0, 1.0];
+            let net = NurbSurface::new(vec![row(0.0), row(40.0)], 1, 5, along, across).unwrap();
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let mut section = [
+            [4.0, 0.0],
+            [2.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 2.0],
+            [0.0, 4.0],
+        ];
+        let runs_into = |net: &Surface, on: Vec3, normal: Vec3| {
+            runs_into_along_its_border(&k, net, [on, normal], 1e-6).unwrap()
+        };
+        let bend = net(section);
+        for sense in [1.0, -1.0] {
+            assert!(runs_into(&bend, Vec3::ZERO, Vec3::Z * sense));
+            assert!(runs_into(&bend, Vec3::ZERO, Vec3::Y * sense));
+            for height in [1.0, 4.0] {
+                assert!(!runs_into(&bend, Vec3::Z * height, Vec3::Z * sense));
+            }
+        }
+        section[1][1] = 0.2;
+        assert!(!runs_into(&net(section), Vec3::ZERO, Vec3::Z));
+        let flat = net(section.map(|[x, _]| [x, 0.0]));
+        assert!(!runs_into(&flat, Vec3::ZERO, Vec3::Z));
     }
 
     /// An edge's interval that is longer than its curve's by a rounding covers the same points.
