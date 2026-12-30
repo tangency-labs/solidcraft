@@ -7031,6 +7031,13 @@ pub fn local_extension_reach_across(
                     },
                 })
             };
+            // a moved net's meeting past [`FARTHEST_MEETING`] is given up, not bounded
+            let near_enough = |found: PieceBound, farthest: f64| match found {
+                PieceBound::Value { lower, .. } if net_moved && lower > farthest => {
+                    Err(uncertified())
+                }
+                found => Ok(found),
+            };
             let (reach, apart, crosses) = match (&own, &other) {
                 (&Exact::Plane(a), &Exact::Plane(c)) => {
                     match plane_pair(a, c, tangent_sine, tolerance) {
@@ -7236,6 +7243,7 @@ pub fn local_extension_reach_across(
                     } else {
                         (c, a)
                     };
+                    let farthest = FARTHEST_MEETING * first.size().max(second.size());
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
                         // offset nets share no stored row (a helical wall in half-turn
@@ -7243,7 +7251,7 @@ pub fn local_extension_reach_across(
                         if !(matches!(found, PieceBound::Unknown)
                             && (first.is_offset() || second.is_offset()))
                         {
-                            return Ok(found);
+                            return near_enough(found, farthest);
                         }
                         let nets = (&**first, &**second);
                         let joined = joined_nets_piece(k, over, mid, dt, nets, &rows, tolerance)?;
@@ -7269,8 +7277,10 @@ pub fn local_extension_reach_across(
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
                     let followed = n.is_closed() || !not_followed.contains(&e);
+                    let farthest = FARTHEST_MEETING * n.size();
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_net_piece(over, mid, dt, plane, n, &guess, followed))
+                        let found = plane_net_piece(over, mid, dt, plane, n, &guess, followed);
+                        near_enough(found, farthest)
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -7308,12 +7318,7 @@ pub fn local_extension_reach_across(
                         k.work_counters.add_reach_net_section();
                         let found =
                             quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)?;
-                        match found {
-                            PieceBound::Value { lower, .. } if net_moved && lower > farthest => {
-                                Err(uncertified())
-                            }
-                            found => Ok(found),
-                        }
+                        near_enough(found, farthest)
                     };
                     // recorded under the quadric's bits and the net's ([`net::Net::bits`]),
                     // the same from either face: the second face takes the first's bound
