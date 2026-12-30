@@ -4119,6 +4119,47 @@ fn emboss_with_no_face_carries_a_profile_off_a_flat_top_round_the_side_beside_it
 }
 
 #[test]
+fn emboss_carries_a_profile_from_one_round_onto_the_next() {
+    // #44420: a side of two rounds, radius 10 and then 20, tangent at (10, 0). A label across that
+    // line was refused, or left as a block of its own where the sketch touches the line itself.
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [-10, 0], "end": [10, 0], "connect": false}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-10, 0], "start": [10, 0], "end": [-10, 20], "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 20], [-10, 0]], "connect": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "profiles": [0], "operation": "new", "distance": 10}));
+        s
+    };
+    // A slice of a ring on each round, 4 high and 0.5 thick, `small` and `big` long.
+    let by_hand = |small: f64, big: f64| 4.0 * (small * (10.5 * 10.5 - 100.0) / 20.0 + big * (20.5 * 20.5 - 400.0) / 40.0);
+    let line = 5.0 * std::f64::consts::PI;
+    let (small, big) = (json!([0, -10, 5]), json!([4.142135623730951, 14.142135623730951, 5]));
+    // The sketch touches the small round at (0, -10), or both rounds on the line they share.
+    let inside = (json!({"origin": [0, -10, 5], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), [12.0, 19.0], by_hand(line - 12.0, 19.0 - line));
+    let shared = (json!({"origin": [10, 0, 5], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), [-4.0, 4.0], by_hand(4.0, 4.0));
+    for ((plane, [x0, x1], want), faces) in [(inside, [None, Some(&small)].to_vec()), (shared, [None, Some(&small), Some(&big)].to_vec())] {
+        for face in faces {
+            let mut s = part();
+            let before = volume(&mut s);
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "Label"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, -2], "p1": [x1, 2]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "Label", "depth": 0.5});
+            if let Some(face) = face {
+                params["face"] = face.clone();
+            }
+            let reply = run(&mut s, "solid.emboss", params);
+            let added = volume(&mut s) - before;
+            assert!((added - want).abs() < 1e-6, "{plane} {face:?}: {added}, not {want}");
+            assert!(reply["warning"].is_null(), "{plane} {face:?}: {reply}");
+            assert_eq!(s.model.state().bodies.len(), 1, "{plane} {face:?}");
+        }
+    }
+}
+
+#[test]
 fn emboss_with_no_face_raises_what_no_round_can_take_flat_and_says_so() {
     // #21420: a profile that runs off a flat face over a round that cannot take it keeps the flat pad.
     let top = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
