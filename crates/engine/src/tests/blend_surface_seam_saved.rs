@@ -96,8 +96,8 @@ fn a_blend_between_two_blocks_outlines_keeps_building() {
 /// pi 5 / 3 (16 + 72 + 324)` = 12838.6 mm³, within 0.06 as the blend's rims are cubics through 40
 /// steps round each circle (derived at the kernel's tests of the same blend).
 ///
-/// The design opens as saved, the note says that Low and High came out differently, and both are kept;
-/// Undo shows the one solid.
+/// The design opens as saved, then as the one solid: the note names the blend and says Low and High are
+/// no longer bodies of their own, and Undo shows both as saved.
 #[test]
 fn a_blend_between_coaxial_rims_refused_by_0_69_0_builds_when_opened() {
     let (low, high) = (160.0 * PI, 3240.0 * PI);
@@ -117,9 +117,12 @@ fn a_blend_between_coaxial_rims_refused_by_0_69_0_builds_when_opened() {
     assert_eq!(opened.model.state().bodies.len(), 2, "0.69.0 saved the two cylinders");
     assert!(opened.model.results.iter().any(|r| r.name == "Joint" && r.error.is_some()), "0.69.0 refused the blend");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Low came out differently") && said.contains("High came out differently"), "{said}");
-    cylinders(&mut opened, "kept as saved");
+    assert!(said.contains("Joint failed when this design was saved") && !said.contains("came out differently"), "{said}");
+    assert!(said.contains("Low is no longer a body of its own") && said.contains("High is no longer a body of its own"), "{said}");
+    assert!(said.contains("Undo shows them as they were saved"), "{said}");
     run(&mut opened, "edit.undo", json!({}));
+    cylinders(&mut opened, "kept as saved");
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert_eq!(opened.model.state().bodies.len(), 1, "one solid");
     let got = volume(&mut opened);
