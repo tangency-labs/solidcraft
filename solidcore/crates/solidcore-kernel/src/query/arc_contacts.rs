@@ -1,7 +1,8 @@
 //! Where a circular arc drawn on a plane meets the faces of a B-rep ([`arc_face_contacts`]) or
 //! other segments of the same plane ([`first_arc_segment_contact`]), as lengths along the arc.
 //!
-//! A path that runs on along its own circle stops at the first of these. The arc is the kernel's
+//! A path that runs on along its own circle stops at the first of these, and a wall about it a little
+//! further, where both its faces are in the material ([`seated_run`]). The arc is the kernel's
 //! exact circle and the meetings are its curve solves, so nothing is stepped over.
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
@@ -146,4 +147,63 @@ pub fn first_arc_segment_contact(
         }
     }
     Ok(first)
+}
+
+/// How far a wall of `thickness` about its path runs on, from where the path first meets a
+/// support at `first`, until both of the wall's faces are in the material: a support that curves
+/// or leans across the thickness is met later at the faces than at the middle. `contacts` are the
+/// distances at which the path and its copies on the wall's two faces meet the supports.
+/// `seated` tells whether both faces are in the material at a distance. The wall goes on into the
+/// material by a twentieth of the thickness for a clear overlap, at most half way to the next
+/// contact, so it does not come out of a thin support. Where no contact within the thickness seats
+/// both faces (a support smaller than the wall), it stops the same overlap past `first`.
+///
+/// # Errors
+/// Propagates a failed `seated`.
+pub fn seated_run<E>(
+    first: f64,
+    mut contacts: Vec<f64>,
+    thickness: f64,
+    seated: impl Fn(f64) -> core::result::Result<bool, E>,
+) -> core::result::Result<f64, E> {
+    contacts.retain(|d| d.is_finite() && *d >= first);
+    contacts.sort_by(f64::total_cmp);
+    let overlap = thickness * 0.05;
+    let into = |from: f64| {
+        // Contacts of the wall's three lines on one square face are one place.
+        let same = 1e-6 * (1. + from.abs());
+        let next = contacts.iter().copied().find(|d| *d > from + same);
+        from + next.map_or(overlap, |next| overlap.min(0.5 * (next - from)))
+    };
+    for &at in contacts.iter().take_while(|d| **d <= first + thickness) {
+        let run = into(at);
+        if seated(run)? {
+            return Ok(run);
+        }
+    }
+    Ok(into(first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Supports met at 8 in the middle and 8.3 at both faces, and left again at 9 and 9.4: the
+    /// wall, 2 thick, goes on a twentieth of that past 8.3.
+    #[test]
+    fn seated_run_waits_for_both_faces_and_stays_in_a_thin_support() {
+        let run = |contacts: &[f64], from: f64, to: f64| {
+            seated_run(8.0, contacts.to_vec(), 2.0, |d| {
+                Ok::<_, ()>((from..=to).contains(&d))
+            })
+            .unwrap()
+        };
+        assert!((run(&[8.0, 8.3, 8.3, 9.0, 9.4], 8.3, 9.0) - 8.4).abs() < 1e-12);
+        // Half way through a sheet 0.1 thick.
+        assert!((run(&[8.0, 8.0, 8.0, 8.1, 8.1, 8.1], 8.0, 8.1) - 8.05).abs() < 1e-12);
+        // A support lower than the wall never holds both faces.
+        assert!((run(&[8.0, 12.0], 20.0, 21.0) - 8.1).abs() < 1e-12);
+        // One that holds them only past the thickness is another support.
+        assert!((run(&[8.0, 10.5, 12.0], 10.5, 12.0) - 8.1).abs() < 1e-12);
+    }
 }

@@ -780,40 +780,7 @@ pub fn first_support<B: Copy, E, H: IntoIterator<Item = f64>>(
     Ok(nearest)
 }
 
-/// How far a wall of `thickness` about its path runs on, from where the path first meets a
-/// support at `first`, until both of the wall's faces are in the material: a support that curves
-/// or leans across the thickness is met later at the faces than at the middle. `contacts` are the
-/// distances at which the path and its copies on the wall's two faces meet the supports.
-/// `seated` tells whether both faces are in the material at a distance. The wall goes on into the
-/// material by a twentieth of the thickness for a clear overlap, at most half way to the next
-/// contact, so it does not come out of a thin support. Where no contact within the thickness seats
-/// both faces (a support smaller than the wall), it stops the same overlap past `first`.
-///
-/// # Errors
-/// Propagates a failed `seated`.
-pub fn seated_run<E>(
-    first: f64,
-    mut contacts: Vec<f64>,
-    thickness: f64,
-    seated: impl Fn(f64) -> std::result::Result<bool, E>,
-) -> std::result::Result<f64, E> {
-    contacts.retain(|d| d.is_finite() && *d >= first);
-    contacts.sort_by(f64::total_cmp);
-    let overlap = thickness * 0.05;
-    let into = |from: f64| {
-        // Contacts of the wall's three lines on one square face are one place.
-        let same = 1e-6 * (1. + from.abs());
-        let next = contacts.iter().copied().find(|d| *d > from + same);
-        from + next.map_or(overlap, |next| overlap.min(0.5 * (next - from)))
-    };
-    for &at in contacts.iter().take_while(|d| **d <= first + thickness) {
-        let run = into(at);
-        if seated(run)? {
-            return Ok(run);
-        }
-    }
-    Ok(into(first))
-}
+pub use solidcore::query::arc_contacts::seated_run;
 
 /// The tolerance a path's meetings with a face or a segment are solved within.
 const PATH_TOLERANCE: f64 = 1e-6;
@@ -5486,7 +5453,7 @@ pub(crate) mod tests {
     #[test]
     fn arc_contacts_are_where_the_circle_crosses_the_faces() {
         use solidcore_record::Plane;
-        let up = 0.6_f64.asin();
+        let up = 0.643_501_108_793_284_4;
         let close = |got: &[f64], want: &[f64]| {
             assert_eq!(got.len(), want.len(), "{got:?} for {want:?}");
             for (g, w) in got.iter().zip(want) {
@@ -5524,7 +5491,10 @@ pub(crate) mod tests {
         let post = make_box([3.0, 5.0, -1.0], [2.0, 20.0, 2.0]).unwrap();
         close(
             &post.arc_contacts(&Plane::XY, 0.0, &long_arc()).unwrap(),
-            &[10.0 * std::f64::consts::FRAC_PI_3, 10.0 * 0.3_f64.acos()],
+            &[
+                10.0 * std::f64::consts::FRAC_PI_3,
+                10.0 * 1.266_103_672_779_499_2,
+            ],
         );
         let line = solidcore_record::Seg2::Line {
             a: solidcore_record::Vec2::ZERO,
@@ -5545,7 +5515,7 @@ pub(crate) mod tests {
         };
         // x = -8 is crossed at pi - acos(0.8), x = 6 at acos(0.6) before it.
         let first = first_arc_segment_contact(&long_arc(), &[line(-8.0), line(6.0)]).unwrap();
-        assert!((first.unwrap() - 10.0 * 0.6_f64.acos()).abs() < 1e-6);
+        assert!((first.unwrap() - 10.0 * 0.927_295_218_001_612_2).abs() < 1e-6);
         // A cubic straight along y = -10 touches the circle only at the arc's end.
         let cubic = |y: f64| Seg2::Cubic {
             p0: Vec2::new(-9.0, y),
@@ -5554,31 +5524,12 @@ pub(crate) mod tests {
             p3: Vec2::new(9.0, y),
         };
         let first = first_arc_segment_contact(&long_arc(), &[cubic(-8.0)]).unwrap();
-        let want = 10.0 * (std::f64::consts::PI + 0.8_f64.asin());
+        let want = 10.0 * (std::f64::consts::PI + 0.927_295_218_001_612_2);
         assert!((first.unwrap() - want).abs() < 1e-6);
         assert_eq!(
             first_arc_segment_contact(&long_arc(), &[line(12.0), cubic(-11.0)]).unwrap(),
             None
         );
-    }
-
-    /// Supports met at 8 in the middle and 8.3 at both faces, and left again at 9 and 9.4: the
-    /// wall, 2 thick, goes on a twentieth of that past 8.3.
-    #[test]
-    fn seated_run_waits_for_both_faces_and_stays_in_a_thin_support() {
-        let run = |contacts: &[f64], from: f64, to: f64| {
-            seated_run(8.0, contacts.to_vec(), 2.0, |d| {
-                Ok::<_, Error>((from..=to).contains(&d))
-            })
-            .unwrap()
-        };
-        assert!((run(&[8.0, 8.3, 8.3, 9.0, 9.4], 8.3, 9.0) - 8.4).abs() < 1e-12);
-        // Half way through a sheet 0.1 thick.
-        assert!((run(&[8.0, 8.0, 8.0, 8.1, 8.1, 8.1], 8.0, 8.1) - 8.05).abs() < 1e-12);
-        // A support lower than the wall never holds both faces.
-        assert!((run(&[8.0, 12.0], 20.0, 21.0) - 8.1).abs() < 1e-12);
-        // One that holds them only past the thickness is another support.
-        assert!((run(&[8.0, 10.5, 12.0], 10.5, 12.0) - 8.1).abs() < 1e-12);
     }
 
     #[test]

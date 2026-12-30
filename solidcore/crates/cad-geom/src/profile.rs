@@ -2685,7 +2685,7 @@ pub fn run_on_part(path: &[(Seg2, usize)], start: bool, length: f64) -> Option<(
     else {
         return None;
     };
-    if !(length > 0.) {
+    if length.is_nan() || length <= 0. {
         return None;
     }
     let turn = (length / radius).copysign(sweep);
