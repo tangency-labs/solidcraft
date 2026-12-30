@@ -237,8 +237,8 @@ pub(crate) fn solids_apart(solids: &[Body], changed: &BTreeSet<usize>) -> Result
 
 /// Whether the solids `a` and `b` share no space, though they may touch. Where the test of their
 /// faces does not decide (walls that lie on each other along a slanted cut), their booleans are
-/// asked: nothing is in both, `a` less `b` holds as much as `a`, and `b` less `a` as much as `b`. The
-/// third is asked only where one of the first two is refused ([`said_apart`]).
+/// asked: nothing is in both, and `a` less `b` holds as much as `a`. The same is asked the other way
+/// round only where one of these is refused ([`Said::apart`]).
 ///
 /// # Errors
 /// A stop.
@@ -256,20 +256,40 @@ fn share_no_space(a: &Body, b: &Body) -> Result<bool> {
         let Some(left) = left else { return Ok(Some(false)) };
         Ok(volume(a)?.zip(volume(&left)?).map(|(whole, left)| (whole - left).abs() <= SWEPT_SHARE * whole))
     };
-    let mut said = vec![unless_stopped(crate::boolean(a, b, BoolOp::Intersect))?.map(|both| both.is_none())];
+    let mut said = Said::default();
     for (a, b) in [(a, b), (b, a)] {
-        if said.contains(&Some(false)) || said_apart(&said) {
+        said.nothing_in_both.push(unless_stopped(crate::boolean(a, b, BoolOp::Intersect))?.map(|both| both.is_none()));
+        if said.overlap() || said.apart() {
             break;
         }
-        said.push(kept_whole(a, b)?);
+        said.kept_whole.push(kept_whole(a, b)?);
+        if said.overlap() || said.apart() {
+            break;
+        }
     }
-    Ok(said_apart(&said))
+    Ok(said.apart())
 }
 
-/// Whether the answers `said`, each whether two solids are apart and `None` where it was refused, tell
-/// that they are: two of them say so. One that finds them in each other is never outvoted.
-fn said_apart(said: &[Option<bool>]) -> bool {
-    !said.contains(&Some(false)) && said.iter().flatten().count() >= 2
+/// What the booleans of two solids said of whether they are apart, each asked once or, the other
+/// way round, twice; `None` where one was refused.
+#[derive(Default)]
+struct Said {
+    nothing_in_both: Vec<Option<bool>>,
+    kept_whole: Vec<Option<bool>>,
+}
+
+impl Said {
+    /// Whether one of them found the solids in each other. That is never outvoted.
+    fn overlap(&self) -> bool {
+        self.nothing_in_both.iter().chain(&self.kept_whole).any(|said| *said == Some(false))
+    }
+
+    /// Whether they tell that the solids are apart: two say so, one of them by what is left of a
+    /// solid (an empty result alone, asked twice, is one answer).
+    fn apart(&self) -> bool {
+        let whole = self.kept_whole.iter().flatten().count();
+        !self.overlap() && whole > 0 && whole + self.nothing_in_both.iter().flatten().count() >= 2
+    }
 }
 
 /// The body with its flat face moved by `along`, where the kernel refused the move because an edge
@@ -1114,17 +1134,20 @@ mod tests {
     #[test]
     fn one_answer_that_finds_an_overlap_is_never_outvoted() {
         let all = [None, Some(false), Some(true)];
-        for a in all {
-            for b in all {
-                for c in all {
-                    let said = [a, b, c];
-                    let apart = said.iter().filter(|s| **s == Some(true)).count();
-                    assert_eq!(said_apart(&said), apart >= 2 && !said.contains(&Some(false)), "{said:?}");
-                }
+        for (a, b) in all.into_iter().flat_map(|a| all.map(|b| (a, b))) {
+            for (c, d) in all.into_iter().flat_map(|c| all.map(|d| (c, d))) {
+                let said = Said { nothing_in_both: vec![a, b], kept_whole: vec![c, d] };
+                let overlap = [a, b, c, d].contains(&Some(false));
+                assert_eq!(said.overlap(), overlap, "{a:?} {b:?} {c:?} {d:?}");
+                let yes = [a, b, c, d].iter().filter(|said| **said == Some(true)).count();
+                let enough = yes >= 2 && (c == Some(true) || d == Some(true));
+                assert_eq!(said.apart(), enough && !overlap, "{a:?} {b:?} {c:?} {d:?}");
             }
         }
-        assert!(!said_apart(&[Some(true)]), "one answer is not enough");
-        assert!(!said_apart(&[Some(true), Some(true), Some(false)]));
+        let empty_twice = Said { nothing_in_both: vec![Some(true), Some(true)], kept_whole: vec![None, None] };
+        assert!(!empty_twice.apart());
+        let one = Said { nothing_in_both: vec![None, None], kept_whole: vec![Some(true), None] };
+        assert!(!one.apart(), "one answer is not enough");
     }
 
     /// Two blocks with a wall on each other are apart; one that stands into the other by 0.001 mm is

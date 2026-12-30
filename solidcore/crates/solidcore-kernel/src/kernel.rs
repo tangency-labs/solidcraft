@@ -5148,7 +5148,8 @@ impl Kernel {
     /// Runs `f` with shells that touch sorted as upstream sorts them, by one ray that may start on
     /// the other shell or run along it, then restores the previous mode, whether `f` returns a
     /// value or an error (tangency-labs/solidcraft#43775). The solids may come out wrong: only for
-    /// the numbers such a body's faces had, which saved designs name them by.
+    /// the numbers such a body's faces had, which saved designs name them by. Not a kernel option:
+    /// nobody can set it, the body sewn under it is thrown away, and no result changes by it.
     pub fn with_touching_shells_as_upstream<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
         let held = std::mem::replace(&mut self.caches.touching_as_upstream, true);
         let out = f(self);
