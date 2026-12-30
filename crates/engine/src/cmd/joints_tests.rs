@@ -5223,6 +5223,8 @@ fn repeated_dof_solve_follows_undo_redo_and_a_model_change() {
 #[test]
 fn listing_joints_counts_freedom_only_for_the_reply_that_gives_it() {
     let (mut s, _, _) = four_bar();
+    // Making the last joint solved this very design, and its answer is kept: a new copy has none.
+    s.doc_mut();
     super::solve_counts::take();
     let full = run(&mut s, "joint.list", json!({}));
     assert_eq!(super::solve_counts::take(), (1, 1), "the list gives the degrees of freedom");
