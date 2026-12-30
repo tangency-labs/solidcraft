@@ -12566,10 +12566,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if let Some(thin) = &thin {
                 sketch = thin["sketch"].clone();
             }
-            if let Some(id) = sels(d, 0).iter().find_map(|sel| match sel {
-                Sel::Feature { id } => Some(*id),
-                _ => None,
-            }) {
+            if thin.is_none()
+                && let Some(id) = sels(d, 0).iter().find_map(|sel| match sel {
+                    Sel::Feature { id } => Some(*id),
+                    _ => None,
+                })
+            {
                 sketch = json!(id);
                 idx = json!("all");
             }

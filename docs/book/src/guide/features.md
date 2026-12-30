@@ -57,7 +57,7 @@ does the same.
 
 | Panel | Features |
 |---|---|
-| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
+| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve and sweep (both with thin walls too), loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
@@ -299,6 +299,14 @@ as the wall lies on that side; the inner side stays sharp. A closed path has no 
 for walls of straight lines or of whole circles. A wall thicker than the
 radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
 within 0.0001 mm.
+
+**Thin Revolve** and **Thin Sweep** (`thin: true` on `solid.revolve` and `solid.sweep`, the box of
+that name in their dialogs) turn or sweep the same wall, with the same rows and parameters. Without
+`curves` a revolve leaves out the line it turns about, and a sweep the path and rails drawn in the
+profile's sketch. A line 15 mm long and 10 mm from the axis, with a 2 mm wall on its centre, turns
+into a sleeve from 9 mm to 11 mm radius. A wall may touch the axis but not cross it; the error says
+how far it reaches past the axis and which thickness is too large. Along a straight path a thin
+sweep is the thin extrude of the same length.
 
 **Sweep** mitres the sharp corners of its path. Where lines and arcs of one plane meet at a corner,
 the two neighbouring runs of a solid sweep are cut where their walls meet, if the profile is drawn
@@ -1001,8 +1009,8 @@ still be added through `set`. The fields of the common features:
 
 | Feature | Fields |
 |---|---|
-| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
-| Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
+| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`, `ends`: square\|round, `corners`: mitre\|round} |
+| Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch`, `thin` (as Extrude's) |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |
 | Box | `length`, `width`, `height`, `corner`, `operation` |

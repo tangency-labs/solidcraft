@@ -1,5 +1,6 @@
 //! The Extrude dialog's Thin Extrude (#721): a picked profile's outline becomes the wall's
-//! curves, and editing a thin extrude keeps it thin.
+//! curves, and editing a thin extrude keeps it thin. Revolve and Sweep have the same wall (#36497).
+use crate::dialogs::Kind;
 use crate::scenario::Harness;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -318,4 +319,101 @@ fn a_wall_along_an_areas_outline_offers_no_ends() {
     h.frames(3);
     assert!(h.widget("Wall Corners").is_some());
     assert!(h.widget("Wall Ends").is_none());
+}
+
+/// `Path`, a line 15 long and 10 from the Y axis, and `Along`, a line 40 up, with its curve `up`.
+fn wall_line(h: &mut Harness) -> (u64, u64) {
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Path"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,0],[10,15]],"ids":["wall"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"Along"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,0],[10,-40]],"ids":["up"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+    (id("Path"), id("Along"))
+}
+
+/// #36497: Revolve and Sweep make the wall of Thin Extrude from their own windows. The line turns
+/// into a sleeve from radius 9 to 11, 600 pi; swept 40 up, its wall 2 x 15 is 1200. The first input
+/// takes curves with the wall and areas and faces without it. Editing shows the wall, keeps it when
+/// nothing changes, and stores another thickness on the same feature, its curves untouched.
+#[test]
+fn revolve_and_sweep_build_a_thin_wall_from_their_windows() {
+    use std::f64::consts::PI;
+    for (command, switch, unit) in [("solid.revolve", "Thin revolve", 300.0 * PI), ("solid.sweep", "Thin sweep", 600.0)] {
+        let mut h = Harness::new();
+        let (path, along) = wall_line(&mut h);
+        h.step(&json!({"call":"ui.start","params":{"command":command}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("Wall Thickness").is_none(), "{command}: no wall yet");
+        let accepts_curves = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs[0].accept & crate::selection::CURVES != 0;
+        assert!(!accepts_curves(&h), "{command}");
+        h.step(&json!({ "widget": switch })).unwrap();
+        h.frames(3);
+        for row in ["Wall Location", "Wall Thickness", "Wall Ends", "Wall Corners"] {
+            assert!(h.widget(row).is_some(), "{command}: {row}");
+        }
+        assert!(h.widget("Thickness Outside").is_none(), "{command}");
+        assert!(accepts_curves(&h), "{command}");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::SketchCurve { id: "wall".into(), sketch: Some(path) }];
+        d.inputs[1].items = vec![if command == "solid.revolve" {
+            Sel::Axis { name: "Y".into(), feature: None }
+        } else {
+            Sel::SketchCurve { id: "up".into(), sketch: Some(along) }
+        }];
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.session.log);
+        let feature = h.app.session.doc.features.last().unwrap().clone();
+        let check = |h: &Harness, thickness: &str, times: f64| {
+            let kind = &h.app.session.doc.feature(feature.id).unwrap().kind;
+            let (sketch, thin) = kind.thin_wall().unwrap_or_else(|| panic!("{command}: {kind:?}"));
+            assert_eq!((sketch.0, thin.curves.as_slice()), (path, ["wall".to_string()].as_slice()), "{command}");
+            assert_eq!(thin.thickness.to_string(), thickness, "{command}");
+            assert!((volume(h) - times * unit).abs() < 1e-6 * unit, "{command}: {} for {}", volume(h), times * unit);
+        };
+        check(&h, "2 mm", 2.0);
+        // Opened and confirmed as it is, then with a wall twice as thick.
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":feature.name}})).unwrap();
+        h.frames(8);
+        assert!(accepts_curves(&h), "{command}: reopened");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.session.log);
+        assert_eq!(h.app.session.doc.feature(feature.id).unwrap().kind, feature.kind, "{command}");
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":feature.name}})).unwrap();
+        h.frames(8);
+        let mut d = h.app.dialog.take().unwrap();
+        let (Kind::Revolve { wall, .. } | Kind::Sweep { wall, .. }) = &mut d.kind else { panic!("{command}: {:?}", d.kind) };
+        wall.thickness = "4 mm".into();
+        h.app.dialog = Some(d);
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.session.log);
+        check(&h, "4 mm", 4.0);
+    }
+}
+
+/// #36497: a Revolve of a whole open sketch, its own line the axis, turns into a wall along the
+/// sketch's other curves when the wall is switched on.
+#[test]
+fn a_whole_sketch_turns_into_a_wall_without_its_axis_line() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Half"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,0],[10,15]],"ids":["wall"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[0,15]],"ids":["axis"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Half").unwrap().id;
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.revolve"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Feature { id: sketch }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "axis".into(), sketch: Some(sketch) }];
+    h.step(&json!({"widget":"Thin revolve"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let (_, thin) = h.app.session.doc.features.last().unwrap().kind.thin_wall().unwrap();
+    assert_eq!(thin.curves, ["wall"]);
+    assert!((volume(&h) - 600.0 * std::f64::consts::PI).abs() < 1e-6, "{}", volume(&h));
 }

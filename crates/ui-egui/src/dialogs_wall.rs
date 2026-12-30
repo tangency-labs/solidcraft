@@ -92,8 +92,11 @@ impl WallOpts {
         // that bound them, and the feature keeps the areas as its pick (#29484).
         let areas = picks.profiles();
         let one_sketch_of_areas = areas.len() == picks.len() && areas.iter().all(|(id, _)| areas.first().is_some_and(|(first, _)| first == id));
-        let mut p = match areas.first() {
-            Some((sketch, _)) if one_sketch_of_areas => {
+        // A whole sketch: every curve drawn in it, as the command takes them.
+        let whole = picks.iter().find_map(|x| if let Sel::Feature { id } = x { Some(*id) } else { None });
+        let mut p = match (whole, areas.first()) {
+            (Some(sketch), _) => json!({ "sketch": sketch }),
+            (None, Some((sketch, _))) if one_sketch_of_areas => {
                 json!({"sketch": sketch, "profiles": areas.iter().map(|(_, index)| index).collect::<Vec<_>>()})
             }
             _ => along_curves(app, d)?,
@@ -151,7 +154,8 @@ pub(crate) fn set_thin(inputs: &mut [SelInput], thin: bool, label: &'static str)
         input.accept = if thin { THIN_ACCEPT } else { EXTRUDE_ACCEPT };
         input.label = if thin { THIN_LABEL } else { label };
         input.items.retain(|x| match x {
-            Sel::Profile { .. } => true,
+            // A Revolve also takes a whole sketch, which its axis line may close.
+            Sel::Profile { .. } | Sel::Feature { .. } => true,
             Sel::SketchCurve { .. } => thin,
             Sel::Face { .. } => !thin,
             _ => false,

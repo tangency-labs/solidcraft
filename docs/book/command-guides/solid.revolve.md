@@ -2,7 +2,7 @@ Turn a sketch profile around an axis to make a round part: a shaft, a pin, a pul
 
 #### Before you start
 
-- Draw a closed profile of one side of the part: the half-section, from the centre line out.
+- Draw a closed profile of one side of the part: the half-section, from the centre line out. For a sleeve or a cup of even wall thickness, **Thin Revolve** takes the curve of its wall instead.
 - You need an axis to spin about: a sketch line, an origin axis, a construction axis, a straight edge, or a cylinder face.
 - The profile must stay on one side of the axis. It can touch the axis but not cross it.
 - A flat face of the part can also be used as the profile.
@@ -18,6 +18,9 @@ Turn a sketch profile around an axis to make a round part: a shaft, a pin, a pul
 | Angle | How far to spin. | 360 deg for a full round part. |
 | Angle 2 | The angle on the other side, for Two Sides. | 30 deg one way, 60 deg the other. |
 | Operation | New Body, Join, Cut or Intersect. Cut removes material from an existing body. | Cut to turn a groove into an existing shaft. |
+| Thin Revolve | Turns a wall along sketch curves, open or closed, instead of a filled profile. Pick the curves, or a profile for its outline, in Profiles/Curves. The rows are those of [Thin Extrude](solid.extrude.md). | A line 15 mm long and 10 mm from the axis, with a 2 mm wall, makes a sleeve from 9 mm to 11 mm radius. |
+| Wall Location | Center puts half the thickness on each side of the curves; Inside and Outside put it all on one side; Two Sides takes a thickness for each. | Outside keeps the bore of a sleeve at the drawn line when the wall gets thicker. |
+| Wall Ends, Wall Corners | End an open wall **Square** or **Round**, and turn the outer side of its corners to a **Mitre** or a **Round** arc. | A bowl with a rounded rim. |
 
 #### Try it: a stepped pin
 
@@ -39,6 +42,7 @@ the next one, as for [Extrude](solid.extrude.md).
 - **Do** draw the centre line as part of the profile, or as a sketch line in the same sketch. Then picking the axis is one click and it moves with the sketch.
 - **Do** use Direction: Symmetric for a partial revolve that should sit centred on the sketch plane.
 - **Don't** let the profile cross the axis. Keep the whole half-section on one side.
+- **Don't** make a thin wall reach past the axis. The error says how far it reaches and which thickness is too large. A wall that only touches the axis along a line is fine: it makes a solid without a bore.
 - **Don't** draw the full section of the part. Draw one half only; Revolve makes the other half.
 
 #### See also

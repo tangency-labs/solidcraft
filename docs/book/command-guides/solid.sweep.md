@@ -20,6 +20,7 @@ Drag a sketched profile along a path to make a solid of the same section all the
 | Twist (Advanced) | Turns the profile by this angle from the start of the path to the end. It starts at 0 deg. | 90 deg for a twisted bar. |
 | End Scale (Advanced) | The profile's size at the end of the path, as a factor of its size at the start. It starts at 1. | 0.5 for a section that tapers to half. |
 | Rail Fit (Advanced) | With a rail: Scale grows the whole profile evenly to meet the rail; Stretch stretches it only toward the rail. | Scale to keep the section's proportions. |
+| Thin Sweep | Sweeps a wall along sketch curves, open or closed, instead of a filled profile. Pick the curves, or a profile for its outline, in Profiles/Curves. The rows are those of [Thin Extrude](solid.extrude.md): Wall Location, Wall Thickness, Thickness Outside for Two Sides, Wall Ends and Wall Corners. | A channel or an angle from two or three lines, without drawing both sides of the metal. |
 
 #### Try it: bend a piece of flat bar
 

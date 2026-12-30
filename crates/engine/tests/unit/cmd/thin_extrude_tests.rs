@@ -1,5 +1,6 @@
-//! Thin Extrude (#721): walls along sketch curves, their volumes worked out by hand (a wall's
-//! area times its height).
+//! Thin Extrude (#721) and the same walls in Revolve and Sweep (#36497): walls along sketch
+//! curves, their volumes worked out by hand (a wall's area times its height, its path's length or
+//! the way its centroid goes round the axis).
 
 use cad_geom::det::DetMath;
 use serde_json::Value;
@@ -1054,4 +1055,342 @@ fn a_round_ended_wall_tapers() {
     let mut s = wall_along(&json!([[0, 0], [30, 0]]), json!({"wall_ends": "round", "taper": "5 deg"}));
     close(volume(&mut s), 1200.0 + 3000.0 * t + std::f64::consts::PI * (40.0 + 200.0 * t + 1000.0 / 3.0 * t * t));
     assert_eq!(body_count(&mut s), 1);
+}
+
+// #36497: the wall of Thin Extrude as the profile of a revolve and a sweep.
+
+/// The sketch `Path` on XY with lines through `points`, `l1` first.
+fn path_sketch(points: &Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({ "points": points }));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+fn with(mut p: Value, more: &Value) -> Value {
+    if let (Some(p), Some(more)) = (p.as_object_mut(), more.as_object()) {
+        p.extend(more.clone());
+    }
+    p
+}
+
+/// The 2 mm wall along `Path` turned about the Y axis, with `more` parameters.
+fn thin_turn(more: &Value) -> Value {
+    with(json!({"sketch": "Path", "axis": "y", "thin": true, "thickness": 2, "operation": "new", "name": "Wall"}), more)
+}
+
+fn turned(points: &Value, more: Value) -> Session {
+    let mut s = path_sketch(points);
+    run(&mut s, "solid.revolve", thin_turn(&more));
+    no_errors(&s, &format!("{points} {more}"));
+    s
+}
+
+/// The volume and the box of the one body, both by hand; the box within 1 µm.
+fn is_body(s: &mut Session, exact: f64, bounds: Option<[[f64; 3]; 2]>, context: &str) {
+    assert_eq!(body_count(s), 1, "{context}");
+    let v = volume(s);
+    assert!((v - exact).abs() < 1e-6 * exact, "{context}: {v} for {exact}");
+    let valid = s.world_state().unwrap().bodies.iter().all(|b| b.body.validity().is_empty());
+    assert!(valid, "{context}: not a valid solid");
+    let Some(bounds) = bounds else { return };
+    let bbox = run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+    for (corner, want) in ["min", "max"].into_iter().zip(bounds) {
+        for (k, want) in want.into_iter().enumerate() {
+            let got = bbox[corner][k].as_f64().unwrap_or(f64::NAN);
+            assert!((got - want).abs() < 1e-3, "{context}: {corner} {k}: {got} for {want}");
+        }
+    }
+}
+
+/// The issue's example: a line 15 long, parallel to the axis and 10 away. Its 2 mm wall on centre
+/// is a sleeve from radius 9 to 11. The line runs up with the axis on its left, its inside: a wall
+/// inside goes from 8 to 10, one outside from 10 to 12, and 0.5 inside with 1.5 outside from 9.5 to
+/// 11.5.
+#[test]
+fn a_line_beside_the_axis_turns_into_a_sleeve() {
+    use std::f64::consts::PI;
+    let line = json!([[10, 0], [10, 15]]);
+    for (more, inner, outer) in [
+        (json!({}), 9.0, 11.0),
+        (json!({"side": "inside"}), 8.0, 10.0),
+        (json!({"side": "outside"}), 10.0, 12.0),
+        (json!({"side": "two_sides", "thickness": 0.5, "thickness2": 1.5}), 9.5, 11.5),
+        // The wall reaches the axis and no further: a solid pin with no bore.
+        (json!({"side": "inside", "thickness": 10}), 0.0, 10.0),
+        (json!({"thickness": 20}), 0.0, 20.0),
+    ] {
+        let mut s = turned(&line, more.clone());
+        let exact = PI * (outer * outer - inner * inner) * 15.0;
+        is_body(&mut s, exact, Some([[-outer, 0.0, -outer], [outer, 15.0, outer]]), &more.to_string());
+        let mut reopened = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into());
+        reopened.refresh();
+        is_body(&mut reopened, exact, None, &more.to_string());
+    }
+}
+
+/// Part of a turn, to one side, both or symmetric, is that part of the sleeve's 600 pi. A plane
+/// through the axis square to the sketch stops it after a quarter.
+#[test]
+fn a_wall_turns_part_of_the_way() {
+    let line = json!([[10, 0], [10, 15]]);
+    for (more, degrees) in [
+        (json!({"angle": 90}), 90.0),
+        (json!({"angle": 120, "direction": "symmetric"}), 120.0),
+        (json!({"angle": 30, "angle2": 60}), 90.0),
+        (json!({"to": "YZ"}), 90.0),
+    ] {
+        let mut s = turned(&line, more.clone());
+        is_body(&mut s, 600.0 * std::f64::consts::PI * degrees / 360.0, None, &more.to_string());
+    }
+}
+
+/// Round ends add a disk of radius 1 whose centroid, with the wall's, stays 10 from the axis. A
+/// cup's wall along (0, 0), (10, 0), (10, 15) turns to a floor 2 thick and a side 2 thick: mitred,
+/// pi 11^2 16 - pi 9^2 14; a round corner loses what lies outside the quarter circle about (10, 0),
+/// the square of 1 x 1 (centroid 10.5) less the quarter disk (centroid 10 + 4 / (3 pi)).
+#[test]
+fn a_turned_wall_takes_the_ends_and_corners_of_an_extruded_one() {
+    use std::f64::consts::PI;
+    let mut s = turned(&json!([[10, 0], [10, 15]]), json!({"wall_ends": "round"}));
+    is_body(&mut s, 2.0 * PI * 10.0 * (30.0 + PI), Some([[-11.0, -1.0, -11.0], [11.0, 16.0, 11.0]]), "round ends");
+    let cup = json!([[0, 0], [10, 0], [10, 15]]);
+    let mitred = PI * (121.0 * 16.0 - 81.0 * 14.0);
+    let mut s = turned(&cup, json!({}));
+    is_body(&mut s, mitred, Some([[-11.0, -1.0, -11.0], [11.0, 15.0, 11.0]]), "a mitred cup");
+    let lost = 2.0 * PI * (10.5 - PI / 4.0 * (10.0 + 4.0 / (3.0 * PI)));
+    let mut s = turned(&cup, json!({"wall_corners": "round"}));
+    is_body(&mut s, mitred - lost, None, "a cup with a round corner");
+}
+
+/// A wall along the outline of an area: a 4 x 6 rectangle 10 to 14 from the axis, 1 thick inside,
+/// is a square tube bent into a ring, of area 24 - 8 and centroid 12.
+#[test]
+fn an_areas_outline_turns_into_a_hollow_ring() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [14, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", thin_turn(&json!({"profiles": [0], "thickness": 1, "side": "inside"})));
+    no_errors(&s, "ring");
+    is_body(&mut s, 2.0 * std::f64::consts::PI * 12.0 * 16.0, None, "ring");
+}
+
+/// The line the wall turns about is often drawn beside it: it is no part of the wall unless asked
+/// for, and neither is the path of a sweep.
+#[test]
+fn the_axis_line_of_the_same_sketch_is_no_wall() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 15]], "ids": ["wall"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 15]], "ids": ["axis"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", thin_turn(&json!({"axis": "axis"})));
+    no_errors(&s, "axis");
+    assert_eq!(saved_thin(&s)["curves"], json!(["wall"]));
+    is_body(&mut s, 600.0 * std::f64::consts::PI, None, "axis in the sketch");
+}
+
+/// A wall past the axis is refused, with how far it reaches and the thickness that is too large.
+#[test]
+fn a_wall_across_the_axis_says_which_thickness_is_too_large() {
+    for (points, more, says) in [
+        (json!([[10, 0], [10, 15]]), json!({"thickness": 22}), &["reaches 1 mm past", "its thickness of 22 mm is too large"][..]),
+        (
+            json!([[10, 0], [10, 15]]),
+            json!({"side": "two_sides", "thickness": 12, "thickness2": 1}),
+            &["reaches 2 mm past", "its thickness of 12 mm is too large"],
+        ),
+        (
+            json!([[10, 15], [10, 0]]),
+            json!({"side": "two_sides", "thickness": 1, "thickness2": 12}),
+            &["reaches 2 mm past", "its second thickness of 12 mm is too large"],
+        ),
+        (json!([[-5, 0], [5, 3]]), json!({}), &["its curves cross the revolve axis"]),
+    ] {
+        let mut s = path_sketch(&points);
+        let before = s.doc.to_json();
+        let e = s.execute("solid.revolve", &thin_turn(&more)).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(says.iter().all(|say| e.contains(say)), "{points} {more}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{more}");
+    }
+}
+
+/// An offset that folds onto itself is refused as Thin Extrude refuses it: a wall 6 thick inside an
+/// arc of radius 5.
+#[test]
+fn a_wall_that_collapses_is_refused_by_every_command() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [25, 0], "through": [20, 5], "end": [15, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Along"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [20, -10]], "ids": ["up"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wall = json!({"sketch": "Path", "thin": true, "thickness": 6, "side": "inside"});
+    let refusal = |s: &mut Session, id: &str, more: Value| s.execute(id, &with(wall.clone(), &more)).err().map(|e| e.to_string()).unwrap_or_default();
+    let extrude = refusal(&mut s, "solid.extrude", json!({"distance": 10}));
+    let says = extrude.split_once("thin wall").map(|(_, says)| says.to_string()).unwrap_or_else(|| panic!("{extrude}"));
+    for (id, more) in [("solid.revolve", json!({"axis": "y"})), ("solid.sweep", json!({"path_sketch": "Along", "path": ["up"]}))] {
+        let e = refusal(&mut s, id, more);
+        assert!(e.contains(&says), "{id}: {e}, not {says}");
+    }
+}
+
+/// Every face a body's sides have, by name, the caps of a partial turn or of a path too.
+fn side_names(s: &Session) -> Vec<String> {
+    let world = s.world_state().unwrap();
+    let mut names = solidcraft_doc::naming::face_names(world.bodies.first().unwrap());
+    names.sort();
+    names
+}
+
+/// The wall's faces are named by the curve and the side of it, as Thin Extrude's, whatever its
+/// thickness; a sketch on its end keeps its face, and follows it when the wall gets thicker.
+#[test]
+fn a_turned_walls_faces_keep_their_names_when_it_gets_thicker() {
+    let line = json!([[10, 0], [10, 15]]);
+    let mut s = turned(&line, json!({"angle": 90}));
+    let names = side_names(&s);
+    for face in ["l1:left", "l1:right", "l1:start", "l1:end"] {
+        let name = format!("F2:wall:{face}");
+        assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name} in {names:?}");
+    }
+    // On the ring at the wall's upper end, half way round the quarter turn.
+    let turn = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
+    let at = [[turn, 15.0, turn], [turn, 15.0, -turn]].into_iter().find(|at| {
+        let mut t = s.scratch();
+        t.execute("sketch.create", &json!({"plane": {"face": at}, "name": "Try"})).is_ok()
+    });
+    sketch_on(&mut s, at.unwrap_or_else(|| panic!("no face at the wall's end")), "On");
+    let (plane, _) = attached(&s, "On");
+    run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"thin": {"curves": ["l1"], "thickness": "4", "ends": "square"}}}));
+    no_errors(&s, "4 mm");
+    assert_eq!(side_names(&s), names);
+    same_plane(&attached(&s, "On").0, &plane);
+    close(volume(&mut s), std::f64::consts::PI * (144.0 - 64.0) * 15.0 / 4.0);
+}
+
+/// `Path` on XY swept along `Along`, on XZ: a line 40 up (`up`), or an arc of radius 20 that turns
+/// a quarter toward x (`bend`); `rail` runs from (5, 0, 0) to (10, 0, 40).
+fn along(points: &Value, path: &str, more: Value) -> Session {
+    let mut s = path_sketch(points);
+    let c = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    // The XZ sketch's y runs down world Z.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Along"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40]], "ids": ["up"]}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 0], [10, -40]], "ids": ["rail"]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [20.0 - c, -c], "end": [20, -20], "id": "bend"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let p = json!({"sketch": "Path", "path_sketch": "Along", "path": [path], "thin": true, "thickness": 2, "operation": "new", "name": "Wall"});
+    run(&mut s, "solid.sweep", with(p, &more));
+    no_errors(&s, &format!("{points} {path} {more}"));
+    s
+}
+
+/// Swept along a straight path a wall is the thin extrude of the same length: the same volume, by
+/// hand for an L (10, then 8 square to it) in each location, and the same faces.
+#[test]
+fn a_wall_swept_along_a_line_is_the_thin_extrude_of_that_length() {
+    use std::f64::consts::PI;
+    let path = json!([[-5, 0], [5, 0], [5, 8]]);
+    // The L turns left, its inside.
+    for (more, area) in [
+        (json!({}), 36.0),
+        (json!({"side": "inside"}), 32.0),
+        (json!({"side": "outside"}), 40.0),
+        (json!({"side": "two_sides", "thickness": 0.5, "thickness2": 1.5}), 18.0 * 2.0 - 0.25 + 2.25),
+        (json!({"wall_ends": "round"}), 36.0 + PI),
+        (json!({"wall_corners": "round"}), 35.0 + PI / 4.0),
+    ] {
+        let mut swept = along(&path, "up", more.clone());
+        is_body(&mut swept, area * 40.0, None, &more.to_string());
+        let mut raised = path_sketch(&path);
+        run(&mut raised, "sketch.create", json!({"plane": "XZ", "name": "Unused"}));
+        run(&mut raised, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Path", "distance": 40, "thin": true, "thickness": 2, "name": "Wall"});
+        run(&mut raised, "solid.extrude", with(p, &more));
+        is_body(&mut raised, area * 40.0, None, &more.to_string());
+        let walls = |s: &Session| wall_faces(s).into_keys().collect::<Vec<_>>();
+        assert_eq!(walls(&swept), walls(&raised), "{more}");
+    }
+}
+
+/// A wall 10 x 2 centred on the path keeps its area of 20 along a bend (its centroid goes 10 pi)
+/// and through a twist; a rail that moves its end from 5 to 10 off the path scales it from 1 to 2.
+#[test]
+fn a_wall_sweeps_round_a_bend_with_a_twist_and_along_a_rail() {
+    use std::f64::consts::PI;
+    let line = json!([[-5, 0], [5, 0]]);
+    for (path, more, exact) in [
+        ("bend", json!({}), 200.0 * PI),
+        ("up", json!({"twist": "90 deg"}), 800.0),
+        ("up", json!({"scale": 0.5}), 800.0 * (1.0 + 0.5 + 0.25) / 3.0),
+        ("up", json!({"rails": [{"sketch": "Along", "curves": ["rail"]}]}), 800.0 * (1.0 + 2.0 + 4.0) / 3.0),
+    ] {
+        let mut s = along(&line, path, more.clone());
+        assert_eq!(body_count(&mut s), 1, "{path} {more}");
+        let v = volume(&mut s);
+        assert!((v - exact).abs() < 2e-3 * exact, "{path} {more}: {v} for {exact}");
+        // Each side keeps the name it has along a line, and keeps it when the wall gets thicker.
+        let names = side_names(&s);
+        for face in ["l1:left", "l1:right", "l1:start", "l1:end"] {
+            assert!(names.contains(&format!("F3:wall:{face}")), "{path} {more}: {face} in {names:?}");
+        }
+        run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"thin": {"curves": ["l1"], "thickness": "3"}}}));
+        no_errors(&s, &format!("{path} {more}"));
+        assert_eq!(side_names(&s), names, "{path} {more}");
+        let v = volume(&mut s);
+        assert!((v - 1.5 * exact).abs() < 3e-3 * exact, "{path} {more}: {v} for {}", 1.5 * exact);
+    }
+}
+
+/// A revolve and a sweep refuse what Thin Extrude refuses, and a design without a wall saves none.
+#[test]
+fn bad_walls_of_a_revolve_and_a_sweep_change_nothing() {
+    let mut s = along(&json!([[4, 0], [4, 8]]), "up", json!({}));
+    run(&mut s, "timeline.delete", json!({"features": ["Wall"]}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]}));
+    let before = s.doc.to_json();
+    let revolve = json!({"axis": "y"});
+    let sweep = json!({"path_sketch": "Along", "path": ["up"]});
+    for (more, says) in [
+        (json!({"thin": true, "thickness": 2, "curves": ["nope"]}), "no curve"),
+        (json!({"thin": true}), "thickness"),
+        (json!({"thin": true, "thickness": 2, "side": "two_sides"}), "thickness2"),
+        (json!({"thin": true, "thickness": -1}), "thickness"),
+        (json!({"thin": "yes", "thickness": 1}), "`thin`"),
+        (json!({"thin": true, "thickness": 2, "wall_ends": "pointed"}), "unknown wall ends `pointed`"),
+        (json!({"thin": true, "thickness": 2, "sketch": null, "face": [42, 2, 5]}), "it takes no `face`"),
+    ] {
+        for (id, own) in [("solid.revolve", &revolve), ("solid.sweep", &sweep)] {
+            let p = with(with(json!({"sketch": "Path"}), own), &more);
+            let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(says), "{id} {p}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{id} {p}");
+        }
+    }
+    let mut s = Session::default();
+    rectangle(&mut s);
+    run(&mut s, "solid.revolve", json!({"sketch": "Outline", "axis": "y", "operation": "new"}));
+    assert!(!s.doc.to_json().contains("\"thin\""));
+}
+
+#[test]
+fn hostile_walls_of_a_revolve_and_a_sweep_never_panic() {
+    let keys = ["curves", "thickness", "thickness2", "side", "wall_ends", "wall_corners", "thin"];
+    let s = along(&json!([[4, 0], [4, 8]]), "up", json!({}));
+    let wall = json!({"sketch": "Path", "thin": true, "thickness": 2, "side": "two_sides", "thickness2": 1});
+    for v in crate::tests::hostile_values().into_iter().chain([json!(1e9), json!(1e-9), json!("1e6 m"), json!(["l1", "l1", "l1"])]) {
+        for k in keys {
+            for (id, own) in [("solid.revolve", json!({"axis": "y"})), ("solid.sweep", json!({"path_sketch": "Along", "path": ["up"]}))] {
+                let mut p = with(wall.clone(), &own);
+                p[k] = v.clone();
+                if let Err(crate::EngineError::Internal(id, msg)) = s.scratch().execute(id, &p) {
+                    panic!("{id} {p}: {msg}");
+                }
+            }
+        }
+    }
 }
