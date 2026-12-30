@@ -1102,6 +1102,7 @@ fn plate_doc() -> (Document, u64) {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
             },
             operation: Operation::NewBody,
@@ -1333,6 +1334,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
             },
             operation: Operation::NewBody,
@@ -3884,6 +3886,7 @@ fn box_fillet_cut_timeline() {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
             },
             operation: Operation::Cut,
@@ -4520,6 +4523,28 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     assert!(!doc.copy_material_sources_covered_by("AB_mir", &covered));
     let both = std::collections::HashSet::from(["A", "B", "AB_mir"]);
     assert!(doc.copy_material_sources_covered_by("AB_mir", &both));
+
+    // Copies whose feature is suppressed or behind the marker follow as well, and theirs too (#43214).
+    let looks = |doc: &Document| ["Seed (2)", "Seed (2) mir", "Seed (3)", "Seed moved"].map(|b| doc.appearances.bodies.get(b).cloned());
+    let mut old = None;
+    for (step, look) in [&red, &blue, &gold].into_iter().enumerate() {
+        doc.feature_mut(pat_id).unwrap().suppressed = step == 0;
+        doc.feature_mut(nested_mir).unwrap().suppressed = step == 1;
+        doc.marker = (step == 2).then_some(0);
+        doc.appearances.bodies.insert("Seed".into(), look.clone());
+        doc.propagate_copy_appearances(&[("Seed", old.clone())]);
+        old = Some(look.clone());
+        assert_eq!(looks(&doc), [old.clone(), old.clone(), Some(green.clone()), old.clone()], "step {step}");
+    }
+
+    // A body made while the pattern is off that has the name of one of its copies is no copy.
+    doc.marker = None;
+    doc.feature_mut(pat_id).unwrap().suppressed = true;
+    let other = doc.add_feature(doc.feature(joined_id).unwrap().kind.clone(), None).unwrap();
+    doc.feature_mut(other).unwrap().body_names = vec!["Seed (2)".into()];
+    doc.appearances.bodies.insert("Seed".into(), red.clone());
+    doc.propagate_copy_appearances(&[("Seed", Some(gold.clone()))]);
+    assert_eq!(looks(&doc), [Some(gold.clone()), Some(gold), Some(green), Some(red)]);
 }
 
 #[test]
@@ -5778,6 +5803,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                to_guessed_end: false,
                 to_next: false,
             },
             operation: Operation::NewBody,
@@ -6391,6 +6417,7 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             to2_ref: None,
             extend_to_face: false,
             to_snapped_face: false,
+            to_guessed_end: false,
             to_next: false,
         },
         operation: Operation::NewBody,
@@ -8037,7 +8064,7 @@ fn capture_position_walk_and_parameter_references_cover_moves_and_joints() {
     }
     doc.params.push(Param { name: "model_keep".into(), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: true });
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 77,
         name: "Rev1".into(),
@@ -8420,7 +8447,7 @@ fn capture_position_world_space_nested_path_rotation_and_adjust_base() {
     let ob = rot_doc.occurrences.iter().find(|o| o.component == cb).unwrap().id;
     rot_doc.occurrences.iter_mut().find(|o| o.id == ob).unwrap().base_transform = Some(IDENTITY);
     rot_doc.add_user_param("j_theta", "30 deg", Some("deg"), None).unwrap();
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     rot_doc.assembly.joints.push(crate::joints::Joint {
         id: 11,
         name: "Rev".into(),
@@ -8752,7 +8779,7 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
     doc.add_user_param("j_ang", "30 deg", Some("deg"), None).unwrap();
 
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 1,
         name: "Rev".into(),
@@ -9246,6 +9273,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     to2_ref: None,
                     extend_to_face: false,
                     to_snapped_face: false,
+                    to_guessed_end: false,
                     to_next: false,
                 },
                 operation: Operation::NewBody,
@@ -9373,19 +9401,19 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     doc.feature_mut(box_j).unwrap().component = comp_j;
     doc.feature_mut(box_j).unwrap().body_names = vec!["BodyJ".into()];
 
-    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let j_origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 88,
         name: "SlideJ".into(),
         kind: crate::joints::JointKind::Slider,
         a: crate::joints::JointOrigin {
             occurrence: occ_a,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin.clone()
         },
         b: crate::joints::JointOrigin {
             occurrence: occ_j,
-            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None },
+            snap: crate::joints::Snap::Point { point: Vec3::new(0.0, 40.0, 0.0), z: None, x: None, slot_faces: None },
             ..j_origin
         },
         values: vec![20.0],
@@ -9475,8 +9503,8 @@ fn capture_position_hostile_format_decode_bounds_rejected() {
         id: 1,
         name: "J1".into(),
         kind: crate::joints::JointKind::Slider,
-        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
-        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        a: crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
+        b: crate::joints::JointOrigin::new(occ, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }),
         values: vec![0.0],
         limits: vec![None],
         dynamics: Vec::new(),
@@ -9617,6 +9645,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        to_guessed_end: false,
                         to_next: false,
                     },
                     operation: Operation::NewBody,

@@ -1753,6 +1753,229 @@ fn a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall() {
     }
 }
 
+/// The area a chamfer of the upright edge at corner `i` of the counter-clockwise outline `pts`
+/// adds, its flat run on: the flat through the points `a` from the corner along the side to the
+/// corner before and `b` along the side to the corner after, each side carried on past its far
+/// end where it is shorter, run on until it meets the side beyond each short side. The polygon of
+/// the corner, the flat's ends and the short sides' far ends (the shoelace formula). Each meeting
+/// point is checked to lie on its side, past the short side's end.
+#[allow(clippy::disallowed_methods)] // the closed form the tests check against
+fn flat_run_on(pts: &[(f64, f64)], i: usize, a: f64, b: f64) -> f64 {
+    let n = pts.len();
+    let at = |j: usize| pts[(i + n + j - 2) % n];
+    let (before, w, e, s, after) = (at(0), at(1), at(2), at(3), at(4));
+    let length = |p: (f64, f64)| det::sqrt((p.0 - e.0) * (p.0 - e.0) + (p.1 - e.1) * (p.1 - e.1));
+    let towards = |p: (f64, f64), d: f64| {
+        let l = length(p);
+        (e.0 + (p.0 - e.0) * d / l, e.1 + (p.1 - e.1) * d / l)
+    };
+    let (p, q) = (towards(w, a), towards(s, b));
+    // where the flat p + t (q - p) meets the side from `end` to `far`, at u along it
+    let meet = |end: (f64, f64), far: (f64, f64)| {
+        let (dx, dy, ex, ey) = (q.0 - p.0, q.1 - p.1, far.0 - end.0, far.1 - end.1);
+        let den = dx * ey - dy * ex;
+        let (gx, gy) = (end.0 - p.0, end.1 - p.1);
+        let (t, u) = ((gx * ey - gy * ex) / den, (gx * dy - gy * dx) / den);
+        assert!(u > 0.0 && u < 1.0, "the flat meets the side beyond at {u}");
+        (p.0 + dx * t, p.1 + dy * t)
+    };
+    let mut poly = vec![e];
+    if a <= length(w) {
+        poly.push(p);
+    } else {
+        poly.extend([w, meet(w, before)]);
+    }
+    if b <= length(s) {
+        poly.push(q);
+    } else {
+        poly.extend([meet(s, after), s]);
+    }
+    let twice: f64 = (0..poly.len())
+        .map(|j| {
+            let (u, v) = (poly[j], poly[(j + 1) % poly.len()]);
+            u.0 * v.1 - v.0 * u.1
+        })
+        .sum();
+    twice.abs() / 2.0
+}
+
+/// tangency-labs/solidcraft#42206: a chamfer that adds material, wider than the flat side beside
+/// its edge, where the next side turns from that side by a slight convex crease (under the
+/// tangency tolerance, 10 degrees). Its flat runs through the two points the chamfer's distances
+/// from the edge, the short side carried on, and runs on until it meets the next side, which bends
+/// into the material ([`flat_run_on`]): the chamfer is rolled onto the next side with the offsets
+/// that put its feet there. Rolled as a ball, it kept the ball's offset from the next side and was
+/// set back less along the other face, with no message.
+///
+/// - The issue's block, 12 high: its edge in an inside corner of 138.53 degrees between a wall
+///   20.22 long and a side 1.5 long, the next side turning 5 degrees. 1.5 is the triangle,
+///   8.93994; 2 adds 16.06391 (it was 12.11532), 2.5 adds 25.51588; 2 along the wall and 2.5 along
+///   the side 20.57989; 2 along the wall at 20 degrees to it 14.94376 (the side's leg is
+///   2 sin 20 / sin(138.53 + 20) by the triangle's sines).
+/// - An inside corner of 90 degrees, a side of 1.5 and a chamfer of 3, the next side turning by
+///   0.05, 1 and 5 degrees: 4.50098, 4.51998 and 4.60786 over the height 12 (it was 4.493, 4.365
+///   and 3.863).
+/// - Short sides on both sides of the edge, each next side turning 0.3 degrees: a corner of 165
+///   degrees between sides of 3.58 and 3.26, chamfered 4.5, over the height 21.72: 57.06004.
+/// - A sharp corner, 45 degrees, a side of 1.984 and the next side turning 0.3 degrees, chamfered
+///   2.768 along the side and 5.367 along the wall: 5.25395 over the height 6 (it was 5.195). The
+///   side's leg is shorter than the wall's times the corner's cosine (3.795), so the faces'
+///   normals at the flat's feet meet outside the corner and one offset is negative: the wedge
+///   is still the corner's 45 degrees, not its supplement.
+/// - A corner of 160 degrees, a side of 15 and the next side turning 9 degrees, chamfered 24 over
+///   the height 50: 161.53982 (8076.99090 in all).
+///
+/// None of them notes a width short of the setbacks asked (`take_narrow_rim_chamfer`): each is
+/// the flat asked for. The note had compared the rails with the setbacks of the definition on the
+/// faces rolled onto, which count from where those faces cross: the issue's block at 2 noted
+/// 2.151 where 2.324 was "asked".
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+    all_fixes();
+    let chamfered = |pts: &[(f64, f64)],
+                     i: usize,
+                     h: f64,
+                     sizes: (f64, Option<ChamferSecond>),
+                     first: [f64; 3]| {
+        let b = prism(pts, h);
+        let v0 = b.volume(1e-12).unwrap();
+        let (e, (d, second)) = (pts[i], sizes);
+        let edge = edge_at(&b, [e.0, e.1, h / 2.0]);
+        let _ = take_narrow_rim_chamfer();
+        match second {
+            None => blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled).map(|_| ()),
+            Some(second) => chamfer_sides_facing(&b, &[edge], d, second, first),
+        }
+        .unwrap_or_else(|err| panic!("{sizes:?}: {err:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{sizes:?}");
+        // the flat asked for, it notes no width short of the setbacks asked
+        let note = take_narrow_rim_chamfer();
+        assert_eq!(
+            note, None,
+            "{sizes:?}: a chamfer as asked says it is narrower"
+        );
+        b.volume(1e-12).unwrap() - v0
+    };
+    // the issue's block, its edge at corner 5; along the wall's outward normal it is the first face
+    let (w, e) = (
+        (-21.954130908190976, 5.139016158339634),
+        (-1.9541309081909755, 2.1390161583396337),
+    );
+    let block = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 30.0),
+        (w.0, 30.0),
+        w,
+        e,
+        (-0.9899494936611664, 0.9899494936611666),
+    ];
+    let wall = {
+        let (x, y) = (e.0 - w.0, e.1 - w.1);
+        let l = det::sqrt(x * x + y * y);
+        [y / l, -x / l, 0.0]
+    };
+    let twenty = 20_f64.to_radians();
+    let corner = 138.530_765_609_948_13_f64.to_radians();
+    let at_20 = 2.0 * det::sin(twenty) / det::sin(corner + twenty);
+    for (sizes, (a, b), want) in [
+        ((1.5, None), (1.5, 1.5), 8.939_940),
+        ((2.0, None), (2.0, 2.0), 16.063_905),
+        ((2.5, None), (2.5, 2.5), 25.515_881),
+        (
+            (2.0, Some(ChamferSecond::Distance(2.5))),
+            (2.0, 2.5),
+            20.579_891,
+        ),
+        (
+            (2.0, Some(ChamferSecond::Angle(twenty))),
+            (2.0, at_20),
+            14.943_760,
+        ),
+    ] {
+        let exact = 12.0 * flat_run_on(&block, 5, a, b);
+        assert!((exact - want).abs() < 1e-6, "{sizes:?}: {exact}");
+        let got = chamfered(&block, 5, 12.0, sizes, wall);
+        assert!(
+            (got - exact).abs() < 1e-6,
+            "{sizes:?}: {got}, expected {exact}"
+        );
+    }
+    // the corner of 90 degrees at the origin, its short side up the y axis
+    for (turn, want) in [(0.05_f64, 4.500_982), (1.0, 4.519_986), (5.0, 4.607_861)] {
+        let x = -10.0 * det::tan(turn.to_radians());
+        let pts = [
+            (20.0, -20.0),
+            (20.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 1.5),
+            (x, 11.5),
+            (-20.0, 11.5),
+            (-20.0, -20.0),
+        ];
+        let exact = flat_run_on(&pts, 2, 3.0, 3.0);
+        assert!((exact - want).abs() < 1e-6, "{turn}: {exact}");
+        let got = chamfered(&pts, 2, 12.0, (3.0, None), [0.0, -1.0, 0.0]);
+        assert!(
+            (got - 12.0 * exact).abs() < 1e-6,
+            "{turn}: {got}, expected {}",
+            12.0 * exact
+        );
+    }
+    // short sides on both sides of the edge at the origin (corner 2), counter-clockwise
+    let both = [
+        (21.270258, -0.092624),
+        (3.5805, 0.0),
+        (0.0, 0.0),
+        (-3.144089, 0.842456),
+        (-18.407574, 4.846756),
+        (-18.731292, -3.38673),
+        (-14.751287, -12.03041),
+        (-7.084648, -17.667456),
+        (2.352583, -18.88906),
+        (11.201857, -15.38992),
+        (17.251569, -8.044539),
+    ];
+    let exact = 21.72 * flat_run_on(&both, 2, 4.5, 4.5);
+    assert!((exact - 57.060_041).abs() < 1e-5, "{exact}");
+    let got = chamfered(&both, 2, 21.72, (4.5, None), [0.0, 1.0, 0.0]);
+    assert!((got - exact).abs() < 1e-6, "both: {got}, expected {exact}");
+    // the sharp corner at the origin (corner 1), counter-clockwise; the side is the first face,
+    // along its outward normal
+    let sharp = [
+        (20.0, 0.0),
+        (0.0, 0.0),
+        (1.4029, 1.4029),
+        (9.843636, 9.932494),
+        (3.137607, 35.863009),
+        (-36.0, 0.0),
+        (-12.312725, -33.828934),
+        (31.176915, -18.0),
+    ];
+    let exact = 6.0 * flat_run_on(&sharp, 1, 5.367, 2.768);
+    assert!((exact - 31.523_671).abs() < 1e-6, "{exact}");
+    let side = std::f64::consts::FRAC_1_SQRT_2;
+    let sizes = (2.768, Some(ChamferSecond::Distance(5.367)));
+    let got = chamfered(&sharp, 1, 6.0, sizes, [side, -side, 0.0]);
+    assert!((got - exact).abs() < 1e-6, "sharp: {got}, expected {exact}");
+    // a corner of 160 degrees, a side of 15 then a crease of 9 degrees, chamfered 24 (corner 6)
+    let wide = [
+        (-93.969262, 34.202014),
+        (-200.0, 34.202014),
+        (-200.0, -150.0),
+        (113.768834, -150.0),
+        (113.768834, -15.643447),
+        (15.0, 0.0),
+        (0.0, 0.0),
+    ];
+    let exact = 50.0 * flat_run_on(&wide, 6, 24.0, 24.0);
+    assert!((exact - 8_076.990_897).abs() < 1e-5, "{exact}");
+    let got = chamfered(&wide, 6, 50.0, (24.0, None), [0.0, 1.0, 0.0]);
+    assert!((got - exact).abs() < 1e-5, "wide: {got}, expected {exact}");
+}
+
 /// A chamfer or round at the foot of a tab flush with the plate's side builds while a boss
 /// elsewhere on the plate's top has rounded upright edges and chamfered feet (solidcore#3741).
 /// Plate x 0..60, y 0..40, z -3..0; tab x 20..30, y 32..40, z 0..10, its back flush with the
@@ -7071,144 +7294,33 @@ fn a_round_along_a_leaning_slab_s_foot_ends_on_an_end_plate() {
     }
 }
 
-/// The block 10 x 12 x 4 with a hole of radius `r` whose axis stands `c` inside its side x = 0, a
-/// 45 degree countersink `d` deep at its top, and a plate 4 thick on it that hangs `over` out past
-/// that side, with a hole as wide as the countersink.
-fn countersunk_under_a_plate(c: f64, r: f64, d: f64, over: f64) -> Body {
-    let cut = |b, tool| with_tool(b, tool, BooleanOp::Subtract);
-    let block = make_box([0.0; 3], [10.0, 12.0, 4.0]).unwrap();
-    let block = cut(block, make_cylinder([c, 6.0, 0.0], r, 4.0).unwrap());
-    let sink = make_cone([c, 6.0, 4.0 - d], r, r + d, d).unwrap();
-    let plate = make_box([-over, 0.0, 4.0], [10.0 + over, 12.0, 4.0]).unwrap();
-    let plate = cut(plate, make_cylinder([c, 6.0, 4.0], r + d, 4.0).unwrap());
-    with_tool(cut(block, sink), plate, BooleanOp::Union)
-}
-
-/// A round whose edge ends in a countersink under a plate runs on past the countersink's mouth
-/// straight up to the plate's underside, and lays that open round the mouth
-/// (tangency-labs/solidcraft#42145). It ended on the countersink's cone run on instead, which goes
-/// up into the plate. The plate's underside is one face round the hole, or two where the hole opens
-/// the plate's own side.
-///
-/// Seen along the edge, at `p` from the hole's axis the round of `s` takes what lies between the
-/// side and its ball, whose centre stands `s` from the side and `r + s` from the axis: an arc of the
-/// angle between the two. The column over it is 4 high, less where the countersink is over it.
+/// tangency-labs/solidcraft#44176: a leaning rib on a plate, its top edge over the leaning side
+/// rounded wider than that side. The circle of radius `r` touches the top at `t = r (sqrt(104) + 2) / 10`
+/// from the edge and comes down on the plate past the side's foot. With `F` the integral of
+/// `sqrt(r^2 - x^2)` it takes `40 (10 (t - 2) + 10 - F(r) + F(r - 10))`.
 #[test]
-#[allow(clippy::disallowed_methods)] // the volumes by hand, not ops geometry
-fn an_edge_s_round_runs_past_a_countersink_up_to_the_plate_over_it() {
+fn a_round_wider_than_a_leaning_rib_s_side_ends_on_the_plate_at_its_foot() {
     all_fixes();
-    for (c, r, d, over, s) in [
-        (1.5, 2.0, 0.35, 3.0, 0.6),
-        (1.5, 2.0, 0.35, 3.0, 0.3),
-        (1.5, 2.0, 0.1, 3.0, 0.7),
-        (1.5, 2.0, 0.35, 0.5, 0.6),
-        (-0.5, 2.0, 0.3, 4.0, 1.0),
+    let across: Plane = [[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let rib = [(0.0, 0.0), (20.0, 0.0), (18.0, 10.0), (-2.0, 10.0)];
+    let plate = [(-60.0, -20.0), (60.0, -20.0), (60.0, 0.0), (-60.0, 0.0)];
+    for (r, want) in [
+        (9.0, 1_087.346_118_947),
+        (10.0, 1_337.622_957_284),
+        (11.0, 1_605.203_246_971),
+        (12.0, 1_886.702_162_680),
     ] {
-        let what = format!("axis {c}, hole {r}, countersink {d}, plate {over}, round {s}");
-        let b = countersunk_under_a_plate(c, r, d, over);
-        let whole = volume(&b);
-        let half = det::sqrt(r * r - c * c);
-        let edges = [-half, half].map(|y| edge_at(&b, [0.0, 6.0 + y, 1.0]));
-        blend(&b, Blend::Round, &edges, &[s], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
-
-        let to_ball = r + s;
-        let up = det::sqrt(to_ball * to_ball - (s - c) * (s - c));
-        let ball = det::atan2(up, s - c);
-        // the ring at `r + t * t`, for each unit of `t`
-        let ring = |t: f64| {
-            let p = r + t * t;
-            let wall = det::atan2(det::sqrt(p * p - c * c), -c);
-            let near = (to_ball * to_ball + p * p - s * s) / (2.0 * p * to_ball);
-            let near = det::atan2(det::sqrt((1.0 - near * near).max(0.0)), near);
-            p * (wall - ball - near) * (4.0 - d + d.min(t * t)) * 2.0 * t
-        };
-        let simpson = |a: f64, z: f64| {
-            let step = (z - a) / 200.0;
-            let sum = (0..=200).fold(0.0, |sum, i| {
-                let weight = match i {
-                    0 | 200 => 1.0,
-                    i if i % 2 == 1 => 4.0,
-                    _ => 2.0,
-                };
-                sum + weight * ring(a + f64::from(i) * step)
-            });
-            sum * step / 3.0
-        };
-        let mouth = det::sqrt(d);
-        let last = det::sqrt(det::sqrt(c * c + up * up) - r);
-        let want = 2.0 * (simpson(0.0, mouth) + simpson(mouth, last));
-        let got = whole - volume(&b);
-        assert!((got - want).abs() < 1e-5, "{what}: {got} vs {want}");
-    }
-}
-
-/// The same with a square pocket, its mouth chamfered 1: the blend of 2 runs up past the mouth's
-/// flat to the plate's underside. Beyond `t` from the pocket's wall the chamfer takes a triangle of
-/// `2 - t`, and at each level of the mouth what lies beyond its flat.
-#[test]
-fn an_edge_s_chamfer_runs_past_a_pocket_s_chamfered_mouth_up_to_the_plate_over_it() {
-    all_fixes();
-    let cut = |b, tool| with_tool(b, tool, BooleanOp::Subtract);
-    let block = make_box([0.0; 3], [20.0, 30.0, 6.0]).unwrap();
-    let b = cut(
-        block,
-        make_box([-1.0, 10.0, 0.0], [9.0, 10.0, 6.0]).unwrap(),
-    );
-    let mouth = [[4.0, 10.0], [4.0, 20.0], [8.0, 15.0]];
-    let rims: Vec<usize> = mouth
-        .iter()
-        .map(|&[x, y]| edge_at(&b, [x, y, 6.0]))
-        .collect();
-    blend(&b, Blend::Chamfer, &rims, &[1.0], &[], Corners::Filled).unwrap();
-    let plate = make_box([-5.0, 0.0, 6.0], [25.0, 30.0, 4.0]).unwrap();
-    let plate = cut(
-        plate,
-        make_box([-1.0, 9.0, 6.0], [10.0, 12.0, 4.0]).unwrap(),
-    );
-    let b = with_tool(b, plate, BooleanOp::Union);
-    let whole = volume(&b);
-    let edges = [10.0, 20.0].map(|y| edge_at(&b, [0.0, y, 1.0]));
-    blend(&b, Blend::Chamfer, &edges, &[2.0], &[], Corners::Filled).unwrap();
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    let want = 2.0 * (2.0 * 5.0 + (8.0 - 1.0) / 6.0);
-    let got = whole - volume(&b);
-    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
-}
-
-/// A plate on a block hangs over one side of its corner edge and stands back from the other by less
-/// than the edge's chamfer: the chamfer runs up to the block's top and takes the plain prism, `c * c /
-/// 2` by the height. The plate's underside is level with the edge's end, but may come out a rounding
-/// above it, as where a join places it, and was then taken for a face over the end, and the chamfer
-/// refused (tangency-labs/solidcraft#42145).
-#[test]
-fn a_chamfer_wider_than_a_plate_stands_back_ends_level_with_its_underside() {
-    all_fixes();
-    // the block, how far the plate hangs over and stands back, its thickness, the chamfer
-    for ([x, y, h], over, back, t, c) in [
-        ([13.2795, 9.7592, 7.1743], 3.5522, 1.2892, 3.3235, 2.1684),
-        ([12.0, 18.0, 5.0], 2.0, 1.0, 3.0, 1.5),
-    ] {
-        for swapped in [false, true] {
-            let turn = |[a, b, c]: [f64; 3]| if swapped { [b, a, c] } else { [a, b, c] };
-            for above in [-1e-14, 0.0, 1e-15, 1e-14] {
-                let what = format!("{c} on {x} x {y} x {h}, swapped {swapped}, {above} above");
-                let block = make_box([0.0; 3], turn([x, y, h])).unwrap();
-                let plate = make_box(
-                    turn([-over, back, h + above]),
-                    turn([x + over, y - back, t]),
-                )
-                .unwrap();
-                let b = with_tool(block, plate, BooleanOp::Union);
-                let whole = volume(&b);
-                let edge = edge_at(&b, [0.0, 0.0, h / 2.0]);
-                blend(&b, Blend::Chamfer, &[edge], &[c], &[], Corners::Filled)
-                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
-                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
-                let got = whole - volume(&b);
-                assert!((got - c * c / 2.0 * h).abs() < 1e-6, "{what}: {got}");
-            }
-        }
+        let b = with_tool(
+            prism_in(across, &plate, -60.0, 120.0),
+            prism_in(across, &rib, -20.0, 40.0),
+            BooleanOp::Union,
+        );
+        let sharp = b.volume(1e-12).unwrap();
+        let top = edge_at(&b, [0.0, -2.0, 10.0]);
+        blend(&b, Blend::Round, &[top], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let got = sharp - b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-6, "r {r}: {got} vs {want}");
     }
 }

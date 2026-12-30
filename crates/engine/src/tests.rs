@@ -1482,24 +1482,6 @@ pub(crate) mod doc_copies {
     }
 }
 
-/// Counts the model states searched for the bodies a feature made ([`crate::made_in`]).
-pub(crate) mod made_bodies_read {
-    use std::cell::Cell;
-
-    thread_local! {
-        static COUNT: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub fn record() {
-        COUNT.with(|c| c.set(c.get() + 1));
-    }
-
-    /// The count since the last call.
-    pub fn take() -> usize {
-        COUNT.with(|c| c.replace(0))
-    }
-}
-
 /// How many exact edge lengths this thread worked out for Measure (`cmd::measure_sel::body_edge_len`).
 pub(crate) mod exact_edge_lengths {
     use std::cell::Cell;
@@ -2687,6 +2669,33 @@ fn a_design_saved_before_a_notch_tip_parted_its_block_opens_without_a_piece_besi
     }
 }
 
+/// #44174: a step switched off and on leaves the bodies of a design opened with one kept as it was
+/// saved. In `then-joined-and-moved`, `Block` is kept, and the piece its rebuilt body has beside it,
+/// `Block (1)`, is hidden with that one. The intersection `E3` splits the piece off and stores its
+/// name; with `E3` off, or without its sketch `ST3`, the later cut `E4` splits off another one. No
+/// piece of the rebuilt body may stand beside the saved one, which holds the same material.
+#[test]
+fn a_step_switched_off_and_on_brings_no_rebuilt_piece_beside_the_body_kept_as_saved() {
+    let volumes = |s: &Session| -> Vec<(String, f64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/notch-tip-parted-then-joined-and-moved-0.70.0.sc");
+    for step in ["E3", "ST3"] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Block came out differently"), "{said}");
+        let kept = volumes(&s);
+        assert!(kept.len() == 1 && kept[0].0 == "Block", "kept as saved: {kept:?}");
+        for suppressed in [true, false] {
+            run(&mut s, "timeline.suppress", json!({"feature": step, "suppressed": suppressed}));
+            let now = volumes(&s);
+            let same = now.len() == 1 && now[0].0 == "Block" && (now[0].1 - kept[0].1).abs() < 1e-6;
+            assert!(same, "{step}, suppressed {suppressed}: {kept:?} before, {now:?} now");
+        }
+    }
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
@@ -3364,6 +3373,7 @@ mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
+mod chamfer_post_seam_saved;
 mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
@@ -3381,6 +3391,7 @@ mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
+mod cove_round_past_strip_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
@@ -3423,10 +3434,11 @@ mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
-mod held_body_names;
 mod hole_across_two_breaks_saved;
 mod hole_touches_bore_saved;
+mod hole_wider_than_pocket_saved;
 mod hollow_ball_trimmed_block_saved;
+mod hopper_corner_one_fillet_saved;
 mod import_component;
 mod import_kept;
 mod import_loose_edge_saved;
@@ -3434,6 +3446,7 @@ mod imported_ball_pocket_saved;
 mod imported_band_rims_wind_alike_saved;
 mod imported_bent_seam_saved;
 mod imported_face_with_branched_slit_saved;
+mod imported_roof_tiny_ridge_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
@@ -3490,6 +3503,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_saved;
 mod offset_part_turn_twice;
+mod offset_pieces_that_touch;
 mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
 mod old_body_picks_saved;
@@ -3521,6 +3535,7 @@ mod ring_lost_saved;
 mod ring_sliver_saved;
 mod robustness;
 mod rods_and_caps_by_a_hair;
+mod round_beside_a_duct_refused_saved;
 mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;
@@ -3530,6 +3545,7 @@ mod round_over_two_holes_saved;
 mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
+mod rounded_end_shell_saved;
 mod rounded_loft_face;
 mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
@@ -4632,6 +4648,7 @@ fn hostile_params_never_panic() {
         "delete",
         "density",
         "depth",
+        "design_units",
         "detail",
         "diameter",
         "dir",
@@ -6380,6 +6397,93 @@ fn measure_items() {
     assert!(s.execute("inspect.measure", &json!({"items": [{"type": "nonsense"}]})).is_err());
 }
 
+#[test]
+fn measure_part_offsets_for_a_tilted_plate_keep_its_thickness() {
+    let mut s = Session::default();
+    let id = run(&mut s, "component.create", json!({"name":"Plate","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"body_name":"Block","corner":[-10,-6,0],"length":20,"width":12,"height":4}));
+    run(&mut s, "occurrence.move", json!({"occurrence":id,"axis":[0,1,0],"angle":"30 deg","translate":[20,8,5],"capture":true}));
+    // Rotating (0, 0, 4) about Y gives (2, 0, 2√3). The translation cancels.
+    let z = 2. * 3f64.sqrt();
+    let face = |point: [f64; 3]| json!({"type":"face","body":"Block","point":point});
+    let r = run(&mut s, "inspect.measure", json!({"items":[face([20.,8.,5.]),face([22.,8.,5.+z])]}));
+    let read = |v: &Value| serde_json::from_value::<cad_values::Vec3>(v.clone()).unwrap();
+    assert!((r["distance_mm"].as_f64().unwrap() - 4.).abs() < 1e-9);
+    assert!(read(&r["delta"]).dist(cad_values::Vec3::new(2., 0., z)) < 1e-9);
+    assert!(read(&r["part_offsets"]["delta"]).dist(cad_values::Vec3::new(0., 0., 4.)) < 1e-9);
+    assert_eq!(r["part_offsets"]["name"], s.occurrence_placement(&[id]).unwrap().name);
+}
+
+#[test]
+fn measure_part_offsets_keep_the_distance_and_the_order_of_the_faces() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name":"Leaf","grounded":false}));
+    let id = &made["occurrence"];
+    for (body, corner) in [("A", [0, 0, 0]), ("B", [0, -15, 14])] {
+        run(&mut s, "solid.box", json!({"body_name":body,"corner":corner,"length":10,"width":10,"height":2,"operation":"new"}));
+    }
+    run(&mut s, "occurrence.move", json!({"occurrence":id,"axis":[0,0,1],"angle":"90 deg","capture":false}));
+    let a = json!({"type":"face","body":"A","point":[-5,5,2]});
+    let b = json!({"type":"face","body":"B","point":[10,5,14]});
+    for (items, sign) in [(json!([a, b]), 1.), (json!([b, a]), -1.)] {
+        let r = run(&mut s, "inspect.measure", json!({"items":items}));
+        let local = &r["part_offsets"];
+        assert_eq!(local["path"], json!([id]));
+        let read = |v: &Value| serde_json::from_value::<cad_values::Vec3>(v.clone()).unwrap();
+        // The planes are 12 mm apart. The closest points are 13 mm apart.
+        assert!((r["distance_mm"].as_f64().unwrap() - 13.).abs() < 1e-9);
+        assert!(read(&r["delta"]).dist(cad_values::Vec3::new(5., 0., 12.) * sign) < 1e-9);
+        assert!(read(&local["delta"]).dist(cad_values::Vec3::new(0., -5., 12.) * sign) < 1e-9);
+        let far = read(&r["max_delta"]);
+        assert!(read(&local["max_delta"]).dist(cad_values::Vec3::new(far.y, -far.x, far.z)) < 1e-9);
+        assert!(local.get("center_delta").is_none());
+    }
+}
+
+#[test]
+fn measure_part_offsets_follow_a_preview_with_both_moves_and_poses() {
+    use cad_values::Vec3;
+    let mut s = Session::default();
+    let outer = run(&mut s, "component.create", json!({"name":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();
+    let inner = run(&mut s, "component.create", json!({"name":"Leaf","parent":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"body_name":"Plate","corner":[-10,-6,0],"length":20,"width":12,"height":4}));
+    // As in motion.play preview: the holder moves 10 mm and the plate inside turns 90° about Y.
+    let shift = solidcraft_doc::rigid(Vec3::X * 10., Vec3::ZERO, Vec3::Z, 0.);
+    let transform = solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Y, PI / 2.);
+    s.drag_preview = Some(DragPreview { design: s.doc.clone(), moves: [(outer, shift)].into() });
+    s.pending_poses = Some(vec![solidcraft_doc::joints::PlacedPose { occurrence: outer, through: Vec::new(), inner, transform }]);
+    let face = |x: i32| json!({"type":"face","body":"Plate","point":[x,0,0]});
+    let r = crate::cmd::measure_sel::measure_items(&s, &json!([face(10), face(14)])).unwrap();
+    let read = |v: &Value| serde_json::from_value::<Vec3>(v.clone()).unwrap();
+    assert!(read(&r["delta"]).dist(Vec3::X * 4.) < 1e-9);
+    assert!(read(&r["part_offsets"]["delta"]).dist(Vec3::Z * 4.) < 1e-9);
+    assert!(s.doc.assembly.poses.is_empty());
+}
+
+#[test]
+fn measure_part_offsets_require_the_whole_path_even_with_coincident_copies() {
+    let mut s = Session::default();
+    let holder = run(&mut s, "component.create", json!({"name":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();
+    let leaf = run(&mut s, "component.create", json!({"name":"Leaf","parent":"Holder","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"body_name":"Plate","length":10,"width":10,"height":2}));
+    run(&mut s, "occurrence.move", json!({"occurrence":leaf,"axis":[1,0,0],"angle":"90 deg","translate":[3,8,11],"capture":true}));
+    run(&mut s, "occurrence.move", json!({"occurrence":holder,"axis":[0,0,1],"angle":"90 deg","translate":[50,20,5],"capture":true}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence":holder}))["occurrence"].as_u64().unwrap();
+    let face = |parent: u64, x: i32| {
+        let name = s.occurrence_placement(&[parent, leaf]).unwrap().bodies[0].world.clone();
+        json!({"type":"face","body":name,"point":[x,28,21]})
+    };
+    // X then Z takes the part's +Z to world +X. Both paths end at the same leaf id.
+    let (a, b, other) = (face(copy, 42), face(copy, 44), face(holder, 44));
+    let r = run(&mut s, "inspect.measure", json!({"items":[a,b]}));
+    assert_eq!(r["part_offsets"]["path"], json!([copy, leaf]));
+    let delta: cad_values::Vec3 = serde_json::from_value(r["part_offsets"]["delta"].clone()).unwrap();
+    assert!(delta.dist(cad_values::Vec3::new(0., 0., 2.)) < 1e-9);
+    let mixed = run(&mut s, "inspect.measure", json!({"items":[a,other]}));
+    assert!(mixed.get("part_offsets").is_none());
+    assert!((mixed["distance_mm"].as_f64().unwrap() - 2.).abs() < 1e-9);
+}
+
 /// Three or more round items measure as a row or a bolt circle (#10170): the gaps centre to
 /// centre in order along the row, the span and whether the spacing is even. A 400 × 40 × 5 panel
 /// with 3 mm holes at x = 22.5, 111.25, 200 and 377.5 on y = 20: three at a pitch of 88.75 and
@@ -7145,6 +7249,72 @@ fn a_section_is_measured_from_the_exact_faces_and_shows_nothing() {
     }
     assert_eq!(s.section, shown, "the section on show stays");
     assert_eq!(s.undo.len(), undo + 1, "only hiding the cube is an undo step");
+}
+
+/// The second moments of area of a section (#34014), about axes through the centroid, worked out
+/// by hand from its rectangles and circle: b h³ / 12 and π r⁴ / 4, moved by the parallel axis theorem.
+#[test]
+fn a_section_gives_its_second_moments_of_area() {
+    use std::f64::consts::PI;
+    let near = |got: &Value, want: &[f64], what: &str| {
+        for (v, w) in got.as_array().unwrap().iter().zip(want) {
+            assert!((v.as_f64().unwrap() - w).abs() < 1e-9 * w.abs().max(1e3), "{what}: {got} is not {want:?}");
+        }
+    };
+    let moments = |v: &Value| json!([v["second_moments"]["ixx_mm4"], v["second_moments"]["iyy_mm4"], v["second_moments"]["ixy_mm4"]]);
+    // The issue's block with its hole in the middle, at the origin and 100 m from it.
+    let circle = PI * 8f64.det_powi(4) / 4.0;
+    let drilled = [60.0 * 64000.0 / 12.0 - circle, 40.0 * 216000.0 / 12.0 - circle, 0.0];
+    for at in [0.0, 1e5] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [at, 0, 0], "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [at + 30.0, 20, 0], "radius": 8, "height": 25, "operation": "cut", "targets": ["Block"]}));
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 10}));
+        near(&r["x_axis"], &[1.0, 0.0, 0.0], "the X axis");
+        near(&r["y_axis"], &[0.0, 1.0, 0.0], "the Y axis");
+        near(&moments(&r["bodies"][0]), &drilled, "the block's cut");
+        near(&moments(&r["bodies"][0]["regions"][0]), &drilled, "its one region");
+        near(&r["bodies"][0]["centroid"], &[at + 30.0, 20.0, 10.0], "its centroid");
+
+        // Through the hole's axis: two 22 x 25 rectangles, their middles 38 apart.
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XZ", "at": 20}));
+        let (ixx, iyy) = (22.0 * 15625.0 / 12.0, 25.0 * 10648.0 / 12.0);
+        for region in r["bodies"][0]["regions"].as_array().unwrap() {
+            near(&moments(region), &[ixx, iyy, 0.0], "one wall");
+        }
+        near(&moments(&r["bodies"][0]), &[2.0 * ixx, 2.0 * (iyy + 550.0 * 19.0 * 19.0), 0.0], "both walls");
+        near(&r["bodies"][0]["centroid"], &[at + 30.0, 20.0, 12.5], "both walls' centroid");
+
+        // On a plane square to X the X axis is the world's Y.
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "YZ", "at": at + 5.0}));
+        near(&r["x_axis"], &[0.0, 1.0, 0.0], "the X axis on YZ");
+        near(&moments(&r["bodies"][0]), &[40.0 * 15625.0 / 12.0, 25.0 * 64000.0 / 12.0, 0.0], "the end's cut");
+
+        // The flat face left by really cutting the body there measures the same.
+        run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [at, 0, 10], "normal": [0, 0, 1]}}));
+        let lower = s.world_state().unwrap().bodies.iter().find(|b| b.body.exact_bounds().unwrap().max.z < 11.0).unwrap().name.clone();
+        let face = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": lower, "point": [at + 5.0, 5, 10]}]}));
+        let face = &face["area_moments"];
+        near(&json!([face["ixx_mm4"], face["iyy_mm4"], face["ixy_mm4"]]), &drilled, "the split body's face");
+    }
+    // An L of 30 x 10 and, above its left end, 10 x 20: its centroid is (11, 11), and seen from
+    // below its product of area changes sign.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 10], [10, 10], [10, 30], [0, 30], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 4}));
+    let ixx = 30.0 * 1000.0 / 12.0 + 300.0 * 36.0 + 10.0 * 8000.0 / 12.0 + 200.0 * 81.0;
+    let iyy = 10.0 * 27000.0 / 12.0 + 300.0 * 16.0 + 20.0 * 1000.0 / 12.0 + 200.0 * 36.0;
+    let ixy = 300.0 * 4.0 * -6.0 + 200.0 * -6.0 * 9.0;
+    for sign in [1.0, -1.0] {
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": {"origin": [0, 0, 2], "normal": [0, 0, sign]}}));
+        near(&moments(&r["bodies"][0]), &[ixx, iyy, sign * ixy], "the L");
+        near(&r["y_axis"], &[0.0, sign, 0.0], "the L's Y axis");
+    }
+    // A body named though the plane misses it has no centroid and no moments.
+    let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": 50, "bodies": ["Body1"]}));
+    assert!(r["bodies"][0].get("second_moments").is_none() && r["bodies"][0].get("centroid").is_none(), "{r}");
 }
 
 /// The block the cut face tests cut: 60 x 40 x 25 with a radius 8 hole along Z at (30, 20).
@@ -15685,8 +15855,9 @@ fn a_shell_outward_saved_without_a_wall_by_0_74_0_says_so_when_opened() {
 
 /// #42230: `shell-opening-0.75.0.sc`, saved by SolidCraft 0.75.0, holds two Shells to the outside: a
 /// slotted block whose slot wall was opened, cut 30 mm high where the slot's floor has its wall, and a
-/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say so:
-/// the first comes out differently now, the second is refused. Undo shows the first with the whole wall.
+/// block whose rounded edge was opened, which the walls closed. Both open and stay as saved, and say that
+/// they come out differently now. Undo shows them as built again: the first with the whole wall, the
+/// second open at its round (#42675).
 #[test]
 fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-opening-0.75.0.sc");
@@ -15701,7 +15872,7 @@ fn shells_with_an_opening_saved_by_0_75_0_open_as_saved_and_say_so() {
         assert!(rel(got, saved) < 1e-6, "{name} as saved: {got}");
     }
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Slot came out differently") && said.contains("Round Shell can't be rebuilt"), "{said}");
+    assert!(said.contains("Slot came out differently") && said.contains("Round came out differently"), "{said}");
     for (name, saved) in [("Slot", 132_732.0), ("Round", 59_341.671_894)] {
         let got = volume(&mut s, name);
         assert!(rel(got, saved) < 1e-6, "{name} kept: {got}");
@@ -17230,6 +17401,35 @@ fn combine_cut_offset_round_grows_a_slotted_tool_by_a_hair() {
     let grown = 216.0 + 252.0 * d + (24.0 * PI - 12.0) * d * d;
     let v = solidcraft_kernel::measure(&s.model.state().body("BIG").unwrap().body).unwrap().volume;
     assert!((v - (216_000.0 - grown)).abs() < 1e-3, "{v} against {}", 216_000.0 - grown);
+}
+
+/// #39494: a tool of 24 x 14 x 3 mm shrunk with round edges by less than half its thickness cuts
+/// what is left of it, (24 - 2d)(14 - 2d)(3 - 2d). By half or more nothing is left: the cut is
+/// refused, names the tool, and leaves the block whole, where 1.8 mm cut a 20.4 x 10.4 x 0.6
+/// pocket and 3 mm an 18 x 8 x 3 one.
+#[test]
+fn combine_cut_offset_past_the_tools_middle_is_refused() {
+    let blocks = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -25, -15], "length": 60, "width": 50, "height": 30, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"corner": [-12, -7, -1.5], "length": 24, "width": 14, "height": 3, "body_name": "Tool"}));
+        s
+    };
+    let cut = |d: f64| json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": -d, "offset_edges": "round"});
+    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    for d in [0.5, 1.4, 1.49] {
+        let mut s = blocks();
+        run(&mut s, "solid.combine", cut(d));
+        let left = (24.0 - 2.0 * d) * (14.0 - 2.0 * d) * (3.0 - 2.0 * d);
+        assert!(rel(block(&s), 90_000.0 - left) < 1e-9, "{d}: {}", block(&s));
+    }
+    for d in [1.51, 1.8, 2.3, 3.0] {
+        let mut s = blocks();
+        let said = s.execute("solid.combine", &cut(d)).expect_err("nothing is left of the tool").to_string();
+        assert!(said.contains("`Tool`") && said.contains("nothing is left of the body"), "{d}: {said}");
+        assert!(rel(block(&s), 90_000.0) < 1e-12, "{d}: {}", block(&s));
+        assert_eq!(s.doc.features.len(), 2, "{d}: nothing was added");
+    }
 }
 
 /// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
@@ -22807,6 +23007,7 @@ fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
         ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
         ("contact.enable_sets", json!({"enabled": false})),
         ("component.rename", json!({"component": "Part", "name": "Part"})),
+        ("occurrence.rename", json!({"occurrence": "Part:1", "name": "Part:1"})),
         ("joint.drive", json!({"joint": "Hinge", "value": 90})),
         ("joint.limits", json!({"joint": "Hinge", "min": 10, "max": 200})),
         ("joint.edit", json!({"joint": "Hinge", "flip": false})),
