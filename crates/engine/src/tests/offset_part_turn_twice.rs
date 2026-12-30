@@ -411,15 +411,15 @@ fn a_turned_wall_moved_out_less_than_its_groove_is_deep_is_refused_and_the_part_
     for d in [0.001, 0.004, 0.005] {
         let mut s = part();
         let before = measured(&mut s);
-        assert!((before.0 - 7764.658_675).abs() < 1e-4 && before.1 == Some(3), "{before:?}");
+        assert!((before.0 - 7764.658675).abs() < 1e-4 && before.1 == Some(3), "{before:?}");
         match s.execute("solid.offset_face", &moved(d)) {
             Ok(done) => panic!("by {d}: built, {:?}: {done}", measured(&mut s)),
             Err(e) => assert!(e.to_string().contains("meet nowhere near their edge"), "by {d}: {e}"),
         }
         let after = measured(&mut s);
-        assert!((after.0 - 7764.658_675).abs() < 1e-4 && after.1 == Some(3), "by {d}: {after:?}");
+        assert!((after.0 - 7764.658675).abs() < 1e-4 && after.1 == Some(3), "by {d}: {after:?}");
     }
-    for (d, want) in [(0.0006, 7765.470_256), (0.006, 7772.769_665)] {
+    for (d, want) in [(0.0006, 7765.470256), (0.006, 7772.769665)] {
         let mut s = part();
         run(&mut s, "solid.offset_face", moved(d));
         let after = measured(&mut s);
