@@ -2067,6 +2067,8 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
             v.push(cmd(app, "mesh.convert", "Convert Mesh").with(json!({ "body": b })).on(!locked));
             v.push(cmd(app, "mesh.reduce", "Reduce Mesh").with(json!({ "body": b })).on(!locked));
         }
+        // It leaves the body as it is, so a locked one can be rebuilt too.
+        v.push(cmd(app, "import.rebuild_timeline", "Rebuild as Timeline").with(json!({ "body": b })));
         v.push(collision_menu(app, json!({ "body": b })));
         if let Some(component) = crate::dialogs_part_size::component_for_bodies(app, bodies) {
             v.push(cmd(app, "parts.resize", "Change Part Size").with(json!({"component":component})));

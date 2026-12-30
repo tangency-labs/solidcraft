@@ -166,6 +166,8 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "file.export_urdf_options",
     "file.save_mesh",
     "frame.export_cope_dxf",
+    // Saves a design of its own; without a file it opens a tab, which only the window can.
+    "import.rebuild_timeline",
 ];
 
 /// Whether `id` is an export to a file its caller's folders (`scope`) don't let it write: it is
@@ -219,6 +221,9 @@ const READ_ON_A_COPY: &[&str] = &[
     // Rebuilds the design once per value, 200 at most.
     "inspect.parameter_sweep",
     "inspect.parameter_variants",
+    // Fits a mesh, builds the part again and compares the two.
+    "inspect.propose_timeline",
+    "inspect.check_timeline",
     "inspect.sweep_clearance",
     // Every face against every other, on each body.
     "inspect.machinability",
@@ -479,7 +484,10 @@ fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
         return None;
     }
     let (command, params) = executed(&req.params)?;
-    spec_id(command).filter(|id| ANSWERED_ON_A_COPY.contains(id)).map(|id| (id, params))
+    spec_id(command)
+        .filter(|id| ANSWERED_ON_A_COPY.contains(id))
+        .filter(|id| *id != "import.rebuild_timeline" || !crate::dialogs_rebuild_timeline::opens_a_tab(&params))
+        .map(|id| (id, params))
 }
 
 /// Whether `req` runs on a copy of `session` when an answering place is free: a reading, or an
@@ -503,6 +511,8 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
             | "inspect.compare"
+            | "inspect.check_timeline"
+            | "inspect.propose_timeline"
             | "inspect.classify_points"
             | "inspect.value_at"
             | "inspect.hole_stacks"

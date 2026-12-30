@@ -764,6 +764,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if matches!(d.kind, Kind::Align { .. }) && crate::dialogs_align::frames::enabled(&d) {
         crate::dialogs_align::frames::overlay(app, painter, proj, &d);
     }
+    if matches!(d.kind, Kind::RebuildTimeline(_)) {
+        crate::dialogs_rebuild_timeline::overlay(painter, proj, &d);
+    }
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::overlay(app, painter, proj, &d);
         app.dialog = Some(d);

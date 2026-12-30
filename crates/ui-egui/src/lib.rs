@@ -112,6 +112,7 @@ pub mod dialogs_part_size;
 pub mod dialogs_parts;
 pub mod dialogs_plastic;
 pub mod dialogs_pulley;
+pub mod dialogs_rebuild_timeline;
 pub mod dialogs_rotate_member;
 pub mod dialogs_save_mesh;
 pub mod dialogs_scan_align;
@@ -2715,6 +2716,10 @@ impl SolveApp {
         // `new_tab`: the design opens in a tab of its own and the active one stays as it was.
         if matches!(id, "file.new" | "doc.open") && documents::take_new_tab(&mut params) {
             return documents::run_in_new_tab(self, id, params);
+        }
+        // Without a file to save it to, the rebuilt design opens in a tab of its own.
+        if id == "import.rebuild_timeline" && dialogs_rebuild_timeline::opens_a_tab(&params) {
+            return dialogs_rebuild_timeline::run_command(self, &params);
         }
         // The editor's own marker moves come through here, so only Undo, Redo and Play close it.
         if matches!(id, "edit.undo" | "edit.redo" | "timeline.play") {

@@ -225,6 +225,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::BoundaryFill { .. }
         | Kind::Align { .. }
         | Kind::ScanAlign { .. }
+        | Kind::RebuildTimeline { .. }
         | Kind::PathPattern { .. }
         | Kind::PartingDraft { .. }
         | Kind::Material { .. }

@@ -170,6 +170,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         // Components align through `occurrence.align`, which Assemble mode allows.
         Kind::Align { components, .. } => Some(if *components { "occurrence.align" } else { "solid.align" }),
         Kind::ScanAlign(_) => Some("scan.align"),
+        Kind::RebuildTimeline(_) => Some("import.rebuild_timeline"),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
         Kind::Combine { .. } => Some("solid.combine"),
@@ -2313,6 +2314,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
         return false;
+    }
+    if matches!(d.kind, Kind::RebuildTimeline(_)) {
+        return crate::dialogs_rebuild_timeline::fields(host, app, d);
     }
     let mut enter = false;
     if super::shows_other_side(app, d)

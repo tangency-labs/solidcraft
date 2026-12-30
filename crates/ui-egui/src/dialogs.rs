@@ -598,6 +598,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             /// 3-2-1 scan datum alignment for a point cloud or mesh occurrence(s).
             ScanAlign(Box<crate::dialogs_scan_align::ScanAlignForm>),
+            /// Rebuild an imported body as a sketch and a Revolve in a new design (#37828).
+            RebuildTimeline(Box<crate::dialogs_rebuild_timeline::RebuildForm>),
             /// Remove bodies from here on in the timeline.
             Remove,
             /// Pattern bodies along a path of sketch curves. Orientation and Flip are kept in
@@ -1953,6 +1955,7 @@ impl Dialog {
                 d
             }
             "scan.align" => crate::dialogs_scan_align::start(s),
+            "import.rebuild_timeline" => crate::dialogs_rebuild_timeline::start(s),
             "solid.remove" => Dialog::new(Kind::Remove, vec![SelInput::new("Bodies", selection::BODY_OR_FEATURE, true)]),
             "solid.pattern.path" => Dialog::new(
                 Kind::PathPattern {
@@ -2803,7 +2806,7 @@ impl Dialog {
         let count = self.visible_input_count();
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
-            (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
+            (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. } | Kind::RebuildTimeline(_)))
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
@@ -5839,6 +5842,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::DeleteFaces { .. } => "DELETE FACE",
         Kind::Align { .. } => "ALIGN",
         Kind::ScanAlign(_) => "scan_align.title",
+        Kind::RebuildTimeline(_) => "cmd.import_rebuild_timeline",
         Kind::BoundaryFill { .. } => "BOUNDARY FILL",
         Kind::Remove => "REMOVE",
         Kind::ChatContext => "PICK CONTEXT",
@@ -9378,6 +9382,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ScaleInk { .. } | Kind::EditInk(_) => apply_commands(app, &d).is_ok(),
         Kind::Material { editor, .. } => !editor.editing() && apply_commands(app, &d).is_ok(),
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
+        // OK waits for a result that matches the body; the rows say what stands in the way.
+        Kind::RebuildTimeline(f) => f.ready(app),
         // A study with nothing keyed has nothing to save: OK waits, and the study's rows say why
         // (no joint that moves, or no key yet), so no refusal with Create Issue comes up (#36349).
         // Enter never runs OK here ([`enter_applies`]).
@@ -11622,6 +11628,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     if let Kind::InsertDesign(f) = &d.kind {
         return crate::dialogs_insert_design::run(app, f);
+    }
+    if let Kind::RebuildTimeline(f) = &d.kind {
+        return crate::dialogs_rebuild_timeline::run(app, f);
     }
     if let Kind::ModelGdt(k) = &d.kind {
         return crate::model_gdt::run(app, k, &d.inputs);
@@ -14496,7 +14505,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 .ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
             ("sketch.project", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }
-        Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
+        // It changes nothing in this design: OK opens the new one (`dialogs_rebuild_timeline::run`).
+        Kind::Sketch | Kind::Measure { .. } | Kind::RebuildTimeline(_) => return Ok(Vec::new()),
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
