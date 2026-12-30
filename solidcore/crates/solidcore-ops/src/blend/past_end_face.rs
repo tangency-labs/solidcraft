@@ -220,7 +220,7 @@ fn cut_what_is_left(
     for cut in planned.cuts.iter().flatten().filter(|c| c.past_an_end) {
         let left = boolean(made.copy()?, cut.piece.copy()?, BooleanOp::Intersect)?;
         if let Some(left) = left {
-            if leaves_behind(made.volume(MEASURED)?, left.volume(MEASURED)?) {
+            if leaves_behind(cut.piece.volume(MEASURED)?, left.volume(MEASURED)?) {
                 behind = true;
                 break;
             }

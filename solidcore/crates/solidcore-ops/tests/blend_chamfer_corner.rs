@@ -5889,6 +5889,32 @@ fn a_chamfer_past_a_leaning_end_face_takes_the_wedge_behind_it() {
     }
 }
 
+/// The wedge is looked for by the size of the chamfer, not of the part: on a block of 200 x 200 x 250
+/// with the lip of [`lipped_block`], a chamfer of 2.2 leaves `0.2^3 / 6 = 0.00133`, which is under
+/// 1e-9 of the block's 1e7. The chamfer takes `200 * 2.2^2 / 2` of the block and
+/// [`lipped_edge_takes`]'s share of the lip.
+#[test]
+fn a_chamfer_past_a_leaning_end_face_takes_a_small_wedge_off_a_large_part() {
+    all_fixes();
+    let (lip, d) = ([2.0, 2.0], 2.2);
+    let outline = [
+        [0.0, 2.0],
+        [0.0, -200.0],
+        [200.0, -200.0],
+        [200.0, 0.0],
+        [2.0, 0.0],
+    ];
+    let body = prism(&outline, 250.0);
+    let before = body.volume(1e-12).unwrap();
+    let e = edge_at(&body, [0.0, -100.0, 0.0]);
+    blend(&body, Blend::Chamfer, &[e], &[d], &[], Corners::Filled).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let got = before - body.volume(1e-12).unwrap();
+    let want = 100.0 * d * d + lipped_edge_takes(lip, d, d) - 5.0 * d * d;
+    // (a tenth of the wedge)
+    assert!((got - want).abs() < 1.3e-4, "{got} vs {want}");
+}
+
 /// The same with two distances, 6 up the side and 5 along the bottom: `5 * 30` of the block and
 /// `12 (2 - 1.4 + 4 / 15)` of the lip, 160.4. And with the back face leaning out, from the slant at
 /// x = 2 to y = 1 at x = 20: the 5 mm chamfer goes on to it, taking the integral of

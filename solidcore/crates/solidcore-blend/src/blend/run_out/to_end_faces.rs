@@ -111,11 +111,12 @@ pub fn ends_on_a_leaning_face(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether a part of volume `before` still holds `left` of what its chamfer takes, more than two
-/// volumes that are one may differ by ([`super::same_volume`]).
+/// Whether `left`, what a part still holds of the `piece` its chamfer takes, is more than two
+/// volumes that are one may differ by ([`super::same_volume`]). Against the piece, not the part: how
+/// large the rest of the part is says nothing about the chamfer.
 #[must_use]
-pub fn leaves_behind(before: f64, left: f64) -> bool {
-    left > 0.0 && !super::same_volume(before, before - left)
+pub fn leaves_behind(piece: f64, left: f64) -> bool {
+    left > 0.0 && !super::same_volume(piece, piece - left)
 }
 
 /// The chamfers of `edges`, `sizes` each, the first size along `firsts` (either face where there are
