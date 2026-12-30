@@ -1616,6 +1616,10 @@ pub(crate) fn planar_face_normal(st: &solidcraft_doc::ModelState, at: Vec3) -> O
 /// circular edge (on it or at its centre), else the cylindrical face it lies on (that face's
 /// nearer rim). Its centre, and its axis pointing out of its body. `None` when the pick lies on
 /// neither; `Err` for a circle that faces out of its body neither way (between two walls).
+///
+/// Asking a body for its circles makes its exact kernel form, so only a body the pick may reach is
+/// asked: in a large assembly making every part's took seconds. The bodies left out hold nothing
+/// within reach, so the circle found is the one a search of every body finds.
 fn circle_pick(
     st: &solidcraft_doc::ModelState,
     at: Vec3,
@@ -1626,7 +1630,7 @@ fn circle_pick(
     let bodies: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|b| !b.body.is_mesh() && keep(b)).collect();
     // A pick lies on what is within the reach references take picks at (`pick_reach`).
     let mut on_edge: Option<(f64, &solidcraft_doc::ModelBody, usize)> = None;
-    for &b in &bodies {
+    for &b in bodies.iter().filter(|b| b.body.circle_edges_may_reach(at, solidcraft_doc::pick_reach(b))) {
         if let Some((e, d)) = circle_edge_at(&b.body, at, solidcraft_doc::pick_reach(b), &[]).map_err(failed)?
             && on_edge.is_none_or(|(x, ..)| d < x)
         {
@@ -1635,7 +1639,10 @@ fn circle_pick(
     }
     let mut found = on_edge.map(|(_, b, e)| (b, e));
     if found.is_none() {
-        for &b in &bodies {
+        // A cylindrical wall lies between its edges: each straight line of it ends on them, so it is
+        // in the box that holds them. Twice the reach, as an imported part's edges may lie a little
+        // off its walls.
+        for &b in bodies.iter().filter(|b| b.body.edges_may_reach(at, 2.0 * solidcraft_doc::pick_reach(b))) {
             let walls = solidcraft_doc::appearance::faces_within(b, at, solidcraft_doc::pick_reach(b));
             let walls: Vec<usize> = walls.into_iter().filter(|&f| matches!(face_surface(&b.body, f), Some(FaceSurface::Cylinder { .. }))).collect();
             let rims: Vec<usize> = walls.iter().flat_map(|&f| face_edge_indices(&b.body, f)).collect();

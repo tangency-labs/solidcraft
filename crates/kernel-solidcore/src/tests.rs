@@ -4507,6 +4507,49 @@ fn edges_may_reach_never_rules_out_an_edge_within_reach() {
     assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
 }
 
+/// `Body::circle_edges_may_reach` never rules out a pick `circle_edge_at` takes, and rules out far
+/// ones: on a cylinder, and on a plate and a ring's eighth whose arcs are held as rational splines,
+/// their centre well outside the box of their control points.
+#[test]
+fn circle_edges_may_reach_the_centre_of_an_arc_held_as_a_spline() {
+    // A plate whose one side is an eighth of the circle of radius 10 about the origin.
+    let c = std::f64::consts::FRAC_1_SQRT_2 * 10.0;
+    let (half_sin, half_cos) = (PI / 8.0).det_sin_cos();
+    let (a, b) = (Vec2::new(10.0, 0.0), Vec2::new(c, c));
+    let arc = Seg2::Conic { a, apex: Vec2::new(10.0, 10.0 * half_sin / half_cos), b, w: half_cos };
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let (p, q) = (Vec2::new(12.0, c), Vec2::new(12.0, 0.0));
+    let region = Region2 { outer: Loop2 { segs: vec![arc, line(b, p), line(p, q), line(q, a)] }, holes: vec![] };
+    let plate = extrude(&Plane::XY, &[region], 0.0, 2.0).unwrap().pop().unwrap();
+    let profile = Loop2::polygon(&[Vec2::new(10.0, 0.0), Vec2::new(12.0, 0.0), Vec2::new(12.0, 2.0), Vec2::new(10.0, 2.0)]);
+    let ring = revolve(&Plane::XY, &[Region2 { outer: profile, holes: vec![] }], Vec2::ZERO, Vec2::Y, PI / 4.0).unwrap().pop().unwrap();
+    let splines = |b: &Body| b.record().edges.iter().filter(|e| matches!(e.parameters(), Curve::RationalSpline { .. })).count();
+    assert_eq!([splines(&plate), splines(&ring)], [2, 4]);
+    let reach = 0.1;
+    let shift = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+    let mut rng = Lcg(42580);
+    for (body, spline) in [(plate, true), (ring, true), (cylinder(Vec3::ZERO, Vec3::Z, 3.0, 5.0).unwrap(), false)] {
+        assert_eq!(body.edges_may_reach(Vec3::ZERO, reach), !spline, "a spline's control points are about 7 from its centre");
+        for x in [0.0, 100.0] {
+            let copy = transform_matrix(&body, shift(x)).unwrap();
+            let centre = Vec3::new(x, 0.0, 0.0);
+            let unmoved = copy.has_pending_lazy_record();
+            assert!(copy.circle_edges_may_reach(centre, reach));
+            for far in [Vec3::new(x + 50.0, 0.0, 0.0), Vec3::new(x, 0.0, -30.0), Vec3::new(x - 6.0, -6.0, 0.0)] {
+                assert!(!copy.circle_edges_may_reach(far, reach), "{far:?}");
+            }
+            assert_eq!(copy.has_pending_lazy_record(), unmoved, "asking moves no record");
+            assert!(circle_edge_at(&copy, centre, reach, &[]).unwrap().is_some_and(|(_, d)| d < 1e-9));
+            for _ in 0..200 {
+                let mut off = || rng.range(-0.15, 0.15);
+                let p = centre + Vec3::new(off(), off(), off());
+                let taken = circle_edge_at(&copy, p, reach, &[]).unwrap().is_some();
+                assert!(!taken || copy.circle_edges_may_reach(p, reach), "{p:?} is taken but ruled out");
+            }
+        }
+    }
+}
+
 /// #42580: `Body::edges_within` finds an edge by any point on its own curve, that edge alone away
 /// from its ends, and measures it exactly. On a tilted cylinder (its rims and its seam), a cone, a
 /// spring of twelve turns, and a plate whose side is the cubic y = 100 t (t - 1/2)(t - 1) over

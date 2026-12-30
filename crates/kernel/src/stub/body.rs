@@ -706,6 +706,13 @@ impl Body {
         true
     }
 
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`:
+    /// always `true`, as [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
     /// Whether this body is `source` where the rigid motion `m` puts it. The stub reads no record
     /// to compare, so `false` (counted), the answer for a shape that was changed.
     #[must_use]
