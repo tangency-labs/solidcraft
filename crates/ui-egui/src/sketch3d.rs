@@ -413,17 +413,37 @@ fn screen_gap(proj: &Proj, p: Vec3, pos: Pos2) -> Option<f64> {
 /// Where the axis line through `on`, the point [`axis_point`] found on the axis labelled `label`,
 /// meets the model face under the cursor, on the face's exact surface. None when that is
 /// [`AXIS_REACH`] or more from the cursor, so the line can still be drawn on through the face, and
-/// when it is within [`AXIS_REACH`] of `last`: a line that starts on the face leaves it freely.
+/// when it is where a line that starts on the face leaves it.
 fn axis_meets_face(app: &SolveApp, proj: &Proj, pos: Pos2, last: Vec3, on: Vec3, label: &str) -> Option<Vec3> {
     let axis = axis_dir(app, label)?;
-    let (body, index) = pick_3d(app, proj, pos).into_iter().find_map(|h| match h {
-        Hit::Face { body, index, .. } => Some((body, index)),
+    let (body, index, seen) = pick_3d(app, proj, pos).into_iter().find_map(|h| match h {
+        Hit::Face { body, index, point } => Some((body, index, point)),
         _ => None,
     })?;
     let st = crate::open_meshing::session_world(&app.session);
-    let at = st.body(&body)?.body.face_line_hit(index, on, axis).ok().flatten()?;
-    let reach = f64::from(AXIS_REACH);
-    (screen_gap(proj, at, pos)? < reach && screen_gap(proj, at, proj.to_screen(last)?)? >= reach).then_some(at)
+    let b = st.body(&body)?;
+    let at = seen_meeting(b, index, seen, proj.ray(pos).1, on, axis)?;
+    let near = |s: Pos2| screen_gap(proj, at, s).is_some_and(|gap| gap < f64::from(AXIS_REACH));
+    // A start taken on a round face is on its display mesh, a little off the exact surface.
+    let leaves = at.dist(last) < 1e-6
+        || proj.to_screen(last).is_some_and(near) && b.body.point_lies_on_face(index, last, b.display_tol()).ok().flatten().is_some();
+    (near(pos) && !leaves).then_some(at)
+}
+
+/// Where the line through `on` along the unit `axis` meets face `index` of `b`: of its meetings the
+/// one nearest `seen`, the point of the face under the cursor, looked at along `look`. None when
+/// that is on the side of the face turned away from the view, behind what is seen.
+pub(crate) fn seen_meeting(b: &solidcraft_engine::doc::ModelBody, index: usize, seen: Vec3, look: Vec3, on: Vec3, axis: Vec3) -> Option<Vec3> {
+    let seen = b.body.point_lies_on_face(index, seen, b.display_tol()).ok().flatten().unwrap_or(seen);
+    let through = cad_geom::stepped_lines::nearest_on_line(seen.into(), on.into(), axis.into());
+    let at = b.body.face_line_hit(index, through.into(), axis).ok().flatten()?;
+    let turned_away = |p: Vec3| {
+        let n = b.body.face_normal_at(index, p).ok().flatten()?;
+        Some(solidcraft_kernel::directions_aligned(n.into(), look.into(), 0.0, false))
+    };
+    // A face with no normal to compare (a mesh body's) keeps its meeting.
+    let hidden = matches!((turned_away(at), turned_away(seen)), (Some(a), Some(b)) if a != b);
+    (!hidden).then_some(at)
 }
 
 /// The 3D point under the cursor and what it snapped to: a drawn 3D point, a model vertex, a
