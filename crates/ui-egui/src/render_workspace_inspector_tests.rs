@@ -1954,6 +1954,53 @@ fn output_sections_check_report_copies_success_staleness_and_errors_through_plat
 }
 
 #[test]
+fn output_size_chips_keep_disabled_presets_inside_the_inspector() {
+    let mut h = fixture();
+    h.app.preferences.render_legacy_image_defaults = true;
+    super::super::select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    assert!(size_mark(&h.app, "4K UHD", Some((3840, 2160))).is_some());
+    let ctx = crate::fonts::test_context();
+    let before = h.app.render_workspace.view.draft.clone();
+    for language in ["es", "en", "ja", "fi"] {
+        h.app.preferences.language = language.into();
+        let _language = solidcraft_ui_text::scope(language);
+        for width in [258.0, 297.0, 640.0] {
+            let content = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(width, 900.0));
+            crate::scenario::clear_handles();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(content.expand(8.0)), ..Default::default() }, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| ui_kit::scope(ui, |ui| output_controls(&mut h.app, ui)));
+            });
+            output.textures_delta.clear();
+            let mut chips = Vec::new();
+            for key in ["720", "1080", "4k", "8k", "largest"] {
+                let chip = crate::scenario::rect_of(&format!("render:size:{key}")).unwrap();
+                assert!(content.expand(1.0).contains_rect(chip), "{language} {width} {key}: {chip:?}");
+                assert!(chips.iter().all(|other| !chip.intersects(*other)));
+                chips.push(chip);
+                let label = match key {
+                    "720" => h.app.tr_by_id("render.size_hd"),
+                    "1080" => h.app.tr_by_id("render.size_full_hd"),
+                    "4k" => h.app.tr_by_id("render.size_4k_uhd"),
+                    "8k" => h.app.tr_by_id("render.size_8k_uhd"),
+                    _ => continue,
+                };
+                assert!(
+                    output.shapes.iter().any(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label && !text.galley.elided => {
+                            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                            shape.clip_rect.intersect(chip).expand(1.0).contains_rect(rect)
+                        }
+                        _ => false,
+                    }),
+                    "{language} {width}: missing or clipped {label}"
+                );
+            }
+        }
+    }
+    assert_eq!(h.app.render_workspace.view.draft, before);
+}
+
+#[test]
 fn output_sections_sizes_refuse_hostile_input_and_4k_follows_the_selected_budget() {
     let mut h = fixture();
     let before = h.app.render_workspace.view.draft.clone();
