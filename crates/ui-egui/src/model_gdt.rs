@@ -25,11 +25,13 @@
 //!   text, OK: `sketch.dimension` with the plane as the sketch, as a sketch dimension is made. Its
 //!   value is then edited, dragged and toleranced as any shown sketch dimension is.
 
+mod zone;
+
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, is_size_dimension};
+use solidcraft_engine::doc::annotations::{AnnotationPlane, LeaderEnd, ModelControls, is_size_dimension};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self as rules, Standard, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -94,6 +96,7 @@ pub struct Tool {
     pub(crate) fields: Draft,
     /// The placed one being edited.
     pub(crate) editing: Option<u64>,
+    zone: zone::Preview,
     /// Its plane: None follows the screen until it is placed.
     pub(crate) on: Option<On>,
     /// Where it goes, in mm on its plane: a frame's lower-left corner, a datum box's lower middle.
@@ -109,7 +112,17 @@ pub struct Tool {
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
+        Tool {
+            what: What::Gdt,
+            fields: Draft::new(kind),
+            editing: None,
+            zone: Default::default(),
+            on: None,
+            at: None,
+            moving: false,
+            clicked: None,
+            component: 0,
+        }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -537,17 +550,26 @@ pub(crate) fn picked(d: &mut Dialog, hit: &Hit) {
 }
 
 /// Where the leader ends on the model: the point clicked for the pick in Feature, else that pick's
-/// own point, or the feature a picked dimension sizes; a placed one being edited keeps its own until
-/// Feature picks again.
-fn leader_end(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Vec3> {
-    match selection::items(inputs, 0).first() {
-        Some(sel) => match (&k.clicked, sel) {
-            (Some((clicked, [x, y, z])), _) if clicked == sel => Some(Vec3::new(*x, *y, *z)),
-            (_, Sel::Face { point, .. } | Sel::Edge { point, .. }) => Some(*point),
-            _ => plane_dimension(sel).and_then(|(plane, id)| model_annotations::dimension_end(app, plane, id)),
-        },
-        None => k.editing.and_then(|id| model_annotations::end_of(app, id)),
+/// own point, or the feature a picked dimension sizes.
+fn leader_end(app: &SolveApp, k: &Tool, sel: &Sel) -> Option<Vec3> {
+    match (&k.clicked, sel) {
+        (Some((clicked, [x, y, z])), _) if clicked == sel => Some(Vec3::new(*x, *y, *z)),
+        (_, Sel::Face { point, .. } | Sel::Edge { point, .. }) => Some(*point),
+        _ => plane_dimension(sel).and_then(|(plane, id)| model_annotations::dimension_end(app, plane, id)),
     }
+}
+
+/// The leader's end for `sel`, the pick in Feature, as the placed one will have it: on a face its exact
+/// point nearest [`leader_end`], which is on the facets the view draws, with the face's normal there
+/// ([`LeaderEnd::on_face`], which asks the kernel only when the pick or its body changed, not at every
+/// frame).
+fn end_as_placed(app: &SolveApp, k: &Tool, sel: &Sel) -> Option<LeaderEnd> {
+    let at = leader_end(app, k, sel)?;
+    let Sel::Face { body, index, .. } = sel else { return Some(LeaderEnd { at, normal: None, face: None }) };
+    let picked = LeaderEnd { at, normal: None, face: Some(*index) };
+    let world = crate::open_meshing::shown_world(app);
+    let Some(body) = world.body(body).map(|b| &b.body) else { return Some(picked) };
+    Some(LeaderEnd::on_face(body, *index, at).unwrap_or(picked))
 }
 
 /// What it controls, as `annotation.*.add` takes it: a face by the point picked on it (where its
@@ -639,6 +661,14 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     }
     if k.what == What::Dimension {
         return false;
+    }
+    if let Some(frame) = k.editing
+        && k.fields.kind == Kind::Frame
+        && selection::items(inputs, 0).is_empty()
+    {
+        k.zone.rows(app, host, frame);
+    } else {
+        k.zone = Default::default();
     }
     // The fields: the drawing's own editor.
     let letters = letters(app, component);
@@ -873,6 +903,25 @@ pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p
     }
 }
 
+/// The open tool, while it may show the saved zone of the frame it edits.
+fn zone_tool(app: &SolveApp) -> Option<&Tool> {
+    let d = app.dialog.as_ref()?;
+    let DialogKind::ModelGdt(k) = &d.kind else { return None };
+    (k.what == What::Gdt && selection::items(&d.inputs, 0).is_empty()).then_some(k)
+}
+
+/// The saved zone's part of the highlight scene's key ([`light_zone`]).
+pub(crate) fn zone_key(app: &SolveApp) -> Option<(u64, u64, u32)> {
+    zone_tool(app).and_then(|k| k.zone.key(app, k.editing))
+}
+
+/// The saved zone's two boundaries, in the highlight scene.
+pub(crate) fn light_zone(app: &SolveApp, scene: &mut crate::gpu::GpuScene) {
+    if let Some(k) = zone_tool(app) {
+        k.zone.light(app, scene, k.editing);
+    }
+}
+
 /// Each frame: the open tool's frame or datum as it will stand, on its plane at the pointer while it
 /// waits for its place, else at its place, with its leader to what it controls.
 pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer: Option<Pos2>) {
@@ -889,6 +938,9 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
             paint_plane(painter, proj, &plane);
         }
         return;
+    }
+    if let Some(k) = zone_tool(app) {
+        k.zone.paint(app, painter, proj, k.editing);
     }
     let Some((_, plane)) = on(app, k, &d.inputs) else { return };
     let local = match (k.placing(&d.inputs), pointer, k.at) {
@@ -924,10 +976,16 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
     let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
-    let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
-    let on_face = match selection::items(&d.inputs, 0).first() {
-        Some(sel) => matches!(sel, Sel::Face { .. }),
-        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id)),
+    let picked = selection::items(&d.inputs, 0).first();
+    let picked_end = picked.and_then(|sel| end_as_placed(app, k, sel));
+    // A placed one being edited keeps its own end until Feature picks again.
+    let end = match picked {
+        Some(sel) => model_annotations::end_on_screen(kind, plane_dimension(sel), picked_end.map(|e| e.at), proj, painter.clip_rect(), rect),
+        None => k.editing.and_then(|id| model_annotations::end_of(app, id, proj, painter.clip_rect(), rect)),
+    };
+    let on_face = match picked {
+        Some(_) => picked_end.is_some_and(|e| e.face.is_some() && !model_annotations::seen_edge_on(proj, Some(e.at), e.normal)),
+        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id, proj)),
     };
     model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
@@ -1173,6 +1231,188 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps);
     }
 
+    #[test]
+    fn the_saved_zone_only_widens_in_the_view() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        let datum =
+            h.app.run("annotation.datum.add", json!({"plane":plane,"controls":{"face":[20,10,0]},"at":[0,-10]})).unwrap()["id"].as_u64().unwrap();
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"controls":{"face":[40,10,5]},"at":[42,15],
+            "characteristic":"perpendicularity","tolerance_mm":0.1,"datums":[{"letters":"A"}]}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let command = |h: &mut Harness| h.app.run("annotation.zone", json!({"frame":id})).unwrap();
+        let before = command(&mut h);
+        let saved = |h: &Harness| (serde_json::to_vec(&*h.app.session.doc).unwrap(), h.app.session.undo.len());
+        let original = saved(&h);
+        let picture = zone::Picture::read(&h.app, id).unwrap();
+        assert_eq!(picture.zone.width_mm, 0.1);
+        assert_eq!(picture.offsets(1.0), [Vec3::new(-0.05, 0., 0.), Vec3::new(0.05, 0., 0.)]);
+        assert_eq!(picture.offsets(50.0), [Vec3::new(-2.5, 0., 0.), Vec3::new(2.5, 0., 0.)]);
+        assert!(picture.rims.iter().flatten().all(|p| (p.x - 40.).abs() < 1e-8));
+        h.app.fit_view();
+        h.frames(3);
+        edit(&mut h.app, id);
+        h.frames(4);
+        let bounds = || crate::scenario::rect_of("viewport:model_zone");
+        assert!(bounds().is_none());
+        h.step(&json!({"widget":"Show saved zone"})).unwrap();
+        h.frames(4);
+        let wide = bounds().expect("two boundaries in the view");
+        let enlarged = |h: &Harness| {
+            let mut found = false;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                    found |= matches!(shape, egui::Shape::Text(t) if t.galley.text() == "Zone shown 50× wider");
+                });
+            }
+            found
+        };
+        assert!(enlarged(&h));
+        let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("editor closed") };
+        k.zone.scale = 0;
+        h.frames(3);
+        let real = bounds().unwrap();
+        assert!(wide.width() > real.width() || wide.height() > real.height());
+        assert!(!enlarged(&h));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(3);
+        assert!(bounds().is_none());
+        assert_eq!(command(&mut h), before);
+        assert_eq!(saved(&h), original);
+        h.app.run("annotation.datum.delete", json!({"datum":datum})).unwrap();
+        let lost = command(&mut h);
+        assert_eq!(lost["status"], "lost");
+        assert_eq!(zone::Picture::read(&h.app, id).unwrap_err(), lost["why"].as_str().unwrap());
+    }
+
+    /// A face with many holes has many triangles and rims. They are built into the highlight scene
+    /// once: later frames and a turned view build and paint none of them again.
+    #[test]
+    fn the_zone_of_a_perforated_plate_is_built_once() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[70,60]})).unwrap();
+        for i in 0..30 {
+            h.app.run("sketch.circle.center", json!({"center":[10 + 10 * (i % 6),10 + 10 * (i / 6)],"radius":3})).unwrap();
+        }
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":sketch,"distance":5,"operation":"new_body"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"controls":{"face":[2,2,5]},"at":[75,15],"characteristic":"flatness","tolerance_mm":0.1}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        // In perspective the origin's planes are sized anew as the view turns.
+        h.app.set_origin_shown(false);
+        let segments = zone::Picture::read(&h.app, id).unwrap().rims.iter().map(|rim| rim.len() - 1).sum::<usize>();
+        assert!(segments > 30 * 8, "{segments}");
+        h.app.fit_view();
+        edit(&mut h.app, id);
+        h.frames(4);
+        let built = |h: &Harness| {
+            let scene = crate::viewport::build_highlight(&h.app);
+            (scene.overlay.len() / crate::gpu::LINE_SIZE, scene.xray.len() / crate::gpu::TRI_SIZE)
+        };
+        let painted = |h: &Harness| {
+            let mut lines = 0;
+            for clipped in &h.shapes {
+                crate::test_support::each_shape(&clipped.shape, &mut |shape| lines += usize::from(matches!(shape, egui::Shape::LineSegment { .. })));
+            }
+            lines
+        };
+        let (without, plain) = (built(&h), painted(&h));
+        h.step(&json!({"widget":"Show saved zone"})).unwrap();
+        h.frames(4);
+        assert!(crate::scenario::rect_of("viewport:model_zone").is_some());
+        let with = built(&h);
+        assert_eq!(with.0 - without.0, 2 * segments, "every rim, once for each boundary");
+        assert!(with.1 > without.1);
+        assert!(painted(&h) < plain + segments, "the rims are not painted a frame at a time");
+        // In its own see-through colours, though the pointer has not moved since it was off.
+        let t = Tokens::get();
+        let scene = crate::viewport::build_highlight(&h.app);
+        for ink in [t.preview_cut, t.accent] {
+            let fill = crate::viewport::c4(ink.gamma_multiply(0.13));
+            let used = scene.xray.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.iter().filter(|corner| {
+                let index = corner.get(24..28).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+                index.and_then(|i| scene.palette.get(crate::gpu::PaletteIndex(i))) == Some(fill)
+            });
+            assert_eq!(used.count(), (with.1 - without.1) / 2, "one boundary's fill in {fill:?}");
+        }
+        let key = crate::viewport::highlight_key(&h.app);
+        h.frames(2);
+        assert_eq!(crate::viewport::highlight_key(&h.app), key, "nothing new on a later frame");
+        h.app.cam.orbit(25.0, 10.0);
+        assert_eq!(crate::viewport::highlight_key(&h.app), key, "nor when the view turns");
+        let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("editor closed") };
+        k.zone.scale = 0;
+        assert_ne!(crate::viewport::highlight_key(&h.app), key, "another width is another picture");
+        let filled = |triangles: usize| zone::kept_fill(vec![[Vec3::ZERO; 3]; triangles]).len();
+        assert_eq!([filled(zone::MAX_FILL), filled(zone::MAX_FILL + 1)], [zone::MAX_FILL, 0], "a larger face shows its outline only");
+    }
+
+    #[test]
+    fn the_zone_outline_and_normal_follow_the_picked_occurrence() {
+        let mut h = Harness::new();
+        let part = h.app.run("component.create", json!({"name":"Plate"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"component":part,"on":{"view":"front"}})).unwrap()["plane"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let copy = h.app.run("occurrence.copy", json!({"component":part})).unwrap()["occurrence"].as_u64().unwrap();
+        let to = json!({"position":[100,200,30],"axis":[1,1,1],"angle":"120 deg"});
+        h.app.run("occurrence.move", json!({"occurrence":copy,"to":to,"capture":true})).unwrap();
+        // (x,y,z) becomes (100+z,200+x,30+y). The right face is now at y=240.
+        let id = h
+            .app
+            .run(
+                "annotation.frame.add",
+                json!({"plane":plane,"at":[42,15],"characteristic":"flatness","tolerance_mm":0.1,
+            "controls":{"face":{"point":[105,240,40],"path":[copy]}}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let picture = zone::Picture::read(&h.app, id).unwrap();
+        assert_eq!(picture.zone.covers.path, vec![copy]);
+        let apart = solidcraft_engine::doc::IDENTITY;
+        h.app.session.exploded.insert(copy, apart);
+        assert!(!picture.displaced(&h.app));
+        let previous = h.app.session.pending_moves.insert(copy, apart);
+        assert!(picture.displaced(&h.app));
+        h.app.session.exploded.remove(&copy);
+        h.app.session.pending_moves.remove(&copy);
+        if let Some(placement) = previous {
+            h.app.session.pending_moves.insert(copy, placement);
+        }
+        assert!(!picture.displaced(&h.app));
+        let middle = Vec3::from(picture.zone.middle.point);
+        assert!(middle.dist(Vec3::new(105., 240., 40.)) < 1e-8);
+        for (shift, y) in picture.offsets(1.).into_iter().zip([239.95, 240.05]) {
+            assert!((middle + shift).dist(Vec3::new(105., y, 40.)) < 1e-8);
+            for p in picture.rims.iter().flatten() {
+                assert!(((p.y + shift.y) - y).abs() < 1e-8);
+                assert!((p.x - 100.).abs() < 1e-8 || (p.x - 110.).abs() < 1e-8 || (p.z - 30.).abs() < 1e-8 || (p.z - 50.).abs() < 1e-8);
+            }
+        }
+    }
+
     /// A frame on a plane the design has, then edited: OK edits it in place.
     #[test]
     fn a_frame_goes_on_a_plane_the_design_has_and_edits_in_place() {
@@ -1251,7 +1491,7 @@ mod tests {
         assert_eq!((refused, k.fields.feature, k.at), (None, rules::Feature::DerivedFeatureOfSize, None), "picked, and not placed yet");
         assert_eq!(k.fields.characteristic, rules::Characteristic::Position, "a frame on a size starts as a position");
         // The hole's axis stands at (20, 15), and the Top plane lies at z = 0.
-        let end = leader_end(&h.app, &k, &inputs).expect("its leader ends at the hole");
+        let end = leader_end(&h.app, &k, &inputs[0].items[0]).expect("its leader ends at the hole");
         assert!(end.dist(Vec3::new(20.0, 15.0, 0.0)) < 1e-6, "{end:?}");
 
         let zone = rules::Zone { value_mm: 0.1, shape: rules::ZoneShape::Width, material: None, projected_height_mm: None };
@@ -1346,6 +1586,117 @@ mod tests {
             let picked = h.app.dialog.as_ref().expect("the tool stays open").inputs[0].items.clone();
             assert_eq!(picked, [Sel::SketchConstraint { id: format!("{plane}:{hole}") }], "tile {tile}");
         }
+    }
+
+    /// The Top view's annotation plane with its hole's diameter, seen from the top in two Model tiles
+    /// side by side: the plane, the dimension's id, and each tile with where its value is.
+    fn hole_in_two_tiles(h: &mut Harness) -> (u64, String, Vec<(u64, Pos2)>) {
+        let (plane, hole) = sized_hole(h);
+        h.call("ui.view", json!({"view": "top"}));
+        h.frames(4);
+        assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+        h.frames(10);
+        let tiles = crate::dim_view::model_text_in_tiles(plane, &hole);
+        assert_eq!(tiles.len(), 2, "its value is drawn in each tile");
+        (plane, hole, tiles)
+    }
+
+    /// #41118: with two Model tiles side by side, a right-click on the dimension's value opens its own
+    /// menu in either tile, not that of the face behind it.
+    #[test]
+    fn a_dimensions_menu_opens_in_each_of_two_tiles() {
+        let mut h = Harness::new();
+        let (plane, hole, tiles) = hole_in_two_tiles(&mut h);
+        for (tile, at) in tiles {
+            assert!(!crate::shell::covered(&h.app, at), "no panel lies over the value in tile {tile}: {at:?}");
+            h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+            h.frames(2);
+            let own = crate::context_menu::Target::PlaneDimension { plane, id: hole.clone() };
+            assert!(h.app.menu.target == own, "tile {tile}");
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.app.menu.target = Default::default();
+            h.frames(4);
+        }
+    }
+
+    /// #41118: so does a right-click on a datum's box: neither tile's drawing drops the other's.
+    #[test]
+    fn a_datums_menu_opens_in_each_of_two_tiles() {
+        let mut h = Harness::new();
+        let (plane, _, _) = hole_in_two_tiles(&mut h);
+        let datum = h.app.run(DATUM, json!({"plane": plane, "controls": {"face": [60, 10, 30]}, "at": [50, 30]})).unwrap()["id"].as_u64().unwrap();
+        h.frames(4);
+        let boxes = crate::model_annotations::drawn_rects(datum);
+        assert_eq!(boxes.len(), 2, "its box is kept for each tile");
+        for at in boxes.into_iter().map(|r| r.center()) {
+            assert!(!crate::shell::covered(&h.app, at), "no panel lies over the box: {at:?}");
+            h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+            h.frames(2);
+            assert!(h.app.menu.target == crate::context_menu::Target::Annotation { id: datum }, "{at:?}");
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.app.menu.target = Default::default();
+            h.frames(4);
+        }
+    }
+
+    /// #41118: the value drags in either tile, one undo step a drag.
+    #[test]
+    fn a_dimensions_value_drags_in_each_of_two_tiles() {
+        let mut h = Harness::new();
+        let (plane, hole, tiles) = hole_in_two_tiles(&mut h);
+        let text = |h: &Harness| {
+            let sketch = &h.app.session.doc.annotations.plane(plane).unwrap().sketch;
+            sketch.constraints.iter().find(|c| c.id == hole).unwrap().text.unwrap()
+        };
+        for tile in tiles.into_iter().map(|(tile, _)| tile) {
+            let at = crate::dim_view::model_text_in_tiles(plane, &hole).into_iter().find(|(of, _)| *of == tile).unwrap().1;
+            assert!(!crate::shell::covered(&h.app, at), "no panel lies over the value in tile {tile}: {at:?}");
+            let (before, undo) = (text(&h), h.app.session.undo.len());
+            h.step(&json!({"drag": [[at.x, at.y], [at.x + 30.0, at.y - 20.0]], "steps": 6})).unwrap();
+            h.frames(4);
+            let after = text(&h);
+            assert!(after.x > before.x && after.y > before.y, "tile {tile}: {before:?} -> {after:?}");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "tile {tile}: one undo step");
+        }
+    }
+
+    /// #41118: the shown tile draws nothing over the other one. A dimension whose value, seen in the
+    /// shown tile, would lie in the middle of the other is painted nowhere there; one whose value lies
+    /// in the shown tile is painted where it is looked for.
+    #[test]
+    fn a_tiles_dimensions_are_not_drawn_over_the_other_tile() {
+        let mut h = Harness::new();
+        let (plane, hole, _) = hole_in_two_tiles(&mut h);
+        let card = h.app.viewport.cards[0].1;
+        let shown = h.app.viewport.rect.unwrap();
+        // Where the top view has x = 0 and x = 10 on screen: the x that lies in the other tile's middle.
+        let points = h.call("ui.worldToScreen", json!({"points": [[0, 20, 0], [10, 20, 0]]}))["result"].clone();
+        let x_of = |i: usize| points[i][0].as_f64().unwrap();
+        // A dimension of the edge at `edge_x`, its value where screen x is `screen_x`: where that is.
+        let mut dimension = |edge_x: f64, screen_x: f32| {
+            let x = (f64::from(screen_x) - x_of(0)) / (x_of(1) - x_of(0)) * 10.0;
+            let edge = json!([{"edge": [edge_x, 20, 30], "body": "Box"}]);
+            h.app.run(DIMENSION, json!({"sketch": plane, "entities": edge, "text_at": [x, 20]})).unwrap();
+            h.frames(4);
+            let at = h.call("ui.worldToScreen", json!({"points": [[x, 20, 0]]}))["result"][0].clone();
+            Pos2::new(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32)
+        };
+        let inside = dimension(0.0, shown.center().x + shown.width() * 0.25);
+        let at = dimension(80.0, card.center().x);
+        assert!(shown.shrink(40.0).contains(inside), "it lies in the shown tile: {inside:?}, {shown:?}");
+        assert!(card.shrink(40.0).contains(at), "seen in the shown tile, it lies over the other: {at:?}, {card:?}");
+        let seen = |value: &str, tile: egui::Rect| {
+            let painted = |clip: &egui::Rect, shape: &egui::Shape| {
+                matches!(shape, egui::Shape::Text(text) if text.galley.text().contains(value)
+                    && clip.intersect(tile).contains(text.pos + text.galley.size() * 0.5))
+            };
+            h.shapes.iter().filter(|s| painted(&s.clip_rect, &s.shape)).count()
+        };
+        let round = |at: Pos2| egui::Rect::from_center_size(at, egui::vec2(60.0, 40.0));
+        assert_eq!(seen("40.00", round(inside)), 1, "the value in the shown tile shows");
+        assert_eq!(seen("40.00", round(at)), 0, "nothing of it over the other tile");
+        assert_eq!(seen("8.00", shown), 1, "the hole's own value still shows");
+        assert!(crate::dim_view::model_text_in_tiles(plane, &hole).len() == 2, "in both tiles");
     }
 
     /// A dimension on the annotation plane of a component placed away from the origin is drawn on
