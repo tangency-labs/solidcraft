@@ -634,11 +634,30 @@ pub(crate) fn fit_product_bounds(cam: Camera, bounds: &Aabb3, layout: &Layout) -
     fit_bounds(cam, bounds, layout, cam.fov)
 }
 
-/// [`fit_bounds_sized`] in the largest part of the room that `card`, drawn over the view, leaves free.
-pub(crate) fn fit_bounds_beside(cam: Camera, bounds: &Aabb3, layout: &Layout, card: Rect, fov: f64, share: f64) -> Option<Camera> {
+/// [`fit_bounds_sized`] in the largest free part of the view beside `card`, which is drawn over it.
+/// `usable`: the contour of the panels, where a host has one.
+pub(crate) fn fit_bounds_beside(
+    cam: Camera,
+    bounds: &Aabb3,
+    layout: &Layout,
+    usable: Option<&crate::panel_runtime::HostUsableRegion>,
+    card: Rect,
+    fov: f64,
+    share: f64,
+) -> Option<Camera> {
+    use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+    let room = match usable {
+        Some(usable) => {
+            let region = framing_region(layout, usable)?;
+            let mut obstacles = region.obstacles;
+            obstacles.push(logical_rect(card));
+            egui_rect(resolve_usable_region(region.domain, &obstacles).ok()?.largest_rect()?)
+        }
+        None => free_rect(layout.drawable, &[card]),
+    };
     let mut beside = layout.clone();
-    beside.drawable = free_rect(layout.drawable, &[card]);
-    beside.middle = beside.drawable;
+    beside.drawable = room;
+    beside.middle = room;
     fit_bounds_sized(cam, bounds, &beside, fov, share)
 }
 

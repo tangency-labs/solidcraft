@@ -653,6 +653,39 @@ fn host_fit_finds_other_room_when_a_control_covers_the_panel_centre() {
     assert!(fit_host_bounds(camera, &bounds, &layout, &usable, 0.0, 1.0).is_some());
 }
 
+/// A seam picked in the Continuity card (#44727) comes to lie beside the card, in the largest room
+/// that the panels, the axis view and the card leave: right of it, not in the low strip below.
+#[test]
+fn a_fit_beside_a_card_takes_the_largest_room_it_leaves() {
+    use crate::panel_runtime::{logical_rect, resolve_usable_region};
+    let viewport = Rect::from_min_max(pos2(0.0, 160.0), pos2(1280.0, 668.0));
+    let browser = Rect::from_min_max(pos2(8.0, 166.0), pos2(256.0, 460.0));
+    let card = Rect::from_min_max(pos2(446.0, 210.0), pos2(784.0, 537.0));
+    let usable = resolve_usable_region(logical_rect(viewport), &[logical_rect(browser)]).unwrap();
+    let navigation = bar_rect(viewport);
+    let layout = Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, egui::Vec2::ZERO, navigation, true);
+    let bounds = Aabb3 { min: Vec3::new(0.0, 0.0, 20.0), max: Vec3::new(40.0, 0.0, 20.0) };
+    let mut camera = Camera::default();
+    camera.set_view(StandardView::Iso);
+    for (usable, fov) in [(Some(&usable), 0.0), (Some(&usable), 0.6), (None, 0.0)] {
+        let mut fitted = fit_bounds_beside(camera, &bounds, &layout, usable, card, fov, 0.7).unwrap();
+        assert_eq!((fitted.yaw, fitted.pitch), (camera.yaw, camera.pitch));
+        fitted.fov = fov;
+        let place = |p| {
+            let (x, y, _) = fitted.to_screen(p, f64::from(viewport.width()), f64::from(viewport.height()), 1000.0).unwrap();
+            pos2(viewport.left() + x as f32, viewport.top() + y as f32)
+        };
+        let seam = Rect::from_two_pos(place(bounds.min), place(bounds.max));
+        assert!(viewport.contains_rect(seam) && !seam.intersects(card), "{seam:?}");
+        for covered in [browser, layout.navigation, layout.axis_view] {
+            assert!(!seam.intersects(covered), "{seam:?} on {covered:?}");
+        }
+        if usable.is_some() {
+            assert!(seam.left() > card.right() && seam.width() > 200.0, "{seam:?} is right of the card");
+        }
+    }
+}
+
 #[test]
 fn host_fit_keeps_thin_and_degenerate_model_footprints_padded_at_both_scales() {
     use crate::panel_runtime::{logical_rect, resolve_usable_region};

@@ -833,9 +833,10 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
             let mut camera = app.cam;
             // Beside the card that lists it, which covers the middle of the view.
             let card = solidcraft_ui_registry::rect_of("viewport_status:card");
-            let beside = card
-                .zip(app.viewport.layout.as_ref())
-                .and_then(|(card, layout)| crate::viewport_layout::fit_bounds_beside(camera, &bounds, layout, card, app.view_fov(), 0.7));
+            let usable = app.universal_panel_frame().and_then(|_| crate::shell::host_usable(app).ok());
+            let beside = card.zip(app.viewport.layout.as_ref()).and_then(|(card, layout)| {
+                crate::viewport_layout::fit_bounds_beside(camera, &bounds, layout, usable.as_ref(), card, app.view_fov(), 0.7)
+            });
             match beside {
                 Some(beside) => camera = beside,
                 None => camera.fit(&solidcraft_engine::render::view_bounds(&bounds)),

@@ -338,7 +338,8 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
                     heading_value(ui, &description.findings_title, description.findings_count.as_deref());
                     let expanded_id = ui.make_persistent_id((id, "all_findings"));
                     let expanded = ui.data(|data| data.get_temp::<bool>(expanded_id)).unwrap_or(false);
-                    let columns = [super::Column::new("", 1.0).flex(), super::Column::new("", 1.0).flex(), super::Column::new("", 0.0).icon_only()];
+                    // The value has more to say than the name: an order, a measure and a place.
+                    let columns = [super::Column::new("", 1.0).flex(), super::Column::new("", 1.8).flex(), super::Column::new("", 0.0).icon_only()];
                     super::table_custom(ui, id, &columns, "", |ui, table| {
                         for row in description.findings.iter().take(if expanded { usize::MAX } else { 6 }) {
                             // Text that can be marked would take the click meant for its row.
