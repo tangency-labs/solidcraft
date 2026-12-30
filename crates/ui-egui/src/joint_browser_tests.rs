@@ -2911,21 +2911,17 @@ fn a_weld_symbol_is_picked_and_dragged_in_each_of_two_tiles() {
         h.app.tree.selected_weld = None;
         crate::documents::focus_view(&mut h.app, tile);
         h.frames(6);
+        // A tile is half as wide as the window the camera was set for: further back, the symbol fits.
+        h.app.cam.distance *= 2.0;
+        h.frames(6);
         // The shown tile is drawn last, so the lists between frames are its own.
         let at = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn").center();
         uncovered(&h, at, tile);
+        let shown = h.app.viewport.rect.expect("the tile is drawn");
+        assert!(shown.shrink(40.0).contains(at), "the symbol lies inside tile {tile}: {at:?} in {shown:?}");
         h.step(&json!({"click": [at.x, at.y]})).unwrap();
         h.frames(2);
-        assert_eq!(
-            h.app.tree.selected_weld,
-            Some(id),
-            "tile {tile}: the click selects the weld: at {at:?} in {:?}, camera moving {}, symbol now {:?}, axis view {:?}, picked {:?}",
-            h.app.viewport.rect,
-            h.app.cam_anim.is_some(),
-            crate::model_weld_symbols::drawn_rect(id),
-            h.app.viewport.layout.as_ref().map(|layout| (layout.axis_view, layout.navigation)),
-            h.app.session.selection,
-        );
+        assert_eq!(h.app.tree.selected_weld, Some(id), "tile {tile}: the click selects the weld at {at:?}");
 
         h.step(&json!({"drag": [[at.x, at.y], [at.x + 30.0, at.y - 30.0]], "steps": 6})).unwrap();
         h.frames(2);
