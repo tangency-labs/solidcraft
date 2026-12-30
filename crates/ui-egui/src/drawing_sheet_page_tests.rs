@@ -12165,7 +12165,7 @@ fn choosing_iso_again_gives_an_older_iso_drawing_on_ansi_paper_its_centre_lines(
     let mut saved: serde_json::Value = serde_json::from_str(&h.app.session.drawing("test").unwrap().to_json().unwrap()).unwrap();
     saved["format"] = json!("solidcraft-drawing/37");
     saved.as_object_mut().unwrap().remove("format_pending");
-    let older = solidcraft_doc::drawing::Drawing::from_json(&saved.to_string()).unwrap();
+    let older = solidcraft_engine::doc::drawing::Drawing::from_json(&saved.to_string()).unwrap();
     h.app.session.doc_mut().put_drawing(std::sync::Arc::new(older));
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
