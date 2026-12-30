@@ -330,6 +330,82 @@ fn colored_components_override_appearances_and_restore_them() {
     }
 }
 
+#[test]
+fn colored_bodies_distinguishes_bodies_in_one_component_and_restores_appearances() {
+    use solidcraft_doc::component_color::automatic_body_color;
+
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Base", "length": 20, "width": 10, "height": 5, "corner": [0, 0, 0]})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Boss", "length": 8, "width": 8, "height": 6, "corner": [6, 1, 5], "operation": "new_body"}))
+        .unwrap();
+    s.execute("solid.box", &json!({"body_name": "Flange", "length": 4, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new_body"}))
+        .unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Base"], "color": [220, 60, 40]})).unwrap();
+    s.selection.clear();
+    let before = serde_json::to_value(&s.doc).unwrap();
+    let cam = Camera::default();
+    let original = scene(&s, &cam).unwrap();
+    assert!(!s.colored_bodies, "off by default");
+
+    // Turning Body Colors on assigns distinct muted colours per body without editing the design.
+    assert_eq!(s.execute("inspect.colored_bodies", &json!({})).unwrap()["enabled"], true);
+    assert!(s.colored_bodies);
+    assert!(s.execute("inspect.colored_bodies", &json!({"enabled": "yes"})).is_err());
+    assert!(s.colored_bodies, "invalid parameter leaves toggle unchanged");
+
+    let colored = scene(&s, &cam).unwrap();
+    assert_eq!(colored.meshes.len(), 3);
+    for (idx, mesh) in colored.meshes.iter().enumerate() {
+        let [r, g, b] = automatic_body_color(idx);
+        assert_eq!(mesh.color, Rgb(r, g, b));
+        assert!(mesh.face_colors.is_empty());
+        assert!(mesh.finish.is_none());
+    }
+    assert_ne!(colored.meshes[0].color, colored.meshes[1].color);
+    assert_ne!(colored.meshes[1].color, colored.meshes[2].color);
+    assert_ne!(colored.meshes[0].color, colored.meshes[2].color);
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), before, "design stays untouched");
+
+    // Hiding the first body keeps the remaining bodies' colours stable.
+    s.execute("browser.visibility", &json!({"items": ["Base"], "visible": false})).unwrap();
+    let partial = scene(&s, &cam).unwrap();
+    assert_eq!(partial.meshes.len(), 2);
+    assert_eq!(partial.meshes[0].color, colored.meshes[1].color);
+    assert_eq!(partial.meshes[1].color, colored.meshes[2].color);
+    s.execute("browser.visibility", &json!({"items": ["Base"], "visible": true})).unwrap();
+
+    // Per-view inspect state preserves Body Colors.
+    let saved = s.inspect();
+    assert!(saved.colored_bodies);
+    assert_eq!(s.execute("inspect.colored_bodies", &json!({"enabled": false})).unwrap()["enabled"], false);
+    assert!(!s.colored_bodies);
+    s.set_inspect(saved);
+    assert!(s.colored_bodies);
+
+    // Body Colors and Component Colors switch cleanly without leaving both checked.
+    assert_eq!(s.execute("inspect.colored_components", &json!({"enabled": true})).unwrap()["enabled"], true);
+    assert!(s.colored_components.is_some());
+    assert!(!s.colored_bodies);
+    assert_eq!(s.execute("inspect.colored_bodies", &json!({"enabled": true})).unwrap()["enabled"], true);
+    assert!(s.colored_bodies);
+    assert!(s.colored_components.is_none());
+
+    // Surface Types takes precedence when turned on, then returns to Body Colors when turned off.
+    s.execute("inspect.surface_types", &json!({"enabled": true})).unwrap();
+    let surf = scene(&s, &cam).unwrap();
+    assert_eq!(surf.meshes[0].color, Palette::DEFAULT.body);
+    s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap();
+    assert_eq!(scene(&s, &cam).unwrap().meshes[0].color, colored.meshes[0].color);
+
+    // Turning Body Colors off restores original appearances.
+    assert_eq!(s.execute("inspect.colored_bodies", &json!({})).unwrap()["enabled"], false);
+    let restored = scene(&s, &cam).unwrap();
+    for (a, b) in original.meshes.iter().zip(restored.meshes) {
+        assert_eq!(a.color, b.color);
+        assert_eq!(a.face_colors, b.face_colors);
+    }
+}
+
 /// Surface Types colours a cylinder's wall in the cylinder colour over the body's own look, keeps
 /// its planar caps in the stock grey, changes nothing in the design, and gives the look back off.
 #[test]

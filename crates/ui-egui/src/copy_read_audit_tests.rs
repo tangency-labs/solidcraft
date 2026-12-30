@@ -22,6 +22,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     // What the viewport shows: the window's own state, which a copy would set for nobody.
     ("inspect.accessibility", "turns a surface analysis on in the view"),
     ("inspect.analysis", "turns the surface analysis on or off in the view"),
+    ("inspect.colored_bodies", "turns body colours on or off in the view"),
     ("inspect.colored_components", "turns component colours on or off in the view"),
     ("inspect.continuity", "shows the continuity analysis in the view"),
     ("inspect.control_net", "shows control nets in the view"),

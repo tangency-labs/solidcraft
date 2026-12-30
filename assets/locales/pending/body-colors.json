@@ -1,0 +1,38 @@
+{
+  "en": {
+    "cmd.inspect_colored_bodies": "Body Colors",
+    "help.inspect.colored_bodies": "Give each body a distinct muted color in the viewport to tell separate bodies apart without changing appearances. Use it to check multi-body parts and Boolean results."
+  },
+  "en-GB": {
+    "cmd.inspect_colored_bodies": "Body Colours",
+    "help.inspect.colored_bodies": "Give each body a distinct muted colour in the viewport to tell separate bodies apart without changing appearances. Use it to check multi-body parts and Boolean results."
+  },
+  "ar": {
+    "cmd.inspect_colored_bodies": "ألوان الأجسام",
+    "help.inspect.colored_bodies": "يمنح كل جسم لونًا هادئًا مميزًا في منفذ العرض لتمييز الأجسام المنفصلة دون تغيير المظهر. استخدمه لفحص الأجزاء متعددة الأجسام ونتائج العمليات البوليانية."
+  },
+  "de": {
+    "cmd.inspect_colored_bodies": "Körperfarben",
+    "help.inspect.colored_bodies": "Weist jedem Körper im Ansichtsfenster eine eigene gedämpfte Farbe zu, um getrennte Körper ohne Änderung des Erscheinungsbilds zu unterscheiden. Nützlich zum Prüfen von Mehrkörperteilen und booleschen Ergebnissen."
+  },
+  "he": {
+    "cmd.inspect_colored_bodies": "צבעי גופים",
+    "help.inspect.colored_bodies": "מעניק לכל גוף צבע מאופק וייחודי בתצוגה כדי להבחין בין גופים נפרדים בלי לשנות את המראה. שימושי לבדיקת חלקים מרובי-גופים ותוצאות של פעולות בוליאניות."
+  },
+  "ja": {
+    "cmd.inspect_colored_bodies": "ボディの色分け",
+    "help.inspect.colored_bodies": "外観を変更せずにビューポート内の各ボディへ落ち着いた異なる色を割り当て、別々のボディを見分けやすくします。マルチボディ部品やブーリアン結果の確認に使います。"
+  },
+  "ko": {
+    "cmd.inspect_colored_bodies": "바디 색상",
+    "help.inspect.colored_bodies": "외관을 변경하지 않고 뷰포트의 각 바디에 차분하고 서로 다른 색상을 자동으로 적용하여 분리된 바디를 구분합니다. 멀티 바디 부품과 불리언 결과를 확인할 때 사용합니다."
+  },
+  "vi": {
+    "cmd.inspect_colored_bodies": "Màu khối",
+    "help.inspect.colored_bodies": "Gán cho mỗi khối một màu dịu riêng trong khung nhìn để phân biệt các khối tách rời mà không làm đổi vẻ ngoài. Dùng để kiểm tra chi tiết nhiều khối và kết quả phép hợp cắt."
+  },
+  "zh": {
+    "cmd.inspect_colored_bodies": "实体颜色",
+    "help.inspect.colored_bodies": "在不改变外观的情况下为视口中的每个实体自动分配柔和且不同的颜色，便于区分独立实体。用于检查多实体零件和布尔运算结果。"
+  }
+}

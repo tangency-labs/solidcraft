@@ -4333,8 +4333,13 @@ impl SolveApp {
             }
             return;
         }
-        if id == "inspect.colored_components" || id == "inspect.surface_types" {
-            drop(self.run(id, serde_json::json!({})));
+        if id == "inspect.colored_components" || id == "inspect.colored_bodies" || id == "inspect.surface_types" {
+            if let Err(error) = self.run(id, serde_json::json!({})) {
+                self.set_status(error, true);
+                self.restore_command_tab();
+            } else {
+                self.command_tab_before_start = None;
+            }
             return;
         }
         if id == "material.properties.validate" {

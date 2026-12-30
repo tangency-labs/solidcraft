@@ -943,10 +943,10 @@ fn cancelling_theme_preview_restores_viewport_palette_keys() {
     assert_ne!(keys(&h.app), first);
 }
 
-/// The on/off state a screen reader hears for the widget labelled `label`.
-fn announced_state(h: &crate::scenario::Harness, label: &str) -> Option<egui::accesskit::Toggled> {
+/// The on/off state a screen reader hears for the widget labelled `label` inside `handle`.
+fn announced_state_in(h: &crate::scenario::Harness, handle: &str, label: &str) -> Option<egui::accesskit::Toggled> {
     let tree = h.output.accesskit_update.as_ref().unwrap();
-    let row = crate::scenario::rect_of("dropdown:inspect.colored_components").unwrap();
+    let row = crate::scenario::rect_of(handle).unwrap();
     tree.nodes
         .iter()
         .find(|(_, node)| {
@@ -956,6 +956,11 @@ fn announced_state(h: &crate::scenario::Harness, label: &str) -> Option<egui::ac
                     .is_some_and(|bounds| row.contains(egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)))
         })
         .and_then(|(_, node)| node.toggled())
+}
+
+/// The on/off state a screen reader hears for the widget labelled `label`.
+fn announced_state(h: &crate::scenario::Harness, label: &str) -> Option<egui::accesskit::Toggled> {
+    announced_state_in(h, "dropdown:inspect.colored_components", label)
 }
 
 #[test]
@@ -989,6 +994,109 @@ fn inspect_menu_toggles_component_colors_without_a_dialog_and_refreshes_scene() 
     assert!(h.app.session.colored_components.is_none());
     let info = command.info(&h.app.session);
     assert_eq!((info.label, info.icon), ("Component Colors", "colored_components"));
+}
+
+#[test]
+fn inspect_menu_toggles_body_colors_without_a_dialog_and_distinguishes_bodies() {
+    use solidcraft_engine::doc::component_color::automatic_body_color;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "en".into();
+    h.app.run("solid.box", json!({"body_name": "First", "length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.app
+        .run("solid.box", json!({"body_name": "Second", "length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "operation": "new_body"}))
+        .unwrap();
+    h.frames(3);
+
+    let command = solidcraft_engine_app::find_command("inspect.colored_bodies").unwrap();
+    let info = command.info(&h.app.session);
+    assert_eq!((info.label, info.icon), ("Body Colors", "colored_components"));
+
+    h.step(&json!({"click": {"handle": "tab:INSPECT"}})).unwrap();
+    h.frames(2);
+    let original_key = super::scene_key(&h.app);
+    h.step(&json!({"click": {"handle": "panel:INSPECT:CHECK"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget("Body Colors").is_some());
+    assert!(!crate::toolbar::persistent_pressed(&h.app, "inspect.colored_bodies"));
+    assert_eq!(announced_state_in(&h, "dropdown:inspect.colored_bodies", "Body Colors"), Some(egui::accesskit::Toggled::False));
+
+    h.step(&json!({"click": {"handle": "dropdown:inspect.colored_bodies"}})).unwrap();
+    assert!(h.app.session.colored_bodies);
+    assert!(h.app.dialog.is_none());
+    assert_ne!(super::scene_key(&h.app), original_key);
+
+    // The two bodies in the same component resolve to distinct muted body palette colours.
+    let world = h.app.session.world_state().unwrap();
+    let (first_rgba, _) = super::body_face_rgba(&h.app, &world.bodies[0]);
+    let (second_rgba, _) = super::body_face_rgba(&h.app, &world.bodies[1]);
+    let [r0, g0, b0] = automatic_body_color(0);
+    let [r1, g1, b1] = automatic_body_color(1);
+    assert_eq!(first_rgba, [r0, g0, b0, 255]);
+    assert_eq!(second_rgba, [r1, g1, b1, 255]);
+    assert_ne!(first_rgba, second_rgba);
+
+    // Render workspace shows normal appearances even while Body Colors is enabled in Design.
+    h.app.ui.tab = "RENDER".into();
+    let (render_first, _) = super::body_face_rgba(&h.app, &world.bodies[0]);
+    let (render_second, _) = super::body_face_rgba(&h.app, &world.bodies[1]);
+    assert_eq!(render_first, render_second);
+    h.app.ui.tab = "INSPECT".into();
+    h.frames(2);
+
+    h.step(&json!({"click": {"handle": "panel:INSPECT:CHECK"}})).unwrap();
+    h.frames(2);
+    assert!(crate::toolbar::persistent_pressed(&h.app, "inspect.colored_bodies"));
+    assert_eq!(announced_state_in(&h, "dropdown:inspect.colored_bodies", "Body Colors"), Some(egui::accesskit::Toggled::True));
+    h.step(&json!({"click": {"handle": "dropdown:inspect.colored_bodies"}})).unwrap();
+    assert!(!h.app.session.colored_bodies);
+}
+
+#[test]
+fn body_colors_keep_canonical_session_order_and_index_display_only_bodies() {
+    use solidcraft_engine::doc::component_color::automatic_body_color;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"body_name": "First", "length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.app
+        .run("solid.box", json!({"body_name": "Second", "length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "operation": "new_body"}))
+        .unwrap();
+    h.app.run("inspect.colored_bodies", json!({"enabled": true})).unwrap();
+
+    let canonical = h.app.session.world_state().unwrap();
+    let mut bead = canonical.bodies[0].clone();
+    bead.name = "WeldBead1".into();
+    // Simulate progressive open-meshing completing in reversed order plus a display-only weld bead.
+    let reversed_with_bead = std::sync::Arc::new(canonical.with_bodies(vec![canonical.bodies[1].clone(), canonical.bodies[0].clone(), bead.clone()]));
+    let colored = super::Colouring::of(&h.app);
+
+    let mut cache = super::AppearanceCache::default();
+    cache.sync_body_order(Some((&canonical, &reversed_with_bead)), colored);
+    assert_eq!(cache.auto_body_color(&canonical.bodies[0], colored), Some(automatic_body_color(0)));
+    assert_eq!(cache.auto_body_color(&canonical.bodies[1], colored), Some(automatic_body_color(1)));
+    assert_eq!(cache.auto_body_color(&bead, colored), Some(automatic_body_color(2)));
+
+    // Scene building on the reversed shown world emits each body's canonical colour, matching
+    // cached hover/preview appearance rather than reversed display order.
+    let first_rgba = super::body_face_rgba(&h.app, &canonical.bodies[0]).0;
+    let second_rgba = super::body_face_rgba(&h.app, &canonical.bodies[1]).0;
+    let [r0, g0, b0] = automatic_body_color(0);
+    let [r1, g1, b1] = automatic_body_color(1);
+    let [r2, g2, b2] = automatic_body_color(2);
+    assert_eq!(first_rgba, [r0, g0, b0, 255]);
+    assert_eq!(second_rgba, [r1, g1, b1, 255]);
+    for (shown_idx, expected) in [(0, second_rgba), (1, first_rgba), (2, [r2, g2, b2, 255])] {
+        let mut kept = std::collections::HashMap::new();
+        let (scene, _, _) = super::body_scene(&h.app, &reversed_with_bead, |i| i == shown_idx, false, &mut kept);
+        let merged = scene.merged();
+        let (vertices, remainder) = merged.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>();
+        assert!(remainder.is_empty() && !vertices.is_empty());
+        assert!(
+            vertices.iter().all(|v| vertex_color(&merged, v) == expected),
+            "shown body {shown_idx} ({}) should emit canonical colour {expected:?}",
+            reversed_with_bead.bodies[shown_idx].name
+        );
+    }
 }
 
 /// Every shape the last frame painted in `colour`: point squares, glyph outlines, dimension
