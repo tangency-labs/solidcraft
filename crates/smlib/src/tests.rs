@@ -300,6 +300,7 @@ const ANSWERING: &[&str] = &[
     "face_flat_corners",
     "has_trim_pole_at_middle",
     "check_owned",
+    "check_owned_stitched",
     "check_stitched",
     "make_cylinder",
     "make_sphere",
@@ -546,6 +547,7 @@ fn every_entry_point_answers() {
     says("face_flat_corners", a.face_flat_corners(0));
     says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
+    says("check_owned_stitched", a.try_clone().and_then(|c| c.check_owned_stitched(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
     says("make_cone", Brep::make_cone([0.0; 3], 2.0, 1.0, 1.0));

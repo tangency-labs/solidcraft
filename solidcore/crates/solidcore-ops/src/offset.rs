@@ -39,6 +39,7 @@ use solidcore::offset::construction::extract_sheet::{
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::definition::plane_draft;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
+use solidcore::offset::filled_holes::fill_narrow_holes;
 use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
 };
@@ -56,8 +57,9 @@ use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_executive::written_net;
 use solidcore::offset::offset_faces::{
-    may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
-    slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
+    fillet_cut_free, may_rest_on_edges, outward_move,
+    rounds_left_on_edges as rounds_left_on_edges_of, slide_with_fillets, OffsetFacesExecutive,
+    OffsetFacesRefusal,
 };
 use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
 use solidcore::offset::thin_features::shell_brep_with_walls;
@@ -1073,7 +1075,8 @@ fn curved_wall_at_four_face_corner(b: &Brep) -> solidcore::Result<bool> {
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
 /// [`Order`]) moved `distance` along their outward normals (negative: inward): each gets its
 /// surface's offset and the faces around it are extended or trimmed to meet it; the tangent
-/// blends on them follow.
+/// blends on them follow. A hole or pocket among the faces that they fill as they move out (a bore
+/// moved by its radius or more) is gone.
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, no faces, an index past the
@@ -1213,14 +1216,15 @@ pub fn offset_faces_with(
                 },
             };
             // (the general move leaves its B-rep unspecified where it fails: the retries below
-            // start from this copy of the body as it was)
-            let before = b.clone_standing_for_self()?;
+            // start from this copy of the body as it was, its rounds' definitions with it
+            // for the one that fills holes; the others read a copy without them, as they did)
+            let before = b.clone_standing_for_self_keeping_definitions()?;
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
                 let refused =
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
-                *b = before;
+                *b = before.clone_standing_for_self()?;
                 // (not upstream) several complete cylinder walls whose rings reach each other
                 // (two holes grown until they merge): the general move leaves the walls that
                 // cross uncut and is refused; they move by their rings together instead
@@ -1245,7 +1249,34 @@ pub fn offset_faces_with(
                         },
                         None => false,
                     };
-                if !rings && !past_holes {
+                // (not upstream) holes and pockets the moved faces grow into and fill: the body
+                // with them filled moves in its place (`filled_holes`)
+                let filled = if cancelled || rings || past_holes {
+                    None
+                } else {
+                    match fill_narrow_holes(k, &before, &picked, distance) {
+                        Ok(found) => found,
+                        Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                    }
+                };
+                let grown = match filled {
+                    Some((mut filled, left)) => {
+                        let mut again = OffsetFacesExecutive::new();
+                        match again.offset_faces(k, &mut filled, &left, distance) {
+                            Ok(()) => {
+                                *b = filled;
+                                exec = again;
+                                true
+                            }
+                            Err(e) if e.is_cancelled() => {
+                                return Ok(Err(status(e, &in_order(order))))
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                };
+                if !rings && !past_holes && !grown {
                     // (not upstream) an end of a uniform prism is built again from the prism's
                     // section, with no surfaces intersected: walls that meet at a few degrees
                     // cross too poorly for the general move's check
@@ -1552,9 +1583,10 @@ fn transform_face_once(
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
                 Err(_) => {}
             }
-            // (solidcraft#38382) a slot or a notch through the fillet stops that: the flat and
-            // the pieces of fillet beside it then move as one, where nothing is in the way
-            match slid_out_with_fillets(k, b, picked, by, contract, expect, kept) {
+            // (solidcraft#38382, solidcraft#42585) a slot or a notch through the fillet stops
+            // that: the flat and the pieces of fillet beside it then move as one, out or in,
+            // where nothing is in the way
+            match slid_with_fillets(k, b, picked, by, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1591,7 +1623,8 @@ fn transform_face_once(
 /// ([`face_offset_room_of_proved`]): a pocket's floor moved onto or through the underside is no
 /// face offset, and moves as without this, to a through hole (solidcraft#36367). `false`, with `b`
 /// as it came in, where the move does not take the face off its plane, no such fillet is beside
-/// the face, a move in has no such room, or the body made does not meet `expect` under `contract`;
+/// the face, a piece of one stands cut free of it ([`fillet_cut_free`]), a move in has no such
+/// room, or the body made does not meet `expect` under `contract`;
 /// the operation's error only where the check of the body made was cancelled or ran out of fuel.
 ///
 /// # Errors
@@ -1616,7 +1649,14 @@ fn moved_with_fillets(
         |b| {
             let mut exec = OffsetFacesExecutive::inside_corners();
             let tol = b.tolerance();
-            if exec.collect(k, b, &[picked], tol)?.is_empty() {
+            let found = exec.collect(k, b, &[picked], tol)?;
+            if found.is_empty() {
+                return Ok(Ok(false));
+            }
+            // (tangency-labs/solidcraft#43159 review) a piece of such a fillet that slots cut free
+            // of the flat is none of those found: the move would leave it where it was
+            let taken: Vec<FaceId> = found.iter().filter_map(|x| x.blend).collect();
+            if fillet_cut_free(k, b, picked, &taken)? {
                 return Ok(Ok(false));
             }
             if out < 0.0 {
@@ -1641,14 +1681,14 @@ fn moved_with_fillets(
     )
 }
 
-/// Moves the flat face `picked` of `b` out by `by` as one with the pieces of fillet in its inside
-/// corners ([`slide_out_with_fillets`]). `false`, with `b` as it came in, where that move does not
-/// apply or the body made does not meet `expect` under `contract`; the operation's error only
+/// Moves the flat face `picked` of `b` by `by`, out or in, as one with the pieces of fillet in its
+/// inside corners ([`slide_with_fillets`]). `false`, with `b` as it came in, where that move does
+/// not apply or the body made does not meet `expect` under `contract`; the operation's error only
 /// where the check of the body made was cancelled or ran out of fuel.
 ///
 /// # Errors
 /// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
-fn slid_out_with_fillets(
+fn slid_with_fillets(
     k: &mut Kernel,
     b: &mut Brep,
     picked: FaceId,
@@ -1659,7 +1699,7 @@ fn slid_out_with_fillets(
 ) -> solidcore::Result<Result<bool>> {
     b.with_rollback(
         |b| {
-            if !slide_out_with_fillets(k, b, picked, by)? {
+            if !slide_with_fillets(k, b, picked, by)? {
                 return Ok(Ok(false));
             }
             let moved = std::mem::take(b);

@@ -167,11 +167,13 @@ pub(crate) fn extract_with(app: &mut SolveApp, component: u64, keep: bool) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        let mut params = json!({"component": component, "path": path});
+        let mut params = json!({"component": component, "path": &path});
         for (option, on) in insert_design_options(keep, false) {
             params[option] = json!(on);
         }
-        if let Ok(result) = app.run("component.extract", params) {
+        // Picked in the file dialog: its server is the user's choice.
+        let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path).into_iter().collect();
+        if let Ok(result) = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.extract", params)) {
             report(app, &result, "ui.extract_done");
             let copies: Vec<(u64, String)> = result["copies"]
                 .as_array()
@@ -204,7 +206,9 @@ pub(crate) fn save_part(app: &mut SolveApp, component: u64) {
         if std::path::Path::new(&path).extension().is_none() {
             path = format!("{path}.{ext}");
         }
-        if let Ok(result) = app.run("component.save_part", json!({"component": component, "path": path})) {
+        let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path).into_iter().collect();
+        let params = json!({"component": component, "path": path});
+        if let Ok(result) = solidcraft_engine::io::vfs::allowing_hosts(&hosts, || app.run("component.save_part", params)) {
             report(app, &result, "ui.save_part_file_done");
         }
     });
@@ -1916,6 +1920,41 @@ mod tests {
         assert!(app.docs.link_scope.is_none());
         assert!((volume(&app) - 6250.0).abs() < 1e-6, "{}", volume(&app));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The same for a design such a model recovers behind the one in front ("follow tabs" off, over
+    /// unsaved work): shown later, it reads its links within the model's folders.
+    #[cfg(unix)]
+    #[test]
+    fn links_of_a_design_recovered_behind_stay_within_the_models_folders() {
+        for app_only in [true, false] {
+            let (root, case, scope) = design_whose_link_moved_outside(&format!("behind-{app_only}"));
+            let recovery = root.join("a").join("recovery");
+            let mut lost = solidcraft_engine_app::session();
+            solidcraft_engine::io::vfs::scoped(Some(scope.clone()), || lost.execute("doc.open", &json!({"path": case}))).unwrap();
+            lost.execute("parameters.change", &json!({"name": "changed", "expression": "1", "unit": ""})).unwrap();
+            let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+            assert!(saver.save(&lost).unwrap());
+            drop(saver);
+            let id = solidcraft_engine::recovery::orphans(&recovery).pop().unwrap().id;
+            let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+            app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+            app.preferences.agent_follow_opened_tabs = false;
+            app.agent_chat.following_document = true;
+            app.docs.app_only_caller = app_only;
+            let recover = json!({"dir": recovery, "id": id});
+            let reply = solidcraft_engine::io::vfs::scoped(Some(scope), || crate::documents::run_beside(&mut app, "doc.recover", recover));
+            app.agent_chat.following_document = false;
+            app.docs.app_only_caller = false;
+            assert!(reply.as_ref().is_ok_and(|r| r["kept_open"].is_object()), "{reply:?}");
+            assert_eq!((app.docs.count(), app.docs.active), (2, 0), "it opened behind");
+            crate::documents::switch(&mut app, 1);
+            settle(&mut app);
+            assert_eq!(app.docs.link_scope.is_some(), app_only, "only such a model's folders stay with it");
+            let read = if app_only { 6000.0 } else { 6250.0 };
+            assert!((volume(&app) - read).abs() < 1e-6, "app only: {app_only}: {}", volume(&app));
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// A link a plugin inserted is read by itself later within the folders that plugin could read:

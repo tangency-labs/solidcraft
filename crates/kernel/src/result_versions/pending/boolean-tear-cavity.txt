@@ -1,1 +1,0 @@
-boolean: cutting a ball enclosed beside a sheet metal tear leaves a cavity instead of adding a second solid (#42329)
