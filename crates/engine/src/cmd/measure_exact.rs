@@ -234,6 +234,15 @@ pub(crate) struct Perimeter {
     pub(crate) total: f64,
     /// The outer loop's length and the summed length of the hole loops, on a flat face with holes.
     pub(crate) outer_inner: Option<(f64, f64)>,
+    pub(crate) edges: Vec<BorderEdge>,
+}
+
+/// An edge a perimeter counts: which one, whether it is one of the outer loop's (only a flat face
+/// with holes tells the two apart), and its points, which are all a mesh body's edge has.
+pub(crate) struct BorderEdge {
+    pub(crate) edge: usize,
+    pub(crate) outer: Option<bool>,
+    pub(crate) points: Vec<Vec3>,
 }
 
 /// The perimeter of the patch of faces `patch`: the length of its drawn border edges, each as
@@ -241,23 +250,19 @@ pub(crate) struct Perimeter {
 /// a whole sphere. Only a flat face tells an outer loop from its holes: the two rims of a
 /// cylinder's side are neither.
 pub(crate) fn patch_perimeter(mesh: &Mesh, patch: &[usize], flat: bool, edge_len: impl Fn(usize) -> f64) -> Option<Perimeter> {
+    let edges: Vec<usize> = border_edges(mesh, patch).into_iter().filter(|&edge| mesh.edge_visible(edge)).collect();
+    let outer = flat.then(|| outer_loop(mesh, &edges)).flatten().unwrap_or_default();
     let (mut total, mut of_outer) = (0.0, None);
-    for (edge, outer) in border(mesh, patch, flat) {
-        let length = edge_len(edge);
+    let mut border = Vec::with_capacity(edges.len());
+    for (i, edge) in edges.into_iter().enumerate() {
+        let (length, outer) = (edge_len(edge), outer.get(i).copied());
         total += length;
         if let Some(outer) = outer {
             *of_outer.get_or_insert(0.0) += if outer { length } else { 0.0 };
         }
+        border.push(BorderEdge { edge, outer, points: mesh.edges.get(edge).cloned().unwrap_or_default() });
     }
-    (total > 0.0).then(|| Perimeter { total, outer_inner: of_outer.map(|outer| (outer, total - outer)) })
-}
-
-/// The drawn border edges of the patch of faces `patch`, each with whether it is one of the outer
-/// loop's: only a `flat` face with holes tells the two apart.
-pub(crate) fn border(mesh: &Mesh, patch: &[usize], flat: bool) -> Vec<(usize, Option<bool>)> {
-    let edges: Vec<usize> = border_edges(mesh, patch).into_iter().filter(|&edge| mesh.edge_visible(edge)).collect();
-    let outer = flat.then(|| outer_loop(mesh, &edges)).flatten().unwrap_or_default();
-    edges.into_iter().enumerate().map(|(i, edge)| (edge, outer.get(i).copied())).collect()
+    (total > 0.0).then(|| Perimeter { total, outer_inner: of_outer.map(|outer| (outer, total - outer)), edges: border })
 }
 
 /// Which of a flat face's border `edges` are its outer loop, when they form several loops.

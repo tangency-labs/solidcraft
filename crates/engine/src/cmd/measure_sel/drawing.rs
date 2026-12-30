@@ -74,9 +74,9 @@ impl Session {
 }
 
 fn of_one(s: &Session, st: &ModelState, sel: &Sel, reading: Reading) -> Option<MeasureDrawing> {
-    // Only a slot has to be measured to be found.
-    let slot = matches!(reading, Reading::SlotWidth | Reading::SlotCentres | Reading::SlotLength);
-    let item = describe_as(s, st, sel, slot)?;
+    // Only a slot and the edges of a perimeter have to be measured to be found.
+    let measured = !matches!(reading, Reading::Diameter | Reading::Radius | Reading::Length | Reading::Angle | Reading::Area);
+    let item = describe_as(s, st, sel, measured)?;
     match reading {
         Reading::Diameter | Reading::Radius => {
             let [from, to] = across(st, sel, &item)?;
@@ -172,14 +172,15 @@ fn length(st: &ModelState, item: &Item) -> Option<MeasureDrawing> {
         };
         return Some(MeasureDrawing::Beside { from: a, to: b, out });
     }
-    match (&item.exact, &item.geo) {
-        (Some(Exact::Edges { body, edges }), _) => lit_edges(st.body(body)?, edges),
-        // A sketch curve's own points, all of them on it.
-        (_, Geo::Points(points)) if points.len() > 1 => {
-            Some(MeasureDrawing::Edges { at: *points.get(points.len() / 2)?, lines: vec![points.clone()] })
-        }
-        _ => None,
+    if let Some(Exact::Edges { body, edges }) = &item.exact
+        && let Some(lit) = lit_edges(st.body(body)?, edges)
+    {
+        return Some(lit);
     }
+    // A sketch curve's own points, all of them on it, or a mesh body's edge.
+    let Geo::Points(points) = &item.geo else { return None };
+    let at = *points.get(points.len() / 2).filter(|_| points.len() > 1)?;
+    Some(MeasureDrawing::Edges { at, lines: vec![points.clone()] })
 }
 
 /// The circumference of a round wall: its rim nearest the pick, or the circle through the pick on
@@ -209,52 +210,42 @@ fn off_edge(body: &solidcraft_kernel::Body, edge: usize, a: Vec3, b: Vec3) -> Op
     reading_marks::off_edge(a, b, &normals)
 }
 
-/// Edges of a body lit along their exact curves, the value at the middle of the longest.
+/// Edges of a body lit along their exact curves, the value at the middle of the longest. `None`
+/// when one has none, such as a mesh body's.
 fn lit_edges(body: &ModelBody, edges: &[usize]) -> Option<MeasureDrawing> {
-    let mesh = body.mesh();
-    let mut lines = Vec::new();
-    let mut longest: Option<(f64, Vec3)> = None;
-    for &edge in edges {
-        let exact = body.body.edge_exact(edge).and_then(|edge| {
-            let curve = edge.parameters();
-            let (length, middle) = solidcraft_kernel::curves::length_and_midpoint(curve, Some(edge.interval))?;
-            let [t0, t1] = edge.interval;
-            let steps = if matches!(edge.curve, Curve::Line { .. }) { 1 } else { CURVE_STEPS };
-            let at = |i: u32| solidcraft_kernel::curves::curve_point(curve, t0 + (t1 - t0) * f64::from(i) / f64::from(steps));
-            Some((length, Vec3::from(middle), (0..=steps).map(at).collect::<Option<Vec<_>>>()?))
-        });
-        // An edge without an exact curve, such as a mesh body's, is its points.
-        let (length, middle, points) = match exact {
-            Some(found) => found,
-            None => {
-                let points = mesh.edges.get(edge)?.clone();
-                (polyline_len(&points), *points.get(points.len() / 2)?, points)
-            }
-        };
-        if longest.is_none_or(|(most, _)| length > most) {
-            longest = Some((length, middle));
-        }
-        lines.push(points);
-    }
-    Some(MeasureDrawing::Edges { at: longest?.1, lines })
+    lit(edges.iter().map(|&edge| lit_edge(body, edge)).collect::<Option<_>>()?)
+}
+
+/// The length, the middle and the points of an edge's exact curve.
+fn lit_edge(body: &ModelBody, edge: usize) -> Option<(f64, Vec3, Vec<Vec3>)> {
+    let edge = body.body.edge_exact(edge)?;
+    let curve = edge.parameters();
+    let (length, middle) = solidcraft_kernel::curves::length_and_midpoint(curve, Some(edge.interval))?;
+    let [t0, t1] = edge.interval;
+    let steps = if matches!(edge.curve, Curve::Line { .. }) { 1 } else { CURVE_STEPS };
+    let at = |i: u32| solidcraft_kernel::curves::curve_point(curve, t0 + (t1 - t0) * f64::from(i) / f64::from(steps));
+    Some((length, Vec3::from(middle), (0..=steps).map(at).collect::<Option<_>>()?))
+}
+
+fn lit(edges: Vec<(f64, Vec3, Vec<Vec3>)>) -> Option<MeasureDrawing> {
+    let at = edges.iter().max_by(|a, b| a.0.total_cmp(&b.0))?.1;
+    Some(MeasureDrawing::Edges { lines: edges.into_iter().map(|(.., points)| points).collect(), at })
 }
 
 /// How many pieces a curved edge is painted in.
 const CURVE_STEPS: u32 = 64;
 
+/// The edges the measured perimeter counts.
 fn perimeter(st: &ModelState, item: &Item, reading: Reading) -> Option<MeasureDrawing> {
-    let Some(Exact::Faces { body, faces }) = &item.exact else { return None };
-    let b = st.body(body)?;
-    let mesh = b.mesh();
-    let flat = matches!(item.shape, Shape::Plane { .. });
-    let border = super::super::measure_exact::border(&mesh, faces, flat);
-    let side = |outer: bool| border.iter().filter(|(_, is_outer)| *is_outer == Some(outer)).map(|(edge, _)| *edge).collect::<Vec<_>>();
-    let edges = match reading {
-        Reading::OuterPerimeter => side(true),
-        Reading::InnerPerimeter => side(false),
-        _ => border.iter().map(|(edge, _)| *edge).collect(),
-    };
-    lit_edges(b, &edges)
+    let Some(Exact::Faces { body, .. }) = &item.exact else { return None };
+    let body = st.body(body)?;
+    let counted = item.border.iter().filter(|edge| match reading {
+        Reading::OuterPerimeter => edge.outer == Some(true),
+        Reading::InnerPerimeter => edge.outer == Some(false),
+        _ => true,
+    });
+    let on_mesh = |points: &[Vec3]| Some((polyline_len(points), *points.get(points.len() / 2)?, points.to_vec()));
+    lit(counted.map(|edge| lit_edge(body, edge.edge).or_else(|| on_mesh(&edge.points))).collect::<Option<_>>()?)
 }
 
 fn area(st: &ModelState, sel: &Sel, item: Item) -> Option<MeasureDrawing> {
@@ -270,11 +261,18 @@ fn area(st: &ModelState, sel: &Sel, item: Item) -> Option<MeasureDrawing> {
     }
 }
 
-/// A flat region lit up as the sheet that fills it.
+/// A flat region lit up, filled between its curves.
 fn flat_region(plane: &Plane, region: &Region2) -> Option<MeasureDrawing> {
-    let sheet = ModelBody::new(String::new(), solidcraft_kernel::patch_region(plane, region).ok()?, 0);
-    Some(MeasureDrawing::Face { fill: face_tris(&sheet.mesh(), 0), at: sheet.body.point_inside_face(0).ok()? })
+    let at = solidcraft_kernel::patch_region(plane, region).ok()?.point_inside_face(0).ok()?;
+    let loops: Vec<Vec<[f64; 2]>> = region.loops().map(|l| l.polyline(FILL_SAG).into_iter().map(Into::into).collect()).collect();
+    let (points, fill) = solidcraft_kernel::tessellate::triangulate_planar(&loops).ok()?;
+    let corner = |i: u32| points.get(i as usize).map(|p| plane.to_world((*p).into()));
+    let fill = fill.into_iter().map(|[a, b, c]| Some([corner(a)?, corner(b)?, corner(c)?])).collect::<Option<_>>()?;
+    Some(MeasureDrawing::Face { fill, at })
 }
+
+/// How far (mm) the painted fill of a region may be from its curves.
+const FILL_SAG: f64 = 0.01;
 
 /// The arc of the angle between two items.
 fn between(st: &ModelState, sels: [&Sel; 2], items: [&Item; 2]) -> Option<MeasureDrawing> {

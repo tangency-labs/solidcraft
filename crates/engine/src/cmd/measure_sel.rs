@@ -11,6 +11,7 @@ use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
+use super::measure_exact::BorderEdge;
 use super::measure_shape::{Shape, Slot, add_round, centre};
 use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
@@ -83,6 +84,8 @@ struct Item {
     exact: Option<Exact>,
     /// Which of its own figures were read off the display mesh.
     on_mesh: OnMesh,
+    /// The edges its perimeter counts, when it was measured.
+    border: Vec<BorderEdge>,
 }
 
 /// Which figures of a measurement were read off the display mesh of a solid or surface body, not
@@ -304,7 +307,16 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> O
             let exact = cad_geom::frame::ellipse_axes(center.into(), major.into(), (*normal).into()).map(|(x_axis, y_axis, major)| {
                 Exact::Ellipse(Curve::Ellipse { frame: Frame { origin: center.into(), x_axis, y_axis }, radii: [major, r] })
             });
-            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact, on_mesh: OnMesh::default() });
+            return Some(Item {
+                geo: Geo::Points(pts),
+                dir: None,
+                json,
+                shape: Shape::Other,
+                slot: None,
+                exact,
+                on_mesh: OnMesh::default(),
+                border: Vec::new(),
+            });
         }
         // The length of the curve itself, not of the polyline drawn for it (#30971).
         CurveKind::Spline { .. } | CurveKind::Conic { .. } if measure => {
@@ -313,7 +325,16 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> O
             let json = json!({"type": "sketch_curve", "id": id, "length_mm": length});
             // Its distance to other items is found on its exact pieces, not on that polyline.
             let exact = super::sketch::exact_curve_path(sk, index, &ss.plane).map(Exact::Path);
-            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact, on_mesh: OnMesh::default() });
+            return Some(Item {
+                geo: Geo::Points(pts),
+                dir: None,
+                json,
+                shape: Shape::Other,
+                slot: None,
+                exact,
+                on_mesh: OnMesh::default(),
+                border: Vec::new(),
+            });
         }
         _ => return None,
     };
@@ -330,7 +351,7 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> O
             (None, arc_exact)
         }
     };
-    Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None, exact, on_mesh: OnMesh::default() })
+    Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None, exact, on_mesh: OnMesh::default(), border: Vec::new() })
 }
 
 /// 3D curve `w` itself, as its exact spans where it has them: a control point spline's B-spline,
@@ -370,7 +391,7 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
         add_round(&mut json, &shape);
         let pts = arc_points(arc.center, axis, arc.start, angle);
         let exact = Some(Exact::Arc { center: arc.center, axis: axis.vec(), start: x, radius: arc.radius, angle });
-        return Some(Item { geo: Geo::Points(pts), dir: None, json, shape, slot: None, exact, on_mesh: OnMesh::default() });
+        return Some(Item { geo: Geo::Points(pts), dir: None, json, shape, slot: None, exact, on_mesh: OnMesh::default(), border: Vec::new() });
     }
     match w.pts.as_slice() {
         [] | [_] => None,
@@ -390,6 +411,7 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
                 slot: None,
                 exact,
                 on_mesh: OnMesh::default(),
+                border: Vec::new(),
             })
         }
         pts => {
@@ -399,7 +421,16 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
             let length = spans.as_ref().and_then(|spans| spans.iter().map(PathSeg::length).sum::<Option<f64>>()).filter(|l| *l > 0.0);
             json["length_mm"] = json!(length.unwrap_or_else(|| polyline_len(pts)));
             let exact = spans.map(Exact::Path);
-            Some(Item { geo: Geo::Points(pts.to_vec()), dir: None, json, shape: Shape::Other, slot: None, exact, on_mesh: OnMesh::default() })
+            Some(Item {
+                geo: Geo::Points(pts.to_vec()),
+                dir: None,
+                json,
+                shape: Shape::Other,
+                slot: None,
+                exact,
+                on_mesh: OnMesh::default(),
+                border: Vec::new(),
+            })
         }
     }
 }
@@ -453,7 +484,7 @@ fn profile(ss: &solidcraft_doc::SolvedSketch, index: usize) -> Option<Item> {
     let planar = Some(*normal);
     let geo = Geo::Points(densify(&outline));
     let shape = if matches!(shape, Shape::Other) { Shape::Plane { point: ss.plane.origin, normal } } else { shape };
-    Some(Item { geo, dir: planar, json, shape, slot, exact: None, on_mesh: OnMesh::default() })
+    Some(Item { geo, dir: planar, json, shape, slot, exact: None, on_mesh: OnMesh::default(), border: Vec::new() })
 }
 
 /// A slot this cylindrical face is one end of, from the body's other faces.
@@ -505,6 +536,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 slot: None,
                 exact: None,
                 on_mesh: OnMesh::default(),
+                border: Vec::new(),
             })
         }
         Sel::Axis { name, feature } => {
@@ -518,6 +550,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 slot: None,
                 exact: Some(Exact::Axis { origin, dir }),
                 on_mesh: OnMesh::default(),
+                border: Vec::new(),
             })
         }
         Sel::ConstructionPoint { name, feature } => {
@@ -530,6 +563,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 slot: None,
                 exact: Some(Exact::Point(p)),
                 on_mesh: OnMesh::default(),
+                border: Vec::new(),
             })
         }
         Sel::Vertex { point, .. } => Some(Item {
@@ -540,6 +574,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             slot: None,
             exact: Some(Exact::Point(*point)),
             on_mesh: OnMesh::default(),
+            border: Vec::new(),
         }),
         Sel::PointCloudPoint { cloud, index, point } => Some(Item {
             geo: Geo::Points(vec![*point]),
@@ -549,6 +584,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             slot: None,
             exact: Some(Exact::Point(*point)),
             on_mesh: OnMesh::default(),
+            border: Vec::new(),
         }),
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
@@ -566,7 +602,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 let fitted = !exact && !b.body.is_mesh();
                 let on_mesh = OnMesh { angle: fitted, round: fitted, length: fitted, ..OnMesh::default() };
                 let exact = Some(Exact::Edges { body: body.clone(), edges: rim.clone() });
-                return Some(Item { geo: Geo::Points(points), dir: None, json, shape, slot: None, exact, on_mesh });
+                return Some(Item { geo: Geo::Points(points), dir: None, json, shape, slot: None, exact, on_mesh, border: Vec::new() });
             }
             let (a, z) = (*pts.first()?, *pts.last()?);
             let straight = (z - a).normalized().filter(|d| pts.iter().all(|p| (*p - a).cross(*d).len() < 1e-6 * (1.0 + a.dist(z))));
@@ -586,7 +622,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             let fitted = solid && straight.is_none() && !exact;
             let on_mesh = OnMesh { angle: fitted, round: fitted, length: solid && drawn, ..OnMesh::default() };
             let exact = Some(Exact::Edges { body: body.clone(), edges: vec![index] });
-            Some(Item { geo: Geo::Points(densify(pts)), dir: straight, json, shape, slot: None, exact, on_mesh })
+            Some(Item { geo: Geo::Points(densify(pts)), dir: straight, json, shape, slot: None, exact, on_mesh, border: Vec::new() })
         }
         Sel::Face { body, index, .. } => {
             let b = st.body(body)?;
@@ -611,12 +647,14 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             // The exact length of a spline edge is worked out step by step along it: only for a Measure
             // that shows it. A drag in Assemble mode reads every face here for its points (#35177).
             let perimeter = measure.then(|| super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len)).flatten();
+            let mut border = Vec::new();
             if let Some(perimeter) = perimeter {
                 json["perimeter_mm"] = json!(perimeter.total);
                 if let Some((outer, inner)) = perimeter.outer_inner {
                     json["outer_perimeter_mm"] = json!(outer);
                     json["inner_perimeter_mm"] = json!(inner);
                 }
+                border = perimeter.edges;
             }
             let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
             let surface = face_surface_of(b, *index);
@@ -642,7 +680,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             // A round face's radius is its surface's; the angle it covers is that of its mesh.
             let marks = OnMesh { angle: solid && !flat, area: solid && exact_area.is_none(), ..OnMesh::default() };
             let exact = Some(Exact::Faces { body: body.clone(), faces: patch.clone() });
-            Some(Item { geo: Geo::Tris(tris), dir: planar.map(Vec3::from), json, shape, slot, exact, on_mesh: marks })
+            Some(Item { geo: Geo::Tris(tris), dir: planar.map(Vec3::from), json, shape, slot, exact, on_mesh: marks, border })
         }
         Sel::Body { name } => {
             let body = st.body(name)?;
@@ -669,6 +707,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 slot: None,
                 exact,
                 on_mesh: OnMesh { volume: drawn, ..OnMesh::default() },
+                border: Vec::new(),
             })
         }
         Sel::SketchCurve { id, sketch } => {
@@ -695,6 +734,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 slot: None,
                 exact: None,
                 on_mesh: OnMesh::default(),
+                border: Vec::new(),
             })
         }
         Sel::Profile { sketch, index } => profile(st.sketch(*sketch)?, *index),
@@ -1349,7 +1389,8 @@ fn is_flat(sel: &Sel) -> bool {
 fn angle_between(a: &Item, b: &Item, sels: [&Sel; 2]) -> Option<f64> {
     let (da, db) = (a.dir?, b.dir?);
     let both_faces = matches!(sels, [Sel::Face { .. }, Sel::Face { .. }]);
-    let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
+    let between = cad_geom::affine::direction_cosine(da.into(), db.into())?;
+    let cos = if both_faces { between } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| between.abs()) };
     let to_normal = cos.clamp(-1.0, 1.0).det_acos().to_degrees();
     // A line and a plane meet at the angle between the line and the plane, which is what is left of
     // a right angle after the angle to the normal.
