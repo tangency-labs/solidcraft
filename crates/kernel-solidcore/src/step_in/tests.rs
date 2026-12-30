@@ -7118,6 +7118,68 @@ fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
     assert!(m.notes.iter().all(|n| !n.contains("imported as surfaces") && !n.contains("faces left out")), "{:?}", m.notes);
 }
 
+/// The entities of a box `size` as some writers put it: each face with points, vertices, lines and
+/// edges of its own, so no two faces share an edge in the file. The solid is #101, 'Box'.
+fn box_of_faces_written_apart(size: [f64; 3]) -> String {
+    let corner = |i: usize| {
+        let at = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]][i];
+        [at[0] * size[0], at[1] * size[1], at[2] * size[2]]
+    };
+    let triple = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
+    let unit = |a: [f64; 3], b: [f64; 3]| {
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let long = d[0].abs() + d[1].abs() + d[2].abs();
+        [d[0] / long, d[1] / long, d[2] / long]
+    };
+    let quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+    let mut t = String::new();
+    for (f, quad) in quads.iter().enumerate() {
+        let id = 1000 + 100 * f;
+        for k in 0..4 {
+            let (a, b) = (corner(quad[k]), corner(quad[(k + 1) % 4]));
+            let (n, e) = (id + 10 * k, id + 50 + k);
+            t += &format!("#{n}=CARTESIAN_POINT('',{});\n#{}=VERTEX_POINT('',#{n});\n", triple(a), n + 1);
+            t += &format!(
+                "#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n#{}=LINE('',#{n},#{});\n",
+                n + 2,
+                triple(unit(a, b)),
+                n + 3,
+                n + 2,
+                n + 4,
+                n + 3
+            );
+            t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", n + 5, n + 1, id + 10 * ((k + 1) % 4) + 1, n + 4);
+            t += &format!("#{e}=ORIENTED_EDGE('',*,*,#{},.T.);\n", n + 5);
+        }
+        let (x, y) = (unit(corner(quad[0]), corner(quad[1])), unit(corner(quad[1]), corner(quad[2])));
+        let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+        t += &format!("#{}=DIRECTION('',{});\n#{}=AXIS2_PLACEMENT_3D('',#{id},#{},#{});\n", id + 60, triple(z), id + 61, id + 60, id + 2);
+        t += &format!("#{}=PLANE('',#{});\n#{}=EDGE_LOOP('',(#{},#{},#{},#{}));\n", id + 62, id + 61, id + 63, id + 50, id + 51, id + 52, id + 53);
+        t += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id + 64, id + 63, id + 65, id + 64, id + 62);
+    }
+    t + "#100=CLOSED_SHELL('',(#1065,#1165,#1265,#1365,#1465,#1565));\n#101=MANIFOLD_SOLID_BREP('Box',#100);\n"
+}
+
+/// #17730: a closed solid whose file writes each face with edges of its own comes in whole once its
+/// faces are sewn. It was reported as surfaces, left out of the count of solids and not checked.
+#[test]
+fn a_solid_whose_faces_share_no_edges_is_reported_as_the_solid_it_is() {
+    let mut t = String::from(HEAD) + &box_of_faces_written_apart([4.0, 3.0, 2.0]);
+    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Box',(#101),#10);\n";
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && !body.body.is_surface() && body.refused.is_none(), "{:?} {:?}", body.refused, imp.warnings);
+    assert_eq!((body.file_faces, body.body.face_count()), (6, 6));
+    assert!(rel(measure(&body.body).unwrap().volume, 24.0) < 1e-9);
+    assert_eq!((imp.report.parts, imp.report.solids), (1, 1), "{:?}", imp.warnings);
+    let kinds: Vec<IssueKind> = imp.report.issues.iter().map(|i| i.kind).collect();
+    assert_eq!(kinds, [IssueKind::Repaired], "{:?}", imp.warnings);
+    assert!(imp.warnings[0].contains("6 faces sewn into a closed solid"), "{:?}", imp.warnings);
+}
+
 /// A solid whose shell the file leaves open (a unit cube written without its top face, as a
 /// MANIFOLD_SOLID_BREP of a CLOSED_SHELL) was refused as a whole when sewing its faces did not
 /// close it. It is now read as one sheet with all five of its faces, which share the edges they

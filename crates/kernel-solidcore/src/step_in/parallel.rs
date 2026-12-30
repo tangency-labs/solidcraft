@@ -1020,10 +1020,20 @@ fn surface_part(ex: &Exchange, item: u64, units: Units, refused: Failure) -> std
         // (Not where it has perforated faces: sewing so many faces takes minutes.)
         if open_shell
             && perforated.is_empty()
-            && let Ok((part, None)) = stitched_part(&pieces, faces.len(), &refused.msg)
+            && let Ok((mut part, None)) = stitched_part(&pieces, faces.len(), &refused.msg)
             && part.closed
         {
-            notes.extend(not_sewn(&pieces, &part));
+            let apart: Vec<Note> = not_sewn(&pieces, &part).collect();
+            // All its faces, sewn into a solid the check passes: the part itself, not surfaces of
+            // it (#17730).
+            if apart.is_empty() && pieces.len() == faces.len() {
+                part.refused = None;
+                notes.push(Note::Repaired(format!(
+                    "its {} faces sewn into a closed solid: they meet, but the file writes an edge where two of them meet once for each",
+                    faces.len()
+                )));
+            }
+            notes.extend(apart);
             notes.extend(repaired_alone(&faces, &part.face_origin));
             return Ok((part, notes));
         }
