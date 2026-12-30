@@ -124,7 +124,7 @@ pub fn move_station_between_ends(
         .flat_map(|c| &mut c.points)
         .zip(parts.iter().flatten())
     {
-        *x = *x + line * (amount * *w);
+        *x += line * (amount * *w);
     }
     Ok(moved.iter().map(section_curve).collect())
 }
@@ -144,7 +144,7 @@ pub fn ends_held(ends: [(Point3, Point3); 2], rails: &[(Point3, Point3)], tol: f
         let guided = rails
             .iter()
             .any(|(a, b)| a.distance(p) <= tol || b.distance(q) <= tol);
-        if guided || !(run > 0.0) {
+        if guided || run.is_nan() || run <= 0.0 {
             return 0.0;
         }
         let t = (2.0 - 4.0 * p.distance(q) / run).clamp(0.0, 1.0);
