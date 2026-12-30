@@ -2438,17 +2438,17 @@ fn move_rounds_on_edges(
             // A copy of a copy carries one instance after another, and its supports carry them all.
             let (core, copy) = crate::history_names::instance_suffix(name);
             let Some((one, two)) = crate::naming::blend_sides(core) else { continue };
-            if let Some(face) = holds {
-                if !named(face).into_iter().any(|face| there_first(face, name)) {
-                    // A feature between the two may have brought the face to the round: where the
-                    // round rested on it all the same, the move is refused.
-                    for face in named(face) {
-                        if by.rested_first(face, name)? {
-                            return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
-                        }
+            if let Some(face) = holds
+                && !named(face).into_iter().any(|face| there_first(face, name))
+            {
+                // A feature between the two may have brought the face to the round: where the
+                // round rested on it all the same, the move is refused.
+                for face in named(face) {
+                    if by.rested_first(face, name)? {
+                        return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
                     }
-                    continue;
                 }
+                continue;
             }
             let rests = || past.is_some_and(|face| named(face).into_iter().any(|face| there_first(face, name)));
             if holds.is_none() && !rests() {
