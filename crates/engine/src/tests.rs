@@ -11154,7 +11154,8 @@ fn split_body_by_a_plane_that_does_not_cut_the_body_says_the_body_is_on_one_side
 
 /// #36418: the corner of a bore lies on a chamfer's cone, so the part has no thickness along
 /// that arc. A plane through it away from the axis pinches the cut face to a point, which the
-/// kernel's check refuses; the refusal names the point. The plane through the axis builds.
+/// kernel's check refuses in SolidCore; the refusal names the point. A kernel that builds it gives
+/// the two pieces of the part. The plane through the axis builds.
 #[test]
 fn split_body_through_a_wall_of_no_thickness_says_where() {
     let mut s = Session::default();
@@ -11168,22 +11169,57 @@ fn split_body_through_a_wall_of_no_thickness_says_where() {
     // The chamfer cone has radius 78 - (z - 56) = 134 - z, so 75 at z = 59: the bore's top
     // corner. The plane x = 7 meets that arc at y = sqrt(75^2 - 7^2) = sqrt(5576) = 74.6726.
     let split = |x: f64| json!({"body": "P", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
-    let e = s.execute("solid.split_body", &split(7.0)).unwrap_err().to_string();
-    assert!(e.contains("`P` has no thickness, at (7, 74.673, 59) mm"), "{e}");
-    assert_eq!(s.world_state().unwrap().bodies.len(), 1);
     // The cylinder (78, 78 tall), less the chamfer's ring (a right triangle of legs 22 turned
     // about the axis at its centroid, 78 - 22/3), less the bore: the part of the 75 circle past
     // y = 60 (75^2 acos(60/75) - 60 * 45), 59 tall. The plane x = 0 halves it.
     let ring = 2.0 * std::f64::consts::PI * (78.0 - 22.0 / 3.0) * (22.0 * 22.0 / 2.0);
     let bore = (75.0 * 75.0 * 0.8_f64.det_acos() - 60.0 * 45.0) * 59.0;
     let whole = std::f64::consts::PI * 78.0 * 78.0 * 78.0 - ring - bore;
-    run(&mut s, "solid.split_body", split(0.0));
-    let st = s.world_state().unwrap();
-    assert_eq!(st.bodies.len(), 2);
-    for b in &st.bodies {
-        let v = solidcraft_kernel::measure(&b.body).unwrap().volume;
-        assert!(rel(v, whole / 2.0) < 1e-6, "{}: {v}", b.name);
+    let pieces = |s: &Session| -> Vec<f64> {
+        let st = s.world_state().unwrap();
+        st.bodies
+            .iter()
+            .map(|b| {
+                assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+                solidcraft_kernel::measure(&b.body).unwrap().volume
+            })
+            .collect()
+    };
+    match s.execute("solid.split_body", &split(7.0)) {
+        Err(e) => {
+            let e = e.to_string();
+            assert!(e.contains("`P` has no thickness, at (7, 74.673, 59) mm"), "{e}");
+            assert_eq!(s.world_state().unwrap().bodies.len(), 1);
+        }
+        Ok(_) => {
+            // The piece past x = 7: a disc of radius R has R² acos(7 / R) - 7 sqrt(R² - 49) there.
+            // R is 78 up to z = 56 and 134 - z above it (summed by Simpson's rule), and the bore's
+            // section there is the integral of sqrt(75² - x²) - 60 from x = 7 to 45, 59 tall.
+            let past = |radius: f64| radius * radius * (7.0 / radius).det_acos() - 7.0 * (radius * radius - 49.0).sqrt();
+            let step = 22.0 / 200.0;
+            let cone: f64 = (0..=200)
+                .map(|i| {
+                    let weight = if i == 0 || i == 200 {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    weight * past(78.0 - step * f64::from(i)) * step / 3.0
+                })
+                .sum();
+            let under = |x: f64| 0.5 * (x * (75.0 * 75.0 - x * x).sqrt() + 75.0 * 75.0 * (x / 75.0).det_asin()) - 60.0 * x;
+            let far = 56.0 * past(78.0) + cone - 59.0 * (under(45.0) - under(7.0));
+            let mut got = pieces(&s);
+            got.sort_by(f64::total_cmp);
+            assert!(got.len() == 2 && rel(got[0], far) < 1e-6 && rel(got[1], whole - far) < 1e-6, "{got:?} vs {far} and {}", whole - far);
+            run(&mut s, "edit.undo", json!({}));
+        }
     }
+    run(&mut s, "solid.split_body", split(0.0));
+    let halves = pieces(&s);
+    assert!(halves.len() == 2 && halves.iter().all(|v| rel(*v, whole / 2.0) < 1e-6), "{halves:?} vs {}", whole / 2.0);
 }
 
 /// A cap: a plate, a skirt round its edge and a tube through a hole in the plate.
@@ -21195,8 +21231,9 @@ fn draft_on_a_cylinder_side_makes_a_frustum() {
 /// hole whose wall is nearer the side than that is cut through by the drafted side. The draft is
 /// made as if before the hole (#32349): for a 10 wall the drafted side opens the hole near the top,
 /// the same body as drafting the block first and cutting the hole after. The issue's 0.00002 wall
-/// is still refused naming the hole's wall, as the hole cannot be cut again a wall that thin from
-/// the side (the cut's boolean fails in its merge, #32349), and the design is left as it was. A 60
+/// is still refused by SolidCore naming the hole's wall, as the hole cannot be cut again a wall that
+/// thin from the side (the cut's boolean fails in its merge, #32349), and the design is left as it
+/// was. A kernel that builds it has the drafted block less the part of the hole inside it. A 60
 /// wall stays clear of the drafted side and builds: the drafted block less the whole hole.
 #[test]
 fn a_draft_that_cuts_into_a_hole_near_the_side_opens_it_or_is_refused_naming_it() {
@@ -21224,20 +21261,41 @@ fn a_draft_that_cuts_into_a_hole_near_the_side_opens_it_or_is_refused_naming_it(
 
     let mut s = block(Some(1200.0 - 95.0 - 0.00002));
     let features = s.doc.features.len();
-    let error = s.execute("solid.draft", &draft).unwrap_err().to_string();
-    // The whole sentence, the point and depth between its words, with no run of spaces.
-    let words = [
-        "draft: the drafted face would cut through the face at (",
-        concat!(
-            " mm past it without meeting it (a hole's or pocket's wall near the side); ",
-            "a draft only extends or trims the faces around the drafted face: use a smaller draft angle, ",
-            "or move that face farther from the drafted one"
-        ),
-    ];
-    let (Some(start), Some(end)) = (error.find(words[0]), error.find(words[1])) else { panic!("{error}") };
-    let between = &error[start + words[0].len()..end];
-    assert!(between.contains("), which reaches at least ") && !error.contains("  "), "{error}");
-    assert_eq!(s.doc.features.len(), features, "the draft is not added");
+    match s.execute("solid.draft", &draft) {
+        Ok(_) => {
+            one_valid_body(&s);
+            // At the height h the block is (2400 - 2 h t) x (1600 - 2 h t), t = tan 3°, and its
+            // drafted side stands s = 95.00002 - h t from the hole's axis, always nearer than the
+            // hole's radius: the hole takes the disc's part within s, whose area is
+            // r² (pi - acos(s / r)) + s sqrt(r² - s²). `area_to(s)` is that area's integral over s.
+            let (r, t) = (95.0_f64, 3f64.to_radians().det_tan());
+            let section = |h: f64| (2400.0 - 2.0 * h * t) * (1600.0 - 2.0 * h * t);
+            let drafted = 1000.0 / 6.0 * (section(0.0) + 4.0 * section(500.0) + section(1000.0));
+            let area_to = |s: f64| {
+                let half = (r * r - s * s).sqrt();
+                r * r * (PI * s - s * (s / r).det_acos() + half) - half * half * half / 3.0
+            };
+            let side = |h: f64| 95.00002 - h * t;
+            let expect = drafted - (area_to(side(500.0)) - area_to(side(1000.0))) / t;
+            assert!(rel(volume(&mut s), expect) < 1e-9, "{} vs {expect}", volume(&mut s));
+        }
+        Err(error) => {
+            let error = error.to_string();
+            // The whole sentence, the point and depth between its words, with no run of spaces.
+            let words = [
+                "draft: the drafted face would cut through the face at (",
+                concat!(
+                    " mm past it without meeting it (a hole's or pocket's wall near the side); ",
+                    "a draft only extends or trims the faces around the drafted face: use a smaller draft angle, ",
+                    "or move that face farther from the drafted one"
+                ),
+            ];
+            let (Some(start), Some(end)) = (error.find(words[0]), error.find(words[1])) else { panic!("{error}") };
+            let between = &error[start + words[0].len()..end];
+            assert!(between.contains("), which reaches at least ") && !error.contains("  "), "{error}");
+            assert_eq!(s.doc.features.len(), features, "the draft is not added");
+        }
+    }
 
     let x = 1200.0 - 95.0 - 10.0;
     let mut s = block(Some(x));
