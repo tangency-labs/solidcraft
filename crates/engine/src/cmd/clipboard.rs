@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::construct::GeoRef;
-use solidcraft_doc::{AxisRef, Feature, FeatureKind, Mat, PART_SCOPE, PlaneRef};
+use solidcraft_doc::{AxisRef, Feature, FeatureKind, Mat, Operation, PART_SCOPE, PlaneRef};
 
 use super::CommandSpec;
 use super::component_clone::split_off;
@@ -389,6 +389,72 @@ pub(in crate::cmd) fn gone_body_names(s: &Session) -> std::collections::BTreeSet
     let live: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
     let earlier = s.doc.features.iter().take(s.doc.marker.unwrap_or(usize::MAX)).filter(|f| !f.suppressed);
     earlier.flat_map(stored_body_names).filter(|n| recorded.contains(n.as_str()) && !live.contains(n.as_str())).cloned().collect()
+}
+
+/// Number the new bodies an Extrude, Revolve or Sweep makes past its stored names (several profiles
+/// with one name, a profile added later) past names that are another feature's: of a later body, and
+/// of one that is gone and keeps its settings (#42559). The evaluation looks only at the bodies
+/// there are: the new body took over their material and mass setting, and a later body lost its name.
+/// A suppressed feature's names are free, as in [`gone_body_names`]. Runs after an evaluation,
+/// before a reply or the window shows the bodies and before their names are stored
+/// ([`Session::pin_body_names`]).
+pub(crate) fn number_past_taken_names(s: &mut Session) {
+    if s.model.is_stale() || s.model.is_shown_only() || s.body_names_are_pinned() {
+        return;
+    }
+    let mut renamed: Vec<(u64, Vec<String>)> = Vec::new();
+    for (i, f) in s.doc.features.iter().enumerate() {
+        // Not a copy or a piece of a body, which is named after that body. Patch and other surface
+        // features number their bodies the same way and are not covered.
+        let counted = matches!(
+            f.kind,
+            FeatureKind::Extrude { operation: Operation::NewBody | Operation::Join, .. }
+                | FeatureKind::Revolve { operation: Operation::NewBody | Operation::Join, .. }
+                | FeatureKind::Sweep { operation: Operation::NewBody | Operation::Join, .. }
+        );
+        let Some(base) = f.body_names.first().map(|n| n.trim()).filter(|n| counted && !n.is_empty()) else { continue };
+        let r = s.model.results.get(i).filter(|r| r.id == f.id).or_else(|| s.model.result(f.id));
+        let Some(r) = r.filter(|r| r.error.is_none() && !r.skipped && !r.stale && !r.is_unkept()) else { continue };
+        // A result whose names are stored already has no further body.
+        if s.made_bodies.get(&f.id).is_some_and(|(state, _, _)| std::sync::Weak::as_ptr(state) == std::sync::Arc::as_ptr(&r.state))
+            || !r.state.pattern_left_out(f.id).is_empty()
+        {
+            continue;
+        }
+        let made: Vec<&str> = r.state.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).map(|b| b.name.as_str()).collect();
+        let stored = f.body_names.len();
+        if made.len() <= stored {
+            continue;
+        }
+        let recorded = s.doc.recorded_body_names();
+        let others = s.doc.features.iter().enumerate().filter(|(j, g)| *j != i && !g.suppressed);
+        let taken: std::collections::HashSet<&str> = others
+            .flat_map(|(j, g)| stored_body_names(g).map(String::as_str).filter(move |n| !n.is_empty()).map(move |n| (j, n)))
+            .filter(|(j, n)| *j > i || recorded.contains(*n))
+            .map(|(_, n)| n)
+            .collect();
+        let Some(first) = (stored..made.len()).find(|k| taken.contains(made[*k])) else { continue };
+        let mut names: Vec<String> = made.iter().take(first).map(|n| n.to_string()).collect();
+        for _ in first..made.len() {
+            let free = solidcraft_doc::copy_name(base, |c| {
+                taken.contains(c)
+                    || names.iter().any(|n| n == c)
+                    || s.doc.reserved_body_names.contains(c)
+                    || r.state.bodies.iter().any(|b| b.feature != f.id && b.name == c)
+            });
+            names.push(free);
+        }
+        renamed.push((f.id, names));
+    }
+    if renamed.is_empty() {
+        return;
+    }
+    for (id, names) in renamed {
+        if let Some(f) = s.doc_mut().feature_mut(id) {
+            f.body_names = names;
+        }
+    }
+    s.refresh();
 }
 
 fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {

@@ -3836,6 +3836,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
     s.refresh();
+    let (recomputed, restored) = (s.model.last_recomputed, s.model.last_restored);
+    // Before a feature on a later body counts as failing: that body keeps its name.
+    super::number_past_taken_names(s);
     // The edits of its run before it are evaluated with it: one of them failing fails the run.
     if let Some(e) = s.take_deferred_edit_error() {
         return Err(EngineError::Other(e));
@@ -3853,8 +3856,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         cmd,
         TimelineEditResult {
             feature: id,
-            recomputed: s.model.last_recomputed,
-            restored: s.model.last_restored,
+            recomputed,
+            restored,
             failing: super::newly_failing_features(s, &worked),
             note: note.or_else(|| moved_onto_its_rails(s, id, on_its_rails)),
             param_warnings: Vec::new(),

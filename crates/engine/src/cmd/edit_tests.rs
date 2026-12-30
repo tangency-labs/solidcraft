@@ -7897,6 +7897,195 @@ fn moving_a_body_aside_leaves_a_saved_section_where_it_is() {
     assert_eq!(planes(&s), before);
 }
 
+/// `count` rectangles in one sketch, 12 x 10 mm, 14 x 10 mm and so on, and an Extrude `Ribs` of
+/// the first `picked` by 5 mm that gives the first body the name `Rib`.
+fn ribs(s: &mut Session, count: usize, picked: usize) -> Value {
+    let sketch = run(s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    for k in 0..count {
+        let x = 20.0 * k as f64;
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 12.0 + 2.0 * k as f64, 10]}));
+    }
+    let picks: Vec<usize> = (0..picked).collect();
+    run(s, "solid.extrude", json!({"sketch": sketch, "profiles": picks, "distance": 5, "operation": "new", "body_name": "Rib", "name": "Ribs"}))
+}
+
+/// One name for an Extrude of several profiles: the further bodies pass over the name of a body
+/// that is gone and keeps its material (#42559).
+#[test]
+fn a_further_body_of_an_extrude_does_not_start_in_the_material_of_a_body_that_is_gone() {
+    for used_up in [false, true] {
+        let mut s = Session::default();
+        small_box(&mut s, "Base", 100.0);
+        small_box(&mut s, "Rib (2)", 110.0);
+        steel_without_mass(&mut s, "Rib (2)");
+        if used_up {
+            run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Rib (2)"], "operation": "join"}));
+        } else {
+            run(&mut s, "solid.remove", json!({"bodies": ["Rib (2)"]}));
+        }
+        assert_eq!(ribs(&mut s, 3, 3)["created_bodies"], json!(["Rib", "Rib (3)", "Rib (4)"]), "used up {used_up}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        for s in [&mut reopened(&s), &mut s] {
+            // 700 and 800 mm3 at 1.29 g/cm3.
+            for (name, grams) in [("Rib (3)", 0.903), ("Rib (4)", 1.032)] {
+                let (material, mass) = weighed(s, name);
+                assert!(material == "Default" && (mass - grams).abs() < 1e-6, "used up {used_up}: {name} {material}, {mass} g");
+            }
+            assert_no_errors(s);
+        }
+    }
+    // Nothing is kept under the name: it is free.
+    let mut s = Session::default();
+    small_box(&mut s, "Rib (2)", 100.0);
+    run(&mut s, "solid.remove", json!({"bodies": ["Rib (2)"]}));
+    assert_eq!(ribs(&mut s, 2, 2)["created_bodies"], json!(["Rib", "Rib (2)"]));
+}
+
+/// Made with the history rolled back, the further bodies leave a later body its name and material.
+#[test]
+fn a_further_body_made_with_the_history_rolled_back_leaves_a_later_body_its_name() {
+    let mut s = Session::default();
+    small_box(&mut s, "Base", 100.0);
+    small_box(&mut s, "Rib (2)", 120.0);
+    steel_without_mass(&mut s, "Rib (2)");
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert_eq!(ribs(&mut s, 2, 2)["created_bodies"], json!(["Rib", "Rib (3)"]));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    assert_eq!(weighed(&mut s, "Rib (2)"), ("Steel".to_string(), 0.0));
+    assert_eq!(weighed(&mut s, "Rib (3)").0, "Default");
+}
+
+/// So does the body of a profile added later, picked or drawn, next to a body that is there or gone.
+#[test]
+fn the_body_of_an_added_profile_does_not_take_the_name_of_another_body() {
+    for gone in [false, true] {
+        for drawn in [false, true] {
+            let case = format!("gone {gone}, drawn {drawn}");
+            let mut s = Session::default();
+            small_box(&mut s, "Base", 100.0);
+            if drawn {
+                let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [12, 10]}));
+                run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": 5, "operation": "new", "body_name": "Rib", "name": "Ribs"}));
+            } else {
+                ribs(&mut s, 2, 1);
+            }
+            small_box(&mut s, "Rib (2)", 120.0);
+            steel_without_mass(&mut s, "Rib (2)");
+            if gone {
+                run(&mut s, "solid.remove", json!({"bodies": ["Rib (2)"]}));
+            }
+            if drawn {
+                run(&mut s, "sketch.edit", json!({"sketch": "Sketch1"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [34, 10]}));
+                run(&mut s, "sketch.finish", json!({}));
+            } else {
+                run(&mut s, "timeline.edit", json!({"feature": "Ribs", "set": {"profiles": [0, 1]}}));
+            }
+            assert_eq!(weighed(&mut s, "Rib (3)").0, "Default", "{case}");
+            if !gone {
+                assert_eq!(weighed(&mut s, "Rib (2)"), ("Steel".to_string(), 0.0), "{case}");
+            }
+            assert_no_errors(&s);
+        }
+    }
+}
+
+/// A later feature on the body whose name stays works on, and the edit's reply doesn't call it
+/// failing. Undo and redo keep the names.
+#[test]
+fn an_added_profile_leaves_a_later_feature_its_body() {
+    let mut s = Session::default();
+    ribs(&mut s, 2, 1);
+    small_box(&mut s, "Rib (2)", 120.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[120, 0, 2]], "radius": 1, "body": "Rib (2)"}));
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let before = names(&s);
+    let reply = run(&mut s, "timeline.edit", json!({"feature": "Ribs", "set": {"profiles": [0, 1]}}));
+    assert!(reply["failing"].as_array().is_none_or(|f| f.is_empty()), "{reply}");
+    assert_no_errors(&s);
+    let after = names(&s);
+    assert_eq!(after, ["Rib", "Rib (3)", "Rib (2)"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(names(&s), after);
+    assert_no_errors(&s);
+}
+
+/// A sketch another tool ends is evaluated outside a command, beside the window or for the next
+/// command that reads the model: its new body has its own name there already, and what is assigned
+/// to it stays on it.
+#[test]
+fn the_body_of_a_profile_drawn_before_another_tool_has_its_own_name_at_once() {
+    for beside in [false, true] {
+        let mut s = Session::default();
+        let base = small_box(&mut s, "Base", 100.0)["feature"].as_u64().unwrap();
+        small_box(&mut s, "Rib (2)", 120.0);
+        steel_without_mass(&mut s, "Rib (2)");
+        run(&mut s, "solid.remove", json!({"bodies": ["Rib (2)"]}));
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [12, 10]}));
+        run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": 5, "operation": "new", "body_name": "Rib", "name": "Ribs"}));
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [34, 10]}));
+        s.prepare_feature_edit_start(base).unwrap();
+        assert!(s.needs_sketch_finish_evaluation());
+        if beside {
+            let ready = s.ahead().refresh_sketch_model(solidcraft_doc::display_quality::DisplayQuality::Normal).unwrap();
+            assert!(s.accept_refreshed_sketch_model(ready));
+            assert!(s.model.state().body("Rib (3)").is_some() && s.model.state().body("Rib (2)").is_none());
+        }
+        run(&mut s, "material.assign", json!({"bodies": ["Rib (3)"], "material": "Aluminum"}));
+        let (material, mass) = weighed(&mut s, "Rib (3)");
+        assert!(material.contains("Aluminum") && mass > 0.0, "beside {beside}: {material}, {mass} g");
+        assert_no_errors(&s);
+    }
+}
+
+/// A run of edits evaluated once: the last one edits a feature on the later body, which is still
+/// there under its name.
+#[test]
+fn a_run_of_edits_leaves_a_later_feature_its_body() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    for y in [0, 20] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, y], "p1": [8, y + 4]}));
+    }
+    run(&mut s, "solid.revolve", json!({"sketch": sketch, "profiles": [0], "axis": "Y", "operation": "new", "body_name": "Ring", "name": "Rings"}));
+    small_box(&mut s, "Ring (2)", 120.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[120, 0, 2]], "radius": 1, "body": "Ring (2)", "name": "Round"}));
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "timeline.edit", json!({"feature": "Rings", "set": {"profiles": [0, 1]}}));
+    s.set_defer_edit_refreshes(false);
+    run(&mut s, "timeline.edit", json!({"feature": "Round", "set": {"radius": 2}}));
+    let state = s.model.state();
+    let names: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Ring", "Ring (3)", "Ring (2)"]);
+    assert_no_errors(&s);
+}
+
+/// A piece a cut leaves is named after the body it was cut from, not numbered after the first piece.
+/// It still takes the name of a later body, which is not covered here.
+#[test]
+fn a_further_piece_of_a_cut_is_not_named_after_another_body() {
+    let mut s = Session::default();
+    small_box(&mut s, "Bar", 0.0);
+    small_box(&mut s, "Rod", 40.0);
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    for x in [5, 45] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, -1], "p1": [x + 5, 11]}));
+    }
+    let cut = json!({"sketch": sketch, "profiles": [0], "distance": 5, "operation": "cut", "targets": ["Bar", "Rod"], "name": "Slots"});
+    run(&mut s, "solid.extrude", cut);
+    small_box(&mut s, "Rod (1)", 120.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Slots", "set": {"profiles": [0, 1]}}));
+    let state = s.model.state();
+    let pieces: Vec<&str> = state.bodies.iter().map(|b| b.name.as_str()).filter(|n| n.starts_with("Bar") || n.starts_with("Rod")).collect();
+    assert_eq!(pieces, ["Bar", "Bar (1)", "Rod", "Rod (1)"]);
+}
+
 /// Several bodies renamed at once: they pass over a name whose body can't move aside, and take it
 /// where it can.
 #[test]
