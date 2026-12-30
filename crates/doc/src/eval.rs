@@ -18323,14 +18323,20 @@ impl Model {
 /// cuts with a tool body lying wholly inside its target is such a cut too.
 fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
     for (was, now) in sealed_by_cut(doc, before, after, f) {
-        // The exact volumes before and after: what the cut took, the cavity when it took nothing else.
-        let removed = match (kernel::measure_mass(&was.body), kernel::measure_mass(&now.body)) {
-            (Ok(a), Ok(b)) if (a.volume - b.volume).is_finite() && a.volume > b.volume => {
-                format!(", taking {} mm³", show_mm(((a.volume - b.volume) * 100.0).round() / 100.0))
-            }
-            _ => String::new(),
-        };
+        let removed = taken_note(&was.body, &now.body);
         append_warning(warning, format!("{}{removed}{CAVITY_NOTE_END}", cavity_note_start(&now.name)));
+    }
+}
+
+/// What a cut that left `now` of `was` took, for a note of the cavity it left: the exact volumes
+/// before and after, the cavity's own when the cut took nothing else. Empty where they cannot be
+/// measured.
+fn taken_note(was: &Body, now: &Body) -> String {
+    match (kernel::measure_mass(was), kernel::measure_mass(now)) {
+        (Ok(a), Ok(b)) if (a.volume - b.volume).is_finite() && a.volume > b.volume => {
+            format!(", taking {} mm³", show_mm(((a.volume - b.volume) * 100.0).round() / 100.0))
+        }
+        _ => String::new(),
     }
 }
 
@@ -18377,11 +18383,15 @@ fn sealed_by_cut<'a>(doc: &Document, before: &'a ModelState, after: &'a ModelSta
     let after_by_name = after.bodies_by_name();
     let sealed = |was: &'a ModelBody| {
         let now = after_by_name.get(was.name.as_str()).copied()?;
-        // Only a body with more shells can have gained a void, and it is the cheap test.
-        let more = now.body.shell_count() > was.body.shell_count() && !now.body.same_shape(&was.body) && voids(&now.body) > voids(&was.body);
-        more.then_some((was, now))
+        gained_void(&was.body, &now.body).then_some((was, now))
     };
     before.bodies.iter().filter_map(sealed).collect()
+}
+
+/// Whether `now`, what a cut left of `was`, has more closed voids than it had.
+fn gained_void(was: &Body, now: &Body) -> bool {
+    // Only a body with more shells can have gained a void, and it is the cheap test.
+    now.shell_count() > was.shell_count() && !now.same_shape(was) && voids(now) > voids(was)
 }
 
 /// The closed voids of a body: its shells beyond the one outside each of its pieces.

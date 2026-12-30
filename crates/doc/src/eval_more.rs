@@ -200,15 +200,25 @@ pub(super) fn eval(
                         );
                     }
                 }
-            } else if let Some(floors) = floors {
+            } else {
+                // A deboss sunk from a sketch inside the material opens on no face: a closed
+                // cavity, which nothing shows. Said as a Cut says its own (`note_cut_cavity`).
                 for (name, old) in &named {
-                    if st.body(name).is_some_and(|b| old.same(&b.body)) {
-                        continue;
+                    if let Some(now) = st.body(name).filter(|now| gained_void(old, &now.body)) {
+                        append_warning(warning, deboss_cavity_note(name, &taken_note(old, &now.body)));
                     }
-                    // Every body the cut left of this one, its separate pieces among them.
-                    let left: Vec<_> = st.bodies.iter().map(|b| b.traced().lineage).filter(|l| l.as_ref().is_none_or(|l| is_of(l, name))).collect();
-                    if floor_left(&left.iter().map(Option::as_ref).collect::<Vec<_>>(), &floors) == Some(false) {
-                        append_warning(warning, deboss_through_note(name, d));
+                }
+                if let Some(floors) = floors {
+                    for (name, old) in &named {
+                        if st.body(name).is_some_and(|b| old.same(&b.body)) {
+                            continue;
+                        }
+                        // Every body the cut left of this one, its separate pieces among them.
+                        let left: Vec<_> =
+                            st.bodies.iter().map(|b| b.traced().lineage).filter(|l| l.as_ref().is_none_or(|l| is_of(l, name))).collect();
+                        if floor_left(&left.iter().map(Option::as_ref).collect::<Vec<_>>(), &floors) == Some(false) {
+                            append_warning(warning, deboss_through_note(name, d));
+                        }
                     }
                 }
             }
@@ -6390,6 +6400,16 @@ fn deboss_through_note(name: &str, depth: f64) -> String {
     format!(
         "the deboss cuts through `{name}`: no material is left under its profile past {} mm, so it makes an opening, not a recess",
         show_mm(depth)
+    )
+}
+
+/// What a deboss with no face picked says when it leaves a closed cavity inside the body `name`:
+/// its sketch lies inside the material, so the cut, sunk from the sketch's plane, reaches no face.
+/// `taken` is what it took ([`taken_note`]).
+fn deboss_cavity_note(name: &str, taken: &str) -> String {
+    format!(
+        "the deboss leaves a closed cavity inside `{name}` that opens on no face{taken}: its sketch lies inside the material \
+         (draw the sketch on the face, or pick a Target Face to sink it from)"
     )
 }
 

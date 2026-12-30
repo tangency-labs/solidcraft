@@ -9575,6 +9575,42 @@ fn an_emboss_enclosed_by_a_cylinder_warns_without_refusing() {
     assert!(rel(volume(&mut s), expected) < 1e-9);
 }
 
+/// A Deboss with no Target Face is sunk from its sketch's plane. Where the sketch lies inside the
+/// material the cut reaches no face: it is a closed cavity that nothing shows, and it used to be
+/// made with no warning. It now says so, as a Cut does, with what it took. A 10 x 10 profile sunk
+/// 2 mm from z = 10 in a 40 x 40 x 20 block takes 200 mm³ and leaves 32000 - 200, in two shells.
+/// With the top face as the Target Face the same sketch sinks a recess from that face, and so
+/// does a sketch on the top face with no face picked: each takes the same 200 mm³, is open, and
+/// is not warned of.
+#[test]
+fn a_deboss_closed_inside_the_body_says_so() {
+    let sunk = |offset: i32, face: Option<[i32; 3]>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": "Mark"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut deboss = json!({"sketch": "Mark", "depth": 2, "mode": "deboss", "targets": ["Block"]});
+        if let Some(face) = face {
+            deboss["face"] = json!(face);
+        }
+        let reply = run(&mut s, "solid.emboss", deboss);
+        assert!(rel(volume(&mut s), 32000.0 - 200.0) < 1e-9, "offset {offset}, face {face:?}: {}", volume(&mut s));
+        (reply["warning"].clone(), s.model.state().body("Block").unwrap().body.shell_count())
+    };
+    let (warning, shells) = sunk(10, None);
+    assert_eq!(shells, 2, "the cut is closed inside the block");
+    assert_eq!(
+        warning,
+        "the deboss leaves a closed cavity inside `Block` that opens on no face, taking 200 mm³: its sketch lies inside the material \
+         (draw the sketch on the face, or pick a Target Face to sink it from)"
+    );
+    for (offset, face) in [(10, Some([15, 15, 20])), (20, None)] {
+        let (warning, shells) = sunk(offset, face);
+        assert!(warning.is_null() && shells == 1, "offset {offset}, face {face:?}: {warning}, {shells} shells");
+    }
+}
+
 #[test]
 fn an_emboss_plane_crossing_the_cylinder_axis_still_builds_on_a_target_face() {
     let mut s = Session::default();
