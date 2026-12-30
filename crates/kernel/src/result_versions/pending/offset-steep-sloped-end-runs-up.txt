@@ -1,0 +1,1 @@
+offset: a round put back after a moved face runs on up a slightly sloped side, as a new one does (#41815)
