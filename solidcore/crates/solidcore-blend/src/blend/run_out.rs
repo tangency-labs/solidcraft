@@ -5904,7 +5904,7 @@ fn chamfer_lands_past_convex_side(
     let mut curr_w = *w;
     let mut curr_face = face;
     let mut curr_into = into;
-    let mut visited = Vec::with_capacity(MAX_CONVEX_STEPS);
+    let mut visited = Vec::new();
 
     for _ in 0..MAX_CONVEX_STEPS {
         visited.push(curr_face);
