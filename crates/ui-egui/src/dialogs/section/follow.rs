@@ -59,7 +59,7 @@ fn set_frame(d: &mut Dialog, frame: Plane, pivot: Option<Vec3>, source: Binding)
 pub(in crate::dialogs) fn restore(s: &Session, d: &mut Dialog, saved: u64, plane: &SavedSectionPlane) {
     let Some(a) = &plane.attachment else { return };
     let pick = Pick::Saved { saved, plane: plane.id };
-    let kept = s.section_offset_text(&a.offset);
+    let kept = s.kept_length_text(&a.offset, "mm");
     let source = Binding { pick, support: a.support.clone(), frame: a.last_support, lost_offset: a.stale.then(|| kept.clone()) };
     // A matching draft still has the unturned frame and the editable angle expressions.
     if !a.stale

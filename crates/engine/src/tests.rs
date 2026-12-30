@@ -6650,43 +6650,43 @@ fn section_lengths_are_in_the_design_units() {
     assert!((only_cut(&s).0.z - 5.0).abs() < 1e-9, "{:?}", only_cut(&s));
 }
 
-/// #43834: so are they in a formula: `1/4` cuts and measures where `0.25` does, a quarter of an inch
-/// up. It cut 0.25 mm up. `p + 1/8` with `p` = 1/8 in is the same place.
+/// In an inch design the commands read a formula's bare numbers in mm, where a bare number alone is in
+/// inches (#43834). Scripts rely on both, so that waits for the versioned rule (#23215): a section, a
+/// Thickness limit and an inserted profile are what they were.
 #[test]
-fn section_lengths_typed_as_formulas_are_in_the_design_units() {
+fn a_scripts_formula_without_a_unit_reads_as_before_in_an_inch_design() {
     let mut s = Session::default();
     run(&mut s, "document.units", json!({"units": "in"}));
     run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
     run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
-    run(&mut s, "solid.shell", json!({"faces": [[50.8, 25.4, 25.4]], "thickness": "0.2"}));
-    // The four walls: 4 x 2 in less 3.6 x 1.6 in.
-    let walls = (4.0 * 2.0 - 3.6 * 1.6) * 25.4 * 25.4;
-    for at in ["0.25", "1/4", "1/8 + 1/8", "p + 1/8", "1/4 in"] {
-        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "at": at}));
-        assert!(rel(r["area_mm2"].as_f64().unwrap(), walls) < 1e-6, "{at}: {r}");
-        run(&mut s, "inspect.section", json!({"plane": "XY", "at": at, "slice": at}));
-        assert!((only_cut(&s).0.z - 6.35).abs() < 1e-9, "{at}: {:?}", only_cut(&s));
-        let slices: Vec<f64> = s.section_slices.values().copied().collect();
-        assert!(slices.len() == 1 && (slices[0] - 6.35).abs() < 1e-9, "{at}: {slices:?}");
-        run(&mut s, "inspect.section", json!({"plane": "XY", "offset": at}));
-        assert!((only_cut(&s).0.z + 6.35).abs() < 1e-9, "{at}: {:?}", only_cut(&s));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (i, (text, mm)) in [("0.25", 6.35), ("1/4", 0.25), ("p + 1/8", 3.3), ("1/4 in", 6.35)].into_iter().enumerate() {
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": text, "slice": text}));
+        assert!((only_cut(&s).0.z - mm).abs() < 1e-9, "{text}: {:?}", only_cut(&s));
+        assert!(s.section_slices.values().all(|t| (t - mm).abs() < 1e-9), "{text}: {:?}", s.section_slices);
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "offset": text}));
+        assert!((r["origin"][2].as_f64().unwrap() + mm).abs() < 1e-9, "{text}: {r}");
+        run(&mut s, "inspect.thickness", json!({"min": text, "edge_margin": text}));
+        let limits = match s.analysis {
+            Some(crate::SurfaceAnalysis::Thickness { min, edge_margin, .. }) => (min, edge_margin),
+            _ => panic!("no thickness analysis"),
+        };
+        assert!((limits.0 - mm).abs() < 1e-9 && (limits.1 - mm).abs() < 1e-9, "{text}: {limits:?}");
+        let bar = json!({"profile": {"kind": "bar", "width": text, "height": "1 in"}});
+        let r = run(&mut s, "frame.profile.properties", bar.clone());
+        assert!((r["width"].as_f64().unwrap() - mm).abs() < 1e-9, "{text}: {r}");
+        let mut beside = bar;
+        beside["at"] = json!([100 * i, 0]);
+        let r = run(&mut s, "frame.profile.insert", beside);
+        assert!((r["section"]["width"].as_f64().unwrap() - mm).abs() < 1e-9, "{text}: {r}");
     }
-    // A saved section keeps its place, not the text.
-    run(&mut s, "inspect.section", json!({"plane": "XY", "at": "1/4"}));
-    run(&mut s, "inspect.section.save", json!({"name": "Walls"}));
-    run(&mut s, "document.units", json!({"units": "mm"}));
-    let mut opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-    run(&mut opened, "inspect.section.show", json!({"section": "Walls"}));
-    assert!((only_cut(&opened).0.z - 6.35).abs() < 1e-9, "{:?}", only_cut(&opened));
-    // A millimetre design reads as before.
-    run(&mut opened, "inspect.section", json!({"plane": "XY", "at": "1/4"}));
-    assert!((only_cut(&opened).0.z - 0.25).abs() < 1e-9, "{:?}", only_cut(&opened));
 }
 
 /// A section that follows a plane keeps its offset as text and reads it again at every rebuild, with
-/// its bare numbers in mm. In an inch design the text is kept with its unit, so the cut stays a
-/// quarter of an inch from the plane: after another change, a change of `p` and of the design's
-/// units, and when the design is opened again. An offset kept before without a unit stays in mm.
+/// its bare numbers in mm. The window sends what is typed in an inch design with its unit
+/// (`typed_length_text`), so the cut stays a quarter of an inch from the plane: after another change, a
+/// change of `p` and of the design's units, and when the design is opened again. An offset given
+/// without a unit, by a script or in an older design, stays in mm.
 #[test]
 fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
     let design = || {
@@ -6717,9 +6717,11 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
         ("p + 1", "p + 1 in", 28.575, 38.1),
         ("2 * p", "2 * p", 6.35, 25.4),
         ("max(p, 1/4 in)", "max(p, 1/4 in)", 6.35, 12.7),
+        ("max(p, 0)", "max(p, 0)", 3.175, 12.7),
     ] {
         let mut s = design();
-        run(&mut s, "inspect.section", follow(offset));
+        assert_eq!(s.typed_length_text(offset).as_deref(), Some(text), "{offset}");
+        run(&mut s, "inspect.section", follow(text));
         assert_eq!(kept(&s), text, "{offset}");
         at(&s, first, offset);
         run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": "1", "width": "1", "height": "1"}));
@@ -6734,23 +6736,25 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
         at(&opened, then, &format!("{offset} in a millimetre design"));
     }
 
-    // No place for the unit, now or once `n` is 3: refused, and nothing is saved.
+    // No place for the unit, now or at another `n`.
     let mut s = design();
-    for offset in ["max(p, 1/4)", "p + (n - 2) / 8"] {
-        let e = s.execute("inspect.section", &follow(offset)).expect_err(offset).to_string();
-        assert!(e.contains("write the unit of each length"), "{offset}: {e}");
-        assert!(s.doc.saved_sections.is_empty(), "{offset}");
+    for offset in ["max(p, 1/4)", "p + (n - 2) / 8", "p + if(gt(n, 100), 1, 0)"] {
+        assert_eq!(s.typed_length_text(offset), None, "{offset}");
     }
 
-    // Kept without a unit, as 0.76.0 wrote it: in mm, now and later.
-    for (offset, first, then, typed) in [("1/4", 0.25, 0.25, "(1/4) * 1 mm"), ("p + 1/8", 3.3, 12.825, "p + 1/8 mm")] {
-        run(&mut s, "inspect.section", follow("0.25 mm"));
-        s.doc_mut().saved_sections[0].planes[0].attachment.as_mut().unwrap().offset = offset.into();
+    // Without a unit: in mm, now and later, given by a script or saved by an older version.
+    for (offset, first, then, typed) in
+        [("1/4", 0.25, 0.25, "(1/4) * 1 mm"), ("p + 1/8", 3.3, 12.825, "p + 1/8 mm"), ("max(p, 21/4)", 5.25, 12.7, "(max((p / 1 mm), 21/4)) * 1 mm")]
+    {
+        run(&mut s, "inspect.section", follow(offset));
+        assert_eq!(kept(&s), offset);
+        at(&s, first, &format!("a script's {offset}"));
         let mut old = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
         run(&mut old, "inspect.section.show", json!({"section": "S"}));
         at(&old, first, &format!("an old {offset}"));
         // Typed again as the dialog shows it, it is where it was.
-        assert_eq!(old.section_offset_text(offset), typed);
+        assert_eq!(old.kept_length_text(offset, "mm"), typed);
+        assert_eq!(old.typed_length_text(typed).as_deref(), Some(typed));
         run(&mut old, "inspect.section", follow(typed));
         at(&old, first, &format!("an old {offset} saved again"));
         run(&mut old, "parameters.change", json!({"name": "p", "expression": "1/2"}));
@@ -6760,6 +6764,7 @@ fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
     // A millimetre design keeps the text as it was typed.
     let mut s = design();
     run(&mut s, "document.units", json!({"units": "mm"}));
+    assert_eq!(s.typed_length_text("p + 1/8").as_deref(), Some("p + 1/8"));
     run(&mut s, "inspect.section", follow("p + 1/8"));
     assert_eq!(kept(&s), "p + 1/8");
     at(&s, 3.3, "a millimetre design");
