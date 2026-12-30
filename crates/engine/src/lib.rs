@@ -104,6 +104,7 @@ pub use cmd::CommandSpec;
 pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
+pub use cmd::NotKept;
 pub use cmd::OpenSteps;
 pub use cmd::PlaneNow as AnnotationPlaneNow;
 pub use cmd::ThicknessJob;
@@ -2209,6 +2210,10 @@ pub struct Session {
     /// An insert or an open waits for SMLib's check of the parts it read and answers with what it found
     /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
     answers_import_checks: bool,
+    /// Optional deadline bounding how long an import check wait may block a caller (such as a window
+    /// control request). `None` (the default for CLI / scripts / standalone sessions) waits until the
+    /// check finishes or is stopped.
+    import_check_wait_limit: Option<std::time::Duration>,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
     /// ([`Session::set_defer_edit_refreshes`]): a batch's run of edits evaluates once.
     defer_edit_refresh: bool,
@@ -2286,6 +2291,9 @@ pub struct Session {
     /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
     /// with scratch copies): a pair whose bodies did not change or move is not checked again.
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
+    /// Numbers `measurement.list` measured, by the bodies' geometry where they stood (shared with
+    /// scratch copies): a kept measurement whose bodies did not change or move is not measured again.
+    measured_cache: std::sync::Arc<std::sync::Mutex<cmd::measurements::MeasuredCache>>,
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
@@ -3498,6 +3506,7 @@ impl Session {
             stamp_as: None,
             background_checks: false,
             answers_import_checks: true,
+            import_check_wait_limit: None,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -3629,6 +3638,7 @@ impl Session {
             clearance_cache: Default::default(),
             cut_faces: Default::default(),
             interference_cache: Default::default(),
+            measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -4938,7 +4948,7 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
+    /// or the clearance and interference checks and kept measurements. The fresh model keeps its results in `kept`, if
     /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
     /// and the run that follows here takes it rather than building it all again on the window.
     pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
@@ -4952,6 +4962,9 @@ impl Session {
             cache.clear();
         }
         if let Ok(mut cache) = self.interference_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.measured_cache.lock() {
             cache.clear();
         }
         self.set_validation(validation);
@@ -5077,6 +5090,17 @@ impl Session {
     /// open. An open replaces the session's design, and with it this choice by the default.
     pub fn set_answers_import_checks(&mut self, on: bool) {
         self.answers_import_checks = on;
+    }
+
+    /// Bound how long an insert or open may wait for SMLib's import check before returning while the
+    /// check continues in the background. `None` (the default) waits until finished or stopped.
+    pub fn set_import_check_wait_limit(&mut self, limit: Option<std::time::Duration>) {
+        self.import_check_wait_limit = limit;
+    }
+
+    /// Maximum wait configured by [`Session::set_import_check_wait_limit`], or `None` when unlimited.
+    pub fn import_check_wait_limit(&self) -> Option<std::time::Duration> {
+        self.import_check_wait_limit
     }
 
     /// Whether an insert or an open answers with what SMLib's check of its parts found
@@ -6058,15 +6082,15 @@ impl Session {
         if restored.is_empty() {
             return;
         }
+        let mut renamed = Vec::new();
         for (id, kept, names) in restored {
             if let Some(feature) = self.doc_mut().feature_mut(id) {
-                if kept {
-                    feature.kept_names = names;
-                } else {
-                    feature.body_names = names;
-                }
+                let stored = if kept { &mut feature.kept_names } else { &mut feature.body_names };
+                renamed.extend(solidcraft_doc::measurements::renamed_in_place(id, stored, &names));
+                *stored = names;
             }
         }
+        self.doc_mut().rename_measured_bodies(&renamed);
         // Unlike ordinary pins these change evaluated names. Rebuild, rather than blessing
         // the old fingerprints, so downstream features see the restored names immediately.
         self.refresh();
@@ -6251,8 +6275,11 @@ impl Session {
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
+        // A body back from a suppression whose name another one was given meanwhile has a new name.
+        let mut taken = Vec::new();
         for (id, names) in pins {
             if let Some(f) = doc.feature_mut(id) {
+                taken.extend(solidcraft_doc::measurements::renamed_in_place(id, &f.body_names, &names));
                 f.body_names = names;
                 // Stored as the copies have them now: read source by source from here on (#12114).
                 f.pattern_names_in_order = false;
@@ -6265,9 +6292,11 @@ impl Session {
         }
         for (id, names) in kept_pins {
             if let Some(f) = doc.feature_mut(id) {
+                taken.extend(solidcraft_doc::measurements::renamed_in_place(id, &f.kept_names, &names));
                 f.kept_names = names;
             }
         }
+        doc.rename_measured_bodies(&taken);
         for (id, names) in split_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.split_names = names;
@@ -8263,6 +8292,7 @@ impl Session {
             stop: Default::default(),
             is_copy: false,
             answers_import_checks: true,
+            import_check_wait_limit: None,
             redo_watch: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -8292,6 +8322,7 @@ impl Session {
             forms_prototype: self.forms_prototype.clone(),
             background_checks: false,
             answers_import_checks: false,
+            import_check_wait_limit: None,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -8430,6 +8461,7 @@ impl Session {
             clearance_cache: self.clearance_cache.clone(),
             cut_faces: self.cut_faces.clone(),
             interference_cache: self.interference_cache.clone(),
+            measured_cache: self.measured_cache.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
@@ -8604,6 +8636,7 @@ impl Session {
             forms_prototype: None,
             background_checks: false,
             answers_import_checks: false,
+            import_check_wait_limit: None,
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
@@ -8738,6 +8771,7 @@ impl Session {
             clearance_cache: Default::default(),
             cut_faces: Default::default(),
             interference_cache: Default::default(),
+            measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -9365,7 +9399,13 @@ impl Session {
     pub(crate) fn trim_undo_history_with(&mut self, max_steps: usize, max_superseded_bytes: usize, min_steps: usize) -> usize {
         let mut evict = self.undo.len().saturating_sub(max_steps);
         let remaining = &self.undo[evict..];
-        if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
+        // Payloads are read from a design's features alone: of steps that share theirs, as those of a drag do,
+        // one is read for all.
+        let has_payload = |(i, step): (usize, &Snapshot)| {
+            let before = i.checked_sub(1).and_then(|i| remaining.get(i));
+            !before.is_some_and(|before| before.doc.features.shared_with(&step.doc.features)) && doc_has_import_payload(&step.doc)
+        };
+        if remaining.len() > min_steps && remaining.iter().enumerate().any(has_payload) {
             let mut seen_steps = std::collections::HashSet::new();
             let mut seen_records = std::collections::HashSet::new();
             let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
@@ -9376,16 +9416,16 @@ impl Session {
             // none is hashed.
             let (mut counted, mut keys) = (Vec::new(), Vec::new());
             import_payload_keys(&self.doc, &mut counted);
-            // The design read last: a step that holds it again (steps that share one design, as
-            // those that only show or hide do) is not read again. Its keys are the ones counted.
-            let mut read_last = Arc::as_ptr(&self.doc);
+            // The features read last: a step that holds them again (steps that share one design, as
+            // those that only show or hide do, or its features) is not read again. Its keys are the ones counted.
+            let mut read_last = &self.doc.features;
             let mut retained_bytes = 0usize;
             for (offset_from_end, step) in remaining.iter().rev().enumerate() {
                 let kept_from_newest = offset_from_end + 1;
-                let added = if std::ptr::eq(Arc::as_ptr(&step.doc), read_last) {
+                let added = if step.doc.features.shared_with(read_last) {
                     0
                 } else {
-                    read_last = Arc::as_ptr(&step.doc);
+                    read_last = &step.doc.features;
                     import_payload_keys(&step.doc, &mut keys);
                     if keys == counted {
                         0
@@ -9976,7 +10016,7 @@ impl Session {
     /// `{"error": …}`.
     pub fn measure_items(&self, items: &[Sel]) -> Value {
         let v = serde_json::to_value(items).unwrap_or(Value::Null);
-        cmd::measure_items(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
+        cmd::measure_selections(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
     }
 
     /// Run a script: a JSON array of `{"command": id, "params": {...}}` (or an object with a
@@ -10638,6 +10678,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         browser_order,
         named_views,
         named_selections,
+        measurements,
         home_view,
         saved_sections,
         notes,
@@ -10721,6 +10762,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *browser_order == b.browser_order
         && *named_views == b.named_views
         && *named_selections == b.named_selections
+        && *measurements == b.measurements
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *notes == b.notes

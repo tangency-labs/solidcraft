@@ -11172,6 +11172,9 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             _ => {}
         }
     }
+    if crate::dialogs_move::coordinates::pick_active(&d) {
+        from_face = crate::dialogs_assembly::face_point_source(app, true, &sel);
+    }
     let target = d.active;
     crate::dialogs::keep_picked_point(&mut d, hit, &sel);
     // With several holes on a face (Preferences), a Single hole's pick adds a hole or takes one
@@ -16756,6 +16759,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
         && !crate::wheel_hint::pending(app)
         && !crate::stand_up::note_pending(app)
         && crate::safe_graphics::line(app).is_none()
+        && crate::drawing_workspace::projection_notices(app).is_empty()
         && !usage_notice_pending(app)
     {
         return Vec::new();
