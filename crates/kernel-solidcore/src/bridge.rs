@@ -289,9 +289,11 @@ fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::col
     let normals = body.face_normals_at(&places.iter().map(|&(_, of)| of).collect::<Vec<_>>())?;
     let mut meet = std::collections::BTreeMap::new();
     let least = angle.det_cos();
-    for (place, normals) in places.chunks_exact(2).zip(normals.chunks_exact(2)) {
-        if let (Some((e, _)), &[Some(n), Some(m)]) = (place.first(), normals) {
-            *meet.entry(*e).or_insert(true) &= n.dot(m) > least;
+    for (&[(e, _), _], normals) in places.as_chunks::<2>().0.iter().zip(normals.as_chunks::<2>().0) {
+        if let &[Some(n), Some(m)] = normals
+            && let Some(cosine) = cad_geom::affine::direction_cosine(n.into(), m.into())
+        {
+            *meet.entry(e).or_insert(true) &= cosine > least;
         }
     }
     prove.extend(others.iter().filter(|e| !meet.contains_key(e)));
