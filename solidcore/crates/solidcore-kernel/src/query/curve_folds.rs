@@ -265,7 +265,7 @@ fn turn_numerator(along: &[f64], weights: &[f64]) -> (Vec<f64>, f64) {
 
 /// The Bernstein coefficients of the product of two polynomials given by theirs, of degrees
 /// `m` and `n`: `c_k = Σ_{i+j=k} C(m,i) C(n,j) / C(m+n,k) a_i b_j`.
-fn bernstein_product(x: &[f64], y: &[f64]) -> Vec<f64> {
+pub(crate) fn bernstein_product(x: &[f64], y: &[f64]) -> Vec<f64> {
     let (Some(m), Some(n)) = (x.len().checked_sub(1), y.len().checked_sub(1)) else {
         return Vec::new();
     };
