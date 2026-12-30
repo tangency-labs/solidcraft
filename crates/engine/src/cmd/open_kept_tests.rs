@@ -449,13 +449,7 @@ fn a_body_rebuilt_in_two_pieces_is_told_with_both() {
     // 10 x 20 x 30 - 10 x 2 x 20 = 5600, and 2 x 10 x 9 x 30 = 5400.
     let said = "Block came out differently when this version of SolidCraft rebuilt the design \
                 (1 body saved, 2 rebuilt, 10 faces saved, 12 rebuilt; volume 5600.000 mm³ saved, 5400.000 mm³ rebuilt)";
-    // The model another build saved for the design of the halves: that build left the body whole.
-    let mut saved = whole.model.saved(&whole.doc).unwrap();
-    let own = halves.model.saved(&halves.doc).unwrap();
-    for (feature, own) in saved.records["features"].as_array_mut().unwrap().iter_mut().zip(own.records["features"].as_array().unwrap()) {
-        feature["fingerprint"] = own["fingerprint"].clone();
-    }
-    number_results_otherwise(&mut saved);
+    let saved = saved_by_another_build(&halves, &whole);
     let dir = tempfile::tempdir().unwrap();
     let path = with_stale_model(dir.path(), "slot.sc", &halves.doc, &saved);
     let mut s = Session::default();
@@ -465,6 +459,45 @@ fn a_body_rebuilt_in_two_pieces_is_told_with_both() {
     // The command line's `--in`, which goes on with the rebuild, tells the same.
     let lines = halves.rebuilt_differently(&saved);
     assert!(lines.contains(&format!("{said}: the rebuilt body is used")), "{lines:?}");
+}
+
+/// A new body of a step that made several is no piece of one of them: two pins of 10 x 10 x 30 that
+/// come out 20 high, with a third beside them, are each told with their own volumes.
+#[test]
+fn a_new_body_beside_two_of_one_step_is_no_piece_of_the_first() {
+    let design = |pins: u32, height: u32| {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        for x in (0..pins).map(|i| 50 * i) {
+            s.execute("sketch.rectangle.two_point", &json!({"p0": [x, 0], "p1": [x + 10, 10]})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": height, "operation": "new", "body_name": "Pin"})).unwrap();
+        s
+    };
+    let (two, three) = (design(2, 30), design(3, 20));
+    let names: Vec<String> = two.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let state = three.model.state();
+    assert_eq!((names.len(), state.bodies.len()), (2, 3));
+    assert!(state.bodies.iter().all(|b| b.feature == state.bodies[0].feature) && names.iter().all(|name| state.body(name).is_some()));
+    let lines = three.rebuilt_differently(&saved_by_another_build(&three, &two));
+    for name in &names {
+        let line = lines.iter().find(|line| line.starts_with(&format!("{name} came out differently"))).unwrap_or_else(|| panic!("{name}: {lines:?}"));
+        assert!(line.contains("volume 3000.000 mm³ saved, 2000.000 mm³ rebuilt") && !line.contains("1 body saved"), "{line}");
+    }
+}
+
+/// The model another build saved for the design of `this_build`, where it made what `older` has:
+/// as many steps, with the results of `older`.
+fn saved_by_another_build(this_build: &Session, older: &Session) -> solidcraft_doc::SavedModel {
+    let mut saved = older.model.saved(&older.doc).unwrap();
+    let own = this_build.model.saved(&this_build.doc).unwrap();
+    let own = own.records["features"].as_array().unwrap();
+    for (feature, own) in saved.records["features"].as_array_mut().unwrap().iter_mut().zip(own) {
+        feature["fingerprint"] = own["fingerprint"].clone();
+    }
+    number_results_otherwise(&mut saved);
+    saved
 }
 
 fn volume(s: &Session, body: &str) -> f64 {
