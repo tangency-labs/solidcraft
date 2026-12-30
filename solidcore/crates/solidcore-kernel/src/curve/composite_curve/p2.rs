@@ -832,15 +832,26 @@ fn leaves_tangent(bend: f64, length: f64) -> f64 {
     0.5 * bend.abs() * length * length
 }
 
-/// (not upstream, #16003) The turn about `normal` from curve `before` to `after`, each with the
-/// sense it is run along, at the corner where one runs into the other: in (-pi, pi), and pi or
-/// -pi at a tip, where `after` runs back beside `before` within the angle a corner counts from.
-/// The tangents' angle says little there. Seen from the tip, `after` lies to the left of `before`
-/// by `lean u + parting u^2 / 2` at the distance `u`, with `lean` the angle between the two and
+/// (not upstream, #16003) The turn at a tip, where a curve `after` runs back beside the curve
+/// `before` it within the angle a corner counts from: pi or -pi, which the tangents' angle tells
+/// by rounding only. Seen from the tip, `after` lies to the left of `before` by
+/// `lean u + parting u^2 / 2` at the distance `u`, with `lean` the angle between the two and
 /// `parting` the sum of their bends. Where that is over 0 on average the gap between them lies to
 /// the right of the way they are run, the tip turns to the right, and an offset to the left opens
-/// there. `None` where the two part by no more than `tol` on average over the shorter one (a line
-/// run back over itself, or curves that bend alike and part later): neither side is told.
+/// there. `None` where the two part by no more than `tol` on average over the length `shorter` of
+/// the shorter one (a line run back over itself, or curves that bend alike and part later):
+/// neither side is told.
+pub(crate) fn tip_turn(lean: f64, parting: f64, shorter: f64, tol: f64) -> Option<f64> {
+    let left = shorter * (0.5 * lean + parting * shorter / 6.0);
+    if left.is_nan() || left.abs() <= tol {
+        return None;
+    }
+    Some(if left > 0.0 { -PI } else { PI })
+}
+
+/// (not upstream, #16003) The turn about `normal` from curve `before` to `after`, each with the
+/// sense it is run along, at the corner where one runs into the other: in (-pi, pi), and at a tip
+/// as [`tip_turn`] tells it.
 fn corner_turn(
     k: &Kernel,
     normal: Vec3,
@@ -858,12 +869,7 @@ fn corner_turn(
     let shorter = min2(rough_length(k, before)?, rough_length(k, after)?);
     // (the angle's distance from half a turn, from its sine)
     let lean = -normal.dot(d1.cross(d2));
-    let parting = bend1 + bend2;
-    let left = shorter * (0.5 * lean + parting * shorter / 6.0);
-    if left.is_nan() || left.abs() <= tol {
-        return Ok(None);
-    }
-    Ok(Some(if left > 0.0 { -PI } else { PI }))
+    Ok(tip_turn(lean, bend1 + bend2, shorter, tol))
 }
 
 /// The raw offset of `base` over `ivl` at `signed_distance` with its attribute, or

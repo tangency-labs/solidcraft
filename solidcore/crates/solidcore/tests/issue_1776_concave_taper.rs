@@ -145,19 +145,19 @@ fn on_circle(c: Vec3, r: f64, degrees: f64) -> Vec3 {
 /// `curves` drafted by `draft` degrees over `height` with round corners: its faces, edges and
 /// vertices, and its volume.
 fn rounded(curves: &[Curve], height: f64, draft: f64) -> ([usize; 3], f64) {
-    let (counts, volume, _) = rounded_with_edges(curves, height, draft);
+    let (counts, volume, _) = drafted(curves, height, draft, OffsetCornerType::FilletCorner);
     (counts, volume)
 }
 
-/// [`rounded`], with nine points along each edge.
-fn rounded_with_edges(
+/// [`rounded`] by any corner rule, with nine points along each edge.
+fn drafted(
     curves: &[Curve],
     height: f64,
     draft: f64,
+    corner: OffsetCornerType,
 ) -> ([usize; 3], f64, Vec<Vec<Vec3>>) {
     let mut k = Kernel::default();
     let refs: Vec<_> = curves.iter().map(Some).collect();
-    let corner = OffsetCornerType::FilletCorner;
     let made = create_taper_extrude_with_corner(&mut k, &refs, height, draft, 3, corner).unwrap();
     let TaperExtrude::Solid(mut b) = made else {
         panic!("refused: {made:?}");
@@ -211,16 +211,17 @@ fn integrated(height: f64, top: f64, area: impl Fn(f64) -> f64) -> f64 {
 }
 
 /// The issue's smaller outline: 5 wide, the side x = 5 running up to a tip at (5, 7.5), where
-/// an arc of radius 2.5 about (2.5, 7.5) leaves it tangentially, back down.
-fn horn() -> Vec<Curve> {
+/// an arc of radius 2.5 about (2.5, 7.5) leaves it tangentially, back down. Moved by (`x`, `y`).
+fn horn(x: f64, y: f64) -> Vec<Curve> {
     let points = [
         p(2.5, 5.0),
         p(0.0, 5.0),
         p(0.0, 0.0),
         p(5.0, 0.0),
         p(5.0, 7.5),
-    ];
-    outline(&points, &[(4, on_circle(p(2.5, 7.5), 2.5, -45.0))])
+    ]
+    .map(|q| q + p(x, y));
+    outline(&points, &[(4, on_circle(p(x + 2.5, y + 7.5), 2.5, -45.0))])
 }
 
 /// Drafted out, the horn's section at d is every point within d of it: `A + P d + pi d^2`, its
@@ -232,7 +233,12 @@ fn a_tip_drafted_out_gets_a_cone_about_it() {
     let around = 20.0 + 2.5 * 0.5 * PI;
     for (height, draft) in [(1.0, 1.0_f64), (1.0, 30.0), (0.2, 30.0), (2.0, 45.0)] {
         let top = height * det::tan(draft.to_radians());
-        let (counts, volume, edges) = rounded_with_edges(&horn(), height, -draft);
+        let (counts, volume, edges) = drafted(
+            &horn(0.0, 0.0),
+            height,
+            -draft,
+            OffsetCornerType::FilletCorner,
+        );
         assert_eq!(counts, [11, 23, 14], "{draft} degrees over {height}");
         // the cone's rim: half a circle of radius `top` about the tip, over it
         let tip = Vec3::new(5.0, 7.5, height);
@@ -245,9 +251,13 @@ fn a_tip_drafted_out_gets_a_cone_about_it() {
     }
 }
 
-/// Drafted in, no corner of the horn opens, so there is nothing to round: the side comes in to
+/// Drafted in, no corner of the horn opens, so every corner rule gives the same walls: the side comes in to
 /// x = 5 - d, the arc grows to 2.5 + d about its centre, and they meet sqrt(10 d) below the tip's
 /// height. The section is what lies under the arc, `w = 2.5 - d` wide, and beside it.
+///
+/// The moved side and arc cross as far above the tip as below it, and rounding chose between the
+/// two: the default rule and the tangent one built the wrong walls away from the origin, a solid
+/// with no volume at 5 and 20 degrees, or refused the corner at it.
 #[test]
 fn a_tip_drafted_in_runs_back_along_its_seam() {
     let section = |d: f64| {
@@ -255,20 +265,44 @@ fn a_tip_drafted_in_runs_back_along_its_seam() {
         let under = w * (10.0 * d).sqrt() + r * r * det::asin(w / r);
         w * (5.0 - 2.0 * d) + w * (7.5 - d) - 0.5 * under
     };
-    for (height, draft) in [(1.0, 1.0_f64), (1.0, 30.0), (0.2, 30.0)] {
-        let top = height * det::tan(draft.to_radians());
-        let (counts, volume, edges) = rounded_with_edges(&horn(), height, draft);
-        assert_eq!(counts, [7, 15, 10], "{draft} degrees over {height}");
-        // the seam from the tip: the side at x = 5 - d, sqrt(10 d) below the tip, all the way up
-        let seams = edges.iter().filter(|edge| {
-            let on = |q: &Vec3| {
-                let d = q.z * top / height;
-                (q.x - 5.0 + d).abs() < 1e-7 && ((7.5 - q.y).powi(2) - 10.0 * d).abs() < 1e-6
-            };
-            edge.iter().all(on) && (edge[8].z - edge[0].z).abs() > 0.5 * height
-        });
-        assert_eq!(seams.count(), 1, "{draft} degrees over {height}");
-        assert_volume(volume, integrated(height, top, section));
+    let drafts = [
+        (1.0, 1.0_f64),
+        (1.0, 5.0),
+        (1.0, 20.0),
+        (1.0, 30.0),
+        (0.2, 30.0),
+    ];
+    let rules = [
+        OffsetCornerType::FilletCorner,
+        OffsetCornerType::CurveExtension,
+        OffsetCornerType::LinearExtension,
+    ];
+    for (x, y) in [(0.0, 0.0), (37.3, -12.9), (1000.0, 1000.0)] {
+        for (height, draft) in drafts {
+            let top = height * det::tan(draft.to_radians());
+            for rule in rules {
+                let case = format!("{rule:?}, {draft} degrees over {height} at ({x}, {y})");
+                let (counts, volume, edges) = drafted(&horn(x, y), height, draft, rule);
+                assert_eq!(counts, [7, 15, 10], "{case}");
+                let want = integrated(height, top, section);
+                assert!(
+                    (volume - want).abs() <= 1e-9 * want,
+                    "{case}: {volume}, {want}"
+                );
+                // the seam from the tip: the side at x = 5 - d, sqrt(10 d) below the tip, all the
+                // way up
+                let seams = edges.iter().filter(|edge| {
+                    let on = |q: &Vec3| {
+                        let (d, down) = (q.z * top / height, y + 7.5 - q.y);
+                        (q.x - x - 5.0 + d).abs() < 1e-7
+                            && down > -1e-7
+                            && (down.powi(2) - 10.0 * d).abs() < 1e-6
+                    };
+                    edge.iter().all(on) && (edge[8].z - edge[0].z).abs() > 0.5 * height
+                });
+                assert_eq!(seams.count(), 1, "{case}");
+            }
+        }
     }
 }
 
@@ -349,5 +383,37 @@ fn a_corner_beside_an_arc_drafted_in_runs_along_its_conic() {
         let (counts, volume) = rounded(&curves, 1.0, draft);
         assert_eq!(counts, [4, 6, 4], "{draft} degrees");
         assert_volume(volume, integrated(1.0, top, section));
+    }
+}
+
+/// The half lune of [`a_tip_between_two_arcs_drafted_out_gets_a_cone_about_it`] drafted in: the
+/// outer circle shrinks to 5 - d, the inner one grows to 3 + d, and they cross where
+/// `x = (4 + (5 - d)^2 - (3 + d)^2) / 4 = 5 - 4 d`. The section is what the outer one keeps over the
+/// line y = d up to there, less what the inner one does.
+#[test]
+fn a_tip_between_two_arcs_drafted_in_keeps_its_section() {
+    let curves = outline(
+        &[p(5.0, 0.0), p(-5.0, 0.0), p(-1.0, 0.0)],
+        &[(0, p(0.0, 5.0)), (2, p(2.0, 3.0))],
+    );
+    let section = |d: f64| {
+        // the area over the line y = d under a circle of radius r between u and v along it
+        let over = |r: f64, u: f64, v: f64| {
+            let f = |s: f64| 0.5 * (s * (r * r - s * s).max(0.0).sqrt() + r * r * det::asin(s / r));
+            f(v) - f(u) - d * (v - u)
+        };
+        let (big, small) = (5.0 - d, 3.0 + d);
+        let (cross, level) = (5.0 - 4.0 * d, |r: f64| (r * r - d * d).sqrt());
+        over(big, -level(big), cross) - over(small, -level(small), cross - 2.0)
+    };
+    let top = 0.5 * det::tan(20.0_f64.to_radians());
+    for rule in [
+        OffsetCornerType::FilletCorner,
+        OffsetCornerType::CurveExtension,
+        OffsetCornerType::LinearExtension,
+    ] {
+        let (counts, volume, _) = drafted(&curves, 0.5, 20.0, rule);
+        assert_eq!(counts, [5, 9, 6], "{rule:?}");
+        assert_volume(volume, integrated(0.5, top, section));
     }
 }
