@@ -1,1 +1,0 @@
-offset: a round or chamfer that a face move puts back into leaning walls no longer leaves one of its edges sharp, as in the fillet: it is built whole by a later step, or refused as too large at that edge (#42047)

@@ -552,10 +552,10 @@ struct BodyRevealSource {
 }
 
 /// What is picked in the browser (parts, canvases, joints, motion links, a section, timeline
-/// folders) and the timeline's Shift-click range start, parked with their design in its tab slot while another
-/// design is shown (#6990). They name things by numbers every design reuses, so another design
-/// must never see them; and a design shown only to draw its view window gives them back as they
-/// were.
+/// folders), the timeline's Shift-click range start and the open Edit Point Cloud card, parked with
+/// their design in its tab slot while another design is shown (#6990). They name things by numbers
+/// every design reuses, so another design must never see them; and a design shown only to draw its
+/// view window gives them back as they were.
 #[derive(Default)]
 pub(crate) struct BrowserPicks {
     session: Option<u64>,
@@ -566,6 +566,7 @@ pub(crate) struct BrowserPicks {
     section: Option<(u64, crate::section_look_at::Section)>,
     timeline_groups: Vec<ObjectId>,
     timeline_anchor: Option<String>,
+    cloud_panel: Option<CloudPanel>,
 }
 
 /// The picks of the design shown until now, leaving none.
@@ -580,6 +581,7 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
         section: t.picked_section.take(),
         timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
         timeline_anchor: t.timeline_anchor.take(),
+        cloud_panel: t.cloud_panel.take(),
     }
 }
 
@@ -609,6 +611,7 @@ pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
     t.picked_section = picks.section;
     t.picked_timeline_groups = picks.timeline_groups;
     t.timeline_anchor = picks.timeline_anchor;
+    t.cloud_panel = picks.cloud_panel;
 }
 
 /// Pending presentation requests parked alongside their session in a bounded document slot.
@@ -3914,6 +3917,13 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 ..Default::default()
             },
         );
+        if r.clicked
+            && !r.eye
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_move::coordinates::pick_active(d))
+        {
+            d.pick(&app.session, sel);
+            continue;
+        }
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
         } else if r.clicked
@@ -6729,6 +6739,10 @@ pub(crate) fn sketch_dims(
         let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, shown));
         for line in &lay.lines {
             painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
+        }
+        if annotation {
+            // A datum feature on this dimension puts its triangle on these.
+            crate::model_annotations::keep_dimension_lines(rect, id, &c.id, lay.lines.get(lay.extensions..).unwrap_or_default(), to);
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
