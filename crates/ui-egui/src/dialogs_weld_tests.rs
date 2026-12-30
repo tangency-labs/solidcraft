@@ -61,9 +61,7 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
 
     assert!(matches!(d.kind, Kind::Weld(_)));
     d.inputs[0].items = picks;
-    d.confirm = true;
-    h.frames(2);
-    assert!(h.app.dialog.is_none());
+    press_ok(&mut h);
     assert_eq!(h.app.session.doc.welds.len(), 1);
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(h.app.session.doc.welds.is_empty());
@@ -375,6 +373,9 @@ fn a_fillet_on_sheet_metal_opens_at_the_sheet_thickness() {
     sheet_fillet_size(&app, &mut state, &[pick(0)]);
     let a: f64 = state.panel.size.a.parse().unwrap();
     assert!((a - t / std::f64::consts::SQRT_2).abs() < 0.006, "a {a} on a {t} mm sheet");
+    // (and Leg z opens at the sheet's thickness, not at the leg of an a3: W391)
+    let z: f64 = state.panel.size.z.parse().unwrap();
+    assert!((z - t).abs() < 0.006, "z {z} on a {t} mm sheet");
     state.panel.size.a = "2.5".into();
     sheet_fillet_size(&app, &mut state, &[pick(1)]);
     assert_eq!(state.panel.size.a, "2.5", "a typed size stays");
@@ -1084,6 +1085,10 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
     dialog.panel.pick_type(WeldType::Fillet);
     dialog.panel.closed_run = true;
     assert_eq!(params(&dialog).unwrap().get("extent").cloned(), Some(json!(["0", "25"])), "a fillet round its joint takes From/To too (#24180 W10)");
+    // a weld previewed that runs along no path (a relief filled) has none (W126)
+    dialog.panel.no_path = true;
+    assert!(params(&dialog).unwrap().get("extent").is_none(), "no path, no From/To");
+    dialog.panel.no_path = false;
 
     let mut app = app();
     let start = json!([{"face":[0.0,-20.0,8.0],"body":"Body 1","index":4}]);
@@ -1181,6 +1186,10 @@ fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_t
     assert_eq!(["mitred", "rounded", "wrapped"].map(|c| dialog.panel.corner_next(c, true)), ["rounded", "wrapped", "mitred"]);
     // over a fold of the parts rounded is the wrapped shape: never offered there (W128)
     assert_eq!(["mitred", "wrapped"].map(|c| dialog.panel.corner_next(c, false)), ["wrapped", "mitred"]);
+    // a straight run whose weld is then refused does not offer Corners again (B10-U6)
+    dialog.panel.no_corners = true;
+    show_preview(&mut dialog, Err("refused".into()));
+    assert!(dialog.panel.no_corners);
 }
 
 #[test]
@@ -1274,6 +1283,20 @@ fn spot_row_weld(h: &mut crate::scenario::Harness, rule: &Value) -> u64 {
     h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap()
 }
 
+/// Presses OK in the open Weld panel and runs frames until it has closed. Beads with many edges (six
+/// spots, not four) are measured on a thread of their own before they are placed, and OK waits for
+/// it: how many frames that takes depends on how busy the machine is (#40903).
+fn press_ok(h: &mut crate::scenario::Harness) {
+    h.app.dialog.as_mut().expect("the Weld panel is open").confirm = true;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    h.frame();
+    while h.app.dialog.as_ref().is_some_and(|d| d.op_auto.ok_waiting.is_some()) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        h.frame();
+    }
+    assert!(h.app.dialog.is_none(), "OK closes the panel: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+}
+
 /// #36001: a row of spots along an edge (made by command, by count or by pitch) opens in the panel
 /// with its edge, its inset and its count or pitch, and OK keeps the whole weld; a count typed in
 /// its box lays that many. The sheet picked under it stays the sheet under it, no second spot.
@@ -1299,9 +1322,7 @@ fn a_row_of_spots_opened_in_the_panel_stays_a_row() {
         let Kind::Weld(state) = &d.kind else { panic!() };
         assert_eq!((state.panel.spot_row, state.panel.size.o.as_str()), (Some(row), "10"));
         assert_eq!(state.panel.spot_points.len(), 1, "one click beside the edge");
-        d.confirm = true;
-        h.frames(4);
-        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        press_ok(&mut h);
         assert_eq!(saved(&h), before, "OK with nothing changed keeps the row");
         edit(&mut h.app, id);
         h.frames(2);
@@ -1318,8 +1339,7 @@ fn a_row_of_spots_opened_in_the_panel_stays_a_row() {
         let Kind::Weld(state) = &mut d.kind else { panic!() };
         state.panel.size.o = "10".into();
         state.panel.size.n = "6".into();
-        d.confirm = true;
-        h.frames(4);
+        press_ok(&mut h);
         let mut six = before;
         six.settings.size.insert("n".into(), 6.0);
         assert_eq!(saved(&h).settings, six.settings, "six spots, the rest as it was");
@@ -1466,9 +1486,7 @@ fn a_fillet_saved_with_only_a_leg_or_a_throat_keeps_its_size() {
         let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
         let saved = h.app.session.doc.welds[0].settings.size.clone();
         edit(&mut h.app, id);
-        h.app.dialog.as_mut().expect("the Weld panel is open").confirm = true;
-        h.frames(2);
-        assert!(h.app.dialog.is_none(), "{size} {by_leg}: OK closes the panel");
+        press_ok(&mut h);
         assert_eq!(h.app.session.doc.welds.len(), 1);
         let kept = &h.app.session.doc.welds[0].settings;
         assert_eq!(kept.size.get(key), saved.get(key), "{size} {by_leg}: {:?}", kept.size);

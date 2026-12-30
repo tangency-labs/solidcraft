@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.tab.view.preview_selection": "Preview Selection"
+  },
+  "ar": {
+    "cmd.tab.view.preview_selection": "معاينة التحديد"
+  },
+  "de": {
+    "cmd.tab.view.preview_selection": "Auswahl in der Vorschau anzeigen"
+  },
+  "he": {
+    "cmd.tab.view.preview_selection": "תצוגה מקדימה של הבחירה"
+  },
+  "ja": {
+    "cmd.tab.view.preview_selection": "選択をプレビュー"
+  },
+  "ko": {
+    "cmd.tab.view.preview_selection": "선택 항목 미리 보기"
+  },
+  "vi": {
+    "cmd.tab.view.preview_selection": "Xem trước lựa chọn"
+  },
+  "zh": {
+    "cmd.tab.view.preview_selection": "预览所选内容"
+  }
+}

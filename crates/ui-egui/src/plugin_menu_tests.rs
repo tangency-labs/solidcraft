@@ -39,6 +39,20 @@ fn harness_after_plugin_scan() -> Harness {
     h
 }
 
+/// The frames drawn in a second at rest, once plugins have heard of the design's last change. They
+/// hear it on a worker a tenth of a second of frame time after it, and the window draws every 50 ms
+/// until the worker answers: counted meanwhile, the frames say how busy the machine is (#42219).
+/// Each frame here waits for the answer, so it takes the same frames on any machine.
+fn frames_at_rest_after_plugin_events(h: &mut Harness) -> usize {
+    let heard = (0..30).any(|_| {
+        h.frame();
+        crate::plugin_events::drain(&mut h.app).unwrap();
+        crate::plugin_events::idle(&h.app)
+    });
+    assert!(heard, "plugins hear of a design at rest within 30 frames (0.5 s of frame time)");
+    h.frames_at_rest(1.0, 0.016)
+}
+
 fn gear_schema() -> Value {
     json!({"type":"object","required":["module","teeth"],"properties":{
         "module":{"type":"number","title":"Module","description":"Tooth size","unit":"mm","exclusiveMinimum":0,"maximum":50,"default":2},
@@ -1862,6 +1876,40 @@ fn hook_dialog_harness() -> crate::scenario::Harness {
     h.app.home.open = false;
     open_entry(&mut h.app, 0, 0);
     h
+}
+
+#[test]
+fn tool_form_plugin_cancel_preserves_metadata_and_close_hides_panel() {
+    use crate::{module_host::Describe, ui_intent::ModuleId};
+    let mut h = hook_dialog_harness();
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook = None;
+    h.frames(3);
+    let key = format!("tool:plugin:{}", h.app.plugin_menu.dialog().unwrap().id);
+    let describe =
+        |h: &crate::scenario::Harness| h.app.describe_modules(&h.ctx, Describe { module: Some(ModuleId::new(&key).unwrap()), all: false }).unwrap();
+    let instance = describe(&h)["modules"][0]["instance"].clone();
+    let set = |h: &mut crate::scenario::Harness, phase| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = json!({"node":format!("{key}/plugin_field_width"),"instance":instance,"act":{"set":{"number":2.0}},"phase":phase});
+        h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+        h.frames(2);
+        rx.try_recv().unwrap()["result"]["results"][0]["outcome"].clone()
+    };
+    let width = |h: &crate::scenario::Harness| {
+        let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
+        let field = &fields.iter().find(|(f, _)| f.key == "width").unwrap().0;
+        (params(fields).unwrap()["width"].clone(), field.edited, field.folder_chosen)
+    };
+    assert_eq!(set(&mut h, "live"), "handled");
+    assert_eq!(width(&h).0, json!(2.0));
+    assert_eq!(set(&mut h, "cancel"), "handled");
+    assert_eq!(width(&h), (json!(1.0), false, false));
+    assert_eq!(set(&mut h, "live"), "handled");
+    assert_eq!(set(&mut h, "commit"), "handled");
+    assert_eq!(width(&h), (json!(2.0), true, false));
+    h.app.plugin_menu.dialogs.clear();
+    assert_eq!(describe(&h)["modules"], json!([]));
+    assert_eq!(set(&mut h, "commit"), "stale");
 }
 
 #[test]
@@ -3733,7 +3781,7 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
         }
         let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
         assert!(settled.0.left() >= window.left() && settled.0.right() <= window.right(), "{size:?} {label:?}: within the window: {settled:?}");
-        (settled.0.width(), settled.1, h.frames_at_rest(1.0, 0.016))
+        (settled.0.width(), settled.1, frames_at_rest_after_plugin_events(&mut h))
     };
     for size in [[1600.0, 1000.0], [1280.0, 720.0], [640.0, 480.0], [420.0, 700.0]] {
         let (card, full, rest) = drawn(size, None, place);
@@ -3798,7 +3846,7 @@ fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales(
                     "{name} at scale {scale} frame {step}: shifted sideways from {settled:?} to {now:?}"
                 );
             }
-            let rest = h.frames_at_rest(1.0, 0.016);
+            let rest = frames_at_rest_after_plugin_events(&mut h);
             assert!(rest <= 2, "{name} at scale {scale}: kept redrawing at rest ({rest} frames)");
         }
     }
@@ -3836,7 +3884,13 @@ fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales(
     h.frames(4);
     let narrow = h.ctx.memory(|m| m.area_rect(window)).unwrap();
     assert!(narrow.width() < wide.width() - 20.0, "hiding long dropdown narrows card: {wide:?} -> {narrow:?}");
-    assert!(h.frames_at_rest(1.0, 0.016) <= 2, "narrowed card settles at rest");
+    let rest = frames_at_rest_after_plugin_events(&mut h);
+    assert!(rest <= 2, "narrowed card settles at rest ({rest} frames, asked by {:?})", h.ctx.repaint_causes());
+    let after = h.ctx.memory(|m| m.area_rect(window)).unwrap();
+    assert!(
+        (after.left() - narrow.left()).abs() < 0.01 && (after.width() - narrow.width()).abs() < 0.01,
+        "narrowed card stays where it is: {narrow:?} -> {after:?}"
+    );
 }
 
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
@@ -4432,6 +4486,27 @@ fn ungranted_command_groups_keep_run_off_and_are_named() {
     assert!(app.plugin_menu.dialog().unwrap().ready(&app).is_ok());
 }
 
+/// #43673: the floating form was only as wide as its labels need, which left a folder field's box
+/// about four letters of the path.
+#[test]
+fn a_folder_field_keeps_room_to_read_its_path() {
+    let schema = json!({"type":"object","properties":{
+        "folder":{"type":"string","title":"Folder (over 1 MB)","format":"directory"}
+    }});
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.pick_folder = Some(Box::new(|_: &str| Box::pin(std::future::ready(None))));
+    let mut command = entry("export", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    h.frames(3);
+    let browse = tr!(h.app, "ui.plugin_dialog_browse").to_owned();
+    let button = h.widgets(&browse)[0];
+    // The row's label and its box answer to the same name, on one line: Browse comes under them.
+    let row = h.widgets("Folder (over 1 MB)")[0];
+    assert!(button[1] > row[1] + 10.0, "Browse takes room from the box: {row:?} {button:?}");
+}
+
 /// A directory field gets Browse when the host has a folder picker, and no button otherwise.
 /// The picked folder is the value sent to the plugin. A plain string field stays a text box.
 /// Run refuses a folder outside the install grant, and the grant is unchanged. Paste still
@@ -4491,7 +4566,7 @@ fn a_directory_field_browses_a_folder_and_an_outside_folder_stays_ungranted() {
     h.frames(2);
     assert_eq!(h.widgets(&browse).len(), 1, "only the directory field has Browse");
     let y = |label: &str| h.widgets(label)[0][1];
-    assert!((y(&browse) - y("Folder")).abs() < (y(&browse) - y("Note")).abs(), "Browse sits on the folder row, not the plain string");
+    assert!(y("Folder") < y(&browse) && y(&browse) < y("Note"), "Browse sits under the folder box, before the plain string");
     let grants = h.app.session.plugin_state.grants["files"].folders.clone();
     h.step(&json!({"widget": browse})).unwrap();
     h.frames(2);
@@ -4519,6 +4594,89 @@ fn a_directory_field_browses_a_folder_and_an_outside_folder_stays_ungranted() {
     run(&mut h.app).unwrap();
     let request = h.app.control_held.back().expect("the allowed folder is sent to the plugin");
     assert_eq!(request.params["params"]["params"], sent);
+}
+
+/// A folder a plugin may read for one run is one the person picked: with Browse, or by typing it
+/// in the window. Any other path needs a folder granted before.
+#[test]
+fn a_plugin_reads_only_the_folder_the_person_picked() {
+    let mut h = crate::scenario::Harness::new();
+    let picked = h.dir.join("picked");
+    let other = h.dir.join("picked2");
+    std::fs::create_dir_all(&picked).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let text = picked.to_string_lossy().into_owned();
+    let mut command = entry("make", "edit", json!([]));
+    command.input_schema = json!({"type":"object","properties":{
+        "library":{"type":"string","title":"Library","format":"directory","x-solidcraft-grant":"read"}
+    }});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    let answer = text.clone();
+    h.app.services.pick_folder = Some(Box::new(move |_: &str| Box::pin(std::future::ready(Some(answer.clone())))));
+    let open = |h: &mut crate::scenario::Harness| {
+        h.app.plugin_menu.dialogs.clear();
+        open_entry(&mut h.app, 0, 0);
+        h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+        h.frames(4);
+        crate::scenario::rect_of("plugin_dialog:field:library").expect("the folder field").center()
+    };
+    // The field's text, and the folders its run would be given.
+    let folders = |h: &crate::scenario::Harness| {
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        let shown = dialog.fields.iter().flatten().find_map(|(_, input)| if let Input::Text(text) = input { Some(text.clone()) } else { None });
+        (shown.unwrap(), dialog.folder_consent().unwrap().folders.into_iter().map(|grant| grant.folder).collect::<Vec<_>>())
+    };
+
+    let at = open(&mut h);
+    h.call("ui.click", json!({"x": at.x, "y": at.y}));
+    h.call("ui.text", json!({"text": text}));
+    h.frames(6);
+    assert_eq!(folders(&h), (text.clone(), Vec::new()), "a script typed it");
+    assert!(run(&mut h.app).unwrap_err().contains("no applicable folder grant"));
+    assert!(h.app.control_held.is_empty(), "nothing runs");
+
+    let at = open(&mut h);
+    for pressed in [true, false] {
+        h.frame_with(crate::test_support::pointer(at, pressed));
+    }
+    h.frame_with(vec![egui::Event::Text(text.clone())]);
+    h.frames(2);
+    let (shown, given) = folders(&h);
+    assert_eq!((shown, given.len()), (text.clone(), 1), "the person typed it");
+    h.call("ui.text", json!({"text": "2"}));
+    h.frames(4);
+    assert_eq!(folders(&h), (other.to_string_lossy().into_owned(), Vec::new()), "a script made it another folder");
+    assert!(run(&mut h.app).is_err());
+
+    open(&mut h);
+    let browse = tr!(h.app, "ui.plugin_dialog_browse").to_owned();
+    h.step(&json!({"widget": browse})).unwrap();
+    h.frames(2);
+    assert_eq!(folders(&h).1.len(), 1, "the person picked it in the folder window");
+}
+
+/// Typing that a frame holds back is still scripted in the frame that gets it.
+#[test]
+fn input_held_for_the_next_frame_keeps_where_it_came_from() {
+    let mut h = crate::scenario::Harness::new();
+    h.frames(2);
+    assert!(!h.app.scripted_input);
+    // A click after typing waits a frame.
+    h.app.synthetic.push(egui::Event::Text("a".into()));
+    h.app
+        .synthetic
+        .extend(crate::test_support::pointer(egui::pos2(5.0, 5.0), true).into_iter().filter(|e| matches!(e, egui::Event::PointerButton { .. })));
+    h.frame();
+    assert!(h.app.synthetic.is_empty() && !h.app.held_click.is_empty(), "the click is held");
+    assert!(h.app.scripted_input);
+    h.frame();
+    assert!(h.app.held_click.is_empty() && h.app.scripted_input, "the frame that gets it");
+    h.frame();
+    assert!(!h.app.scripted_input, "and only that long");
+    h.frame_with(vec![egui::Event::Text("b".into())]);
+    assert!(!h.app.scripted_input, "what the person types is theirs");
 }
 
 #[test]
@@ -6028,7 +6186,7 @@ mod native {
     fn the_first_plugin_preview_fits_once_and_reopening_fits_again() {
         let root = view_package("preview-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let fit = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "fit").unwrap();
@@ -6082,7 +6240,7 @@ mod native {
     fn the_first_plugin_preview_applies_home_and_a_preview_without_a_view_command_leaves_the_camera() {
         let root = view_package("preview-home");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let home = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "home").unwrap();
@@ -6108,7 +6266,7 @@ mod native {
     fn a_sketch_only_first_plugin_preview_fits_once_and_a_later_solid_keeps_the_camera() {
         let root = view_package("preview-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let sketch = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "sketch").unwrap();
@@ -6145,7 +6303,7 @@ mod native {
     fn an_unchanged_visible_sketch_is_included_in_the_first_plugin_preview_fit() {
         let root = view_package("preview-unchanged-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[100,20],"p1":[120,30]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
@@ -6186,7 +6344,7 @@ mod native {
     fn a_sketch_a_plugin_consumes_does_not_widen_its_first_preview_fit() {
         let root = view_package("preview-consumed-sketch-fit");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let entry = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "consumed").unwrap();
@@ -6229,7 +6387,7 @@ mod native {
     fn an_empty_first_plugin_preview_applies_home_once_and_a_later_solid_keeps_the_camera() {
         let root = view_package("preview-empty-home");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         let zero = h.app.plugin_menu.listed[0].entries.iter().position(|e| e.name == "zero").unwrap();
@@ -6257,7 +6415,7 @@ mod native {
     fn a_view_command_from_a_plugin_moves_the_camera_and_an_edit_without_one_leaves_it() {
         let root = view_package("camera");
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.plugin_menu.listed = list(&h.app, Some(&root));
         assert_eq!(h.app.plugin_menu.listed.len(), 1);
         let index = |name: &str| h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == name).expect(name);
@@ -6895,8 +7053,10 @@ fn annotated_folder_fields_grant_only_edited_visible_values_for_the_internal_req
     let browse = crate::scenario::handle_at("plugin_dialog:browse:folder").expect("Browse has a separate handle");
     assert_ne!(editor, browse);
     h.step(&json!({"click":{"handle":"plugin_dialog:field:folder"}})).unwrap();
-    h.step(&json!({"key":"A","ctrl":true,"cmd":true})).unwrap();
-    h.step(&json!({"text":pasted.to_string_lossy()})).unwrap();
+    // Typed in the window: only the person picks the folder a run may read.
+    let all = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    h.frame_with_modifiers(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all }], all);
+    h.frame_with_modifiers(vec![egui::Event::Text(pasted.to_string_lossy().into_owned())], egui::Modifiers::NONE);
     let consent = h.app.plugin_menu.dialog().unwrap().folder_consent().unwrap();
     assert_eq!(consent.folders[0].folder, std::fs::canonicalize(&pasted).unwrap());
     run(&mut h.app).unwrap();
@@ -6913,6 +7073,86 @@ fn annotated_folder_fields_grant_only_edited_visible_values_for_the_internal_req
     fields.iter_mut().find(|(f, _)| f.key == "use_library").unwrap().1 = Input::Boolean(false);
     refresh_conditions(fields);
     assert!(dialog.folder_consent().unwrap().folders.is_empty(), "a hidden value adds no grant");
+}
+
+fn directory_intent_harness() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema = json!({"type":"object","required":["folder"],"properties":{
+        "folder":{"type":"string","format":"directory","x-solidcraft-grant":"read"}
+    }});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.services.pick_folder = Some(Box::new(|_| Box::pin(std::future::pending())));
+    open_entry(&mut h.app, 0, 0);
+    h.frames(3);
+    h
+}
+
+fn set_directory_intent(h: &mut crate::scenario::Harness, phase: &str, path: &std::path::Path) {
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    let key = format!("tool:plugin:{id}");
+    let p = json!({
+        "node":format!("{key}/plugin_field_folder"),
+        "instance":{"module":key,"instance":id},
+        "act":{"set":{"text":path.to_string_lossy()}},
+        "phase":phase
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.frames(2);
+    assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "handled");
+}
+
+#[test]
+fn directory_intent_never_grants_consent_for_a_fresh_field() {
+    let mut h = directory_intent_harness();
+    let path = h.dir.clone();
+    set_directory_intent(&mut h, "commit", &path);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let (field, input) = &dialog.fields.as_ref().unwrap()[0];
+    assert_eq!(*input, Input::Text(path.to_string_lossy().into_owned()));
+    assert!(field.edited, "Commit still records the draft edit");
+    assert!(dialog.folder_consent().unwrap().folders.is_empty());
+    assert!(dialog.ready(&h.app).unwrap_err().contains("file path has no applicable folder grant"));
+}
+
+#[test]
+fn directory_intent_revokes_browsed_consent_on_live_and_cancel_cannot_restore_it() {
+    let mut h = directory_intent_harness();
+    let chosen = h.dir.join("chosen");
+    let other = h.dir.join("other");
+    std::fs::create_dir(&chosen).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    apply_browsed_folder(&mut h.app, id, "folder", chosen.to_string_lossy().into_owned());
+    h.frames(2);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let consent = dialog.folder_consent().unwrap();
+    assert_eq!(consent.folders.len(), 1);
+    assert_eq!(consent.folders[0].folder, std::fs::canonicalize(&chosen).unwrap());
+    assert!(consent.folders[0].read && !consent.folders[0].write);
+    assert!(dialog.ready(&h.app).is_ok());
+
+    for (phase, expected) in [("live", &other), ("cancel", &chosen)] {
+        set_directory_intent(&mut h, phase, &other);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap()["folder"], expected.to_string_lossy().as_ref());
+        assert!(dialog.folder_consent().unwrap().folders.is_empty(), "{phase} cannot grant consent");
+        assert!(dialog.ready(&h.app).unwrap_err().contains("file path has no applicable folder grant"));
+    }
+
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:folder"}})).unwrap();
+    // Typed in the window: only the person picks the folder a run may read.
+    let all = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    h.frame_with_modifiers(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: all }], all);
+    h.frame_with_modifiers(vec![egui::Event::Text(other.to_string_lossy().into_owned())], egui::Modifiers::NONE);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    let consent = dialog.folder_consent().unwrap();
+    assert_eq!(consent.folders.len(), 1);
+    assert_eq!(consent.folders[0].folder, std::fs::canonicalize(&other).unwrap());
+    assert!(dialog.ready(&h.app).is_ok());
 }
 
 #[test]
@@ -7027,7 +7267,7 @@ fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
         h.app.preview.busy
     });
     assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
-    let rest = h.frames_at_rest(1.0, 0.016);
+    let rest = frames_at_rest_after_plugin_events(&mut h);
     assert!(rest <= 2, "{rest} frames drawn in a second at rest");
 }
 
