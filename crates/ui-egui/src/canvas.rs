@@ -1691,9 +1691,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 let thick = 2.0 * v.abs();
                 let thick = if crate::tool_modifiers::manipulator_free() { thick } else { (thick / step).round() * step };
                 if let Kind::Section { thickness, .. } = &mut d.kind {
-                    let s = format!("{:.4}", thick.max(0.0));
-                    let s = s.trim_end_matches('0').trim_end_matches('.');
-                    *thickness = format!("{} mm", if s.is_empty() { "0" } else { s });
+                    // In the design's unit, as the Distance arrow beside it writes.
+                    let thick = thick.max(0.0);
+                    *thickness = if crate::tool_modifiers::manipulator_free() {
+                        crate::length_input::model(&app.session.doc, (thick * 1e4).round() / 1e4)
+                    } else {
+                        format_len_triad_drag(&app.session.doc, thick, step, app.preferences.length_decimals)
+                    };
                 }
             }
             let ink = if r.hovered() || r.dragged() { t.accent } else { t.manipulator };

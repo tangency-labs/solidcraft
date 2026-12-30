@@ -462,6 +462,52 @@ fn the_dialog_keeps_a_slice_and_opens_on_it() {
     assert!(matches!(&kind, Some(crate::dialogs::Kind::Section { slice: true, thickness, .. }) if thickness == "3 mm"), "{kind:?}");
 }
 
+/// In an inch design the fields the dialog fills in for a section made elsewhere read in inches,
+/// not in millimetres.
+#[test]
+fn the_dialog_opens_on_a_slice_in_the_designs_unit() {
+    let mut h = harness();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("solid.box", json!({"length":2,"width":1,"height":1})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":0.5,"slice":0.125})).unwrap();
+    crate::dialogs::edit_section_plane(&mut h.app, Some(1));
+    let kind = h.app.dialog.as_ref().map(|d| d.kind.clone());
+    let Some(crate::dialogs::Kind::Section { offset, thickness, .. }) = kind else { panic!("{kind:?}") };
+    assert_eq!(thickness, "0.125 in");
+    assert!(offset.ends_with("0.5 in"), "{offset}");
+}
+
+/// Dragging a slice's thickness writes it in the design's unit.
+#[test]
+fn dragging_a_slice_thickness_writes_the_designs_unit() {
+    let mut h = box_in_view();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.frames(2);
+    menu_at(&mut h, [20.0, 15.0, 20.0]);
+    pick(&mut h, "Section View");
+    if let Some(crate::dialogs::Kind::Section { slice, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (*slice, *thickness) = (true, "0.5 in".into());
+    }
+    h.frames(3);
+    // The thickness arrow runs from wall to wall, 22 points beside the Distance arrow.
+    let mut at = |z: f64| h.at(&json!({"world": [20, 15, z]})).unwrap();
+    let (centre, wall, to) = (at(20.0), at(20.0 + 6.35), at(20.0 + 9.0));
+    let along = [wall[0] - centre[0], wall[1] - centre[1]];
+    let len = cad_geom::det::hypot(along[0], along[1]);
+    let mut side = [-along[1] / len * 22.0, along[0] / len * 22.0];
+    if side[1] > 0.0 {
+        side = [-side[0], -side[1]];
+    }
+    let beside = |p: [f64; 2]| json!([p[0] + side[0], p[1] + side[1]]);
+    h.step(&json!({"drag": [beside(wall), beside(to)]})).unwrap();
+    h.frames(2);
+    let kind = h.app.dialog.as_ref().map(|d| d.kind.clone());
+    let Some(crate::dialogs::Kind::Section { thickness, .. }) = kind else { panic!("{kind:?}") };
+    assert!(thickness.ends_with(" in"), "{thickness}");
+    let t = crate::length_input::eval(&h.app.session.doc, &thickness, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((t - 18.0).abs() < 3.0, "dragged out to 18 mm thick: {thickness}");
+}
+
 /// Apply keeps a new section, as Save does, and leaves the dialog open with no plane picked for
 /// the next one, which Save then keeps beside it.
 #[test]

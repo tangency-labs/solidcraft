@@ -11691,10 +11691,10 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
             // Inspection references are session picks. If the geometry changed,
             // edit the cut that is actually on show instead of moving it on open.
             if !section::still_matches(&app.session, d, plane) {
-                section_from_geometry(d, plane, hatch, edit);
+                section_from_geometry(d, &app.session.doc, plane, hatch, edit);
             }
         }
-        None if geometry => section_from_geometry(d, plane, section_hatch, edit),
+        None if geometry => section_from_geometry(d, &app.session.doc, plane, section_hatch, edit),
         None if edit.is_some() => {
             d.kind = Kind::Section {
                 placement: Default::default(),
@@ -11715,22 +11715,20 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         && let Some(p) = app.session.saved_section_plane(saved, id)
         && let Some(p) = app.session.shown_section_planes(vec![p.clone()]).first()
     {
-        section::follow::restore(d, saved, p);
+        section::follow::restore(d, &app.session.doc, saved, p);
     } else {
         section::follow::detach(d);
     }
     // A slice opens as one, with its thickness.
     if let Some(&t) = app.session.section_slices.get(&plane.id) {
-        set_section_slice(d, t);
+        set_section_slice(d, &app.session.doc, t);
     }
 }
 
 /// Show a Section Analysis dialog's plane as a slice `t` thick (mm).
-fn set_section_slice(d: &mut Dialog, t: f64) {
+fn set_section_slice(d: &mut Dialog, doc: &solidcraft_engine::doc::Document, t: f64) {
     if let Kind::Section { slice, thickness, flip, .. } = &mut d.kind {
-        let s = format!("{t:.4}");
-        let s = s.trim_end_matches('0').trim_end_matches('.');
-        (*slice, *flip, *thickness) = (true, false, format!("{} mm", if s.is_empty() { "0" } else { s }));
+        (*slice, *flip, *thickness) = (true, false, crate::length_input::model(doc, (t * 1e4).round() / 1e4));
     }
 }
 
@@ -11897,10 +11895,16 @@ pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog) {
     let planes = app.session.section.iter().chain(&app.session.section_hidden);
     let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
     let edit = (app.session.section.len() + app.session.section_hidden.len() > 1).then_some(plane.id);
-    section_from_geometry(d, *plane, app.session.section_hatch, edit);
+    section_from_geometry(d, &app.session.doc, *plane, app.session.section_hatch, edit);
 }
 
-fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
+fn section_from_geometry(
+    d: &mut Dialog,
+    doc: &solidcraft_engine::doc::Document,
+    plane: solidcraft_engine::SectionPlane,
+    hatch: bool,
+    edit: Option<u64>,
+) {
     d.extra.remove("pivot");
     let o = [plane.origin.x, plane.origin.y, plane.origin.z];
     let n = [plane.normal.x, plane.normal.y, plane.normal.z];
@@ -11909,7 +11913,7 @@ fn section_from_geometry(d: &mut Dialog, plane: solidcraft_engine::SectionPlane,
     // A positive distance moves the cut against the normal.
     d.kind = Kind::Section {
         placement: Default::default(),
-        offset: format!("{} mm", 0.0 - distance),
+        offset: crate::length_input::model(doc, 0.0 - distance),
         flip,
         hatch,
         add: false,
@@ -11979,9 +11983,9 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
             && matches!(d.kind, Kind::Section { .. })
         {
             if !d.extra.contains_key("plane") && !d.inputs.first().is_some_and(|i| !i.items.is_empty()) {
-                section_from_geometry(d, c, hatch, Some(c.id));
+                section_from_geometry(d, &app.session.doc, c, hatch, Some(c.id));
                 if let Some(&t) = app.session.section_slices.get(&c.id) {
-                    set_section_slice(d, t);
+                    set_section_slice(d, &app.session.doc, t);
                 }
             }
             // Save keeps the section opened, even where another one has the same cut.
@@ -11995,10 +11999,11 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
     app.start_section_edit();
     let Some(mut d) = app.dialog.take() else { return };
     if matches!(d.kind, Kind::Section { .. }) {
-        section_from_geometry(&mut d, solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal }, saved.hatch, None);
-        section::follow::restore(&mut d, saved.id, p);
+        let plane = solidcraft_engine::SectionPlane { id: 0, origin: p.origin, normal: p.normal };
+        section_from_geometry(&mut d, &app.session.doc, plane, saved.hatch, None);
+        section::follow::restore(&mut d, &app.session.doc, saved.id, p);
         if let Some(t) = p.slice {
-            set_section_slice(&mut d, t);
+            set_section_slice(&mut d, &app.session.doc, t);
         }
         d.extra.insert("saved".into(), json!(name));
     }
