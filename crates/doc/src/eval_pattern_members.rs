@@ -105,7 +105,9 @@ pub(super) fn combine_keys(doc: &Document, st: &ModelState, src: &Feature) -> Re
 /// unique. Distinct tools must also have distinct identities before either can be selected.
 pub(super) fn tool_keys(st: &ModelState, src: &Feature, tools: &[Traced]) -> Vec<Option<PatternMemberKey>> {
     let sketch = match &src.kind {
-        FeatureKind::Extrude { sketch, thin: None, .. } | FeatureKind::Revolve { sketch, .. } | FeatureKind::Sweep { sketch, .. } => Some(*sketch),
+        FeatureKind::Extrude { sketch, thin: None, .. }
+        | FeatureKind::Revolve { sketch, thin: None, .. }
+        | FeatureKind::Sweep { sketch, thin: None, .. } => Some(*sketch),
         _ => None,
     };
     if let Some(sketch) = sketch {

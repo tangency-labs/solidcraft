@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.thin_revolve": "Thin revolve",
+    "ui.thin_sweep": "Thin sweep"
+  },
+  "de": {
+    "ui.thin_revolve": "Dünnwandig drehen",
+    "ui.thin_sweep": "Dünnwandig austragen"
+  },
+  "ar": {
+    "ui.thin_revolve": "دوران رقيق",
+    "ui.thin_sweep": "كنس رقيق"
+  },
+  "he": {
+    "ui.thin_revolve": "סיבוב דק",
+    "ui.thin_sweep": "סחיפה דקה"
+  },
+  "ja": {
+    "ui.thin_revolve": "薄肉回転",
+    "ui.thin_sweep": "薄肉スイープ"
+  },
+  "ko": {
+    "ui.thin_revolve": "얇은 벽 회전",
+    "ui.thin_sweep": "얇은 벽 스윕"
+  },
+  "vi": {
+    "ui.thin_revolve": "Xoay tròn thành mỏng",
+    "ui.thin_sweep": "Quét thành mỏng"
+  },
+  "zh": {
+    "ui.thin_revolve": "薄壁旋转",
+    "ui.thin_sweep": "薄壁扫掠"
+  }
+}

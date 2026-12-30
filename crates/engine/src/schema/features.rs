@@ -22,7 +22,7 @@ use super::types::{
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
     SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, WallCornersParam, WallEndsParam,
-    feature_common, present,
+    feature_common, flattened, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -296,14 +296,25 @@ pub struct ExtrudeParams {
     /// Names for the new bodies, in order.
     #[serde(default)]
     pub body_names: Option<StringList>,
+    #[serde(flatten, deserialize_with = "flattened")]
+    pub wall: ThinWallKeys,
+    /// With `thin`. Default true: the wall's offsets of one spline or ellipse on one side are one
+    /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
+}
+
+/// A thin wall as the profile, as `features::thin_wall` reads it for Extrude, Revolve and Sweep.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ThinWallKeys {
     /// A thin wall along sketch curves, or along the outline of `profiles`, instead of solid
     /// profiles.
     // `skip_serializing_if` keeps schemars from writing `default: null`, which `bool` refuses.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub thin: Option<bool>,
-    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch. Not
-    /// with `profiles`.
+    /// With `thin`: the curves the wall follows. Default: every drawn curve of the sketch, but not
+    /// a revolve's axis or a sweep's path and rails. Not with `profiles`.
     #[serde(default)]
     pub curves: Option<StringList>,
     /// With `thin`: the wall's thickness.
@@ -322,10 +333,6 @@ pub struct ExtrudeParams {
     /// With `thin`: how the wall turns the outer side of its corners. Default: mitre.
     #[serde(default)]
     pub wall_corners: Option<WallCornersParam>,
-    /// With `thin`. Default true: the wall's offsets of one spline or ellipse on one side are one
-    /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
-    #[serde(default)]
-    pub whole_curves: Option<bool>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.
@@ -440,6 +447,8 @@ pub struct RevolveParams {
     /// material, the first named `body_name`. Default: false.
     #[serde(default)]
     pub keep_removed: Option<bool>,
+    #[serde(flatten, deserialize_with = "flattened")]
+    pub wall: ThinWallKeys,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -902,6 +911,8 @@ pub struct SweepParams {
     /// saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    #[serde(flatten, deserialize_with = "flattened")]
+    pub wall: ThinWallKeys,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

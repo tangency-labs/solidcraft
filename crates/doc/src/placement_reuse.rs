@@ -692,6 +692,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             join_profile_curves: _,
             to,
             to_ref,
+            thin: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -717,6 +718,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             targets,
             target_features,
             whole_curves: _,
+            thin: _,
         } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, components, before, &body.0, f.component),

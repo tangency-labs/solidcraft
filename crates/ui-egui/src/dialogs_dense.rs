@@ -1297,59 +1297,23 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
-            let Kind::Extrude {
-                direction,
-                auto_op,
-                smart,
-                taper,
-                taper_present,
-                taper2,
-                all2,
-                start,
-                offset_start,
-                symmetric_offset,
-                thin,
-                wall,
-                wall_side,
-                wall2,
-                wall_ends,
-                wall_corners,
-                ..
-            } = &mut d.kind
+            let Kind::Extrude { direction, auto_op, smart, taper, taper_present, taper2, all2, start, offset_start, symmetric_offset, wall, .. } =
+                &mut d.kind
             else {
                 return enter;
             };
 
-            let was_thin = *thin;
+            let was_thin = wall.on;
             let was_reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
             let mut reverse = was_reversed;
-            let second_wall = *wall_side == 3;
             let kept = keep_removed_value(&d.extra);
             let mut keep = kept;
-            let thin_tip = extrude_tip("Thin Extrude", tr!("ui.extrude_thin_tip"));
+            let tips = crate::dialogs_wall::Tips::new("Thin Extrude");
             let reverse_tip = extrude_tip("Reverse Direction", tr!("ui.extrude_reverse_tip"));
-            let location_tip = extrude_tip("Wall Location", tr!("ui.extrude_location_tip"));
-            let wall_tip = extrude_tip("Wall Thickness", tr!("ui.extrude_wall_tip"));
-            let outside_tip = extrude_tip("Thickness Outside", tr!("ui.extrude_outside_tip"));
-            let ends_tip = extrude_tip("ui.extrude_wall_ends", tr!("ui.extrude_wall_ends_tip"));
-            let corners_tip = extrude_tip("ui.extrude_wall_corners", tr!("ui.extrude_wall_corners_tip"));
-            let open_ends = d.inputs.first().is_none_or(|input| wall_ends_shown(&input.items));
-            let mut options = vec![Field::toggle("thin", "Thin Extrude", thin).with_help(&thin_tip)];
+            let open_ends = d.inputs.first().is_none_or(|input| crate::dialogs_wall::open_ends(&input.items));
+            let mut options = wall.fields("Thin Extrude", &tips, open_ends);
             if *direction != 2 {
-                options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse).with_help(&reverse_tip));
-            }
-            if was_thin {
-                options.extend([
-                    Field::choice("ex_wall", "Wall Location", wall_side, &WALL_LABELS).with_help(&location_tip),
-                    Field::positive("wall", "Wall Thickness", wall, "").with_help(&wall_tip),
-                ]);
-                if second_wall {
-                    options.push(Field::positive("wall2", "Thickness Outside", wall2, "").with_help(&outside_tip));
-                }
-                if open_ends {
-                    options.push(Field::choice("ex_wall_ends", "ui.extrude_wall_ends", wall_ends, &WALL_END_LABELS).with_help(&ends_tip));
-                }
-                options.push(Field::choice("ex_wall_corners", "ui.extrude_wall_corners", wall_corners, &WALL_CORNER_LABELS).with_help(&corners_tip));
+                options.insert(1, Field::toggle("reverse", "Reverse Direction", &mut reverse).with_help(&reverse_tip));
             }
             if cuts {
                 options.push(keep_removed_field(&mut keep));
@@ -1361,9 +1325,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 smart.manual_dir = true;
                 *auto_op = false;
             }
-            if was_thin != *thin {
-                set_thin(&mut d.inputs, *thin);
-                if *thin {
+            if was_thin != wall.on {
+                crate::dialogs_wall::set_thin(&mut d.inputs, wall.on, "Profiles");
+                if wall.on {
                     let curves = std::mem::take(&mut smart.thin_preselection);
                     // An automatic profile is provisional. A profile the user picked or
                     // cleared after opening takes priority over the opening curves.
@@ -1391,7 +1355,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let first = taper.clone();
             let step_first = |text: &str, delta| angle_step(if text.trim().is_empty() { "0°" } else { text }, delta, 1.0, None);
             let step_second = |text: &str, delta| step_first(if text.trim().is_empty() { &first } else { text }, delta);
-            if extrude_taper_shown(*direction, *thin, old_start == 1 && symmetric) {
+            if extrude_taper_shown(*direction, wall.on, old_start == 1 && symmetric) {
                 fields.push(Field::step("taper", "Taper Angle", taper, "", "1°", &step_first).with_help(&taper_tip));
                 if two_sided(*direction) && !*all2 && !object_on(&d.inputs, TO_OBJECT2) {
                     fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
@@ -1714,6 +1678,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
     enter |= body_name_row(d, host);
+    if let Kind::Revolve { operation, .. } = d.kind {
+        enter |= wall_options(d, host, "ui.thin_revolve", operation);
+    }
     if let Some(operation) = trailing_cut_options(&d.kind) {
         cut_options(host, &mut d.extra, operation);
     }
@@ -1721,15 +1688,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
 }
 
 /// The operation of a window whose only option is Keep Removed Material (#29393), whose Options
-/// section ends its form, after the Name and Body Name rows: a Revolve, Loft, Pipe, Thicken or a
-/// solid primitive. Extrude and Coil show it in their own Options, Sweep in the Options above its
-/// Advanced section.
+/// section ends its form, after the Name and Body Name rows: a Loft, Pipe, Thicken or a solid
+/// primitive. Extrude, Coil, Revolve and Sweep show it in their own Options ([`wall_options`]).
 fn trailing_cut_options(kind: &Kind) -> Option<usize> {
     match kind {
-        Kind::Revolve { operation, .. }
-        | Kind::Loft { operation, .. }
-        | Kind::Pipe { operation, .. }
-        | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => Some(*operation),
+        Kind::Loft { operation, .. } | Kind::Pipe { operation, .. } | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }) => {
+            Some(*operation)
+        }
         Kind::Primitive { cmd, operation, .. } if crate::dialogs::KEEP_REMOVED_PRIMITIVES.contains(cmd) && *cmd != "solid.coil" => Some(*operation),
         _ => None,
     }
@@ -1751,6 +1716,27 @@ fn put_keep_removed(extra: &mut serde_json::Map<String, Value>, before: bool, ke
     if keep != before {
         extra.insert("keep_removed".into(), json!(keep));
     }
+}
+
+/// The Options of a Revolve or a Sweep: its thin wall under the switch `label`, and Keep Removed
+/// Material (#29393) while the operation is Cut. What the first input picks follows the switch.
+fn wall_options(d: &mut Dialog, host: &mut impl ToolBody, label: &str, operation: usize) -> bool {
+    let open_ends = d.inputs.first().is_none_or(|input| crate::dialogs_wall::open_ends(&input.items));
+    let (Kind::Revolve { wall, .. } | Kind::Sweep { wall, .. }) = &mut d.kind else { return false };
+    let was_thin = wall.on;
+    let kept = keep_removed_value(&d.extra);
+    let mut keep = kept;
+    let tips = crate::dialogs_wall::Tips::new(label);
+    let mut fields = wall.fields(label, &tips, open_ends);
+    if OPS.get(operation) == Some(&"cut") {
+        fields.push(keep_removed_field(&mut keep));
+    }
+    let enter = render(host, [Field::section("wall_options", "Options", true, fields)]);
+    put_keep_removed(&mut d.extra, kept, keep);
+    if was_thin != wall.on {
+        crate::dialogs_wall::set_thin(&mut d.inputs, wall.on, "Profile");
+    }
+    enter
 }
 
 /// The Options section of a window whose only option is Keep Removed Material (#29393): shown while
@@ -2588,7 +2574,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
             let operation = *operation;
             enter |= crate::dialogs_new_component::name_row(d, host);
-            cut_options(host, &mut d.extra, operation);
+            enter |= wall_options(d, host, "ui.thin_sweep", operation);
             if let Kind::Sweep { opts, .. } = &mut d.kind {
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }

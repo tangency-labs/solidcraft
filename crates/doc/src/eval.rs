@@ -11849,13 +11849,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         hash_placement(&owner_in_lca, &mut h);
         has_captured_profile = true;
     } else {
-        // Thin extrudes skip `profile_sels` (they follow curves, not profiles) yet still map
-        // their sketch through `constructor_profile_in_frame`.
-        let thin_extrude = match &f.kind {
-            FeatureKind::Extrude { sketch, thin: Some(_), .. } => Some(sketch.0),
-            _ => None,
-        };
-        for sketch in f.kind.profile_sels().into_iter().map(|(s, _)| s).chain(thin_extrude) {
+        // Features of a thin wall skip `profile_sels` (they follow curves, not profiles) yet still
+        // map their sketch through `constructor_profile_in_frame`.
+        let thin_wall = f.kind.thin_wall().map(|(sketch, _)| sketch.0);
+        for sketch in f.kind.profile_sels().into_iter().map(|(s, _)| s).chain(thin_wall) {
             if doc.feature(sketch).is_some_and(|s| s.component != f.component) {
                 reads.sketch(doc, sketch);
                 // A later transfer can preserve this profile's historical frame. Changes to that
@@ -15402,7 +15399,7 @@ impl Model {
                 if r.is_ok() && cached.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
                     // by their best match: say which.
-                    let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
+                    let thin = f.kind.thin_wall().is_some();
                     for (sketch, sel) in f.kind.profile_sels() {
                         if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
                             for note in crate::profile_fallback_notes(ss, sel).into_iter().chain(crate::crossing_loop_notes(ss, sel, f)) {
@@ -26001,8 +25998,18 @@ pub fn revolve_axis_profiles(ss: &mut SolvedSketch, sketch: crate::SketchId, axi
     }
 }
 
-/// A revolve's profile in its own frame, the regions it turns and its axis in the sketch: its
-/// origin and direction.
+/// What a revolve turns, in its own frame.
+struct TurnedProfile {
+    ss: SolvedSketch,
+    regions: Vec<Region2>,
+    /// What names a thin wall's sides; none for the sketch's own profiles.
+    wall: Option<crate::lineage::ThinWallRoles>,
+    /// The axis in the sketch: its origin and direction.
+    axis: (Vec2, Vec2),
+}
+
+/// A revolve's profile in its own frame, the regions it turns (the wall `thin` instead of the
+/// sketch's `profiles`, when given) and its axis in the sketch.
 fn revolve_profile(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -26011,11 +26018,12 @@ fn revolve_profile(
     sketch: crate::SketchId,
     profiles: &ProfileSel,
     axis: &AxisRef,
-) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
+    thin: Option<&crate::ThinWall>,
+) -> Result<TurnedProfile> {
     let mut ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
     revolve_axis_profiles(&mut ss, sketch, axis);
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
-    let (o, d) = revolve_axis(
+    let (regions, wall) = profile_or_wall(vals, &ss, profiles, thin)?;
+    let axis = revolve_axis(
         Some(doc),
         f.component,
         vals,
@@ -26031,7 +26039,71 @@ fn revolve_profile(
             sketch_line_world(&sketch_in_feature_frame(doc, solved, f.component)?, curve)
         },
     )?;
-    Ok((ss, regions, o, d))
+    if let Some(thin) = thin {
+        refuse_wall_past_axis(doc, vals, &ss, thin, profiles, &regions, axis)?;
+    }
+    Ok(TurnedProfile { ss, regions, wall, axis })
+}
+
+/// How far (mm) a wall may reach past the revolve axis before [`refuse_wall_past_axis`] speaks:
+/// the kernel puts a corner this near the axis onto it, and refuses what still crosses.
+const WALL_AT_AXIS: f64 = 1e-4;
+
+/// Refuses a thin wall that crosses the revolve axis, saying which of its thicknesses is too large
+/// for where its curves lie, or that the curves cross the axis themselves. A wall that only
+/// touches the axis is left to the revolve.
+fn refuse_wall_past_axis(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    ss: &SolvedSketch,
+    thin: &crate::ThinWall,
+    profiles: &ProfileSel,
+    regions: &[Region2],
+    (o, d): (Vec2, Vec2),
+) -> Result<()> {
+    let Some(d) = d.normalized() else { return Ok(()) };
+    // How far past the axis the regions reach: on the side they reach less far on.
+    let past_axis = |regions: &[Region2]| {
+        let from = d.cross(o);
+        let past = |r: &Region2| kernel::affine::region_extent_along(r, d.perp(), 1e-9).map(|(lo, hi)| (from - lo).min(hi - from));
+        regions.iter().filter_map(past).fold(0.0, f64::max)
+    };
+    let past = past_axis(regions);
+    if past <= WALL_AT_AXIS {
+        return Ok(());
+    }
+    let shown = |v: f64| {
+        let (unit, text) = doc.design_length(v);
+        format!("{} {unit}", text.trim_end_matches(unit.as_str()).trim_end())
+    };
+    let paths = thin_wall_paths(ss, thin, profiles)?;
+    let across: Vec<f64> = paths.iter().flatten().flat_map(|s| s.polyline(1e-3)).map(|p| d.cross(p - o)).collect();
+    if across.iter().any(|a| *a < -WALL_AT_AXIS) && across.iter().any(|a| *a > WALL_AT_AXIS) {
+        return Err(DocError::Invalid("thin wall: its curves cross the revolve axis; draw them on one side of it".into()));
+    }
+    // With two thicknesses, the one whose side alone still crosses; both where neither does alone.
+    let shape = thin.shape(|e| val(vals, e, Kind::Length))?;
+    let alone = |inside: f64, outside: f64| {
+        inside + outside > 0.0
+            && solidcraft_sketch::thin_wall_profile(&paths, &crate::WallShape { inside, outside, ..shape })
+                .is_ok_and(|w| past_axis(&w.regions.into_iter().map(|(r, _)| r).collect::<Vec<_>>()) > WALL_AT_AXIS)
+    };
+    let first = format!("its thickness of {}", shown(val(vals, &thin.thickness, Kind::Length)?));
+    let too_large = match (&thin.thickness2, thin.side) {
+        (Some(_), crate::ThinSide::TwoSides) => {
+            let second = format!("its second thickness of {}", shown(shape.outside));
+            match (alone(shape.inside, 0.0), alone(0.0, shape.outside)) {
+                (true, false) => format!("{first} is"),
+                (false, true) => format!("{second} is"),
+                _ => format!("{first} and {second} are"),
+            }
+        }
+        _ => format!("{first} is"),
+    };
+    Err(DocError::Invalid(format!(
+        "thin wall: the wall crosses the revolve axis: it reaches {} past it, so {too_large} too large here; make the wall thinner, or put it on the side of its curves away from the axis",
+        shown(past)
+    )))
 }
 
 /// A revolve's extent To a plane through its axis (#8527), and the point it turns to there: the
@@ -26100,10 +26172,10 @@ fn revolve_plane_holds_axis((origin, axis): (Vec3, Vec3), target: &Plane) -> boo
 ///
 /// Those of finding the plane, the profile and the axis.
 pub fn revolve_to_plane_point(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<Vec3>> {
-    let FeatureKind::Revolve { sketch, profiles, axis, convention, to_ref: Some(r), .. } = &f.kind else { return Ok(None) };
+    let FeatureKind::Revolve { sketch, profiles, axis, convention, to_ref: Some(r), thin, .. } = &f.kind else { return Ok(None) };
     let tst = state_in_frame(doc, st, f.component)?;
     let crate::construct::ObjectAt::Plane(target) = revolve_to_at(doc, vals, (st, &tst), f.component, r)? else { return Ok(None) };
-    let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
+    let TurnedProfile { ss, regions, axis: (o, d), .. } = revolve_profile(doc, vals, st, f, *sketch, profiles, axis, thin.as_ref())?;
     let turn_axis = (ss.plane.to_world(o), ss.plane.dir_to_world(d));
     if !revolve_plane_holds_axis(turn_axis, &target) {
         return Ok(None);
@@ -26296,19 +26368,38 @@ fn centered_extrude(
     named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin })
 }
 
+/// Whether two pieces of a profile are pieces of one drawn curve, so the side they make is one
+/// face: of one free-form curve of `sketch`, or one curve's offsets on one side of a thin wall,
+/// where it says so.
+fn one_drawn_curve<'a>(
+    sketch: Option<&'a SolvedSketch>,
+    thin: Option<&'a crate::lineage::ThinWallRoles>,
+) -> impl Fn(&cad_values::Seg2, &cad_values::Seg2) -> bool + 'a {
+    let curves = sketch.map(crate::config::ExactSketchCurves::new);
+    let offset_of =
+        move |s: &cad_values::Seg2| thin.and_then(|t| t.owners.iter().find(|(x, _, _)| x == s || x.reversed() == *s)).map(|(_, k, left)| (*k, *left));
+    move |s, t| {
+        curves.as_ref().is_some_and(|c| c.find_free_form(s).is_some_and(|id| c.find_free_form(t).is_some_and(|other| other == id)))
+            || offset_of(s).is_some_and(|o| offset_of(t) == Some(o))
+    }
+}
+
 /// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
 /// or ellipse (and of lines in one straight line) is one wall, as Extrude's walls are (#11687): a
 /// profile with a fit spline through five points made four walls of it, each joint an edge. A
 /// sweep saved before keeps a wall per segment, so its stored face names resolve.
-fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &kernel::SweepOptions, whole_curves: bool) -> Result<Body> {
+fn swept_region(
+    ss: &SolvedSketch,
+    r: &Region2,
+    wall: Option<&crate::lineage::ThinWallRoles>,
+    segs: &[kernel::PathSeg],
+    ctl: &kernel::SweepOptions,
+    whole_curves: bool,
+) -> Result<Body> {
     if !whole_curves {
         return Ok(kernel::sweep_with(&ss.plane, r, segs, ctl)?);
     }
-    let curves = crate::config::ExactSketchCurves::new(ss);
-    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-        curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-    };
-    Ok(kernel::sweep_whole_sides(&ss.plane, r, segs, ctl, &one_curve)?)
+    Ok(kernel::sweep_whole_sides(&ss.plane, r, segs, ctl, &one_drawn_curve(Some(ss), wall))?)
 }
 
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
@@ -26323,20 +26414,12 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     {
         return Err(DocError::Invalid("extrude frame is not finite and orthonormal".into()));
     }
-    let sketch = roles.sketch;
     // Fit cap surfaces in their own coordinates. Fitting a distant world-space
     // wire can tilt an otherwise exact planar cap through numeric cancellation.
     // A side drawn in collinear pieces is one face (#1788), and so is a side along one ellipse
     // or spline, whatever pieces the profile holds it in.
-    let curves = sketch.map(crate::config::ExactSketchCurves::new);
     // A thin wall's offsets of one curve on one side are one wall too, where it says so.
-    let thin = roles.thin;
-    let offset_of =
-        |s: &cad_values::Seg2| thin.and_then(|t| t.owners.iter().find(|(x, _, _)| x == s || x.reversed() == *s)).map(|(_, k, left)| (*k, *left));
-    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-        curves.as_ref().is_some_and(|c| c.find_free_form(s).is_some_and(|id| c.find_free_form(t).is_some_and(|other| other == id)))
-            || offset_of(s).is_some_and(|o| offset_of(t) == Some(o))
-    };
+    let one_curve = one_drawn_curve(roles.sketch, roles.thin);
     let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
     if *plane == Plane::XY {
         return Ok(bodies.into_iter().map(|body| roles.extruded(body, None)).collect());
@@ -26407,10 +26490,10 @@ struct ThinProfile {
 }
 
 /// The profile of the wall `thin` in the sketch `ss`, along its curves or the outline of `profiles`.
-/// Nothing in it is Extrude's: a revolve or a sweep of a thin profile starts from the same one.
+/// Extrude, Revolve and Sweep build from the same one.
 fn thin_profile(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall, profiles: &ProfileSel) -> Result<ThinProfile> {
     if thin.curves.is_empty() || thin.curves.len() > 1000 {
-        return Err(DocError::Invalid("a thin extrude needs 1…1000 sketch curves".into()));
+        return Err(DocError::Invalid("a thin wall needs 1…1000 sketch curves".into()));
     }
     let shape = thin.shape(|e| val(vals, e, Kind::Length))?;
     let paths = thin_wall_paths(ss, thin, profiles)?;
@@ -26436,6 +26519,20 @@ fn thin_profile(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate:
     let roles = crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [shape.inside, shape.outside], owners, rounds };
     let (regions, closed) = wall.regions.into_iter().unzip();
     Ok(ThinProfile { regions, closed, roles })
+}
+
+/// The regions a revolve or a sweep builds from: the wall `thin` when given, with what names its
+/// sides, else the sketch's `profiles` merged.
+fn profile_or_wall(
+    vals: &BTreeMap<String, Value>,
+    ss: &SolvedSketch,
+    profiles: &ProfileSel,
+    thin: Option<&crate::ThinWall>,
+) -> Result<(Vec<Region2>, Option<crate::lineage::ThinWallRoles>)> {
+    match thin {
+        Some(thin) => thin_profile(vals, ss, thin, profiles).map(|p| (p.regions, Some(p.roles))),
+        None => Ok((solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?), None)),
+    }
 }
 
 /// Where each open curve of a thin wall starts and ends as drawn: `<curve>:start` or
@@ -28006,9 +28103,11 @@ fn feature_tools_with_constructor(
             join_profile_curves,
             to,
             to_ref,
+            thin,
             ..
         } => {
-            let (ss, regions, o, d) = revolve_profile(doc, vals, st, f, *sketch, profiles, axis)?;
+            let TurnedProfile { ss, regions, wall, axis: (o, d) } = revolve_profile(doc, vals, st, f, *sketch, profiles, axis, thin.as_ref())?;
+            let wall = wall.as_ref();
             // To Object, on a point or a reference, is in this feature's component frame: the
             // model as seen from there.
             let to_object = to.is_some() || to_ref.is_some();
@@ -28059,10 +28158,7 @@ fn feature_tools_with_constructor(
                     return Err(DocError::Invalid(format!("revolve to plane `{name}`: a negative angle isn't supported with a plane target")));
                 }
                 // The same sides as a Revolve by angle makes (`join_profile_arcs` is on here).
-                let curves = crate::config::ExactSketchCurves::new(&ss);
-                let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-                    curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-                };
+                let one_curve = one_drawn_curve(Some(&ss), wall);
                 let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
                     let made = if *join_profile_curves {
                         kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
@@ -28071,7 +28167,7 @@ fn feature_tools_with_constructor(
                     };
                     made.map_err(|e| crossing_in_design_unit(doc, e))
                 };
-                return revolve_to_plane(&ss, &regions, (o, d), target, &revolve).map_err(|e| {
+                return revolve_to_plane(&ss, &regions, wall, (o, d), target, &revolve).map_err(|e| {
                     let why = match e {
                         DocError::Kernel(kernel::KernelError::HalfSpaceOutOfRange) => plane_out_of_range(&doc.units),
                         e => e.to_string(),
@@ -28110,10 +28206,7 @@ fn feature_tools_with_constructor(
             // 95 faces, each ring between two of them an edge (#27291). A Revolve saved before
             // `join_profile_curves` keeps a face per span, and one saved before
             // `join_profile_arcs` a face per piece of its arcs too.
-            let curves = crate::config::ExactSketchCurves::new(&ss);
-            let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-                curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-            };
+            let one_curve = one_drawn_curve(Some(&ss), wall);
             let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
                 let made = if *join_profile_curves {
                     kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
@@ -28137,7 +28230,9 @@ fn feature_tools_with_constructor(
             );
             let curved_body = curved.and_then(|bi| tst.bodies.get(bi));
             // Each region's body: its sides named by the sketch curves, its caps start and end.
-            let tool = |r: &Region2, body: Body, built: Option<&Body>| crate::lineage::ProfileRoles::swept(Some(&ss), Some(r)).tool(body, built);
+            let tool = |r: &Region2, body: Body, built: Option<&Body>| {
+                crate::lineage::ProfileRoles::swept(Some(&ss), Some(r)).of_wall(wall).tool(body, built)
+            };
             let build_curved = |regions: &[Region2], angle_axis: Vec3, tb: &ModelBody| -> Result<Vec<Traced>> {
                 let pts: Vec<Vec2> = regions.iter().flat_map(|r| r.outer.polyline(1e-2)).collect();
                 let c = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, q| a + *q) * (1.0 / pts.len().max(1) as f64));
@@ -28740,6 +28835,7 @@ fn feature_tools_with_constructor(
             rails,
             rail_fit,
             whole_curves,
+            thin,
             ..
         } => {
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
@@ -28749,14 +28845,14 @@ fn feature_tools_with_constructor(
                 // `edge_path_segments` reads the path's body (#31386).
                 let profile = sketch_in_feature_frame(doc, ss, f.component)?;
                 let ss = &profile;
-                let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+                let (regions, wall) = profile_or_wall(vals, ss, profiles, thin.as_ref())?;
                 let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
-                let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
+                let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).of_wall(wall.as_ref()).tool(body, None);
                 let segs = edge_path_segments(doc, st, f.component, body, path_edges, &f.edge_names, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
                     let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
-                    regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+                    regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, wall.as_ref(), &segs, &ctl, *whole_curves)?))).collect()
                 });
             }
             // Each path curve in the sketch it is in, mapped into the feature's frame: the path
@@ -28773,9 +28869,9 @@ fn feature_tools_with_constructor(
             let profile_owner = doc.feature(sketch.0).map(|g| g.component).unwrap_or(0);
             let profile = profile_with_transform(ss, &frames.relative(doc, profile_owner)?)?;
             let ss = &profile;
-            let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+            let (regions, wall) = profile_or_wall(vals, ss, profiles, thin.as_ref())?;
             let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
-            let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
+            let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).of_wall(wall.as_ref()).tool(body, None);
             let points = path_points(&curves, start)?;
             let segs = match points {
                 Some(_) => Vec::new(),
@@ -28792,7 +28888,7 @@ fn feature_tools_with_constructor(
                 if let Some(path) = &points {
                     return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
                 }
-                regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+                regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, wall.as_ref(), &segs, &ctl, *whole_curves)?))).collect()
             })
         }
         FeatureKind::Pipe { path_sketch, path, path_body, path_edges, diameter, wall, .. } => {
@@ -40893,6 +40989,7 @@ fn crossing_in_design_unit(doc: &Document, error: kernel::KernelError) -> kernel
 fn revolve_to_plane(
     ss: &SolvedSketch,
     regions: &[Region2],
+    wall: Option<&crate::lineage::ThinWallRoles>,
     (origin, axis): (Vec2, Vec2),
     target: &Plane,
     revolve: &dyn Fn(&Plane, &[Region2], Vec2, Vec2, f64) -> kernel::Result<Vec<Body>>,
@@ -40917,7 +41014,7 @@ fn revolve_to_plane(
         let decision = kernel::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, region, target.origin, normal);
         let build = |sweep| -> Result<Traced> {
             let body = revolve(&ss.plane, std::slice::from_ref(region), origin, axis, sweep)?.pop().ok_or_else(misses)?;
-            Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(region)).tool(body, None))
+            Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(region)).of_wall(wall).tool(body, None))
         };
         // The sweep did reach the plane, so a part the cut leaves empty is a plane nearer the
         // profile than the kernel resolves, not one out of reach. At exactly 180 degrees the

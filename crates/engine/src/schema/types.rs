@@ -1435,7 +1435,7 @@ impl JsonSchema for DraftCornerParam {
 }
 
 keyword_param!(
-    /// `solid.extrude`'s `wall_ends`, of a thin wall.
+    /// `wall_ends` of a thin wall.
     WallEndsParam,
     "wall ends",
     &["square", "round"],
@@ -1443,7 +1443,7 @@ keyword_param!(
     "How a thin wall ends where no other curve meets it: square (the default), cut at the curve's end, or round, a half circle over the wall's thickness that reaches half of it past the curve's end. Matching ignores case."
 );
 keyword_param!(
-    /// `solid.extrude`'s `wall_corners`, of a thin wall.
+    /// `wall_corners` of a thin wall.
     WallCornersParam,
     "wall corners",
     &["mitre", "miter", "round"],

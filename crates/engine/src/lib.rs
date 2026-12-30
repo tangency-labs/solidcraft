@@ -6625,11 +6625,7 @@ impl Session {
         for (id, sketch) in updated {
             // A thin wall follows the copies the pattern makes now, as when the pattern itself is
             // edited (#30887).
-            let followed = self
-                .doc
-                .features
-                .iter()
-                .any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == id));
+            let followed = self.doc.features.iter().any(|f| f.kind.thin_wall().is_some_and(|(sketch, _)| sketch.0 == id));
             let before = if followed { self.doc.sketch(id).map(|old| old.patterns.clone()).unwrap_or_default() } else { Vec::new() };
             let after = followed.then(|| sketch.clone());
             // design-only: a parameter edit rewrites the design's pattern-quantity sketches.
@@ -10466,7 +10462,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *view_frame == b.view_frame
 }
 
-/// The thin extrudes on sketch `sketch` follow its patterns' copies when a pattern makes a
+/// The thin walls (of an extrude, a revolve or a sweep) on sketch `sketch` follow its patterns' copies when a pattern makes a
 /// different number of them (#30887): `before` is the patterns as they were, `after` the sketch
 /// now. A wall that ran along every copy of a pattern's curve (or along that curve itself, when
 /// the pattern had no copies) runs along each copy made now as well; the copies no longer made
@@ -10479,7 +10475,7 @@ pub(crate) fn follow_thin_copies(
     after: &solidcraft_sketch::Sketch,
 ) {
     for f in features {
-        let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind else { continue };
+        let Some((on, thin)) = f.kind.thin_wall_mut() else { continue };
         if on.0 != sketch {
             continue;
         }

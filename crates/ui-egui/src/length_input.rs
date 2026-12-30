@@ -254,9 +254,10 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
     use crate::dialogs_sheet::Sm;
     use crate::dialogs_surface::Surf;
     match kind {
-        D::Extrude { distance, distance2, to_offset, to_offset2, start, wall, wall2, .. } => {
-            vec![distance, distance2, to_offset, to_offset2, start, wall, wall2]
+        D::Extrude { distance, distance2, to_offset, to_offset2, start, wall, .. } => {
+            vec![distance, distance2, to_offset, to_offset2, start, &mut wall.thickness, &mut wall.outside]
         }
+        D::Revolve { wall, .. } | D::Sweep { wall, .. } => vec![&mut wall.thickness, &mut wall.outside],
         D::Fillet { radius, distance2, setback, .. } => {
             // A setback not typed (or emptied) stands for the command's default and stays so.
             let mut lengths = vec![radius, distance2];

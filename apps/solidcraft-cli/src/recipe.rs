@@ -55,6 +55,20 @@ fn numbers3(f: &Value, field: &str, v: Option<&Value>) -> Result<Option<[f64; 3]
     }
 }
 
+/// The thin wall of an extrude, a revolve or a sweep, instead of its profiles:
+/// `thin: {sketch, curves, thickness, side?, thickness2?, wall_ends?, wall_corners?}`.
+fn thin_wall(f: &Value, p: &mut Value) {
+    let (Some(thin), Some(params)) = (f.get("thin"), p.as_object_mut()) else { return };
+    params.remove("profiles");
+    params.insert("thin".into(), json!(true));
+    params.insert("sketch".into(), thin.get("sketch").cloned().unwrap_or(Value::Null));
+    for key in ["curves", "thickness", "side", "thickness2", "wall_ends", "wall_corners"] {
+        if let Some(v) = thin.get(key) {
+            params.insert(key.into(), v.clone());
+        }
+    }
+}
+
 fn op(f: &Value) -> Value {
     f.get("operation").cloned().unwrap_or(json!("new"))
 }
@@ -329,18 +343,7 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
             }
             Some("extrude") => {
                 let mut p = json!({"sketch": profile_sketch(f), "profiles": profiles_of(f), "operation": op(f), "name": name, "body_names": bodies});
-                // Thin: {sketch, curves, thickness, side?, thickness2?, wall_ends?, wall_corners?}
-                // instead of profiles.
-                if let (Some(thin), Some(params)) = (f.get("thin"), p.as_object_mut()) {
-                    params.remove("profiles");
-                    params.insert("thin".into(), json!(true));
-                    params.insert("sketch".into(), thin.get("sketch").cloned().unwrap_or(Value::Null));
-                    for key in ["curves", "thickness", "side", "thickness2", "wall_ends", "wall_corners"] {
-                        if let Some(v) = thin.get(key) {
-                            params.insert(key.into(), v.clone());
-                        }
-                    }
-                }
+                thin_wall(f, &mut p);
                 extent(f, &mut p);
                 out.push(json!({"command": "solid.extrude", "params": p}));
             }
@@ -353,9 +356,11 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
                     Some(a) => a.get("line").or(a.get("ref")).cloned().unwrap_or_else(|| a.clone()),
                     None => Value::Null,
                 };
-                out.push(json!({"command": "solid.revolve", "params": {
+                let mut p = json!({
                     "sketch": profile_sketch(f), "profiles": profiles_of(f), "axis": axis,
-                    "angle": f.get("angle").cloned().unwrap_or(json!("360 deg")), "operation": op(f), "name": name, "body_names": bodies}}));
+                    "angle": f.get("angle").cloned().unwrap_or(json!("360 deg")), "operation": op(f), "name": name, "body_names": bodies});
+                thin_wall(f, &mut p);
+                out.push(json!({"command": "solid.revolve", "params": p}));
             }
             Some("rectangular_pattern") => {
                 let d1 = f.get("direction1").cloned().unwrap_or(Value::Null);
@@ -453,9 +458,11 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
             }
             Some("sweep") => {
                 let path = f.get("path").cloned().unwrap_or(Value::Null);
-                out.push(json!({"command": "solid.sweep", "params": {
+                let mut p = json!({
                     "sketch": profile_sketch(f), "profiles": profiles_of(f), "path_sketch": path.get("sketch"), "path": path.get("curves"),
-                    "operation": op(f), "name": name, "body_names": bodies}}));
+                    "operation": op(f), "name": name, "body_names": bodies});
+                thin_wall(f, &mut p);
+                out.push(json!({"command": "solid.sweep", "params": p}));
             }
             // A boundary surface: a loop of one sketch's curves (`sketch`, `curves`), or a network
             // (`u`, `v`), as `surface.boundary` takes them.

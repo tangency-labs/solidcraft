@@ -223,8 +223,10 @@ impl FeatureKind {
                 visit(CurveList::Path(r.sketch, &mut r.curves));
             }
         };
+        if let Some((s, thin)) = self.thin_wall_mut() {
+            visit(CurveList::Ids(s, &mut thin.curves));
+        }
         match self {
-            FeatureKind::Extrude { sketch: s, thin: Some(thin), .. } => visit(CurveList::Ids(*s, &mut thin.curves)),
             FeatureKind::Loft { rails: r, centerline, .. } => {
                 rails(r, visit);
                 if let Some(line) = centerline {

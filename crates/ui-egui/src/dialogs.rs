@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinSide, WallCorners, WallEnds,
+    PlaneRef, ProfileSel, RibEndMode, RibGrowth,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -228,7 +228,7 @@ pub fn two_sided(direction: usize) -> bool {
 }
 
 /// Help replaces the clipped label tooltip. Keep the full label available.
-fn extrude_tip(label: &str, help: &str) -> String {
+pub(crate) fn extrude_tip(label: &str, help: &str) -> String {
     format!("{}\n{help}", solidcraft_ui_text::tr_label(label))
 }
 
@@ -240,20 +240,6 @@ pub fn extrude_taper_shown(direction: usize, thin: bool, symmetric_offset: bool)
     !(thin && both_ways) && !(direction == 2 && symmetric_offset)
 }
 
-/// Thin Extrude wall locations, as `solid.extrude` names them, and their labels.
-const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
-const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
-/// Thin Extrude's free ends, as `solid.extrude` names them, and their labels.
-const WALL_ENDS: [&str; 2] = ["square", "round"];
-const WALL_END_LABELS: [&str; 2] = ["ui.extrude_wall_ends.square", "ui.extrude_wall_ends.round"];
-/// Thin Extrude's corners, as `solid.extrude` names them, and their labels.
-const WALL_CORNERS: [&str; 2] = ["mitre", "round"];
-const WALL_CORNER_LABELS: [&str; 2] = ["ui.extrude_wall_corners.mitre", "ui.extrude_wall_corners.round"];
-/// Whether the Extrude window offers (and sends) the free ends of a thin wall along `picks`: not
-/// along the outlines of areas alone, which are closed.
-pub(crate) fn wall_ends_shown(picks: &[Sel]) -> bool {
-    picks.is_empty() || picks.iter().any(|pick| !matches!(pick, Sel::Profile { .. }))
-}
 /// What a section plane keeps: the side against its normal, the other side, or a slice about it.
 const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
@@ -271,9 +257,9 @@ pub(crate) const SPLIT_TOOL_FACES: &str = "ui.split_body.tool_faces";
 /// Split Body's input for more bodies that cut with the tool's, shown when the whole body cuts
 /// (#13303).
 pub(crate) const SPLIT_TOOL_BODIES: &str = "ui.split_body.tool_bodies";
-/// What an extrude's first input picks: profiles or planar faces, or curves too when thin.
-const EXTRUDE_ACCEPT: Accept = PROFILES | PLANAR_FACES;
-const THIN_ACCEPT: Accept = PROFILES | CURVES;
+/// What an extrude's first input picks: profiles or planar faces (a thin wall's:
+/// [`crate::dialogs_wall::set_thin`]).
+pub(crate) const EXTRUDE_ACCEPT: Accept = PROFILES | PLANAR_FACES;
 /// What Project picks: model geometry, planes, axes, the origin, the curves and points of other
 /// sketches, and named construction points (#12075).
 const PROJECT_GEOMETRY: Accept = EDGES
@@ -416,23 +402,14 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Two Sides: the distance beyond the second side's To Object face.
                 to_offset2: String,
                 /// Thin Extrude: a wall along the picked curves (or profiles' outlines).
-                thin: bool,
-                /// The wall thickness (inside, with Two Sides).
-                wall: String,
-                /// Wall location: an index into [`WALL_SIDES`].
-                wall_side: usize,
-                /// The thickness outside, with Two Sides.
-                wall2: String,
-                /// The wall's free ends: an index into [`WALL_ENDS`].
-                wall_ends: usize,
-                /// The wall's corners: an index into [`WALL_CORNERS`].
-                wall_corners: usize,
+                wall: crate::dialogs_wall::WallOpts,
             },
             Revolve {
                 angle: String,
                 operation: usize,
                 /// An arbitrary stored line until the user deliberately picks a replacement.
                 axis: Option<Value>,
+                wall: crate::dialogs_wall::WallOpts,
             },
             Fillet {
                 radius: String,
@@ -488,6 +465,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             Sweep {
                 operation: usize,
                 opts: crate::dialogs_sweep::SweepOpts,
+                wall: crate::dialogs_wall::WallOpts,
             },
             /// Halfway between two planes or planar faces. Of planes that meet, `other_bisector`
             /// halves the larger angle (#36621).
@@ -1841,18 +1819,13 @@ impl Dialog {
                     all: false,
                     all2: false,
                     to_offset2: String::new(),
-                    thin: false,
-                    wall: length_default(s, "2"),
-                    wall_side: 0,
-                    wall2: length_default(s, "1"),
-                    wall_ends: 0,
-                    wall_corners: 0,
+                    wall: crate::dialogs_wall::WallOpts::new(s),
                 },
                 vec![SelInput::new("Profiles", EXTRUDE_ACCEPT, true)],
             )
             .named(s.doc.unique_name("Extrude")),
             "solid.revolve" => Dialog::new(
-                Kind::Revolve { angle: "360 deg".into(), operation: 0, axis: None },
+                Kind::Revolve { angle: "360 deg".into(), operation: 0, axis: None, wall: crate::dialogs_wall::WallOpts::new(s) },
                 vec![SelInput::new("Profile", PROFILES | PLANAR_FACES, true), SelInput::axis("Axis")],
             ),
             "solid.fillet" => Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", EDGES | FACES, true)]),
@@ -2092,16 +2065,23 @@ impl Dialog {
                     vec![SelInput::new("Profiles", PROFILES | PLANAR_FACES | selection::POINTS, true), rail, rail2]
                 },
             ),
-            "solid.sweep" => Dialog::new(Kind::Sweep { operation: usize::from(has_bodies), opts: crate::dialogs_sweep::SweepOpts::default() }, {
-                let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
-                vec![
-                    SelInput::new("Profile", PROFILES | PLANAR_FACES, true),
-                    SelInput::new("Path", CURVES | EDGES, true).chains(),
-                    crate::dialogs_sweep::direction_input(),
-                    rail,
-                    rail2,
-                ]
-            }),
+            "solid.sweep" => Dialog::new(
+                Kind::Sweep {
+                    operation: usize::from(has_bodies),
+                    opts: crate::dialogs_sweep::SweepOpts::default(),
+                    wall: crate::dialogs_wall::WallOpts::new(s),
+                },
+                {
+                    let [rail, rail2] = crate::dialogs_sweep::rail_inputs(crate::dialogs_sweep::SWEEP_RAIL_TIP);
+                    vec![
+                        SelInput::new("Profile", PROFILES | PLANAR_FACES, true),
+                        SelInput::new("Path", CURVES | EDGES, true).chains(),
+                        crate::dialogs_sweep::direction_input(),
+                        rail,
+                        rail2,
+                    ]
+                },
+            ),
             "solid.move" => Dialog::new(crate::dialogs_move::kind(0, &s.doc), crate::dialogs_move::inputs(0)),
             "solid.transform_face" => transform_face::start(s),
             "solid.hole" => Dialog::new(hole_defaults(s), single_hole_inputs()),
@@ -2243,8 +2223,11 @@ impl Dialog {
             }
         };
         recall(app, &mut d);
-        if matches!(d.kind, Kind::Extrude { thin: true, .. }) {
-            set_thin(&mut d.inputs, true);
+        if let Kind::Extrude { wall, .. } | Kind::Revolve { wall, .. } | Kind::Sweep { wall, .. } = &d.kind
+            && wall.on
+            && let Some(label) = d.inputs.first().map(|input| input.label)
+        {
+            crate::dialogs_wall::set_thin(&mut d.inputs, true, label);
         }
         crate::op_auto::start_new_body(app, &mut d);
         // Patterns of features picked in the timeline: the objects are features. Construction
@@ -2573,7 +2556,7 @@ impl Dialog {
         crate::hole_refs::stand_on_round_edge(s, &mut d);
         // Ordinary Extrude cannot use open curves. Keep the opening selection for Thin when
         // it identifies one sketch and there is no explicit profile or face pick.
-        if let Kind::Extrude { thin, smart, .. } = &mut d.kind
+        if let Kind::Extrude { wall, smart, .. } = &mut d.kind
             && let Some(input) = d.inputs.first_mut()
             && input.items.is_empty()
         {
@@ -2590,7 +2573,7 @@ impl Dialog {
                 && let Some(sketch) = crate::open_meshing::session_world(s).sketch(sketch)
                 && curves.curve_ids().iter().all(|id| sketch.sketch.curve_index(id).is_some())
             {
-                if *thin {
+                if wall.on {
                     input.items = curves;
                 } else {
                     smart.thin_preselection = curves;
@@ -3049,7 +3032,7 @@ impl Dialog {
 
     /// Solid Extrude can use multiple coplanar body faces together as profiles.
     pub(crate) fn coplanar_face_profiles(&self, input: usize) -> Option<&SelInput> {
-        if input == 0 && matches!(self.kind, Kind::Extrude { thin: false, .. }) { self.inputs.first() } else { None }
+        if input == 0 && matches!(&self.kind, Kind::Extrude { wall, .. } if !wall.on) { self.inputs.first() } else { None }
     }
 
     fn pattern_skip_command(&self) -> Option<&'static str> {
@@ -3589,8 +3572,8 @@ impl Dialog {
     fn extrude_target(&self, s: &Session, h: &Hit) -> Option<Sel> {
         let to_active = self.active_input().is_some_and(|i| i.label == TO_OBJECT || i.label == TO_OBJECT2);
         let from_active = self.active_input().is_some_and(|i| i.label == FROM_OBJECT);
-        let Kind::Extrude { thin, smart, .. } = &self.kind else { return None };
-        if !to_active && !from_active && (*thin || self.active != 0 || !smart.auto_to_object || smart.profiles_chosen) {
+        let Kind::Extrude { wall, smart, .. } = &self.kind else { return None };
+        if !to_active && !from_active && (wall.on || self.active != 0 || !smart.auto_to_object || smart.profiles_chosen) {
             return None;
         }
         let reference = profile_plane(s, self.inputs.first()?.items.first()?)?;
@@ -3631,8 +3614,8 @@ impl Dialog {
     fn take_extrude_target(&mut self, s: &Session, sel: &Sel) -> bool {
         if self.active != 0
             || !matches!(
-                self.kind,
-                Kind::Extrude { thin: false, smart: crate::smart_extrude::Smart { auto_to_object: true, profiles_chosen: false, .. }, .. }
+                &self.kind,
+                Kind::Extrude { wall, smart: crate::smart_extrude::Smart { auto_to_object: true, profiles_chosen: false, .. }, .. } if !wall.on
             )
         {
             return false;
@@ -11996,23 +11979,25 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
                     thin,
                     ..
-                } if thin.as_ref().is_none_or(|t| t.outline) => Some((*sketch, sel.clone())),
-                FeatureKind::Revolve {
+                }
+                | FeatureKind::Revolve {
                     sketch,
                     profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    thin,
                     ..
                 }
-                | FeatureKind::Emboss {
+                | FeatureKind::Sweep {
+                    sketch,
+                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
+                    thin,
+                    ..
+                } if thin.as_ref().is_none_or(|t| t.outline) => Some((*sketch, sel.clone())),
+                FeatureKind::Emboss {
                     sketch,
                     profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
                     ..
                 }
                 | FeatureKind::CellGrid {
-                    sketch,
-                    profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
-                    ..
-                }
-                | FeatureKind::Sweep {
                     sketch,
                     profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled),
                     ..
@@ -12037,7 +12022,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                 }
                 _ => None,
             };
-            // A thin extrude along curves takes no profiles: an extrude of every profile turned
+            // A thin wall along curves takes no profiles: a feature of every profile turned
             // thin along curves in its editor keeps only the curves the dialog sends. One along
             // the areas' outline takes them, and keeps "all" as a solid one does (#29484).
             let along_curves = params.get("thin").and_then(Value::as_bool).unwrap_or(false) && params.get("profiles").is_none();
@@ -12448,15 +12433,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             all,
             all2,
             to_offset2,
-            thin,
             wall,
-            wall_side,
-            wall2,
-            wall_ends,
-            wall_corners,
             ..
         } => {
-            need(0, if *thin { "curves or profiles" } else { "profiles or a planar face" })?;
+            need(0, if wall.on { "curves or profiles" } else { "profiles or a planar face" })?;
             let mut common = json!({"distance": distance, "direction": DIRS.get(*direction).copied().unwrap_or("positive"), "operation": OPS.get(*operation).copied().unwrap_or("new")});
             let tapered = s.doc.eval(taper, ValueKind::Angle).map(|v| v.abs() > 1e-12).unwrap_or(!taper.trim().is_empty());
             if two_sided(*direction) {
@@ -12475,7 +12455,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // A taper drafts every side, the second its own when given; not where the build
             // refuses one (see `extrude_taper_shown`), so those keep building straight.
-            if extrude_taper_shown(*direction, *thin, *offset_start && *symmetric_offset) {
+            if extrude_taper_shown(*direction, wall.on, *offset_start && *symmetric_offset) {
                 if *taper_present || tapered {
                     common["taper"] = json!(taper);
                 }
@@ -12524,58 +12504,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 p
             };
-            // A thin wall's parameters: `path` and the wall's section, ends and corners.
-            let along = |mut path: Value| -> Value {
-                path["thin"] = json!(true);
-                path["thickness"] = json!(wall);
-                path["side"] = json!(WALL_SIDES.get(*wall_side).copied().unwrap_or("center"));
-                if *wall_side == 3 {
-                    path["thickness2"] = json!(wall2);
-                }
-                if *wall_ends != 0 && wall_ends_shown(sels(d, 0)) {
-                    path["wall_ends"] = json!(WALL_ENDS.get(*wall_ends));
-                }
-                if *wall_corners != 0 {
-                    path["wall_corners"] = json!(WALL_CORNERS.get(*wall_corners));
-                }
-                with(path)
-            };
-            // Areas of one sketch alone: the wall follows their outline, the pieces of the curves
-            // that bound them, and the extrude keeps the areas as its pick (#29484).
-            let areas = sels(d, 0).profiles();
-            let one_sketch_of_areas = !areas.is_empty()
-                && areas.len() == sels(d, 0).len()
-                && areas.iter().all(|(id, _)| areas.first().is_some_and(|(first, _)| first == id));
-            if *thin && one_sketch_of_areas {
-                let (sketch, indices) = profiles();
-                return Ok(vec![("solid.extrude".to_string(), along(json!({"sketch": sketch, "profiles": indices})))]);
-            }
-            if *thin {
-                // The picked curves, and the outlines (outer and holes) of picked profiles.
-                let st = crate::open_meshing::session_world(s);
-                let mut curves = sels(d, 0).curve_ids();
-                let mut sketch = None;
-                for x in sels(d, 0) {
-                    if let Sel::Profile { sketch: id, index } = x
-                        && let Some(p) = st.sketch(*id).and_then(|ss| ss.profiles.get(*index))
-                    {
-                        sketch = Some(*id);
-                        curves.extend(p.curve_ids());
-                    }
-                }
-                let mut seen = std::collections::BTreeSet::new();
-                curves.retain(|c| seen.insert(c.clone()));
-                // A picked profile's sketch, or the edited extrude's, when it has every curve.
-                let edited = d.editing.and_then(|(id, _)| s.doc.feature(id)).and_then(|f| match f.kind {
-                    FeatureKind::Extrude { sketch, .. } => Some(sketch),
-                    _ => None,
-                });
-                let has_all = |id: u64| curves.iter().all(|c| st.sketch(id).is_some_and(|ss| ss.sketch.curve_index(c).is_some()));
-                let sketch = match sketch.or(edited.map(u64::from)) {
-                    Some(id) if has_all(id) => id,
-                    _ => picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?,
-                };
-                return Ok(vec![("solid.extrude".to_string(), along(json!({"sketch": sketch, "curves": curves})))]);
+            if wall.on {
+                return Ok(vec![("solid.extrude".to_string(), with(wall.params(app, d)?))]);
             }
             let mut out = Vec::new();
             let (sketch, idx) = profiles();
@@ -12629,9 +12559,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             return Ok(out);
         }
-        Kind::Revolve { angle, operation, axis: stored_axis } => {
-            need(0, "profiles")?;
+        Kind::Revolve { angle, operation, axis: stored_axis, wall } => {
+            need(0, if wall.on { "curves or profiles" } else { "profiles" })?;
+            let thin = if wall.on { Some(wall.params(app, d)?) } else { None };
             let (mut sketch, mut idx) = profiles();
+            if let Some(thin) = &thin {
+                sketch = thin["sketch"].clone();
+            }
             if let Some(id) = sels(d, 0).iter().find_map(|sel| match sel {
                 Sel::Feature { id } => Some(*id),
                 _ => None,
@@ -12666,8 +12600,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 Sel::Face { body, point, .. } => Some((body, point)),
                 _ => None,
             });
-            match face {
-                Some((body, point)) if sketch.is_null() => {
+            match (thin, face) {
+                (Some(Value::Object(thin)), _) => {
+                    if let Some(p) = p.as_object_mut() {
+                        p.extend(thin);
+                    }
+                }
+                (_, Some((body, point))) if sketch.is_null() => {
                     p["face"] = pt(*point);
                     p["face_body"] = json!(body);
                 }
@@ -13051,10 +12990,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("solid.loft", p)
         }
-        Kind::Sweep { operation, opts } => {
-            need(0, "profiles or a planar face")?;
+        Kind::Sweep { operation, opts, wall } => {
+            need(0, if wall.on { "curves or profiles" } else { "profiles or a planar face" })?;
             need(1, "the path")?;
-            let (sketch, idx) = profiles();
+            let (mut sketch, idx) = profiles();
+            let thin = if wall.on { Some(wall.params(app, d)?) } else { None };
+            if let Some(thin) = &thin {
+                sketch = thin["sketch"].clone();
+            }
             // A planar body face is the profile, as in Extrude and Revolve; a profile wins when
             // both are picked.
             let face = sketch
@@ -13066,11 +13009,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     })
                 })
                 .flatten();
-            let mut p = match face {
-                Some((body, point)) => {
+            let mut p = match (thin, face) {
+                (Some(mut thin), _) => {
+                    thin["operation"] = json!(OPS.get(*operation).copied().unwrap_or("new"));
+                    thin
+                }
+                (None, Some((body, point))) => {
                     json!({"face": pt(point), "face_body": body, "operation": OPS.get(*operation).copied().unwrap_or("new")})
                 }
-                None => json!({"sketch": sketch, "profiles": idx, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
+                (None, None) => json!({"sketch": sketch, "profiles": idx, "operation": OPS.get(*operation).copied().unwrap_or("new")}),
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
             if let Some((body, edges)) = crate::dialogs_sweep::edge_path(sels(d, 1))? {
@@ -14447,21 +14394,6 @@ fn box_corner(s: &Session, fields: &[(&'static str, String)], p: Vec3, normal: O
         }
     };
     json!([coord(p.x, size("length"), Vec3::X), coord(p.y, size("width"), Vec3::Y), coord(p.z, size("height"), Vec3::Z)])
-}
-
-/// Switch an extrude's first input between profiles and faces, and (thin) profiles and curves;
-/// picks the other kind doesn't take are dropped.
-fn set_thin(inputs: &mut [SelInput], thin: bool) {
-    if let Some(input) = inputs.first_mut() {
-        input.accept = if thin { THIN_ACCEPT } else { EXTRUDE_ACCEPT };
-        input.label = if thin { "Profiles/Curves" } else { "Profiles" };
-        input.items.retain(|x| match x {
-            Sel::Profile { .. } => true,
-            Sel::SketchCurve { .. } => thin,
-            Sel::Face { .. } => !thin,
-            _ => false,
-        });
-    }
 }
 
 /// The features that made these bodies (what patterns and mirrors copy).
@@ -16253,12 +16185,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 all: extent.through_all,
                 all2: extent.through_all2,
                 to_offset2: extent.to_offset2.as_deref().map(str::to_string).unwrap_or_default(),
-                thin: thin.is_some(),
-                wall: thin.as_ref().map_or_else(|| length_default(s, "2"), |t| t.thickness.to_string()),
-                wall_side: thin.as_ref().map_or(0, |t| WALL_SIDES.iter().position(|w| ThinSide::parse(w) == Some(t.side)).unwrap_or(0)),
-                wall2: thin.as_ref().and_then(|t| t.thickness2.as_deref().map(str::to_string)).unwrap_or_else(|| length_default(s, "1")),
-                wall_ends: thin.as_ref().map_or(0, |t| WALL_ENDS.iter().position(|w| WallEnds::parse(w) == Some(t.ends)).unwrap_or(0)),
-                wall_corners: thin.as_ref().map_or(0, |t| WALL_CORNERS.iter().position(|w| WallCorners::parse(w) == Some(t.corners)).unwrap_or(0)),
+                wall: crate::dialogs_wall::WallOpts::of(s, thin.as_ref()),
             };
             d.extra.insert("convention".into(), json!(extent.convention));
             if extent.extend_to_face {
@@ -16286,21 +16213,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                 }
             }
-            if let Some(thin) = thin.as_ref().filter(|thin| !thin.outline) {
-                set_thin(&mut d.inputs, true);
-                if let Some(inp) = d.inputs.first_mut() {
-                    inp.items = thin.curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
-                }
-            } else {
-                // A wall along areas' outline reopens with the areas picked (#29484).
-                if thin.is_some() {
-                    set_thin(&mut d.inputs, true);
-                }
-                let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
-                if let Some(inp) = d.inputs.first_mut() {
-                    inp.items = items.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
-                }
-            }
+            let areas = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
+            crate::dialogs_wall::refill(s, &mut d, *sketch, areas, thin.as_ref(), "Profiles");
             d
         }
         FeatureKind::Revolve {
@@ -16316,6 +16230,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             join_profile_curves,
             to,
             to_ref,
+            thin,
             ..
         } => {
             let mut d = start("solid.revolve")?;
@@ -16328,7 +16243,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 AxisRef::Model { geo } if model_axis_sel(s, geo).is_none() => serde_json::to_value(geo).ok(),
                 _ => None,
             };
-            d.kind = Kind::Revolve { angle: shown_expr(angle, ValueKind::Angle), operation: op_index(operation), axis: stored_axis };
+            d.kind = Kind::Revolve {
+                angle: shown_expr(angle, ValueKind::Angle),
+                operation: op_index(operation),
+                axis: stored_axis,
+                wall: crate::dialogs_wall::WallOpts::of(s, thin.as_ref()),
+            };
             d.extra.insert("convention".into(), json!(convention));
             d.extra.insert("join_profile_arcs".into(), json!(join_profile_arcs));
             d.extra.insert("join_profile_curves".into(), json!(join_profile_curves));
@@ -16356,7 +16276,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     input.items = vec![pick.unwrap_or(Sel::Vertex { body: String::new(), point: shown })];
                 }
             }
-            let items = st
+            let areas = st
                 .sketch(sketch.0)
                 .map(|ss| {
                     let mut ss = ss.clone();
@@ -16364,9 +16284,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     profile_indices(&ss, profiles)
                 })
                 .unwrap_or_default();
-            if let Some(inp) = d.inputs.get_mut(0) {
-                inp.items = items.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
-            }
+            crate::dialogs_wall::refill(s, &mut d, *sketch, areas, thin.as_ref(), "Profile");
             let ax = if placed_axis.is_some() { None } else { axis_reference_pick(s, axis, Some(sketch.0)) };
             if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = ax.into_iter().collect();
@@ -17656,11 +17574,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             scale,
             rails,
             rail_fit,
+            thin,
             ..
         } => {
             let mut d = start("solid.sweep")?;
             let (opts, direction) = crate::dialogs_sweep::SweepOpts::of(orientation, twist, scale, *rail_fit, &feature_frame(s, f.component));
-            d.kind = Kind::Sweep { operation: op_index(operation), opts };
+            d.kind = Kind::Sweep { operation: op_index(operation), opts, wall: crate::dialogs_wall::WallOpts::of(s, thin.as_ref()) };
             if let Some(inp) = d.inputs.get_mut(2) {
                 inp.items = direction.into_iter().collect();
             }
@@ -17668,10 +17587,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             for inp in d.inputs.iter_mut().skip(3) {
                 inp.items = sweep_rails.next().unwrap_or_default();
             }
-            let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
-            if let Some(inp) = d.inputs.get_mut(0) {
-                inp.items = items.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
-            }
+            let areas = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
+            crate::dialogs_wall::refill(s, &mut d, *sketch, areas, thin.as_ref(), "Profile");
             if let Some(inp) = d.inputs.get_mut(1) {
                 // The path is a chain of a body's edges or the curves of a sketch (#2216).
                 // A body's edge is looked for on the body the path was picked on (#2216).

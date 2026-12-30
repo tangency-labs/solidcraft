@@ -372,11 +372,9 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             count_expression,
             groups: seed_groups,
         };
-        // Only a sketch a thin extrude follows has copies for it to follow, so only then are the
+        // Only a sketch a thin wall follows has copies for it to follow, so only then are the
         // patterns as they were kept.
-        let followed = sketch_id.filter(|id| {
-            doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == *id))
-        });
+        let followed = sketch_id.filter(|id| doc.features.iter().any(|f| f.kind.thin_wall().is_some_and(|(sketch, _)| sketch.0 == *id)));
         let before: Vec<SketchPattern> =
             if followed.is_some() { sk.patterns.iter().chain(std::iter::once(&pattern)).cloned().collect() } else { Vec::new() };
         sk.patterns.insert(index, pattern);
@@ -384,7 +382,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
         if let Some(edited) = &edited {
             lost = sk.lost_with_pattern_copies(edited);
         }
-        // A pattern that now makes more or fewer copies: a thin extrude that followed its copies
+        // A pattern that now makes more or fewer copies: a thin wall that followed its copies
         // follows the ones it makes now, instead of failing on an unknown curve (#30887).
         if let Some(sketch_id) = followed {
             crate::follow_thin_copies(&mut doc.features, sketch_id, &before, sk);

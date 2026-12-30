@@ -1696,7 +1696,8 @@ pub enum FeatureKind {
     },
     Revolve {
         sketch: SketchId,
-        #[walk(profiles_of = sketch)]
+        // A thin wall follows curves; the profiles are not used.
+        #[walk(profiles_of = sketch, when = thin.is_none())]
         profiles: ProfileSel,
         axis: AxisRef,
         #[walk(angle = "Angle")]
@@ -1737,6 +1738,11 @@ pub enum FeatureKind {
         /// on it), ends the solid in that plane: each point of the profile turns until it meets it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_ref: Option<ObjectRef>,
+        /// Thin: the feature takes the wall along sketch curves as its profile, as a thin extrude
+        /// does (#36497), instead of the profiles (then unused unless the wall follows their
+        /// outline).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thin: Option<ThinWall>,
     },
     Fillet {
         /// Full round takes a side, the end to round and the opposite side, in order.
@@ -2473,7 +2479,8 @@ pub enum FeatureKind {
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
         sketch: SketchId,
-        #[walk(profiles_of = sketch)]
+        // A thin wall follows curves; the profiles are not used.
+        #[walk(profiles_of = sketch, when = thin.is_none())]
         profiles: ProfileSel,
         path_sketch: SketchId,
         /// The path as a chain of curves: each a curve of `path_sketch` (its id alone) or of the
@@ -2513,6 +2520,11 @@ pub enum FeatureKind {
         /// their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// Thin: the feature takes the wall along sketch curves as its profile, as a thin extrude
+        /// does (#36497), instead of the profiles (then unused unless the wall follows their
+        /// outline).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thin: Option<ThinWall>,
     },
     /// Hollow a body leaving walls of `thickness`, removing the faces at the given points.
     Shell {
@@ -6971,6 +6983,27 @@ impl FeatureKind {
                 | FeatureKind::SheetSurfaceConvert { .. }
                 | FeatureKind::SheetRecognize { .. }
         )
+    }
+
+    /// The thin wall the feature takes as its profile, with the sketch of the curves it runs
+    /// along: a thin Extrude's, Revolve's or Sweep's.
+    pub fn thin_wall(&self) -> Option<(SketchId, &ThinWall)> {
+        match self {
+            FeatureKind::Extrude { sketch, thin: Some(thin), .. }
+            | FeatureKind::Revolve { sketch, thin: Some(thin), .. }
+            | FeatureKind::Sweep { sketch, thin: Some(thin), .. } => Some((*sketch, thin)),
+            _ => None,
+        }
+    }
+
+    /// [`thin_wall`](Self::thin_wall), to change.
+    pub fn thin_wall_mut(&mut self) -> Option<(SketchId, &mut ThinWall)> {
+        match self {
+            FeatureKind::Extrude { sketch, thin: Some(thin), .. }
+            | FeatureKind::Revolve { sketch, thin: Some(thin), .. }
+            | FeatureKind::Sweep { sketch, thin: Some(thin), .. } => Some((*sketch, thin)),
+            _ => None,
+        }
     }
 
     /// Profile sketch id (a Pipe's path sketch) for a constructor feature that captures

@@ -690,7 +690,7 @@ pub(crate) struct ProfileRoles<'a> {
     pub thin: Option<&'a ThinWallRoles>,
 }
 
-/// What names the sides of a thin extrude's wall: the curves it follows and how far its sides lie
+/// What names the sides of a thin wall, whatever its feature builds from it: the curves it follows and how far its sides lie
 /// from them (the thickness either side).
 pub(crate) struct ThinWallRoles {
     pub curves: Vec<String>,
@@ -782,6 +782,12 @@ impl<'a> ProfileRoles<'a> {
     /// its caps `start` and `end`.
     pub fn swept(sketch: Option<&'a SolvedSketch>, region: Option<&'a Region2>) -> ProfileRoles<'a> {
         ProfileRoles { sketch, region, caps: [Some("start".into()), Some("end".into())], cap_synonyms: Default::default(), thin: None }
+    }
+
+    /// The roles of a profile that is the wall `thin` where there is one: its sides are named by
+    /// the curves they run beside.
+    pub fn of_wall(self, thin: Option<&'a ThinWallRoles>) -> ProfileRoles<'a> {
+        ProfileRoles { thin, ..self }
     }
 
     /// A tool built from the profile (and then moved, from `built`, when given), its faces named

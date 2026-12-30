@@ -129,6 +129,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "sketch?, profiles? | face: [x,y,z] (a planar body face as the profile) and face_body?: name (whose face, where faces of several bodies meet) and fixed?: true (the face's plane as a fixed plane, as solid.extrude's), operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?",
             feature_common_doc!(all_bodies_touched),
             "; with all_bodies_touched, a Cut or Intersect from a profile on the face of a body in a component inside the active one still changes only the bodies of that component",
+            "; thin?: true (Thin: turn a wall along sketch curves instead of the profiles, the same wall as solid.extrude's) with curves?: [curve ids] (default: every drawn curve of the sketch but the axis) or profiles (the wall follows their outline), thickness: expr, side?, thickness2?, wall_ends?: square|round, wall_corners?: mitre|round, as solid.extrude takes them; a wall that crosses the axis is refused",
         )),
     CommandSpec::new("solid.sweep", "Sweep", crate::checked!("solid.sweep", sweep)).begins_edit()
         .at("SOLID", "CREATE")
@@ -151,6 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails or a direction sweep as before either way); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?",
             feature_common_doc!(all_bodies_touched),
+            "; thin?: true (Thin: sweep a wall along sketch curves instead of the profiles, the same wall as solid.extrude's) with curves?: [curve ids] (default: every drawn curve of the sketch but the path and the rails) or profiles (the wall follows their outline), thickness: expr, side?, thickness2?, wall_ends?: square|round, wall_corners?: mitre|round, as solid.extrude takes them",
         )),
     CommandSpec::new("solid.loft", "Loft", crate::checked!("solid.loft", loft)).begins_edit()
         .at("SOLID", "CREATE")
@@ -618,7 +620,7 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
     let ss = st.sketch(sid)?;
     if bool_(p, "thin").unwrap_or(false) {
         let outline = thin_outline(s, p, sid, "solid.extrude").ok()?;
-        let thin = thin_param(s, p, sid, "solid.extrude", outline.as_ref()).ok()?;
+        let thin = thin_param(s, p, sid, "solid.extrude", outline.as_ref(), &[]).ok()?;
         let q = thin_regions(s, ss, &thin, outline.as_ref().unwrap_or(&ProfileSel::All)).ok()?.first()?.interior_point();
         return Some((ss.plane.to_world(q), ss.plane.normal()));
     }
@@ -1229,8 +1231,8 @@ pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> 
     if anywhere == 0 {
         return Ok(());
     }
-    if matches!(kind, FeatureKind::Extrude { thin: Some(_), .. }) {
-        return Err(bad(cmd, r#"a thin extrude takes picked `profiles`, not `{"type": "drawn_material"}` (the default of a solid one)"#));
+    if kind.thin_wall().is_some() {
+        return Err(bad(cmd, r#"a thin wall takes picked `profiles`, not `{"type": "drawn_material"}` (the default of a solid one)"#));
     }
     let eligible = matches!(
         kind,
@@ -2659,19 +2661,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     };
     let mut extent = extent_param(s, p, cmd)?;
     extent.to_next = to_next_param(p, cmd)?;
-    // A thin extrude of `profiles` walls their outline (#29484); one of `curves`, the curves.
-    let mut outline = None;
-    let thin = match bool_(p, "thin") {
-        Some(true) => {
-            if face_profile.is_some() {
-                return Err(bad(cmd, "a thin extrude follows `curves` or the outline of `profiles`; it takes no `face`"));
-            }
-            outline = thin_outline(s, p, sketch, cmd)?;
-            Some(thin_param(s, p, sketch, cmd, outline.as_ref())?)
-        }
-        _ if p.get("thin").is_some_and(|v| !v.is_boolean()) => return Err(bad(cmd, "`thin` must be true or false")),
-        _ => None,
-    };
+    let wall = thin_wall(s, p, sketch, cmd, face_profile.is_some(), &[])?;
     let target_features = feature_body_refs(s, p, "target_features", cmd)?;
     let auto = str_(p, "operation").is_some_and(|o| o.eq_ignore_ascii_case("auto"));
     let named = !string_list(cmd, p, "targets")?.is_empty() || !target_features.is_empty() || !string_list(cmd, p, "participants")?.is_empty();
@@ -2746,10 +2736,10 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
     {
         p.to_mut()["participants"] = json!(parts);
     }
-    let profiles = match face_profile {
-        Some(f) => f,
-        None if thin.is_some() => outline.unwrap_or(ProfileSel::All),
-        None => profiles_or_default(s, &p, sketch, cmd)?,
+    let (profiles, thin) = match (face_profile, wall) {
+        (Some(f), _) => (f, None),
+        (None, Some((outline, thin))) => (outline, Some(thin)),
+        (None, None) => (profiles_or_default(s, &p, sketch, cmd)?, None),
     };
     let kind = FeatureKind::Extrude {
         sketch: SketchId(sketch),
@@ -3305,23 +3295,40 @@ fn active_scope<'a>(s: &Session, st: &'a solidcraft_doc::ModelState) -> Vec<&'a 
         .collect()
 }
 
-/// A thin extrude's wall from its parameters: the sketch's curves it follows (every drawn
-/// curve when none are given), its thickness and which side of them it lies on.
-/// The profiles whose outline a thin extrude walls (#29484): its `profiles`, when given. They
+/// The thin wall an extrude, a revolve or a sweep takes as its profile, with `thin: true`, and the
+/// profiles saved with it: those whose outline it follows (#29484), else all of them, unused.
+/// `face`: the command was given a body face as its profile, which has no curves to follow. With no
+/// `curves` given the wall follows every drawn curve of the sketch but `apart`, those the feature
+/// uses for something else (its axis, its path).
+fn thin_wall(s: &Session, p: &Value, sketch: u64, cmd: &str, face: bool, apart: &[&str]) -> Result<Option<(ProfileSel, ThinWall)>> {
+    match bool_(p, "thin") {
+        Some(true) if face => Err(bad(cmd, "a thin wall follows `curves` or the outline of `profiles`; it takes no `face`")),
+        Some(true) => {
+            let outline = thin_outline(s, p, sketch, cmd)?;
+            let thin = thin_param(s, p, sketch, cmd, outline.as_ref(), apart)?;
+            Ok(Some((outline.unwrap_or(ProfileSel::All), thin)))
+        }
+        _ if p.get("thin").is_some_and(|v| !v.is_boolean()) => Err(bad(cmd, "`thin` must be true or false")),
+        _ => Ok(None),
+    }
+}
+
+/// The profiles whose outline a thin wall follows (#29484): its `profiles`, when given. They
 /// take the place of `curves`, so the two are not given together.
 fn thin_outline(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<Option<ProfileSel>> {
     if p.get("profiles").is_none_or(Value::is_null) {
         return Ok(None);
     }
     if p.get("curves").is_some_and(|v| !v.is_null()) {
-        return Err(bad(cmd, "a thin extrude follows `curves` or the outline of `profiles`, not both"));
+        return Err(bad(cmd, "a thin wall follows `curves` or the outline of `profiles`, not both"));
     }
     sketch_profiles(s, p, sketch, cmd).map(Some)
 }
 
-/// A thin extrude's wall from its parameters: along `curves`, or with `outline` (its picked
-/// profiles) along their outline, its `curves` then the curves of that outline.
-fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&ProfileSel>) -> Result<ThinWall> {
+/// A thin wall from its parameters: along `curves`, or with `outline` (its picked profiles) along
+/// their outline, its `curves` then the curves of that outline. Every drawn curve but `apart`
+/// when neither is given.
+fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&ProfileSel>, apart: &[&str]) -> Result<ThinWall> {
     let st = s.model.state();
     let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
     let mut curves = string_list(cmd, p, "curves")?;
@@ -3330,11 +3337,11 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
         let mut seen = std::collections::BTreeSet::new();
         curves = indices.iter().filter_map(|i| ss.profiles.get(*i)).flat_map(|p| p.curve_ids()).filter(|c| seen.insert(c.clone())).collect();
     } else if curves.is_empty() {
-        curves =
-            ss.sketch.curves.iter().filter(|c| !c.construction && !c.centerline && !c.infinite && c.link.is_none()).map(|c| c.id.clone()).collect();
+        let drawn = |c: &&solidcraft_sketch::Curve| !c.construction && !c.centerline && !c.infinite && c.link.is_none();
+        curves = ss.sketch.curves.iter().filter(drawn).map(|c| c.id.clone()).filter(|id| !apart.contains(&id.as_str())).collect();
     }
     if curves.is_empty() || curves.len() > 1000 {
-        return Err(bad(cmd, "a thin extrude needs 1…1000 sketch curves (`curves`)"));
+        return Err(bad(cmd, "a thin wall needs 1…1000 sketch curves (`curves`)"));
     }
     if let Some(c) = curves.iter().find(|c| ss.sketch.curve_index(c).is_none()) {
         return Err(bad(cmd, format!("no curve `{c}` in the sketch")));
@@ -3611,9 +3618,16 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
     let axis = axis_param(s, sketch, p, cmd)?;
     let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    let profiles = match face_profile {
-        Some(f) => f,
-        None => profiles_or_default(s, p, sketch, cmd)?,
+    // The axis is often a line of the profile's own sketch: not one to build a wall along.
+    let turned_about = match &axis {
+        AxisRef::SketchLine { curve, sketch: owner } if owner.is_none_or(|owner| owner == sketch) => Some(curve.as_str()),
+        _ => None,
+    };
+    let wall = thin_wall(s, p, sketch, cmd, face_profile.is_some(), turned_about.as_slice())?;
+    let (profiles, mut thin) = match (face_profile, wall) {
+        (Some(f), _) => (f, None),
+        (None, Some((outline, thin))) => (outline, Some(thin)),
+        (None, None) => (profiles_or_default(s, p, sketch, cmd)?, None),
     };
     let angle2 = optional_expr(p, "angle2", cmd)?;
     if let Some(a) = &angle2 {
@@ -3665,6 +3679,10 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(join)) => *join,
         Some(_) => return Err(bad(cmd, "`join_profile_curves` must be a boolean")),
     };
+    // A wall's offsets of one curve are one face where the curve itself would be.
+    if let Some(thin) = &mut thin {
+        thin.whole_curves = join_profile_curves;
+    }
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
     let unnamed = targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty();
@@ -3704,6 +3722,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         join_profile_curves,
         to,
         to_ref,
+        thin,
     };
     let Some(face_plane) = face_plane else { return add_feature(s, &p, kind) };
     let mut kind = kind;
@@ -7389,7 +7408,9 @@ pub(super) fn normalize_pattern_exclusions(
                     // As `tool_keys` reads it: only these take members from sketch profiles.
                     use solidcraft_doc::FeatureKind as Source;
                     let split = match &source.kind {
-                        Source::Extrude { sketch, thin: None, .. } | Source::Revolve { sketch, .. } | Source::Sweep { sketch, .. } => {
+                        Source::Extrude { sketch, thin: None, .. }
+                        | Source::Revolve { sketch, thin: None, .. }
+                        | Source::Sweep { sketch, thin: None, .. } => {
                             state.sketch(sketch.0).is_some_and(|sk| sk.profiles.iter().any(|p| p.whole_curve_boundaries().is_none()))
                         }
                         _ => false,
@@ -10700,9 +10721,15 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
     {
         targets.extend(face_body.clone().map(BodyName));
     }
-    let profiles = match face_profile {
-        Some(f) => f,
-        None => profiles_or_default(s, p, sketch, cmd)?,
+    // The path and the rails may be drawn in the profile's own sketch: no curves to build a wall along.
+    let guides = rails.iter().flat_map(|r| r.curves.iter().map(|c| c.split(r.sketch)));
+    let followed: Vec<&str> =
+        path.iter().map(|c| c.split(SketchId(path_sketch))).chain(guides).filter(|(of, _)| of.0 == sketch).map(|(_, id)| id).collect();
+    let wall = thin_wall(s, p, sketch, cmd, face_profile.is_some(), &followed)?;
+    let (profiles, thin) = match (face_profile, wall) {
+        (Some(f), _) => (f, None),
+        (None, Some((outline, thin))) => (outline, Some(thin)),
+        (None, None) => (profiles_or_default(s, p, sketch, cmd)?, None),
     };
     let whole_curves = match p.get("whole_curves") {
         None | Some(Value::Null) => true,
@@ -10724,6 +10751,7 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         targets,
         target_features,
         whole_curves,
+        thin,
     };
     // The path's points on a body's edges and the direction the profile follows are given in the
     // world: they go into the active component's frame, as `frames` maps the face pick.

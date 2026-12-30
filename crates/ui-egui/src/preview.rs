@@ -1232,11 +1232,11 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
             // The sizes of a feature dragged (#37089): what it is made on, its path, axis, type,
             // side, thread and operation are its setup.
-            "solid.revolve" => &["angle", "angle2"],
+            "solid.revolve" => &["angle", "angle2", "thickness", "thickness2"],
             "solid.hole" => &["diameter", "depth", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "tip_angle", "thread_depth"],
             "solid.thread" => &["length", "offset", "clearance", "chamfer_depth", "chamfer_angle"],
             "solid.pipe" => &["diameter", "wall"],
-            "solid.sweep" => &["twist", "scale"],
+            "solid.sweep" => &["twist", "scale", "thickness", "thickness2"],
             "solid.rib" | "solid.web" => &["thickness", "depth", "draft"],
             "surface.offset" => &["distance"],
             // A primitive's sizes dragged (a coil's pitch slider, #34540): each body shows while

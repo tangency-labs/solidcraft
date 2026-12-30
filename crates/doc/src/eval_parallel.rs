@@ -655,7 +655,7 @@ fn eval_component_chain(
                 Ok(())
             });
             if r.is_ok() {
-                let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
+                let thin = f.kind.thin_wall().is_some();
                 for (sketch, sel) in f.kind.profile_sels() {
                     if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
                         for note in crate::profile_fallback_notes(ss, sel).into_iter().chain(crate::crossing_loop_notes(ss, sel, f)) {
