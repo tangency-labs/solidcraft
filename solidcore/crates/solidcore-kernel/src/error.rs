@@ -865,12 +865,9 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// A failure of `operation` for `reason`, with the reason's entity and status, an empty
-    /// site, no fit and no cause, built here ([`Failure::origin`]).
-    #[must_use]
-    #[track_caller]
-    pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
-        let reason = reason.into();
+    #[cold]
+    #[inline(never)]
+    fn new_from_reason(operation: &'static str, reason: Reason, origin: Origin) -> Self {
         Self {
             operation,
             entity: reason.entity(),
@@ -881,12 +878,33 @@ impl Failure {
             none_builds: None,
             cause: None,
             retry: None,
-            origin: Origin(core::panic::Location::caller()),
+            origin,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn error_from_reason(operation: &'static str, reason: Reason, origin: Origin) -> SolidError {
+        SolidError::Failed(Box::new(Self::new_from_reason(operation, reason, origin)))
+    }
+
+    /// A failure of `operation` for `reason`, with the reason's entity and status, an empty
+    /// site, no fit and no cause, built here ([`Failure::origin`]).
+    #[cold]
+    #[must_use]
+    #[track_caller]
+    pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
+        Self::new_from_reason(
+            operation,
+            reason.into(),
+            Origin(core::panic::Location::caller()),
+        )
     }
 
     /// The same failure about `entity`, untyped (a site not yet moved onto
     /// [`Failure::site`]; see [`SolidError::entity`]).
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn at(mut self, entity: EntityRef) -> Self {
         self.entity = Some(entity);
@@ -895,6 +913,8 @@ impl Failure {
 
     /// The same failure with the empty slots of its site filled from `site`: a slot
     /// already set is kept, and nothing else changes.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn or_at(mut self, site: Site) -> Self {
         self.site = self.site.or(site);
@@ -902,6 +922,8 @@ impl Failure {
     }
 
     /// The same failure with `fit`, the size that builds ([`Failure::set_fit`]).
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn with_fit(mut self, fit: Fit) -> Self {
         self.set_fit(fit);
@@ -912,6 +934,8 @@ impl Failure {
     /// Where it names none (0, as a check that finds no size builds bounds the sizes, or a
     /// size not finite), the failure has no fit and says that no size of `fit`'s measure
     /// builds ([`Failure::none_builds`]).
+    #[cold]
+    #[inline(never)]
     pub fn set_fit(&mut self, fit: Fit) {
         if fit.names_a_size() {
             self.fit = Some(fit);
@@ -924,6 +948,8 @@ impl Failure {
 
     /// The same failure, with `status` as the one the pinned C++ reports for it (a
     /// comparison detail, for a failure whose phrase is not a typed reason).
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn with_status(mut self, status: i32) -> Self {
         self.status = status;
@@ -969,6 +995,8 @@ impl Failure {
     }
 
     /// The same failure, keeping `cause`, the error of the stage it comes from.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn caused_by(mut self, cause: SolidError) -> Self {
         self.cause = Some(cause);
@@ -977,6 +1005,8 @@ impl Failure {
 
     /// The [`SolidError::Failed`] of this failure. (Not a `From` impl: a second
     /// `From` for [`SolidError`] would make `?` in closures ambiguous.)
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn into_error(self) -> SolidError {
         SolidError::Failed(Box::new(self))
@@ -984,6 +1014,8 @@ impl Failure {
 }
 
 impl core::fmt::Display for Failure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}: {}", self.operation, self.reason)?;
         // a reason that names no entity of its own is followed by the failure's
@@ -1390,14 +1422,20 @@ impl SolidError {
     /// [`SolidError::Failed`] of `operation` for `reason`: the reason's entity and status, an
     /// empty site, no fit and no cause, built at the caller ([`Failure::origin`]). Shorthand
     /// for [`Failure::new`] followed by [`Failure::into_error`].
+    #[cold]
     #[must_use]
     #[track_caller]
     pub fn new(operation: &'static str, reason: impl Into<Reason>) -> Self {
-        Failure::new(operation, reason).into_error()
+        Failure::error_from_reason(
+            operation,
+            reason.into(),
+            Origin(core::panic::Location::caller()),
+        )
     }
 
     /// [`SolidError::Upstream`] with code [`SM_ERR`] and no entity (upstream
     /// `return SE(SM_ERR)`).
+    #[cold]
     #[must_use]
     pub const fn sm_err(operation: &'static str) -> Self {
         Self::Upstream {
@@ -1409,6 +1447,7 @@ impl SolidError {
 
     /// [`SolidError::Upstream`] with code [`SM_ERR_NULL_POINTER`] and no entity
     /// (upstream `NER(ptr)` on a `NULL` pointer).
+    #[cold]
     #[must_use]
     pub const fn null_pointer(operation: &'static str) -> Self {
         Self::Upstream {
@@ -1437,6 +1476,7 @@ impl SolidError {
 
     /// [`SolidError::InvalidInput`]: input upstream would not survive (out-of-range
     /// reads, null dereferences, malformed data).
+    #[cold]
     #[must_use]
     pub const fn invalid_input(operation: &'static str, reason: &'static str) -> Self {
         Self::InvalidInput { operation, reason }
@@ -1444,6 +1484,7 @@ impl SolidError {
 
     /// [`SolidError::PortInvariant`]: a port-side invariant or adapter failure with no
     /// upstream status.
+    #[cold]
     #[must_use]
     pub const fn port_invariant(operation: &'static str, reason: &'static str) -> Self {
         Self::PortInvariant { operation, reason }
@@ -1679,6 +1720,7 @@ impl SolidError {
 
     /// [`SolidError::Unported`]: a call into `upstream` (a C++ symbol) of `unit`,
     /// which is not ported yet. Every site carries `// UNPORTED(<unit>): <symbol>`.
+    #[cold]
     #[must_use]
     pub const fn unported(upstream: &'static str, unit: &'static str) -> Self {
         Self::Unported { upstream, unit }
@@ -1848,6 +1890,8 @@ impl SolidError {
     /// ([`Failure::retry`]), for a [`SolidError::Failed`] whose message the retry's does not
     /// repeat. What failed, its class and its status stay this error's own; other errors,
     /// and a retry with the same message, are returned as they are.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn with_retry(self, what: &'static str, retry: Self) -> Self {
         match self {
@@ -1863,6 +1907,8 @@ impl SolidError {
     /// [`SolidError::Failed`]; other errors carry no site and are returned as they are). A
     /// slot already set is kept and nothing else changes, so a caller fills what it knows on
     /// the way up without changing what failed or any outcome.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn or_at(self, site: Site) -> Self {
         match self {
@@ -1916,6 +1962,9 @@ impl SolidError {
 
     /// [`SolidError::Failed`] for a stage whose failure upstream reports as a generic
     /// `SER(SM_ERR)`: status [`SM_ERR`], keeping `cause`, the stage's error (#2511).
+    #[cold]
+    #[inline(never)]
+    #[track_caller]
     pub fn failed_after(operation: &'static str, what: &'static str, cause: SolidError) -> Self {
         Failure::new(operation, Reason::Failed(what))
             .caused_by(cause)

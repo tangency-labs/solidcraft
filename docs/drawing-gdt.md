@@ -79,6 +79,74 @@ that cited datums exist, are unique within the part, are size features when a
 material modifier requires that, or constrain the intended degrees of freedom.
 Those checks need a document/model context absent from this foundation slice.
 
+## Finding missing checks in a first report
+
+Use `annotation.check.audit` when you have a checklist and a first report for
+one **model annotation plane**. Prepare the complete list of expected checks
+independently, including rules the checker has never implemented. The usual
+`annotation.check` reply lists problems and omits successes. It cannot supply
+either the checklist or positive evidence that a check ran.
+
+For example, the shop expects a comparison of two bore sizes, an exception
+on the second size only and a check of the position frame's datum. Replace the
+example plane, dimension, frame and datum IDs with ones from `annotation.list`.
+The shop rule names and evidence below illustrate the input format.
+
+```json
+{
+  "catalog": {
+    "scope": {"document":"Plate rev A","plane":7,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"},
+    "obligations": [
+      {"key":{"rule":"size_pair","target":{"dimension":"k1"}}, "dependencies":[{"dimension":"k2"}],
+       "source":"internal_advice","basis":"Compare the two size limits","applicability":"applicable"},
+      {"key":{"rule":"local_exception","target":{"dimension":"k2"}},
+       "source":"internal_advice","basis":"Shop exception on bore two","applicability":"applicable"},
+      {"key":{"rule":"datum_scope","target":{"frame":9}}, "dependencies":[{"datum":8}],
+       "source":"internal_advice","basis":"Check the common datum","applicability":"applicable"}
+    ]
+  },
+  "report": {
+    "scope": {"document":"Plate rev A","plane":7,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"},
+    "checks": [
+      {"key":{"rule":"datum_scope","target":{"frame":9}},"implementation":"v1","outcome":"passed","evidence":"A found"},
+      {"key":{"rule":"size_pair","target":{"dimension":"k1"}},"implementation":"v1","outcome":"passed","evidence":"Both sizes 11.95 to 12.05"}
+    ]
+  }
+}
+```
+
+With those targets present, the result has three applicable obligations,
+two evaluated, zero violations and one `missing_check` for `local_exception`
+on `k2`. This means the report supplied no check for that key. Look in
+`unmapped` for reported checks outside the catalog. Row order is immaterial.
+The key is the rule and its typed target within the plane.
+
+- Both inputs must name the same document revision, plane, catalog version
+  and edition. The caller maintains the revision identifiers and must pair
+  them with the correct open design. The command checks the plane and its
+  effective edition (`iso1101_2017_iso5459_2024` or `asme_y14_5_2018`).
+  If changing units changes an automatic standard, the previous edition
+  is refused. `explicit_standard` identifies a component override.
+- `declared` includes every obligation. Only `"applicable"` enters `applicable`.
+  Use `{"uncertain":"reason"}` for unresolved applicability and
+  `{"not_applicable":"reason"}` for an exclusion. A check on an excluded
+  target contradicts the catalog. Empty catalogs and duplicate keys are refused.
+- Only `passed` and `finding` count as evaluated. A finding adds a violation.
+  A checker can also report `missing_geometry` or `uncertain` with evidence.
+  Missing or lost targets and dependencies appear in `unavailable` and block
+  evaluation even if a check says it passed. Limit each input to 4096 rows
+  and each obligation to 32 dependencies.
+- The catalog author supplies the basis and labels its source as
+  `normative_requirement`, `exchange_recommendation` or `internal_advice`.
+  An optional `review` names the `implementation`, `positive_test` and
+  `negative_test`. The output marks `review_matches` false for absent or
+  mismatched review evidence. An optional `waiver` records `accepted_by`
+  and `reason` on that obligation without affecting counts.
+
+The command neither verifies the supplied evidence nor certifies the catalog
+as a complete standard. Keep both inputs separately from the design. Reuse
+them only for the same revision. The audit makes no edits.
+
 ## Which tolerances fit a model pick
 
 The grammar above doesn't know what a frame is on. For model annotations, five rules
@@ -109,6 +177,44 @@ lengths. They are not changed: make the plane and its dimensions again.
 
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
+
+## Flatness checks on the model
+
+For flatness on a face, `annotation.frame.add` and `annotation.frame.edit` take
+`filters` on the requirement. Each entry names its owner, the controlled feature
+or the tolerance. The native subset accepts one Gaussian declaration per owner.
+For example, the following condition has a cut-off of 0.8 mm.
+
+```json
+{"filters":[{"owner":"tolerance","kind":"gaussian","parameters":[{"um":800}]}]}
+```
+
+The first parameter is a positive length in mm or µm (`mm` or `um`). Further
+parameters keep their order and may also be positive integer counts (`count`).
+There are at most eight parameters. A count never equals a length. An empty
+list removes the conditions. A frame without a filter has no implied cut-off.
+When changing the controlled face, explicitly replace or clear any feature
+filter. A tolerance filter belongs to the frame and follows it.
+
+Supply points already filtered and aligned, and declare the filters used in
+`applied_filters` on `annotation.zone.check`. The point checker does no
+filtering. It compares each owner's parameters in order after converting
+lengths to mm. The two owners can be supplied in either order.
+A missing or different declaration makes the verdict undecided with reason
+`filter_mismatch`. The command remains read-only.
+
+`annotation.zone.save_check` takes the same inputs for a flatness frame at
+its own placement. It saves a decided result with its face, standard, cut-off,
+tolerance, point count, uncertainty and width. A frame holds up to 100 checks.
+`annotation.frame.inspect` and `annotation.list` return them in `record.checks`.
+In the same order, `inspection.checks` says `matches_requirement` or
+`historical`. This compares the requirement only. It does not certify the
+part or remeasure it after a geometry change. A camera or leader move leaves
+the requirement unchanged. Undo restores the previous definition.
+
+STEP export reports a filtered frame in `not_written` so that an unfiltered
+tolerance cannot stand in for it. Filter exchange and surface texture are
+separate from these native checks.
 
 ## Geometry and text
 
