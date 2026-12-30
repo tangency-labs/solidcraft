@@ -237,7 +237,7 @@ fn a_step_is_followed_while_it_is_the_nearest_edge_of_its_direction() {
     // there is. The sheet is deeper than wide, and the third edge by y is the left one, which
     // runs as the riser does: the pick is still on the riser, so this is not it.
     let narrowed = run(&mut s, "parameters.change", json!({"name": "W", "expression": "45 mm"}));
-    assert!(narrowed["errors"].to_string().contains("collapsed line"), "{narrowed}");
+    assert!(narrowed["errors"].to_string().contains("run into another side of the surface"), "{narrowed}");
     let mut s = numbered(&s, 3);
     assert_bounds(&mut s, "Sheet", [-5.0, 0.0, 0.0, 45.0, 60.0, 0.0]);
     assert!(said(&mut s, "Extend1").contains("[40, 45, 0] (now the edge through [0, 30, 0])"));
@@ -348,7 +348,9 @@ fn a_corner_added_to_the_rim_is_never_silent_on_another_side() {
 fn a_side_removed_and_another_added_says_so() {
     let outline = json!([[0, 0], [100, 0], [100, 50], [70, 60], [0, 60]]);
     for top in [60, 80] {
-        let sides = json!([[100, 0], [100, top], [30, top], [0, top - 10], [0, 0]]);
+        // The slope moved out by 10 meets the top at x = 0.95. From `top - 10` it would meet the top past
+        // the left side, at x = -1.62, and the sheet's outline would cross itself.
+        let sides = json!([[100, 0], [100, top], [30, top], [0, top - 11], [0, 0]]);
         let mut s = redrawn(&outline, json!([40, 60, 0]), json!(["l2", "l3", "l4", "l5"]), &sides);
         let said = said(&mut s, "Extend1");
         assert!(said.starts_with("may be on a different edge than was picked: [40, 60, 0]"), "top at {top}: {said}");
