@@ -269,6 +269,8 @@ fn overdraw_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, finish
         slot: Arc::new(std::sync::Mutex::new(Some(scene))),
         sketch_key: 0,
         sketch_slot: empty(),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: 0,
         hl_slot: empty(),
         pv_key: 0,
