@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cad_values::Vec3;
@@ -4620,6 +4621,8 @@ fn a_labels_words_print_in_the_drawings_language_and_typed_ones_as_typed() {
 /// printed them in English): a section of a 1:1 front view, on a sheet that also holds a 1:2 pictorial
 /// view, so its label gives its scale (`A-A` over `比例 1:1`), and the part template's title block
 /// Scale label and note: the three words the report found in English. None of them is left in English.
+/// A row is as many pieces as it takes fonts to print, so each cell's are put together first (#44848).
+/// The same check finds an English drawing's words, and each piece that isn't printed.
 #[test]
 fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
     crate::paper_words::install_test_catalogs();
@@ -4632,28 +4635,62 @@ fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
     let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "place": {"at": [280.0, 160.0]}}));
     assert_eq!(inspect_view(&mut s, cut)["label"]["text"], json!("A-A\n比例 1:1"));
 
-    // Built, not extracted: that waits for the font the Chinese words fall back to.
-    let drawing = s.drawing("test").unwrap().clone();
-    let scene = crate::drawing_scene::build(&s, &drawing, drawing.sheets[0].id).unwrap().scene;
-    let words: Vec<String> = scene
-        .groups
-        .iter()
-        .flat_map(|group| &group.items)
-        .filter_map(|item| if let solidcraft_geom::paper::Item::Text(run) = item { Some(run.text.clone()) } else { None })
-        .collect();
-    for english in ["SCALE", "Scale", "Unless stated"] {
-        assert!(!words.iter().any(|word| word.contains(english)), "{english} printed in English: {words:?}");
-    }
     let inspected = run(&mut s, "drawing.inspect", json!({}));
     let cells = inspected["sheets"][0]["title_block_cells"].as_array().unwrap();
     let note = cells.iter().find(|cell| cell["name"] == "general_tolerances").unwrap();
     assert!(note["text"].as_str().unwrap().starts_with("除非另有说明"), "{note}");
+    let whole = without_spaces(note["text"].as_str().unwrap());
+    let chinese = words_by_cell(&s);
+    for (cell, words) in &chinese {
+        let words = without_spaces(&words.concat());
+        assert!(!["SCALE", "Scale", "Unlessstated"].iter().any(|english| words.contains(english)), "{cell} in English: {words}");
+    }
     if note["notes"].to_string().contains("refused") {
         // No font on this computer has the script: the words are left off the paper.
         return;
     }
-    assert!(words.iter().any(|word| word == "比例"), "the Scale cell's label: {words:?}");
-    assert!(words.iter().any(|word| word.starts_with("除非另有说明")), "the template's note: {words:?}");
+    // The cells that lack a Chinese word they should print.
+    let lacking = |printed: &BTreeMap<String, Vec<String>>| -> Vec<&str> {
+        let lacks = |(cell, words): &(&'static str, &str)| !without_spaces(&printed[*cell].concat()).contains(words);
+        [("scale", "比例"), ("general_tolerances", whole.as_str())].into_iter().filter(lacks).map(|(cell, _)| cell).collect()
+    };
+    assert_eq!(lacking(&chinese), [""; 0], "{chinese:?}");
+    for cell in ["scale", "general_tolerances"] {
+        for piece in (0..chinese[cell].len()).filter(|at| !chinese[cell][*at].is_ascii()) {
+            let mut fewer = chinese.clone();
+            let lost = fewer.get_mut(cell).unwrap().remove(piece);
+            assert_eq!(lacking(&fewer), [cell], "without {lost:?}");
+        }
+    }
+    run(&mut s, "drawing.set", json!({"language": "en"}));
+    let english = words_by_cell(&s);
+    assert_eq!(lacking(&english), ["scale", "general_tolerances"], "{english:?}");
+}
+
+/// The words on the first sheet, by the title block cell they stand in: a cell's pieces, in the order
+/// they are read. Those outside the block, a view's label among them, are under "".
+fn words_by_cell(s: &Session) -> BTreeMap<String, Vec<String>> {
+    use solidcraft_geom::paper::Item;
+    let d = s.drawing("test").unwrap().clone();
+    let block = d.sheets[0].title_block.as_ref().unwrap();
+    let placed = d.sheets[0].title_block_layout().unwrap().unwrap();
+    // Built, not extracted: that waits for the font the Chinese words fall back to.
+    let scene = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap().scene;
+    let mut words = BTreeMap::<String, Vec<String>>::new();
+    for item in scene.groups.iter().flat_map(|group| &group.items) {
+        let Item::Text(run) = item else { continue };
+        let holds = |at: &solidcraft_geom::title_block::CellLayout| {
+            (at.rect.min.x..at.rect.max.x).contains(&run.origin.x) && (at.rect.min.y..at.rect.max.y).contains(&run.origin.y)
+        };
+        let cell = block.cells.iter().zip(&placed.cells).find(|(_, at)| holds(at));
+        words.entry(cell.map_or_else(String::new, |(cell, _)| cell.name.clone())).or_default().push(run.text.clone());
+    }
+    words
+}
+
+/// `text` without its spaces: a row of a text ends at one that isn't printed.
+fn without_spaces(text: &str) -> String {
+    text.split_whitespace().collect()
 }
 
 /// [`three_views`] in `projection`, with a view projected above the front view and lined up at y 220:
