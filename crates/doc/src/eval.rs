@@ -5841,18 +5841,6 @@ pub(crate) fn copier_after(doc: &Document, at: usize) -> bool {
         .any(|g| matches!(&g.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()))
 }
 
-/// Whether the sketch `f` projects a face saved as a numbered piece of a wall of a revolve that
-/// makes a new body (`F2:side:l9#3`), as 0.24 and before saved it.
-fn projects_a_piece_of_a_revolved_wall(doc: &Document, f: &Feature) -> bool {
-    let FeatureKind::Sketch { sketch, .. } = &f.kind else { return false };
-    sketch.links.iter().filter_map(|link| link.face_name.as_deref()).any(|name| {
-        let Some((wall, piece)) = name.split_once('#') else { return false };
-        let maker = wall.strip_prefix('F').and_then(|s| s.split_once(":side:")).and_then(|(id, _)| id.parse().ok());
-        piece.parse::<u32>().is_ok()
-            && maker.and_then(|id: u64| doc.feature(id)).is_some_and(|g| matches!(g.kind, FeatureKind::Revolve { operation: Operation::NewBody, .. }))
-    })
-}
-
 /// Whether copying `features` copies a Fillet or a Chamfer, also one that a copied Pattern or
 /// Mirror among them copies.
 fn copies_blend(doc: &Document, features: &[FeatureId]) -> bool {
@@ -5956,12 +5944,6 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Copies of a separate rib or web saved before #38232 could overlap each other: they
         // rebuild once.
         "separate-rib-copies-apart-38232".hash(&mut h);
-    }
-    if projects_a_piece_of_a_revolved_wall(doc, f) {
-        // A design from 0.24 or before that a release up to 0.77.0 opened and saved again holds
-        // this sketch without its projected wall, and the features after it without its outline.
-        // The wall is found again (#6870): they rebuild once.
-        "revolved-wall-saved-in-pieces-6870".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Shell { .. }) {
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
