@@ -813,6 +813,21 @@ fn a_gear_pair_turns_in_the_frame_it_is_given() {
     assert!(near(rim(&s, "Small", 60.0, 20.0), want), "{:?}", rim(&s, "Small", 60.0, 20.0));
 }
 
+/// A gear that another joint keeps from turning can't take its phase: the pair is made for where it
+/// stands, and the reply says so.
+#[test]
+fn a_gear_pair_says_when_a_gear_cannot_take_its_phase() {
+    let mut s = loose_pair();
+    let pair = json!({"gear1": axle("Big", 0.0, true), "gear2": axle("Small", 60.0, true), "ra": 40, "rb": 20, "phase": "9 deg"});
+    pin(&mut s, "slider", "Rail", "Base", "Small", Vec3::new(60.0, 0.0, 0.0), Vec3::Z);
+    let r = run(&mut s, "joint.gear_pair", pair.clone());
+    let said = r["warnings"].as_array().and_then(|w| w.first()).and_then(Value::as_str).unwrap_or_default();
+    assert!(said.starts_with("`Gear Pair1 gear 2` starts at 0") && said.contains("not at 9"), "{r}");
+    assert!(near(rim(&s, "Small", 60.0, 20.0), turned(60.0, 20.0, 0.0)), "{:?}", rim(&s, "Small", 60.0, 20.0));
+    let free = run(&mut loose_pair(), "joint.gear_pair", pair);
+    assert!(free.get("warnings").is_none(), "{free}");
+}
+
 /// What can't be a pair is refused with nothing left behind, and a second pair gets the next name.
 #[test]
 fn a_gear_pair_that_cannot_be_made_leaves_nothing() {

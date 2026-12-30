@@ -64,6 +64,19 @@ fn moving_part(s: &mut Session, p: &Value, key: &str, frame: u64, kind: &str, na
     Ok(Moving { part, joint: id, axis: Vec3::new(world[2][0], world[2][1], world[2][2]), warnings })
 }
 
+/// What a drive of `joint` to its start says when a contact, a closed loop or a limit kept it from
+/// getting there: the link is made for where it stands, not for the start asked for.
+fn stopped_short(s: &Session, joint: u64, driven: &Value) -> Vec<String> {
+    let name = s.doc.assembly.joints.iter().find(|j| j.id == joint).map_or("", |j| j.name.as_str());
+    let held = driven.get("held").and_then(Value::as_array).into_iter().flatten();
+    held.map(|h| {
+        let shown = |key: &str| h[key].as_f64().unwrap_or_default();
+        let (at, asked, unit) = (shown("value"), shown("requested"), h["unit"].as_str().unwrap_or(""));
+        format!("`{name}` starts at {at} {unit}, not at {asked} {unit}: {}", h["why"].as_str().unwrap_or("it can't get there"))
+    })
+    .collect()
+}
+
 /// `joint.gear_pair`: two parts, where they stand, each turn about their own axis in `frame`, and
 /// the second turns with the first as gears of pitch radii `ra` and `rb` do.
 pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
@@ -80,8 +93,9 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "both gears are on the same component: pick two different ones"));
     }
     // Gear 2 starts turned by the phase; the link then keeps it there.
+    let mut short = Vec::new();
     if let Some(turn) = phase.filter(|t| *t != 0.0) {
-        solve_drive(s, &json!({"joint": two.joint, "value": turn.to_degrees(), "quiet": true}))?;
+        short = stopped_short(s, two.joint, &solve_drive(s, &json!({"joint": two.joint, "value": turn.to_degrees(), "quiet": true}))?);
     }
     // Two axes picked from opposite ends point against each other, and a turn about one is then
     // the other way round about the other: gears still turn as gears do.
@@ -100,7 +114,7 @@ pub(super) fn gear_pair(s: &mut Session, p: &Value) -> Result<Value> {
         offset_expr: None,
     };
     let made = couple(s, p, cmd, link)?;
-    let warnings = [one.warnings, two.warnings].concat();
+    let warnings = [one.warnings, two.warnings, short].concat();
     reply(
         cmd,
         MechanismResult {

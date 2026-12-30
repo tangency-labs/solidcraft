@@ -287,7 +287,8 @@ pub fn commands(app: &SolveApp, f: &MechanismForm, inputs: &[SelInput]) -> Resul
     Ok(vec![(f.command.to_string(), p)])
 }
 
-/// While animating, the preview turns the first gear a full turn.
+/// While animating, the preview turns the first gear a full turn, or back and forth between its
+/// limits.
 pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) {
     if !f.animate {
         return;
@@ -295,5 +296,11 @@ pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) 
     let Some((_, p)) = cmds.first_mut() else { return };
     let name = solidcraft_engine::cmd::automatic_gear_pair_name(&s.doc);
     p["name"] = json!(name);
-    cmds.push(("joint.drive".into(), json!({"joint": format!("{name} gear 1"), "value": f.played * 360.0})));
+    let end = |text: &str| crate::length_input::eval(&s.doc, text, ValueKind::Angle).ok().map(f64::to_degrees);
+    let (limited, least, most) = &f.limits;
+    let turn = match end(least).zip(end(most)).filter(|_| *limited) {
+        Some((lo, hi)) => crate::dialogs_assembly::back_and_forth(lo, hi, f.played),
+        None => f.played * 360.0,
+    };
+    cmds.push(("joint.drive".into(), json!({"joint": format!("{name} gear 1"), "value": turn})));
 }

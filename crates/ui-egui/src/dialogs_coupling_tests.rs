@@ -283,10 +283,31 @@ fn a_gear_pair_is_made_from_two_picked_gears() {
     }
     let cmds = preview_commands(&app, &d).unwrap();
     assert_eq!(cmds.get(1).map(|c| c.1.clone()), Some(json!({"joint": "Gear Pair1 gear 1", "value": 90.0})), "{cmds:?}");
+    // With limits it plays between them, both of its ends below zero here.
+    for (played, at) in [(0.0, -50.0), (0.25, -30.0), (0.5, -10.0)] {
+        if let Kind::Assembly(Asm::Mechanism(f)) = &mut d.kind {
+            (f.limits, f.played) = ((true, "-50 deg".into(), "-10 deg".into()), played);
+        }
+        let cmds = preview_commands(&app, &d).unwrap();
+        let value = cmds.get(1).and_then(|c| c.1["value"].as_f64()).unwrap_or(f64::NAN);
+        assert!((value - at).abs() < 1e-9, "{played}: {value}");
+    }
     app.run(&c[0].0, c[0].1.clone()).unwrap();
     assert_eq!((app.session.doc.assembly.joints.len(), app.session.doc.assembly.links.len()), (2, 1));
     app.run("joint.drive", json!({"joint": "Gear Pair1 gear 1", "value": 90})).unwrap();
     let small = app.session.doc.assembly.joints[1].id;
     let turned = solidcraft_engine::doc::joints::joint_values(&app.session.doc.assembly).get(&small).cloned().unwrap_or_default();
-    assert!((turned.first().copied().unwrap_or(f64::NAN).to_degrees().abs() - 360.0).abs() < 1e-6, "{turned:?}");
+    assert!((turned.first().copied().unwrap_or(f64::NAN).to_degrees() + 360.0).abs() < 1e-6, "the other way round: {turned:?}");
+}
+
+/// A mechanism's reply names its joints in `joints`: each of them that doesn't hold is said, as the
+/// one `joint` of another joint command is, and conflicts elsewhere are not.
+#[test]
+fn every_joint_of_a_mechanism_that_does_not_hold_is_named() {
+    let conflicts = json!([{"joint": 3, "why": "a"}, {"joint": 9, "why": "b"}, {"joint": 4, "why": "c"}]);
+    let ids = |v: Value| crate::joint_conflicts(&v).iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    assert_eq!(ids(json!({"joints": [3, 4], "conflicts": conflicts})), [3, 4]);
+    assert_eq!(ids(json!({"joint": 9, "conflicts": conflicts})), [9]);
+    assert!(ids(json!({"joints": [5, 6], "conflicts": conflicts})).is_empty());
+    assert!(ids(json!({"joints": [3, 4]})).is_empty());
 }
