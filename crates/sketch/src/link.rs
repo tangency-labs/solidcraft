@@ -42,6 +42,9 @@ pub enum SurfaceDirection {
     Sketch,
     /// The normal of the sketch the projected curve is drawn in.
     Curve,
+    /// The face's own normal: each point of the curve goes to its foot on the face's surface,
+    /// its nearest point there.
+    FaceNormal,
 }
 
 impl SurfaceDirection {
@@ -155,6 +158,9 @@ pub enum LinkSource {
     Face { body: String, at: Vec3 },
     /// A whole body: its silhouette (Project) or its section (Intersect).
     Body { body: String },
+    /// Every live body of an upstream feature, tracked across rebuilds as its body count changes:
+    /// their silhouettes (Project) or sections (Intersect).
+    FeatureBodies { feature: u64 },
     /// A body vertex at `at`.
     Vertex { body: String, at: Vec3 },
     /// A model edge as a drawing view draws it, named as the drawing names edges (its fields are
@@ -333,6 +339,7 @@ impl LinkSource {
             LinkSource::Edge { body, .. } => of_body("edge", body),
             LinkSource::Face { body, .. } => of_body("face", body),
             LinkSource::Body { body } => body.clone(),
+            LinkSource::FeatureBodies { feature: id } => format!("bodies of {}", feature(*id)),
             LinkSource::Vertex { body, .. } => of_body("vertex", body),
             LinkSource::ViewEdge { body, .. } => of_body("edge", body),
             LinkSource::SketchCurve { curve, .. } => format!("sketch curve {curve}"),
@@ -378,6 +385,7 @@ impl LinkSource {
             }
             LinkSource::SketchCurve { .. }
             | LinkSource::SketchPoint { .. }
+            | LinkSource::FeatureBodies { .. }
             | LinkSource::Origin
             | LinkSource::ConstructionPoint { .. }
             | LinkSource::ConstructionAxis { .. }

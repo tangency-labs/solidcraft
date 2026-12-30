@@ -693,6 +693,8 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
     let mut studio = app.gesture.editor.studio;
     let mut config = app.preferences.navigation.mouse_gestures.clone();
+    let prev_enabled = config.enabled;
+    let prev_wheels = config.wheels.clone();
     let closed = crate::ui_kit::Window::new(egui::Id::unique("sc_gesture_editor"), "settings", solidcraft_ui_text::tr_label("Mouse gestures"))
         .cards(3.0)
         .show_body(ctx, |ui| {
@@ -842,7 +844,14 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
     app.gesture.editor.studio = studio;
-    app.preferences.navigation.mouse_gestures = config;
+    if config.wheels != prev_wheels {
+        let wheels = config.wheels;
+        crate::prefs::remember_send_choice(app, |p| p.navigation.mouse_gestures.wheels.clone_from(&wheels));
+    }
+    if config.enabled != prev_enabled {
+        let enabled = config.enabled;
+        crate::prefs::remember_send_choice(app, |p| p.navigation.mouse_gestures.enabled = enabled);
+    }
     app.gesture.editor.open = !closed;
 }
 
@@ -1601,5 +1610,55 @@ mod tests {
         let mut app = app();
         app.preferences.navigation.nav = MOUSE_MODE.into();
         app
+    }
+
+    #[test]
+    fn editor_edits_survive_preferences_cancel_while_prefs_toggle_reverts() {
+        use crate::scenario::Harness;
+        use crate::test_support::{click, pointer};
+
+        let mut h = Harness::new();
+        h.app.preferences.navigation.nav = MOUSE_MODE.into();
+        h.app.preferences.navigation.mouse_gestures.enabled = false;
+        h.app.preferences.navigation.mouse_gestures.set_tools(Studio::Part, vec!["undo".into(), "solid.extrude".into()]);
+        h.app.home.open = false;
+        h.call("ui.resize", serde_json::json!({"width":1400,"height":900}));
+        h.call("ui.prefs", serde_json::json!({"open":"Navigation"}));
+        h.frames(2);
+
+        // Toggle enabled inside Preferences (uncommitted draft), then edit rings in the separate editor.
+        h.app.preferences.navigation.mouse_gestures.enabled = true;
+        h.app.gesture.editor.open = true;
+        h.app.gesture.editor.studio = Studio::Part;
+        h.frames(2);
+
+        click(&mut h, "gestures:tool:0");
+        // The list is longer than its window: filter it, so that the row is in view.
+        let search = h
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Filter…" => Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            })
+            .next_back()
+            .expect("the picker displays its search field");
+        h.frame_with(pointer(search, true));
+        h.frame_with(pointer(search, false));
+        h.step(&serde_json::json!({"text":"Box"})).unwrap();
+        h.frames(2);
+        click(&mut h, "dialog:list:solid.box");
+        h.frames(2);
+        assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part), ["solid.box", "solid.extrude"]);
+
+        // Cancelling Preferences reverts the uncommitted enabled checkbox but retains the ring edits.
+        h.call("ui.prefs", serde_json::json!({"button":"cancel"}));
+        h.frames(2);
+        assert!(!h.app.preferences.navigation.mouse_gestures.enabled, "Preferences toggle reverts on Cancel");
+        assert_eq!(
+            h.app.preferences.navigation.mouse_gestures.tools(Studio::Part),
+            ["solid.box", "solid.extrude"],
+            "ring edits committed in the editor survive Cancel in Preferences"
+        );
     }
 }

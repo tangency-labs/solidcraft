@@ -330,10 +330,14 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // know which placement it is, and takes the model's name for it otherwise. The tool faces
         // an offset grows are found on the tools moved into the target's frame.
         "solid.combine" => &[("offset_faces", TargetPoints)],
+        // A box is around each body where its own occurrence puts it, as a combine's tools cut, so
+        // `bodies` keeps the names of further placements too. Those inside the placement being
+        // edited the command names itself (`from_first_placement`).
+        "solid.bounding_solid" => &[],
         // Its cells are points in space, picked where the tools are shown: the feature keeps them
         // in the first tool's frame, so they move with that tool's part.
         "solid.boundary_fill" => &[("cells", TargetPoints), ("tools", Body)],
-        "solid.remove" | "solid.bounding_solid" | "material.assign" => &[("bodies", Body)],
+        "solid.remove" | "material.assign" => &[("bodies", Body)],
         _ => &[],
     }
 }
@@ -1351,6 +1355,25 @@ impl Mapper<'_> {
         })
     }
 
+    /// Scale's `bodies`: a part placed more than once is one body, so its other placements stand
+    /// for the body listed already. A name given again stays, for the command to refuse. One name
+    /// can be given without a list.
+    fn scaled_bodies(&mut self, v: &Value) -> Option<Value> {
+        let Some(names) = v.as_array() else { return self.body(v) };
+        let mut out: Vec<Value> = Vec::with_capacity(names.len());
+        let mut given: Vec<&Value> = Vec::with_capacity(names.len());
+        for name in names {
+            let own = self.body(name).unwrap_or_else(|| name.clone());
+            if given.contains(&name) || !out.contains(&own) {
+                out.push(own);
+            } else {
+                self.changed = true;
+            }
+            given.push(name);
+        }
+        Some(Value::Array(out))
+    }
+
     fn body(&mut self, v: &Value) -> Option<Value> {
         match v {
             Value::String(n) => self.own_name(n).map(|own| {
@@ -1495,8 +1518,11 @@ pub(crate) fn prepare_world_picks(s: &Session, id: &str, params: &Value) -> crat
     PICKS.with(|picks| picks.borrow_mut().clear());
     NAMED.with(|named| named.take());
     BOX_NAMES.with(|names| names.borrow_mut().clear());
+    // A place on a named face is where the face is shown now.
+    let followed = crate::cmd::named_picks::follow(s, id, params)?;
+    let params = followed.as_ref().unwrap_or(params);
     refuse_posed_picks(s, id, params)?;
-    to_local(s, id, params)
+    Ok(to_local(s, id, params)?.or(followed))
 }
 
 /// Did this module map the running command's coordinates? (Otherwise a new feature's geometry
@@ -1672,6 +1698,51 @@ fn grouped_thread_faces<'a>(id: &str, params: &'a Value) -> Option<&'a [Value]> 
 /// after the marker has no place, and a pick on it would stay in world coordinates (#29622).
 fn edit_input(s: &Session, id: u64) -> std::sync::Arc<solidcraft_doc::ModelState> {
     crate::cmd::built_to(s, id).map_or_else(|| s.model.state_before(id), |built| built.model.state_before(id))
+}
+
+/// `bodies` as a feature of the active component names them when it sees every body from its
+/// component's first placement (a Bounding Solid): a body picked inside the placement being edited
+/// goes by its name inside the first one, since the feature is in both. `P (Part:2)` is `P` with
+/// the second placement active. A body outside that placement keeps its name.
+pub(crate) fn from_first_placement(s: &Session, bodies: Vec<solidcraft_doc::BodyName>) -> Vec<solidcraft_doc::BodyName> {
+    let edited = s.redefining.and_then(|id| s.doc.feature(id));
+    let here = s.active_path();
+    let first = s.doc.first_path(s.active_component);
+    // A feature of another component is not seen from the active one's placement.
+    if here == first || bodies.is_empty() || edited.is_some_and(|f| f.component != s.active_component) {
+        return bodies;
+    }
+    let st = edited.map_or_else(|| s.model.state(), |f| edit_input(s, f.id));
+    let names = solidcraft_doc::WorldNames::new(&s.doc, &st);
+    let owners = s.doc.model_body_components(&st);
+    let mut own = std::collections::HashMap::new();
+    for (component, path, _) in s.doc.placements_as_designed() {
+        let Some(inside) = path.strip_prefix(here.as_slice()) else { continue };
+        let at_first = [first.as_slice(), inside].concat();
+        for (b, _) in st.bodies.iter().zip(&owners).filter(|(_, owner)| **owner == component) {
+            own.insert(names.name(&b.name, component, &path), names.name(&b.name, component, &at_first));
+        }
+    }
+    bodies.into_iter().map(|name| own.get(name.0.as_str()).map_or(name, |at_first| solidcraft_doc::BodyName(at_first.clone()))).collect()
+}
+
+/// The feature an edit (`timeline.redefine`) names, by the name/id precedence the edit has.
+fn edit_target<'a>(s: &'a Session, params: &Value) -> Option<&'a solidcraft_doc::Feature> {
+    match params.get("feature")? {
+        Value::String(name) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
+        value => value.as_u64().and_then(|id| s.doc.feature(id)),
+    }
+}
+
+/// The bodies an edit reads its picks on: those its feature is made on, each where it is shown.
+/// None when it names no feature.
+pub(crate) fn edited_world(s: &Session, params: &Value) -> crate::Result<Option<std::sync::Arc<solidcraft_doc::ModelState>>> {
+    let Some(feature) = edit_target(s, params) else { return Ok(None) };
+    let input = edit_input(s, feature.id);
+    if !placed(s) {
+        return Ok(Some(input));
+    }
+    Ok(Some(std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), &input)?)))
 }
 
 /// Normalize a grouped Thread's explicit body identities before the existing frame mapper.
@@ -1927,15 +1998,9 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if id == TRANSFORM_FACE {
         return transform_face_local(s, params, None).map(Some);
     }
-    // Resolve the edit target with the same name/id precedence as timeline.redefine.
-    let edit_target = || match params.get("feature") {
-        Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
-        Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
-        None => None,
-    };
     if id == "timeline.redefine" && params.get("command").and_then(Value::as_str).is_some_and(|c| c.trim().eq_ignore_ascii_case(TRANSFORM_FACE)) {
         // The existing transform or a later feature can have moved or removed this face.
-        let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
+        let (Some(feature), Some(inner)) = (edit_target(s, params), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
         out["params"] = transform_face_local(s, inner, Some(edit_input(s, feature.id)))?;
         if placed(s) {
@@ -1981,7 +2046,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // An edit chooses its references before the feature it replaces. That feature's own result
     // (a shell's opened face, a hole's mouth) and later cuts and removals must not hide an owner,
     // or force its points into the active component's frame.
-    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| edit_input(s, feature.id)) } else { None };
+    let pick_input = if id == "timeline.redefine" { edit_target(s, params).map(|feature| edit_input(s, feature.id)) } else { None };
     let world = match (placed && !active_only, &pick_input) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
         (true, None) => s.world_state()?,
@@ -2040,7 +2105,7 @@ fn has_body_features_map(obj: &Map<String, Value>) -> bool {
 /// The first explicit or feature-resolved live body name in a `solid.move` or `solid.scale` call,
 /// used to pick the component frame that world vectors/origins map into.
 fn first_moved_body(s: &Session, input: Option<&solidcraft_doc::ModelState>, obj: &Map<String, Value>) -> Option<String> {
-    if let Some(first) = obj.get("bodies").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str) {
+    if let Some(first) = crate::params::name_entries(obj.get("bodies")).first().and_then(Value::as_str) {
         return Some(first.to_string());
     }
     let items: Vec<&Value> = match obj.get("body_features") {
@@ -2136,7 +2201,7 @@ fn edited_copy_frames<'a>(s: &'a Session, params: &Value) -> Option<&'a [Mat]> {
     let feature = s.doc.find_feature(&key)?;
     let solidcraft_doc::FeatureKind::Move { bodies, copy_frames, copy: true, .. } = &feature.kind else { return None };
     let inner = params.get("params")?;
-    let names = inner.get("bodies")?.as_array()?;
+    let names = crate::params::name_entries(inner.get("bodies"));
     (inner.get("copy").and_then(Value::as_bool) == Some(true)
         && names.len() == bodies.len()
         && names.iter().zip(bodies).all(|(name, body)| name.as_str() == Some(&**body)))
@@ -2289,7 +2354,10 @@ fn map_local_with_input(
         }
         let points = match (&feature.kind, cmd) {
             (solidcraft_doc::FeatureKind::Revolve { to, .. }, "solid.revolve") => [("to", *to), ("from", None), ("to2", None)],
-            (solidcraft_doc::FeatureKind::Extrude { extent, .. }, "solid.extrude") => [("to", extent.to), ("from", extent.from), ("to2", extent.to2)],
+            (solidcraft_doc::FeatureKind::Extrude { extent, .. }, "solid.extrude")
+            | (solidcraft_doc::FeatureKind::SurfaceExtrude { extent, .. }, "surface.extrude") => {
+                [("to", extent.to), ("from", extent.from), ("to2", extent.to2)]
+            }
             _ => [("to", None), ("from", None), ("to2", None)],
         };
         for (key, point) in points {
@@ -2583,8 +2651,15 @@ fn map_local_with_input(
     if id == "solid.move" && obj.get("copy").and_then(Value::as_bool) == Some(true) {
         let copies = match saved_copies {
             Some(copies) => Some(copies.to_vec()),
-            None => match obj.get("bodies").and_then(Value::as_array) {
-                Some(bodies) if !bodies.is_empty() => {
+            None => match crate::params::name_entries(obj.get("bodies")) {
+                bodies if !bodies.is_empty() => {
+                    // Looked for here (#41338), while two placements of one body still have their
+                    // two names: they can stand in the same place, so their frames may be equal.
+                    let mut seen = std::collections::BTreeSet::new();
+                    if let Some(twice) = bodies.iter().filter_map(Value::as_str).find(|name| !seen.insert(*name)) {
+                        refuse(format!("body `{twice}` was listed more than once"));
+                        return None;
+                    }
                     let inverse = mat_inverse(&m.f.active)?;
                     Some(
                         bodies
@@ -2763,6 +2838,7 @@ fn map_local_with_input(
                 Plane => m.limit(v, body.as_deref()),
                 UpTo => m.up_to(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
+                Body if id == "solid.scale" => m.scaled_bodies(v),
                 Body => m.body(v),
                 TargetPoints => {
                     // A Boundary Fill has no target: its cells go with its first tool (or first

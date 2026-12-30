@@ -81,6 +81,13 @@ macro_rules! unpaged_preferences {
             /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
             /// references, for the next new Hole. Set by the app; no page reset discards it.
             hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();
+            /// A Single hole's pick near a sketch point that lies off the picked face (a sketch on
+            /// another plane, a projected circle centre) takes the point, where it lands on the face
+            /// along the face's normal, and the hole follows it (#34771). A mode of the Hole tool, set
+            /// in the Options of its dialog and kept for the next time, across restarts too; no
+            /// Preferences page shows or resets it. Off by default: such a pick stays where it was
+            /// clicked.
+            hole_off_face_points: bool = false;
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();
@@ -119,6 +126,10 @@ macro_rules! unpaged_preferences {
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
             #[serde(default)]
             navigator_texture_migrated: bool = true;
+            /// The user's own finishes, in their order: the Finish list of every design offers them first
+            /// (#36066, [`crate::finish_field`]). Edited in that list; no page reset discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            own_finishes: Vec<String> = Vec::new();
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.
@@ -159,6 +170,9 @@ macro_rules! unpaged_preferences {
             /// in any design and across restarts, so a name is typed once. Set by the window; no
             /// Preferences page shows or resets it. Empty until a row is added with one.
             revision_drawn_last: String = String::new();
+            /// Save as mesh: how curved faces were last meshed with the Custom quality (`shaped`, the
+            /// default, or `chord`: refined to the tolerance alone, in fewer triangles, #11654).
+            save_mesh_curved_faces: String = "shaped".into();
             /// Save as mesh: how flat faces were last meshed (`shaped`, the default, or `compact`: each
             /// flat face from its boundary alone, so a solid converted from a mesh keeps its triangle count).
             save_mesh_flat_faces: String = "shaped".into();
@@ -166,8 +180,11 @@ macro_rules! unpaged_preferences {
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
             save_mesh_format: String = "stl".into();
-            /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
+            /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747; `custom` uses
+            /// `save_mesh_tolerance`, #11654).
             save_mesh_quality: String = "standard".into();
+            /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
+            save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).
             send_app: String = String::new();
             /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,
