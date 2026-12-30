@@ -136,9 +136,19 @@ towards the bead between the edge and the toe it still lies under its tangent at
 other face (the inside of a cylinder, a cone or a sphere, a torus, a free-form face) a section that
 curves towards the bead more tightly near the toe than the arc does comes back into a concave arc
 between the toe and the edge, and beyond the toe it rises on the bead's side and can come back
-across the toe's normal into a convex one (a bore's section in an oblique plane, a trough), so an
-arced bead there is refused as not built yet (`FootBlend::arc_unproved`,
-`WeldGap::ConcaveNotProved`, `WeldGap::ConvexNotProved`). The other toe's side is read at the
+across the toe's normal into a convex one (a bore's section in an oblique plane, a trough). There
+the lines from the toe to every other point of the section round it are enclosed
+(`ProofSupport::section_turns`: by the mean value the partials over a box of the face's parameters
+give their slopes, with no curvature asked), and the angle at the toe is moved by as much as they
+turn: min βi less the turn towards the bead for a concave arc, max βi plus the turn away from it for
+a convex one. Below the bound of that angle the arc meets the section round the toe at the toe
+alone, and lies in the corner between the two toes, no farther from the edge than the longer leg;
+the rest of the face is proved to stay out of that corner, cell by cell (`FootBlend::sheets_clear`).
+A half of a face of two takes its own toe's angle moved so, and the other face's line at the angle
+there moved by that face's turns.
+Where either is not proved (a trough tighter than the leg, a face that folds back over the bead), an
+arced bead is refused as not built yet
+(`FootBlend::arc_unproved`, `WeldGap::ConcaveNotProved`, `WeldGap::ConvexNotProved`). The other toe's side is read at the
 check stations (on a plane it is the side the other face leaves the edge on) and enclosed away
 from the tangent plane between them, so it does not change along a span; a joint where it does not
 hold, such as a curved face that comes back through a plane's level within its leg, is refused the
@@ -383,7 +393,10 @@ rolling-ball blend, which it leaves unchanged.
   proved by Krawczyk's test (`FootBlend::root_box`), not over the line between the piece's
   two ends' roots, which a root that curves on the form leaves. Where the rise is not decided the
   refusal is its own and names no size, so it cannot move a leg's fit. On the T-joint (4 mm
-  legs) the whole joint takes 354 pieces, both sides counted, none halved. In a shaped end's
+  legs) the whole joint takes 354 pieces, both sides counted, none halved. Along a joint that curves
+  gently (a radius r over about five times the smaller leg z) the pieces are first tried up to
+  sqrt(0.75 z r) / 8 long, as long as the joint's rise over the piece's chord lets the chain to the
+  root start; one not proved is cut as above. In a shaped end's
   zone (below) the leg over a piece is enclosed between its ends' legs, the feet are proved only
   where both legs are at least a quarter of the full ones, and the chain to the root is not
   proved there (the leg changes over the piece): towards the tip the feet close on the root and
@@ -416,12 +429,30 @@ rolling-ball blend, which it leaves unchanged.
   raises them), so no station's leg is below the bead's own and the check stays ahead of the
   sagitta; a station whose leg is below the smallest the body builds is passed over (its toe is at
   the root). The leg a refusal names is searched the same way, each leg tried with its own zones.
+  On one part the toes are read at those stations only. Between them the strip from the root to each
+  toe, under the law in a zone, is asked for its proof once the bead is built
+  (`FootBlend::strip_unproved_on`); where it is not proved on its face the bead stays and
+  `BeadNotice::ToeNotProved` names its joint and each place, or no place where the proof stopped at
+  its limit of pairs (`STRIP_PAIRS`). A bead cut at a wall is asked too, but for the part the cut takes
+  away, and one carried on to a mitre along its own joint.
+  An opening under a toe (a notch, short or long, or the face's end over a part of the weld) keeps
+  the legs asked, on one part and between two, and its place is told the same way, under a tapered or
+  rounded end's toe too: a bead is refused with the leg that fits along all of the weld only where the
+  toe is off its face all along (at the whole legs in the tapers too), or runs
+  past an outer edge that lies at a slant to the joint and is on the face only inside that edge, which the
+  face's boundary crossing the toe's line decides and not the stations, where what lies in the strip
+  is not proved to fall away (a wall, a boss, a round the toe is carried over), and where the opening
+  cuts the joint itself, a cut-out flush with the web's side among them, closed (a hole) or not.
+  Where one part crosses a flat side of the other at an angle, the bead between the two with square
+  ends is cut along that side: carried on past the joint where it would stop short of it, and
+  taken off where it would hang over it (`side_cut`).
 - **Body.** The bead is a body of its own: per span the section face, a strip on each support
   between the root and its foot, and square end caps in the stations' planes (a shaped end has
   none: its faces close on the tip's point), stitched and oriented. A closed joint is built in four segments, so no face runs a full turn; of a stitch
   on one, the span that ends at the joint's end and the span that starts at its start meet at
   the seam and are one piece, with no caps and no shaped ends there
-  (`FootBlend::meets_across_seam`). A strip on a
+  (`FootBlend::meets_across_seam`). The strips' root edge is the joint's own curve, not a fit
+  through the stations, so another bead that ends on the joint meets it there. A strip on a
   periodic support takes its parameters on one side of the support's seam. The part is only read:
   its file is the same, byte for byte, whether the bead is built or refused.
 
@@ -479,8 +510,8 @@ ends lie within the weld's fit tolerance of each other (ends linked through othe
 within it of each other are refused at the point, whatever the joints' order), a face is a part's
 face (two beads share a floor on the same face of the same part), and the corners are built and
 refused as below. Known limits there, as for the two-body bead: a bead between two parts is not
-checked for faces beyond its toes, and its strips are proved over the whole joint at the full
-legs, not narrowed to its spans, shaped ends or wall cuts (stricter than needed, never looser).
+checked for faces beyond its toes, and its strips are proved over its spans under its ends' leg
+laws, not narrowed to its wall cuts (stricter than needed, never looser).
 Where two beads share a face at the vertex (the floor of two walls), the second bead's direction
 away from the vertex on the first one's side of that face makes an inside corner, on the other
 side an outside one: a sign, decided at zero, as the smooth case below is taken out first.
@@ -503,9 +534,13 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   deep and twice that wide each way. Where the bead runs on smoothly into the next (a tube's foot
   split by its seam) the next is cut as well, from the bead's other end on, until their lengths
   together pass that part, along material that runs on (a weld in spans has a gap at a bead's
-  other end, and stops there). A run no longer than that part may lie wholly behind the wall and
-  is refused; the bound is a plane's, so a short bead against a cylinder can be refused although
-  its cut would leave some of it. Only the toes inside the block are excused from the toe check:
+  other end, and stops there). A run no longer than that part with no bead to run on into is
+  decided from the cut itself, as the bound is a plane's: the bead's root leaves the corner in
+  front of the wall, so a sliver along it always remains, and the last bead is built where a
+  point of it at its other end (its root or a foot there, a free end, square ends asked) lies
+  out of the cut by at least the least size the parts build (eight times the parts' tolerance
+  or the kernel's zone tolerance, the larger, as for a leg). Otherwise, or where the run reaches
+  a gap, it is refused. Only the toes inside the block are excused from the toe check:
   just what the cut removes, a face met farther along the toe's normal still counts. Each wall
   must be a plane or a cylinder holding its material inside, square to the floor where its bead
   meets it, to the weld's fit tolerance as at an outside corner: the block's size is a square
@@ -522,6 +557,13 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   reports `BeadNotice::WrapOnLeaningWalls` with the larger lean (Q287). A wall leaning away from
   its bead is refused. With the same profile at both ends the piece is a solid of revolution (a
   cone and planes for a flat bead; Pappus gives its volume).
+- **Outside corner between two beads laid apart:** `corner_between` gives that piece alone, as a
+  body, for two beads each with its own legs and its own face (an arc beside another arc or a
+  chord, or two halves beside two halves or a chord). Each arc is taken as one rational quadratic
+  piece, so two of different height blend with no crease. The corner may be rounded off by a
+  cylinder square to the floor that both walls run on into: the piece then turns about its axis
+  (the profile a radius out), and its wall is the cylinder exactly. Its flat ends are the beads'
+  own end sections, so it unites with them face to face.
 - **Outside corner, mitred:** asked for (`OutsideCorner::Mitre`, Q03), or the outside pair at a
   vertex of three or more beads (an L of sheets on a plate welded on both sides, its two beads
   on each sheet back to back): two beads of the same legs on each face, mitred to a sharp point,
@@ -553,7 +595,8 @@ plane there, a wall leaning away from its bead, a wall leaning out while either 
 flat, and for a mitre different legs or a wall off square to the floor; below 90 degrees, a
 wall off square to the floor or neither a plane nor a cylinder; two beads that share both faces
 without running on; two that share no face and leave the vertex the same way; and a bead no
-longer than the bound on its part behind the other's wall.
+longer than the bound on its part behind the other's wall that reaches a gap, or runs on into
+no other bead and keeps nothing the parts build out of the cut at its other end.
 
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
 
@@ -568,7 +611,7 @@ longer than the bound on its part behind the other's wall.
 | the corner's rise not proved of one sign over a piece of the joint after its halvings | `NotCertified` | `NotWithinTolerance` | none |
 | the net does not hold the tolerance after its refinements | `SkinPastStationCap` | `NotWithinTolerance` | none |
 | beads meeting at a vertex in a corner not built yet (see Corners) | `WeldNotBuilt(BeadsMeetAtVertex)`, naming the vertex | `Unsupported` | none |
-| a concave bead on a face where the bound at the toe is not proved enough: any face but a plane and the outside of a cylinder, a cone or a sphere, or one of those with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
+| a concave bead on a face where the bound at the toe is not proved enough: a face other than a plane and the outside of a cylinder, a cone or a sphere whose section turns too far round the toe or that folds back over the bead, or any with the other toe not on the bead's side of its tangent plane (§2); checked on every joint before any sagitta is read against its size | `WeldNotBuilt(ConcaveNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead on such a face of a joint that is not straight between two planes (§2); checked at the same place | `WeldNotBuilt(ConvexNotProved)`, naming the edge, the face and the toe | `Unsupported` | none |
 | a convex bead, on a joint that is not straight between two planes, with another face of the part over it beyond a toe: the face crosses a toe's normal between the toe and the point where the two toes' normals meet (at the check stations, §2) | `WeldNotBuilt(FaceBeyondToe)`, naming the edge, that face and the point | `Unsupported` | none |
 
@@ -1591,12 +1634,17 @@ Each cause is decided from its own geometry, before the construction that it wou
   is turned until the vertex lies where the law is smooth, the law is read on from there, the
   corner is built as any inside the edge, and the seam goes back to its ruling
   (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
-  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
-  torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
-  refused (#29647). A law with no corner inside the edge is not turned: it runs along the
-  rim's length, and with a corner inside it would run in the edge's parameter. It and any other
-  closed edge keep the refusal
-  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
+  before keeps its result. Not every such rim builds so yet: some rims of revolved arcs, a revolved
+  spline wall's rim, and some steep laws of large radii on large rims (ends of 37 to 71 round rims
+  of radius 259 to 397) are still refused (#29647). A law with no corner inside the edge (a smooth
+  law) goes half a turn on. The round reads such a law along the rim's length where the law can be
+  held to it, and a law with a corner inside in the edge's parameter, so the law is first taken
+  along the rim's length as the round takes it (a law of the rim's own parameter) and that law is
+  read on, round the rim twice from half a turn back: the turned round has at each point of the
+  rim the radius the round as it closes would have, and its run-on past the turned vertex reads
+  the law as it goes on round. A smooth law the round does not hold to the rim's length runs in
+  the rim's parameter and is read on as a law with corners is. Any other closed edge keeps the
+  refusal (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 
@@ -1680,7 +1728,10 @@ given.
 - **A boss or cut standing inside a round's band is kept** (its walls carried down to the round),
   as the "keep features" option of common practice; letting the round take it is a future option.
 - **A partly selected tangent chain** rounds exactly the selected edges and ends at the smooth vertex
-  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Where
+  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Not where
+  three straight edges meet there at a flat end face, and the bend and the blended edge's angle with
+  that face are both more than the 2 degrees a tangent chain runs on over: the blend ends on that face,
+  as at a sharper bend, wherever that End fits on the edges (`blend_corner::end::bend`). At a smooth vertex, where
   the edge it runs on into turns towards the blend, the blend runs on past the vertex and out of the
   part instead, ending on the end face. Not where the bend first takes that edge to the far side of
   the blended edge continued, deeper than the face's zone tolerance: the part there stands across
