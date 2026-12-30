@@ -57542,4 +57542,81 @@ fn a_concave_chamfer_keeps_the_protruding_part_of_a_post() {
             "wall post: added {added:.6}, want {want:.6}"
         );
     }
+
+    // Mixed concave + convex selection: never silently drops a protruding post inside the concave
+    // band (refuses with BandFeatureLost and leaves the body untouched), while a fully enclosed
+    // post in a mixed selection still builds cleanly.
+    {
+        let b = corner_with_post(50.0, 6.0, 4.0, 3.0);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        let outer = edge_at(&b, [0.0, 24.0, 0.0]);
+        match blend(
+            &b,
+            Blend::Chamfer,
+            &[foot, outer],
+            &[12.0, 2.0],
+            &[],
+            Corners::Filled,
+        ) {
+            Err(Error::BandFeatureLost {
+                kind: blend::BandFeatureKind::Boss,
+                ..
+            }) => {}
+            other => panic!("mixed equal chamfer with protruding post: {other:?}"),
+        }
+        assert_eq!(volume(&b).to_bits(), before.to_bits());
+
+        let b_sides = join(
+            corner_with_post(40.0, 4.0, 3.0, 4.0),
+            make_box([-10.0, 12.0, -24.0], [20.0, 12.0, 16.0]).unwrap(),
+        );
+        let before_sides = volume(&b_sides);
+        let foot = edge_at(&b_sides, [0.0, 0.0, 0.0]);
+        let outer = edge_at(&b_sides, [0.0, 24.0, -24.0]);
+        let wall = solidcore_ops::pick::faces(&b_sides, &[[0.0, 0.0, 8.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        let lower_front = solidcore_ops::pick::faces(&b_sides, &[[0.0, 24.0, -16.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        match chamfer_sides(
+            &b_sides,
+            &[foot, outer],
+            &[wall, lower_front],
+            10.0,
+            ChamferSecond::Distance(8.0),
+        ) {
+            Err(Error::BandFeatureLost {
+                kind: blend::BandFeatureKind::Boss,
+                ..
+            }) => {}
+            other => panic!("mixed two-distance chamfer with protruding post: {other:?}"),
+        }
+        assert_eq!(volume(&b_sides).to_bits(), before_sides.to_bits());
+
+        // Fully enclosed post in a mixed selection loses nothing and succeeds cleanly.
+        let b_ok = corner_with_post(50.0, 5.0, 3.0, 4.0);
+        let before_ok = volume(&b_ok);
+        let foot = edge_at(&b_ok, [0.0, 0.0, 0.0]);
+        let outer = edge_at(&b_ok, [0.0, 24.0, 0.0]);
+        blend(
+            &b_ok,
+            Blend::Chamfer,
+            &[foot, outer],
+            &[12.0, 2.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = b_ok.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "mixed enclosed post: {}", report.text);
+        let want = concave_chamfer_over_post_added(50.0, 12.0, 12.0, 5.0, 3.0, 4.0)
+            - 0.5 * 50.0 * 2.0 * 2.0;
+        let added = volume(&b_ok) - before_ok;
+        assert!(
+            (added - want).abs() < 1e-4,
+            "mixed enclosed post: added {added:.6}, want {want:.6}"
+        );
+    }
 }

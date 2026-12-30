@@ -333,9 +333,11 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
     Ok(None)
 }
 
-/// Concave chamfers of `edges` with unequal or distance-angle `size`, keeping any solid boss that
-/// pokes out of the fill (solidcraft#43467) and refusing holes or bores lost in the fill. `None`
-/// when no edge is concave or no island reaches into a band, for the caller to chamfer as before.
+/// Chamfers of `edges` with unequal or distance-angle `size` when at least one edge is concave:
+/// keeps any solid boss that pokes out of an all-concave fill (solidcraft#43467), and refuses a
+/// mixed concave/convex selection that would silently drop a boss inside a concave band. `None`
+/// when no edge is concave or no island reaches into a concave band, for the caller to chamfer as
+/// before.
 ///
 /// # Errors
 /// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
@@ -370,21 +372,24 @@ pub(super) fn chamfer_sides_over(
         return Ok(None);
     };
     let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
-        let concave = picks
+        let concave_picks: Vec<EdgeId> = picks
             .iter()
-            .all(|&e| is_concave_edge(k, b, e).unwrap_or(false));
-        if !concave {
+            .copied()
+            .filter(|&e| is_concave_edge(k, b, e).unwrap_or(false))
+            .collect();
+        if concave_picks.is_empty() {
             return Ok(None);
         }
+        let all_concave = concave_picks.len() == picks.len();
         let mut widths = Vec::new();
-        for &e in &picks {
+        for &e in &concave_picks {
             widths.push((e, chamfer_band_width(k, b, e, size)?));
         }
         let mut found = islands_in_widths(k, b, &widths)?;
         found.extend(islands_rolled_onto_widths(k, b, &widths, &found)?);
-        Ok((!found.is_empty()).then_some(found))
+        Ok((!found.is_empty()).then_some((found, all_concave)))
     });
-    let islands = match islands {
+    let (islands, all_concave) = match islands {
         Ok(Some(found)) => found,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
@@ -407,6 +412,7 @@ pub(super) fn chamfer_sides_over(
         &mut made,
         &watch,
         true,
+        all_concave,
         options,
         |kept, kept_order| {
             normal(kept, kept_order)?;
@@ -490,16 +496,20 @@ pub(super) fn round_over(
         .collect();
     let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
         // (an edge that cannot be read is taken as not concave: nothing is given back)
-        let concave = picked
+        let concave_picked: Vec<(EdgeId, f64)> = picked
             .iter()
-            .all(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false));
-        // for chamfers, only concave fills are watched here (solidcraft#43467)
-        if kind == super::Blend::Chamfer && !concave {
+            .copied()
+            .filter(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false))
+            .collect();
+        let all_concave = concave_picked.len() == picked.len();
+        // for chamfers, watch only concave bands (solidcraft#43467); mixed concave/convex
+        // selections still watch their concave bands so a lost boss is refused instead of dropped
+        if kind == super::Blend::Chamfer && concave_picked.is_empty() {
             return Ok(None);
         }
         let found = if kind == super::Blend::Chamfer {
-            let mut found = islands_in_widths(k, b, &picked)?;
-            found.extend(islands_rolled_onto_widths(k, b, &picked, &found)?);
+            let mut found = islands_in_widths(k, b, &concave_picked)?;
+            found.extend(islands_rolled_onto_widths(k, b, &concave_picked, &found)?);
             found
         } else {
             // the band of a chord's round is its circle's; a curvature-continuous round's rails are
@@ -513,16 +523,16 @@ pub(super) fn round_over(
             found.extend(islands_rolled_onto(k, b, &picked, &found)?);
             found
         };
-        Ok((!found.is_empty()).then_some((found, concave)))
+        Ok((!found.is_empty()).then_some((found, all_concave)))
     });
-    let (islands, concave) = match islands {
+    let (islands, all_concave) = match islands {
         Ok(Some(found)) => found,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
     // each island watched by its probes: a hole's in its void, a boss's in its material
-    let chamfer_fill = kind == super::Blend::Chamfer && concave;
-    let Some(watch) = watch(&copy, islands, concave, chamfer_fill)? else {
+    let chamfer_fill = kind == super::Blend::Chamfer;
+    let Some(watch) = watch(&copy, islands, all_concave || chamfer_fill, chamfer_fill)? else {
         return Ok(None);
     };
     // the round as before, on a fresh copy (the search above may have built trims on its own),
@@ -542,6 +552,7 @@ pub(super) fn round_over(
         &mut made,
         &watch,
         chamfer_fill,
+        all_concave,
         options,
         normal,
     )?;
@@ -552,9 +563,11 @@ pub(super) fn round_over(
     Ok(Some(made))
 }
 
-/// Resolves any watched probes lost by `plain`: refuses lost holes/whole bosses (unless a concave
-/// chamfer lost only unbored solid bosses, which [`give_back`] restores by unioning with `before`),
-/// retries with [`with_features_kept_in_fills`] for lost bores, and joins back lost boss pieces.
+/// Resolves any watched probes lost by `plain`: refuses lost holes/whole bosses (unless an
+/// all-concave chamfer lost only unbored solid bosses, which [`give_back`] restores by unioning
+/// with `before`), retries with [`with_features_kept_in_fills`] for lost bores, and joins back
+/// lost boss pieces when `can_give_back` is true (all edges concave, so unioning `before` cannot
+/// undo a convex cut).
 #[allow(clippy::too_many_arguments)]
 fn resolve_lost(
     body: &Body,
@@ -565,6 +578,7 @@ fn resolve_lost(
     made: &mut super::Blended,
     watch: &Watch,
     chamfer_fill: bool,
+    can_give_back: bool,
     options: BlendOptions,
     normal: impl Fn(&Body, &Order) -> Result<super::Blended>,
 ) -> Result<Body> {
@@ -574,7 +588,7 @@ fn resolve_lost(
     };
     let mut gone = lost(&plain, watch)?;
     let whole_boss_given_back =
-        |w: &Watched| chamfer_fill && w.kind == BandFeatureKind::Boss && !w.bored;
+        |w: &Watched| chamfer_fill && can_give_back && w.kind == BandFeatureKind::Boss && !w.bored;
     if let Some(w) = gone
         .iter()
         .find(|w| w.part == Part::Whole && !w.bored && !whole_boss_given_back(w))
@@ -615,10 +629,11 @@ fn resolve_lost(
         }
         plain = kept;
     }
-    // a boss that lost a piece (or a whole unbored boss under a concave chamfer) gets it back,
-    // or the round is refused
+    // a boss that lost a piece (or a whole unbored boss under an all-concave chamfer) gets it
+    // back when all edges are concave, or the blend is refused
     match gone.first() {
         None => Ok(plain),
+        Some(w) if !can_give_back => Err(refused(w)),
         Some(w) => match give_back(before, &plain, &mut made.made, options)? {
             Some(joined)
                 if lost(&joined, watch)?
