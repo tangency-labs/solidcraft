@@ -264,6 +264,13 @@ pub static COMMANDS: &[CommandSpec] = &[
          shows is judged with its folders and placements. Ends any Isolate. Run again with nothing changed in between, it puts \
          back the view exactly as it was",
     ),
+    CommandSpec::new("browser.toggle_bodies", "Show/Hide All Bodies", crate::checked!("browser.toggle_bodies", toggle_bodies))
+        .icon("eye")
+        .contract(&TOGGLE_CONTRACT)
+        .output(output_schema_for::<BrowserVisibilityResult>)
+        .params(
+        "(no parameters) hides every body that shows, whatever is selected; run again, it shows exactly those bodies and leaves alone the ones that were hidden before or were made since. Showing one of them another way ends that: the next run hides all bodies again. Refused when no body shows and this command hid none. Folders, placements, sketches and an Isolate keep their state. What it hid is remembered while the design is open; the view is saved with the design and undone like browser.visibility",
+    ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
@@ -2075,6 +2082,42 @@ fn placement_paths(s: &Session, value: &Value, cmd: &str) -> Result<Vec<Vec<u64>
         .collect()
 }
 
+/// `browser.toggle_bodies`: hide every body that shows, or show again the ones it hid (#36130).
+/// What it hid is still in effect while each of those bodies there is now is hidden itself: not
+/// after Show All, nor while one of them shows, but again once that one is hidden too. An undo step
+/// keeps it beside the visibility, so Undo and Redo bring both back.
+fn toggle_bodies(s: &mut Session, _: &Value) -> Result<Value> {
+    let cmd = "browser.toggle_bodies";
+    let state = s.model.state();
+    let bodies: Vec<String> = s.doc.body_frames_with_source(&state).into_iter().map(|(name, ..)| name).collect();
+    if bodies.is_empty() {
+        return Err(bad(cmd, "the design has no bodies"));
+    }
+    let before = OwnStates::of(&s.visibility);
+    let hidden: HashSet<&str> = s.visibility.hidden_bodies.iter().map(String::as_str).collect();
+    let mut held = bodies.iter().filter(|name| s.bodies_hidden_together.contains(*name)).peekable();
+    let show = held.peek().is_some() && held.all(|name| hidden.contains(name.as_str()));
+    let mut hidden_by_folder = Vec::new();
+    if show {
+        let back = std::mem::take(&mut s.bodies_hidden_together);
+        s.visibility.hidden_bodies.retain(|name| !back.contains(name));
+        // A folder hidden in the meantime still hides its bodies: the answer names them.
+        let back: Vec<Shown> = bodies.into_iter().filter(|name| back.contains(name)).map(Shown::Body).collect();
+        hidden_by_folder = still_hidden_by_folder(s, &back);
+    } else {
+        let shown: BTreeSet<String> = bodies.into_iter().filter(|name| s.body_visible(name)).collect();
+        if shown.is_empty() {
+            return Err(bad(cmd, "no body shows, and this command hid none that it could show again: use Show All"));
+        }
+        s.visibility.hidden_bodies.extend(shown.iter().cloned());
+        s.bodies_hidden_together = shown;
+    }
+    s.refresh_display();
+    let changed = Some(before.changed(&s.visibility));
+    let visibility = VisibilityState::from(&s.visibility);
+    reply(cmd, BrowserVisibilityResult { visible: show, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() })
+}
+
 /// `browser.toggle_planes`: the origin planes and the construction planes, hidden when any shows.
 fn toggle_planes(s: &mut Session, _: &Value) -> Result<Value> {
     let mut names: Vec<String> = ["XY", "XZ", "YZ"].iter().map(|n| n.to_string()).collect();
@@ -3831,6 +3874,9 @@ fn follow_moved_body(s: &mut Session, old: &str, new: &str) {
         if before.shown_bodies.remove(old) {
             before.shown_bodies.insert(new.to_string());
         }
+    }
+    if s.bodies_hidden_together.remove(old) {
+        s.bodies_hidden_together.insert(new.to_string());
     }
     let mut opacity = (*v.opacity).clone();
     opacity.rename_bodies(&BTreeMap::from([(old.to_string(), new.to_string())]), &BTreeSet::from([new.to_string()]));
@@ -6214,6 +6260,90 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": ["C"], "visible": false}));
         assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated");
         assert_eq!(s.visibility.hidden_bodies, ["C"], "and nothing is shown");
+    }
+
+    /// #36130: Show/Hide All Bodies hides what shows and brings back exactly that, with nothing
+    /// selected: a body hidden before stays hidden, one made or renamed in between is followed.
+    #[test]
+    fn toggle_bodies_brings_back_the_bodies_it_hid() {
+        let mut s = Session::default();
+        assert!(s.execute("browser.toggle_bodies", &json!({})).is_err(), "no bodies");
+        two_boxes(&mut s);
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "C"}));
+        run(&mut s, "browser.visibility", json!({"items": ["B"], "visible": false}));
+        s.clear_selection();
+        let r = run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!((&r["visible"], &r["changed"]), (&json!(false), &json!(2)));
+        assert!(shown_bodies(&s).is_empty());
+        let r = run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!((&r["visible"], &r["changed"]), (&json!(true), &json!(2)));
+        assert_eq!(shown_bodies(&s), ["A", "C"]);
+
+        // Work done in the empty view: a new body shows, and stays; a rename is followed.
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "body_name": "D"}));
+        run(&mut s, "body.rename", json!({"body": "A", "name": "Lid"}));
+        assert_eq!(shown_bodies(&s), ["D"]);
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!(shown_bodies(&s), ["C", "D", "Lid"]);
+
+        // One step to undo each time, and an undone hide is not still waiting to be put back.
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown_bodies(&s), ["C", "D", "Lid"]);
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert!(shown_bodies(&s).is_empty());
+
+        // Once one of them is shown another way, the next run hides what shows then.
+        run(&mut s, "browser.visibility", json!({"items": ["C"], "visible": true}));
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert!(shown_bodies(&s).is_empty());
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!(shown_bodies(&s), ["C"]);
+
+        // An undo of that hides them again, and the next run brings the same ones back; so does a
+        // hide that was undone and redone.
+        run(&mut s, "edit.undo", json!({}));
+        assert!(shown_bodies(&s).is_empty());
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!(shown_bodies(&s), ["C"]);
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown_bodies(&s), ["C"]);
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!(shown_bodies(&s), ["C"]);
+
+        // With every body hidden by hand there is nothing it knows to show.
+        run(&mut s, "browser.visibility", json!({"folder": "bodies", "visible": false}));
+        let hidden = s.visibility.clone();
+        assert!(s.execute("browser.toggle_bodies", &json!({})).unwrap_err().to_string().contains("Show All"));
+        assert!(s.visibility == hidden, "a refusal changes nothing");
+    }
+
+    /// #36130: the placed copies of a part are bodies of their own: a hidden copy stays hidden.
+    #[test]
+    fn toggle_bodies_keeps_hidden_placements_hidden() {
+        let mut s = Session::default();
+        let first = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mut copy = |x: i32| run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [x, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let (second, _third) = (copy(20), copy(40));
+        run(&mut s, "browser.visibility", json!({"paths": [[second]], "visible": false}));
+        let shown = shown_bodies(&s);
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert_eq!(run(&mut s, "browser.toggle_bodies", json!({}))["changed"], 2);
+        assert!(shown_bodies(&s).is_empty());
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!(shown_bodies(&s), shown);
+        assert_eq!(s.visibility.hidden_occurrences, [vec![second]]);
+
+        // A placement hidden while all bodies are hidden stays so.
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        run(&mut s, "browser.visibility", json!({"paths": [[first]], "visible": false}));
+        run(&mut s, "browser.toggle_bodies", json!({}));
+        assert_eq!(shown_bodies(&s).len(), 1);
     }
 
     /// An `isolate`, `unisolate` or `clear` that is not true or false is refused with its name. It
