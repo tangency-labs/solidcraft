@@ -1073,37 +1073,23 @@ fn heal_level_step(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
         _ => None,
     };
     let tol = body.size().max(1e-9) * 1e-7;
-    let same_way = |a: Vec3, b: Vec3| a.dot(b) > 1.0 - 1e-9;
-    // The riser: flat faces on one plane.
-    let Some(risers) = del.iter().map(|&f| plane(f)).collect::<Option<Vec<_>>>() else { return Ok(None) };
-    let Some(&(n, d)) = risers.first() else { return Ok(None) };
-    if !risers.iter().all(|&(m, e)| same_way(n, m) && (d - e).abs() <= tol) {
-        return Ok(None);
-    }
-    // The tops: the only two neighbours square to the riser that face the same way, at two
-    // heights.
-    let square: Vec<(usize, Vec3, f64)> =
-        neighbours.iter().filter_map(|&f| plane(f).map(|(m, e)| (f, m, e))).filter(|(_, m, _)| m.dot(n).abs() < 1e-9).collect();
-    let pairs: Vec<((usize, Vec3, f64), (usize, f64))> = square
+    let array = |v: Vec3| [v.x, v.y, v.z];
+    let Some(risers) = del.iter().map(|&f| plane(f).map(|(n, d)| (array(n), d))).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let beside: Vec<_> = neighbours.iter().filter_map(|&f| plane(f).map(|(m, e)| (f, array(m), e))).collect();
+    let corners: Vec<[f64; 3]> = del
         .iter()
-        .flat_map(|&low| square.iter().filter(move |high| same_way(low.1, high.1) && high.2 - low.2 > tol).map(move |high| (low, (high.0, high.2))))
+        .flat_map(|&f| crate::offset::face_edges(&rec, f))
+        .filter_map(|e| rec.edges.get(e as usize))
+        .flat_map(|e| e.vertices)
+        .filter_map(|v| rec.vertices.get(v as usize))
+        .map(|v| v.point)
         .collect();
-    let [((low, up, from), (_, to))] = pairs[..] else { return Ok(None) };
-    // The riser reaches from the one top to the other, no further.
-    let spans = del.iter().all(|&f| {
-        crate::offset::face_edges(&rec, f)
-            .into_iter()
-            .filter_map(|e| rec.edges.get(e as usize))
-            .flat_map(|e| e.vertices)
-            .filter_map(|v| rec.vertices.get(v as usize))
-            .map(|v| up.dot(Vec3::from(v.point)))
-            .all(|h| h >= from - tol && h <= to + tol)
-    });
+    let Some((low, rise)) = solidcore_ops::level_step::level_step(&risers, &beside, &corners, tol) else { return Ok(None) };
     // (a piece of the lower top joined to it, as Split Face leaves, would move with it)
-    if !spans || crate::offset::with_same_surface(body, &[low]) != [low] {
+    if crate::offset::with_same_surface(body, &[low]) != [low] {
         return Ok(None);
     }
-    let Some(healed) = crate::offset_faces_numbered(body, &[low], to - from)? else { return Ok(None) };
+    let Some(healed) = crate::offset_faces_numbered(body, &[low], rise)? else { return Ok(None) };
     let Some(history) = healed.history() else { return Ok(None) };
     let kept: BTreeSet<usize> = history
         .faces
