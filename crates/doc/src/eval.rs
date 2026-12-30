@@ -44435,11 +44435,12 @@ fn eval_feature_kind(
                         let (cut, outer, cavity) = match hollowed {
                             Ok(made) => made,
                             Err(e) => {
-                                // (what the proofs may still build comes first)
+                                // (what the proofs may still build comes first; a fault of the kernel is the answer
+                                // here too, not hidden behind the other way: #35649 review)
                                 let last = !kernel::rigor::certified_retry_follows() || proofs_cannot_change(&f.kind, &e);
-                                return match if last && !rebuild_stopped(&e) { stepped() } else { Ok(None) } {
+                                return match if last && !ends(&e) { stepped() } else { Ok(None) } {
                                     Ok(Some(made)) => Ok(made),
-                                    Err(stop) if rebuild_stopped(&stop) => Err(stop),
+                                    Err(stop) if ends(&stop) => Err(stop),
                                     _ => Err(e),
                                 };
                             }

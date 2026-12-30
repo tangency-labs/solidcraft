@@ -435,7 +435,7 @@ impl FirstCode {
             let e = error(e);
             let slot = match &self.first {
                 None => Some(&mut self.first),
-                Some((first, _)) if self.defect.is_none() && is_the_answer(e) && !is_the_answer(first) => Some(&mut self.defect),
+                Some((first, code)) if self.defect.is_none() && is_the_answer(e) && !tells_a_fault(first, code.as_ref()) => Some(&mut self.defect),
                 Some(_) => None,
             };
             if let Some(slot) = slot {
@@ -543,7 +543,7 @@ fn touching_walls(
     let code = first.as_ref().err().and_then(crate::failure::code_for);
     match again() {
         Ok(done) if deferred_check_refusal(b, &done, "touching faces", |_| Ok(true))?.is_none() => Ok(done),
-        Err(e) if ends_the_search(&e) || crate::smlib_boolean::stopped(&e) => Err(e),
+        Err(e) if is_the_answer(&e) || crate::smlib_boolean::stopped(&e) => Err(e),
         _ => first.map_err(|e| crate::failure::remember(e, code)),
     }
 }
@@ -1127,9 +1127,15 @@ pub(crate) fn ends_the_search(e: &KernelError) -> bool {
 /// for behind it. Pinned by `a_kernel_s_own_defect_is_the_answer_where_no_way_builds`
 /// and `a_defect_of_the_mated_retry_is_its_answer`.
 pub fn is_the_answer(e: &KernelError) -> bool {
+    tells_a_fault(e, crate::failure::code_for(e).as_ref())
+}
+
+/// [`is_the_answer`] of an error whose failure `code` was kept with it: a thread keeps the code of its
+/// last error alone, so an earlier one is not judged by asking for it again (#35649 review).
+fn tells_a_fault(e: &KernelError, code: Option<&solidcraft_kernel_api::ErrorCode>) -> bool {
     let told = matches!(e, KernelError::Wrapper { error, .. } if error.offset == Some(solidcraft_kernel_api::OffsetCause::Defect));
     // (or its failure code says so, as where the kernel's own mating step failed: #35649 review)
-    ends_the_search(e) || told || crate::failure::code_for(e).is_some_and(|c| c.class == "defect")
+    ends_the_search(e) || told || code.is_some_and(|c| c.class == "defect")
 }
 
 /// The first of `walls` that `builds`, each a whole shell, tried beside each other
@@ -2052,6 +2058,24 @@ mod retry_tests {
             assert_eq!(is_the_answer(&error), first || second, "{first} {second}");
             assert_eq!(code_for(&error).map(|c| c.kind), Some(shown), "{first} {second}");
         }
+    }
+
+    /// (#35649 review) Two defects told by their failure codes alone, as a mating step's are: the first
+    /// is the answer, with its own code. A thread keeps the code of its last error only, so asked again
+    /// the first had none, and the second took its place.
+    #[test]
+    fn the_first_of_two_defects_told_by_their_codes_stays() {
+        use crate::failure::{ErrorCode, code_for, remember};
+        let refused = |kind: u16| {
+            let code = ErrorCode { call: "offset".into(), kind, operation: "offset".into(), class: "defect".into() };
+            Err::<(), KernelError>(remember(KernelError::Failed(format!("mating step {kind}")), Some(code)))
+        };
+        let mut codes = FirstCode::default();
+        let first = codes.noting(refused(1), |e| e).unwrap_err();
+        codes.noting(refused(2), |e| e).unwrap_err();
+        let error = codes.given_back(first.clone());
+        assert_eq!(error, first);
+        assert_eq!(code_for(&error).map(|c| c.kind), Some(1));
     }
 
     /// [`require_volume`] refuses a body that encloses nothing (#38961), here a flat 10 × 10
