@@ -1598,7 +1598,9 @@ fn rolled_cap_split(
     )?;
     let at = target.vertex(vertex)?.point;
     let mut nearest: Option<(Point3, f64)> = None;
-    // the nearest crossing of a bent seam: a circle crosses the plane again on its far side
+    // The nearest crossing of a bent seam: a circle crosses the plane again on its far side. It
+    // runs across the cap, not along it, so the cap is split there whichever surfaces it parts,
+    // two bands of one cylinder too.
     let mut bent: Option<(Point3, f64)> = None;
     for seam in crate::topology::face::p4::edges(target, old, None, false, None)? {
         if !edge::faces(target, seam, None)?.contains(&rolled) {
@@ -1618,9 +1620,6 @@ fn rolled_cap_split(
             continue;
         };
         let Some((origin, direction)) = curve.is_line(k, 3, tol)? else {
-            if !supports_differ(k, target, old, rolled, at, tol)? {
-                continue;
-            }
             let run = edge::interval(target, seam)?;
             for t in
                 crate::intersect::api_intersectors::curve_plane_parameters(k, curve, &run, p, n)?
@@ -1672,35 +1671,6 @@ fn rolled_cap_split(
         }
     }
     Ok(nearest.map(|(point, _)| (point, old, rolled)))
-}
-
-/// Whether the faces `old` and `rolled` are proved to lie on different surfaces: a point of
-/// `rolled`'s surface is off `old`'s, or `on_old`, a point of `old`, is off `rolled`'s, where
-/// that other surface is one read by its equation. Two bands of one cylinder are not.
-fn supports_differ(
-    k: &Kernel,
-    target: &Brep,
-    old: FaceId,
-    rolled: FaceId,
-    on_old: Point3,
-    tol: f64,
-) -> Result<bool> {
-    use crate::surface::implicit::AnalyticSupport;
-    let (Some(from), Some(to)) = (
-        target.face(old)?.surface.as_ref(),
-        target.face(rolled)?.surface.as_ref(),
-    ) else {
-        return Ok(false);
-    };
-    if AnalyticSupport::of(to).is_some_and(|s| s.implicit().distance(on_old) > tol) {
-        return Ok(true);
-    }
-    let Some(support) = AnalyticSupport::of(from) else {
-        return Ok(false);
-    };
-    let domain = to.natural_uv_domain_with_nurb(k)?;
-    let point = to.evaluate_point(k, domain.mid())?;
-    Ok(support.implicit().distance(point) > tol)
 }
 
 /// Whether the native cap boundary already connects the two supports at the event.

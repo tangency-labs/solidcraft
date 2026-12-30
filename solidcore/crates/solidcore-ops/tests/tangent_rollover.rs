@@ -1513,7 +1513,60 @@ fn a_round_at_a_post_s_foot_beside_a_shelf_rolls_onto_the_post_s_rounded_top() {
     }
 }
 
-/// The post and shelf of the test before with a slot cut through both, between the planes
+/// The post and shelf of the test before, its top left sharp and its wall cut in two by the plane
+/// z = 1, one cylinder, and the foot's ends off that cylinder by `off`, more than the body's
+/// tolerance but within their own, as an imported body may have them. The round, larger than the
+/// lower band, runs on across the bent seam between the bands, and its cap is split there as at
+/// the edge of a rounded top. Unsplit, the trim leaks: every case but the last was refused.
+/// Built valid, with the volume of the round at an uncut wall.
+#[test]
+fn a_round_at_a_post_s_foot_beside_a_shelf_runs_on_across_a_bent_seam_in_the_wall() {
+    fixes();
+    let (w, r) = (9.0, 2.0);
+    for off in [0.0, 5e-6, 5e-5] {
+        let post = make_cylinder([0.0, 0.0, -20.0], 25.0, 32.0).unwrap();
+        let shelf = make_box([10.0, -w, -15.0], [40.0, 2.0 * w, 15.0]).unwrap();
+        let b = boolean(shelf, post, BooleanOp::Union).unwrap().unwrap();
+        let (_, order) = b.to_record().unwrap();
+        let wall = b.face_at(&order, [0.0, 25.0, 6.0], 1e-6).unwrap().unwrap();
+        let tool = Tool {
+            surface: RecordSurface::Plane {
+                origin: [0.0, 0.0, 1.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[-40.0, 40.0], [-40.0, 40.0]],
+        };
+        let (b, _) = split_faces(&b, &order, &[wall], &[tool]).unwrap().unwrap();
+        let (mut record, _) = b.to_record().unwrap();
+        let x = (25.0_f64 * 25.0 - w * w).sqrt();
+        let mut moved = 0;
+        for v in &mut record.vertices {
+            let [px, py, pz] = v.point;
+            if (px - x).abs() < 1e-6 && (py.abs() - w).abs() < 1e-6 && pz.abs() < 1e-6 {
+                v.point[0] += off;
+                v.tolerance = v.tolerance.max(2.0 * off);
+                moved += 1;
+            }
+        }
+        assert_eq!(moved, 2, "the foot's two ends");
+        let (b, _) = Body::from_record(&record, false).unwrap();
+        let before = b.volume(1e-9).unwrap();
+        let foot = edge_at(&b, [25.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("off by {off}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "off by {off}: {report}");
+        let added = b.volume(1e-9).unwrap() - before;
+        let expected = round_at_a_posts_foot(12.0, 2.0, w, r);
+        assert!(
+            (added - expected).abs() < 1e-6,
+            "off by {off}: {added}, expected {expected}"
+        );
+    }
+}
+
+/// The post and shelf of the rounded top with a slot cut through both, between the planes
 /// y = -`s` and y = `s` (#17221, the reporter's part): each foot runs from the shelf's side to the
 /// slot's wall, which does not stand across the foot there. The round ends flush on that wall, on
 /// the wall's edge with the post's rounded top. Both feet are rounded, one after the other, each
