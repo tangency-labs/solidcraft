@@ -597,6 +597,8 @@ inspect.control_net_check .face Point3
 inspect.curvature_comb .edges[] Point3
 inspect.curvature_comb .faces[] Point3
 inspect.distance_to_body .points[] Point3
+inspect.find_motion_delay .movers[]<Mover>.route<Route>[]<Waypoint>.move Move3
+inspect.find_motion_delay .movers[]<Mover>.route<Route>[]<Waypoint>.pivot Point3
 inspect.find_removal_path .legs<Choices>[]<Waypoint>.move Move3
 inspect.find_removal_path .legs<Choices>[]<Waypoint>.pivot Point3
 inspect.holes .within<MeasureRegion>.max Point3
@@ -606,6 +608,8 @@ inspect.measure .within<MeasureRegion>.max Point3
 inspect.measure .within<MeasureRegion>.min Point3
 inspect.minimum_radius .edges[] Point3
 inspect.minimum_radius .faces[] Point3
+inspect.motion_timing .movers[]<Mover>.route<Route>[]<Waypoint>.move Move3
+inspect.motion_timing .movers[]<Mover>.route<Route>[]<Waypoint>.pivot Point3
 inspect.removal_path .route<Route>[]<Waypoint>.move Move3
 inspect.removal_path .route<Route>[]<Waypoint>.pivot Point3
 inspect.section .at LengthExpr

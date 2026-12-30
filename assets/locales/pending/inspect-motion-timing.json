@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect.find_motion_delay": "Find Motion Delay",
+    "cmd.inspect.motion_timing": "Check Motion Timing"
+  },
+  "ar": {
+    "cmd.inspect.find_motion_delay": "البحث عن تأخير الحركة",
+    "cmd.inspect.motion_timing": "التحقق من توقيت الحركة"
+  },
+  "he": {
+    "cmd.inspect.find_motion_delay": "חיפוש השהיית תנועה",
+    "cmd.inspect.motion_timing": "בדיקת תזמון תנועה"
+  },
+  "ja": {
+    "cmd.inspect.find_motion_delay": "動作の遅延を検索",
+    "cmd.inspect.motion_timing": "動作タイミングをチェック"
+  },
+  "vi": {
+    "cmd.inspect.find_motion_delay": "Tìm độ trễ chuyển động",
+    "cmd.inspect.motion_timing": "Kiểm tra thời gian chuyển động"
+  },
+  "zh": {
+    "cmd.inspect.find_motion_delay": "查找运动延迟",
+    "cmd.inspect.motion_timing": "检查运动时序"
+  }
+}

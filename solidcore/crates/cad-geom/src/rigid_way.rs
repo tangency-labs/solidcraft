@@ -55,6 +55,24 @@ impl Way {
         })
     }
 
+    /// The same way at another pace: one unit of it is `by` units of this one, back along it where
+    /// `by` is below 0.
+    #[must_use]
+    pub fn scaled(&self, by: f64) -> Self {
+        match *self {
+            Self::Slide(along) => Self::Slide(along * by),
+            Self::Turn {
+                on_axis,
+                axis,
+                angle,
+            } => Self::Turn {
+                on_axis,
+                axis,
+                angle: angle * by,
+            },
+        }
+    }
+
     /// The move a body has made after `travel` units. `None` where a number is not finite or the
     /// axis of a turn has no length.
     #[must_use]
@@ -207,6 +225,26 @@ mod tests {
         ));
         assert_eq!(Way::slide(Vec3::ZERO), None);
         assert_eq!(Way::turn_by_degrees(on_axis, Vec3::ZERO), None);
+    }
+
+    /// At three times the pace a third of the way leads to the same place, and backwards it leads
+    /// back.
+    #[test]
+    fn a_way_at_another_pace_leads_to_the_same_places() {
+        let turn = Way::turn_by_degrees(Vec3::new(1.0, 2.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        for way in [Way::Slide(Vec3::new(1.0, -2.0, 3.0)), turn.unwrap()] {
+            let there = way.placement(6.0).unwrap();
+            assert!(near(&way.scaled(3.0).placement(2.0).unwrap(), &there));
+            let back = concat(&there, &way.scaled(-0.5).placement(12.0).unwrap());
+            assert!(near(&back, &translation_of([0.0; 3])));
+        }
+        fn near(a: &Matrix, b: &Matrix) -> bool {
+            let entries = |m: &Matrix| m.iter().flatten().copied().collect::<Vec<f64>>();
+            entries(a)
+                .iter()
+                .zip(entries(b))
+                .all(|(a, b)| (a - b).abs() < 1e-12)
+        }
     }
 
     #[test]

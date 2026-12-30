@@ -117,8 +117,8 @@ enum Motion {
     Slide { occurrence: u64, direction: Vec3 },
     /// By driving a joint.
     Joint { id: u64 },
-    /// Along one leg of a route: parts carried as one, their joints not asked.
-    Leg(removal_path::Leg),
+    /// Along one leg of a route, or of several at once: parts carried as one, their joints not asked.
+    Leg(removal_path::Together),
 }
 
 impl Motion {

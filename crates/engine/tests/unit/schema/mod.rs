@@ -369,6 +369,13 @@ pub(crate) mod motion_simulate {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod motion_timing {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::motion_timing::*;
+    #[path = "motion_timing_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod motion_trace {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::motion_trace::*;

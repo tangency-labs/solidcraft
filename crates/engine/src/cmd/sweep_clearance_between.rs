@@ -129,6 +129,8 @@ pub(super) struct Passage {
     /// The first position where the pair is too close for certain, after the one measured before
     /// it. The two are one where the sweep starts too close, or where the one before is open.
     pub blocked: Option<[f64; 2]>,
+    /// The first position measured where it is not known whether the pair is too close.
+    pub unknown: Option<f64>,
 }
 
 /// Every pair's gap over the sweep, in the order of the pairs.
@@ -172,7 +174,8 @@ impl Gaps {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Goes {
     Still,
-    Along,
+    /// Along this one of the course's ways.
+    Along(usize),
     /// Neither, or its shape is not the same all along: nothing is known of it between two
     /// positions.
     Astray,
@@ -203,8 +206,9 @@ struct Placed {
 struct Course {
     /// The first position, where the bodies' boxes were taken.
     from: f64,
-    /// What a body that goes along is moved by for each unit of the sweep.
-    along: Way,
+    /// What the bodies that go along are moved by for each unit of the sweep: one way for all of
+    /// them, or one for each of the parts that move by themselves.
+    ways: Vec<Way>,
     bodies: HashMap<String, Traveller>,
 }
 
@@ -255,7 +259,7 @@ impl Course {
             kept.push((x, pose(s, &sweep.motion, x, &sweep.cache)?));
         }
         let placed: Vec<(f64, HashMap<String, Placed>)> = kept.iter().map(|(x, t)| (*x, places(t))).collect();
-        let mut course = Course { from, along: Way::STILL, bodies: HashMap::new() };
+        let mut course = Course { from, ways: Vec::new(), bodies: HashMap::new() };
         if let (Some((_, first)), Some((_, placed))) = (kept.first(), placed.first()) {
             let world = first.world_state()?;
             let wanted: HashSet<&str> = sweep.moving.iter().chain(&sweep.candidates).map(String::as_str).collect();
@@ -271,14 +275,16 @@ impl Course {
                 course.bodies.insert(b.name.clone(), Traveller { back, bounds, grown, enclosing, shape, goes: Goes::Still });
             }
         }
-        course.along = match &sweep.motion {
-            Motion::Slide { direction, .. } => Way::Slide(*direction),
-            Motion::Joint { .. } => course.slid_by(sweep, &placed).map_or(Way::STILL, Way::Slide),
-            Motion::Leg(leg) => leg.way,
+        course.ways = match &sweep.motion {
+            Motion::Slide { direction, .. } => vec![Way::Slide(*direction)],
+            Motion::Joint { .. } => course.slid_by(sweep, &placed).map(Way::Slide).into_iter().collect(),
+            Motion::Leg(together) => together.ways(),
         };
+        let unfollowed = |name: &str| matches!(&sweep.motion, Motion::Leg(together) if together.unfollowed.contains(name));
         for name in course.bodies.keys().cloned().collect::<Vec<_>>() {
-            let goes = if placed.iter().all(|(_, at)| course.keeps_shape(&name, at)) {
-                [Goes::Still, Goes::Along].into_iter().find(|&goes| placed.iter().all(|(x, at)| course.stands(&name, goes, *x, at)))
+            let goes = if !unfollowed(&name) && placed.iter().all(|(_, at)| course.keeps_shape(&name, at)) {
+                let along = (0..course.ways.len()).map(Goes::Along);
+                [Goes::Still].into_iter().chain(along).find(|&goes| placed.iter().all(|(x, at)| course.stands(&name, goes, *x, at)))
             } else {
                 None
             };
@@ -300,7 +306,7 @@ impl Course {
     fn way(&self, goes: Goes) -> Option<Way> {
         match goes {
             Goes::Still => Some(Way::STILL),
-            Goes::Along => Some(self.along),
+            Goes::Along(way) => self.ways.get(way).copied(),
             Goes::Astray => None,
         }
     }
@@ -394,18 +400,18 @@ fn stop_if_cancelled() -> Result<()> {
     if solidcraft_kernel::watch::cancelled() { Err(bad(CMD, "cancelled")) } else { Ok(()) }
 }
 
-/// Whether the parts the sweep moves could take another way between two positions than the one
+/// Whether the parts that `motion` moves could take another way between two positions than the one
 /// they are on at both: their joints close a loop, or a motion link ties a joint of theirs to
-/// another. The parts are those joined to `sweep`'s own through joints, up to what is grounded.
-fn may_leave_the_course(s: &Session, sweep: &Sweep) -> bool {
+/// another. The parts are those joined to `motion`'s own through joints, up to what is grounded.
+pub(super) fn may_leave_the_course(s: &Session, motion: &Motion) -> bool {
     // The parts of a leg are put where it has them, whatever their joints would make of it.
-    if matches!(sweep.motion, Motion::Leg(_)) {
+    if matches!(motion, Motion::Leg(_)) {
         return false;
     }
     let doc = s.doc.active_assembly();
     let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).collect();
     // A slide moves its occurrence even when it is grounded.
-    let slid = |o: u64| matches!(sweep.motion, Motion::Slide { occurrence, .. } if occurrence == o);
+    let slid = |o: u64| matches!(motion, Motion::Slide { occurrence, .. } if *occurrence == o);
     let fixed: HashSet<u64> = doc.occurrences.iter().filter(|x| x.grounded).map(|x| x.id).collect();
     let grounded = |o: u64| o == 0 || (!slid(o) && fixed.contains(&o));
     // Parts a rigid joint holds together are one.
@@ -429,7 +435,7 @@ fn may_leave_the_course(s: &Session, sweep: &Sweep) -> bool {
         }
     }
     let moving: Vec<_> = joints.iter().filter(|j| j.kind != JointKind::Rigid).map(|j| (j.id, ends(j).map(|o| root(&mut held, o)))).collect();
-    let mut parts: HashSet<u64> = match &sweep.motion {
+    let mut parts: HashSet<u64> = match motion {
         Motion::Slide { occurrence, .. } => [root(&mut held, *occurrence)].into(),
         Motion::Joint { id } => moving.iter().filter(|(j, _)| j == id).flat_map(|(_, ends)| *ends).collect(),
         Motion::Leg(_) => HashSet::new(),
@@ -453,7 +459,7 @@ fn may_leave_the_course(s: &Session, sweep: &Sweep) -> bool {
     let on_ground = moving.iter().any(|(id, ends)| own.contains(id) && ends.contains(&0));
     // A tree of n parts has n - 1 joints, one more when it stands on the ground.
     let looped = own.len() + 1 > parts.len() + usize::from(on_ground);
-    let linked = doc.assembly.links.iter().any(|l| match &sweep.motion {
+    let linked = doc.assembly.links.iter().any(|l| match motion {
         Motion::Slide { .. } => own.contains(&l.a) || own.contains(&l.b),
         Motion::Joint { id } => l.a == *id || l.b == *id,
         Motion::Leg(_) => false,
@@ -713,6 +719,7 @@ impl Track {
                 }
                 return out;
             }
+            out.unknown = out.unknown.or(known.is_none().then_some(p.at));
             match before {
                 // The boxes may show the pair clear where it could not be measured.
                 None if known.is_none() && !passes(p, p) => open(&mut out, p.at, p.at),
@@ -1106,7 +1113,7 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
         left_out.push(NEAREST_NOT_MEASURED);
     }
     let mut out = Gaps { pairs: Vec::new(), unchecked: Vec::new(), uncertain: None, left_out };
-    out.uncertain = if may_leave_the_course(s, sweep) {
+    out.uncertain = if may_leave_the_course(s, &sweep.motion) {
         Some("a closed loop of joints or a motion link may move the parts in another way between the positions measured")
     } else if search.left {
         Some("how a body moves between the positions measured is not known")
