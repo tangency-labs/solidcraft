@@ -10,6 +10,8 @@
     clippy::disallowed_methods, // closed-form volumes, not ops geometry
 )]
 
+mod common;
+
 use std::f64::consts::PI;
 
 use solidcore::math::det;
@@ -731,8 +733,8 @@ fn moved_area(loop_: &[Seg2], d: f64) -> f64 {
     area + d * length + d * d * (turned / 2.0 + corners)
 }
 
-/// Every side of `loop_`, 5 high, moved by `d`: the volume the moved outline has.
-fn sides_moved(what: &str, loop_: &[Seg2], d: f64) {
+/// `loop_`, 5 high, with every side moved by `d`.
+fn extruded_sides_moved(loop_: &[Seg2], d: f64) -> Result<Body, Error> {
     let plane = Plane {
         origin: Vec3::new(0.0, 0.0, 0.0),
         x: Vec3::new(1.0, 0.0, 0.0),
@@ -750,7 +752,12 @@ fn sides_moved(what: &str, loop_: &[Seg2], d: f64) {
         .map(|piece| on(piece, 0.5)[0])
         .map(|at| [at.x, at.y, 2.5])
         .collect();
-    let got = moved_together(b, &picks, d)
+    moved_together(b, &picks, d)
+}
+
+/// Every side of `loop_`, 5 high, moved by `d`: the volume the moved outline has.
+fn sides_moved(what: &str, loop_: &[Seg2], d: f64) {
+    let got = extruded_sides_moved(loop_, d)
         .map_err(|e| format!("{what}, moved {d}: {e}"))
         .unwrap();
     let (got, want) = (got.volume(1e-10).unwrap(), 5.0 * moved_area(loop_, d));
@@ -804,5 +811,33 @@ fn a_flat_side_that_runs_on_into_a_curve_moves_with_it() {
                 d,
             );
         }
+    }
+}
+
+/// A flat side and a bent one with a corner of 0.02 between them, `y = 0.02 x + 0.15 x²` (#13103):
+/// moved out by 0.2, their edge stands where the two moved sides cross, at `x = -0.002 030 716`
+/// (the parabola's point moved by 0.2 along its normal, where it is 0.2 high, by bisection). At so
+/// small a corner a point 3e-5 beside it is still within 1e-6 of both sides.
+#[test]
+fn the_edge_of_two_moved_sides_stands_where_they_cross() {
+    let loop_ = outline(&[
+        &[[3.0, 1.41], [2.0, 0.49], [1.0, 0.02], [0.0, 0.0]],
+        &[[0.0, 0.0], [-10.0, 0.0]],
+        &[[-10.0, 0.0], [-10.0, -5.0]],
+        &[[-10.0, -5.0], [3.0, -5.0]],
+        &[[3.0, -5.0], [3.0, 1.41]],
+    ]);
+    let got = extruded_sides_moved(&loop_, 0.2).unwrap();
+    let (_, brep) = common::kernel_copy(&got);
+    let ends: Vec<_> = brep
+        .vertices()
+        .ids()
+        .map(|v| brep.vertex(v).unwrap().point)
+        .filter(|p| p.x.abs() < 0.1 && (p.y - 0.2).abs() < 0.1)
+        .collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    for p in ends {
+        let off = (p.x + 0.002_030_716).hypot(p.y - 0.2);
+        assert!(off < 1e-6, "{p:?} is {off} off");
     }
 }

@@ -21,8 +21,13 @@ pub(super) const NEARLY_TANGENT_DEGREES: f64 = 4.0;
 /// The sine of [`NEARLY_TANGENT_DEGREES`], rounded up.
 const NEARLY_TANGENT_SINE: f64 = 0.07;
 
+/// The sine of the angle under which two walls have one tangent line in the section: over the
+/// millimetre around the edge they part by less than any tolerance, and rounding alone would say
+/// where their lines cross.
+const ONE_LINE_SINE: f64 = 1e-6;
+
 /// The steps a crossing in the section may take. Each solves the walls' tangent lines there, so
-/// two or three are enough where they cross at all.
+/// a handful are enough where they cross at all.
 const STEPS: usize = 12;
 
 /// One wall in the section across the edge: its foot, the unit way it runs on there, and the
@@ -188,6 +193,7 @@ pub(super) fn ruled_walls_meeting(
     let mut p = at;
     let mut guesses = [None, None];
     let mut found = None;
+    let mut reach = 0.0_f64;
     let near = tolerance / 4.0;
     for step in 0..STEPS {
         let [on_a, on_b] = &mut guesses;
@@ -201,9 +207,13 @@ pub(super) fn ruled_walls_meeting(
             // walls that both moved as far come apart by a part of the move only; one that moved
             // past the other meets it far from the edge, on a side other rules choose
             let moved = level(a.at - at).length().min(level(b.at - at).length());
-            if level(b.at - a.at).length() > NEARLY_TANGENT_SINE * moved + tolerance {
+            let apart = level(b.at - a.at).length();
+            if apart > NEARLY_TANGENT_SINE * moved + tolerance {
                 return Ok(None);
             }
+            // the feet of the edge lie either side of the crossing, apart along the walls: it is
+            // as near to them as they are to each other, but for the walls' bend
+            reach = 10.0 * apart.max(tolerance);
         }
         let close = level(a.at - p).length() <= near && level(b.at - p).length() <= near;
         // the walls' tangent lines in the section, crossed; walls that run on into each other
@@ -212,19 +222,18 @@ pub(super) fn ruled_walls_meeting(
         let sine = a.way.cross(b.way).dot(along);
         let middle = (a.at + b.at) * 0.5;
         let on = apart.cross(b.way).dot(along) / sine;
-        let next = if on.is_finite() && on.abs() <= 10.0 * apart.length().max(tolerance) {
+        let next = if sine.abs() > ONE_LINE_SINE && on.abs() <= reach {
             a.at + a.way * on
         } else {
             middle
         };
         let next = at + level(next - at);
         // At a small angle a point close to both walls may still lie far along them from where
-        // they cross, which is where the caps' edges end: the steps go on until they stand still.
+        // they cross, which is where the caps' edges end. The step left to take is that distance,
+        // the gap over the angle's sine: only a point where it is nothing is the crossing.
         let still = level(next - p).length() <= 1e-3 * near;
-        if close {
-            found = Some((p, a, b));
-        }
         if close && still {
+            found = Some((p, a, b));
             break;
         }
         p = next;

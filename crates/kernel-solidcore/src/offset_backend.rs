@@ -144,8 +144,17 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         // A step of the kernel's construction that failed, which it tells only in its own terms (a loop
         // it could not split or wind, where an outline's short piece closes, #13103): the same answer.
         // The failure's code stays with the error (`failure::translated`).
-        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::Phrase { .. }, .. }) if op == "offset faces" => {
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::Phrase { defect: false, .. }, .. })
+            if op == "offset faces" =>
+        {
             KernelError::Invalid(format!("{op}: the face can't be moved by this amount; another distance may work, or one move in place of several"))
+        }
+        // A defect of the kernel is not the input's fault: it stays the operation's failure in the
+        // kernel's words, with what to try after them.
+        e @ SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::Phrase { defect: true, .. }, .. })
+            if op == "offset faces" =>
+        {
+            failed(op, "operation", e).failed_and("; another distance may work, or one move in place of several")
         }
         // A drafted cone or cylinder whose angle closes it within the face, or whose neutral plane
         // lies at or past its apex (#22807): a geometric refusal, not an unsupported feature.

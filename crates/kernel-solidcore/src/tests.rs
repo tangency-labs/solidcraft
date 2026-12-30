@@ -6904,12 +6904,18 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     }
     // A step of the construction that failed is told in the kernel's own terms: Offset Face says the
     // same as above in their place (#13103), a shell keeps them.
-    let phrase = || {
+    let phrase_of = |defect| {
         let phrase = "an offset edge could not be split".to_owned();
-        OffsetRefusal::Phrase { class: solidcore_ops::ErrorKind::StageFailed, defect: false, phrase }
+        OffsetRefusal::Phrase { class: solidcore_ops::ErrorKind::StageFailed, defect, phrase }
     };
+    let phrase = || phrase_of(false);
     let step = crate::offset_backend::refused("offset faces", None, refusal(phrase())).to_string();
     assert!(step.contains("can't be moved by this amount") && !step.contains("split"), "{step}");
+    // A defect of the kernel stays a failure, with its reason and what to try.
+    let defect = crate::offset_backend::refused("offset faces", None, refusal(phrase_of(true)));
+    assert!(matches!(defect, crate::KernelError::Wrapper { .. }), "{defect:?}");
+    let defect = defect.to_string();
+    assert!(defect.contains("could not be split") && defect.contains("another distance may work"), "{defect}");
     let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(phrase())).to_string();
     assert!(shell.contains("could not be split"), "{shell}");
     // Only local face moves receive the new guidance; shell and draft retain their wording.

@@ -7310,9 +7310,16 @@ impl OffsetGeometryCreation {
                 continue;
             };
             let met = Self::moved_ruled_walls_meeting(k, brep, executive, [eu, other], g)?;
-            let Some((met, _)) = met else {
+            let Some((met, walls)) = met else {
                 continue;
             };
+            // (proved on both walls as the mated edge's line is, or it says nothing of the end)
+            if met
+                .section(k, walls.each_ref(), brep.brep_tolerance(g)? / 4.0)?
+                .is_none()
+            {
+                continue;
+            }
             if line.replace(met.line()?).is_some() {
                 return Ok(None);
             }
