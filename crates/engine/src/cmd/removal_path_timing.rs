@@ -610,7 +610,14 @@ fn carried_by(base: &Session, set: &Settings, joint: &Joint, driven: &Driven, to
     for x in at {
         let mut t = base.scratch();
         let want = vec![(joint.id, with_value(&base.doc, joint.id, driven.index, driven.kept(x)))];
-        follows &= drive(&mut t, &want, &BTreeSet::from([(joint.id, driven.index)]))?.is_none();
+        match drive(&mut t, &want, &BTreeSet::from([(joint.id, driven.index)])) {
+            Ok(held) => follows &= held.is_none(),
+            // What it moves is not known then. The schedules say why.
+            Err(e) => {
+                not_solved(Err(e))?;
+                return Ok((ids, None));
+            }
+        }
         ids.extend(changed(&before, &t.doc).into_keys());
         poses.push((x - start, t));
     }
@@ -895,14 +902,15 @@ fn read_mover(s: &Session, p: &Value, set: &Settings, base: &Session, asked: Mov
             if let Some(j) = set.doc.assembly.joints.iter().find(|j| set.release.contains(&j.id) && given.iter().any(|(id, _)| *id == j.id)) {
                 return Err(bad(CMD, format!("the study {} drives the joint {}, which is in `release`", raw.name, j.name)));
             }
-            let (before, mut ids) = (own(&base.doc), BTreeSet::new());
+            let (before, mut ids, mut solved) = (own(&base.doc), BTreeSet::new(), true);
             for k in 0..=APPROACH {
                 let mut t = base.scratch();
                 let want = values_at(&t, &study, f64::from(study.steps) * k as f64 / APPROACH as f64, CMD)?;
-                drive(&mut t, &want, &given)?;
+                // Where it cannot be solved the schedules say why.
+                solved &= not_solved(drive(&mut t, &want, &given).map(|_| ()))?.is_none();
                 ids.extend(changed(&before, &t.doc).into_keys());
             }
-            if ids.is_empty() {
+            if ids.is_empty() && solved {
                 return Err(bad(CMD, format!("the study {} moves nothing", raw.name)));
             }
             let goes = Goes::Study(Box::new(study));
@@ -1284,7 +1292,7 @@ impl Call {
             }
             let (want, given) = (self.wanted(timelines, t, &on)?, self.given());
             if near.time != t {
-                drive(&mut on, &want, &given)?;
+                not_solved(drive(&mut on, &want, &given).map(|_| ()))?;
             }
             // As the solver has them: a joint that a motion link turns too.
             let (first, reached) = (active_joint_values(doc), active_joint_values(&on.doc));
@@ -1356,7 +1364,8 @@ impl Call {
                 sample_step: None,
                 min_clearance: None,
             };
-            let past = piece.from > end || (piece.from == end && piece.to > piece.from);
+            let never = cut.as_ref().is_some_and(|cut| cut.at <= piece.from);
+            let past = never || piece.from > end || (piece.from == end && piece.to > piece.from);
             if result.blocked_by.is_some() || past {
                 // The joint that ends the clock does so in this piece.
                 if result.blocked_by.is_none() && cut.as_ref().is_some_and(|cut| cut.clear_to >= piece.from && cut.clear_to < piece.to) {

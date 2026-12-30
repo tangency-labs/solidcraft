@@ -433,6 +433,39 @@ fn a_closed_loop_is_sampled() {
     }
 }
 
+/// A crank of 20 on (0, 0) and a rocker of 10 on (40, 0), both upright, tied by a rod of √1700 = 41.23. The
+/// crank's tip is never farther from (40, 0) than rod and rocker reach: (√1700 + 10)² = 2000 - 1600 cos a gives
+/// a = 112.98 degrees from X, that is a turn by 22.98. On its way to 60 degrees in 4 s the loop locks after
+/// 1.53 s, between the samples at 1.5 and 1.75 s. Parked past that it is not known to be anywhere.
+#[test]
+fn a_loop_that_locks_is_told() {
+    let mut s = crate::session();
+    part(&mut s, "Base", "Plate", [80.0, 80.0, 2.0], [20.0, 0.0, -12.0]);
+    part(&mut s, "Slide", "Block", [2.0; 3], [100.0, 0.0, 1.0]);
+    part(&mut s, "Crank", "Arm", [2.0, 20.0, 2.0], [0.0, 10.0, 1.0]);
+    part(&mut s, "Rod", "Link", [2.0, 2.0, 2.0], [20.0, 15.0, 6.0]);
+    part(&mut s, "Rocker", "Lever", [2.0, 10.0, 2.0], [40.0, 5.0, 1.0]);
+    let pin = |x: f64, y: f64| json!({"point": [x, y, 1], "z": [0, 0, 1]});
+    for (name, sides, x, y) in [
+        ("Drive", ["Base", "Crank"], 0.0, 0.0),
+        ("Pin 1", ["Crank", "Rod"], 0.0, 20.0),
+        ("Pin 2", ["Rod", "Rocker"], 40.0, 10.0),
+        ("Pivot", ["Base", "Rocker"], 40.0, 0.0),
+    ] {
+        joined(&mut s, "revolute", name, sides, pin(x, y));
+    }
+    let movers = json!([slide(), {"name": "crank", "joint": "Drive", "values": [60], "durations": [4]}]);
+    let schedules =
+        json!([{"name": "driven"}, {"name": "parked", "timing": [{"mover": "crank", "park_at": 60}, {"mover": "slide", "park_after": 0}]}]);
+    let r = run(&mut s, TIMING, json!({"movers": movers, "sample_step": 0.25, "schedules": schedules}));
+    let (driven, parked) = (&r["schedules"][0], &r["schedules"][1]);
+    let clash = &driven["blocked_by"];
+    assert_eq!((&driven["result"], &clash["joint"]["name"]), (&json!("blocked"), &json!("Drive")), "{r}");
+    assert!(clash["clear_to"] == 1.5 && clash["at"] == 1.75, "{r}");
+    assert!(parked["result"] == "blocked" || parked["result"] == "undecided", "{r}");
+    assert_eq!(parked["intervals"][0]["result"], "not_played", "{r}");
+}
+
 /// Two joints one on the other: the guard on its carriage. Moved one at a time each would have a way of its own;
 /// together only the solver tells.
 #[test]
