@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/block-scx-record-37.sc` | SolidCraft contributors | made for the test of behaviour decision 174, not from anyone's model: a 10 x 20 x 30 mm block, saved by the command-line program of this project's test build on scx 0.4.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/block-without-history-scx-record-37.sc` | SolidCraft contributors | made for the test of behaviour decision 174, not from anyone's model: the same block with a 4 mm hole through it, its history removed, saved by the same program | MIT OR Apache-2.0 |
