@@ -4312,6 +4312,128 @@ fn a_lone_round_between_two_cylinders_rolls_onto_a_sharp_edge_and_ends_on_the_ca
     }
 }
 
+/// SolidCraft #41577: a radius-3 boss on a block's side, beside a slot, its seam 0.1 round from
+/// its foot, which leaves a sliver of the boss's wall between the foot and the seam. The round at
+/// the foot is wider than the flat strip to the slot, so its ball rolls over the seam up the boss
+/// on one side and rests on the slot's sharp rim on the other. It went on over the rim and left a
+/// ridge above the slot (block), or was refused (drum: a radius-16 cylinder with a round pocket,
+/// the ball 6.3 degrees past the drum's face). The part with the boss's seam away from the foot
+/// always built right. Both have the volume of the section bounded by the boss, the face and the
+/// ball that touches the boss and the rim ([`foot_round_on_rim_area`]), times the height.
+#[test]
+fn a_boss_foot_beside_its_seam_and_a_slot_rests_on_the_slot_s_rim() {
+    fixes();
+    let height = 10.0;
+    let cut = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let check =
+        |name: &str, seams: &[f64], side: &Body, boss: ([f64; 2], f64), rim: (f64, f64), r: f64| {
+            let ([cx, cy], rb) = boss;
+            for &seam in seams {
+                let what = format!("{name}, r {r}, seam at {seam}");
+                let boss = seamed_cylinder(boss, seam, 0.0, height);
+                let b = boolean(side.copy().unwrap(), boss, BooleanOp::Union)
+                    .unwrap()
+                    .unwrap();
+                let (foot, bulge) = if name == "block" {
+                    ((cx + (rb * rb - cy * cy).sqrt(), 0.0), None)
+                } else {
+                    (circles_cross(([0.0; 2], 16.0), ([cx, cy], rb)), Some(16.0))
+                };
+                let v0 = b.volume(1e-9).unwrap();
+                let e = edge_at(&b, [foot.0, foot.1, height / 2.0]);
+                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{what}: {report}");
+                let added = b.volume(1e-9).unwrap() - v0;
+                let want = height * foot_round_on_rim_area(([cx, cy], rb), foot, rim, bulge, r);
+                assert!(
+                    (added - want).abs() < 1e-6,
+                    "{what}: adds {added}, not {want}"
+                );
+            }
+        };
+    let all = [0.0, 90.0, 180.0, 270.0];
+    let block = make_box([-20.0, -20.0, 0.0], [40.0, 20.0, height]).unwrap();
+    for (strip, r) in [(1.0, 2.0), (0.3, 1.0), (1.5, 3.0)] {
+        let slot = make_box([3.0 + strip, -5.0, -1.0], [4.0, 6.0, height + 2.0]).unwrap();
+        let side = cut(block.copy().unwrap(), slot);
+        check(
+            "block",
+            &all,
+            &side,
+            ([0.0, 0.1], 3.0),
+            (3.0 + strip, 0.0),
+            r,
+        );
+    }
+    // a block twice as tall as the boss and the slot: its side runs on above both to the far
+    // corner, sharp or rounded. Rounded, the side has a smooth far edge as well as the rim. Only
+    // with the seam beside the foot: elsewhere this round is refused
+    for rounded in [false, true] {
+        let block = make_box([-20.0, -20.0, 0.0], [40.0, 20.0, 2.0 * height]).unwrap();
+        if rounded {
+            let corner = edge_at(&block, [20.0, 0.0, height]);
+            blend(
+                &block,
+                Blend::Round,
+                &[corner],
+                &[3.0],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+        }
+        let slot = make_box([4.0, -5.0, -1.0], [4.0, 6.0, height + 2.0]).unwrap();
+        let side = cut(block, slot);
+        check("block", &[0.0], &side, ([0.0, 0.1], 3.0), (4.0, 0.0), 2.0);
+    }
+    let pocket = ([7.0, 15.0], 3.0);
+    let side = cut(
+        seamed_cylinder(([0.0; 2], 16.0), 270.0, 0.0, height),
+        seamed_cylinder(pocket, 90.0, -1.0, height + 1.0),
+    );
+    let rim = circles_cross(pocket, ([0.0; 2], 16.0));
+    check("drum", &all, &side, ([0.0, 15.8], 3.0), rim, 2.0);
+}
+
+/// The area a round `r` adds at the foot `foot` of the boss `boss` where its ball touches the
+/// boss and the point `rim`: the region from the foot along the face (a straight line, or the
+/// circle of radius `bulge` about the origin) to the rim, the ball's arc to its contact on the
+/// boss, and the boss's circle back, by Green's theorem over the arcs (each the shorter way
+/// round).
+fn foot_round_on_rim_area(
+    boss: ([f64; 2], f64),
+    foot: (f64, f64),
+    rim: (f64, f64),
+    bulge: Option<f64>,
+    r: f64,
+) -> f64 {
+    let ([bx, by], rb) = boss;
+    // the ball outside the block: of the two through the rim touching the boss, the higher
+    let c = [
+        circles_cross((boss.0, rb + r), ([rim.0, rim.1], r)),
+        circles_cross(([rim.0, rim.1], r), (boss.0, rb + r)),
+    ]
+    .into_iter()
+    .max_by(|a, b| a.1.total_cmp(&b.1))
+    .unwrap();
+    let l = rb + r;
+    let t = (bx + rb * (c.0 - bx) / l, by + rb * (c.1 - by) / l);
+    let arc = |(cx, cy): (f64, f64), rad: f64, p: (f64, f64), q: (f64, f64)| {
+        let from = det::atan2(p.1 - cy, p.0 - cx);
+        let turn = det::atan2(q.1 - cy, q.0 - cx) - from;
+        let to = from + turn - 2.0 * PI * (turn / (2.0 * PI)).round();
+        0.5 * (rad * rad * (to - from) + cx * rad * (det::sin(to) - det::sin(from))
+            - cy * rad * (det::cos(to) - det::cos(from)))
+    };
+    let along_face = match bulge {
+        Some(rad) => arc((0.0, 0.0), rad, foot, rim),
+        None => 0.5 * (foot.0 * rim.1 - foot.1 * rim.0),
+    };
+    (along_face + arc(c, r, rim, t) + arc((bx, by), rb, t, foot)).abs()
+}
+
 /// The area the round `r` adds to the lobes' section of
 /// [`a_lone_round_between_two_cylinders_rolls_onto_a_sharp_edge_and_ends_on_the_caps`], its
 /// ball rolling on the sharp edge at `p1` on the second lobe's circle: the ball's centre is
