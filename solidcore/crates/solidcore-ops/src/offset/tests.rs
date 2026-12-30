@@ -23158,7 +23158,7 @@ fn a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds() {
         shell(&part, &o, openings, -wall).unwrap_or_else(|e| panic!("{case}: {e:?}"));
 
         let kept = usize::from(5.3 - radius > wall);
-        let one_corner = wall - radius < 4e-4;
+        let one_corner = (wall - radius).abs() < 4e-4;
         let met = if one_corner { 2 } else { 0 };
         let want = if round {
             [18 + kept, 47 + kept - met, 32 - met]
@@ -23234,6 +23234,8 @@ fn a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds() {
                         && (py - at[1] - wall).abs() < 3e-4
                         && (pz - at[2] - z).abs() < 3e-4
                 };
+                let corners = (0..record.vertices.len() as u32).filter(near).count();
+                assert_eq!(corners, 1, "{case}, corner at x {x}, z {z}");
                 let ends_there = |e: &usize| record.edges[*e].vertices.iter().any(near);
                 (0..record.edges.len()).filter(ends_there).collect()
             };
