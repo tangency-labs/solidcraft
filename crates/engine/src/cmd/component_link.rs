@@ -6213,6 +6213,11 @@ fn apply_evaluated_link(
         let now = import.as_ref().and_then(|import| import.bodies.get(new));
         was.zip(now).is_some_and(|(was, now)| same_place(&was.body, &now.body))
     };
+    let unmoved = |old: usize, new: usize| {
+        let was = built.as_ref().and_then(|(state, slots)| state.bodies.get(*slots.get(&old)?));
+        let now = import.as_ref().and_then(|import| import.bodies.get(new));
+        was.zip(now).is_some_and(|(was, now)| same_box(&was.body, &now.body))
+    };
     let one_part = !ctx.s.doc.components.iter().any(|c| c.parent == comp);
     if let Some(f) = ctx.s.doc_mut().feature_mut(link.feature) {
         if !same {
@@ -6231,7 +6236,7 @@ fn apply_evaluated_link(
                     &link.source_names
                 };
                 let renamed_source = if link.step_names.is_none() { source_names_as_now(stored, &eval.kind, &eval.body_names) } else { None };
-                let out = realign_linked_bodies_with_records(
+                let mut out = realign_linked_bodies_with_records(
                     renamed_source.as_deref().unwrap_or(&link.source_names),
                     &old.0,
                     old.1.as_deref(),
@@ -6254,6 +6259,11 @@ fn apply_evaluated_link(
                 // A newer file of one part often names it otherwise, and its bodies take the part's
                 // name: they keep the names they have here, which what is built on them goes by.
                 let renamed_part = ctx.replaced && one_part && out.matched_count == 0 && old_names.len() == eval.body_names.len();
+                // Where the file still names some of them as before, the others keep theirs when they
+                // are where they were: a name alone could be a deleted body's or a new one's.
+                if ctx.replaced && one_part && out.matched_count > 0 {
+                    keep_unmoved_bodies(&mut out, &old_names, &link.inherited, &unmoved);
+                }
                 // A name the body was given here stays, also one that only adds to the design's
                 // (`Pin (left)` for `Pin`).
                 let sources = renamed_source.as_deref().unwrap_or(&link.source_names);
@@ -7775,6 +7785,38 @@ fn built_link_bodies(s: &Session, feature: u64) -> Option<(std::sync::Arc<solidc
 /// is still about where it was. No, when either has no exact box.
 fn same_place(was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body) -> bool {
     matches!((was.exact_bounds(), now.exact_bounds()), (Ok(a), Ok(b)) if a.meets(&b))
+}
+
+/// Whether two versions of a linked body have the same exact box, to 1e-6 mm. No, when either has
+/// no exact box.
+fn same_box(was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body) -> bool {
+    let near = |a: solidcraft_kernel::api::record::Vec3, b: solidcraft_kernel::api::record::Vec3| {
+        (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6 && (a.z - b.z).abs() < 1e-6
+    };
+    matches!((was.exact_bounds(), now.exact_bounds()), (Ok(a), Ok(b)) if near(a.min, b.min) && near(a.max, b.max))
+}
+
+/// Give each body that no name matched the name and baseline (`old_names`, `old_inherited`) of the
+/// one body that went and is `unmoved` in it, when it is the only new one there too.
+fn keep_unmoved_bodies(
+    out: &mut RealignedBodies,
+    old_names: &[String],
+    old_inherited: &[LinkedBodyProperties],
+    unmoved: &dyn Fn(usize, usize) -> bool,
+) {
+    let went: Vec<usize> = (0..old_names.len()).filter(|k| !old_names[*k].is_empty() && !out.old_slots.contains(&Some(*k))).collect();
+    let came: Vec<usize> = (0..out.old_slots.len()).filter(|j| out.old_slots[*j].is_none()).collect();
+    let pairs: Vec<(usize, usize)> = came.iter().flat_map(|j| went.iter().map(|k| (*j, *k))).filter(|(j, k)| unmoved(*k, *j)).collect();
+    for &(j, k) in &pairs {
+        if pairs.iter().filter(|(a, b)| *a == j || *b == k).count() == 1
+            && let (Some(name), Some(inherited), Some(slot)) = (out.body_names.get_mut(j), out.inherited.get_mut(j), out.old_slots.get_mut(j))
+        {
+            name.clone_from(&old_names[k]);
+            *inherited = old_inherited.get(k).cloned().unwrap_or_default();
+            *slot = Some(k);
+            out.removed.retain(|gone| *gone != old_names[k]);
+        }
+    }
 }
 
 /// For each body of `new_faces`, the body of `old_faces` it shares the most face names with, when
