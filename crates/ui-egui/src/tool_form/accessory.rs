@@ -1,6 +1,7 @@
 //! Shared controls for editable lists and parameter validation.
 use super::{Accessory, render};
 use crate::ui_kit as kit;
+use kit::BackingTooltipExt as _;
 
 /// Supply the transparent model picture and footprint to the kit's standard animated object view.
 pub(crate) fn register_model_preview(ctx: &egui::Context, resource: &str, image: Option<kit::PreviewImage>) {
@@ -22,16 +23,18 @@ pub(crate) fn register_choice_image(ctx: &egui::Context, key: &str, image: egui:
 pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_rect: &mut Option<egui::Rect>) -> bool {
     match control {
         Accessory::TextAction { label, value, hint, action, target, clicked } => {
+            // The box takes the whole row: a form is only as wide as its labels need, and the
+            // button beside it left a path a few letters wide (#43673).
             let response = kit::row(ui, label, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = kit::button(ui, action, kit::Button::Normal);
-                    super::visible_target(ui, target, button.rect);
-                    *clicked = button.clicked();
-                    kit::text_field_reserving(ui, value, hint, 0.0).1
-                })
-                .inner
+                let response = kit::text_field_reserving(ui, value, hint, 0.0).1;
+                if value.is_empty() { response } else { response.backing_on_hover_text(value.as_str()) }
             });
             *control_rect = Some(response.rect);
+            kit::row(ui, "", |ui| {
+                let button = kit::button(ui, action, kit::Button::Normal);
+                super::visible_target(ui, target, button.rect);
+                *clicked = button.clicked();
+            });
         }
         Accessory::IconChoice { label, options, selected } => {
             *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_icons(ui, id, selected, &options)).rect);
@@ -85,7 +88,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(kit::row_height() * visible_rows as f32)
-                .show(ui, |ui| render(ui, children))
+                .show(ui, |ui| super::render_fields(ui, children, None))
                 .inner;
         }
 
@@ -223,7 +226,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             }
         }
         Accessory::Managed { locked, children } => {
-            return kit::settings_locked_below(ui, locked, |ui| render(ui, children));
+            return kit::settings_locked_below(ui, locked, |ui| super::render_fields(ui, children, None));
         }
         Accessory::ColorWheel { label, rgb, activated } => {
             let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
@@ -367,7 +370,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             });
         }
         Accessory::CountedSection { label, expanded, count, children } => {
-            return kit::section_count(ui, id, label, expanded, Some(count), |ui| render(ui, children)).unwrap_or(false);
+            return kit::section_count(ui, id, label, expanded, Some(count), |ui| super::render_fields(ui, children, None)).unwrap_or(false);
         }
     }
     false

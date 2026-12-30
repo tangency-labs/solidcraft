@@ -295,6 +295,7 @@ fn sub_edge_ends(
             },
         ],
         bounds_plane: orig.bounds_plane,
+        section: orig.section,
     }
 }
 

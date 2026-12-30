@@ -10,8 +10,8 @@ use solidcore::blend::rim_cone::{plan, threaded_rim, RimCone};
 use solidcore::math::{Point3, Vec3};
 use solidcore::topology::{Brep, EdgeId};
 
-use super::done;
-use crate::body::{Body, Contract, Expect, Proof};
+use super::{blend_expect, done};
+use crate::body::{Body, Contract, Expect, FinishJudge};
 use crate::boolean::boolean;
 use crate::session::{read_body, with_body};
 use crate::sweep::{revolve, Curve};
@@ -50,6 +50,7 @@ pub(super) fn chamfer_by_cone(
     edges: &[usize],
     each: &[f64],
     contract: Contract,
+    judge: Option<FinishJudge>,
 ) -> Result<Option<Vec<usize>>> {
     let Some((&d, rest)) = each.split_first() else {
         return Ok(None);
@@ -96,7 +97,7 @@ pub(super) fn chamfer_by_cone(
         let Some(cone) = plan(k, b, &picked, d)? else {
             return Ok(Ok(None));
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = blend_expect(k, b, contract)?.judged_by(judge);
         Ok(Ok::<_, Error>(Some((cone, expect))))
     })??;
     let Some((cone, expect)) = planned else {
@@ -162,7 +163,7 @@ pub fn chamfer_end_by_cone(
         else {
             return Ok(Ok(None));
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        let expect = blend_expect(k, b, contract)?;
         Ok(Ok::<_, Error>(Some((cone, expect))))
     })??;
     let Some((cone, expect)) = planned else {
@@ -345,7 +346,7 @@ mod tests {
             .find(|&i| {
                 let copy = rod.copy().unwrap();
                 matches!(
-                    chamfer_by_cone(&copy, None, &[i], &[d], Contract::Closed),
+                    chamfer_by_cone(&copy, None, &[i], &[d], Contract::Closed, None),
                     Ok(Some(_))
                 )
             })
@@ -355,7 +356,7 @@ mod tests {
         // the repeat before it reaches the helper
         let helper = rod.copy().unwrap();
         assert!(matches!(
-            chamfer_by_cone(&helper, None, &[rim, rim], &[d, d], Contract::Closed),
+            chamfer_by_cone(&helper, None, &[rim, rim], &[d, d], Contract::Closed, None),
             Ok(Some(_))
         ));
         let twice = rod.copy().unwrap();
