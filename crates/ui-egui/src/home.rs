@@ -850,8 +850,7 @@ pub(crate) fn remember_source(h: &mut HomeState, s: &Session, key: &str) {
         let snapshot = s.scratch();
         let source = key.to_owned();
         let (tx, rx) = std::sync::mpsc::channel();
-        if std::thread::Builder::new()
-            .name("saved-thumbnail".into())
+        if solidcraft_engine::kernel::kernel_thread("saved-thumbnail")
             .spawn(move || {
                 let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remember_at(&snapshot, &source, identity))).ok().flatten();
                 let _ = tx.send((source, img, None));
