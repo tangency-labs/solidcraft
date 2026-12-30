@@ -94,7 +94,7 @@ pub enum Target {
         path: String,
         sketches: Vec<(u64, String)>,
     },
-    /// View › Visual style: the four styles, the current one marked (#8868).
+    /// View › Visual style: the view's style and whether to use styles saved on bodies.
     VisualStyle,
     /// Drag scope started from command search: what a drag on a part moves, the current choice
     /// marked (the Navigation Bar's Drag menu has the same rows).
@@ -317,6 +317,36 @@ fn choice(app: &SolveApp, id: &str, label: &str, params: Value, current: &Value)
     let mut item = checked_choice(app, cmd(app, id, label).with(params), current);
     item.shortcut.clear();
     item
+}
+
+/// The styles a body can keep, as choices of command `id`.
+fn body_style_choices(app: &SolveApp, id: &str, target: &Value, current: &Value) -> Vec<Item> {
+    use solidcraft_engine::doc::BodyVisualStyle::{Shaded, ShadedWithEdges, ShadedWithHiddenEdges, Wireframe};
+    [ShadedWithEdges, Shaded, Wireframe, ShadedWithHiddenEdges]
+        .into_iter()
+        .filter_map(|style| {
+            let (_, label) = crate::navigation_slots::VISUAL_STYLES.get(usize::from(style.index()))?;
+            let mut params = target.clone();
+            params["style"] = json!(style.name());
+            let mut item = choice(app, id, label, params, current).alias(&format!("menu:{id}:{}", style.name()));
+            item.icon = crate::navigation_slots::visual_style_icon(style.index()).into();
+            Some(item)
+        })
+        .collect()
+}
+
+/// Mark the saved choice even while the view ignores it. A mixed selection checks no row.
+fn body_visual_style_menu(app: &SolveApp, bodies: &[String]) -> Item {
+    let bodies = app.session.body_style_targets(bodies);
+    let mut styles = bodies.iter().map(|name| app.session.doc.body_visual_styles.get(name).map_or("inherit", |style| style.name()));
+    let current = json!(styles.next().filter(|first| styles.all(|style| style == *first)));
+    let id = "body.visual_style";
+    let mut menu = cmd(app, id, tr!(app, "navbar.visual_style"));
+    let inherit = choice(app, id, tr!(app, "ui.use_view_style"), json!({"bodies":bodies,"style":"inherit"}), &current);
+    menu.children.push(inherit.alias("menu:body.visual_style:inherit"));
+    menu.children.push(Item::sep());
+    menu.children.extend(body_style_choices(app, id, &json!({"bodies":bodies}), &current));
+    menu
 }
 
 /// A view action (`ui.*`).
@@ -772,10 +802,10 @@ fn add_unisolate(app: &SolveApp, v: &mut Vec<Item>) {
     }
 }
 
-/// Whether Isolate entry `item` would change nothing: its bodies are exactly the ones shown.
-fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
+/// The exact placed bodies a Browser row would keep for isolation.
+fn isolation_bodies(app: &SolveApp, item: &Item) -> Vec<String> {
     let params = item.params.as_ref();
-    let bodies: Vec<String> = match item.id.as_str() {
+    match item.id.as_str() {
         "ui.isolate" => params
             .and_then(|p| p.get("bodies"))
             .and_then(Value::as_array)
@@ -799,8 +829,13 @@ fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
                 app.session.occurrence_bodies(&path, true).unwrap_or_default()
             }
         }
-        _ => return false,
-    };
+        _ => Vec::new(),
+    }
+}
+
+/// Whether Isolate entry `item` would change nothing: its bodies are exactly the ones shown.
+fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
+    let bodies = isolation_bodies(app, item);
     let Ok(world) = app.session.world_state() else { return false };
     let shown: std::collections::BTreeSet<&str> =
         world.bodies.iter().map(|body| body.name.as_str()).filter(|name| app.session.body_visible(name)).collect();
@@ -844,7 +879,12 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
 /// common rows of a face, an edge or a body in submenus.
 pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
     let rows = items(app, target);
-    let solid = match target {
+    if has_submenus(app, target) { submenus::arrange(rows) } else { rows }
+}
+
+/// Whether `target` is a face, an edge or a body whose menu [`submenus`] arranges.
+fn has_submenus(app: &SolveApp, target: &Target) -> bool {
+    match target {
         // The Render workspace's body menu is a few rows already.
         Target::Body { .. } => !crate::render_workspace::active(app),
         Target::Viewport => {
@@ -854,8 +894,7 @@ pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
                     || app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })))
         }
         _ => false,
-    };
-    if solid { submenus::arrange(rows) } else { rows }
+    }
 }
 
 /// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.
@@ -1070,16 +1109,34 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
             .collect(),
         Target::SetViewOrientation => vec![set_as_item(app), act("view.frame", tr!(app, "ui.reset"), "home").with(json!({"reset": true}))],
-        Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
-            .iter()
-            .enumerate()
-            .map(|(index, (style, label))| {
-                let current = crate::navigation_slots::VISUAL_STYLES.get(usize::from(app.ui.visual_style)).map(|(id, _)| id);
-                let mut item = choice(app, "view.visual_style", label, json!({"style": style}), &json!(current));
-                item.icon = crate::navigation_slots::visual_style_icon(u8::try_from(index).unwrap_or_default()).into();
+        Target::VisualStyle => {
+            let menu = crate::navigation_slots::style_menu(app.ui.visual_style);
+            let option = |row: crate::navigation_slots::StyleChoice| {
+                let mut item = cmd(app, "view.visual_style", app.tr_by_id(row.label)).with(json!({"style":row.style}));
+                item.shortcut.clear();
+                item.icon = row.icon.into();
+                item.checked = Some(row.checked);
+                item.radio = true;
                 item
-            })
-            .collect(),
+            };
+            let mut rows = Vec::from(menu.modes.map(option));
+            if let Some((hidden, tangents)) = menu.edges {
+                let mut toggle = option(hidden);
+                toggle.radio = false;
+                rows.push(Item::sep());
+                rows.push(toggle);
+                let icon = crate::navigation_slots::chosen_icon(&tangents);
+                let mut group = group(tr!(app, "navbar.style.tangents"), icon, tangents.map(option).into());
+                if let Some(active) = group.children.iter().find(|row| row.checked == Some(true)) {
+                    group.shortcut.clone_from(&active.label);
+                }
+                rows.push(group);
+            }
+            let on = app.ui.use_body_styles;
+            rows.push(Item::sep());
+            rows.push(checked_choice(app, cmd(app, "view.body_styles", tr!(app, "ui.use_body_styles")).with(json!({"enabled": !on})), &json!(on)));
+            rows
+        }
         Target::DragScope => solidcraft_engine::schema::drag_scope::DragScope::ALL
             .into_iter()
             .map(|scope| {
@@ -1169,6 +1226,36 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     {
         v.push(crate::render_workspace::assign::menu(app, name));
     }
+    // A selected body stays a single body here even when Isolate would expand it
+    // to the whole placement. A Browser row outside the selection stands alone.
+    if matches!(target, Target::Viewport | Target::Body { .. } | Target::Component { .. } | Target::Occurrence { .. })
+        && let Some(at) = v.iter().position(|item| matches!(item.id.as_str(), "ui.isolate" | "ui.isolateOccurrence"))
+    {
+        let bodies = match target {
+            Target::Viewport if app.session.all_bodies_selected() => sel_bodies(app),
+            Target::Viewport => selected_viewport_bodies(app),
+            Target::Body { name } if app.session.selection.iter().any(|s| matches!(s, Sel::Body { name: picked } if name == picked)) => {
+                selected_viewport_bodies(app)
+            }
+            Target::Occurrence { path } if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: picked } if path == picked)) => {
+                selected_viewport_bodies(app)
+            }
+            _ => isolation_bodies(app, &v[at]),
+        };
+        if !bodies.is_empty() {
+            let row = cmd(app, "tab.view.preview_selection", "Preview Selection").with(json!({ "bodies": bodies }));
+            // Never a row of the first list: beside Isolate in Inspect, or in a component's own flyout.
+            if has_submenus(app, target) {
+                let enable = v.get(at + 1).is_some_and(|item| item.id == "occurrence.enable");
+                v.insert(at + 1 + usize::from(enable), row);
+            } else if let Some(own) = v.iter_mut().find(|item| matches!(item.id.as_str(), "ui.group.component" | "ui.group.design")) {
+                own.enabled |= row.enabled;
+                own.children.push(row);
+            } else {
+                v.push(Item::submenu("ui.menu.inspect", tr!(app, "ui.inspect"), "measure", vec![row]));
+            }
+        }
+    }
     add_unisolate(app, &mut v);
     // Several items of the folder selected: they can be grouped.
     if let Some(p) = crate::browser::selection_group(app, target) {
@@ -1228,7 +1315,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     });
     // Renders draw bodies as their appearances say.
     if crate::render_workspace::active(app) {
-        v.retain(|item| item.id != "ui.opacity");
+        v.retain(|item| !matches!(item.id.as_str(), "ui.opacity" | "body.visual_style"));
     }
     // Render's Fit frames the whole scene whatever is selected, so its component and
     // occurrence menus do not offer Zoom to Selection.
@@ -2007,6 +2094,9 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let kept = bodies.iter().all(|b| kept.contains(b));
     let items = json!(bodies.iter().map(|b| json!({"type": "body", "name": b})).collect::<Vec<_>>());
     let several = rename_selected(app, bodies);
+    // On a selected browser row, both visual style and opacity apply to the whole selection.
+    let selected = sel_bodies(app);
+    let targets = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
     let mut v = vec![
         act("ui.moveBodies", "Move/Copy", "move").key(&key_of(app, "solid.move")).with(json!({ "bodies": names })).on(!locked),
         cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })),
@@ -2029,6 +2119,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         act("ui.rename", "Rename", "rename").key(if several.is_some() { "" } else { "F2" }).with(json!({ "body": bodies.first() })).on(one),
         Item::sep(),
         act(if all_hidden { "ui.show" } else { "ui.hide" }, "Show/Hide", "eye").key("V").with(json!({ "bodies": names })),
+        body_visual_style_menu(app, &targets),
         act("ui.lock", if locked { "Unlock" } else { "Lock" }, "ground").with(json!({ "bodies": names })),
         cmd(app, "body.edge_lines", if all_edgeless { "Show Edge Lines" } else { "Hide Edge Lines" })
             .with(json!({ "bodies": names, "show": all_edgeless })),
@@ -2037,9 +2128,6 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     if let Some(at) = v.iter().position(|i| i.id == "component.from_bodies") {
         v.splice(at + 1..at + 1, open_body_design_items(app, bodies));
     }
-    // A row of several selected bodies sets them all, as its Appearance does.
-    let selected = sel_bodies(app);
-    let targets = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
     if let [name] = targets.as_slice()
         && !crate::render_workspace::active(app)
         && (browser || app.session.selection.len() == 1)
@@ -5514,7 +5602,7 @@ mod tests {
     }
 
     #[test]
-    fn visual_style_toolbar_start_offers_the_four_styles_not_an_error() {
+    fn visual_style_toolbar_start_offers_the_styles_not_an_error() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let error = |h: &crate::scenario::Harness| h.app.status.as_ref().is_some_and(|(_, _, error)| *error);
@@ -5524,10 +5612,31 @@ mod tests {
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
         let menu = describe(&h.app);
-        let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(labels, ["Shaded with edges", "Shaded", "Wireframe", "Shaded with hidden edges"]);
+        let labels: Vec<_> = menu["items"].as_array().unwrap().iter().take(3).map(|i| i["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Shaded", "Shaded with edges", "Wireframe"]);
         let rows = items(&h.app, &Target::VisualStyle);
-        assert_eq!(rows.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Shaded with edges"]);
+        assert_eq!(
+            rows.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["Shaded with edges", "Use body styles"]
+        );
+        let tangents = &rows.iter().find(|row| row.label == "Tangent edges").unwrap().children;
+        assert_eq!(
+            tangents.iter().map(|i| (i.label.as_str(), &*i.icon)).collect::<Vec<_>>(),
+            [("Visible", "style_visible_tangents"), ("Faint", "style_faint_tangents"), ("Hidden", "style_sharp_edges")]
+        );
+        // The row that opens them shows the chosen one's icon; hidden edges come with visible tangents.
+        for (label, style, icon) in [
+            ("Faint", 5, "style_faint_tangents"),
+            ("Hidden", 4, "style_sharp_edges"),
+            ("Visible", 0, "style_visible_tangents"),
+            ("Show hidden edges", 3, "style_visible_tangents"),
+            ("Show hidden edges", 0, "style_visible_tangents"),
+        ] {
+            h.call("ui.menuPick", json!({"item":label}));
+            assert_eq!(h.app.ui.visual_style, style, "{label}");
+            h.call("ui.start", json!({"command":"view.visual_style"}));
+            assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|row| row.label == "Tangent edges").unwrap().icon, icon, "{label}");
+        }
         h.call("ui.menuPick", json!({"item":"Wireframe"}));
         assert_eq!(h.app.ui.visual_style, 2);
         assert!(h.app.viewport.context_menu.is_none());
@@ -5540,6 +5649,9 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
+        // A wireframe has no edge options: the three modes, then the switch for the bodies' own styles.
+        let labels: Vec<_> = items(&h.app, &Target::VisualStyle).into_iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Shaded", "Shaded with edges", "Wireframe", "", "Use body styles"]);
         assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|i| i.label == "Wireframe").unwrap().checked, Some(true));
         // The drop-down closes on a pick, so the toggle is checked with the opener's rect directly.
         let button = egui::Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(28.0, 28.0));
@@ -6846,6 +6958,62 @@ mod tests {
         h
     }
 
+    /// Preview Selection of a menu, which offers it once, in a submenu and never in the first list.
+    fn preview_row(h: &crate::scenario::Harness, target: &Target) -> Item {
+        let is_preview = |item: &Item| item.id == "tab.view.preview_selection";
+        assert!(!shown(&h.app, target).iter().any(is_preview), "{target:?}");
+        let mut found: Vec<Item> = entries(&h.app, target).into_iter().filter(is_preview).collect();
+        assert_eq!(found.len(), 1, "{target:?}");
+        found.remove(0)
+    }
+
+    #[test]
+    fn selection_preview_in_the_viewport_and_browser_keeps_the_picked_bodies() {
+        let mut h = three_root_boxes();
+        select_bodies(&mut h, &["BoxA", "BoxC"]);
+        for (target, names) in [
+            (Target::Viewport, json!(["BoxA", "BoxC"])),
+            (Target::Body { name: "BoxC".into() }, json!(["BoxA", "BoxC"])),
+            (Target::Body { name: "BoxB".into() }, json!(["BoxB"])),
+        ] {
+            let item = preview_row(&h, &target);
+            assert!(item.enabled);
+            assert_eq!(item.params, Some(json!({"bodies": names})));
+            run_item(&mut h.app, &item, Pos2::ZERO);
+            assert!(h.app.docs.selection_preview.is_some());
+            h.app.run("tab.view.preview_selection", json!({"close":true})).unwrap();
+        }
+    }
+
+    #[test]
+    fn selection_preview_resolves_only_the_chosen_copy_of_a_component() {
+        let (mut h, [first, second, _]) = three_component_assembly();
+        let copy = h.app.run("occurrence.copy", json!({"occurrence": first, "translate": [120,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        let placed = h.app.session.occurrence_bodies(&[copy], true).unwrap();
+        assert_eq!(placed.len(), 2);
+        let target = Target::Occurrence { path: vec![copy] };
+        let row = preview_row(&h, &target);
+        assert_eq!(row.params, Some(json!({"bodies": placed})));
+        let occurrence = |id| Sel::Occurrence { path: vec![id] };
+        h.app.session.selection = vec![occurrence(copy), occurrence(second)];
+        let mut expected = placed;
+        expected.extend(h.app.session.occurrence_bodies(&[second], true).unwrap());
+        expected.sort();
+        for target in [target, Target::Viewport] {
+            let row = preview_row(&h, &target);
+            let reply = h.app.run(&row.id, row.params.unwrap()).unwrap();
+            assert_eq!(reply["bodies"], json!(expected));
+        }
+        let reply = h.app.run("tab.view.preview_selection", json!({})).unwrap();
+        assert_eq!(reply["bodies"], json!(expected));
+        let mut camera = h.app.cam;
+        let scene =
+            solidcraft_engine::view::selection_scene(&h.app.session, &mut camera, &expected, &solidcraft_engine::view::Palette::DEFAULT).unwrap();
+        assert_eq!(scene.meshes.len(), 4);
+        assert!(scene.grid.is_empty());
+        assert!((camera.target.x - 85.0).abs() < 1e-6, "fit spans the selected placements at x=40..130");
+    }
+
     #[test]
     fn viewport_face_isolate_keeps_all_bodies_of_selected_components() {
         let (mut h, [occ_a, occ_b, occ_c]) = three_component_assembly();
@@ -7000,6 +7168,34 @@ mod tests {
         for target in [&body, &design, &timeline, &feature] {
             assert!(menu(&h, target).is_none());
         }
+    }
+
+    #[test]
+    fn body_style_menus_mark_the_common_choice_and_restore_inheritance() {
+        let mut h = three_root_boxes();
+        let browser = Target::Body { name: "BoxA".into() };
+        let rows = |h: &Harness, target: &Target| items(&h.app, target).into_iter().find(|i| i.id == "body.visual_style").unwrap().children;
+        let checked =
+            |h: &Harness, target: &Target| rows(h, target).into_iter().filter(|i| i.checked == Some(true)).map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(checked(&h, &browser), ["Use view style"]);
+        let menu = rows(&h, &browser);
+        assert_eq!(
+            menu.iter().filter(|i| !i.is_sep()).map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            ["Use view style", "Shaded with edges", "Shaded", "Wireframe", "Shaded with hidden edges"]
+        );
+        run_item(&mut h.app, menu.iter().find(|i| i.label == "Shaded").unwrap(), Pos2::ZERO);
+        assert_eq!(checked(&h, &browser), ["Shaded"]);
+        select_bodies(&mut h, &["BoxA", "BoxB"]);
+        assert!(checked(&h, &browser).is_empty());
+        let wire = rows(&h, &browser).into_iter().find(|i| i.label == "Wireframe").unwrap();
+        assert_eq!(wire.params, Some(json!({"bodies":["BoxA","BoxB"],"style":"wireframe"})));
+        run_item(&mut h.app, &wire, Pos2::ZERO);
+        assert_eq!(checked(&h, &Target::Viewport), ["Wireframe"]);
+        assert_eq!(checked(&h, &Target::Body { name: "BoxC".into() }), ["Use view style"]);
+        let inherit = rows(&h, &Target::Viewport).into_iter().find(|i| i.label == "Use view style").unwrap();
+        run_item(&mut h.app, &inherit, Pos2::ZERO);
+        assert!(h.app.session.doc.body_visual_styles.is_empty());
+        assert_eq!(h.app.ui.visual_style, 0);
     }
 
     #[test]

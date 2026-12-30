@@ -3343,7 +3343,7 @@ fn witness(
         let Some(q) = on_face? else {
             continue;
         };
-        let Some(located) = ignored(p1::classify_point_editing_disabled(
+        let Some(located) = ignored(p1::classify_point_unedited(
             opposite_k,
             &query,
             opposite,
@@ -3408,7 +3408,7 @@ fn strip_region(
         return Ok(witness.region);
     }
     let query = BrepQuery::of_brep(opposite);
-    let located = ignored(p1::classify_point_editing_disabled(
+    let located = ignored(p1::classify_point_unedited(
         opposite_k,
         &query,
         opposite,
@@ -3927,7 +3927,7 @@ fn classify_remaining(
                 // says nothing about the side the face lies on, and a ray fired from it
                 // along an edge of that boundary (lying in its coplanar faces) can miss its
                 // start and report the region beyond.
-                let located = ignored(p1::classify_point_editing_disabled(
+                let located = ignored(p1::classify_point_unedited(
                     opposite_k,
                     &query,
                     opposite,

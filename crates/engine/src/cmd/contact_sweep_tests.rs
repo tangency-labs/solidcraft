@@ -2915,6 +2915,266 @@ fn a_welded_pair_far_away_does_not_slow_a_drive() {
     }
 }
 
+/// A slider along x past `posts` grounded posts beside its way, with a part inside it standing on it, and a
+/// last post in its way; one post is a part of a holder that is turned and moved. All are one contact set, and
+/// the slider's joint is "Joint".
+fn a_slider_past_a_row_of_posts(posts: usize) -> Session {
+    let mut s = Session::default();
+    let end = 15.0 + 12.0 * posts as f64;
+    let mut set = Vec::new();
+    // Turned a quarter turn about z and moved, the holder has its post beside the others.
+    let inside = block([12.0, -5.0, 0.0], [16.0, -1.0, 10.0], "new");
+    part(&mut s, "Holder", &[("component.create", json!({"name": "Held post"})), inside]);
+    let holder = occurrence(&s, "Holder");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": holder, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": holder, "axis": [0, 0, 1], "angle": "90 deg", "translate": [4, 0, 0]}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": holder, "grounded": true}));
+    set.push(json!(holder));
+    for i in 0..=posts {
+        let (name, x) = (format!("Post{i}"), 15.0 + 12.0 * i as f64);
+        let y = if i == posts { 5.0 } else { [10.2, 11.0, 12.0][i % 3] };
+        part(&mut s, &name, &[block([x, y, 0.0], [x + 4.0, y + 4.0, 10.0], "new")]);
+        let id = occurrence(&s, &name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
+        set.push(json!(id));
+    }
+    let tip = block([2.0, 2.0, 10.0], [8.0, 8.0, 14.0], "new");
+    part(&mut s, "Slider", &[block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], "new"), ("component.create", json!({"name": "Tip"})), tip]);
+    set.push(json!(occurrence(&s, "Slider")));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slider", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": set}));
+    let r = run(&mut s, "joint.drive", json!({"joint": "Joint", "value": end}));
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 0}));
+    s
+}
+
+/// In `s`, a slider "Runner" 10 long on "Joint" along x from 0, `posts` grounded posts 12 apart beside its way,
+/// and a grounded "Gate" across it from the parameter `gate`, all in the contact set "Way".
+fn a_runner_to_a_gate(s: &mut Session, posts: usize, gate: f64) {
+    run(s, "parameters.add", json!({"name": "gate", "expression": format!("{gate} mm")}));
+    let mut names = Vec::new();
+    for i in 0..posts {
+        let (name, x) = (format!("Post{i}"), 15.0 + 12.0 * i as f64);
+        part(s, &name, &[block([x, [10.2, 11.0, 12.0][i % 3], 0.0], [x + 4.0, 16.0, 10.0], "new")]);
+        names.push(name);
+    }
+    let gate = json!({"length": 4, "width": 10, "height": 10, "corner": ["gate", 0, 0], "operation": "new", "name": "Gate box"});
+    part(s, "Gate", &[("solid.box", gate)]);
+    names.push("Gate".into());
+    for name in &names {
+        let id = occurrence(s, name);
+        run(s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
+    }
+    part(s, "Runner", &[block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], "new")]);
+    names.push("Runner".into());
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Runner", "at": at, "name": "Joint"}));
+    run(s, "contact.create", json!({"occurrences": names, "name": "Way"}));
+    run(s, "contact.enable_sets", json!({"enabled": true}));
+}
+
+/// Two sessions, one with `apart` done to it before each drive: a runner driven to a gate and back after each way
+/// the design can change between two drives: a parameter, a feature, a body more, the set's members, the set off
+/// and on, a part suppressed and back, the joint's limits, a part moved by hand, a part named otherwise, undo and
+/// redo, the design opened again, and another design in its place. Each time the positions checked and placed,
+/// the pairs measured, the replies and the designs are the same to the last bit, and the runner stops where the
+/// changed design has it stop.
+fn same_drives_through_changes(apart: impl Fn(&mut Session)) {
+    use super::counts;
+    let posts = 12;
+    let saved = std::cell::RefCell::new(String::new());
+    let make = || {
+        let mut s = Session::default();
+        a_runner_to_a_gate(&mut s, posts, 160.0);
+        s
+    };
+    type Change<'a> = Box<dyn Fn(&mut Session) + 'a>;
+    fn does(command: &'static str, p: Value) -> Change<'static> {
+        Box::new(move |s| drop(run(s, command, p.clone())))
+    }
+    let all: Vec<String> = (0..posts).map(|i| format!("Post{i}")).chain(["Gate".into(), "Runner".into()]).collect();
+    let without: Vec<&String> = all.iter().filter(|name| *name != "Gate").collect();
+    let moved_by_hand = |s: &mut Session| {
+        let post = occurrence(s, "Post4");
+        run(s, "occurrence.ground", json!({"occurrence": post, "grounded": false}));
+        run(s, "occurrence.move", json!({"occurrence": post, "translate": [0, -6, 0]}));
+        run(s, "occurrence.ground", json!({"occurrence": post, "grounded": true}));
+    };
+    let body_more = |s: &mut Session| {
+        run(s, "component.activate", json!({"component": "Post6"}));
+        run(
+            s,
+            "solid.box",
+            json!({"length": 4, "width": 20, "height": 4, "corner": [87, 0, 0], "operation": "new", "body_name": "Bar", "name": "Bar"}),
+        );
+        run(s, "component.activate", json!({"component": 0}));
+    };
+    let far = 400.0;
+    // Where the runner stops after each change.
+    let changes: Vec<(&str, Change, f64)> = vec![
+        ("nothing", Box::new(|_| {}), 150.0),
+        ("saved", Box::new(|s| *saved.borrow_mut() = s.doc.to_json()), 150.0),
+        ("a parameter", does("parameters.change", json!({"name": "gate", "expression": "140 mm"})), 130.0),
+        ("a feature", does("timeline.edit", json!({"feature": "Gate box", "set": {"width": 12}})), 130.0),
+        ("a body more", Box::new(body_more), 77.0),
+        ("a body less", does("timeline.suppress", json!({"feature": "Bar", "suppressed": true})), 130.0),
+        ("the body back", does("timeline.suppress", json!({"feature": "Bar", "suppressed": false})), 77.0),
+        ("the body gone", does("timeline.delete", json!({"feature": "Bar"})), 130.0),
+        ("a member less", does("contact.edit", json!({"set": "Way", "occurrences": without})), far),
+        ("the member back", does("contact.edit", json!({"set": "Way", "occurrences": all})), 130.0),
+        ("the set off", does("contact.edit", json!({"set": "Way", "suppressed": true})), far),
+        ("the set on", does("contact.edit", json!({"set": "Way", "suppressed": false})), 130.0),
+        ("sets off", does("contact.enable_sets", json!({"enabled": false})), far),
+        ("sets on", does("contact.enable_sets", json!({"enabled": true})), 130.0),
+        ("a limit", does("joint.limits", json!({"joint": "Joint", "min": 0, "max": 60})), 60.0),
+        ("a limit further on", does("joint.limits", json!({"joint": "Joint", "min": 0, "max": 500})), 130.0),
+        ("a part moved by hand", Box::new(moved_by_hand), 53.0),
+        (
+            "a part named otherwise",
+            Box::new(|s| {
+                let id = occurrence(s, "Post4");
+                s.doc_mut().occurrences.iter_mut().find(|o| o.id == id).unwrap().name = "Stub".into();
+            }),
+            53.0,
+        ),
+    ];
+    let state = |s: &Session| {
+        let placed: Vec<_> = s.doc.occurrences.iter().map(|o| (o.id, o.transform.map(|row| row.map(f64::to_bits)))).collect();
+        (s.doc.to_json(), placed, rail(s, "Joint").to_bits(), s.revision, s.undo.len())
+    };
+    fn rail(s: &Session, joint: &str) -> f64 {
+        s.doc.assembly.joints.iter().find(|j| j.name == joint).unwrap().values[0]
+    }
+    let count = || (counts::take_checked(), counts::take_middles(), counts::take_narrowed(), counts::take_stretches(), counts::take_rests());
+    let (mut shared, mut own) = (make(), make());
+    // Both from the same start, driven on from where each ended and back: where the first drive ends.
+    let mut drives = |what: &str, change: &dyn Fn(&mut Session)| {
+        let mut ends = Vec::new();
+        let mut go = |s: &mut Session, own: bool| {
+            change(s);
+            count();
+            let mut out = Vec::new();
+            for to in [20.0, far, far, 30.0, 0.0] {
+                if own {
+                    apart(s);
+                }
+                out.push(s.execute("joint.drive", &json!({"joint": "Joint", "value": to})).map(|r| r.to_string()).map_err(|e| e.to_string()));
+                if to == far {
+                    ends.push(rail(s, "Joint"));
+                }
+            }
+            (out, count(), state(s))
+        };
+        assert_eq!(go(&mut shared, false), go(&mut own, true), "{what}");
+        ends[0]
+    };
+    for (what, change, stop) in &changes {
+        let end = drives(what, change);
+        assert!((end - stop).abs() < 1e-3, "{what}: {end}");
+    }
+    // Back through the drives and the changes among them, and on again.
+    for (what, command, times) in [("undone", "edit.undo", 30), ("undone further", "edit.undo", 25), ("undone, then done again", "edit.undo", 9)] {
+        let end = drives(what, &|s| {
+            for _ in 0..times {
+                run(s, command, json!({}));
+            }
+            if what.ends_with("again") {
+                (0..6).for_each(|_| drop(run(s, "edit.redo", json!({}))));
+            }
+        });
+        assert!(end > 50.0, "{what}: {end}");
+    }
+    let end = drives("opened again", &|s| *s.doc_mut() = solidcraft_doc::Document::from_json(&saved.borrow()).unwrap());
+    assert!((end - 150.0).abs() < 1e-3, "{end}");
+    let end = drives("another design", &|s| {
+        run(s, "file.new", json!({"name": "Next"}));
+        a_runner_to_a_gate(s, posts, 100.0);
+    });
+    assert!((end - 90.0).abs() < 1e-3, "{end}");
+}
+
+/// Drives of a design that shares its features with the ones it was copied from go as those of a design that has
+/// its own, copied and compared feature by feature.
+#[test]
+fn drives_of_designs_that_share_their_features_are_as_without() {
+    same_drives_through_changes(|s| {
+        let apart = s.doc.features.to_vec();
+        s.doc_mut().features = apart.into();
+    });
+}
+
+/// The steps of a drag hold one list of features between them, the design's as before the first: none copies
+/// it, nor does undoing one. A feature edited or suppressed, and a feature more, make a list of their own, and
+/// what is undone has the one it had.
+#[test]
+fn the_steps_of_a_drag_share_the_features_of_the_design() {
+    let mut s = a_slider_past_a_row_of_posts(4);
+    let first = s.doc.features.clone();
+    let from = s.undo.len();
+    for value in [12, 30, 5, 41] {
+        drive(&mut s, json!(value));
+        run(&mut s, "joint.reach", json!({"occurrence": "Slider", "point": [value, 0, 0], "quiet": true}));
+        assert!(s.doc.features.shared_with(&first), "{value}");
+    }
+    assert!(s.undo.len() > from);
+    assert!(s.undo[from..].iter().all(|step| step.doc.features.shared_with(&first)));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.features.shared_with(&first));
+    let id = s.doc.features[0].id;
+    for (command, params) in [
+        ("timeline.suppress", json!({"feature": id, "suppressed": true})),
+        ("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 90, 0], "operation": "new"})),
+        ("timeline.delete", json!({"feature": id})),
+    ] {
+        run(&mut s, command, params);
+        assert!(!s.doc.features.shared_with(&first), "{command}");
+        assert!(s.doc.features != first, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.features == first, "{command}");
+    }
+}
+
+/// Drives of a design that shares its components with the ones it was copied from go as those of a design that has
+/// its own, copied and compared one by one.
+#[test]
+fn drives_of_designs_that_share_their_components_are_as_without() {
+    same_drives_through_changes(|s| {
+        let apart = s.doc.components.to_vec();
+        s.doc_mut().components = apart.into();
+    });
+}
+
+/// The steps of a drag hold one list of components between them, the design's as before the first: none copies
+/// it, nor does undoing one. A component renamed, and one more, make a list of their own, and what is undone has
+/// the one it had.
+#[test]
+fn the_steps_of_a_drag_share_the_components_of_the_design() {
+    let mut s = a_slider_past_a_row_of_posts(4);
+    let first = s.doc.components.clone();
+    let from = s.undo.len();
+    for value in [12, 30, 5, 41] {
+        drive(&mut s, json!(value));
+        run(&mut s, "joint.reach", json!({"occurrence": "Slider", "point": [value, 0, 0], "quiet": true}));
+        assert!(s.doc.components.shared_with(&first), "{value}");
+    }
+    assert!(s.undo.len() > from);
+    assert!(s.undo[from..].iter().all(|step| step.doc.components.shared_with(&first)));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.components.shared_with(&first));
+    let id = first[0].id;
+    for (command, params) in [("component.rename", json!({"component": id, "name": "Other"})), ("component.create", json!({"name": "One more"}))] {
+        run(&mut s, command, params);
+        assert!(!s.doc.components.shared_with(&first), "{command}");
+        assert!(s.doc.components != first, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.components == first, "{command}");
+    }
+}
+
 /// A chain of `links` flat bars hinged end to end about z on a grounded base, zigzag along x, every other
 /// one on a level above the rest, and a grounded wall across x at `wall`: the links and the wall are a
 /// contact set. The first hinge is "Joint".
@@ -2961,7 +3221,7 @@ fn end_of_chain(links: usize, by: [f64; 2]) -> (&'static str, Value) {
 /// last post in its way; one post is a part of a holder that is turned and moved. With `copies`, a post has
 /// a component-pattern copy and the slider a mirror image that follows it. All are one contact set, and the
 /// slider's joint is "Joint".
-fn a_slider_past_a_row_of_posts(posts: usize, copies: bool) -> Session {
+fn a_slider_past_posts_and_copies(posts: usize, copies: bool) -> Session {
     let mut s = Session::default();
     let end = 15.0 + 12.0 * posts as f64;
     let mut set = Vec::new();
@@ -3022,8 +3282,8 @@ fn same_drives_on_and_off(switch: impl Fn(bool)) {
     let mut first_pulled = slides.clone();
     first_pulled.insert(0, pull(30.0));
     let cases: Vec<(&str, Box<dyn Fn() -> Session>, Drives)> = vec![
-        ("a slider past posts", Box::new(|| a_slider_past_a_row_of_posts(5, false)), first_pulled),
-        ("a slider past posts, with copies", Box::new(|| a_slider_past_a_row_of_posts(5, true)), slides),
+        ("a slider past posts", Box::new(|| a_slider_past_posts_and_copies(5, false)), first_pulled),
+        ("a slider past posts, with copies", Box::new(|| a_slider_past_posts_and_copies(5, true)), slides),
         ("a chain", Box::new(move || a_chain(6, wall)), chained),
         ("a linkage", Box::new(|| parallelogram_toward_a_wall(60.0)), swings),
     ];
@@ -3080,7 +3340,7 @@ fn same_drives_within_budgets_on_and_off(switch: impl Fn(bool)) {
     let cases: Vec<Case> = vec![
         (
             "a slider past posts",
-            Box::new(|| a_slider_past_a_row_of_posts(8, false)),
+            Box::new(|| a_slider_past_posts_and_copies(8, false)),
             vec![
                 slide(1.0),
                 slide(30.0),
@@ -3181,38 +3441,13 @@ fn a_ball_before_a_wall() -> Session {
     s
 }
 
-/// In `s`, a slider "Runner" 10 long on "Joint" along x from 0, `posts` grounded posts 12 apart beside its way,
-/// and a grounded "Gate" across it from the parameter `gate`, all in the contact set "Way".
-fn a_runner_to_a_gate(s: &mut Session, posts: usize, gate: f64) {
-    run(s, "parameters.add", json!({"name": "gate", "expression": format!("{gate} mm")}));
-    let mut names = Vec::new();
-    for i in 0..posts {
-        let (name, x) = (format!("Post{i}"), 15.0 + 12.0 * i as f64);
-        part(s, &name, &[block([x, [10.2, 11.0, 12.0][i % 3], 0.0], [x + 4.0, 16.0, 10.0], "new")]);
-        names.push(name);
-    }
-    let gate = json!({"length": 4, "width": 10, "height": 10, "corner": ["gate", 0, 0], "operation": "new", "name": "Gate box"});
-    part(s, "Gate", &[("solid.box", gate)]);
-    names.push("Gate".into());
-    for name in &names {
-        let id = occurrence(s, name);
-        run(s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
-    }
-    part(s, "Runner", &[block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], "new")]);
-    names.push("Runner".into());
-    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
-    run(s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Runner", "at": at, "name": "Joint"}));
-    run(s, "contact.create", json!({"occurrences": names, "name": "Way"}));
-    run(s, "contact.enable_sets", json!({"enabled": true}));
-}
-
 /// With `switch` on and off, a runner driven to a gate and back after each way the design can change between
 /// two drives: a parameter, a feature, a body more, the set's members, the set off and on, a part suppressed
 /// and back, the joint's limits, a part moved by hand, a part named otherwise, undo and redo, the design
 /// opened again, and another design in its place. Each time the positions placed, what the drives used of their
 /// budgets, the replies and the designs are the same to the last bit, and the runner stops where the changed
 /// design has it stop.
-fn same_drives_through_changes(switch: impl Fn(bool)) {
+fn same_drives_through_changes_with(switch: impl Fn(bool)) {
     use super::counts;
     let posts = 12;
     let saved = std::cell::RefCell::new(String::new());
@@ -3446,7 +3681,7 @@ fn outlines_read_along_a_direction_when_a_pair_needs_it_leave_drives_as_they_wer
         ("blocks", Box::new(a_drilled_block_before_a_stepped_one), joint(&["3 mm", "30 mm", "1 mm"])),
         ("a bossed plate", Box::new(a_block_before_a_plate_with_a_boss), joint(&["3 mm", "30 mm", "1 mm"])),
         ("a bar that turns", Box::new(a_bar_in_a_channel), turned),
-        ("posts", Box::new(|| a_slider_past_a_row_of_posts(5, true)), joint(&["12 mm", "40 mm", "200 mm", "3 mm"])),
+        ("posts", Box::new(|| a_slider_past_posts_and_copies(5, true)), joint(&["12 mm", "40 mm", "200 mm", "3 mm"])),
         ("a chain", Box::new(move || a_chain(6, wall)), chained),
         ("a linkage", Box::new(|| parallelogram_toward_a_wall(60.0)), joint(&["40 deg", "0 deg", "-30 deg", "40 deg"])),
     ];
@@ -3506,7 +3741,7 @@ fn drives_that_read_a_direction_when_a_pair_needs_it_are_as_without() {
     let switch = |on: bool| super::counts::read_every_direction(!on);
     same_drives_on_and_off(switch);
     same_drives_within_budgets_on_and_off(switch);
-    same_drives_through_changes(switch);
+    same_drives_through_changes_with(switch);
     switch(true);
 }
 

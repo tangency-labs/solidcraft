@@ -2074,7 +2074,7 @@ fn rib_tool_normal(
     let half = t / 2.0;
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
-    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
+    let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], ..Default::default() };
     if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half, adjusted.as_deref()) {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.
@@ -4929,15 +4929,51 @@ fn extrusion_tool_span(body: &Body, source: &Plane) -> Option<(f64, f64, f64, Op
 /// What an untapered extrude cut (or intersect) machines into a sheet.
 struct ExtrudeCut {
     plane: Plane,
+    /// The profile as extruded: moved, where the extrude has a Profile Offset.
     regions: Vec<Region2>,
+    /// The sides of a moved profile, each with a side it was drawn as (see
+    /// [`solidcraft_sketch::OffsetRegions`]).
+    moved: Option<Vec<(Seg2, Seg2)>>,
     /// The outlines of the sketch's text: the sheet remembers where its letters went.
     text: Vec<Seg2>,
     operation: Operation,
 }
 
+impl ExtrudeCut {
+    /// The sides of the profile, each where the cut has it and as it was drawn: the same, but for
+    /// a moved profile.
+    fn sides(&self) -> impl Iterator<Item = (Seg2, Seg2)> + '_ {
+        let as_drawn = self.regions.iter().filter(|_| self.moved.is_none()).flat_map(|r| r.loops()).flat_map(|l| &l.segs).map(|s| (*s, *s));
+        as_drawn.chain(self.moved.iter().flatten().copied())
+    }
+
+    /// The regions of the cut that are letters of the sketch's text, with their counters: those
+    /// whose outline was drawn as text, wherever a Profile Offset moved it.
+    fn letters(&self) -> Option<(Plane, Vec<Region2>)> {
+        if self.operation != Operation::Cut || self.text.is_empty() || self.text.len() > MAX_TEXT_CURVES {
+            return None;
+        }
+        let letters = match &self.moved {
+            None => sheet::letters_among(&self.regions, &self.text, MAX_LABELS),
+            Some(moved) => {
+                let drawn = |r: &Region2| Loop2 { segs: r.outer.segs.iter().flat_map(|s| crate::lineage::drawn_pieces(moved, s)).collect() };
+                let outlines: Vec<Loop2> = self.regions.iter().map(drawn).collect();
+                sheet::loops_of_text(&outlines, &self.text).take(MAX_LABELS).filter_map(|i| self.regions.get(i).cloned()).collect()
+            }
+        };
+        (!letters.is_empty()).then_some((self.plane, letters))
+    }
+}
+
 /// The sketch plane, regions and text of `f`'s extrude; None for any other feature, a tapered
-/// extrude or a missing sketch.
-fn extrude_cut(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<ExtrudeCut>> {
+/// extrude or a missing sketch. `moved` gives the profile its Profile Offset made of the drawn
+/// regions it is handed.
+fn extrude_cut(
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    moved: impl FnOnce(&crate::Extent, &[Region2]) -> Result<Option<solidcraft_sketch::OffsetRegions>>,
+) -> Result<Option<ExtrudeCut>> {
     let FeatureKind::Extrude { sketch, profiles, operation, extent, thin, .. } = &f.kind else { return Ok(None) };
     // A thin extrude's wall follows open curves, which have no closed profile to read here: the generic path takes it.
     if thin.is_some() {
@@ -4949,7 +4985,11 @@ fn extrude_cut(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> 
         return Ok(None);
     }
     let Some(ss) = st.sketch(sketch.0) else { return Ok(None) };
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+    let drawn = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+    let (regions, moved) = match moved(extent, &drawn)? {
+        Some(moved) => (moved.regions, Some(moved.drawn)),
+        None => (drawn, None),
+    };
     let text: Vec<Seg2> = ss
         .sketch
         .links
@@ -4958,16 +4998,20 @@ fn extrude_cut(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> 
         .flat_map(|l| ss.sketch.link_curves(&l.id))
         .flat_map(|ci| ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
         .collect();
-    Ok(Some(ExtrudeCut { plane: ss.plane, regions, text, operation: *operation }))
+    Ok(Some(ExtrudeCut { plane: ss.plane, regions, moved, text, operation: *operation }))
 }
 
-/// The sketch of `f`, an extrude cut, with its plane and the regions it cuts along (see
+/// The sketch of `f`, an extrude cut, with its plane and the sides it cuts along (see
 /// [`extrude_cut`]): what names the walls a cut across a bend leaves (see
 /// `sheet_surface_cuts::CutSketch`). None for any other feature.
 pub(super) fn cut_sketch(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Option<crate::sheet_surface_cuts::CutSketch> {
-    let FeatureKind::Extrude { sketch, .. } = &f.kind else { return None };
-    let cut = extrude_cut(vals, st, f).ok().flatten().filter(|c| c.operation == Operation::Cut)?;
-    Some(crate::sheet_surface_cuts::CutSketch { feature: f.id, sketch: st.sketch(sketch.0)?.clone(), plane: cut.plane, regions: cut.regions })
+    // Asked first: the profile of any other extrude would be worked out for nothing.
+    let FeatureKind::Extrude { sketch, operation: Operation::Cut, .. } = &f.kind else { return None };
+    let cut = extrude_cut(vals, st, f, |extent, drawn| offset_profile(vals, extent, drawn, false, &mut None))
+        .ok()
+        .flatten()
+        .filter(|c| c.operation == Operation::Cut)?;
+    Some(crate::sheet_surface_cuts::CutSketch { feature: f.id, sketch: st.sketch(sketch.0)?.clone(), plane: cut.plane, sides: cut.sides().collect() })
 }
 
 /// Whether body `b` takes part in feature `f`, as `apply_traced_with` picks the bodies a boolean
@@ -4998,7 +5042,15 @@ pub(super) fn surface_prism_cut(
     targets: &[String],
     constructor: Option<&ExtrudeConstructor>,
 ) -> Result<Vec<String>> {
-    let Some(cut) = extrude_cut(vals, st, f)? else { return Ok(Vec::new()) };
+    // Without its constructor the extrusion's own profile is not at hand: one that is moved is left
+    // to the body's cut. An offset of zero, or of less than sides are told apart by, moves nothing.
+    if constructor.is_none()
+        && let FeatureKind::Extrude { extent, .. } = &f.kind
+        && extent.profile_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.is_some_and(solidcraft_sketch::moves_profile)
+    {
+        return Ok(Vec::new());
+    }
+    let Some(cut) = extrude_cut(vals, st, f, |_, _| Ok(constructor.and_then(|c| c.moved.clone())))? else { return Ok(Vec::new()) };
     if cut.operation != Operation::Cut || tools.is_empty() || tools.len() > 10_000 {
         return Ok(Vec::new());
     }
@@ -5171,14 +5223,14 @@ pub(super) fn surface_prism_cut(
                         let w = inv.point(cut.plane.to_world(q));
                         Vec2::new(w.x, w.y)
                     };
-                    out.name_hole(&holder, &hole, f.id, ss, &cut.regions, &chart);
+                    out.name_hole_sides(&holder, &hole, f.id, ss, cut.sides(), &chart);
                 }
             }
         }
         crate::sheet_surface_cuts::keep_overhangs(sk, &mut out).map_err(|e| DocError::Invalid(e.to_string()))?;
         plans.push((i, out));
     }
-    let letters = cut_letters(vals, st, f);
+    let letters = cut.letters();
     let mut handled = Vec::with_capacity(plans.len());
     for (i, mut sk) in plans {
         if let Some(flat) = letters.as_ref().and_then(|(plane, regions)| sk.flat_of(plane, regions)) {
@@ -5456,7 +5508,10 @@ pub(super) fn surface_sheet_join(
     if c.plane != ss.plane {
         return Ok(Vec::new());
     }
-    let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
+    let regions = match &c.moved {
+        Some(moved) => moved.regions.clone(),
+        None => solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?),
+    };
     let plane = ss.plane;
     let n = plane.normal();
     let (lo, hi) = (c.interval.0.min(c.interval.1), c.interval.0.max(c.interval.1));
@@ -5558,13 +5613,12 @@ pub(super) fn surface_sheet_join(
 
 /// The letters `f` cut, where it is an extrude cut from a sketch with text: the sketch's plane
 /// and the regions of the cut that are letters, with their counters.
+///
+/// Without the extrusion's constructor: a Profile Offset is worked out again, for a cut of text only.
 pub(super) fn cut_letters(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Option<(Plane, Vec<Region2>)> {
-    let cut = extrude_cut(vals, st, f).ok().flatten()?;
-    if cut.operation != Operation::Cut || cut.text.is_empty() || cut.text.len() > MAX_TEXT_CURVES {
-        return None;
-    }
-    let letters = sheet::letters_among(&cut.regions, &cut.text, MAX_LABELS);
-    (!letters.is_empty()).then_some((cut.plane, letters))
+    let FeatureKind::Extrude { operation: Operation::Cut, sketch, .. } = &f.kind else { return None };
+    st.sketch(sketch.0)?.sketch.links.iter().find(|l| matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }))?;
+    extrude_cut(vals, st, f, |extent, drawn| offset_profile(vals, extent, drawn, false, &mut None)).ok().flatten()?.letters()
 }
 
 /// [`exact_box`] of a hole's drill, the cylinder from `base` along `axis`; None (never apart) for
@@ -5681,7 +5735,10 @@ pub(super) fn surface_corner_graze_refused(f: &Feature, st: &ModelState, targets
     if c.plane != ss.plane {
         return Ok(());
     }
-    let regions = select_profiles(ss, profiles)?;
+    let regions = match &c.moved {
+        Some(moved) => moved.regions.clone(),
+        None => select_profiles(ss, profiles)?,
+    };
     let plane = ss.plane;
     let n = plane.normal();
     let (lo, hi) = (c.interval.0.min(c.interval.1), c.interval.0.max(c.interval.1));

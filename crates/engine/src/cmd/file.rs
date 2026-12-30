@@ -1751,7 +1751,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             if design {
                 message.to_string()
-            } else if let Some(why) = solidcraft_io::step_package::unread_kind(path) {
+            } else if let Some(why) = solidcraft_io::step_package::unread_kind(path).or_else(|| tiff_advice(path)) {
                 format!("{path}: {why}")
             } else {
                 match std::path::Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
@@ -1879,6 +1879,45 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// waiting for SMLib's check of the imported parts while the check itself keeps running.
 const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
 
+#[cfg(test)]
+thread_local! {
+    static IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: override the import-check wait deadline on the current thread for the duration of `f`.
+#[cfg(test)]
+#[cfg_attr(not(feature = "solidcore"), allow(dead_code))]
+pub(super) fn with_import_check_wait_timeout_for_tests<R>(timeout: std::time::Duration, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<std::time::Duration>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE.with(|slot| slot.replace(Some(timeout)));
+    let _reset = Reset(previous);
+    f()
+}
+
+fn import_check_wait_timeout(limit: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    #[cfg(test)]
+    if let Some(timeout) = IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE.with(std::cell::Cell::get) {
+        return Some(timeout);
+    }
+    limit
+}
+
+pub(super) fn import_check_timeout_warning(timeout: std::time::Duration) -> String {
+    let wait = if timeout.as_secs() >= 1 && timeout.subsec_nanos() == 0 {
+        format!("{} s", timeout.as_secs())
+    } else if timeout.as_secs() >= 1 {
+        format!("{:.1} s", timeout.as_secs_f64())
+    } else {
+        format!("{} ms", timeout.as_millis())
+    };
+    format!("SMLib's check of the imported parts did not finish within {wait}; returning the import while the check continues in the background")
+}
+
 /// Wait for SMLib's check of the parts the import that answered `out` read into `s`, which runs on
 /// after the read (#17697), take the parts it healed, and add each part it finds needs repair to
 /// the reply's warnings. Without this, such a part came in with only the reader's notes said: the
@@ -1887,33 +1926,52 @@ const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of th
 ///
 /// The wait polls the caller's stop (`stop`, this thread's kernel stop token and
 /// evaluation progress watch): on a stop it returns the import without the check's warnings, with
-/// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
+/// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running. It is unlimited by default;
+/// a caller with a deadline ([`Session::import_check_wait_limit`], set by the window's file loader)
+/// bounds it (#35921), all of the waits of one import together.
 ///
 /// Taking healed parts evaluates the import again. Where the recent reads have let go of its read
 /// by then, that reads the file again and starts another check, which is waited for as well
 /// (#41498). It heals the parts as the first did, so nothing is evaluated a third time.
 fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value) {
+    let deadline = import_check_wait_timeout(s.import_check_wait_limit()).map(|limit| (web_time::Instant::now(), limit));
     // An assembly whose parts are files of their own (STEP XML) has an Import feature for each.
     let added = out["features_added"].as_array().into_iter().flatten().filter_map(Value::as_u64);
     let features: std::collections::BTreeSet<u64> = out["feature"].as_u64().into_iter().chain(added).collect();
     for feature in features {
-        add_feature_check_warnings(s, feature, stop, out);
+        add_feature_check_warnings(s, feature, stop, deadline, out);
     }
 }
 
-/// [`add_import_check_warnings`] of one Import feature.
-fn add_feature_check_warnings(s: &mut Session, feature: u64, stop: &solidcraft_kernel::Stop, out: &mut Value) {
+/// [`add_import_check_warnings`] of one Import feature. `deadline`: when the import's waits began, and how long they may take.
+fn add_feature_check_warnings(
+    s: &mut Session,
+    feature: u64,
+    stop: &solidcraft_kernel::Stop,
+    deadline: Option<(web_time::Instant, std::time::Duration)>,
+    out: &mut Value,
+) {
     let report = loop {
         let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
-        match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
+        let mut late = None;
+        let wait = report.checks.wait_until(|| {
+            if stop.is_stopped() || solidcraft_doc::progress::cancelled() {
+                return true;
+            }
+            late = deadline.filter(|(started, limit)| started.elapsed() >= *limit).map(|(_, limit)| limit);
+            late.is_some()
+        });
+        match wait {
             solidcraft_kernel::ImportCheckWait::Finished(_) => {}
             // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
             solidcraft_kernel::ImportCheckWait::Cancelled => return,
             solidcraft_kernel::ImportCheckWait::Stopped => {
+                let stopped = stop.is_stopped() || solidcraft_doc::progress::cancelled() || solidcraft_kernel::watch::cancelled();
+                let note = late.filter(|_| !stopped).map_or_else(|| IMPORT_CHECK_WAIT_STOPPED.to_string(), import_check_timeout_warning);
                 if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
-                    && !warnings.iter().any(|w| w == IMPORT_CHECK_WAIT_STOPPED)
+                    && !warnings.iter().any(|w| *w == note)
                 {
-                    warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+                    warnings.push(Value::from(note));
                 }
                 return;
             }
@@ -3336,6 +3394,17 @@ fn material_library_advice(path: &str) -> Option<EngineError> {
     Some(EngineError::Other(format!("{path}: this is a material library, which holds only the materials of an OBJ model. {open}")))
 }
 
+/// For a TIFF, the usual file of an elevation map (GeoTIFF): that SolidCraft doesn't read it, and
+/// that a mesh of the terrain, made in another program, can be inserted instead (#36432). `None`
+/// for any other extension.
+fn tiff_advice(path: &str) -> Option<&'static str> {
+    let extension = std::path::Path::new(path).extension()?.to_str()?;
+    ["tif", "tiff"].iter().any(|tiff| extension.eq_ignore_ascii_case(tiff)).then_some(
+        "SolidCraft can't open TIFF files, and so no elevation map (GeoTIFF) either. For a terrain, make a mesh of it in another program \
+         and bring that in with Insert Mesh (STL, OBJ, PLY, 3MF or GLB), or install an importer plugin that reads this format (Preferences › Plugins)",
+    )
+}
+
 /// Whether `path`, one the caller may read, names nothing at all: not a file that is there and
 /// cannot be reached.
 fn nothing_at(path: &str) -> bool {
@@ -3377,6 +3446,12 @@ fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError 
         return EngineError::Other(format!(
             "{path}: this is a SolidCraft drawing template, not a design. Make a drawing from it (Create Drawing › Browse templates, or drawing.create with `template`), or use Apply Drawing Template on an open drawing"
         ));
+    }
+    if let Some(why) = tiff_advice(path) {
+        return EngineError::Other(match solidcraft_io::vfs::check(path) {
+            Ok(()) => format!("{path}: {why}"),
+            Err(refusal) => refusal.to_string(),
+        });
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
@@ -6514,13 +6589,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("options").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`options` applies to formats an exporter plugin writes"));
     }
-    let format = match Format::from_name(named.unwrap_or(path)) {
-        // A trailing separator names a folder: `Path::extension` skips it and reads `my.dir/` as `dir`.
-        Err(_) if named.is_none() && (path.ends_with(['/', '\\']) || std::path::Path::new(path).extension().is_none_or(|e| e.is_empty())) => {
-            return Err(bad(cmd, no_extension(path)));
-        }
-        format => format?,
-    };
+    let format = native_format(named, path, cmd)?;
     if format == Format::STEP {
         refuse_step_xml_path(path, cmd)?;
     }
@@ -6663,6 +6732,30 @@ fn no_extension(path: &str) -> String {
     format!(
         "`{path}` has no file extension, so the format is not known: give a file name ending .stl, .obj, .step, .igs, .3mf, .glb, .usd or .3dm, or name the format with `format`"
     )
+}
+
+/// Whether `file.export` knows what to write at `path` when no `format` is named: by its own
+/// writers, or an installed exporter plugin that claims the extension. Writes nothing, so a
+/// caller can ask before it does the work the export would follow.
+///
+/// # Errors
+/// What `file.export` would say of that path.
+pub fn check_export_path(s: &Session, path: &str) -> Result<()> {
+    if Format::from_name(path).is_err() && crate::plugin::exporter_for(s, path, None)?.is_some() {
+        return Ok(());
+    }
+    native_format(None, path, "file.export").map(|_| ())
+}
+
+/// The format of SolidCraft's own writers that `named`, or else `path`'s extension, asks for.
+fn native_format(named: Option<&str>, path: &str, cmd: &str) -> Result<Format> {
+    match Format::from_name(named.unwrap_or(path)) {
+        // A trailing separator names a folder: `Path::extension` skips it and reads `my.dir/` as `dir`.
+        Err(_) if named.is_none() && (path.ends_with(['/', '\\']) || std::path::Path::new(path).extension().is_none_or(|e| e.is_empty())) => {
+            Err(bad(cmd, no_extension(path)))
+        }
+        format => Ok(format?),
+    }
 }
 
 /// `hierarchy` (GLB only, not read for the other formats): true, the default, writes each

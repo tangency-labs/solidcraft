@@ -3047,6 +3047,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if coil_record_stale && let FeatureKind::Coil { sizing, .. } = &mut nf.kind {
         *sizing = None;
     }
+    super::features::check_edited_profile_offset(s, &mut nf.kind, cmd)?;
     // A saved recognition keeps its compatibility behaviour until its definition changes.
     nf.require_sheet_faces = f.require_sheet_faces || (matches!(nf.kind, FeatureKind::SheetRecognize { .. }) && nf.kind != f.kind);
     // The default pick stays with the features whose default it is, also across an edit that
@@ -3419,6 +3420,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         (nf.edge_refs, nf.edge_names) = solidcraft_doc::picks_to_keep(picks);
+        nf.settle_extension_names(Some(&f), s.model.lacks_rim_anchors());
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for. On another sheet the
@@ -7738,6 +7740,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 (slot.edge_refs, slot.edge_names) = (refs, names);
             }
         }
+        slot.settle_extension_names(Some(&old), s.model.lacks_rim_anchors());
         slot.param_names = param_names;
         if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;
@@ -7883,6 +7886,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.materials = s.doc.materials.clone();
         doc.appearances.bodies = s.doc.appearances.bodies.clone();
         doc.identification.bodies = s.doc.identification.bodies.clone();
+        doc.body_visual_styles = s.doc.body_visual_styles.clone();
         doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();

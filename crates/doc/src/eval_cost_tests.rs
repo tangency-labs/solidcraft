@@ -2327,6 +2327,43 @@ fn a_preview_after_imports_in_components_reads_no_file_ahead() {
     }
 }
 
+/// A live preview takes the change an import made in the checked design, but not one kept with an
+/// error: the timeline refuses that one and reads the file, so the files are read ahead of it, on
+/// other threads. (They counted as held, and the timeline read them one after another.)
+#[test]
+fn a_preview_reads_imports_ahead_whose_checked_change_has_an_error() {
+    let mut doc = Document::new("imports kept with an error");
+    let (comp_a, _) = add_imported_part(&mut doc, "PartA", "BlockA", 0.0, 10.0);
+    add_imported_part(&mut doc, "PartB", "BlockB", 20.0, 10.0);
+    add_imported_part(&mut doc, "PartC", "BlockC", 40.0, 10.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+
+    // PartA goes, so PartB and PartC are not taken as the last evaluation left them. Two cores at
+    // least, so the work ahead of the timeline runs on any machine.
+    doc.remove_component_tree(comp_a).unwrap();
+    let work = counted(|| super::parallel::with_cores(2, || unchecked_preview(&model).evaluate(&doc)));
+    assert_eq!((work.imports_read, work.imports_prefetched), (0, 0), "both changes stand: {work:?}");
+
+    // The same changes, kept with an error.
+    let failed = EvalCache::default();
+    let kept = std::mem::replace(&mut *model.cache.lock().unwrap(), failed);
+    for (_, mut import) in kept.imports {
+        import.change.error = Some("refused by its check".into());
+        let display = import.change.state.display_units();
+        model.cache.lock().unwrap().changes.put_with_display(import.key, import.change, import.bytes, 1000.0, &display);
+    }
+    let mut preview = unchecked_preview(&model);
+    let work = counted(|| super::parallel::with_cores(2, || preview.evaluate(&doc)));
+    assert!(preview.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(work.imports_prefetched, 2, "both files are read ahead: {work:?}");
+    // Another preview, as the mode is part of a body's key.
+    let mut fresh = unchecked_preview(&Model::new());
+    fresh.evaluate(&doc);
+    assert_eq!(import_snapshot(&preview), import_snapshot(&fresh));
+}
+
 /// A live preview of an edit before a repaired import shows the repaired part and doesn't read
 /// the file: the import's change was made with checks and stands for the preview. The change a
 /// preview makes never stands for a checked one, and another file is read.
@@ -4147,6 +4184,7 @@ fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
             stays_surface: true,
             extend_target: false,
             picks_on_bodies: true,
+            numbered_edges: false,
         };
         let id = doc.add_feature(kind, None).unwrap();
         let digest = |doc: &Document| placement_digest(doc, doc.feature(id).unwrap(), Some(&st), &super::FeatureComponents::new(doc));
@@ -23424,7 +23462,7 @@ fn a_drive_keeps_a_modelled_thread_on_a_screw_standing_in_a_plate() {
     block(&mut crowded, fixed, Vec3::new(318.0, -2.0, 6.0), [6.0, 4.0, 2.0], "Washer");
     // Before the thread, so that the thread has it to read.
     let at = crowded.features.iter().position(|f| f.id == screw).unwrap() + 1;
-    let moved = crowded.features.remove(crowded.features.len() - 1);
+    let moved = crowded.features.pop().unwrap();
     crowded.features.insert(at, moved);
     let work = counted(|| model.evaluate(&crowded));
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
