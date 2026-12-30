@@ -13712,14 +13712,21 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             // Save keeps it as a saved section of the design: the one opened, else the next
             // "Section N". It joins the planes on show, or moves the one opened.
             let name = d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string);
-            // An emptied field is zero; the command refuses an empty text.
-            let length = |text: &str| crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
-            let mut p = json!({"plane": plane, "offset": length(offset), "flip": flip, "hatch": hatch, "save": name});
+            // An emptied field is zero; the command refuses an empty text. The command reads a formula's
+            // bare numbers in mm; typed here they are in the design's unit.
+            let length = |label: &str, text: &str| {
+                let text = crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
+                s.typed_length_text(&text).ok_or_else(|| {
+                    let unit = crate::length_input::unit(&s.doc);
+                    format!("{label}: write the unit of each length in `{text}`, as in `1 {unit}`")
+                })
+            };
+            let mut p = json!({"plane": plane, "offset": length("Distance", offset)?, "flip": flip, "hatch": hatch, "save": name});
             if !preview {
                 section::follow::params(app, d, cut, &mut p)?;
             }
             if *slice {
-                p["slice"] = json!(length(thickness));
+                p["slice"] = json!(length("Thickness", thickness)?);
                 p["flip"] = json!(false);
             }
             match edit {

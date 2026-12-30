@@ -64,9 +64,10 @@ fn with_unit(doc: &Document, e: &str, unit: &str, scale: f64) -> Option<String> 
     (text.len() <= 4096 && expr::length_needs_no_unit(&text, &look)).then_some(text)
 }
 
-/// The length `e` typed in this design as a followed section keeps its offset. Every rebuild reads it with its bare numbers in mm, so a design in another unit
-/// keeps it with that unit written in. `None`: the unit can't be written ([`with_unit`]).
-pub(crate) fn kept_length(doc: &Document, e: &str) -> Option<String> {
+/// The length `e` typed in this design, with the design's unit written in where that is not mm: a
+/// text that is kept is read again with its bare numbers in mm. `None`: the unit can't be written
+/// ([`with_unit`]).
+fn kept_length(doc: &Document, e: &str) -> Option<String> {
     use solidcraft_doc::expr;
     let typed = doc.with_design_unit(e, Kind::Length);
     let unit = expr::length_unit_or_mm(&doc.units);
@@ -75,7 +76,7 @@ pub(crate) fn kept_length(doc: &Document, e: &str) -> Option<String> {
 }
 
 impl Session {
-    /// A length kept by a followed section or a sketch pattern, to be typed again: one saved without
+    /// A length kept as text, such as a followed section's offset, to be typed again: one saved without
     /// a unit is in `unit` (mm, or the unit of the parameter that holds it), which a design in
     /// another unit has to be told. Where the unit has no place in the formula, its lengths are
     /// written as numbers of that unit instead ([`solidcraft_doc::expr::in_numbers_of`]).

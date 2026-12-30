@@ -457,7 +457,7 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
 }
 
 /// The length `key` gives. A bare number is in the design's length unit, as the Section Analysis
-/// dialog shows it, in a formula too (`1/4`, #43834).
+/// dialog shows it.
 fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
     // Left out or null is no distance; a value no distance can take is refused, not read as left
     // out (the plane would be made at the origin).
@@ -467,8 +467,9 @@ fn length(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
             other => Err(bad(cmd, format!("`{key}` {}", expr_problem(other)))),
         };
     };
-    let typed = s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length);
-    crate::cmd::features::built_length(s, &typed).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
+    let kind = solidcraft_doc::expr::Kind::Length;
+    let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
+    crate::cmd::features::typed_value(&s.doc, &typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
 }
 
 /// The `plane` parameter ([`plane`]) moved by `offset` or to `at`.
@@ -924,16 +925,6 @@ fn attachment(s: &Session, p: &mut Value) -> Result<Box<SectionAttachment>> {
     let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(invalid)?;
     let local = solidcraft_doc::map_plane(&inverse, &base).ok_or_else(invalid)?;
     let pivot = p.get("pivot").map(|v| crate::params::vec3(v).map(|p| solidcraft_doc::apply_point(&inverse, p)).ok_or_else(invalid)).transpose()?;
-    let offset = match expr(p, "offset") {
-        None => "0 mm".into(),
-        Some(e) => {
-            // Refused for what it is, before the unit is looked at.
-            length(s, p, "offset", cmd)?;
-            crate::section_attachment::kept_length(&s.doc, &e).ok_or_else(|| {
-                let unit = solidcraft_doc::expr::length_unit_or_mm(&s.doc.units);
-                bad(cmd, format!("offset: write the unit of each length in `{e}`, as in `1 {unit}`"))
-            })?
-        }
-    };
+    let offset = expr(p, "offset").map_or_else(|| "0 mm".into(), |e| s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length));
     Ok(Box::new(SectionAttachment { support, local, pivot, offset, flip: flag(p, "flip", cmd)?.unwrap_or(false), last_support: frame, stale: false }))
 }
