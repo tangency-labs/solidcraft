@@ -521,6 +521,7 @@ impl FilletSession<'_> {
                     &mut kept,
                     look,
                     alone,
+                    self.objects.past_walls != PastWalls::Withheld,
                     &mut tangency,
                 )?;
                 self.objects.kept_a_side_at_a_joint |= kept;
@@ -610,6 +611,8 @@ impl FilletSession<'_> {
             &mut false,
             LookFor::EdgeBesideRolled(side),
             alone,
+            // one side rolls over its seam already: never two sharp rims
+            false,
             tangency,
         )?;
         let as_closed = rolled
@@ -1645,14 +1648,18 @@ const LIMIT_BISECTIONS: usize = 40;
 /// first whose ball does not reach over another of them ([`reaches_over_an_edge`]), or the first
 /// where every one's does. Where both sides roll
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
-/// rolls, unless the one side was a ledge rolled off by a hair: then the other rolls alone. A
+/// rolls, unless the one side was a ledge rolled off by a hair: then the other rolls alone.
+/// Two sharp rims are also tried together where neither carries the ball on its own: both
+/// contacts can lie past their original faces until the ball rests on both rims. A
 /// side whose rail comes onto its own face at one of `joints` (the vertices of the edge another
 /// round of the blend runs on from) does not roll over: its contact lies on its face past the
 /// edge's sections ([`rail_starts_at_a_joint`]); `kept` is set where a side stays so. The ball is
 /// solved only while a side with a tangent edge may still roll over (none where neither face has
 /// one), a probe that fails finds no rollover ([`ignored`]), and the solver is as before after.
 /// `alone` as in [`sides_wholly_off`]; the flag returned with the rolls says that a side rolls
-/// over and the probe read past a face's end to find it ([`Sides`]).
+/// over and the probe read past a face's end to find it ([`Sides`]), or that two sharp rims
+/// carry the ball only together: a blend that fails after either is refused as it is without
+/// ([`FilletSession::withhold_rolls_past_walls`]). `rims_together` is whether two rims may.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the probes; those of restoring the solver
@@ -1667,6 +1674,7 @@ fn rails_wholly_past(
     kept: &mut bool,
     look: LookFor,
     alone: bool,
+    rims_together: bool,
     tangency: &mut Tangency,
 ) -> Result<([Option<Rollover>; 2], bool)> {
     let none = [None, None];
@@ -1731,6 +1739,23 @@ fn rails_wholly_past(
         }
         if slot.is_none() {
             *slot = reaches_over;
+        }
+    }
+    // Neither sharp edge need carry the ball while the other contact stays on its face:
+    // both contacts can lie past their faces until the ball rests on both edges together.
+    // Try those pairs before leaving both sides unrolled. The same fan and section checks
+    // apply, including the tangency margin for a ball carried on two edges.
+    if rims_together && out.iter().all(Option::is_none) && sides.wholly_off.iter().all(|off| *off) {
+        let [first, second] = &sides.candidates;
+        for &a in first.iter().filter(|r| r.onto_edge) {
+            for &b in second.iter().filter(|r| r.onto_edge) {
+                k.check_cancelled(OP)?;
+                let trial = [Some(a), Some(b)];
+                let on = copy_of(&mut copy, target)?;
+                if carried(k, on, solver, inputs, &sides, trial, true)? {
+                    return Ok((trial, true));
+                }
+            }
         }
     }
     // a side whose trial failed with the other side on its own face, tried again with the other

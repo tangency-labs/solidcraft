@@ -8909,6 +8909,73 @@ fn concave_round_edge_contact_variants_and_l_wall() {
     }
 }
 
+/// A leaning wall and a floor, both 2 mm across, swept along y. Neither sharp rim alone
+/// carries a large round while its other contact stays on the original face (#42565).
+/// The two rims together do: E = (2, 0), W = (-1.2, 1.6) in x,z. Their chord has squared
+/// length 12.8, midpoint (0.4, 0.8), and air-side unit normal (1, 2)/sqrt(5). Hence the
+/// centre of a radius-r circle through both is (0.4, 0.8) + sqrt((r² - 3.2)/5) (1, 2).
+/// The original section is 17*5 + 15*1.6 - 1.2*1.6/2 = 108.04. The added section is
+/// triangle OEW (1.6) less the circular segment r²(theta - sin(theta))/2.
+#[test]
+fn a_round_past_both_faces_tries_the_two_sharp_rims_together() {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+
+    fixes();
+    for sign in [1.0, -1.0] {
+        let plane = Plane {
+            origin: Vec3::new(0.0, sign * 20.0, 0.0),
+            x: Vec3::new(sign, 0.0, 0.0),
+            y: Vec3::Z,
+        };
+        let points = [
+            (-15.0, -5.0),
+            (2.0, -5.0),
+            (2.0, 0.0),
+            (0.0, 0.0),
+            (-1.2, 1.6),
+            (-15.0, 1.6),
+        ]
+        .map(|(x, z)| Vec2::new(x, z));
+        let region = Region2 {
+            outer: Loop2::polygon(&points),
+            holes: vec![],
+        };
+        for r in [7.95_f64, 8.0, 8.05, 9.0, 12.0] {
+            let b =
+                extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, 40.0).unwrap();
+            let e = edge_at(&b, [0.0, sign * 17.0, 0.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            let theta = 2.0 * (12.8_f64.sqrt() / (2.0 * r)).asin();
+            let want = 40.0 * (108.04 + 1.6 - r * r * (theta - theta.sin()) / 2.0);
+            let got = b.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() < 1e-5,
+                "sign {sign}, R{r}: {got}, want {want}"
+            );
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "sign {sign}, R{r}: {report}");
+            assert_eq!(b.solid_count().unwrap(), 1);
+            // Both original rims remain at E and W, rather than a ledge above E.
+            edge_at(&b, [sign * 2.0, 0.0, 0.0]);
+            edge_at(&b, [-sign * 1.2, 0.0, 1.6]);
+        }
+        // Each face takes a round of up to 2*2 = 4 by itself. The pair leaves each face at
+        // asin(1/sqrt(5)) - asin(sqrt(3.2)/r): 5.6 degrees at R5, inside the 10 degree tangency
+        // margin of a ball on two edges, so R5 is still refused, naming that limit.
+        let b = extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, 40.0).unwrap();
+        let e = edge_at(&b, [0.0, sign * 17.0, 0.0]);
+        match blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap_err() {
+            Error::TooLarge {
+                size,
+                why: Some(RoomReason::RailLeavesFace),
+                ..
+            } => assert!((3.9..=4.0).contains(&size), "size={size}"),
+            other => panic!("expected RailLeavesFace TooLarge just below 4, got {other:?}"),
+        }
+    }
+}
+
 /// An L-bracket whose inside faces are both 35 mm long (`40x20x5` joined with `5x20x40`) refuses
 /// a 36 mm concave round with `RailLeavesFace` just below 35 mm (matching
 /// `every-l-bracket-inside-bend-r36-refused`): rolling onto both sharp far edges at once lies

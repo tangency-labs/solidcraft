@@ -695,7 +695,8 @@ enum ChamferMeasure {
 }
 
 /// Whether a round that meets no other may roll over a smooth far edge where its ball touches
-/// the face beside it past that face's end (`tangent_rollover::sides_wholly_off`).
+/// the face beside it past that face's end (`tangent_rollover::sides_wholly_off`), and any round
+/// onto two sharp rims that carry its ball only together (`tangent_rollover::rails_wholly_past`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PastWalls {
     /// It may, and none has.
@@ -4475,7 +4476,8 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Not upstream (SolidCraft #37515): no round or chamfer rolls over a smooth far edge
-    /// where its ball touches the face beside it past that face's end. For the caller whose
+    /// where its ball touches the face beside it past that face's end, and none onto two sharp
+    /// rims that carry its ball only together. For the caller whose
     /// blend failed after one did ([`Self::rolled_past_a_wall`]), to build it again without
     /// and be refused as such a blend is, naming the size that fits. Set it before
     /// [`Self::create_corners`], which rolls the rounds over.
@@ -4484,7 +4486,8 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Whether [`Self::create_corners`] rolled a side of a round or chamfer over a smooth far
-    /// edge only because its ball was read past the end of the face beside it
+    /// edge only because its ball was read past the end of the face beside it, or both sides
+    /// onto two sharp rims that carry it only together
     /// ([`Self::withhold_rolls_past_walls`]).
     #[must_use]
     pub fn rolled_past_a_wall(&self) -> bool {
