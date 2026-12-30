@@ -313,7 +313,7 @@ fn offset_faces_warned(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Ve
 /// `moved`, made from `healed`, `b` healed, by moving its faces `chosen` by `distance`, with what `b`
 /// holds: its history over `b`, `b`'s split lines and the rounds extended.
 fn offset_carried(b: &Body, healed: &Body, moved: Body, chosen: &[usize], distance: f64) -> Result<Body> {
-    let extended = crate::surface_kind::rounds_grown(healed, chosen, &moved)?;
+    let extended = crate::surface_kind::rounds_resized(healed, chosen, &moved)?;
     // Where the moved flat faces lie now: a kept face that comes to lie level with one can't be
     // told from it by its plane, so it is named by nothing.
     let landed: Vec<_> = chosen
