@@ -62,7 +62,8 @@ struct Side {
 /// at a smooth one.
 ///
 /// Where only an edge past the bend is too short for the End, with no other blend on it, that is
-/// told apart ([`PastBend::TooShort`]): the blend may run out over that edge's far end (#41815).
+/// told apart ([`PastBend::TooShort`]), also where the face on its other side is narrower than the
+/// blend: the blend may run out over that edge's far end (#41815).
 ///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the evaluations.
@@ -97,8 +98,8 @@ pub fn ends_on_the_face_past_a_bend(
     };
     let mut past: Option<(FaceId, FaceId)> = None;
     let mut reached = 0.0_f64;
-    // whether an edge E runs on into ends before the rail meets it
-    let mut short = false;
+    // whether an edge E runs on into ends before the rail meets it, and one it does not
+    let (mut short, mut narrow) = (false, false);
     // how much of E the End takes
     let mut back = 0.0_f64;
     // where the End meets the two edges, if on them
@@ -129,8 +130,12 @@ pub fn ends_on_the_face_past_a_bend(
         if rise > 0.0 {
             let hit = at + leave * (side.rail / rise);
             let taken = taken_along(k, target, o, end, leave, [side.face, c], solver_of)?;
-            if run < 0.0 && side.rail / rise > reach && taken <= 0.0 {
-                short = true;
+            if side.rail / rise > reach && taken <= 0.0 {
+                if run < 0.0 {
+                    short = true;
+                } else {
+                    narrow = true;
+                }
                 continue;
             }
             if side.rail / rise + taken > reach
@@ -175,11 +180,11 @@ pub fn ends_on_the_face_past_a_bend(
     {
         return Ok(PastBend::Blocked);
     }
-    if short {
-        return Ok(if back > 0.0 {
-            PastBend::Blocked
-        } else {
+    if short || narrow {
+        return Ok(if short && back <= 0.0 {
             PastBend::TooShort
+        } else {
+            PastBend::Blocked
         });
     }
     if let &[h0, h1] = met.as_slice() {
