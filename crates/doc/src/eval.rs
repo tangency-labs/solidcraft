@@ -2504,6 +2504,12 @@ pub(crate) fn show_mm(v: f64) -> String {
 }
 
 impl ModelState {
+    /// The sides Midsurface `feature` has to save as this evaluation built its sheets, where it leaves one
+    /// open. Only an evaluation gives them: `None` in a state read from a file.
+    pub fn sheet_sides_built(&self, feature: u64) -> Option<&[crate::midsurface::SheetSide]> {
+        self.sheet_sides.get(&feature).map(Vec::as_slice)
+    }
+
     /// A full round's radius or the smallest radius fillet `feature` used when it reduced its size.
     pub fn fitted_radius(&self, feature: u64) -> Option<f64> {
         self.fitted_range(feature).map(|(lo, _)| lo)
@@ -2796,6 +2802,9 @@ pub struct ModelState {
     /// The radius per edge a fillet used when it reduced a radius too large for some of its edges
     /// (by feature id, see `FilletFit::Reduce`).
     fitted: BTreeMap<u64, Vec<f64>>,
+    /// The sides a Midsurface has to save (by feature id): where its feature leaves one open, the side
+    /// the sheet faces as built. Not in the digest: the feature and the solid decide them.
+    sheet_sides: BTreeMap<u64, Vec<crate::midsurface::SheetSide>>,
     /// The radius spline of each edge a fillet tapered (a point on the edge with it, by feature
     /// id, see `FilletFit::Taper`).
     tapered: BTreeMap<u64, Vec<(Vec3, kernel::Taper)>>,
@@ -3042,6 +3051,7 @@ impl ModelState {
             named_faces,
             rib_bounds,
             fitted,
+            sheet_sides,
             tapered,
             kept_separate,
             split_off,
@@ -3092,6 +3102,7 @@ impl ModelState {
             named_faces: named_faces.clone(),
             rib_bounds: rib_bounds.clone(),
             fitted: fitted.clone(),
+            sheet_sides: sheet_sides.clone(),
             tapered: tapered.clone(),
             kept_separate: kept_separate.clone(),
             split_off: split_off.clone(),
@@ -10366,6 +10377,7 @@ struct ModelChange {
     /// A fillet's or chamfer's records of the edges it blended and the radii it used.
     blend: Option<Vec<Vec3>>,
     fitted: Option<Vec<f64>>,
+    sheet_sides: Option<Vec<crate::midsurface::SheetSide>>,
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
@@ -10886,6 +10898,7 @@ impl ModelState {
             && self.body_counter == before.body_counter
             && self.blend_edges == before.blend_edges
             && self.fitted == before.fitted
+            && self.sheet_sides == before.sheet_sides
             && self.tapered.keys().eq(before.tapered.keys())
             && self.kept_separate == before.kept_separate
             && self.split_off == before.split_off
@@ -10943,6 +10956,7 @@ impl ModelState {
             && before.merged_mirror_pieces.keys().all(|name| self.merged_mirror_pieces.contains_key(name))
             && others_same(&self.blend_edges, &before.blend_edges, feature)
             && others_same(&self.fitted, &before.fitted, feature)
+            && others_same(&self.sheet_sides, &before.sheet_sides, feature)
             && self.tapered.keys().filter(|k| **k != feature).eq(before.tapered.keys().filter(|k| **k != feature))
             && others_same(&self.kept_separate, &before.kept_separate, feature)
             && others_same(&self.split_off, &before.split_off, feature)
@@ -11029,6 +11043,7 @@ impl ModelState {
                 .collect(),
             blend: self.blend_edges.get(&feature).cloned(),
             fitted: self.fitted.get(&feature).cloned(),
+            sheet_sides: self.sheet_sides.get(&feature).cloned(),
             tapered: self.tapered.get(&feature).cloned(),
             kept_separate: self.kept_separate.get(&feature).copied(),
             split_off: self.split_off.get(&feature).cloned(),
@@ -11167,12 +11182,16 @@ impl ModelState {
         }
         next.blend_edges.remove(&feature);
         next.fitted.remove(&feature);
+        next.sheet_sides.remove(&feature);
         next.tapered.remove(&feature);
         if let Some(b) = &change.blend {
             next.blend_edges.insert(feature, b.clone());
         }
         if let Some(r) = &change.fitted {
             next.fitted.insert(feature, r.clone());
+        }
+        if let Some(sides) = &change.sheet_sides {
+            next.sheet_sides.insert(feature, sides.clone());
         }
         if let Some(t) = &change.tapered {
             next.tapered.insert(feature, t.clone());
@@ -39995,7 +40014,7 @@ pub use edge_picks::{extend_picks_now, picks_to_keep};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
-pub use surface::{midsurface_kept_sides, midsurface_sides};
+pub use surface::midsurface_kept_sides;
 pub use surface::{patch_picks_kept, surface_edge_picks};
 pub use surface::{refined_symmetric_uses_half_walls, trying_faces_for};
 #[path = "eval_tab_slot.rs"]

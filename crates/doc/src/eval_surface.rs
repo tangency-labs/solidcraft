@@ -313,47 +313,21 @@ fn midsurface_solid(doc: &Document, before: &ModelState, f: &Feature) -> Result<
     Ok((solid.ok_or_else(|| DocError::Invalid("body".into()))?, named, vals))
 }
 
-/// The sides the Midsurface `was` saves, for the pairs `points` of the body `solid` in the state `before` it:
-/// an edit keeps the side a sheet faces ([`crate::midsurface::sides_of_same_walls`]). Empty where `was`
-/// saves none, or is on another body.
+/// The sides for the pairs of the Midsurface `f`, `was` before an edit, on the state `before` it: those `was`
+/// saves for the same pairs of the same solid ([`crate::midsurface::sides_of_same_walls`]). Any other is
+/// open, for the evaluation to tell ([`ModelState::sheet_sides_built`]).
 #[must_use]
-pub fn midsurface_kept_sides(
-    doc: &Document,
-    before: &ModelState,
-    was: &Feature,
-    solid: &str,
-    points: &[[[f64; 3]; 2]],
-) -> Vec<crate::midsurface::SheetSide> {
-    let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &was.kind else { return Vec::new() };
-    if sheet_sides.is_empty() {
-        return Vec::new();
+pub fn midsurface_kept_sides(doc: &Document, before: &ModelState, was: &Feature, f: &Feature) -> Vec<crate::midsurface::SheetSide> {
+    use crate::midsurface::SheetSide;
+    let pairs =
+        |f: &Feature| -> Vec<[[f64; 3]; 2]> { f.kind.face_points().as_chunks::<2>().0.iter().map(|pair| pair.map(|p| [p.x, p.y, p.z])).collect() };
+    let open = vec![SheetSide::Unknown; pairs(f).len()];
+    let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &was.kind else { return open };
+    let (Ok((on, was, _)), Ok((solid, f, _))) = (midsurface_solid(doc, before, was), midsurface_solid(doc, before, f)) else { return open };
+    if on.name != solid.name || pairs(&was).len() != sheet_sides.len() {
+        return open;
     }
-    let Ok((on, was, vals)) = midsurface_solid(doc, before, was) else { return Vec::new() };
-    match midsurface_asked(&vals, &was.kind) {
-        Ok((_, _, had)) if on.name == *solid && had.len() == sheet_sides.len() => {
-            crate::midsurface::sides_of_same_walls(&on.body, &had, sheet_sides, points)
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// The sides the Midsurface `f`, `was` before an edit, saves on the state `before` it: those `was` saves for the
-/// same pairs of the same solid, and for the other pairs the side their sheets face as `f` builds
-/// ([`crate::midsurface::sides_to_save`]). Where it does not build, those of `was` alone.
-///
-/// # Errors
-/// Stopped work, or no solid to build on.
-pub fn midsurface_sides(doc: &Document, before: &ModelState, f: &Feature, was: &Feature) -> Result<Vec<crate::midsurface::SheetSide>> {
-    let (solid, f, vals) = midsurface_solid(doc, before, f)?;
-    let FeatureKind::SurfaceMidsurface { stitch, bridge_root_fillets, faces_one_way, .. } = &f.kind else { return Ok(Vec::new()) };
-    let (opts, build, points) = midsurface_asked(&vals, &f.kind)?;
-    let kept = midsurface_kept_sides(doc, before, was, &solid.name, &points);
-    let made = crate::midsurface::analyze_with(&solid.body, &opts, *bridge_root_fillets)
-        .and_then(|analysis| crate::midsurface::sides_to_save(&solid.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way, &kept));
-    match made {
-        Err(DocError::Kernel(e @ kernel::KernelError::Stopped(_))) => Err(e.into()),
-        made => Ok(made.unwrap_or(kept)),
-    }
+    crate::midsurface::sides_of_same_walls(&solid.body, &pairs(&was), sheet_sides, &pairs(&f))
 }
 
 pub(super) fn eval(
@@ -2082,7 +2056,11 @@ pub(super) fn eval(
             } else {
                 let analysis = mid::analyze_with(&mb.body, &opts, *bridge_root_fillets)?;
                 let (built, made) = mid::build_from(&mb.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way)?;
-                mid::facing_as_saved(&mb.body, sheet_sides, built, &made)?
+                let (built, sides) = mid::facing_as_saved(&mb.body, sheet_sides, built, &made)?;
+                if sides != *sheet_sides {
+                    st.sheet_sides.insert(f.id, sides);
+                }
+                built
             };
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.

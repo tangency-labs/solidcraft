@@ -3814,21 +3814,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`sheet_sides` can't be set: a Midsurface saves the side each sheet faces as it is made"));
     }
     // A Midsurface saves the side of each sheet, one a pair: an edit that gives other pairs, or another
-    // solid, keeps the sides of those that stay and saves the others' as they build.
-    if let (
-        FeatureKind::SurfaceMidsurface { body: was_on, faces: was, sheet_sides: saved, .. },
-        FeatureKind::SurfaceMidsurface { body: on, faces, .. },
-    ) = (&f.kind, &nf.kind)
-        && !saved.is_empty()
-        && (was, was_on) != (faces, on)
-    {
+    // solid, keeps the sides of those that stay. The others' are saved as they build, below.
+    let other_pairs = match (&f.kind, &nf.kind) {
+        (FeatureKind::SurfaceMidsurface { body: was_on, faces: was, sheet_sides, .. }, FeatureKind::SurfaceMidsurface { body: on, faces, .. }) => {
+            !sheet_sides.is_empty() && (was, was_on) != (faces, on)
+        }
+        _ => false,
+    };
+    if other_pairs {
         s.flush_deferred_edits();
-        let sides = match solidcraft_doc::midsurface_sides(&s.doc, &s.model.state_before(id), &nf, &f) {
-            Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => return Err(e.into()),
-            sides => sides.unwrap_or_default(),
-        };
+        let kept = solidcraft_doc::midsurface_kept_sides(&s.doc, &s.model.state_before(id), &f, &nf);
         if let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &mut nf.kind {
-            *sheet_sides = sides;
+            *sheet_sides = kept;
         }
     }
     if set.get("param_names").is_none() {
@@ -3865,7 +3862,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.doc_mut().name_feature_inputs(id);
     }
-    if defer && copy_sources.is_none() {
+    if defer && copy_sources.is_none() && !other_pairs {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
         s.defer_edit(id);
         let note = note.or_else(|| moved_onto_its_rails(s, id, on_its_rails));
@@ -3878,6 +3875,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
+    }
+    if other_pairs {
+        super::surface::save_sheet_sides(s, id);
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         super::features_more::refuse_emboss_apart(s, id, Some(f))?;

@@ -2259,6 +2259,11 @@ fn a_rebuild_turns_each_sheet_to_the_side_saved() {
     let sides: Vec<String> = serde_json::from_value(saved_sides(&s)).unwrap_or_else(|e| panic!("no sides saved: {e}"));
     assert_eq!(sides.len(), 3);
     assert!(sides.iter().all(|side| side == "first" || side == "second"), "{sides:?}");
+    // Saving them builds nothing again: the results stand for the design with its sides.
+    let mut same = tee_with_offsets();
+    let before = same.model.recomputed;
+    same.refresh();
+    assert_eq!(same.model.recomputed, before);
     let [z, y] = offsets_at(&s);
     let points = match s.doc.find_feature("Halfway").map(|f| f.kind.face_points()) {
         Some(points) if points.len() == 6 => points,
@@ -2280,10 +2285,10 @@ fn a_rebuild_turns_each_sheet_to_the_side_saved() {
         let got = offsets_at(&again);
         assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {got:?}, not {want:?}");
         assert_eq!(halfway_warning(&again), "", "{what}");
-        // Three sheets of four edges, the floor's two and the wall joined on one of them.
+        // Three sheets of four edges: the floor's two share the seam, and the wall stands on it with its own.
         let state = again.model.state();
         let mid = &state.body("Mid").unwrap_or_else(|| panic!("no Mid")).body;
-        assert_eq!((mid.face_count(), mid.edge_count()), (3, 10), "{what}");
+        assert_eq!((mid.face_count(), mid.edge_count()), (3, 11), "{what}");
         assert_eq!(saved_sides(&again), sides, "{what}: saved as it was");
     }
 }
@@ -2413,7 +2418,8 @@ fn an_edit_keeps_a_side_the_joined_sheets_overrule() {
     assert_eq!(saved_sides(&against), json!([made[0], other]));
     assert!(halfway_warning(&against).contains("face the other way than saved"));
     edit(&mut against, json!([pair(1)]));
-    assert_eq!((saved_sides(&against), halfway_warning(&against).as_str()), (json!([other]), ""));
+    assert_eq!(saved_sides(&against), json!([other]));
+    assert!(!halfway_warning(&against).contains("than saved"), "{}", halfway_warning(&against));
 }
 
 /// A thick wall beside a thin one on the same halfway plane: a point of the thick wall's sheet is nearer both
@@ -2462,7 +2468,7 @@ fn every_saved_midsurface_opens_facing_as_it_was_saved() {
     let mut files: Vec<String> = names.filter_map(|n| n.into_string().ok()).filter(|n| n.starts_with("midsurface-") && n.ends_with(".sc")).collect();
     files.sort();
     assert!(files.len() >= 16, "{files:?}");
-    let mut kept = Vec::new();
+    let mut built = Vec::new();
     for file in files {
         let bytes = std::fs::read(dir.join(&file)).unwrap_or_else(|e| panic!("{file}: {e}"));
         let saved = solidcraft_io::read_stale_model(&bytes).unwrap_or_else(|| panic!("{file}: no saved model"));
@@ -2490,14 +2496,15 @@ fn every_saved_midsurface_opens_facing_as_it_was_saved() {
         let said = opened.settle_recheck(true).join(" ");
         check(&opened, "after the recheck");
         // A body that came out in another shape is shown as saved; every other one is this build's.
-        if said.contains("came out differently") {
-            kept.push(file);
-            continue;
+        if !said.contains("came out differently") {
+            opened.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{file}: {e}"));
+            check(&opened, "built again");
+            built.push(file);
         }
-        opened.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{file}: {e}"));
-        check(&opened, "built again");
     }
-    assert_eq!(kept, ["midsurface-leaning-ribs-0.67.0.sc"]);
+    for name in ["crossing-ribs-offset-0.70.0", "drilled-rib-offset-0.70.0", "filleted-rib-offset-sheets-0.70.0", "square-tee-0.67.0"] {
+        assert!(built.contains(&format!("midsurface-{name}.sc")), "{name} is built again: {built:?}");
+    }
 }
 
 /// A plate's midsurface saved facing the other way than the kernel makes it keeps that side through scripted

@@ -18204,6 +18204,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         merged_mirror_pieces: Vec::new(),
         blend: None,
         fitted: None,
+        sheet_sides: None,
         tapered: None,
         kept_separate: None,
         split_off: None,

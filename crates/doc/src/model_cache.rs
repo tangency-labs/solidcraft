@@ -1775,6 +1775,7 @@ impl SavedModel {
                     }
                 },
                 fitted: decode(field("fitted")?).map_err(invalid)?,
+                sheet_sides: Default::default(),
                 tapered: decode(field("tapered")?).map_err(invalid)?,
                 // Older saved models have none. A design whose feature copies read them is not
                 // adopted without the `move_records` mark; any other reads none, and a copier

@@ -1247,23 +1247,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faces_one_way` must be true or false"))?,
     };
-    let points: Vec<[[f64; 3]; 2]> = chosen.iter().map(|x| x.points).collect();
-    let below = match &suppress {
-        Some(e) => {
-            built_length(s, &Expr::from(s.doc.with_design_unit(e, Kind::Length))).map_err(|e| bad(cmd, format!("suppress_holes_below: {e}")))?
-        }
-        None => 0.0,
-    };
-    let build = mid::Build { carry_holes, suppress_holes_below: below };
-    // The sides the sheets face as they are built today, saved for every rebuild after. A build
-    // that fails says why as the feature is made, below.
-    let old = s.redefining.and_then(|id| s.doc.feature(id));
-    let kept = old.map(|old| solidcraft_doc::midsurface_kept_sides(&s.doc, &s.model.state(), old, &input.name, &points)).unwrap_or_default();
-    let sheet_sides = match mid::sides_to_save(&input.body, &opts, &analysis, &points, &build, stitch, faces_one_way, &kept) {
-        Err(e @ solidcraft_doc::DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_))) => return Err(e.into()),
-        sides => sides.unwrap_or_default(),
-    };
-    let kind = FeatureKind::SurfaceMidsurface {
+    let mut kind = FeatureKind::SurfaceMidsurface {
         body: Some(BodyName::from(input.name.as_str())),
         faces,
         max_thickness: max_expr,
@@ -1276,9 +1260,35 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         tolerance: input.tolerance_expr,
         bridge_root_fillets,
         faces_one_way,
-        sheet_sides,
+        // Open: the sides the sheets are built with are saved below.
+        sheet_sides: vec![mid::SheetSide::Unknown; chosen.len()],
     };
-    add_feature(s, p, kind)
+    if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id)) {
+        let edited = solidcraft_doc::Feature { kind: kind.clone(), face_names: Vec::new(), ..old.clone() };
+        let kept = solidcraft_doc::midsurface_kept_sides(&s.doc, &s.model.state(), old, &edited);
+        if let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &mut kind {
+            *sheet_sides = kept;
+        }
+    }
+    let reply = add_feature(s, p, kind)?;
+    if let Some(id) = reply.get("feature").and_then(Value::as_u64) {
+        save_sheet_sides(s, id);
+    }
+    Ok(reply)
+}
+
+/// Save in the Midsurface `id`, just evaluated, the sides its sheets were built with, where it leaves one
+/// open. A rebuild with them gives the same sheets, so the results keep their fingerprints and nothing is
+/// built again (as the names a feature gives its bodies are stored).
+pub(super) fn save_sheet_sides(s: &mut Session, id: u64) {
+    let Some(sides) = s.model.result(id).and_then(|r| r.state.sheet_sides_built(id)).map(<[_]>::to_vec) else { return };
+    let keep = s.model.pinned_prefix(&s.doc, &[id]);
+    if let Some(FeatureKind::SurfaceMidsurface { sheet_sides, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind)
+        && sheet_sides.len() == sides.len()
+    {
+        *sheet_sides = sides;
+    }
+    s.model.refingerprint_shared(&s.doc, keep);
 }
 
 fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
