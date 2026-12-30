@@ -5,9 +5,11 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, mpsc};
 
 use serde_json::{Value, json};
-use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::appearance::pick_tolerance;
+use solidcraft_engine::doc::{Document, display_units};
 use solidcraft_engine::schema::edit::ReferencePick;
 use solidcraft_engine::{Sel, Session};
+use solidcraft_kernel::picks::edge_closest_point;
 
 use crate::{SolveApp, ui_kit};
 
@@ -168,16 +170,15 @@ impl Editor {
             }
             if let Some(to) = &row.target {
                 let body = to["body"].as_str().unwrap_or_default();
-                let point = &to[p.kind.as_str()];
-                ui_kit::text(ui, &format!("→ {body} {point} mm"), ui_kit::Text::Note(&key));
+                let point = serde_json::from_value(to[p.kind.as_str()].clone()).map_or_else(|_| String::new(), |at| place(app, at));
+                ui_kit::text(ui, &format!("→ {body} {point}"), ui_kit::Text::Note(&key));
             }
         }
         if let Some(index) = next {
             self.select(app, index);
         }
         let Some(row) = self.rows.get_mut(self.active) else { return };
-        let point = row.pick.point;
-        ui_kit::text(ui, &format!("{point:?} mm"), ui_kit::Text::MonoInline);
+        ui_kit::text(ui, &place(app, row.pick.point), ui_kit::Text::MonoInline);
         for (id, name, selected) in &mut row.users {
             let response = ui.push_id(*id, |ui| ui_kit::checkbox(ui, name.as_str(), selected)).inner;
             if response.changed() {
@@ -212,11 +213,30 @@ impl Editor {
     }
 }
 
+/// Point `at` (mm) as the window shows it, in the design's length unit.
+fn place(app: &SolveApp, at: [f64; 3]) -> String {
+    let (units, decimals) = (&app.session.doc.units, app.preferences.length_decimals);
+    // No "-0.00".
+    let [x, y, z] = at.map(|mm| display_units::length_number(if mm.abs() < 1e-6 { 0.0 } else { mm }, units, decimals));
+    format!("({x}, {y}, {z}) {}", display_units::unit_scale(units).1)
+}
+
+/// What is selected, as the command takes it. A click on a round face or a curved edge gives a point
+/// on what is drawn, a triangle or a line beside the true shape, and the command takes only a point
+/// on the shape. So the point is moved onto it, and named there, as the command names it.
 fn picked(s: &Session, kind: &str) -> Option<Value> {
     let state = s.model.state();
     let (body, point, name) = match s.selection.as_slice() {
-        [Sel::Edge { body, index, point }] if kind == "edge" => (body, point, state.body(body)?.picked_edge_name(*index, *point)?),
-        [Sel::Face { body, index, point }] if kind == "face" => (body, point, state.body(body)?.picked_face_name(*index, *point)?),
+        [Sel::Edge { body, index, point }] if kind == "edge" => {
+            let b = state.body(body)?;
+            let on = edge_closest_point(&b.body, *index, *point).ok()??;
+            (body, on, b.picked_edge_name(*index, on).filter(|_| on.dist(*point) <= pick_tolerance(b))?)
+        }
+        [Sel::Face { body, index, point }] if kind == "face" => {
+            let b = state.body(body)?;
+            let on = b.body.point_lies_on_face(*index, *point, pick_tolerance(b)).ok()??;
+            (body, on, b.picked_face_name(*index, on)?)
+        }
         _ => return None,
     };
     Some(json!({"body": body, (kind): [point.x, point.y, point.z], "name": name}))
@@ -308,6 +328,99 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+    use cad_geom::det::DetMath;
+    use cad_values::Vec3;
+
+    /// Selects `pick`, takes it in the window for the first reference of `feature`, previews and applies
+    /// it. Answers the reference as it is saved then.
+    fn replace_by_click(h: &mut Harness, feature: u64, pick: Sel) -> ReferencePick {
+        use crate::test_support::click;
+        open(&mut h.app, feature);
+        h.app.session.selection = vec![pick];
+        h.frames(3);
+        click(h, "reference:use_selection");
+        h.frames(2);
+        click(h, "dialog:ok");
+        h.frames(3);
+        let editor = h.app.timeline_repair.as_ref().unwrap();
+        assert!(editor.error.is_none() && editor.preview.is_some(), "{:?}", editor.error);
+        click(h, "dialog:ok");
+        h.settle();
+        assert!(h.app.timeline_repair.is_none(), "applied");
+        h.app.session.reference_inputs(feature).swap_remove(0)
+    }
+
+    /// A click on a round wall gives a point on the drawn triangle, inside the true cylinder. It is
+    /// taken all the same, and saved on the cylinder.
+    #[test]
+    fn a_face_pick_is_replaced_by_a_click_on_a_cylinder() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        h.app.run("solid.cylinder", json!({"base":[20,15,10],"radius":8,"height":10,"operation":"join","body_name":"Boss"})).unwrap();
+        let params = json!({"faces":[[20,0,5]],"neutral":"XY","angle":"2 deg","body":"Block"});
+        let draft = h.app.run("solid.draft", params).unwrap()["feature"].as_u64().unwrap();
+        h.settle();
+        let radius = |p: Vec3| (p.x - 20.0).det_hypot(p.y - 15.0);
+        let mesh = h.app.session.model.state().body("Block").unwrap().mesh();
+        let drawn = mesh.triangle_indices().iter().enumerate().find_map(|(i, corners)| {
+            let [a, b, c] = mesh.tri(corners)?;
+            let point = (a + b + c) / 3.0;
+            (point.z > 10.5 && point.z < 19.5 && (radius(point) - 8.0).abs() < 0.5).then_some((mesh.tri_face[i] as usize, point))
+        });
+        let (index, point) = drawn.expect("the wall is drawn");
+        assert!(radius(point) < 8.0 - 1e-4, "the click is off the true wall: {point:?}");
+        let saved = replace_by_click(&mut h, draft, Sel::Face { body: "Block".into(), index, point });
+        assert!((radius(Vec3::from(saved.point)) - 8.0).abs() < 1e-6 && (saved.point[2] - point.z).abs() < 1e-6, "{saved:?} for {point:?}");
+    }
+
+    /// A click on a curved edge gives the middle of the drawn line, beside the true curve. It is taken
+    /// all the same, and saved on the curve.
+    #[test]
+    fn an_edge_pick_is_replaced_by_a_click_on_a_spline() {
+        use solidcraft_engine::pick_pieces::polyline_mid;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY"})),
+            ("sketch.line", json!({"points": [[0, 0], [60, 0]]})),
+            ("sketch.line", json!({"points": [[60, 0], [60, 20]]})),
+            ("sketch.spline.fit_point", json!({"points": [[60, 20], [45, 28], [20, 24], [0, 20]]})),
+            ("sketch.line", json!({"points": [[0, 20], [0, 0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 20, "body_name": "Block"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let before = h.app.session.model.state();
+        let fillet = h.app.run("solid.fillet", json!({"edges":[[30,0,20]],"radius":1,"body":"Block"})).unwrap()["feature"].as_u64().unwrap();
+        h.settle();
+        let off = |b: &solidcraft_engine::doc::ModelBody, index: usize, point: Vec3| {
+            solidcraft_kernel::edge_distance(&b.body, index, point).unwrap().unwrap()
+        };
+        let state = h.app.session.model.state();
+        let block = state.body("Block").unwrap();
+        let mesh = block.mesh();
+        let curved = |line: &[Vec3]| line.len() > 3 && line.iter().all(|p| (p.z - 20.0).abs() < 1e-6 && p.y > 19.0);
+        let index = mesh.edges.iter().position(|line| curved(line)).expect("the spline is drawn");
+        let point = polyline_mid(&mesh.edges[index]);
+        assert!(off(block, index, point) > 1e-5, "the click is off the true curve: {point:?}");
+        let saved = replace_by_click(&mut h, fillet, Sel::Edge { body: "Block".into(), index, point });
+        // The curve as it was before the fillet, which takes it away now.
+        let block = before.body("Block").unwrap();
+        let index = block.mesh().edges.iter().position(|line| curved(line)).unwrap();
+        assert!(off(block, index, Vec3::from(saved.point)) < 1e-6, "{saved:?} for {point:?}");
+    }
+
+    /// Points read in the design's unit, rounded.
+    #[test]
+    fn points_are_shown_in_the_designs_unit() {
+        let mut h = Harness::new();
+        let at = [25.4, 12.7 + 1e-9, -1e-12];
+        assert_eq!(place(&h.app, at), "(25.40, 12.70, 0.00) mm");
+        h.app.session.doc_mut().units = "in".into();
+        assert_eq!(place(&h.app, at), "(1.000, 0.500, 0.000) in");
+    }
 
     #[test]
     fn two_drafts_with_the_same_lost_face_send_one_repair_for_the_union_of_users() {
