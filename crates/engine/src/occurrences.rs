@@ -974,7 +974,8 @@ impl Session {
         }
         let mut moves = self.pending_moves.clone();
         moves.extend(drag.iter().map(|(o, m)| (*o, *m)));
-        self.occurrence_placement_with(path, &moves)
+        // A motion preview can move the parent and pose its inner part in the same frame.
+        self.occurrence_placement_among(path, &moves, &self.shown_poses())
     }
 
     /// Document with uncaptured occurrence positions applied, without changing saved geometry.
