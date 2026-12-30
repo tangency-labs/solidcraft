@@ -21,7 +21,7 @@ impl Cage {
     ///
     /// # Errors
     /// No face, one the cage does not have or that is given twice; faces without an outline, which
-    /// are all of a closed cage; a corner of the outline in a face that has not four sides; a width
+    /// are all of a closed cage or of a closed part of it; a corner of the outline in a face that has not four sides; a width
     /// that is not above 0, or leaves no room.
     pub fn inset_faces(&self, faces: &[usize], width: InsetWidth, each: bool) -> Result<Self> {
         self.validate()?;
@@ -33,6 +33,20 @@ impl Cage {
             left.extend(ring.iter().zip(ring.iter().cycle().skip(1)).map(|(&a, &b)| ([a, b], id)));
         }
         let outline = |a: usize, b: usize| each || !left.contains_key(&[b, a]);
+        // From the faces on the outline to those beside them. One that is not reached belongs to a closed
+        // part of the Form that is selected as a whole, and would stay as it is.
+        let mut reached: BTreeSet<_> = left.iter().filter(|&(&[a, b], _)| outline(a, b)).map(|(_, &face)| face).collect();
+        let mut pending: Vec<_> = reached.iter().copied().collect();
+        while let Some(face) = pending.pop() {
+            let ring = &self.faces[face];
+            for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                pending.extend(left.get(&[b, a]).filter(|&&beside| reached.insert(beside)));
+            }
+        }
+        if reached.len() < selected.len() {
+            return Err(bad("the selected faces cover the whole Form, or all of a separate part of it, and have no outline there; select fewer, \
+                            or inset each face on its own"));
+        }
         let creased: BTreeSet<_> = self.edge_creases.iter().map(|crease| key(crease.edge[0], crease.edge[1])).collect();
         let mut cuts = Vec::new();
         // The new point that takes the place of a point in a selected face.
@@ -70,9 +84,6 @@ impl Cage {
                 }
             };
             cuts.push(InsetCut { point, way });
-        }
-        if cuts.is_empty() {
-            return Err(bad("the selected faces cover the whole Form, so they have no outline; select fewer, or inset each face on its own"));
         }
         let placed = form_cage::inset_points(&self.points, &cuts, width).map_err(|error| bad(&error.to_string()))?.map_err(|no_room| {
             // A length is rounded down, but not for noise in its last digits.
@@ -347,6 +358,16 @@ mod tests {
             assert!(refusal(&sheet, &[5], InsetWidth::Share(width)).contains("must be above 0"));
             assert!(refusal(&sheet, &[5], InsetWidth::Length(width)).contains("must be above 0"));
         }
+        // All of a closed Form has no outline, nor has all of one of two boxes, whatever else is selected.
+        let mut other = boxed([1, 1, 1]);
+        other.points.iter_mut().for_each(|point| point.x += 100.0);
+        let pair = boxed([1, 1, 1]).disjoint_union(&other).unwrap();
+        for all in [(0..12).collect::<Vec<_>>(), (0..6).collect(), (0..7).collect()] {
+            assert!(refusal(&pair, &all, InsetWidth::Share(0.25)).contains("have no outline there"), "{all:?}");
+            assert_eq!(counts(&inset(&pair, &all, InsetWidth::Share(0.25), true)), [16 + 4 * all.len(), 12 + 4 * all.len()]);
+        }
+        // Five faces of a box have the edges of the sixth for an outline.
+        assert_eq!(counts(&inset(&pair, &[0, 1, 2, 3, 4], InsetWidth::Share(0.25), false)), [20, 16]);
         // A corner in a face with five sides has no opposite corner to go toward.
         let mut wedge = boxed([1, 1, 1]);
         let top = faces(&wedge, &[[0.0, 0.0, 20.0]]);

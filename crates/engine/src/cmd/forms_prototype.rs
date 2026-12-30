@@ -1182,6 +1182,12 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
     if new_cap && args.tool != "fill_hole" {
         return Err(EngineError::Other("New cap is a Fill Hole mode".into()));
     }
+    if (args.fraction.is_some() || args.each) && args.tool != "inset_faces" {
+        return Err(crate::params::bad(
+            "form.prototype.topology",
+            "`fraction` and `each` belong to Inset Faces; only the inset_faces tool takes them",
+        ));
+    }
     if matches!(args.tool.as_str(), "extrude_faces" | "extrude_edges") && form(s)?.matching.is_some() {
         let state = match_state(s)?;
         let form = form(s)?;
@@ -1201,12 +1207,6 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         if hierarchy.is_some() {
             return Err(EngineError::Other("Weld within a distance requires a base cage without local refinement".into()));
         }
-    }
-    if (args.fraction.is_some() || args.each) && args.tool != "inset_faces" {
-        return Err(crate::params::bad(
-            "form.prototype.topology",
-            "`fraction` and `each` belong to Inset Faces; only the inset_faces tool takes them",
-        ));
     }
     if args.tool == "inset_faces" && hierarchy.is_some() {
         return Err(EngineError::Other("Inset Faces requires a base cage without local refinement or dissolved seams".into()));

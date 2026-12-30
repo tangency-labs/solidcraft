@@ -1,6 +1,7 @@
 //! Inset Faces: the selected faces shrink inwards and a border of faces fills the gap.
 use crate::Session;
 use serde_json::{Value, json};
+use solidcraft_geom::PlaneGeom;
 
 const COMMAND: &str = "form.prototype.topology";
 
@@ -26,6 +27,17 @@ fn counts(s: &Session) -> [usize; 2] {
     let cage = &form(s).cage;
     assert!(cage.faces.iter().all(|face| face.len() == 4));
     [cage.points.len(), cage.faces.len()]
+}
+/// A sheet of 2 by 2 faces with Match on the top of a box, as the active Form. It extrudes on a path of its own.
+fn matched() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"corner":[-2,-3,-1],"length":4,"width":6,"height":1,"body_name":"Support","operation":"new"})).unwrap();
+    let body = s.model.state().body("Support").unwrap().body.clone();
+    let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|plane| plane.normal().z > 0.99)).unwrap();
+    s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[4,6,1],"segments":[2,2,1],"levels":1})).unwrap();
+    let rim = form(&s).cage.boundary_loops().unwrap().remove(0);
+    s.execute("form.prototype.match", &json!({"body":"Support","face":top,"edge":[rim[0], rim[1]],"order":0,"tolerance":0.01})).unwrap();
+    s
 }
 /// A refusal: its message, with the Form and its history as they were.
 fn refused(s: &mut Session, params: Value) -> String {
@@ -131,6 +143,12 @@ fn requests_that_are_no_inset_are_refused_and_change_nothing() {
     }
     for other in [json!({"tool":"thicken","distance":1,"fraction":0.5}), json!({"tool":"thicken","distance":1,"each":true})] {
         assert!(refused(&mut s, other).contains("only the inset_faces tool takes them"));
+    }
+    let mut matched = matched();
+    for option in [json!({"fraction":0.5}), json!({"each":true})] {
+        let mut extrude = json!({"tool":"extrude_faces","faces":[0],"displacement":[0,0,1]});
+        extrude.as_object_mut().unwrap().extend(option.as_object().unwrap().clone());
+        assert!(refused(&mut matched, extrude).contains("only the inset_faces tool takes them"));
     }
     s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
     assert!(refused(&mut s, json!({"tool":"inset_faces","faces":two,"distance":2})).contains("requires a base cage"));
