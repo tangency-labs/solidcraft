@@ -2355,7 +2355,7 @@ fn a_parted_foot_the_inset_passes_under_a_cone_is_left_out_with_its_wall_proved(
         );
         let open = face(&cup, &order(&cup), |x| (x.min.z - 23.0).abs() < 1e-6);
         // the cone's inset has the radius `z + lean` at the height `z`
-        let lean = 17.0 - t * 2.0_f64.sqrt();
+        let lean = 17.0 - t * std::f64::consts::SQRT_2;
         let want = solid - frustum(t + lean, 23.0 + lean, 23.0 - t);
         shells_to(&cup, &[open], t, want, &format!("a wall of {t}"));
     }
