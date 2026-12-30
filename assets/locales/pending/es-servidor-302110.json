@@ -1,0 +1,26 @@
+{
+  "es": {
+    "cmd.annotation.check.compare": "Comparar comprobaciones de anotaciones",
+    "cmd.timeline.inspect_pick": "Inspeccionar selección en el punto de control",
+    "dialog.axis_normal_point_tip": "El punto por el que pasa el eje. Si se deja vacío, el eje pasa por el centro de una cara plana y la sigue.",
+    "dialog.middle_of_face": "Centro de la cara",
+    "dialog.shell_chain_faces": "Caras seleccionadas: {picked}. Cadena tangente añade {extra}.",
+    "measure.circle_help": "Haz clic en ⌀ o R para mostrarlo en el círculo. Vuelve a hacer clic para ocultarlo.",
+    "timeline.pick.checking": "Comprobando la referencia guardada…",
+    "timeline.pick.current": "Entrada actual",
+    "timeline.pick.no_state": "No hay ningún punto de control ni ocurrencia que coincida. Guarda un punto de control antes de editar el origen.",
+    "timeline.pick.path": "Ruta de la ocurrencia",
+    "timeline.pick.unresolved": "Sin resolver. {reason}",
+    "ui.drawing_panel.padding": "Margen de celda",
+    "ui.drawing_panel.padding_horizontal": "Horizontal",
+    "ui.drawing_panel.padding_horizontal_help": "Espacio entre el texto de una celda y las líneas de su izquierda y su derecha.",
+    "ui.drawing_panel.padding_vertical": "Vertical",
+    "ui.drawing_panel.padding_vertical_help": "Espacio entre el texto de una celda y las líneas de arriba y de abajo. Una fila crece cuando su altura deja menos.",
+    "ui.save_mesh.curved_faces": "Caras curvas",
+    "ui.save_mesh.curved_faces_tip": "Conformada evita que los triángulos de las caras curvas se vuelvan estrechos. Compacta usa solo los que necesita la tolerancia: un archivo más pequeño con triángulos largos y delgados.",
+    "ui.save_mesh.quality_custom": "Personalizado",
+    "ui.save_mesh.tolerance": "Tolerancia",
+    "ui.save_mesh.tolerance_range": "La tolerancia debe estar entre {min} y {max}",
+    "ui.save_mesh.tolerance_tip": "Lo más lejos que la malla puede quedar de una cara curva. Un valor mayor guarda menos triángulos y un archivo más pequeño."
+  }
+}
