@@ -227,6 +227,10 @@ pub struct WallColumn {
     /// part (the walls bound a convex piece of material, an overhang with its end), `false`
     /// where it is their union (the run wraps round a gap in the material, a window's sides).
     pub convex: bool,
+    /// Not the fork's: each picked edge of [`Self::face`] that ends on the foot of an earlier
+    /// round carrying one wall on ([`smooth_feet`]) and comes from in front of that wall, with
+    /// the wall's place in [`Self::half_spaces`].
+    pub into_walls: Vec<(EdgeId, usize)>,
     /// Not the fork's: the rounds made earlier along the walls of [`Self::half_spaces`], each
     /// where it ends beside a picked edge. A blend that stays within them ends on them
     /// ([`EarlierRound::ends_blend`]), so the walls' material carried on is given the same rounds.
@@ -346,6 +350,21 @@ impl WallColumn {
             box_corners,
             beside: None,
             ..self.clone()
+        })
+    }
+
+    /// Whether the blend along the picked edge `e` ends before `p`, a point of that edge: the
+    /// edge ends on an earlier round's foot ([`Self::into_walls`]) and `p` lies behind the wall
+    /// that round carries on. The blend stops on the wall's plane, and the rest of the edge, up to
+    /// the round's foot, stays as it was. Behind another wall's plane it does not: that may run
+    /// over free ground.
+    pub fn ends_before(&self, e: EdgeId, p: Point3) -> bool {
+        self.into_walls.iter().any(|&(q, wall)| {
+            q == e
+                && self
+                    .half_spaces
+                    .get(wall)
+                    .is_some_and(|h| h.holds(p, self.tolerance))
         })
     }
 
@@ -1470,7 +1489,7 @@ fn run_out_points(
 /// The outline of a run of walls `run` with a leaning one, their own `outline` grown by `size`,
 /// carried on
 ///
-/// - round the feet of the earlier rounds that carry the walls on ([`smooth_feet`]), and
+/// - round the feet `smooth` of the earlier rounds that carry the walls on, and
 /// - to where the part ends along the picked edges that run into the walls
 ///   ([`run_out_points`]), where that is within the blend's reach: a strip of the part left
 ///   there would be too narrow for the blend.
@@ -1489,18 +1508,18 @@ fn wide_outline(
     b: &mut Brep,
     f: FaceId,
     run: &[Foot],
+    smooth: &[Foot],
     picked: &[EdgeId],
     outline: &[WallPiece],
     size: f64,
     at: Point3,
     up: Vec3,
 ) -> Result<Option<[Point3; 4]>> {
-    let smooth = smooth_feet(k, b, f, run, picked)?;
     let mut arcs = Vec::new();
-    for &(g, _) in &smooth {
+    for &(g, _) in smooth {
         arcs.extend(nurbs_of(k, b, g, false)?);
     }
-    let feet: Vec<Foot> = run.iter().copied().chain(smooth).collect();
+    let feet: Vec<Foot> = run.iter().chain(smooth).copied().collect();
     let mut left = run_out_points(k, b, f, picked, &feet)?;
     let mut past: Vec<WallPiece> = Vec::new();
     let wide = loop {
@@ -1793,14 +1812,26 @@ fn half_space_column(
     let square = walls
         .iter()
         .all(|&(_, _, _, _, through, _, round, ..)| round.is_none() && through >= 1.0 - LEANS);
+    // the feet that carry each wall on, `None` where a face or edge beside the walls cannot be
+    // read there
+    let smooth: Result<Vec<Vec<Foot>>> = kept
+        .iter()
+        .filter_map(|&i| run.get(i))
+        .map(|&foot| smooth_feet(k, b, f, &[foot], picked))
+        .collect();
+    let smooth = match smooth {
+        Err(e) if e.is_cancelled() => return Err(e),
+        read => read.ok(),
+    };
     // the nearer outline, built with where the first gives nothing: close beside square walls,
     // and beside a leaning one the outline of the walls alone where the first is wider
     let mut beside = None;
     if square {
         beside = box_around(&[(&feet, BESIDE * size)], at, up);
-    } else if walls.iter().all(|w| w.6.is_none()) {
+    } else if let (Some(smooth), true) = (&smooth, walls.iter().all(|w| w.6.is_none())) {
         // (a run with a round wall keeps the walls' own outline)
-        let wide = match wide_outline(k, b, f, run, picked, &outline, size, at, up) {
+        let smooth = smooth.concat();
+        let wide = match wide_outline(k, b, f, run, &smooth, picked, &outline, size, at, up) {
             Ok(wide) => wide,
             Err(e) if e.is_cancelled() => return Err(e),
             // a face or edge beside the walls that cannot be read there: the walls' own
@@ -1867,6 +1898,27 @@ fn half_space_column(
             length,
         });
     }
+    let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0));
+    let mut into_walls = Vec::new();
+    for (wall, (feet, half)) in smooth.iter().flatten().zip(&half_spaces).enumerate() {
+        let mut at_feet = Vec::new();
+        for &(g, _) in feet {
+            at_feet.extend(ends(b, g)?.into_iter().flatten());
+        }
+        for &q in picked {
+            let Some([s, t]) = ends(b, q)? else {
+                continue;
+            };
+            if !edge::faces(b, q, None)?.contains(&f) {
+                continue;
+            }
+            for (v, far) in [(s, t), (t, s)] {
+                if at_feet.contains(&v) && !half.holds(vertex::point(b, far)?, tolerance) {
+                    into_walls.push((q, wall));
+                }
+            }
+        }
+    }
     Ok(Some(WallColumn {
         face: f,
         pieces: Vec::new(),
@@ -1882,6 +1934,7 @@ fn half_space_column(
         half_spaces,
         round_walls,
         convex,
+        into_walls,
         rounds,
     }))
 }
@@ -2368,6 +2421,7 @@ pub fn plan(
                     round_walls: Vec::new(),
                     rounds: Vec::new(),
                     convex: true,
+                    into_walls: Vec::new(),
                 });
             }
             for Carried {
@@ -2402,6 +2456,7 @@ pub fn plan(
                     round_walls: Vec::new(),
                     rounds: Vec::new(),
                     convex: true,
+                    into_walls: Vec::new(),
                 });
             }
         }

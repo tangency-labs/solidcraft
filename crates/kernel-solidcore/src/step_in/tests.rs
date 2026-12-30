@@ -16989,6 +16989,38 @@ fn a_narrow_side_stays_where_a_widened_edge_would_reach_a_wall() {
     }
 }
 
+/// #43399: the heal of a narrow side is kept only where it takes that side and nothing else. Where the
+/// edges at a second side hold more than that side is wide, it would take that side too, and it stops
+/// there: it is less work than where they hold less and the heal is kept, though that takes one side.
+#[test]
+fn the_heal_of_a_narrow_side_stops_where_it_would_take_more_than_the_side() {
+    let heal = |held: f64| {
+        let body = {
+            let _off = crate::heal_preference_for_tests(false);
+            let (mut bodies, _) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2), (3, 3e-3, 0.0)], false, None, 1e-3));
+            bodies.remove(0).body
+        };
+        let mut record = body.record().clone();
+        let second: Vec<bool> = record.vertices.iter().map(|v| v.point[0] < 0.1 && v.point[1] > 9.9).collect();
+        for e in record.edges.iter_mut().filter(|e| e.vertices.iter().any(|&v| second[v as usize])) {
+            e.tolerance = e.tolerance.max(held);
+            for v in e.vertices {
+                let v = &mut record.vertices[v as usize];
+                v.tolerance = v.tolerance.max(held);
+            }
+        }
+        let body = crate::body::Body::from_record(record).unwrap();
+        let own = crate::validation::failing_check(&body).unwrap();
+        let own = own.failure().expect("the part fails its check");
+        let counted = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+        let healed = solidcore_ops::cancel::within(&counted, || crate::tolerance_heal::heal_narrow_sides(&body, own)).unwrap();
+        (healed.map(|(healed, _)| healed.face_count()), counted.polls().unwrap())
+    };
+    let ((kept, whole), (refused, stopped)) = (heal(1e-3), heal(1e-2));
+    assert_eq!((kept, refused), (Some(7), None));
+    assert!(stopped < whole, "{stopped} polls, {whole} for the heal that is kept");
+}
+
 /// A sound quarter round across from the narrow side that is healed stays: its arc is 0.0168 mm long,
 /// over twice its 0.008 mm gap, so the check passes it, though its ends are only 0.0151 mm apart.
 #[test]

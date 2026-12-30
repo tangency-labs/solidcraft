@@ -178,6 +178,12 @@ pub struct ExtrudeParams {
     /// meets a solid body's material, or, where it starts inside it, until it leaves it.
     #[serde(default)]
     pub to_next: Option<bool>,
+    /// Profile offset: every side of the profile moved by this in the sketch plane before it is
+    /// extruded, per side (positive: outward, so a cut of a 10 mm circle with 0.2 mm makes a
+    /// 10.4 mm hole; negative: into the material). The sketch stays as drawn. Default: 0. Not for
+    /// a thin wall.
+    #[serde(default)]
+    pub profile_offset: Option<LengthExpr>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
     /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
     /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.

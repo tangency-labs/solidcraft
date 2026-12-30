@@ -5802,7 +5802,8 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
     fn cuts_ends_back(&mut self) -> bool {
         self.ops
             .variable_radius_mut()
-            .is_some_and(|v| v.fillet_law().measured)
+            // (a chamfer between two others ends where their strips meet it, not past there)
+            .is_some_and(|v| v.fillet_law().measured && v.ratio.is_none())
     }
 
     /// The solver's virtual `IsAtRadiusCorner` (the fork's 6eecf04).
