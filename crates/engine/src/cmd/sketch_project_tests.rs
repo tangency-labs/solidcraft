@@ -1053,6 +1053,43 @@ fn intersect_cuts_a_body_with_the_sketch_plane() {
     assert_eq!(si["profiles"].as_array().unwrap().len(), 1);
 }
 
+/// #40752: Intersect takes a construction plane and an axis. On a sketch on XZ, a plane 10 above
+/// XY crosses it in the line z = 10, linked to the plane; the Y axis crosses it at the origin,
+/// one linked point; the Z axis lies in it, a linked line along it.
+#[test]
+fn intersect_takes_a_construction_plane_and_an_axis() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Plane1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let worlds = |s: &mut Session, ids: &serde_json::Value| -> Vec<[f64; 3]> {
+        let si = inspect(s);
+        ids.as_array()
+            .unwrap()
+            .iter()
+            .map(|id| {
+                let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == *id).unwrap();
+                let w = p["world"].as_array().unwrap();
+                [0, 1, 2].map(|i| w[i].as_f64().unwrap())
+            })
+            .collect()
+    };
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"plane": "Plane1"}]}));
+    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "{r}");
+    let ends = worlds(&mut s, &r["created"]["points"]);
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert!(ends.iter().all(|p| p[1].abs() < 1e-9 && (p[2] - 10.0).abs() < 1e-9), "{ends:?}");
+    assert!((ends[0][0] - ends[1][0]).abs() > 1.0, "{ends:?}");
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"axis": "Y"}]}));
+    assert!(r["created"]["curves"].as_array().unwrap().is_empty(), "{r}");
+    let at = worlds(&mut s, &r["created"]["points"]);
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0].iter().all(|c| c.abs() < 1e-9), "{at:?}");
+    let r = run(&mut s, "sketch.intersect", json!({"refs": [{"axis": "Z"}]}));
+    assert_eq!(r["created"]["curves"].as_array().unwrap().len(), 1, "{r}");
+    let ends = worlds(&mut s, &r["created"]["points"]);
+    assert!(ends.iter().all(|p| p[0].abs() < 1e-9 && p[1].abs() < 1e-9), "{ends:?}");
+}
+
 /// Four vertical R5 rounds leave four straight sides and four quarter circles at z = 5.
 /// Resolving all record faces together exercises the batched multi-face Intersect path.
 #[test]
