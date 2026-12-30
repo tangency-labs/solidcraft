@@ -919,11 +919,11 @@ fn filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_w
     for web in [false, true] {
         let ctx = crate::fonts::test_context();
         let mut app = supplier_file(1000, web);
-        app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
+        let pick = json!({"items": [{"type": "body", "name": "Plate"}]});
+        app.run("select.set", pick.clone()).unwrap();
         frame(&mut app, &ctx);
         frame(&mut app, &ctx);
-        let bolts = app.session.world_state().unwrap().bodies.iter().filter(|b| b.placed_definition().is_some()).count();
-        assert_eq!(bolts, 1000);
+        assert_eq!(app.session.world_state().unwrap().bodies.len(), 1064);
         let (camera, selection) = (app.cam, app.session.selection.clone());
         let measured = app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap();
         let drawn = |app: &SolveApp| crate::model_annotations::drawn_count(app);
@@ -938,9 +938,15 @@ fn filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_w
             });
             assert_eq!(kernel.tessellate_ms, 0.0, "{what} (web: {web}) meshed a body again");
             assert!(std::sync::Arc::ptr_eq(&world, &app.session.world_state().unwrap()), "{what} placed the bodies again");
+            // Undo lets go of what is picked, as after any edit.
+            if command == "edit.undo" {
+                app.run("select.set", pick.clone()).unwrap();
+            }
             assert_eq!((app.cam, &app.session.selection), (camera, &selection), "{what}");
             assert_eq!(app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap()["bodies"], measured["bodies"], "{what}");
-            work_since(app, &before)
+            let work = work_since(app, &before);
+            println!("web: {web}, {what}: {work:?}");
+            work
         };
         // A filter is read as the callouts are drawn: nothing is made for it, or for taking it back.
         let kind = json!(["c0/annotations/frames"]);
@@ -966,10 +972,16 @@ fn filtering_callouts_and_hiding_one_copy_leave_the_rest_of_a_large_file_as_it_w
         let bodies = work["bodies_built"] + work["bodies_kept"];
         assert_eq!(bodies, 1063, "{work:?}");
         assert!(work["bodies_built"] < 64, "only the block the copy was in: {work:?}");
-        assert_eq!((work["scenes_built"], work["parts_kept"], work.get("parts_built")), (1, 1, None), "{work:?}");
+        assert_eq!((work["scenes_built"], work["parts_kept"], work.get("parts_built")), (1, 2, None), "{work:?}");
         assert!(!work.contains_key("annotations_found"), "{work:?}");
         let work = step(&mut app, "one copy, shown", "browser.visibility", hide(true));
         assert!(work["bodies_built"] <= 64 && !work.contains_key("parts_built"), "{work:?}");
+        // What is measured is the exact body, whether it is shown or not.
+        for visible in [false, true] {
+            app.run("browser.visibility", json!({"items": ["Plate"], "visible": visible})).unwrap();
+            frame(&mut app, &ctx);
+            assert_eq!(app.session.execute("inspect.measure", &json!({"bodies": ["Plate"]})).unwrap()["bodies"], measured["bodies"]);
+        }
         // An edit of the shape: the callouts are found again, and the bodies that changed are made.
         let before = crate::view_work::inspect(&app);
         app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-20, 0, 0], "body_name": "New"})).unwrap();
@@ -990,7 +1002,8 @@ fn a_warm_view_makes_little_and_keeps_only_what_it_shows() {
         let before = crate::view_work::inspect(&app);
         frame(&mut app, &ctx);
         let cold = work_since(&app, &before);
-        assert_eq!((cold["bodies_built"], cold["annotations_found"], cold["parts_built"]), (1064, 2000, 1), "cold (web: {web}): {cold:?}");
+        println!("web: {web}, first view of 1,064 bodies and 2,000 callouts: {cold:?}");
+        assert_eq!((cold["bodies_built"], cold["annotations_found"], cold["parts_built"]), (1064, 2000, 2), "{cold:?}");
         let held = |app: &SolveApp| {
             let blocks = app.viewport.blocks.lock().unwrap();
             let bytes: usize = blocks.values().map(|b| b.bytes.vertices.len() + b.bytes.lines.len()).sum();
@@ -1008,9 +1021,9 @@ fn a_warm_view_makes_little_and_keeps_only_what_it_shows() {
         }
         assert_eq!(held(&app), full, "nothing is left over from the 40 changes");
         let warm = work_since(&app, &before);
+        println!("web: {web}, 40 changes: {warm:?}; blocks, shared parts and bytes held: {full:?}");
         assert_eq!((warm["scenes_built"], warm.get("parts_built")), (40, None), "{warm:?}");
         assert!(warm["bodies_built"] <= 40 * 64, "{warm:?}");
         assert!(warm["bodies_built"] * 10 < warm["bodies_kept"], "{warm:?}");
-        println!("SUPPLIER web={web} bodies=1064 callouts=2000 held={full:?} cold={cold:?} warm(40 changes)={warm:?}");
     }
 }

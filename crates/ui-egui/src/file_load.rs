@@ -6070,7 +6070,16 @@ M30
         };
         let cancel = |h: &mut crate::scenario::Harness| {
             h.frames(3);
-            h.step(&json!({"click": {"handle": "file_loading:cancel"}})).unwrap();
+            // A click of its own: a scenario's waits for the worker, which is held here.
+            let at = crate::scenario::handle_at("file_loading:cancel").expect("the card's Cancel");
+            let (click, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+            let _ = crate::control::handle(&mut h.app, &h.ctx, &click);
+            h.frames(3);
+        };
+        // As the import options' Open does.
+        let open = |h: &mut crate::scenario::Harness, path: &str| {
+            let request = open_request(&h.app, path);
+            begin_request(&mut h.app, request).unwrap();
         };
         let minute = std::time::Duration::from_secs(60);
         let gate = |h: &mut crate::scenario::Harness| {
@@ -6081,14 +6090,14 @@ M30
         };
 
         let (started, release) = gate(&mut h);
-        h.app.open_path_async(&older);
+        open(&mut h, &older);
         started.recv_timeout(minute).unwrap();
         cancel(&mut h);
         release.send(()).unwrap();
         as_it_was(&mut h, "before it is read");
 
         h.app.file_load.hold_at = Some(0);
-        h.app.open_path_async(&older);
+        open(&mut h, &older);
         let began = std::time::Instant::now();
         while h.app.file_load.features().is_none_or(|(_, total)| total == 0) {
             assert!(began.elapsed() < minute, "the file's import was reached");
@@ -6097,7 +6106,7 @@ M30
         cancel(&mut h);
         as_it_was(&mut h, "at its import");
 
-        h.app.open_path_async(&older);
+        open(&mut h, &older);
         while h.app.file_load.running.as_ref().is_some_and(|r| r.progress.work().is_none()) {
             assert!(began.elapsed() < minute, "the file was read");
             std::thread::yield_now();
@@ -6105,7 +6114,7 @@ M30
         h.app.file_load.cancel();
         as_it_was(&mut h, "while it is read");
 
-        h.app.open_path_async(&older);
+        open(&mut h, &older);
         {
             let running = h.app.file_load.running.as_mut().unwrap();
             let done = running.rx.recv_timeout(minute).unwrap();
@@ -6119,10 +6128,10 @@ M30
 
         // The newer revision, opened while the older one's worker is still at it.
         let (started, release) = gate(&mut h);
-        h.app.open_path_async(&older);
+        open(&mut h, &older);
         started.recv_timeout(minute).unwrap();
         cancel(&mut h);
-        h.app.open_path_async(&newer);
+        open(&mut h, &newer);
         let bodies = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().bodies.len();
         while h.app.file_load.busy() {
             assert!(began.elapsed() < 3 * minute, "the newer revision came in");
