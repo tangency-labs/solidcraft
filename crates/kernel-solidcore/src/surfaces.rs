@@ -6224,7 +6224,7 @@ mod imp {
         match e {
             SmError::Refused(solidcore_ops::Error::FilledTwice { at: [x, y, z] })
             | SmError::RefusedWithDiagnostic { refusal: solidcore_ops::Error::FilledTwice { at: [x, y, z] }, .. } => failed(format!(
-                "two solids would take the same space at ({x:.3}, {y:.3}, {z:.3}): the solids overlap there, or their faces lie on each other and don't say which solid each is of. Stitch the faces of each solid on their own, then join them with Combine (Join)"
+                "two solids meet at ({x:.3}, {y:.3}, {z:.3}) and can't be told apart there. Stitch the faces of each solid on their own, then join them with Combine (Join)"
             )),
             e => sm("stitch")(e),
         }

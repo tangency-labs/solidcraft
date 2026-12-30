@@ -197,7 +197,7 @@ fn solids_that_overlap_are_told_to_be_joined_with_combine() {
     let sheets = |from: usize| (from..from + 6).map(|k| format!("Body{k}")).collect::<Vec<_>>();
     let all = [sheets(1), sheets(7)].concat();
     let said = s.execute("surface.stitch", &json!({"bodies": all, "body_name": "Sewn"})).unwrap_err().to_string();
-    assert!(said.contains("two solids would take the same space at ("), "{said}");
+    assert!(said.contains("two solids meet at (") && said.contains("can't be told apart there"), "{said}");
     assert!(said.ends_with("Stitch the faces of each solid on their own, then join them with Combine (Join)"), "{said}");
     assert!(!said.contains("solidcore") && !said.contains("SMLib"), "{said}");
     run(&mut s, "surface.stitch", json!({"bodies": sheets(1), "body_name": "Lower"}));

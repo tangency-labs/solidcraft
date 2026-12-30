@@ -2460,7 +2460,7 @@ impl std::fmt::Display for Error {
             ),
             Error::FilledTwice { at: [x, y, z] } => write!(
                 f,
-                "two solids would take the same space at ({x:.3}, {y:.3}, {z:.3}): the solids overlap there, or their faces lie on each other and don't say which solid each is of. Stitch the faces of each solid on their own, and join solids that overlap into one first"
+                "two solids meet at ({x:.3}, {y:.3}, {z:.3}) and can't be told apart there. Stitch the faces of each solid on their own"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
