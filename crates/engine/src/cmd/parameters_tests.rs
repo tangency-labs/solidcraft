@@ -792,6 +792,7 @@ fn an_import_follows_the_configuration_rules_as_a_change_does() {
     // A value outside the limit refuses the whole table, as `parameters.change` refuses the edit.
     let refused = err(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\nW,90 mm\n"}));
     assert!(refused.contains("Width range"), "{refused}");
+    assert!(refused.contains("W = 90 mm"), "{refused}");
     assert_eq!((expr_of(&mut s, "Enable"), expr_of(&mut s, "W")), ("1".to_string(), "10 mm".to_string()));
     assert!(rel(volume(&mut s), drilled) < 1e-9);
 
