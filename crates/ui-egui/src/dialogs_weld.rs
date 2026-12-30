@@ -649,7 +649,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         d.op_auto.pending = true;
         return true;
     }
-    let Ok(p) = request(d) else { return false };
+    let Ok(p) = request_in_unit(&app.session, d) else { return false };
     let shown = items.clone();
     // a spot follows the pointer before it is clicked: a disc of its diameter on the face under
     // the pointer, painted over the view (no weld is built and no body made for it, so it never
@@ -1563,6 +1563,53 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
     Ok(p)
 }
 
+/// [`request`] with the design's unit written into each formula, for `weld.create`, which reads the
+/// bare numbers of one in mm: `1/4` typed in an inch design goes as `(1/4) * 1 in`. A number alone goes
+/// as typed: the command reads it in the design's unit.
+pub(crate) fn request_in_unit(s: &solidcraft_engine::Session, d: &Dialog) -> Result<Value, String> {
+    let Kind::Weld(state) = &d.kind else { return request(d) };
+    let unit = crate::length_input::unit(&s.doc);
+    if unit == "mm" {
+        return request(d);
+    }
+    let written = |label: &str, text: &str| -> Result<Option<String>, String> {
+        if text.trim().is_empty() || crate::ui_kit::parse_number(text).is_some() {
+            return Ok(None);
+        }
+        let given = s.typed_length_text(text.trim());
+        given.map(Some).ok_or_else(|| format!("{label}: write the unit of each length in `{}`, as in `1 {unit}`", text.trim()))
+    };
+    // the intermittent lengths' pitch is put together from two boxes, so those are written first
+    let mut d = d.clone();
+    if state.panel.spans
+        && state.panel.extent_built()
+        && let Kind::Weld(state) = &mut d.kind
+    {
+        let p = &mut state.panel;
+        for (label, text) in [("Length", &mut p.span_length), ("Gap", &mut p.span_gap), ("Pitch", &mut p.span_pitch)] {
+            if let Some(given) = written(label, text)? {
+                *text = given;
+            }
+        }
+    }
+    let mut p = request(&d)?;
+    for size in ["/size", "/other_side/size"] {
+        for (key, value) in p.pointer_mut(size).and_then(Value::as_object_mut).into_iter().flatten().filter(|(key, _)| *key != "n") {
+            if let Some(given) = value.as_str().map(|text| written(key, text)).transpose()?.flatten() {
+                *value = json!(given);
+            }
+        }
+    }
+    for key in ["/root_gap", "/root_face", "/root_radius", "/pass_height", "/overlap", "/extent/0", "/extent/1"] {
+        if let Some(value) = p.pointer_mut(key)
+            && let Some(given) = value.as_str().map(|text| written(key.trim_start_matches('/'), text)).transpose()?.flatten()
+        {
+            *value = json!(given);
+        }
+    }
+    Ok(p)
+}
+
 /// What the edited weld was saved with and the panel has no control for, put into the request `p`
 /// as it was saved: an edit changes what the panel shows and nothing else. What belongs to the
 /// weld's type goes when another type is chosen.
@@ -1933,7 +1980,7 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
         Kind::Weld(state) if state.panel.size_by_leg => "z",
         _ => "a",
     };
-    let measured = request(d).and_then(|mut weld| {
+    let measured = request_in_unit(&app.session, d).and_then(|mut weld| {
         if let Some(raw) = weld.as_object_mut() {
             for key in ["replace", "size", "symbol"] {
                 raw.remove(key);
@@ -2003,7 +2050,7 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
             state.mixed.at = k;
             state.panel = row.1.clone();
         }
-        match request(d).and_then(|p| app.run("weld.create", p)) {
+        match request_in_unit(&app.session, d).and_then(|p| app.run("weld.create", p)) {
             Ok(created) => made.extend(created.get("id").and_then(Value::as_u64)),
             Err(why) => {
                 failed = Some((k, why));
@@ -2054,7 +2101,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
             }
         }
         WeldPanelEvent::Done | WeldPanelEvent::NewBead => {
-            let result = request(d).and_then(|p| {
+            let result = request_in_unit(&app.session, d).and_then(|p| {
                 if let Kind::Weld(state) = &d.kind {
                     crate::weld_panel::symbol::look(&state.panel)?;
                     crate::weld_panel::symbol::bead_colour(&state.panel)?;

@@ -6651,8 +6651,8 @@ fn section_lengths_are_in_the_design_units() {
 }
 
 /// In an inch design the commands read a formula's bare numbers in mm, where a bare number alone is in
-/// inches (#43834). Scripts rely on both, so that waits for the versioned rule (#23215): a section, a
-/// Thickness limit and an inserted profile are what they were.
+/// inches (#43834, #43694). Scripts rely on both, so that waits for the versioned rule (#23215): a
+/// section, a Thickness limit, an inserted profile and a weld are what they were.
 #[test]
 fn a_scripts_formula_without_a_unit_reads_as_before_in_an_inch_design() {
     let mut s = Session::default();
@@ -6679,6 +6679,10 @@ fn a_scripts_formula_without_a_unit_reads_as_before_in_an_inch_design() {
         beside["at"] = json!([100 * i, 0]);
         let r = run(&mut s, "frame.profile.insert", beside);
         assert!((r["section"]["width"].as_f64().unwrap() - mm).abs() < 1e-9, "{text}: {r}");
+        let weld = json!({"weld_type": "fillet", "size": {"z": text}, "extent": [text, "3 in"]});
+        let weld = crate::cmd::weld::settings_of(&s, &weld).unwrap();
+        assert!((weld.size["z"] - mm).abs() < 1e-9 && (weld.extent.unwrap()[0] - mm).abs() < 1e-9, "{text}: {weld:?}");
+        assert_eq!(weld.expressions.get("size.z").map(String::as_str), (text == "p + 1/8").then_some(text));
     }
 }
 
