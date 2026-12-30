@@ -2468,6 +2468,20 @@ fn picked_item_remove_and_paired_values_have_independent_targets() {
     assert_eq!(y, "25");
 }
 
+/// A word before the second value only ("X 20 to 40") does not make its editor narrower.
+#[test]
+fn a_pair_with_one_caption_has_editors_of_one_width() {
+    let ctx = super::test_support::context();
+    let (mut from, mut to) = ("20 mm".to_owned(), "40 mm".to_owned());
+    super::test_support::frame(&ctx, vec![], |ui| {
+        value_pair(ui, "X", [&mut from, &mut to], ["", "to"], Some(["X from", "X to"]));
+    });
+    let row = solidcraft_ui_registry::rect_of("dialog:row:X").unwrap();
+    let editors = ["X from", "X to"].map(|name| solidcraft_ui_registry::rect_of(&format!("dialog:widget:{name}")).unwrap());
+    assert!((editors[0].width() - editors[1].width()).abs() < 1.5, "{editors:?}");
+    assert!(editors[1].left() > editors[0].right() + Tokens::get().space_8 && row.contains_rect(editors[1]), "{editors:?} in {row:?}");
+}
+
 #[test]
 fn gallery_rows_share_a_label_column_after_measurement_in_both_themes() {
     let previous = solidcraft_theme::is_dark();
