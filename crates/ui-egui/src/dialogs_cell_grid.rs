@@ -50,14 +50,6 @@ pub(crate) fn input_touched(kind: &Kind, extra: &mut Map<String, Value>, i: usiz
     }
 }
 
-/// A corner, the origin or a snap point (an edge's middle or end, a hole's centre), each picked as
-/// a vertex with its point; a sketch point; a construction point.
-const ANCHOR_PICKS: crate::selection::Accept = crate::selection::VERTICES
-    | crate::selection::ORIGIN
-    | crate::selection::SNAP_POINTS
-    | crate::selection::POINTS
-    | crate::selection::CONSTRUCTION_POINTS;
-
 #[derive(Clone, Debug)]
 pub struct CellGrid {
     /// An index into [`MODES`].
@@ -190,7 +182,8 @@ fn inputs() -> Vec<SelInput> {
         SelInput::new("ui.profiles", PROFILES, true),
         SelInput::new("ui.bodies", BODY_OR_FEATURE, true),
         // A short label keeps the form's label column narrow; the tip says what none means.
-        SelInput::new("Anchor", ANCHOR_PICKS, false).tip("ui.cell_grid.anchor_tip"),
+        // The command keeps the place picked, not the point itself.
+        SelInput::point("Anchor").tip("ui.cell_grid.anchor_tip"),
         // One profile: its sketch is the cell sketch. Shown with the Sketch shape only, under it.
         SelInput::new(CELL_SKETCH, PROFILES, false).tip("ui.cell_grid.cell_sketch_tip").follows_control(),
     ]
@@ -628,6 +621,8 @@ pub(crate) fn anchor_point(app: &SolveApp, pick: &Sel) -> Option<Vec3> {
     let world = crate::open_meshing::session_world(&app.session);
     match pick {
         Sel::Vertex { point, .. } => Some(*point),
+        // A round edge stands for its centre (Offset Plane's Through point).
+        Sel::Edge { body, index, .. } => crate::dialogs::edge_circle_in(&world, body, *index).map(|(centre, ..)| centre),
         Sel::SketchPoint { id } => crate::canvas::sketch_point_at(app, &world, id),
         Sel::ConstructionPoint { name, feature } => {
             // The session's world already has a component's construction where it is placed. The
