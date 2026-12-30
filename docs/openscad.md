@@ -20,8 +20,16 @@ code. Lengths are in millimetres, angles in degrees.
 | Rectangular and circular patterns | a `for` loop with the pattern's count and spacing |
 | Mirror, Move, placed components | `translate`, `rotate`, `multmatrix` |
 
-Dimensions keep their expressions (`width / 2 - wall`). The points of a sketch are written as
-numbers, at the values they have now: OpenSCAD has no sketch constraints. A circle with a radius or
+Dimensions keep their expressions (`width / 2 - wall`). A sketch on a plane offset by an expression
+stands at that expression, so a boss on top of a plate stays on it when the plate's thickness
+changes. A sketch on a face of the model stands at the height it has now.
+
+OpenSCAD has no sketch constraints, so the export finds out what the sketch's length dimensions do:
+it solves the sketch again with each of them changed. In an extruded profile of straight lines and
+whole circles, corners and centres that move by the dimension, or by whole halves of it, are written
+with it (`square([d1, d2])`). Everything else stays a number at the value it has now: a corner an
+angle places, an outline with arcs or splines, a sketch with free corners or with geometry projected
+from the model, and the profile of a revolve. A circle with a radius or
 diameter dimension keeps the dimension. A dimension whose expression OpenSCAD cannot work out
 (`sinh(n) * wall`, a point's coordinate) is written as the number it has now, and does not follow its
 parameters.
@@ -30,6 +38,10 @@ A pattern of features or joined bodies is one loop, so its count follows its par
 that makes bodies writes each of them as a body of its own: their places follow the spacing or the
 angle, but there are as many as when the file was written. A step that changes nothing in the design,
 such as a pattern with a count of 1, is not written.
+
+A box, a cylinder or an extrusion that cuts is written 0.01 mm longer on each side where the cut
+comes out of the body, as a hole is. Otherwise the two faces lie in one plane, and OpenSCAD's preview
+(F5) flickers there. The floor of a pocket stays where it is.
 
 Components stand where the view shows them, also after a move that is not captured yet.
 

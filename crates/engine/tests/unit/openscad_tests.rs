@@ -530,6 +530,12 @@ fn exported(s: &mut Session, name: &str, mut p: Value) -> (String, Value) {
 fn written(s: &mut Session, name: &str) -> (String, Value) {
     let (text, reply) = exported(s, name, json!({}));
     let (shapes, _) = Reader::read(&text);
+    draws(s, &shapes, &text);
+    (text, reply)
+}
+
+/// These shapes, read from `text`, are the solids the design shows now.
+fn draws(s: &mut Session, shapes: &[Holds], text: &str) {
     let world = s.world_state().unwrap();
     let bodies: Vec<_> = world.bodies.iter().filter(|b| b.is_closed()).collect();
     assert_eq!(shapes.len(), bodies.len(), "{text}");
@@ -538,7 +544,7 @@ fn written(s: &mut Session, name: &str) -> (String, Value) {
         (Vec3::new(l.x.min(b.min.x), l.y.min(b.min.y), l.z.min(b.min.z)), Vec3::new(h.x.max(b.max.x), h.y.max(b.max.y), h.z.max(b.max.z)))
     });
     let round = cad_geom::csg::spread(low - (high - low), high + (high - low), 21);
-    for (k, (body, holds)) in bodies.iter().zip(&shapes).enumerate() {
+    for (k, (body, holds)) in bodies.iter().zip(shapes).enumerate() {
         let mut points = cad_geom::csg::spread(boxes[k].min, boxes[k].max, 17);
         points.extend(&round);
         points.extend(boxes.iter().enumerate().filter(|(i, _)| *i != k).flat_map(|(_, b)| cad_geom::csg::spread(b.min, b.max, 7)));
@@ -552,7 +558,19 @@ fn written(s: &mut Session, name: &str) -> (String, Value) {
             .collect();
         assert!(wrong.is_empty(), "{}: {} of {} points, first {:?}\n{text}", body.name, wrong.len(), points.len(), wrong.first());
     }
-    (text, reply)
+}
+
+/// With each of these variables changed in the text, from one value to another, the file draws what
+/// the design gives once its own parameters are changed the same way.
+fn follows(s: &mut Session, text: &str, changes: &[(&str, &str, &str)]) {
+    let mut changed = text.to_string();
+    for (name, from, to) in changes {
+        let line = format!("\n{name} = {from};");
+        assert_eq!(changed.matches(&line).count(), 1, "`{name} = {from};` in\n{text}");
+        changed = changed.replace(&line, &format!("\n{name} = {to};"));
+        run(s, "parameters.change", json!({"name": name, "expression": format!("{to} mm")}));
+    }
+    draws(s, &Reader::read(&changed).0, &changed);
 }
 
 fn warnings(reply: &Value) -> String {
@@ -801,6 +819,35 @@ fn turns_follow_their_parameters() {
     assert!(!any(&beside, [-20.0, 200.0, 2.0]) && any(&beside, [-30.0, 200.0, 2.0]), "the axis moves\n{text}");
 }
 
+/// Two copies over more than half a turn: the placement of the second reads as a turn the other way
+/// round, and the step written is still the pattern's own, so more copies go where the design puts them.
+#[test]
+fn a_ring_of_two_over_more_than_half_a_turn_follows_its_count() {
+    for (angle, three) in [("270 deg", 135.0), ("-270 deg", -135.0), ("200 deg", 100.0), ("180 deg", 90.0)] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": "none"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 5, "body_name": "Disc", "operation": "new_body"}));
+        run(&mut s, "solid.hole", json!({"position": [30, 0, 5], "direction": [0, 0, -1], "diameter": 4, "name": "Drill"}));
+        run(
+            &mut s,
+            "solid.pattern.circular",
+            json!({"features": ["Drill"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": "n", "angle": angle}),
+        );
+        let (text, _) = written(&mut s, "two");
+        assert_eq!(text.matches("n = 2;").count(), 1, "{text}");
+        let hole = |bodies: &[Holds], degrees: f64| {
+            let (s, c) = degrees.to_radians().det_sin_cos();
+            !bodies.iter().any(|b| b([30.0 * c, 30.0 * s, 2.0]))
+        };
+        let (two, _) = Reader::read(&text);
+        let (more, _) = Reader::read(&text.replace("n = 2;", "n = 3;"));
+        assert!(hole(&two, 0.0) && hole(&two, 2.0 * three) && !hole(&two, three), "two over {angle}\n{text}");
+        for (at, there) in [(0.0, true), (three, true), (2.0 * three, true), (-three, false)] {
+            assert_eq!(hole(&more, at), there, "three over {angle}, at {at}\n{text}");
+        }
+    }
+}
+
 /// A pattern that makes bodies writes each as its own, and their places follow the spacing.
 #[test]
 fn bodies_of_a_pattern_follow_its_spacing() {
@@ -965,4 +1012,112 @@ fn a_component_is_written_where_it_was_moved() {
     run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [0, 70, 0], "capture": false}));
     let (text, _) = written(&mut s, "moved");
     assert!(text.contains("translate([0, 70, 0])"), "{text}");
+}
+
+/// A plate dimensioned by two parameters, with a boss and a bore drawn on planes offset by its
+/// thickness: every one of them is where the design has it for other values of the three.
+#[test]
+fn planes_and_rectangles_follow_their_parameters() {
+    let mut s = crate::session();
+    for (name, value) in [("width", "80 mm"), ("depth", "50 mm"), ("thickness", "8 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "width"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "depth"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": "thickness"}));
+    let circle = |s: &mut Session, plane: Value, radius: f64| {
+        run(s, "sketch.create", plane);
+        run(s, "sketch.circle.center", json!({"center": [40, 25], "radius": radius}));
+    };
+    circle(&mut s, json!({"plane": "XY", "offset": "thickness"}), 12.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch2", "distance": 14, "operation": "join"}));
+    circle(&mut s, json!({"plane": "XY", "offset": "thickness + 14 mm"}), 6.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch3", "distance": "thickness + 14 mm", "direction": "negative", "operation": "cut"}));
+    let (text, reply) = written(&mut s, "plate");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    for says in ["translate([40, 25, thickness])", "translate([40, 25, -0.01])", "cylinder(h = thickness + 14 + 0.02, r = 6);"] {
+        assert!(text.contains(says), "no `{says}` in\n{text}");
+    }
+    follows(&mut s, &text, &[("thickness", "8", "5")]);
+    follows(&mut s, &text.replace("\nthickness = 8;", "\nthickness = 5;"), &[("width", "80", "100"), ("depth", "50", "60")]);
+}
+
+/// Holes at a dimensioned pitch, one as large as the other by a constraint, a rectangle about the
+/// origin on an offset construction plane, and a revolve on an offset plane follow; a triangle whose
+/// height is no multiple of its base keeps its numbers, for half of it following would be another shape.
+#[test]
+fn a_sketch_follows_its_dimensions_or_stays_numbers() {
+    let mut s = crate::session();
+    for (name, value) in [("gap", "30 mm"), ("bore", "6 mm"), ("up", "20 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "diameter": 6}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-10, 20], "diameter": 6}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": "c1", "b": "c2"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": "bore"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "c2.center"], "type": "horizontal", "value": "gap"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1.center", "origin"], "type": "horizontal", "value": 20}));
+    for circle in ["c1.center", "c2.center"] {
+        run(&mut s, "sketch.dimension", json!({"entities": [circle, "origin"], "type": "vertical", "value": "up"}));
+    }
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 10, "operation": "cut"}));
+    let (text, _) = written(&mut s, "pitch");
+    follows(&mut s, &text, &[("gap", "30", "45"), ("bore", "6", "14"), ("up", "20", "12")]);
+
+    let mut s = crate::session();
+    for (name, value) in [("wide", "40 mm"), ("deep", "20 mm"), ("up", "6 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "up", "name": "Shelf"}));
+    run(&mut s, "sketch.create", json!({"plane": "Shelf"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [20, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "wide"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": "deep"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": "up"}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [60, 5], [70, 5], [70, 0]], "closed": true}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch2", "axis": "l1", "angle": "90 deg", "operation": "new_body"}));
+    let (text, reply) = written(&mut s, "centred");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    follows(&mut s, &text, &[("wide", "40", "30"), ("deep", "20", "44"), ("up", "6", "17")]);
+
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "40 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 23.094010767585033]], "closed": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "origin"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "l2"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "long"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l3"], "type": "angle", "value": "30 deg"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
+    let (text, _) = written(&mut s, "slope");
+    assert!(text.contains("[0, 0], [40, 0], [40, 23.094010768]"), "{text}");
+}
+
+/// A cutting tool stands out of the body on each side where the cut comes out of it, so that no skin
+/// is left there and the preview is clean, and nowhere else: the floor of a pocket stays where it
+/// is, also when it is the copy of a hole that goes through.
+#[test]
+fn a_cut_stands_out_only_where_it_leaves_the_body() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 5, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 3}));
+    let shaft = json!({"sketch": "Sketch1", "distance": 5, "direction": "negative", "operation": "cut", "name": "Shaft"});
+    run(&mut s, "solid.extrude", shaft);
+    let (text, _) = written(&mut s, "through");
+    assert!(text.contains("cube([30 + 0.01, 20 + 0.02, 5 + 0.01]);"), "open on four sides, not towards the block\n{text}");
+    assert!(text.contains("cylinder(h = 5 + 0.02, r = 3);"), "{text}");
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Shaft"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40}));
+    let (text, _) = written(&mut s, "blind");
+    let (shapes, _) = Reader::read(&text);
+    assert!(shapes[0]([50.0, 10.0, 4.995]) && !shapes[0]([50.0, 10.0, 5.005]), "the floor under the copy\n{text}");
+    assert!(shapes[0]([30.005, 10.0, 2.0]) && shapes[0]([10.0, 3.0, 5.005]), "the walls the cut box leaves\n{text}");
 }

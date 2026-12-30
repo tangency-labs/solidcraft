@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 
-use crate::affine::{IDENTITY, Matrix, apply_point, concat};
+use crate::affine::{apply_point, concat, Matrix, IDENTITY};
 use crate::det::DetMath;
 use crate::prelude::*;
 use crate::ring::Ring;
@@ -211,6 +211,33 @@ impl Facets {
     }
 }
 
+/// The box round the box from `low` to `high` once `place` has placed it.
+#[must_use]
+pub fn box_at(place: &Matrix, [low, high]: [[f64; 3]; 2]) -> [Vec3; 2] {
+    let (mut from, mut to) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for corner in 0..8_u8 {
+        let (mut p, mut bit) = (low, 1_u8);
+        for (v, h) in p.iter_mut().zip(&high) {
+            if corner & bit != 0 {
+                *v = *h;
+            }
+            bit <<= 1;
+        }
+        let q = apply_point(place, p);
+        for ((f, t), v) in from.iter_mut().zip(&mut to).zip(q) {
+            *f = f.min(v);
+            *t = t.max(v);
+        }
+    }
+    [Vec3::from(from), Vec3::from(to)]
+}
+
+/// Whether two boxes share some space; two that only touch do not.
+#[must_use]
+pub fn boxes_overlap([a, b]: [Vec3; 2], [c, d]: [Vec3; 2]) -> bool {
+    a.x < d.x && c.x < b.x && a.y < d.y && c.y < b.y && a.z < d.z && c.z < b.z
+}
+
 /// Whether `p` lies in an odd number of the outlines.
 fn in_outlines(loops: &[Ring<Vec2>], p: Vec2) -> bool {
     loops.iter().filter(|ring| ring.contains(p)).count() % 2 == 1
@@ -230,24 +257,7 @@ impl Solid {
     /// The boxes, in space, of the pieces that add material: `place` takes the solid there. What
     /// is cut away or left by an intersection is not taken off them.
     fn pieces(&self, place: &Matrix, out: &mut Vec<[Vec3; 2]>) {
-        let mut add = |low: [f64; 3], high: [f64; 3]| {
-            let (mut from, mut to) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            for corner in 0..8_u8 {
-                let (mut p, mut bit) = (low, 1_u8);
-                for (v, h) in p.iter_mut().zip(&high) {
-                    if corner & bit != 0 {
-                        *v = *h;
-                    }
-                    bit <<= 1;
-                }
-                let q = apply_point(place, p);
-                for ((f, t), v) in from.iter_mut().zip(&mut to).zip(q) {
-                    *f = f.min(v);
-                    *t = t.max(v);
-                }
-            }
-            out.push([Vec3::from(from), Vec3::from(to)]);
-        };
+        let mut add = |low, high| out.push(box_at(place, [low, high]));
         match self {
             Solid::Block(size) => add([0.0; 3], *size),
             Solid::Cone {
