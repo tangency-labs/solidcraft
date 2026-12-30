@@ -193,8 +193,8 @@ fn shell_thicker_than_half_a_step_keeps_the_step_solid() {
 /// --save`): an 80 x 60 x 40 plate with two slots 10 wide (x 35..45) through it along y, at
 /// z 8..14 and 20..26, shelled open at x = 0. Its wall was changed from 2 mm to 3.5 mm, more
 /// than half the 6 mm bridge, which 0.69.0 refused: the saved plate is the slotted block,
-/// 80·60·40 - 2·10·60·6 = 184800. Opened, that is shown, the rebuild says the plate came out
-/// differently and keeps it, and Undo shows it shelled. The grown slots (z 4.5..17.5 and
+/// 80·60·40 - 2·10·60·6 = 184800. Opened, that is shown, the rebuild says the shell builds now
+/// and shows the plate shelled, and Undo shows it as saved. The grown slots (z 4.5..17.5 and
 /// 16.5..29.5) overlap, one post 17 x 53 from z 4.5 to 29.5 across the cavity 76.5 x 53 x 33, so
 /// the cavity is 53 (76.5·33 - 17·25) = 111273.5 and the plate 73526.5.
 #[test]
@@ -205,9 +205,9 @@ fn shell_of_in_line_slots_refused_by_0_69_0_builds_on_open() {
     let slotted = 184800.0;
     assert!((total_volume(&s) - slotted).abs() < 1e-6, "shown as 0.69.0 saved it: {}", total_volume(&s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Plate");
     assert!((total_volume(&s) - slotted).abs() < 1e-6, "kept as saved: {}", total_volume(&s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((total_volume(&s) - 73526.5).abs() < 1e-6, "{}", total_volume(&s));
     assert_eq!(s.model.state().bodies.len(), 1);
@@ -306,6 +306,30 @@ fn a_shell_leaves_a_wide_dome_solid_only_where_0_69_0_did_and_says_so() {
             }
         }
     }
+}
+
+/// The same of a sealed hollow with the shape of that plate, in a 100 x 100 x 80 block with an edge
+/// rounded 15 beside its opened top, its walls 3 outward (#42675). The hollow takes a wall too, 3
+/// into it: a space of 54 x 54 x 14 is left, and its dome, radius 20 and 5.5 high, is full. That wall
+/// is thicker than 3 and is said, as without the opening. The hollow's wall touches no other: two bodies.
+///
+/// Volume: the hollow, 60 x 60 x 20 and half a cone, less that space; and the block's walls, the block
+/// grown less the block. Grown, it is 106 long and its section 106 x 83, with 3 x 18 more over the
+/// round and the corner outside a round of 18 less, `(1 - π/4) 18²`.
+#[test]
+fn a_domed_hollow_beside_an_opened_face_says_where_its_wall_is_thicker() {
+    let mut s = domed_plate(20.0, 5.5, false);
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    run(&mut s, "solid.box", json!({"corner": [-50, -50, -40], "length": 100, "width": 100, "height": 80, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, -50, 40]], "radius": 15}));
+    run(&mut s, "solid.combine", json!({"target": "P", "tools": ["A"], "operation": "cut"}));
+    run(&mut s, "solid.shell", json!({"body": "P", "faces": [[0, 10, 40]], "thickness": 3, "direction": "outside"}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let hollow = 60.0 * 60.0 * 20.0 + PI * 20.0 * 20.0 * 5.5 / 6.0;
+    let walls = 106.0 * (106.0 * 83.0 + 3.0 * 18.0 - corner(18.0)) - 100.0 * (100.0 * 80.0 - corner(15.0));
+    let (got, want) = (total_volume(&s), walls + hollow - 54.0 * 54.0 * 14.0);
+    assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+    says_the_wall_under_the_dome(s.model.results.last().and_then(|r| r.warning.as_deref()), 20.0, 5.5);
 }
 
 /// `shell-low-dome-pointed-0.69.0.sc`, saved by SolidCraft 0.69.0: that plate with the pointed

@@ -977,7 +977,21 @@ fn unproved(label: &str, why: &str) -> KernelError {
 /// when it closes the gap. Refused when they share no edge.
 pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
     target.require_brep("join")?;
-    let joined = crate::surfaces::stitch(&[target, made], CROSS_TOLERANCE)?;
+    sewn_along_an_edge(target, made, crate::surfaces::stitch)
+}
+
+/// [`boundary_join`], the two sewn by `stitch` within the tolerance it is given (the router's, for
+/// bodies another kernel holds: that kernel sews them).
+pub fn boundary_join_with(target: &Body, made: &Body, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
+    for body in [target, made] {
+        body.refuse_mesh("join")?;
+    }
+    sewn_along_an_edge(target, made, stitch)
+}
+
+/// `target` and `made` sewn by `stitch`, refused where no edge of one joined the other's.
+fn sewn_along_an_edge(target: &Body, made: &Body, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
+    let joined = stitch(&[target, made], CROSS_TOLERANCE)?;
     if joined.edge_count() == target.edge_count() + made.edge_count() {
         return Err(KernelError::Invalid("the surface shares no edge with the body it joins".into()));
     }
@@ -1093,7 +1107,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
                 pieces.push(solidcore_record::brep::OrientedEdge {
                     edge: index(edge)?,
                     forward,
-                    pcurve: uv_line(uv(interval[0]), uv(interval[1]), interval),
+                    pcurve: uv_line(uv(interval[0]), uv(interval[1]), interval).into(),
                 });
             }
             if !forward {
@@ -1127,7 +1141,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
             let edge = index(parts.edges.len())?;
             let vertices = [index(e[0])?, index(e[1])?];
             parts.edges.push(solidcore_record::brep::Edge { nurbs: None, curve: curve.clone(), interval, vertices, tolerance, uses: Vec::new() });
-            pieces.push(solidcore_record::brep::OrientedEdge { edge, forward, pcurve: uv_line(uv(w[0]), uv(w[1]), interval) });
+            pieces.push(solidcore_record::brep::OrientedEdge { edge, forward, pcurve: uv_line(uv(w[0]), uv(w[1]), interval).into() });
         }
         if !forward {
             pieces.reverse();
