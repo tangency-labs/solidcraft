@@ -607,6 +607,15 @@ impl Brep {
         r
     }
 
+    /// The last of several blends made one after the other, with the bosses they left hanging
+    /// where a wall was (`left`) carried on down to them, and whether there were any
+    /// ([`solidcore_ops::carry_bosses_down`]).
+    pub fn carry_bosses_down(&self, left: &solidcore_ops::LeftBosses) -> Result<(Brep, bool)> {
+        let r = core::blend::carry_bosses_down(self.core(), left).map(|(b, carried)| (Brep::made_core(b), carried));
+        trace::call("carry_bosses_down", &[self], &r, |(b, _)| vec![b.id], || json!({}));
+        r
+    }
+
     /// [`Brep::blend_dropping`] taking edge indices directly in SMLib's edge order instead of
     /// picking them by 3D proximity.
     pub fn blend_dropping_edges(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {

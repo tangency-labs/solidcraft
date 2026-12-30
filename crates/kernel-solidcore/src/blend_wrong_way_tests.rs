@@ -53,3 +53,147 @@ fn a_chamfer_of_a_hole_rim_still_builds() {
     let want = std::f64::consts::PI * (5.0 + 1.0 / 3.0);
     assert!((taken - want).abs() < 0.02 * want, "{taken} vs {want}");
 }
+
+/// Both long edges of a step's wall rounded larger than the wall is high, with a pin on the wall:
+/// the top edge's round takes the wall away, and the foot's is made after it. The pin was left
+/// ending at the old wall, a gap behind it (#40639, #43452). It goes on down to the rounds, as a
+/// pin joined after them does; one near the foot, whose gap the foot's round fills, stays as the
+/// rounds leave it.
+#[test]
+fn a_pin_on_a_wall_that_two_rounds_take_away_goes_on_down_to_them() {
+    let _keep = crate::fillet_overflow_scope(FilletOverflow::KeepEdges);
+    for (wall, top, radius, pin) in [(8.066, 15.682, 6.068, (4.724, 4.712, 11.862, 0.55)), (7.4264, 14.7425, 5.0343, (17.0, 1.9197, 10.8589, 0.4648))]
+    {
+        let p = Vec2::new;
+        let corners = [p(0.0, 0.0), p(20.0, 0.0), p(20.0, top), p(wall, top), p(wall, 10.0), p(0.0, 10.0)];
+        let segs = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect();
+        let plane = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let step = crate::extrude(&plane, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 30.0).unwrap().remove(0);
+        let (x, y, z, r) = pin;
+        let pin = crate::cylinder(Vec3::new(x, y, z), Vec3::Y, r, wall - y + 3.0).unwrap();
+        let round = |b: &Body| {
+            let picks = [Vec3::new(0.31, wall, top), Vec3::new(0.31, wall, 10.0)];
+            crate::fillet_removing(b, &picks, radius, FilletTurn::MitreFirst).unwrap().0
+        };
+        let got = round(&boolean(&step, &pin, BoolOp::Union).unwrap().unwrap());
+        let bare = round(&step);
+        let want = boolean(&bare, &pin, BoolOp::Union).unwrap().unwrap();
+        assert!(got.validity().is_empty(), "{:?}", got.validity());
+        assert_eq!(got.face_count(), want.face_count(), "radius {radius}");
+        // (the later round's edge is one the first round made, which no history over both can tell yet)
+        assert_eq!(got.history().is_some(), bare.history().is_some(), "radius {radius}");
+        let (got, want) = (crate::measure(&got).unwrap().volume, crate::measure(&want).unwrap().volume);
+        assert!((got - want).abs() < 1e-9 * want, "radius {radius}: {got} vs {want}");
+    }
+}
+
+/// A pin on a wall with three edges: the end of a channel with a V section, 10 deep and as wide as
+/// the block. The round of the wall's top edge, 15, takes the wall away. The pin's foot, one circle,
+/// made the wall's fourth edge, and the wall was taken for a plain one with nothing on it, the pin
+/// left ending at the old wall (#40639).
+///
+/// By hand: the pin adds its length in front of the wall, 5, times its section, and behind it the
+/// depth of the round at each height over the section: `15 - sqrt(225 - (11.5 - t)^2)` at `t` under the
+/// pin's axis, 3.5 under the top, times the chord there. With `t = sin a` that is smooth and
+/// periodic in `a`, so the sum over even steps is right to rounding.
+#[test]
+fn a_pin_on_a_wall_with_three_edges_goes_on_down_to_the_round() {
+    let p = Vec2::new;
+    let line = |corners: [Vec2; 3]| corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect();
+    let block = crate::box_solid(Vec3::new(-30.0, -30.0, -40.0), Vec3::new(30.0, 30.0, 0.0)).unwrap();
+    // (its sides run on past the block's upright edges)
+    let section = Region2 { outer: Loop2 { segs: line([p(0.0, -10.0), p(36.0, 2.0), p(-36.0, 2.0)]) }, holes: vec![] };
+    let across = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    let channel = crate::extrude(&across, &[section], 0.0, 40.0).unwrap().remove(0);
+    let part = boolean(&block, &channel, BoolOp::Cut).unwrap().unwrap();
+    let pin = crate::cylinder(Vec3::new(0.0, -5.0, -3.5), Vec3::Y, 1.0, 9.0).unwrap();
+    let pinned = boolean(&part, &pin, BoolOp::Union).unwrap().unwrap();
+    let volume = |b: &Body| crate::measure(b).unwrap().volume;
+    assert!((volume(&pinned) - volume(&part) - 5.0 * std::f64::consts::PI).abs() < 1e-6, "the pin stands on the wall");
+    let round = |b: &Body| crate::fillet_removing(b, &[Vec3::ZERO], 15.0, FilletTurn::MitreFirst).unwrap().0;
+    let (bare, got) = (round(&part), round(&pinned));
+    assert!(got.validity().is_empty(), "{:?}", got.validity());
+    assert_eq!(got.material_region_count(), 1);
+    let steps = 64;
+    let a = std::f64::consts::PI / f64::from(steps);
+    let behind: f64 = (0..steps)
+        .map(|i| {
+            let (t, c) = ((f64::from(i) + 0.5) * a - std::f64::consts::FRAC_PI_2).sin_cos();
+            2.0 * c * c * (15.0 - (225.0 - (11.5 - t) * (11.5 - t)).sqrt()) * a
+        })
+        .sum();
+    let (added, want) = (volume(&got) - volume(&bare), 5.0 * std::f64::consts::PI + behind);
+    assert!((added - want).abs() < 1e-6, "{added} vs {want}");
+}
+
+/// [`a_pin_on_a_wall_that_two_rounds_take_away_goes_on_down_to_them`] for a thin pin that leans 10.5
+/// degrees and that the top's round leaves loose: the foot's round comes out past most of the pin's end
+/// at the old wall, and caught it there with a gap of 0.0001 mm³ left beside itself, in one piece and
+/// without a word. The rounds are refused, naming the pin.
+#[test]
+fn a_thin_leaning_pin_that_the_later_round_catches_with_a_gap_under_it_is_refused() {
+    let _keep = crate::fillet_overflow_scope(FilletOverflow::KeepEdges);
+    let p = Vec2::new;
+    let corners = [p(0.0, 0.0), p(30.0, 0.0), p(30.0, 13.4872), p(7.2607, 13.4872), p(7.2607, 10.0), p(0.0, 10.0)];
+    let segs = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect();
+    let plane = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+    let step = crate::extrude(&plane, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 30.0).unwrap().remove(0);
+    let way = Vec3::new(0.1818423065277999, 0.983327705069195, 0.0);
+    let pin = crate::cylinder(Vec3::new(13.09, 6.0403, 11.0065), way, 0.10353, 6.8668).unwrap();
+    let picks = [Vec3::new(0.31, 7.2607, 13.4872), Vec3::new(0.31, 7.2607, 10.0)];
+    let part = boolean(&step, &pin, BoolOp::Union).unwrap().unwrap();
+    let made = crate::fillet_removing(&part, &picks, 3.6657, FilletTurn::MitreFirst);
+    let e = made.map(|(b, _)| crate::measure(&b).unwrap().volume).expect_err("refused");
+    assert!(e.to_string().contains("take away the wall under the boss at (13.2"), "{e}");
+}
+
+/// [`a_pin_on_a_wall_that_two_rounds_take_away_goes_on_down_to_them`] for a pin with a hole down its
+/// middle that ends at the wall, or 0.3 short of or behind it. The foot's round comes out past the
+/// wall at the hole's height: made with the pin still loose behind, it ran on into the hole (0.007 to
+/// 0.08 mm³), and with the pin standing on the first round it doesn't build. So both rounds together
+/// are refused, naming the pin, as before both could be made in turn. The top's alone keeps the hole
+/// as if it had been cut last.
+#[test]
+fn a_hole_in_a_pin_on_a_wall_that_rounds_take_away_is_never_filled() {
+    let _keep = crate::fillet_overflow_scope(FilletOverflow::KeepEdges);
+    let p = Vec2::new;
+    let corners = [p(0.0, 0.0), p(24.0, 0.0), p(24.0, 16.0), p(9.0, 16.0), p(9.0, 10.0), p(0.0, 10.0)];
+    let segs = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect();
+    let plane = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+    let step = crate::extrude(&plane, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 30.0).unwrap().remove(0);
+    let pin = crate::cylinder(Vec3::new(12.0, 6.5, 12.2), Vec3::Y, 1.5, 10.5).unwrap();
+    let (top, foot) = (Vec3::new(0.31, 9.0, 16.0), Vec3::new(0.31, 9.0, 10.0));
+    let round = |b: &Body, picks: &[Vec3], radius: f64| crate::fillet_removing(b, picks, radius, FilletTurn::MitreFirst).map(|(b, _)| b);
+    let bare = round(&step, &[top], 6.3).unwrap();
+    for past in [-0.3, 0.0, 0.3] {
+        let hole = crate::cylinder(Vec3::new(12.0, 5.5, 12.2), Vec3::Y, 0.8, 3.5 + past).unwrap();
+        let with_pin = |b: &Body| boolean(&boolean(b, &pin, BoolOp::Union).unwrap().unwrap(), &hole, BoolOp::Cut).unwrap().unwrap();
+        let part = with_pin(&step);
+        let (got, want) = (round(&part, &[top], 6.3).unwrap(), with_pin(&bare));
+        assert!(got.validity().is_empty(), "{past}: {:?}", got.validity());
+        assert_eq!(got.face_count(), want.face_count(), "{past}");
+        let (got, want) = (crate::measure(&got).unwrap().volume, crate::measure(&want).unwrap().volume);
+        assert!((got - want).abs() < 1e-9 * want, "{past}: {got} vs {want}");
+        let e = round(&part, &[top, foot], 6.3).map(|b| crate::measure(&b).unwrap().volume).expect_err("refused");
+        // (one that goes on behind the wall is a hollow the top's round would break into)
+        let says = if past > 0.0 { "break through a wall into the hollow" } else { "take away the wall under the boss" };
+        assert!(e.to_string().contains(says), "{past}: {e}");
+    }
+    // the foot's round reaches no more than the low side of a hole's part behind the wall: 0.0012 and
+    // 0.0024 mm³ of it were filled without a word
+    for (y, h, at, pin, hole, radius) in [
+        (8.7573, 7.2292, [17.8408, 6.3922, 13.0017], (1.2217, 10.3651), (0.5474, 3.7293), 7.747),
+        (7.9398, 3.3311, [6.6824, 3.9886, 11.7216], (0.983, 11.9512), (0.5275, 5.2434), 3.569),
+    ] {
+        let corners = [p(0.0, 0.0), p(24.0, 0.0), p(24.0, 10.0 + h), p(y, 10.0 + h), p(y, 10.0), p(0.0, 10.0)];
+        let segs = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect();
+        let step = crate::extrude(&plane, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, 30.0).unwrap().remove(0);
+        let at = Vec3::new(at[0], at[1], at[2]);
+        let pin = crate::cylinder(at, Vec3::Y, pin.0, pin.1).unwrap();
+        let hole = crate::cylinder(at - Vec3::Y, Vec3::Y, hole.0, hole.1).unwrap();
+        let part = boolean(&boolean(&step, &pin, BoolOp::Union).unwrap().unwrap(), &hole, BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(0.0131, y, 10.0 + h), Vec3::new(0.0131, y, 10.0)];
+        let e = round(&part, &picks, radius).map(|b| crate::measure(&b).unwrap().volume).expect_err("refused");
+        assert!(e.to_string().contains("take away the wall under the boss"), "{radius}: {e}");
+    }
+}

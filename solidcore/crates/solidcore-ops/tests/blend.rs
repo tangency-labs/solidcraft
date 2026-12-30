@@ -812,6 +812,75 @@ fn concave_rib_rounds_clip_to_the_block_at_both_ends() {
     }
 }
 
+/// The rib of [`concave_rib_rounds_clip_to_the_block_at_both_ends`], 0.6 from the block's rims, whose
+/// two roots build at 1.4 only trimmed there (#32426), on a block with a step 1 high on its top and a
+/// 0.4 x 0.4 peg on the step's wall, clear of the block (#40639). The step's edge rounded, wider than
+/// the wall, alone or with the roots, keeps the peg joined, and the roots are trimmed. The step is
+/// 10 from the rib, so together the rounds change the volume by what each changes alone, and the
+/// roots alone add `10.405548` (`8843.365548` there, less the `360 * 21.4 + 16 * 8.4^2` before).
+#[test]
+fn a_rib_trimmed_at_the_rim_builds_with_a_boss_on_a_low_step() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let union = |a, b| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let poly = [[0.0, 9.6, 0.6], [0.0, 18.0, 9.0], [0.0, 9.6, 17.4]];
+    let lines: Vec<_> = (0..poly.len())
+        .map(|i| Curve::Line {
+            start: poly[i],
+            end: poly[(i + 1) % poly.len()],
+        })
+        .collect();
+    let along = [1.0, 0.0, 0.0];
+    let wedge = extrude(&lines, along, 16.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let part = || {
+        let block = make_box([16.0, 9.6, 0.0], [20.0, 21.4, 18.0]).unwrap();
+        let step = make_box([26.0, 9.6, 18.0], [10.0, 21.4, 1.0]).unwrap();
+        let peg = make_box([25.0, 20.0, 18.3], [4.0, 0.4, 0.4]).unwrap();
+        union(union(union(block, step), peg), wedge.copy().unwrap())
+    };
+    // the step's top edge, and the middles of the two roots
+    let top = [26.0, 12.0, 19.0];
+    let roots = [[16.0, 13.8, 4.8], [16.0, 13.8, 13.2]];
+    let before = volume(&part());
+    let rounded = |picks: &[[f64; 3]]| {
+        let body = part();
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&body, p)).collect();
+        let options = BlendOptions {
+            turn: Turn::Mitre,
+            // as several rounds do in any case
+            edge_overflow: EdgeOverflow::RollPast,
+            ..Default::default()
+        };
+        let sizes = vec![1.4; edges.len()];
+        blend_with(
+            &body,
+            Blend::Round,
+            &edges,
+            &sizes,
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{picks:?}: {e:?}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        (body.solid_count().unwrap(), volume(&body) - before)
+    };
+
+    let (solids, joined) = rounded(&[top]);
+    assert_eq!(solids, 1);
+    let (solids, added) = rounded(&roots);
+    assert_eq!(solids, 1);
+    assert!((added - 10.405548).abs() < 1e-6, "{added}");
+    for picks in [[top, roots[0], roots[1]], [roots[1], roots[0], top]] {
+        let (solids, both) = rounded(&picks);
+        assert_eq!(solids, 1, "{picks:?}");
+        assert!(
+            (both - joined - added).abs() < 1e-6,
+            "{picks:?}: {both} vs {joined} + {added}"
+        );
+    }
+}
+
 #[test]
 fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
     use solidcore::surface::procedural_blend::exact::ExactClass;

@@ -517,17 +517,7 @@ fn give_back(
     made: &mut Vec<usize>,
     options: BlendOptions,
 ) -> Result<Option<Body>> {
-    // the round's faces marked, to find them again after the join
-    crate::session::with_body("blend_band_features", rounded, |_, b| {
-        let faces = b.face_list().to_vec();
-        for &f in made.iter().filter_map(|&i| faces.get(i)) {
-            b.add_attribute(
-                EntityRef::Face(f),
-                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
-            )?;
-        }
-        Ok(())
-    })?;
+    mark_made(rounded, made)?;
     let joined = match crate::boolean::union_copies(before, rounded) {
         Ok(Some(joined)) => joined,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -538,24 +528,7 @@ fn give_back(
     {
         return Ok(None);
     }
-    let marked = crate::session::with_body("blend_band_features", &joined, |_, b| {
-        let mut found = Vec::new();
-        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
-            let marks: Vec<AttributeHandle> = b
-                .entity_attributes(EntityRef::Face(f))
-                .iter()
-                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
-                .map(|&(h, _)| h)
-                .collect();
-            if !marks.is_empty() {
-                found.push(i);
-            }
-            for h in marks {
-                b.remove_attribute(EntityRef::Face(f), h)?;
-            }
-        }
-        Ok(found)
-    })?;
+    let marked = marked_made(&joined)?;
     // a face that lies on the body as it was is not the round's, whatever mark the join left on
     // it: a round that only adds material has its faces outside that body
     let order = joined.own_order();
@@ -575,6 +548,43 @@ fn give_back(
         super::done(k, b, expect, options.contract)
     })?;
     Ok(kept.is_ok().then_some(joined))
+}
+
+/// Marks the faces `made` of `b`, by index in its list, to find them again after a join
+/// ([`marked_made`]).
+pub(super) fn mark_made(b: &Body, made: &[usize]) -> Result<()> {
+    crate::session::with_body("blend_band_features", b, |_, b| {
+        let faces = b.face_list().to_vec();
+        for &f in made.iter().filter_map(|&i| faces.get(i)) {
+            b.add_attribute(
+                EntityRef::Face(f),
+                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// The faces of `b` that [`mark_made`]'s marks came to, by index in its list, the marks taken off.
+pub(super) fn marked_made(b: &Body) -> Result<Vec<usize>> {
+    crate::session::with_body("blend_band_features", b, |_, b| {
+        let mut found = Vec::new();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() {
+                found.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        Ok(found)
+    })
 }
 
 #[cfg(test)]

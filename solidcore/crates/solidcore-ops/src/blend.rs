@@ -147,6 +147,7 @@ mod attempt_features;
 mod ball_filled;
 mod band_features;
 mod bore_cone;
+mod bosses;
 mod carry_on;
 mod consume;
 mod exact_round;
@@ -168,6 +169,7 @@ mod taken_whole;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
+pub use bosses::{carry_bosses_down, leaving_bosses, LeftBosses};
 pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
     Lids, OverHoles, PastTurn, StepCause, StepFailure,
@@ -4858,6 +4860,44 @@ pub fn blend_with_turns(
 /// (size 0). [`with_estimated_sizes`] skips that build.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+) -> Result<Blended> {
+    // what stands on a wall that rounds take away goes on down to them
+    if setbacks.is_empty() && corners == Corners::Filled {
+        let down =
+            bosses::blended_down_to(body, order, kind, edges, sizes, options, |on, order| {
+                blend_as_built(
+                    on,
+                    Some(order),
+                    kind,
+                    edges,
+                    sizes,
+                    edge_turns,
+                    setbacks,
+                    corners,
+                    options,
+                )
+            })?;
+        if let Some(made) = down {
+            return Ok(made);
+        }
+    }
+    blend_as_built(
+        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    )
+}
+
+/// [`blend_impl`] with a boss left as the rounds leave it ([`bosses`]).
+#[allow(clippy::too_many_arguments)]
+fn blend_as_built(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,

@@ -211,6 +211,7 @@ const ANSWERING: &[&str] = &[
     "blend_dropping_turns",
     "blend_dropping_turns_edges",
     "blend_dropping_edges",
+    "carry_bosses_down",
     "blend_dropping_edges_into_square_walls",
     "blend_dropping_into_square_walls",
     "blend_setback",
@@ -430,6 +431,7 @@ fn every_entry_point_answers() {
     );
     says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
     assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
+    says("carry_bosses_down", a.carry_bosses_down(&solidcore_ops::LeftBosses::default()));
     says("blend_dropping_into_square_walls", a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &edge, &[1.0], 0.1));
     assert!(a.blend_dropping_into_square_walls(Blend::Round, Turn::Mitre, &[], &[], 0.1).is_err());
     says("blend_dropping_edges_into_square_walls", a.blend_dropping_edges_into_square_walls(Blend::Round, Turn::Mitre, &[0], &[1.0]));

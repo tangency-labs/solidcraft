@@ -278,6 +278,12 @@ pub enum Error {
         /// A corner of the boss.
         at: Option<[f64; 3]>,
     },
+    /// Rounds that would take away the flat wall a boss stands on and end the boss where the wall
+    /// was: the rounds' faces run on behind it, and a gap would be left between them and the boss.
+    GapUnderBoss {
+        /// A point on the boss's end.
+        at: Option<[f64; 3]>,
+    },
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -1022,6 +1028,7 @@ impl Error {
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
             Error::StripEndLeftOver { .. } => "StripEndLeftOver",
             Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
+            Error::GapUnderBoss { .. } => "GapUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
             Error::RoundsCross { .. } => "RoundsCross",
@@ -1198,6 +1205,7 @@ impl Error {
             Error::StripEdgeLeftSharp { .. }
             | Error::StripEndLeftOver { .. }
             | Error::ChamferUnderBoss { .. }
+            | Error::GapUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
@@ -2576,6 +2584,13 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, "; use a smaller distance, or add the boss after the chamfer")
+            }
+            Error::GapUnderBoss { at } => {
+                write!(f, "the rounds would take away the wall under the boss")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " and leave a gap there; round these edges first, then add the boss")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
@@ -4287,6 +4302,7 @@ mod remedy_tests {
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
             (Error::StripEndLeftOver { at: Some(p) }, SOME_SIZE),
             (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
+            (Error::GapUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (

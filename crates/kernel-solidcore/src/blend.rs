@@ -415,9 +415,33 @@ fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
             }
             or_refused(e, || {
                 attempts::run_opt("app.fillet.lone_rounds_in_turn", || {
-                    lone_blends_in_turn(body, edges, radius, |out, at, _| {
-                        attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(out, at, radius, turn))
-                    })
+                    let in_turn = || {
+                        lone_blends_in_turn(body, edges, radius, |out, at, _| {
+                            attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(out, at, radius, turn))
+                        })
+                    };
+                    let (made, left) = solidcore_ops::leaving_bosses(in_turn);
+                    let Some((made, gone)) = made? else { return Ok(None) };
+                    if left.is_empty() {
+                        return Ok(Some((made, gone)));
+                    }
+                    // A round took a wall away under a boss. The later rounds are to meet the boss
+                    // standing on that round, as they keep clear of a hole in it only then. Where
+                    // one of them doesn't build so, or fills a part of that hole all the same, one
+                    // that fills the gap itself may. A boss that couldn't be carried on to the first
+                    // round hung loose there, and a later one can have caught it with a gap left.
+                    match in_turn() {
+                        Err(e) if cancelled() => return Err(e),
+                        Ok(Some((joined, gone))) if joined.material_region_count() <= body.material_region_count() => {
+                            match bosses_on_rounds(body, joined, &left) {
+                                Err(e) if cancelled() => return Err(e),
+                                Ok(standing) => return Ok(Some((standing, gone))),
+                                Err(_) => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(Some((bosses_on_rounds(body, made, &left)?, gone)))
                 })
             })
         }
@@ -712,6 +736,18 @@ fn lone_blends_in_turn(
         out = next;
     }
     Ok(Some((out.with_checked_history(history, &crate::record::counts(&[body])), gone)))
+}
+
+/// `made`, rounds of `body` made one after the other, with the bosses they left hanging where a wall
+/// was (`left`) carried on down to them, where none of the later rounds filled the gap. The result
+/// has the history of all of it over `body`. `made` itself where none hangs.
+fn bosses_on_rounds(body: &Body, made: Body, left: &solidcore_ops::LeftBosses) -> Result<Body> {
+    let Some(down) = crate::blend_smlib::carry_bosses_down(&made, left)? else { return Ok(made) };
+    let history = match (down.history(), made.history()) {
+        (Some(outer), Some(inner)) => outer.clone().substituted(0, inner).ok(),
+        _ => None,
+    };
+    Ok(down.with_checked_history(history, &crate::record::counts(&[body])))
 }
 
 /// Whether a pick's blend carries a face on, from [`solidcore_ops::carried_faces_ordered`]'s

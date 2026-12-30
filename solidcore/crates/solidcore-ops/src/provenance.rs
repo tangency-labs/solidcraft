@@ -230,6 +230,26 @@ fn put<P: Provenance>(b: &mut Brep, e: EntityRef, data: P) -> crate::Result<()> 
     Ok(())
 }
 
+/// Takes every caller's data off `b`'s faces and edges: for a body kept from an earlier call,
+/// whose data names that call's operands, before it is joined into a later one's result.
+pub(crate) fn forget(b: &mut Brep) -> solidcore::Result<()> {
+    let faces = b.face_list().iter().map(|&f| EntityRef::Face(f));
+    let edges = b.edge_list().iter().map(|&e| EntityRef::Edge(e));
+    let carriers: Vec<EntityRef> = faces.chain(edges).collect();
+    for e in carriers {
+        let data: Vec<_> = b
+            .entity_attributes(e)
+            .into_iter()
+            .filter(|(_, a)| a.attribute_id() >= FIRST_ID)
+            .map(|(h, _)| h)
+            .collect();
+        for h in data {
+            b.remove_attribute(e, h)?;
+        }
+    }
+    Ok(())
+}
+
 /// What of kind `P` `e` carries.
 #[must_use]
 pub(crate) fn read<P: Provenance>(b: &Brep, e: EntityRef) -> Option<P> {

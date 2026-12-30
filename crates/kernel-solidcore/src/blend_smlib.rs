@@ -36,6 +36,13 @@ pub(crate) fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: Fi
     Ok((b, gone(edges, dropped)))
 }
 
+/// `body`, the last of several blends made one after the other, with the bosses they left hanging
+/// where a wall was (`left`, not empty) carried on down to them
+/// ([`solidcore_ops::carry_bosses_down`]), its history over `body`. `None` where none hangs.
+pub(crate) fn carry_bosses_down(body: &Body, left: &solidcore_ops::LeftBosses) -> Result<Option<Body>> {
+    imp::carry_bosses_down(body, left)
+}
+
 /// The picks a blend's `dropped` flags mark: those whose edges a larger, overflowing round
 /// removed whole.
 fn gone(edges: &[Vec3], dropped: Vec<bool>) -> Vec<Vec3> {
@@ -466,6 +473,10 @@ mod imp {
             crate::FilletTurn::Auto => Turn::Auto,
             crate::FilletTurn::MitreFirst => Turn::MitreFirst,
         }
+    }
+
+    pub(super) fn carry_bosses_down(body: &Body, left: &solidcore_ops::LeftBosses) -> Result<Option<Body>> {
+        run_with(body, "fillet", &[], BlendInput::Edges, |b, _| b.carry_bosses_down(left)).map(|(b, carried, _)| carried.then_some(b))
     }
 
     pub(super) fn blend(body: &Body, what: &str, kind: Kind, edges: &[Vec3], sizes: &[f64]) -> Result<Body> {
@@ -1114,7 +1125,7 @@ mod imp {
                     turn.to_degrees(),
                     (smallest * 1e3).ceil() / 1e3
                 )),
-                SmError::Refused(e @ (solidcore_ops::Error::StripEdgeLeftSharp { .. } | solidcore_ops::Error::StripEndLeftOver { .. } | solidcore_ops::Error::ChamferUnderBoss { .. })) => KernelError::Invalid(e.to_string()),
+                SmError::Refused(e @ (solidcore_ops::Error::StripEdgeLeftSharp { .. } | solidcore_ops::Error::StripEndLeftOver { .. } | solidcore_ops::Error::ChamferUnderBoss { .. } | solidcore_ops::Error::GapUnderBoss { .. })) => KernelError::Invalid(e.to_string()),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
                     Some(p) => KernelError::Invalid(format!(
