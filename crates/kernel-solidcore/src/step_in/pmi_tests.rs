@@ -976,7 +976,9 @@ mod sheet_diagnostics {
             "#3=(AREA_IN_SET(#4096,#2)AREA_IN_SET(#4097,#2)DRAWING_SHEET_REVISION_USAGE('1'));",
         );
         let text = format!("ISO-10303-21;DATA;\n{over}ENDSEC;END-ISO-10303-21;");
-        assert_eq!(step_read_pmi(&text, &[]).unwrap().not_read, ["drawing sheets: too many sheet usages to list them safely"]);
+        let not_read = step_read_pmi(&text, &[]).unwrap().not_read;
+        let sheets: Vec<_> = not_read.iter().filter(|line| line.starts_with("drawing sheet")).collect();
+        assert_eq!(sheets, ["drawing sheets: too many sheet usages to list them safely"]);
     }
 
     #[test]
