@@ -7,7 +7,7 @@
 //! grows, or a planar loop crossing or missing-seam regression is introduced, the candidate edit
 //! is rolled back cleanly.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
@@ -2100,10 +2100,15 @@ fn has_edge_between(b: &Brep, va: VertexId, vb: VertexId) -> Result<bool> {
 /// [`Brep::write_stamps`] unchanged) the same arguments are refused again: a pinched pair is a
 /// candidate from the loop of each face its edges bound, with the same vertices and targets
 /// from both. A write to `b` forgets every refusal.
+///
+/// Not upstream: it also holds the plans worked out ahead on the kernel's workers
+/// ([`RefusedReends::plan_ahead`]), on `b` as it was at `stamps`, each taken once, and only
+/// while `b` is unwritten since.
 #[derive(Default)]
 struct RefusedReends {
     stamps: Option<WriteStamps>,
     refused: HashSet<ReendKey>,
+    ahead: HashMap<ReendKey, crate::beside::Beside<Result<Option<ReendPlan>>>>,
 }
 
 /// [`plan_reend_vertex_group`]'s arguments: `v_keep`, `v_drop`, the target's bits, the edges
@@ -2122,13 +2127,81 @@ impl RefusedReends {
         )
     }
 
-    /// Forgets every refusal when `b` was written since they were noted.
+    /// Forgets every refusal, and every plan worked out ahead, when `b` was written since they
+    /// were noted.
     fn on(&mut self, b: &Brep) {
         let now = b.write_stamps();
         if self.stamps.as_ref() != Some(&now) {
             self.refused.clear();
+            self.ahead.clear();
             self.stamps = Some(now);
         }
+    }
+
+    /// The plan for `key` worked out ahead on `b` as it is, if there is one (taken: a second ask
+    /// is refused or planned as before).
+    fn ahead(
+        &mut self,
+        b: &Brep,
+        key: &ReendKey,
+    ) -> Option<crate::beside::Beside<Result<Option<ReendPlan>>>> {
+        self.on(b);
+        self.ahead.remove(key)
+    }
+
+    /// Every pinched pair's re-end plans ([`plan_reend_vertex_group`] at each of its targets) on
+    /// `b` as it is, worked out ahead on the kernel's workers, each with the work it counted (the
+    /// round takes a plan, and its count, only where it would have worked it out itself).
+    /// Nothing where the workers decline (one thread, a counted stop, the browser build without
+    /// threads).
+    fn plan_ahead(&mut self, k: &Kernel, b: &Brep) -> Result<()> {
+        if crate::beside::declines(k) {
+            return Ok(());
+        }
+        let mut asks: Vec<(ReendKey, VertexId, VertexId, Point3, [EdgeId; 2])> = Vec::new();
+        let mut seen = HashSet::new();
+        #[cfg(test)]
+        crate::beside::failing::look()?;
+        for f in p1::faces(b, None)? {
+            k.check_cancelled(OP)?;
+            for loop_id in face2::loops(b, f, false, None)? {
+                let (lu0, Some(_)) = lu1::loop_loopuses(b, loop_id)? else {
+                    continue;
+                };
+                let eus = lu1::edgeuses(b, lu0, None, None)?;
+                if eus.len() < 4 {
+                    continue;
+                }
+                for (i, &eu_a) in eus.iter().enumerate() {
+                    let Some(&eu_b) = eus.get(if i + 1 < eus.len() { i + 1 } else { 0 }) else {
+                        continue;
+                    };
+                    let Ok(Some(c)) = vertex_close(b, eu_a, eu_b) else {
+                        continue;
+                    };
+                    for target in c.targets {
+                        let key = Self::key(c.v_keep, Some(c.v_drop), target, &[c.e_a, c.e_b]);
+                        if seen.insert(key.clone()) {
+                            asks.push((key, c.v_keep, c.v_drop, target, [c.e_a, c.e_b]));
+                        }
+                    }
+                }
+            }
+        }
+        if asks.len() < 2 {
+            return Ok(());
+        }
+        let Some(made) = crate::beside::work_out_beside(k, asks.len(), |wk, i| match asks.get(i) {
+            Some((_, v_keep, v_drop, target, skip)) => {
+                plan_reend_vertex_group(wk, b, *v_keep, Some(*v_drop), *target, skip)
+            }
+            None => Ok(None),
+        }) else {
+            return Ok(());
+        };
+        self.on(b);
+        self.ahead = asks.into_iter().map(|(key, ..)| key).zip(made).collect();
+        Ok(())
     }
 
     fn was_refused(&mut self, b: &Brep, key: &ReendKey) -> bool {
@@ -2277,19 +2350,22 @@ fn eu_vertex(b: &Brep, eu: EdgeuseId) -> Result<Option<VertexId>> {
     vertexuse::vertex(b, vu)
 }
 
-/// Attempts to merge two close opposite vertices `v_a != v_b` of consecutive edges `(eu_a, eu_b)`
-/// meeting at `v_shared`, then immediately folds the resulting equal-endpoint hairpin.
-#[allow(clippy::too_many_arguments)]
-fn try_vertex_close_merge_and_fold(
-    k: &mut Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
-    face: FaceId,
-    loop_id: LoopId,
-    eu_a: EdgeuseId,
-    eu_b: EdgeuseId,
-    refused: &mut RefusedReends,
-) -> Result<Option<(f64, bool)>> {
+/// The pinched pair [`try_vertex_close_merge_and_fold`] tries for consecutive edge uses
+/// `(eu_a, eu_b)`: their edges, the two close vertices, which is kept and which dropped, and the
+/// targets tried in order (their midpoint, the kept one's point, the dropped one's).
+struct VertexClose {
+    e_a: EdgeId,
+    e_b: EdgeId,
+    va: VertexId,
+    vb: VertexId,
+    v_keep: VertexId,
+    v_drop: VertexId,
+    targets: [Point3; 3],
+}
+
+/// [`VertexClose`] of `(eu_a, eu_b)` on `b`, which it only reads; `None` where they are not a
+/// pinched pair.
+fn vertex_close(b: &Brep, eu_a: EdgeuseId, eu_b: EdgeuseId) -> Result<Option<VertexClose>> {
     let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
         return Ok(None);
     };
@@ -2335,12 +2411,48 @@ fn try_vertex_close_merge_and_fold(
     let p_mid = midpoint(pa, pb);
     let p_keep = vertex::point(b, v_keep)?;
     let p_drop = vertex::point(b, v_drop)?;
+    Ok(Some(VertexClose {
+        e_a,
+        e_b,
+        va,
+        vb,
+        v_keep,
+        v_drop,
+        targets: [p_mid, p_keep, p_drop],
+    }))
+}
+
+/// Attempts to merge two close opposite vertices `v_a != v_b` of consecutive edges `(eu_a, eu_b)`
+/// meeting at `v_shared`, then immediately folds the resulting equal-endpoint hairpin.
+#[allow(clippy::too_many_arguments)]
+fn try_vertex_close_merge_and_fold(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    face: FaceId,
+    loop_id: LoopId,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+    refused: &mut RefusedReends,
+) -> Result<Option<(f64, bool)>> {
+    let Some(VertexClose {
+        e_a,
+        e_b,
+        va,
+        vb,
+        v_keep,
+        v_drop,
+        targets,
+    }) = vertex_close(b, eu_a, eu_b)?
+    else {
+        return Ok(None);
+    };
     let mut watch = affected_faces(b, &[e_a, e_b], &[va, vb])?;
     if !watch.contains(&face) {
         watch.push(face);
     }
 
-    for target_p in [p_mid, p_keep, p_drop] {
+    for target_p in targets {
         // Certified first, on `b` as it is: a target refused here (most are) costs no rollback
         // snapshot or check of `b` (#32995). An error refuses it, as one inside the guard did.
         // One refused on `b` as it is, from the other face's loop, is refused again unasked.
@@ -2348,8 +2460,11 @@ fn try_vertex_close_merge_and_fold(
         if refused.was_refused(b, &key) {
             continue;
         }
-        let plan = match plan_reend_vertex_group(k, b, v_keep, Some(v_drop), target_p, &[e_a, e_b])
-        {
+        let planned = match refused.ahead(b, &key) {
+            Some(planned) => planned.take(k),
+            None => plan_reend_vertex_group(k, b, v_keep, Some(v_drop), target_p, &[e_a, e_b]),
+        };
+        let plan = match planned {
             Ok(Some(plan)) => plan,
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(None) => {
@@ -2548,6 +2663,7 @@ fn fold_hairpins_round(
 ) -> Result<bool> {
     let mut any = false;
     let mut refused = RefusedReends::default();
+    crate::beside::found_ahead(refused.plan_ahead(k, b))?;
     let faces = p1::faces(b, None)?;
     for f in faces {
         k.check_cancelled(OP)?;
@@ -3041,6 +3157,25 @@ fn plan_trim_pole_cuts(
     }
 }
 
+/// Whether the check may report a span of the UV trim `trim` on `surface` that reads as one
+/// point (`SmBSplineCurve::Test #15`): the check's measure without its second look at the span's
+/// own images, which only passes a trim. `true` where the trim cannot be measured.
+///
+/// # Errors
+///
+/// The kernel's cancelled status.
+fn may_read_as_a_point(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    surface: &crate::surface::surface::Surface,
+) -> Result<bool> {
+    let check_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
+    match trim.trim_has_internal_pole(k, Some(surface), check_tol) {
+        Err(e) if !e.is_cancelled() => Ok(true),
+        read => read,
+    }
+}
+
 /// Repairs 2D UV trims that fail `SmBSplineCurve::Test #15` (degenerate Bézier pole spans
 /// produced by trimming just before/after an internal knot) without growing tolerances.
 fn repair_trim_pole_spans_on_valid_edges(
@@ -3082,7 +3217,14 @@ fn repair_trim_pole_spans_on_valid_edges(
             let Some(edge_curve) = b.edge(e)?.curve.clone() else {
                 continue;
             };
+            // (a cut is kept only where fewer trims read as a point to the check, and planning one
+            // proves enclosures: 17 s for two spans the check passed, in an imported part)
+            let use_local_check = b.naming() != NamingScheme::Unknown;
+            if use_local_check && !may_read_as_a_point(k, bs, &surf)? {
+                continue;
+            }
             let e_ivl = edge::interval(b, e)?;
+            k.work_counters.add_trim_pole_cut_plan();
             let Some(cur_curve) = plan_trim_pole_cuts(
                 k,
                 &surf,
@@ -3098,7 +3240,6 @@ fn repair_trim_pole_spans_on_valid_edges(
             else {
                 continue;
             };
-            let use_local_check = b.naming() != NamingScheme::Unknown;
             let before_local = if use_local_check {
                 let rep = check_brep_local(k, b, CheckLevel::Level2, &[f], &[e])?;
                 let before_15 = rep.failures().filter(|r| r.test_index == 15).count();
@@ -3596,6 +3737,53 @@ mod tests {
         }
     }
 
+    /// A box's UV trim with a span of 0.5e-6 or 1.5e-6 mm in its middle: the check (at 1e-6 mm)
+    /// reads the first as one point, and it is cut out; it passes the second, though the cut
+    /// itself takes spans up to 2e-6 mm, so no cut is planned for it, nor for any of the box's
+    /// other trims. (Planning the cuts of two such spans took most of the 17 s an imported part
+    /// took to open, and both were thrown away.)
+    #[test]
+    fn a_trim_span_the_check_passes_is_not_planned_to_be_cut() {
+        use crate::topology::edgeuse::p1 as eu1;
+        for (span, cut) in [(0.5e-6, true), (1.5e-6, false)] {
+            let mut k = Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::ZERO,
+                10.0,
+                10.0,
+                10.0,
+            )
+            .unwrap();
+            let eu = b
+                .edgeuses()
+                .ids()
+                .find(|&e| matches!(eu1::uv_trim_curve(&b, e), Ok((Some(_), Some(h))) if h == e))
+                .unwrap();
+            let line = eu1::uv_trim_curve(&b, eu).unwrap().0.unwrap();
+            let ivl = line.natural_interval();
+            let at = [0.0, 0.5, 0.5 + span / 10.0, 1.0].map(|s| ivl.evaluate(s));
+            let points: Vec<CPoint> = at
+                .iter()
+                .map(|&t| line.evaluate_point(&k, t).unwrap())
+                .map(|p| CPoint::new(p.x, p.y, 0.0, 1.0))
+                .collect();
+            let knots = [at[0], at[0], at[1], at[2], at[3], at[3]];
+            let trim = BSplineCurve::from_data(2, 3, 5, 1, &points, &knots).unwrap();
+            let arg = eu1::UvTrimCurveArg::New(Box::new(Curve::from(trim)));
+            eu1::set_uv_trim_curve(&mut b, eu, arg, 0.0, true, None).unwrap();
+            let mut healed = super::Healed::default();
+            let repaired =
+                super::repair_trim_pole_spans_on_valid_edges(&mut k, &mut b, &mut healed).unwrap();
+            assert_eq!(repaired, cut, "a span of {span:e}");
+            assert_eq!(healed.partial_rebuilt_trims, usize::from(cut));
+            assert_eq!(k.work_counters.trim_pole_cut_plans(), u64::from(cut));
+            let after = eu1::uv_trim_curve(&b, eu).unwrap().0.unwrap();
+            let points = super::b_spline_of(after).unwrap().number_control_points();
+            assert_eq!(points.unwrap(), if cut { 3 } else { 4 });
+        }
+    }
+
     /// A refused candidate's observer calls are dropped, a kept one's are delivered, and the
     /// notification records come back as they were.
     #[test]
@@ -4049,6 +4237,36 @@ mod tests {
         b.vertex_mut(v).unwrap().tolerance = tol;
         assert!(noted.iter().all(|key| !refused.was_refused(&b, key)));
         assert!(refused.refused.is_empty());
+    }
+
+    /// Where the look for re-ends to plan ahead fails, the round plans each in its turn as it
+    /// does without workers; a cancellation in it still stops the heal.
+    #[test]
+    fn a_failed_look_for_reends_ahead_folds_as_without_workers() {
+        use super::{invalid, SolidError, OP};
+        let round = |serial: bool| {
+            let mut k = Kernel::default();
+            let (mut b, _) = pin_with_wide_top_corners(&mut k);
+            k.work_counters.reset();
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let mut healed = super::Healed::default();
+            with_env(|env| super::fold_hairpins_round(&mut k, &mut b, env, &mut healed))
+                .map(|any| (any, format!("{healed:?}"), format!("{:?}", k.work_counters)))
+        };
+        if crate::beside::declines(&Kernel::default()) {
+            return;
+        }
+        let alone = round(true).unwrap();
+        let (folded, failed) =
+            crate::beside::failing::with(|| invalid("a failed look"), || round(false));
+        assert_eq!(failed, 1);
+        assert_eq!(folded.unwrap(), alone);
+        let (stopped, failed) =
+            crate::beside::failing::with(|| SolidError::cancelled(OP), || round(false));
+        assert_eq!(failed, 1);
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
     }
 
     /// A split hairpin that its certification refuses costs no copy of the body (#32995), as a

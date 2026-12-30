@@ -419,18 +419,23 @@ pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::I
 
 /// Run a move drag with the caller's snap setting. `None` skips distance and angle snapping.
 pub(crate) fn show_with_snap(ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: Option<f64>) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, step, false, false)
+    show_with(ui, painter, proj, id, t, step, false, 5f64.to_radians())
 }
 
 pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
     // Form can omit distance snapping while keeping the five-degree angle steps.
-    show_with(ui, painter, proj, id, t, Some(step), scale, false)
+    show_with(ui, painter, proj, id, t, Some(step), scale, 5f64.to_radians())
 }
 
 /// As [`show`], with rings that report the turn unsnapped, for the caller to hold its own
 /// angle at the round ones ([`sticky_angle`]).
 pub(crate) fn show_sticky_rings(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, Some(step), false, true)
+    show_with(ui, painter, proj, id, t, Some(step), false, 0.0)
+}
+
+/// The current Move/Copy only. The shared free-drag modifier still bypasses both steps.
+pub(crate) fn show_move(ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, angle_step: f64) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, Some(step), false, angle_step)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,7 +447,7 @@ fn show_with(
     t: &Triad,
     step: Option<f64>,
     scale: bool,
-    sticky: bool,
+    angle_step: f64,
 ) -> Option<Drag> {
     let tk = Tokens::get();
     ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
@@ -609,7 +614,7 @@ fn show_with(
                 st.turned += d;
                 st.last = th;
             }
-            let angle = snap(st.turned, 5f64.to_radians(), free || sticky);
+            let angle = snap(st.turned, angle_step, free);
             Change::Rotate { axis: i, angle }
         }
         h => {
@@ -710,28 +715,11 @@ pub fn ring_order(angles: [f64; 3], order: [usize; 3], ring: usize) -> Option<[u
 
 /// The axis and angle of a rotation (angle 0 for none).
 pub fn axis_angle(m: &[[f64; 3]; 3]) -> (Vec3, f64) {
-    let tr = m[0][0] + m[1][1] + m[2][2];
-    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos();
-    if angle < 1e-12 {
-        return (Vec3::Z, 0.0);
+    let mut pose = cad_geom::affine::IDENTITY;
+    for (i, axis) in pose[..3].iter_mut().enumerate() {
+        axis[..3].copy_from_slice(&m.map(|r| r[i]));
     }
-    let v = Vec3::new(m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]);
-    if let Some(a) = v.normalized().filter(|_| v.len() > 1e-6) {
-        return (a, angle);
-    }
-    // Half a turn: the axis from the diagonal.
-    let d = [((m[0][0] + 1.0) / 2.0).max(0.0).sqrt(), ((m[1][1] + 1.0) / 2.0).max(0.0).sqrt(), ((m[2][2] + 1.0) / 2.0).max(0.0).sqrt()];
-    let (x, mut y, mut z) = (d[0], d[1], d[2]);
-    if m[0][1] + m[1][0] < 0.0 && x > 1e-6 {
-        y = -y;
-    }
-    if m[0][2] + m[2][0] < 0.0 && x > 1e-6 {
-        z = -z;
-    }
-    if x <= 1e-6 && m[1][2] + m[2][1] < 0.0 {
-        z = -z;
-    }
-    (Vec3::new(x, y, z).normalized().unwrap_or(Vec3::Z), angle)
+    solidcraft_engine::cmd::placement_axis_angle(&pose)
 }
 
 #[cfg(test)]
@@ -821,6 +809,15 @@ mod tests {
         let tau = std::f64::consts::TAU;
         for (a, want) in [(tau, 0.0), (-tau, 0.0), (tau + 0.3, 0.3), (-tau - 0.3, -0.3), (1.0, 1.0), (-1.0, -1.0)] {
             assert!((within_turn(a) - want).abs() < 1e-12, "{a} -> {}", within_turn(a));
+        }
+    }
+
+    #[test]
+    fn small_and_near_half_turns_preserve_the_dragged_axis() {
+        for angle in [1.0e-9, 2.0e-7, std::f64::consts::PI - 1.0e-8] {
+            let (axis, turn) = axis_angle(&rotation(-Vec3::Y, angle));
+            assert!((axis + Vec3::Y).len() < 1e-10);
+            assert!((turn - angle).abs() < 1e-14);
         }
     }
 
