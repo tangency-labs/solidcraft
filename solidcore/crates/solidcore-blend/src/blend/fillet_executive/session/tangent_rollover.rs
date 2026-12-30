@@ -1949,6 +1949,9 @@ fn rails_wholly_past(
                 }
             }
         }
+        if out.iter().all(Option::is_none) {
+            return Ok((base_smooth, false));
+        }
         let past_a_wall = sides.past_a_wall && out.iter().any(Option::is_some);
         return Ok((out, past_a_wall));
     }
@@ -1986,35 +1989,25 @@ fn rails_wholly_past(
             *slot = reaches_over;
         }
     }
-    // When only one side rolled onto a sharp edge (for example because the other side's single-rail
-    // trial jumped across a slot) and the unrolled side is split into coplanar pieces, check where
-    // the ball actually lands on the unrolled side: promote a split-piece landing directly so the
-    // solver rolls across the split, or clear the single-rail choice when the unrolled side is also
-    // wholly off so `rims_together` below can try both sharp rims together (#41569).
+    // When only one side rolled onto a sharp edge and the unrolled side is split into coplanar
+    // pieces, check whether the ball lands on one of those split pieces and promote it so the
+    // solver rolls across the split seam (#41569).
     if out.iter().flatten().count() == 1 && out.iter().flatten().all(|r| r.onto_edge) {
         if let Some(other) = out.iter().position(Option::is_none) {
-            match back_on_face(
-                k,
-                copy_of(&mut copy, target)?,
-                solver,
-                inputs,
-                &sides,
-                out,
-                other,
-            )? {
-                BackOn::Own => {}
-                BackOn::Split(rollover) => {
+            if sides.has_split.get(other) == Some(&true) {
+                if let BackOn::Split(rollover) = back_on_face(
+                    k,
+                    copy_of(&mut copy, target)?,
+                    solver,
+                    inputs,
+                    &sides,
+                    out,
+                    other,
+                )? {
                     if let Some(slot) = out.get_mut(other) {
                         *slot = Some(rollover);
                     }
                     pair_carried = true;
-                }
-                BackOn::No => {
-                    if sides.wholly_off.get(other) == Some(&true)
-                        && !rolls_off_coaxial_ledge(target, inputs, &out)?
-                    {
-                        out = none;
-                    }
                 }
             }
         }
@@ -2279,6 +2272,8 @@ struct Sides {
     /// Whether each side may roll onto a sharp far edge, so its contact is read past its
     /// base's domain ([`is_ball_at`]).
     onto: [bool; 2],
+    /// Whether each side's face is split into multiple coplanar / same-support pieces.
+    has_split: [bool; 2],
     /// A section is the ball only past a face's end: on a domain made to reach the rails, or
     /// with a contact read past the face's box.
     past_a_wall: bool,
@@ -2988,6 +2983,7 @@ fn sides_wholly_off(
     if wholly_off.iter().all(|&w| !w) {
         return Ok(None);
     }
+    let has_split = split_pieces.map(|p| p.len() > 1);
     Ok(Some(Sides {
         curve,
         ts,
@@ -2995,6 +2991,7 @@ fn sides_wholly_off(
         wholly_off,
         look,
         onto,
+        has_split,
         past_a_wall,
     }))
 }
@@ -3701,7 +3698,18 @@ fn carried_rolled(
                     && sides.onto.get(rail) == Some(&true)
                     && jumps_sharp_all.get(rail) == Some(&true)
                 {
-                    if let (Some(t), Some(slot)) = (t, solver.base().surface(rail)?) {
+                    let on_own = inputs
+                        .faces
+                        .get(rail)
+                        .copied()
+                        .map(|own_face| classify(k, target, own_face, uv, tolerance))
+                        .transpose()?
+                        .is_some_and(|cl| !off(cl));
+                    if !on_own {
+                        if let Some(j) = jumps_sharp_all.get_mut(rail) {
+                            *j = false;
+                        }
+                    } else if let (Some(t), Some(slot)) = (t, solver.base().surface(rail)?) {
                         if let Some(slot_flag) = checked_jump.get_mut(rail) {
                             *slot_flag = true;
                         }
