@@ -660,7 +660,7 @@ fn a_rail_of_a_bodys_edges_shapes_a_loft_as_a_sketchs_rail_does_and_follows_the_
         let n = 2000;
         let slab = |k: usize| {
             let (a, b) = (k as f64 / n as f64, (k + 1) as f64 / n as f64);
-            PI * at(xs, 0.5 * (a + b)).powi(2) * (at(zs, b) - at(zs, a))
+            PI * at(xs, 0.5 * (a + b)).det_powi(2) * (at(zs, b) - at(zs, a))
         };
         (0..n).map(slab).sum::<f64>()
     };
