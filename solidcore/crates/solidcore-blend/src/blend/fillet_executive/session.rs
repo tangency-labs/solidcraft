@@ -81,7 +81,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_solver::p4::FilletGeometryContext;
 use crate::blend::fillet_standard_solver::p1::{
     constant_radius_from_edgeuse, ConstantDistanceFs, ConstantRadiusFs, FilletLaw,
-    FilletSolverType, FilletSurfaceGeneratorType, SurfaceSurfaceFs, VariableRadiusFs,
+    FilletSolverType, FilletSurfaceGeneratorType, OffsetRatio, SurfaceSurfaceFs, VariableRadiusFs,
 };
 use crate::curve::curve_cache::CurveCache;
 use crate::error::{EntityRef, Result, SolidError};
@@ -116,6 +116,8 @@ mod original_merge;
 mod original_trim;
 mod outline_rims;
 mod overflow_first;
+mod own_sections;
+pub use own_sections::{chains_by_own_sections, without_own_sections};
 mod piecewise;
 mod planar_bands;
 mod planned_end;
@@ -391,6 +393,15 @@ const OP: &str = "blend::fillet_executive::session";
 /// (`chains_among`), radians: 10 degrees, as a chamfer's chain (`two_offsets`) and an
 /// edge's continuation (`edge_refusals`) take it.
 pub const BAND_CHAIN_TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
+
+/// Whether a blend of `edges` edges is a lone round, which keeps the far edge of a face it is
+/// bigger than where it is asked to ([`FilletSession::set_keep_edges`]). The rounds of several
+/// edges all roll past it, those that meet no other too: a session decides it for all of its
+/// edges together.
+#[must_use]
+pub const fn is_lone_round(edges: usize) -> bool {
+    edges == 1
+}
 
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
@@ -695,7 +706,8 @@ enum ChamferMeasure {
 }
 
 /// Whether a round that meets no other may roll over a smooth far edge where its ball touches
-/// the face beside it past that face's end (`tangent_rollover::sides_wholly_off`).
+/// the face beside it past that face's end (`tangent_rollover::sides_wholly_off`), and any round
+/// onto two sharp rims that carry its ball only together (`tangent_rollover::rails_wholly_past`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PastWalls {
     /// It may, and none has.
@@ -768,6 +780,8 @@ struct SessionObjects<'target> {
     roll_over_classify: bool,
     /// Not upstream: see [`PastWalls`].
     past_walls: PastWalls,
+    /// Not upstream: see [`FilletSession::bar_rolls_onto`].
+    not_beyond_an_edge: Vec<FaceId>,
     /// Not upstream (#10876): the Roll-over corners noted.
     roll_overs: Vec<crate::blend::blend_corner::rollover::RollOver>,
     /// Not upstream (#10876): the session is the Roll-over's second pass
@@ -1573,6 +1587,7 @@ fn live_corner_vert_geom(
             &SessionEdgeLookup {
                 solvers,
                 extended_surfaces,
+                straight_side: None,
             },
             target,
         ),
@@ -1584,6 +1599,7 @@ fn live_corner_vert_geom(
                 &SessionEdgeLookup {
                     solvers,
                     extended_surfaces,
+                    straight_side: None,
                 },
                 target,
             ),
@@ -1594,6 +1610,7 @@ fn live_corner_vert_geom(
             &SessionEdgeLookup {
                 solvers,
                 extended_surfaces,
+                straight_side: None,
             },
             target,
         ),
@@ -2344,6 +2361,10 @@ type CornerNote<'n> = &'n mut dyn FnMut(&FilletCorner);
 struct SessionEdgeLookup<'a> {
     solvers: &'a mut [Option<SolverObject>],
     extended_surfaces: &'a BTreeMap<FaceId, Surface>,
+    /// Not upstream (#39736): the side face of a mitre's gap continued straight, taken in
+    /// place of its surface in `extended_surfaces` where [`FilletCorner::straight_gap_side`]
+    /// says so.
+    straight_side: Option<(FaceId, Surface)>,
 }
 
 impl FilletEdgeContext for SessionEdgeLookup<'_> {
@@ -2355,7 +2376,10 @@ impl FilletEdgeContext for SessionEdgeLookup<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))
     }
     fn extended_surface(&self, _corner: &FilletCorner, face: FaceId) -> Result<Option<&Surface>> {
-        Ok(self.extended_surfaces.get(&face))
+        Ok(match &self.straight_side {
+            Some((side, surface)) if *side == face => Some(surface),
+            _ => self.extended_surfaces.get(&face),
+        })
     }
     fn solver_pair_ops_mut(
         &mut self,
@@ -2677,6 +2701,7 @@ impl<'target> FilletSession<'target> {
                 edge_turns: Vec::new(),
                 roll_over_classify: false,
                 past_walls: PastWalls::Allowed,
+                not_beyond_an_edge: Vec::new(),
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 rail_faces: crate::query::face::p2::FaceClassifyCaches::default(),
@@ -4465,7 +4490,8 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Not upstream (SolidCraft #37515): no round or chamfer rolls over a smooth far edge
-    /// where its ball touches the face beside it past that face's end. For the caller whose
+    /// where its ball touches the face beside it past that face's end, and none onto two sharp
+    /// rims that carry its ball only together. For the caller whose
     /// blend failed after one did ([`Self::rolled_past_a_wall`]), to build it again without
     /// and be refused as such a blend is, naming the size that fits. Set it before
     /// [`Self::create_corners`], which rolls the rounds over.
@@ -4474,11 +4500,19 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Whether [`Self::create_corners`] rolled a side of a round or chamfer over a smooth far
-    /// edge only because its ball was read past the end of the face beside it
+    /// edge only because its ball was read past the end of the face beside it, or both sides
+    /// onto two sharp rims that carry it only together
     /// ([`Self::withhold_rolls_past_walls`]).
     #[must_use]
     pub fn rolled_past_a_wall(&self) -> bool {
         self.objects.past_walls == PastWalls::Taken
+    }
+
+    /// Not upstream (solidcraft#43194): a round whose ball rolls over a sharp edge onto `face`, a
+    /// face of the target, is refused, its trim noted as a leak, as such rolls were before #40901.
+    /// For the caller that builds a blend in turns, `face` made by an earlier one.
+    pub fn bar_rolls_onto(&mut self, face: FaceId) {
+        self.objects.not_beyond_an_edge.push(face);
     }
 
     /// Not upstream (#16404): the point of the first vertex where the corners step found a
@@ -5550,6 +5584,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             lookup: SessionEdgeLookup {
                 solvers,
                 extended_surfaces,
+                straight_side: None,
             },
             corner: id,
             do_global_merge: executive.options.global_merge,
@@ -5567,6 +5602,23 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 // the corner code notes into its own identities, replayed into the
                 // executive's record.
                 let mut note = ErrorInfo::default();
+                // Not upstream (#39736): a gap between two mitred rounds is cut, and then
+                // patched, on its side face carried on straight where the mitre's end lies on
+                // that and off the surface held for the face. Under a global merge the side cut is left as it was.
+                if !context.do_global_merge {
+                    match corner.straight_gap_side(
+                        context.k,
+                        context.target,
+                        context.pseudo,
+                        edge,
+                        &context.lookup,
+                    ) {
+                        Ok(Some(side)) => context.lookup.straight_side = Some(side),
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        // the cut goes on by the held surface, and says itself what is wrong
+                        Ok(None) | Err(_) => {}
+                    }
+                }
                 let result = context
                     .pseudo
                     .calc_corner_edge_geom_with_context_and_error_info(
@@ -5584,6 +5636,10 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             |context| &mut *context.pseudo,
             |context, edge| context.pseudo.delete_wire_fillet_edge(context.k, edge),
         );
+        // the gap's patch is made on the surface its side cut was
+        if let Some((face, surface)) = context.lookup.straight_side.take() {
+            extended_surfaces.insert(face, surface);
+        }
         match built {
             // an End whose contact line passes over its end face is refused as too large,
             // naming the radius that fits (noted, so the executive keeps it)
@@ -10834,6 +10890,7 @@ impl SessionObjects<'_> {
         tan_tol_rad: f64,
         law: FilletObject,
         reverse: bool,
+        ratio: Option<OffsetRatio>,
     ) -> Result<FilletSolverId> {
         let FilletObject::Law(law) = law else {
             return Err(invalid("object is not a law"));
@@ -10863,6 +10920,7 @@ impl SessionObjects<'_> {
         )?;
         // not upstream: the trace runs on past the edge no further than the round can use
         solver.cap_run_on(k)?;
+        solver.ratio = ratio;
         *self
             .solvers
             .get_mut(id.0 as usize)
@@ -11002,6 +11060,7 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
                 tan_tol_rad,
                 law,
                 reverse,
+                None,
             ),
             SolverSpec::SurfaceSurface { .. } => Err(invalid(
                 "this session constructor supports edge-use solvers only",
@@ -11459,6 +11518,7 @@ impl SessionObjects<'_> {
             let mut lookup = SessionEdgeLookup {
                 solvers,
                 extended_surfaces,
+                straight_side: None,
             };
             let corner_lookup = CornerLookup {
                 table: None,
@@ -13019,6 +13079,7 @@ mod tests {
             }),
             law_orientation: false,
             law_interval: crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0),
+            ratio: None,
         }));
         assert_eq!(variable.constant_offsets().unwrap(), None);
     }

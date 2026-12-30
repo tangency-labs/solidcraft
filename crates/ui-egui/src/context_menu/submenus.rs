@@ -37,6 +37,7 @@ const MODIFY: Blocks = &[
     &["ui.editSketch", "ui.editDimensions", "parts.resize", "gear.edit"],
     &["mesh.convert", "mesh.reduce", crate::refused_part::REPAIR],
     &["ui.material", "ui.appearance", "appearance.identification_color", "ui.opacity", "body.print_face"],
+    &["ui.openLinkedDesign", "ui.openComponentDesign"],
     &["component.from_bodies", "body.collision", "occurrence.enable", "ui.lock"],
     &["solid.remove", "frame.remove_member", "body.remove_history"],
     &["ui.groupSelected"],
@@ -45,7 +46,7 @@ const MODIFY: Blocks = &[
 const INSPECT: Blocks = &[
     &["ui.properties", "ui.sectionView"],
     &["ui.addNoteHere"],
-    &["ui.isolate", "ui.isolateOccurrence"],
+    &["ui.isolate", "ui.isolateOccurrence", "tab.view.preview_selection"],
     &["body.edge_lines", "body.triangle_edges"],
 ];
 

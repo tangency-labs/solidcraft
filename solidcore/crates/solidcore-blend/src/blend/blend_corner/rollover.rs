@@ -48,7 +48,7 @@ pub mod geometry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::blend_corner::mixed::{leaving, mixed_ring};
-use crate::blend::chain_seams::{analytic_seam_in_gap, TurnedSeam};
+use crate::blend::chain_seams::{analytic_seam_in_gap, is_wide_gap, TurnedSeam};
 use crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::{Result, SolidError};
@@ -1072,7 +1072,8 @@ pub fn chain_off_seams(
             continue;
         };
         let on: Vec<EdgeId> = arcs.iter().map(|&(arc, _)| arc).collect();
-        let Some((placed, _, _)) = analytic_seam_in_gap(k, b, c, &on, tol)? else {
+        let gap = analytic_seam_in_gap(k, b, c, &on, tol)?;
+        let Some((placed, _, _)) = gap.filter(|&(_, _, width)| is_wide_gap(k, width)) else {
             continue;
         };
         turn_seam(k, b, c, placed.clone())?;

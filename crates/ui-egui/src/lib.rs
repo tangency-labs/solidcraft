@@ -231,6 +231,7 @@ mod measurement_ui_tests;
 #[cfg(test)]
 mod menu_tests;
 pub(crate) mod mesh_lod;
+pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
@@ -1137,6 +1138,9 @@ pub struct SolveApp {
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
     /// written on the worker (`control::handle_saving_off_thread`).
     batch_save_caller: Option<save_job::BatchCaller>,
+    /// The tab opened for the batch running now, whose first step starts another design over
+    /// unsaved work (`control::batch_beside`).
+    batch_beside: Option<documents::Beside>,
     /// The files Also save as STL, 3MF and STEP is writing beside designs just saved (see
     /// [`also_export`]).
     also_exports: Vec<also_export::Running>,
@@ -1344,6 +1348,8 @@ pub struct SolveApp {
     pub status_use_rebuilt: bool,
     /// The bodies it names, to switch those alone; empty for every kept one.
     pub(crate) status_rebuilt_bodies: Vec<String>,
+    /// The mesh body the status message refuses: the toast offers Convert Mesh on it ([`mesh_refusal`]).
+    pub(crate) status_refused_mesh: Option<String>,
     /// The design (by session and revision) last looked at for an edit a kept body ignores.
     pub(crate) kept_seen: Option<(u64, u64)>,
     /// The status message that came at this time stays until it is dismissed, instead of going
@@ -1787,6 +1793,7 @@ impl SolveApp {
             import_report: None,
             saving: None,
             batch_save_caller: None,
+            batch_beside: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
@@ -1887,6 +1894,7 @@ impl SolveApp {
             status_save_sc: false,
             status_use_rebuilt: false,
             status_rebuilt_bodies: Vec::new(),
+            status_refused_mesh: None,
             kept_seen: None,
             status_sticky_at: None,
             status_clock_ms: None,
@@ -2156,6 +2164,8 @@ impl SolveApp {
     /// views uploaded went with the old device, so their scenes are built again now and wait in
     /// their upload slots until the new pipelines take them ([`Self::adopt_wgpu`]).
     pub fn device_replaced(&mut self) {
+        // The temporary card has no source geometry left once its upload is consumed.
+        self.docs.selection_preview = None;
         // Its pictures were drawn on the old device: the sheet paints its meshes until the new one.
         self.mesh_pictures = None;
         documents::forget_view_uploads(self);
@@ -4235,6 +4245,7 @@ impl SolveApp {
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
                 | "tab.view.open"
+                | "tab.view.preview_selection"
                 | "tab.view.reopen"
                 | "browser.expand_all"
                 | "browser.expand_visible"
@@ -5741,8 +5752,9 @@ impl SolveApp {
     /// open (always orthographic) or when the #2682 mode is on: then the view is orthographic
     /// exactly when the camera faces a standard axis view, and perspective otherwise.
     pub fn perspective_view(&self) -> bool {
-        // Only the view that edits the sketch is orthographic: another tile keeps its projection.
-        if crate::sketch_view::active_sketch(self).is_some() {
+        // A preview always navigates in its own orthographic projection. Other tiles
+        // keep their projection even while a sketch is open in the editing view.
+        if self.viewport.selection_preview_centre.is_some() || crate::sketch_view::active_sketch(self).is_some() {
             return false;
         }
         if self.ui.auto_ortho_faces {
@@ -5768,7 +5780,10 @@ impl SolveApp {
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
-        self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
+        let text = s.into();
+        let mesh = if error { mesh_refusal::refused(self, &text) } else { None };
+        self.set_localized_status(i18n::tr_diagnostic(&text), error);
+        self.status_refused_mesh = mesh;
     }
 
     /// Show text exactly as built. A status that carries a file path or a name the user chose
@@ -5787,6 +5802,7 @@ impl SolveApp {
         self.status_save_sc = false;
         self.status_use_rebuilt = false;
         self.status_rebuilt_bodies.clear();
+        self.status_refused_mesh = None;
         self.notice_frame.status_history = self.undo_history();
     }
 
@@ -5813,6 +5829,13 @@ impl SolveApp {
     /// one, so it is not offered over another tab's design (#39411).
     pub(crate) fn offers_save_sc(&self) -> bool {
         self.status_save_sc && self.notice_frame.status_history.0 == self.session.uid
+    }
+
+    /// The mesh body the status message offers Convert Mesh on now: only while the design it is
+    /// about is the one open and the body in it is still a mesh.
+    pub(crate) fn offers_convert_mesh(&self) -> Option<&str> {
+        let body = self.status_refused_mesh.as_deref()?;
+        (self.notice_frame.status_history.0 == self.session.uid && mesh_refusal::offered(self, body)).then_some(body)
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -7602,6 +7625,7 @@ impl SolveApp {
         }
         crate::sketch_view::show_notice(self, ui);
         view_tiles::placement_overlay(self, ui.ctx());
+        view_tiles::show_selection_preview(self, ui.ctx());
         self.resolve_fit(ui.ctx());
         panel_runtime::finish_app_host(self, ui);
         if view_tiles::focus_pressed(self) {
