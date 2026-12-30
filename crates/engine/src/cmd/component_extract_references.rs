@@ -11,7 +11,7 @@ use solidcraft_doc::{Document, Mat, ModelBody, ModelState};
 use solidcraft_sketch::{Link, LinkSource};
 use std::sync::Arc;
 
-use super::{linked_rename, renamed_with};
+use super::{at_point_tolerance, linked_rename, renamed_with};
 use crate::Session;
 
 /// A body as it is called now, and the feature that makes it.
@@ -71,7 +71,7 @@ impl<'a> InPlace<'a> {
     }
 }
 
-impl BuiltAnew for InPlace<'_> {
+impl<'a> BuiltAnew for InPlace<'a> {
     fn world(&self) -> &ModelState {
         self.world
     }
@@ -104,13 +104,14 @@ impl BuiltAnew for InPlace<'_> {
         self.face(body, maker, name, near?)
     }
 
-    /// The vertex in the same place.
+    /// The vertex in the same place: on the same body where that has one there, as another can touch it at a corner.
     fn vertex(&self, body: &str, name: &str) -> Option<(BodyNow, String)> {
         use solidcraft_doc::naming::{vertex_names, vertex_near};
         let (_, was) = self.before(body, None)?;
         let at = was.body.vertex_point(vertex_names(was).iter().position(|n| n == name)?)?;
-        let near = self.now.iter().filter_map(|b| vertex_near(b, at).map(|(i, away)| (*b, i, away)));
-        let (holder, i, _) = near.min_by(|a, b| a.2.total_cmp(&b.2))?;
+        let near = |b: &'a ModelBody| vertex_near(b, at).map(|(i, away)| (b, i, away));
+        let same = self.after(body).and_then(near).filter(|(b, _, away)| *away <= at_point_tolerance(b));
+        let (holder, i, _) = same.or_else(|| self.now.iter().copied().filter_map(near).min_by(|a, b| a.2.total_cmp(&b.2)))?;
         let name = vertex_names(holder).get(i).filter(|name| !name.is_empty())?.clone();
         Some(((holder.name.clone(), holder.feature), name))
     }
