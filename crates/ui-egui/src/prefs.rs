@@ -2013,6 +2013,10 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.own_finishes.clone_from(&app.preferences.own_finishes);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
+    prefs.hole_presets.clone_from(&app.preferences.hole_presets);
+    prefs.personal_sheet_rules.clone_from(&app.preferences.personal_sheet_rules);
+    prefs.render_library_favorites.clone_from(&app.preferences.render_library_favorites);
+    prefs.render_library_recent.clone_from(&app.preferences.render_library_recent);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -6351,6 +6355,9 @@ mod tests {
         let stored = |p: &crate::prefs::Prefs| json!([p.library_sort, p.library_size, p.library_folder, p.hole_presets, p.render_library_recent]);
         let chosen = stored(&h.app.preferences);
         assert_ne!(chosen, stored(&crate::prefs::Prefs::default()));
+        let held = super::held_overlay(&h.app).expect("Preferences is open");
+        let saved: crate::prefs::Prefs = serde_json::from_value(held["preferences"].clone()).unwrap();
+        assert_eq!(stored(&saved), chosen, "a save while it is open writes them");
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert!(!h.app.prefs_window.shell.open, "Cancel closed Preferences");
         assert_eq!(stored(&h.app.preferences), chosen);
