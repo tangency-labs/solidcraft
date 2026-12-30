@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-kept-the-corner-0.77.0.sc` | SolidCraft | made for the test, not from anyone's model: a tapered shaft with a flat, whose chamfer kept only the small corner, saved by SolidCraft 0.77.0 | MIT OR Apache-2.0 |
