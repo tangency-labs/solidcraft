@@ -2,14 +2,20 @@
   "en": {
     "cmd.assembly.placements": "List Assembly Placements"
   },
-  "ja": {
-    "cmd.assembly.placements": "アセンブリの配置を一覧表示"
-  },
   "ar": {
     "cmd.assembly.placements": "عرض مواضع المكونات في التجميع"
   },
+  "de": {
+    "cmd.assembly.placements": "Bauteilpositionen in der Baugruppe auflisten"
+  },
   "he": {
     "cmd.assembly.placements": "הצגת מיקומי הרכיבים במכלול"
+  },
+  "ja": {
+    "cmd.assembly.placements": "アセンブリの配置を一覧表示"
+  },
+  "ko": {
+    "cmd.assembly.placements": "조립품의 구성요소 배치 목록 표시"
   },
   "vi": {
     "cmd.assembly.placements": "Liệt kê vị trí các thành phần trong cụm lắp ráp"
