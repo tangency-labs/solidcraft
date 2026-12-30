@@ -328,7 +328,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
     let prefix = super::radial_prefix(app, e);
     let last = ctx.memory(|m| m.area_rect(area));
     let arrows = 2.0 * (t.form_close_size - t.space_4) + t.space_2;
-    let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows, prefix.is_some());
+    let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows, prefix.is_some()).max(super::repair::width(ctx, e));
     let guess = egui::vec2(width + t.space_6 * 2.0, t.control_height * 2.0 + t.space_6 * 3.0);
     let anchor = place(app, ctx, e.opened, at, last.map_or(guess, |r| r.size()));
     super::own_moved(ctx, e.opened);
@@ -455,22 +455,23 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     ui.data_mut(|d| d.remove::<f32>(wheel));
                 }
                 super::taper_hint(ui, app, e);
-                if let Some(error) = e.create_variable.as_ref().map(|offer| &offer.error).or(error.as_ref()) {
-                    crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
-                }
-                let create = super::create_variable_button(ui, e.create_variable.as_ref());
                 if error.is_some() || row_error.is_some() {
                     super::repair::offer(app, e);
                 } else {
                     e.repair = None;
                 }
+                // The ways out say which dimension is in the way, and leave room for themselves.
+                if let Some(error) = e.create_variable.as_ref().map(|offer| &offer.error).or(error.as_ref().filter(|_| e.repair.is_none())) {
+                    crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
+                }
+                let create = super::create_variable_button(ui, e.create_variable.as_ref());
                 super::repair::show(app, ui, e, false);
                 // The user parameters the value names, each in its own field (#16319).
                 let row_state = parameter_fields(app, ui, id, width, e, &rows, row_error.is_some());
                 if !rows.is_empty() {
                     crate::ui_kit::text(ui, tr!("dialog.dimension_parameters_note"), crate::ui_kit::Text::Note("dimension_parameters_note"));
                 }
-                if let Some(error) = &row_error {
+                if let Some(error) = row_error.as_ref().filter(|_| e.repair.is_none()) {
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_parameter_error", true));
                 }
                 // A click on a row's field gives it the keyboard; the value field does not take it back.

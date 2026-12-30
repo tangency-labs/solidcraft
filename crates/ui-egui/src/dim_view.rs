@@ -3524,7 +3524,8 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
     let layout = app.viewport.layout.as_ref();
     let drawable = layout.map(|l| l.drawable).filter(|r| r.is_finite() && r.is_positive());
     let usable = layout.and_then(|l| l.usable.as_ref());
-    let popup_width = drawable.map_or(220.0, |rect| (rect.width() - 8.0).clamp(24.0, 220.0));
+    let popup_width = repair::width(ctx, &e).max(220.0);
+    let popup_width = drawable.map_or(popup_width, |rect| (rect.width() - 8.0).clamp(24.0, popup_width));
     // Placed by the size it was drawn at last frame (its frame's margins included), so a
     // taller box flipped above the pointer still ends short of it.
     let drawn = ctx.memory(|m| m.area_rect(egui::Id::unique("sc_dim_edit_area"))).map(|r| r.size()).filter(|s| s.is_finite());

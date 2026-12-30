@@ -151,6 +151,18 @@ pub(super) fn pressed(ui: &egui::Ui, opened: u64) -> bool {
     })
 }
 
+/// The width the offer needs for its choices to read whole. 0 without one.
+pub(super) fn width(ctx: &egui::Context, e: &Edit) -> f32 {
+    if e.repair.is_none() {
+        return 0.0;
+    }
+    let t = Tokens::get();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let text = |label: &str| painter.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_body), egui::Color32::PLACEHOLDER).size().x;
+    let widest = text(tr!("dialog.dimension_repair_link")).max(text(tr!("dialog.dimension_repair_reference")));
+    (widest + 2.0 * t.space_12).ceil().min(t.space_24 * 16.0)
+}
+
 fn why(refusal: &RepairRefusal) -> String {
     match refusal {
         RepairRefusal::Changed { param } => tr!("dialog.dimension_repair_changed", param = param),
@@ -202,7 +214,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, e: &mut Edit, buttons: boo
     };
     let area = ui.scope(|ui| {
         let other = &o.held.by.param;
-        crate::ui_kit::text(ui, &tr!("dialog.dimension_held", other = other), crate::ui_kit::Text::Note("dimension_held"));
+        crate::ui_kit::text(ui, &tr!("dialog.dimension_held", other = other), crate::ui_kit::Text::Report("dimension_held", true));
         for (kind, key, label) in [
             (RepairKind::Link, "dim:repair:link", tr!("dialog.dimension_repair_link")),
             (RepairKind::Reference, "dim:repair:reference", tr!("dialog.dimension_repair_reference")),
@@ -218,9 +230,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, e: &mut Edit, buttons: boo
         }
         match &o.tried {
             Some(Ok(shown)) => {
-                for line in lines(o, shown) {
-                    crate::ui_kit::text(ui, &line, crate::ui_kit::Text::Note("dimension_repair"));
-                }
+                crate::ui_kit::text(ui, &lines(o, shown).join("\n"), crate::ui_kit::Text::Note("dimension_repair"));
             }
             Some(Err(refusal)) => {
                 crate::ui_kit::text(ui, &why(refusal), crate::ui_kit::Text::Report("dimension_repair_refused", true));
