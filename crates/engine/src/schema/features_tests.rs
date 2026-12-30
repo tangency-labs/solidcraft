@@ -1139,6 +1139,7 @@ fn feature_result_serializes_like_the_old_reply() {
             notice: None,
             note: None,
             picks: vec![],
+            sides: vec![],
             broken: None,
             error: None,
         };
