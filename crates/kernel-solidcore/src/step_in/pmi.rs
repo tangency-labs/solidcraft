@@ -16,6 +16,10 @@
 //! when several edges bound the same faces, the one between its ends' vertices. Anything those do
 //! not decide is left out and listed, never guessed.
 
+mod review;
+
+pub use review::step_read_callout_text;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_step::p21::{self, Entity, Exchange, Param};
@@ -100,6 +104,17 @@ fn item_words(item: &PmiItem) -> String {
     }
 }
 
+/// How many mm one unit of the file's points came in as, as the bodies are read: by the context of
+/// the first representation that lists one, or for bodies none lists by the file's first context,
+/// whatever units the PMI or another context has.
+fn bodies_mm(ex: &Exchange) -> f64 {
+    let solid = |id: &u64| ex.get(*id).is_some_and(|e| e.records.iter().any(|r| solidcore_step::topology::is_solid_item(&r.name)));
+    let listed = ex.entities.values().filter_map(super::representation).find(|(items, _)| items.iter().any(solid));
+    let first = || ex.entities.iter().find(|(_, e)| e.has("GEOMETRIC_REPRESENTATION_CONTEXT") && e.has("GLOBAL_UNIT_ASSIGNED_CONTEXT"));
+    let context = listed.map_or_else(|| first().map(|(id, _)| *id), |(_, context)| context);
+    context.map_or(1.0, |id| solidcore_step::units::context(ex, id).units.len)
+}
+
 /// Where the file's faces, edges and vertices came in.
 struct Found<'a> {
     bodies: &'a [ImportedBody],
@@ -123,7 +138,7 @@ impl<'a> Found<'a> {
                 faces.entry(*origin).or_default().push((b, f));
             }
         }
-        let mm = ex.entities.iter().find(|(_, e)| e.has("LENGTH_UNIT")).and_then(|(id, _)| unit_scale(ex, *id, 0));
+        let mm = bodies_mm(ex);
         let mut edge_faces: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
         let mut curve_ends = BTreeMap::new();
         let mut vertex_edges: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
@@ -158,7 +173,7 @@ impl<'a> Found<'a> {
                     let point = one(e, 1).and_then(|p| ex.get(p)).filter(|p| p.name() == "CARTESIAN_POINT");
                     let xyz: Vec<f64> =
                         point.and_then(|p| p.params().get(1)).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_f64).collect();
-                    if let (Some(mm), [x, y, z]) = (mm, xyz.as_slice()) {
+                    if let [x, y, z] = xyz.as_slice() {
                         vertex_points.insert(*id, [x * mm, y * mm, z * mm]);
                     }
                 }
@@ -457,6 +472,27 @@ fn is_tolerance(e: &Entity) -> bool {
     })
 }
 
+fn is_occurrence(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ANNOTATION_OCCURRENCE"
+            | "ANNOTATION_CURVE_OCCURRENCE"
+            | "ANNOTATION_FILL_AREA_OCCURRENCE"
+            | "ANNOTATION_POINT_OCCURRENCE"
+            | "ANNOTATION_SUBFIGURE_OCCURRENCE"
+            | "ANNOTATION_SYMBOL_OCCURRENCE"
+            | "ANNOTATION_TEXT_OCCURRENCE"
+            | "ANNOTATION_PLACEHOLDER_OCCURRENCE"
+            | "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
+            | "DRAUGHTING_ANNOTATION_OCCURRENCE"
+            | "TESSELLATED_ANNOTATION_OCCURRENCE"
+    )
+}
+
+fn is_requirement(e: &Entity) -> bool {
+    is_tolerance(e) || is_dimension(e) || is_datum_target(e) || e.has("DATUM_FEATURE") || e.has("DATUM")
+}
+
 /// One line counting the text notes, and one counting the callouts that are only drawn: linked to
 /// no datum, tolerance or dimension, which have lines of their own.
 fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
@@ -482,7 +518,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                     if let (Some(what), Some(drawing)) = (ref_at(2), ref_at(4))
                         && let Some(w) = ex.get(what)
                     {
-                        if is_tolerance(w) || is_dimension(w) || is_datum_target(w) || w.has("DATUM_FEATURE") || w.has("DATUM") {
+                        if is_requirement(w) {
                             semantic.insert(drawing);
                         } else if w.has("PROPERTY_DEFINITION") {
                             texts.entry(drawing).or_default().push(what);
@@ -494,17 +530,7 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                     contents.entry(*id).or_default().extend(parts);
                     drawings.push(*id);
                 }
-                "ANNOTATION_OCCURRENCE"
-                | "ANNOTATION_CURVE_OCCURRENCE"
-                | "ANNOTATION_FILL_AREA_OCCURRENCE"
-                | "ANNOTATION_POINT_OCCURRENCE"
-                | "ANNOTATION_SUBFIGURE_OCCURRENCE"
-                | "ANNOTATION_SYMBOL_OCCURRENCE"
-                | "ANNOTATION_TEXT_OCCURRENCE"
-                | "ANNOTATION_PLACEHOLDER_OCCURRENCE"
-                | "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
-                | "DRAUGHTING_ANNOTATION_OCCURRENCE"
-                | "TESSELLATED_ANNOTATION_OCCURRENCE" => drawings.push(*id),
+                kind if is_occurrence(kind) => drawings.push(*id),
                 _ => {}
             }
         }
@@ -699,32 +725,45 @@ fn material(word: &str) -> Option<PmiMaterial> {
     }
 }
 
-/// How many mm (or radians, for a plane angle unit) one of `unit` is: an SI unit with its prefix,
-/// or a conversion-based unit (an inch, a degree) through its measure.
-fn unit_scale(ex: &Exchange, unit: u64, depth: u8) -> Option<f64> {
+/// Whether `unit` is a plane angle's and not a length's, and how many mm (or radians) one of it is:
+/// an SI unit with its prefix, or a conversion-based unit (an inch, a degree) through its measure.
+/// `None` for a unit of anything else, and for one whose size this reader cannot tell.
+///
+/// Either can be one record of several, beside its `LENGTH_UNIT`, or written alone, and then it
+/// starts with the dimensions it has from `NAMED_UNIT`: `SI_UNIT(*,.CENTI.,.METRE.)` (#42346). So
+/// its own values are its last ones, and what it measures is what its base unit does.
+fn unit_scale(ex: &Exchange, unit: u64, depth: u8) -> Option<(bool, f64)> {
     let e = ex.get(unit)?;
-    if let Some(si) = e.record("SI_UNIT") {
-        let prefix = match si.first().and_then(Param::as_enum) {
-            None => 1.0,
-            Some("MILLI") => 1e-3,
-            Some("CENTI") => 1e-2,
-            Some("DECI") => 1e-1,
-            Some("KILO") => 1e3,
-            Some("MICRO") => 1e-6,
-            Some(_) => return None,
+    let (angle, scale) = if let Some(si) = e.record("SI_UNIT") {
+        let [.., prefix, base] = si else { return None };
+        let prefix = match prefix {
+            Param::Null | Param::Derived => 1.0,
+            named => match named.as_enum()? {
+                "MILLI" => 1e-3,
+                "CENTI" => 1e-2,
+                "DECI" => 1e-1,
+                "KILO" => 1e3,
+                "MICRO" => 1e-6,
+                _ => return None,
+            },
         };
         // A length is read in mm; a plane angle in radians.
-        return Some(if e.has("LENGTH_UNIT") { prefix * 1e3 } else { prefix });
-    }
-    if let Some(conversion) = e.record("CONVERSION_BASED_UNIT") {
+        match base.as_enum()? {
+            "METRE" => (false, prefix * 1e3),
+            "RADIAN" => (true, prefix),
+            _ => return None,
+        }
+    } else {
         if depth > 4 {
             return None;
         }
-        let measure = ex.get(conversion.get(1)?.as_ref_id()?)?;
-        let params = measure.record("MEASURE_WITH_UNIT").unwrap_or(measure.params());
-        return Some(params.first()?.as_f64()? * unit_scale(ex, params.get(1)?.as_ref_id()?, depth + 1)?);
-    }
-    None
+        let factor = ex.get(e.record("CONVERSION_BASED_UNIT")?.last()?.as_ref_id()?)?;
+        let factor = factor.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?;
+        let (angle, base) = unit_scale(ex, factor.params[1].as_ref_id()?, depth + 1)?;
+        (angle, factor.params[0].as_f64()? * base)
+    };
+    let as_named = !e.has(if angle { "LENGTH_UNIT" } else { "PLANE_ANGLE_UNIT" });
+    (as_named && scale.is_finite() && scale > 0.0).then_some((angle, scale))
 }
 
 /// A measure's value in mm or radians, its representation item's name and whether it is a plane
@@ -739,9 +778,14 @@ fn measure(ex: &Exchange, id: u64) -> std::result::Result<(f64, String, bool), S
         return Err(format!("#{id} is not a typed measure with a unit"));
     };
     let value = v.first().and_then(Param::as_f64).ok_or_else(|| format!("#{id} has no value"))?;
-    let scale = unit_scale(ex, unit, 0).ok_or_else(|| format!("#{id}'s unit is not one this reader knows"))?;
+    let (angle_unit, scale) = unit_scale(ex, unit, 0).ok_or_else(|| format!("#{id}'s unit #{unit} is not one this reader knows"))?;
+    let angle = kind.ends_with("PLANE_ANGLE_MEASURE");
+    if angle != angle_unit {
+        let [is, of] = if angle { ["an angle", "a length"] } else { ["a length", "an angle"] };
+        return Err(format!("#{id} is {is}, and its unit #{unit} is {of}'s"));
+    }
     let name = e.record("REPRESENTATION_ITEM").and_then(|p| p.first()).and_then(Param::as_str).unwrap_or("").to_owned();
-    Ok((value * scale, name, kind == "PLANE_ANGLE_MEASURE"))
+    Ok((value * scale, name, angle))
 }
 
 type Items<'a> = dyn Fn(u64) -> std::result::Result<Vec<PmiItem>, String> + 'a;
@@ -801,6 +845,7 @@ fn dimension(
         .and_then(|s| ex.get(s))
         .ok_or("no value (no DIMENSIONAL_CHARACTERISTIC_REPRESENTATION)")?;
     let mut value = None;
+    let mut unread = None;
     let mut qualifier = None;
     for item in shape.params().get(1).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
         let Some(x) = ex.get(item) else { continue };
@@ -810,16 +855,20 @@ fn dimension(
                 Some("auxiliary") => Some(PmiQualifier::Auxiliary),
                 _ => qualifier,
             };
-        } else if let Ok((v, name, is_angle)) = measure(ex, item)
-            && name == "nominal value"
-        {
-            if is_angle != angle {
-                return Err("its value is not in the unit its kind is measured in".into());
+            continue;
+        }
+        match measure(ex, item) {
+            Ok((v, name, is_angle)) if name == "nominal value" => {
+                if is_angle != angle {
+                    return Err("its value is not in the unit its kind is measured in".into());
+                }
+                value = Some(v);
             }
-            value = Some(v);
+            Err(why) if x.has("MEASURE_WITH_UNIT") => unread = Some(why),
+            _ => {}
         }
     }
-    let value = value.ok_or("no nominal value")?;
+    let value = value.ok_or_else(|| unread.unwrap_or_else(|| "no nominal value".into()))?;
     let mut deviations = None;
     let mut fit = None;
     for t in ex.entities.values().filter(|t| t.name() == "PLUS_MINUS_TOLERANCE" && t.params().get(1).and_then(Param::as_ref_id) == Some(id)) {
@@ -831,10 +880,13 @@ fn dimension(
                         .params()
                         .get(at)
                         .and_then(Param::as_ref_id)
-                        .ok_or("a limit is missing")
-                        .and_then(|l| measure(ex, l).map_err(|_| "a limit is not a measure"))
+                        .ok_or_else(|| "a limit is missing".to_owned())
+                        .and_then(|l| measure(ex, l).map_err(|why| format!("a limit: {why}")))
                 };
-                let ((lower, ..), (upper, ..)) = (limit(0)?, limit(1)?);
+                let ((lower, _, low_angle), (upper, _, high_angle)) = (limit(0)?, limit(1)?);
+                if low_angle != angle || high_angle != angle {
+                    return Err("a limit is not in the unit its kind is measured in".into());
+                }
                 deviations = Some([upper, lower]);
             }
             "LIMITS_AND_FITS" => {

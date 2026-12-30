@@ -1,0 +1,1 @@
+blend: a face's edge beside a bead's joint with the joint's own ends no longer stops the proof of the bead's strip

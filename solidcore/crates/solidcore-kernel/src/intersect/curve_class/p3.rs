@@ -3505,7 +3505,8 @@ fn chord_line(a: Point3, b: Point3, t0: f64, t1: f64, dim: u64) -> Option<Curve>
 ///
 /// The ends are looked at first, since a `rho` of a curve on a surface can take thousands of
 /// times as long: [`Apart::EndsPast`] when the two pieces' starts, or their ends, are certainly
-/// farther than `past` from each other ([`points_past`]). With `below`, for a caller that only
+/// farther than `past` from each other ([`points_past`]), or so near it that no cut can bring the
+/// bound down to `past` ([`ends_rule_out`]). With `below`, for a caller that only
 /// asks whether the bound is below it, no `rho` is worked out once the rest of the sum has
 /// reached `below` ([`Apart::NotBelow`]): each part is at least 0 and a rounded sum of such
 /// parts is at least each of them, so the bound would have reached it too.
@@ -3547,6 +3548,9 @@ fn pieces_apart_bound(
     } else {
         gap_b
     };
+    if ends_rule_out(ends, past) {
+        return Ok(Apart::EndsPast);
+    }
     // (a NaN has not reached it)
     let reached = |part: f64| below.is_some_and(|below| part >= below);
     if reached(ends) {
@@ -3578,6 +3582,21 @@ fn pieces_apart_bound(
     Ok(Apart::Within((rho_c + ends + rho_e) * (1.0 + gamma(3))))
 }
 
+/// Whether the paired ends' part `ends` of the bound of [`pieces_apart_bound`] keeps it past
+/// `limit` however the pieces are cut.
+///
+/// A cut preserves each paired end in one child. Its contribution to the bound
+/// cannot shrink below `ends` except for rounding. A surface chord or line
+/// evaluates that end identically. A split spline may move it by at most
+/// `2 sqrt(3) e` between splits (`CrvPieces` uses the same coordinate error
+/// `e` throughout). Its child's `rho` includes at least `4 e` at that control
+/// point, covering this movement and the change in the scale term of
+/// `segment_distance_bound`. Allow γ32 for both norms and the rounded sums.
+/// This rules out a *certificate*, not geometric proximity.
+fn ends_rule_out(ends: f64, limit: f64) -> bool {
+    ends.is_normal() && ends * (1.0 - gamma(32)) > limit
+}
+
 /// What [`pieces_apart_bound`] finds of two pieces.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Apart {
@@ -3585,7 +3604,8 @@ enum Apart {
     Within(f64),
     /// The bound is not below the distance asked about.
     NotBelow,
-    /// Two paired ends of the pieces are certainly farther apart than `past`.
+    /// Two paired ends of the pieces are certainly farther apart than `past`, or their part of
+    /// the bound alone stays past it however the pieces are cut.
     EndsPast,
     /// A piece has no enclosure.
     Unenclosed,
@@ -6762,6 +6782,64 @@ mod tests {
             cc.at(0).expect("interval").mid.point_class(),
             PointClassType::Unknown
         );
+    }
+
+    /// At the seam of a ring, two parallel pieces can be just inside the band,
+    /// but closer to its limit than the rounding allowance on their ends.
+    #[test]
+    fn a_seam_at_the_rounding_limit_does_not_exhaust_the_subdivision_budget() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let p = Point3::new;
+        let patch = BSplineSurface::create_bilinear_surface(
+            p(0.0, 0.0, 48.0276),
+            p(1.0, 0.0, 48.0276),
+            p(0.0, 1.0, 48.0276),
+            p(1.0, 1.0, 48.0276),
+        )
+        .expect("patch");
+        // Two copies of y = x(1-x), traversed in opposite directions.
+        let arc = |x, z, dim| {
+            let points = vec![
+                CPoint::new(x, 0.0, z, NOW),
+                CPoint::new(0.5, 0.5, z, NOW),
+                CPoint::new(1.0 - x, 0.0, z, NOW),
+            ];
+            let spline = NurbCurve::new(points, 2, vec![0., 0., 0., 1., 1., 1.]).expect("arc");
+            Curve::from(BSplineCurve::from_nurb(spline, dim, false))
+        };
+        let uv = arc(0.0, 0.0, 2);
+        let seam = Curve::from(CrvOnSurf::new(&k, uv, patch.into(), None, 3).expect("seam"));
+        let edge = arc(1.0, 48.02758, 3);
+        // Each arc bows 1e-6 from its chord. The wider band admits both
+        // bows, but even a zero bow cannot prove the narrow one.
+        let ivl = Extent1d::from_min_max(0.499, 0.501);
+        let tol = 2.0e-5;
+        // A single enclosure may itself bisect the trim. Neither query
+        // needs to enclose a child of this pair.
+        let chord = piece_chord(&k, &Pieces::of(&seam), &ivl)
+            .expect("chord")
+            .expect("enclosed");
+        piece_tube(&k, &seam, &ivl, &chord, tol)
+            .expect("tube")
+            .expect("enclosed");
+        let one = k.work_counters.trim_bisection_pieces();
+        let gap = |band| run_along_gap_bound_up_to(&k, &seam, &ivl, &edge, &ivl, band, band);
+        assert_eq!(gap(tol).expect("seam check"), Some(f64::INFINITY));
+        assert!(!curve_runs_along(&k, &seam, &ivl, &edge, &ivl, tol).expect("run"));
+        let pieces = k.work_counters.trim_bisection_pieces() - one;
+        assert!(
+            one > 0 && pieces <= 2 * one,
+            "{pieces} pieces, {one} per enclosure"
+        );
+        let bound = gap(2.0 * tol).expect("wider band").expect("bound");
+        assert!(bound > tol && bound < 2.0 * tol);
+        assert!(curve_runs_along(&k, &seam, &ivl, &edge, &ivl, 2.0 * tol).expect("run"));
     }
 
     /// A curve on the bilinear patch `(u, v, u v)` that starts and ends on the patch's side

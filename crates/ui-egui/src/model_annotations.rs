@@ -166,12 +166,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             // projected circle (a hole's axis), or the dimension's first point, where the model
             // has it now.
             let end = match controls {
-                ModelControls::Dimension { constraint } => sketch
-                    .constraints
-                    .iter()
-                    .find(|c| c.id == *constraint)
-                    .and_then(|c| sketch.constraint_points(&c.kind).first().and_then(|i| sketch.point(*i)))
-                    .map(to_world),
+                ModelControls::Dimension { constraint } => sized_point(sketch, constraint).map(to_world),
                 _ => leader_end(plane, controls, end),
             };
             let shown = !plane.hidden && frame.is_some();
@@ -193,6 +188,24 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes) });
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
     worked
+}
+
+/// The point of the feature size dimension `constraint` of `sketch` sizes: a circle's centre, or the
+/// dimension's first point.
+fn sized_point(sketch: &solidcraft_engine::sketch::Sketch, constraint: &str) -> Option<Vec2> {
+    let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
+    sketch.constraint_points(&c.kind).first().and_then(|i| sketch.point(*i))
+}
+
+/// Where a leader to size dimension `constraint` on annotation plane `plane` ends: at the feature it
+/// sizes ([`sized_point`]), where the model has it now.
+pub(crate) fn dimension_end(app: &SolveApp, plane: u64, constraint: &str) -> Option<Vec3> {
+    let saved = app.session.doc.annotations.plane(plane)?;
+    let worked = worked(app);
+    let view = worked.planes.iter().find(|p| p.id == plane)?;
+    let frame = view.plane?;
+    let sketch = view.now.as_ref().map_or(&saved.sketch, |n| &n.sketch);
+    sized_point(sketch, constraint).map(|p| frame.to_world(p))
 }
 
 /// Plane `f` of an annotation plane of `component` on a construction plane or a view, which is in

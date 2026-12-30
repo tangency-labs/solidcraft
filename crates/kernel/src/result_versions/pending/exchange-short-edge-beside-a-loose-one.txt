@@ -1,0 +1,1 @@
+exchange: an edge of a solid shorter than its tolerance, which the check refuses, is made a point also where an edge beside it lies off its face (#42664)

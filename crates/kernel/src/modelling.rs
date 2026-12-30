@@ -584,6 +584,19 @@ pub fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body
     }
 }
 
+/// The body hollowed with walls of `thickness` grown out of its faces, open at the faces nearest
+/// `open`. Its history is over the body twice: the walls' outside and what is left of the opened
+/// faces come from the first, the walls' inside from the second. With each place where a feature of
+/// a hollow it left solid leaves the wall thicker than asked. `None` from a kernel without such a shell.
+///
+/// # Errors
+/// The kernel's refusal (walls that cannot be offset that far).
+pub fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Option<(Body, Vec<ThickWall>)>> {
+    match which(OpKind::Shell) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell_outward(b, open, thickness)),
+    }
+}
+
 /// A sheet thickened to `thickness`, to both sides when `symmetric`.
 ///
 /// # Errors
@@ -1465,6 +1478,44 @@ mod tests {
         let refused = with_fallback(Fallback::Refuse, || crate::held_kernel::with(probe(), || sphere(o, 4.0)));
         assert_eq!(refused.unwrap_err(), crate::KernelError::Refused { op: "sphere".into(), kernel: NAME.into(), why: "does not take it".into() });
         assert!(!held_by_probe(&box_solid(o, Vec3::new(1.0, 1.0, 1.0)).unwrap()));
+    }
+
+    /// Two pieces of work side by side, each on its own kernel, on their own threads and on the
+    /// worker threads they start: every box is held by the kernel of its work.
+    /// What the probe does not take is refused in its work and never solidcore's.
+    #[test]
+    fn two_pieces_of_work_run_side_by_side_each_on_its_own_kernel() {
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let o = Vec3::new(0.0, 0.0, 0.0);
+        let sizes: Vec<f64> = (1..=24).map(f64::from).collect();
+        let boxes = || -> Vec<Body> {
+            let one = |s: &f64| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                box_solid(o, Vec3::new(*s, 2.0, 3.0)).unwrap()
+            };
+            let mut made = vec![one(&1.0)];
+            made.extend(crate::map_on_threads(&sizes, 4, one).into_iter().map(Option::unwrap));
+            made
+        };
+        let holders = |made: &[Body]| made.iter().map(|b| b.held_body().map(|h| h.backend().0)).collect::<Vec<_>>();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                WorkKernel::only(std::sync::Arc::new(ProbeKernel)).run(|| {
+                    assert_eq!(holders(&boxes()), vec![Some(NAME); 25]);
+                    let refused = crate::map_on_threads(&[4.0], 1, |r| sphere(o, *r).unwrap_err());
+                    let want = crate::KernelError::Refused { op: "sphere".into(), kernel: NAME.into(), why: "does not take it".into() };
+                    assert_eq!(refused, [Some(want)]);
+                });
+            });
+            threads.spawn(|| {
+                WorkKernel::solidcore().run(|| {
+                    assert_eq!(holders(&boxes()), vec![None; 25]);
+                    assert!(sphere(o, 4.0).is_ok(), "solidcore makes its own sphere");
+                });
+            });
+        });
+        assert!(box_solid(o, Vec3::new(1.0, 1.0, 1.0)).unwrap().held_body().is_none(), "outside both, the program's kernel");
     }
 
     /// With the loopback registered, its primitives carry the history and construction sources

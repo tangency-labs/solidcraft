@@ -1,0 +1,1 @@
+offset: a Delete Face that puts a later round back runs that round as Fillet does, which turns a post's seam off a chain that runs on across it into an unpicked piece ending in a tangent corner (#36264)

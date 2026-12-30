@@ -1825,6 +1825,13 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+    let mut shown = drawing.show_units;
+    let check = ui_kit::checkbox(ui, tr!("ui.drawing_panel.show_units"), &mut shown);
+    crate::scenario::publish_target("drawing:settings:show_units", check.rect);
+    if check.changed() {
+        change_drawing(app, "show_units", json!(shown));
+    }
+    settings_note(ui, "ui.drawing_settings.show_units_help");
     second_unit_fields(app, ui, drawing);
 }
 

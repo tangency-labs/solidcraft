@@ -961,6 +961,35 @@ fn a_hole_whose_start_face_a_later_feature_moves_or_covers_reads_failed() {
     assert_eq!((&c["status"], &c["reason"]), (&json!("failed"), &json!(moved)), "{c}");
 }
 
+/// A step 4 deep that lowers the top on one side of the hole's axis leaves the face the hole starts on
+/// round the other half of its rim, at z = 20, with the floor 10 below it at z = 10. The depth is from
+/// that face whichever side the step is on: which side read as failed came from the display mesh
+/// (#42580). A step on both sides leaves none of it.
+#[test]
+fn a_step_beside_a_hole_leaves_its_depth_whichever_side_it_is_on() {
+    let left = json!({"corner": [0, 0, 16], "length": 15, "width": 30, "height": 4, "operation": "cut"});
+    let right = json!({"corner": [15, 0, 16], "length": 45, "width": 30, "height": 4, "operation": "cut"});
+    let front = json!({"corner": [0, 0, 16], "length": 60, "width": 15, "height": 4, "operation": "cut"});
+    let back = json!({"corner": [0, 15, 16], "length": 60, "width": 15, "height": 4, "operation": "cut"});
+    let stepped = |steps: &[&Value]| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "diameter": 6, "depth": 10, "name": "H"}));
+        for step in steps {
+            run(&mut s, "solid.box", (*step).clone());
+        }
+        assert!(!solid_at(&s, 15.0, 15.0, 10.5) && solid_at(&s, 15.0, 15.0, 9.5));
+        callout(&mut s, "H")
+    };
+    for step in [&left, &right, &front, &back] {
+        let c = stepped(&[step]);
+        assert_eq!(c["status"], "resolved", "{step}: {c}");
+        assert_eq!(lines(&c), ["⌀6.00 ↧ 10.00"], "{step}");
+    }
+    let c = stepped(&[&left, &right]);
+    assert_eq!((&c["status"], &c["reason"]), (&json!("failed"), &json!("a later feature moved or covered the face the hole starts on")), "{c}");
+}
+
 #[test]
 fn a_through_hole_a_later_join_closes_reads_failed_and_another_body_below_does_not() {
     let plate = |s: &mut Session| {
@@ -1013,6 +1042,41 @@ fn a_hole_whose_body_a_pattern_copies_is_not_supported_yet() {
     let c = callout(&mut s, "H");
     assert_eq!(c["status"], "failed", "{c}");
     assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("pattern or mirror")), "{c}");
+}
+
+/// A Pattern of picked faces copies the hole's shape without naming the copies after the hole,
+/// so they can't be counted: the callout says so rather than reading as one hole.
+#[test]
+fn a_hole_whose_faces_a_pattern_copies_is_not_supported_yet() {
+    let mut s = crate::session();
+    plate_with_hole(&mut s);
+    // Another hole, its faces not picked: it still reads.
+    run(&mut s, "solid.hole", json!({"position": [30, 15, 8], "diameter": 4, "name": "Other"}));
+    let wall = json!([[-37, 15, 4]]);
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": wall, "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    assert!(!solid_at(&s, -20.0, 15.0, 4.0) && !solid_at(&s, 0.0, 15.0, 4.0));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("picked faces")), "{c}");
+    assert_eq!(lines(&callout(&mut s, "Other")), ["⌀4.00 THRU"]);
+    run(&mut s, "timeline.suppress", json!({"feature": "RectangularPattern1", "suppressed": true}));
+    assert_eq!(callout(&mut s, "H")["status"], "resolved");
+}
+
+/// A hole moved after the pattern takes its wall away from the saved pick, which then lies
+/// nearer the plate's top: the check asks where the pattern itself put the pick.
+#[test]
+fn a_face_pattern_of_a_moved_hole_still_reads_as_copying_it() {
+    let mut s = crate::session();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 8], "diameter": 4, "name": "Other"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": [[-37, 15, 4]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [-25, 15, 8]}}));
+    assert!(!solid_at(&s, 0.0, 15.0, 4.0) && !solid_at(&s, 25.0, 15.0, 4.0), "the copies move too");
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.contains("picked faces")), "{c}");
+    assert_eq!(lines(&callout(&mut s, "Other")), ["⌀4.00 THRU"]);
 }
 
 #[test]
@@ -1448,6 +1512,27 @@ fn a_copy_that_only_notches_the_part_or_merges_with_the_hole_is_not_a_hole() {
     let c = callout(&mut s, "H");
     assert_eq!(c["status"], "failed", "{c}");
     assert!(c["reason"].as_str().is_some_and(|r| r.contains("run into each other")), "{c}");
+}
+
+/// Two bores of radius 3 whose axes are 3 apart run into each other whichever way the second lies.
+/// A point of the first bore's rim at the angle `a` from the second's direction is
+/// sqrt(18 - 18 cos a) from the second's axis, so the second takes the rim's face away where that is
+/// under 3: within 60°, so at most two of four places a quarter turn apart. The callout looked at one
+/// place, where a triangle of the display mesh lay, and with that place taken it read "a later
+/// feature moved or covered the face the hole starts on" (#42580).
+#[test]
+fn a_copy_that_merges_with_the_hole_is_named_whichever_way_it_lies() {
+    use cad_geom::det::DetMath;
+    for degrees in (0..360).step_by(30) {
+        let a = f64::from(degrees).to_radians();
+        let mut s = crate::session();
+        plate_with_hole(&mut s);
+        let along = json!([a.det_cos(), a.det_sin(), 0]);
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": along, "count1": 2, "spacing1": 3}));
+        let c = callout(&mut s, "H");
+        assert_eq!(c["status"], "failed", "{degrees}: {c}");
+        assert!(c["reason"].as_str().is_some_and(|r| r.contains("run into each other")), "{degrees}: {c}");
+    }
 }
 
 #[test]

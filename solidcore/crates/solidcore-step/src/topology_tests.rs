@@ -145,6 +145,9 @@ struct BoxStyle {
     /// straight line `off` from the edge when `bow` is 0), evenly from `from` to `to` along the
     /// edge (0 at its start vertex, 1 at its end vertex: `[0, 1]` runs from vertex to vertex).
     spline_edge: Option<(f64, f64, [f64; 2])>,
+    /// The first edge of a box is a cubic B-spline whose four poles lie on the edge's line, this far
+    /// along it (0 at its start vertex, 1 at its end vertex).
+    spline_poles: Option<[f64; 4]>,
     /// The LINE starts this distance behind its edge, with unit direction.
     far_line: Option<f64>,
 }
@@ -205,6 +208,12 @@ fn box_faces(w: &mut W, lo: V, hi: V, style: BoxStyle, inner: &mut dyn FnMut(&mu
                                     w.pt([pa[0] + t * (pb[0] - pa[0]) - x, pa[1] + t * (pb[1] - pa[1]), pa[2] + t * (pb[2] - pa[2])])
                                 })
                                 .collect();
+                            let c = w
+                                .add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&poles)));
+                            w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c},.T.)"))
+                        } else if let Some(along) = style.spline_poles.filter(|_| n == 0) {
+                            let ((va, pa), (vb, pb)) = (vs[key.0], vs[key.1]);
+                            let poles = along.map(|t| w.pt(std::array::from_fn(|i| pa[i] + t * (pb[i] - pa[i]))));
                             let c = w
                                 .add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&poles)));
                             w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c},.T.)"))
@@ -2565,6 +2574,81 @@ fn a_vertex_a_hair_off_its_spheres_pole_classifies_on_its_face() {
         let (body, _) = solidcore_ops::body::Body::from_record(&rec, true).unwrap();
         let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
         assert!(!report.is_valid() && report.text.lines().any(|l| l.contains("SmBrep::Test #61")), "{far:e} off the pole: {}", report.text);
+    }
+}
+
+/// Build the reported ball, cut and affine scale, and check both sides of its STEP round trip.
+fn scaled_cut_ball_round_trip(case: &str, radius: f64, corner: V, size: V, map: [[f64; 4]; 4], fraction: f64) {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::{Body, make_box, make_sphere};
+
+    let sphere = make_sphere([0.0; 3], radius).unwrap_or_else(|e| panic!("{case}: sphere: {e:?}"));
+    let cutter = make_box(corner, size).unwrap_or_else(|e| panic!("{case}: cutter: {e:?}"));
+    let cut =
+        boolean(sphere, cutter, BooleanOp::Subtract).unwrap_or_else(|e| panic!("{case}: cut: {e:?}")).unwrap_or_else(|| panic!("{case}: empty cut"));
+    cut.transform(&map).unwrap_or_else(|e| panic!("{case}: scale: {e:?}"));
+    let expected = fraction * (4.0 / 3.0) * PI * radius * radius * radius * 1.05;
+    let mass = cut.mass_properties(1e-9).unwrap_or_else(|e| panic!("{case}: source mass: {e:?}"));
+    assert!((mass.volume - expected).abs() < 1e-7 * expected, "{case}: source {mass:?}; expected {expected}");
+    let (record, _) = cut.to_record().unwrap_or_else(|e| panic!("{case}: record: {e:?}"));
+    let export = crate::write::product::ExportBody {
+        name: case.into(),
+        record: &record,
+        color: None,
+        faces: Vec::new(),
+        layer: String::new(),
+        material: None,
+    };
+    let text =
+        crate::write::product::bodies(vec![export], &crate::write::product::Header::default()).unwrap_or_else(|e| panic!("{case}: export: {e:?}"));
+    let exchange = p21::parse(&text).unwrap_or_else(|e| panic!("{case}: parse: {e:?}"));
+    let read = read_solids_with(&exchange, &KernelTrims);
+    assert!(read.failures.is_empty(), "{case}: {:?}", read.failures);
+    assert_eq!(read.solids.len(), 1, "{case}");
+    let solid = &read.solids[0];
+    assert!(!solid.sheet, "{case}: {:?}", solid.notes);
+    let (body, _) = Body::from_record(&solid.brep, true).unwrap_or_else(|e| panic!("{case}: imported body: {e:?}"));
+    assert!(body.is_manifold_solid().unwrap_or_else(|e| panic!("{case}: manifold: {e:?}")), "{case}: {:?}", solid.notes);
+    let mass = body.mass_properties(1e-9).unwrap_or_else(|e| panic!("{case}: imported mass: {e:?}"));
+    assert!((mass.volume - expected).abs() < 1e-7 * expected, "{case}: imported {mass:?}; expected {expected}; {:?}", solid.notes);
+    let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap_or_else(|e| panic!("{case}: check: {e:?}"));
+    assert!(check.is_valid(), "{case}: {check:?}; {:?}", solid.notes);
+}
+
+/// #42952: the box [-2R,0]^3 removes exactly one octant. Scaling Y by 1.05 leaves
+/// (7/8)(4πR³/3)(1.05) = 28,042.5687 mm³ at R = 19.387. Reflection and a quarter turn
+/// preserve that volume. R = 10 and R = 20 are the report's working neighbours.
+#[test]
+fn scaled_balls_with_an_octant_removed_keep_their_step_volume() {
+    for radius in [19.387, 10.0, 20.0] {
+        for (orientation, map) in [
+            ("original", [[1.0, 0.0, 0.0, 0.0], [0.0, 1.05, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+            ("mirror", [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.05, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+            ("turned", [[0.0, 0.0, -1.0, 0.0], [0.0, 1.05, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+        ] {
+            let case = format!("octant R={radius} {orientation}");
+            scaled_cut_ball_round_trip(&case, radius, [-2.0 * radius; 3], [2.0 * radius; 3], map, 7.0 / 8.0);
+        }
+    }
+}
+
+/// The report gives no dimensions for its non-polar wide slices. This chosen analogue cuts
+/// x<0,z<0 for every y, retaining 3/4 of the ball, or πR³(1.05) = 24,036.4874 mm³.
+/// Its cut passes through the Y diameter, across the spline's Z pole rather than both poles.
+/// The neighbouring half ball has volume (2/3)πR³(1.05) and must keep reading as before.
+#[test]
+fn scaled_wide_ball_slices_across_the_surface_pole_keep_their_step_volume() {
+    let radius = 19.387;
+    for (name, size, fraction) in [
+        ("wide", [2.0 * radius, 4.0 * radius, 2.0 * radius], 0.75),
+        ("half", [2.0 * radius, 4.0 * radius, 4.0 * radius], 0.5),
+        ("polar", [2.0 * radius, 2.0 * radius, 4.0 * radius], 0.75),
+    ] {
+        for sign in [1.0, -1.0] {
+            let map = [[sign, 0.0, 0.0, 0.0], [0.0, 1.05, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let case = format!("slice {name} X={sign}");
+            scaled_cut_ball_round_trip(&case, radius, [-2.0 * radius; 3], size, map, fraction);
+        }
     }
 }
 
@@ -5875,6 +5959,68 @@ fn a_straight_spline_edge_whose_vertices_lie_off_it_is_the_segment_between_them(
         assert!(said(refusal), "{span:?}: {:?} {:?}", r.failures, r.solids.iter().map(|s| &s.notes).collect::<Vec<_>>());
         assert!(!said("straight B-spline edges"), "{span:?}");
         assert!(r.solids.iter().all(|s| s.sheet || s.brep.faces.len() < 6), "{span:?}");
+    }
+}
+
+/// #12805: a straight edge written as a cubic B-spline that turns back on its line, on a
+/// 40 x 25 x 12 block: it runs out behind its start vertex, past its end vertex, or forth, back
+/// and forth again between them. Joining to a part with such an edge was refused. It is read as
+/// the segment between its vertices, and a second block joined over that edge gives what the
+/// two boxes hold by hand. Poles that only move forward keep the file's spline.
+#[test]
+fn a_straight_spline_edge_that_turns_back_is_the_segment_between_its_vertices() {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::check::CheckLevel;
+    let block = |poles: [f64; 4]| {
+        let mut w = W::default();
+        let style = BoxStyle { spline_poles: Some(poles), ..BoxStyle::default() };
+        let faces = box_faces(&mut w, [0.0; 3], [40.0, 25.0, 12.0], style, &mut |_, _| Vec::new());
+        assert_eq!(w.s.matches("B_SPLINE_CURVE_WITH_KNOTS(").count(), 1);
+        let shell = closed_shell(&mut w, &faces);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
+        one_solid(&w.file(&[solid]))
+    };
+    let splines = |s: &Solid| s.brep.edges.iter().filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Spline { .. })).count();
+    let note = "1 straight B-spline edges that turn back on themselves read as the segment between their vertices";
+    for poles in [[0.0, -0.4, -0.4, 1.0], [0.0, 1.4, 1.4, 1.0], [0.0, 1.8, -0.8, 1.0]] {
+        let s = block(poles);
+        assert!(!s.sheet, "{poles:?}: {:?}", s.notes);
+        assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8], "{poles:?}");
+        assert_eq!(splines(&s), 0, "{poles:?}");
+        assert!(s.notes.iter().any(|n| n == note), "{poles:?}: {:?}", s.notes);
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{poles:?}");
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.volume - 12000.0).abs() < 1e-6 * 12000.0, "{poles:?}: volume {} vs 12000", mass.volume);
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{poles:?}: {check:?}");
+        // 10 x 10 x 22 mm across the long edges at x = 0, 5 x 10 x 12 of it inside the block.
+        let other = solidcore_ops::make_box([-5.0, 7.0, -5.0], [10.0, 10.0, 22.0]).unwrap();
+        let joined = boolean(body, other, BooleanOp::Union).unwrap().unwrap();
+        let volume = joined.mass_properties(1e-8).unwrap().volume;
+        assert!((volume - 13600.0).abs() < 1e-6 * 13600.0, "{poles:?}: joined {volume} vs 13600");
+    }
+    let s = block([0.0, 0.2, 0.7, 1.0]);
+    assert_eq!(splines(&s), 1);
+    assert!(!s.notes.iter().any(|n| n == note), "{:?}", s.notes);
+}
+
+/// Only the part of a spline between an edge's vertices is asked whether it turns back: this one,
+/// of degree 1, runs back from its start to (-1, 0) and only forward from there. A rational one with
+/// the same points says the same.
+#[test]
+fn a_straight_spline_turns_back_only_where_the_edge_runs() {
+    use solidcore_record::brep::Curve;
+    let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0];
+    let points = vec![[0.0; 3], [-1.0, 0.0, 0.0], [1.0, -0.001, 0.0], [2.0, 0.001, 0.0], [3.0, -0.001, 0.0], [4.0, 0.0, 0.0]];
+    let homogeneous = points.iter().map(|p: &[f64; 3]| [2.0 * p[0], 2.0 * p[1], 2.0 * p[2], 2.0]).collect();
+    let rational = Curve::RationalSpline { knots: knots.clone(), homogeneous };
+    for c in [Curve::Spline { knots, points }, rational] {
+        assert!(straight_spline(&c, 0.0011), "{c:?}");
+        assert!(straight_spline_turns_back(&c, [0.0, 5.0], 0.0011), "{c:?}");
+        assert!(!straight_spline_turns_back(&c, [2.0, 4.0], 0.0011), "{c:?}");
     }
 }
 
@@ -10877,6 +11023,92 @@ fn a_rational_curve_that_resolves_its_edges_keeps_its_knots() {
     assert!(scaled.iter().zip(&fast).all(|(s, f)| *s == f * scale), "{scaled:?}");
 }
 
+/// A short terminal span on a nearly uniform rational spline must not inherit the
+/// speed of the preceding long span. The last three controls are close together,
+/// even though the support of the preceding derivative term extends into that span.
+#[test]
+fn a_short_rational_end_span_does_not_rescale_a_slow_curve() {
+    let knots = vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.5000000001, 0.5000000001, 0.5000000001];
+    let homogeneous =
+        vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0], [2.0000000001, 0.0, 0.0, 1.0], [2.0000000002, 0.0, 0.0, 1.0]];
+    let mut homogeneous = homogeneous;
+    let w = 1.0 + 1e-12;
+    homogeneous[4] = [2.0000000002 * w, 0.0, 0.0, w];
+    let curve = BCurve::RationalSpline { knots: knots.clone(), homogeneous: homogeneous.clone() };
+    assert_eq!(super::resolvable(curve.clone()).unwrap(), curve);
+
+    // A genuinely fast rational span still needs a change of parameter.
+    let mut fast = homogeneous;
+    fast[3][0] = 2.1;
+    fast[4][0] = 2.2;
+    let BCurve::RationalSpline { knots: scaled, homogeneous: same } =
+        super::resolvable(BCurve::RationalSpline { knots: knots.clone(), homogeneous: fast.clone() }).unwrap()
+    else {
+        panic!("not a rational spline")
+    };
+    assert_eq!(same, fast);
+    let scale = scaled[5] / knots[5];
+    assert!(scale > 1.0 && scaled.iter().zip(&knots).all(|(a, b)| *a == b * scale));
+}
+
+/// A rising weight can be factored about the lighter control. The old bound is
+/// 5 / 0.00011, below the rescale threshold; using the heavier control would
+/// give 7 / 0.00011 and unnecessarily change the file's knots.
+#[test]
+fn rising_and_falling_rational_weights_keep_resolvable_knots() {
+    let knots = vec![0.0, 0.0, 0.00011, 0.00011];
+    for homogeneous in [vec![[0.0, 0.0, 0.0, 1.0], [4.0, 0.0, 0.0, 4.0]], vec![[4.0, 0.0, 0.0, 4.0], [0.0, 0.0, 0.0, 1.0]]] {
+        let curve = BCurve::RationalSpline { knots: knots.clone(), homogeneous };
+        assert_eq!(super::resolvable(curve.clone()).unwrap(), curve);
+    }
+}
+
+/// This quadratic is the line C(t) = (2t / 0.0001, 0, 0). Its speed is
+/// exactly 20000. The previous bound used the whole control box twice and
+/// reported 80000, needlessly rescaling the file's knots.
+#[test]
+fn a_uniform_rational_quadratic_keeps_its_resolvable_parameter() {
+    let curve = BCurve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 0.0001, 0.0001, 0.0001],
+        homogeneous: vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]],
+    };
+    assert_eq!(super::resolvable(curve.clone()).unwrap(), curve);
+}
+
+/// A common weight cancels exactly, even when multiplying it by the span
+/// would underflow. The two representations must be rescaled identically.
+#[test]
+fn a_tiny_common_weight_does_not_underflow_the_speed_bound() {
+    let knots = vec![0.0, 0.0, 1e-25, 1e-25];
+    let scaled = |w: f64| {
+        let curve = BCurve::RationalSpline { knots: knots.clone(), homogeneous: vec![[0.0, 0.0, 0.0, w], [w, 0.0, 0.0, w]] };
+        let BCurve::RationalSpline { knots, .. } = super::resolvable(curve).unwrap() else {
+            panic!("not a rational spline");
+        };
+        knots
+    };
+    let unit = scaled(1.0);
+    assert_ne!(unit, knots);
+    assert_eq!(scaled(1e-300), unit);
+}
+
+/// Projecting these stored homogeneous coordinates to ordinary f64 Cartesian
+/// points rounds their separation down to 5.96e-8. The exact separation is
+/// (90000000.00000006 - 90000000) / 0.9, about 6.62e-8, so the speed exceeds
+/// 5e4 and the knots must be rescaled.
+#[test]
+fn a_projected_rational_gap_includes_division_rounding() {
+    let knots = vec![0.0, 0.0, 1.2e-12, 1.2e-12];
+    let homogeneous = vec![[90000000.0, 0.0, 0.0, 0.9], [90000000.00000006, 0.0, 0.0, 0.9]];
+    let BCurve::RationalSpline { knots: scaled, homogeneous: same } =
+        super::resolvable(BCurve::RationalSpline { knots: knots.clone(), homogeneous: homogeneous.clone() }).unwrap()
+    else {
+        panic!("not a rational spline");
+    };
+    assert_eq!(same, homogeneous);
+    assert!(scaled[2] > knots[2]);
+}
+
 /// A kernel that counts the pcurves it is asked for and makes none.
 struct Counting(std::sync::atomic::AtomicUsize);
 
@@ -11568,6 +11800,92 @@ fn an_edge_refitted_at_its_own_pace_along_a_patch_boundary_is_read_without_the_p
     let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
     let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "refitted patch boundary: {report}");
+}
+
+/// A bracket bent through a loft, as SolidCraft 0.71.0 writes it: the loft's face is a rational
+/// patch whose end rows are quarter circles, quartics of two spans, and its edge at z = 57 is the
+/// extrusion's circle, the same arc as the row (every point of the row is 5 mm from the axis, to
+/// 4.4e-15) at another pace: the circle's rational quadratic is 0.0414 mm from the row at equal
+/// parameter a third of the way along, and on it at both ends and in the middle. No straight line
+/// in (u, v) is its pcurve. The kernel's trim is the row's straight line, which the iso drop takes
+/// from its two stations, 0.0408 mm off the circle: the read gives way to the row's line at the
+/// circle's own pace (`boundary_paced`), its map proved within the boundary proof's cap
+/// (`BOUNDARY_GAP_CAP`, 1e-3 mm) and covered `PROVED_GAP_FACTOR` (2) times: no tolerance past
+/// 3e-3 mm, a note of at most 1e-3 mm, and a body the check takes. Before, the read raised the
+/// circle's tolerance to 0.122 mm to cover the straight line: the check refused that.
+#[test]
+fn a_circle_along_a_loft_row_at_another_pace_reads_on_its_map_onto_the_row() {
+    let ex = p21::parse(include_str!("../tests/fixtures/lofted-bend-arc-on-a-loft-row.step")).unwrap();
+    let read = read_solids_with(&ex, &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    for note in s.notes.iter().filter(|n| n.contains("lie off their faces")) {
+        let gap: f64 = note.split("(up to ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
+        assert!(gap <= 1e-3, "{note}");
+    }
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+    assert!(widest <= 3e-3, "an edge tolerance of {widest} mm");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+}
+
+/// A U section (a half circle closed by three lines, radius 8) extruded 10 mm and lofted to a U of
+/// radius 7, as SolidCraft 0.71.0 writes it: the loft's face is a rational patch whose end rows
+/// are the half circles, and its edges there are the extrusion's circle and the end's, the same
+/// arcs as the rows at another pace. The kernel's trims of those edges lie within the file's
+/// tolerance (2e-5 mm), so the read keeps them, as one without the row's line at an edge's own
+/// pace does: no note, no tolerance past the file's, and a body the check takes. The row's line at
+/// the circles' pace (`boundary_paced`) is proved only within 1e-4 mm, farther off than the
+/// kernel's trims, and taking it raised both circles' tolerances with a note.
+#[test]
+fn a_loft_rim_the_kernel_trims_within_the_tolerance_keeps_its_trim() {
+    let ex = p21::parse(include_str!("../tests/fixtures/u-section-loft-half-circle-rims.step")).unwrap();
+    let read = read_solids_with(&ex, &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    assert!(s.notes.iter().all(|n| !n.contains("lie off their faces")), "{:?}", s.notes);
+    // The file's uncertainty, as written.
+    let stated = 2.000000000391887e-5;
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+    assert!(widest <= stated, "an edge tolerance of {widest} mm");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+}
+
+/// The review's part 76: two lens profiles (each two arcs) lofted 50.34 mm, with an extrusion on
+/// top, as SolidCraft 0.72.0 writes it. The loft's rims are the lens arcs, on its face's end rows
+/// at another pace, and the kernel's trims of them lie within the file's tolerance (2e-5 mm): the
+/// read keeps them, as one without the row's line at an edge's own pace does. No note, no
+/// tolerance past the file's, a body the check takes, and a shell 0.4 mm thick open at the bottom
+/// builds. The rows' lines at the arcs' pace, proved only within about 1e-4 mm, raised the rims'
+/// tolerances with a note, and the shell then refused a merged vertex those raises reached.
+#[test]
+fn a_lens_loft_whose_rims_the_kernel_trims_within_the_tolerance_reads_clean_and_shells() {
+    let ex = p21::parse(include_str!("../tests/fixtures/lens-loft-rims-the-kernel-trims-hold.step")).unwrap();
+    let read = read_solids_with(&ex, &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    assert!(s.notes.iter().all(|n| !n.contains("lie off their faces")), "{:?}", s.notes);
+    // The file's uncertainty, as written.
+    let stated = 2.0000000010048594e-5;
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+    assert!(widest <= stated, "an edge tolerance of {widest} mm");
+    let (body, order) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+    // The bottom: the plane through z = 0 (the first lens's sketch plane).
+    let bottom = s
+        .brep
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, BSurface::Plane { origin, u_axis, v_axis } if origin[2] == 0.0 && u_axis[2] == 0.0 && v_axis[2] == 0.0))
+        .expect("the bottom face");
+    solidcore_ops::offset::shell(&body, &order, &[bottom], -0.4).unwrap();
+    assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
 }
 
 /// `text` with the reference direction of every conical surface's placement turned about its axis by `angle`.

@@ -547,20 +547,28 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
     }
 }
 
-/// A new Hole dialog's Options: Remember the last hole's settings (`hole_remember`), a mode of
-/// the Hole tool kept for the next time. An edit, or Edit Holes on a folder, changes holes already
-/// made, so its dialog has no such option.
+/// The Hole dialog's Options, modes of the Hole tool kept for the next time: Remember the last
+/// hole's settings (`hole_remember`) for a new Hole only, as an edit, or Edit Holes on a folder,
+/// changes holes already made; and, with Single placement, Snap to sketch points off the face
+/// (`hole_off_face_points`), in an edit too, where a pick places the hole again.
 pub(crate) fn options(app: &mut crate::SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, d: &Dialog) {
-    if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
-        return;
-    }
+    let Kind::Hole { opts, .. } = &d.kind else { return };
     use crate::tool_form::Field;
-    host.show([Field::section(
-        "hole_options",
-        "Options",
-        true,
-        vec![Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip"))],
-    )]);
+    let mut rows = Vec::new();
+    if !opts.multiple && !crate::hole_folder::active(d) {
+        rows.push(
+            Field::toggle("hole_off_face_points", tr!("hole.off_face_points"), &mut app.preferences.hole_off_face_points)
+                .with_help(tr!("hole.off_face_points_tip")),
+        );
+    }
+    if d.editing.is_none() {
+        rows.push(
+            Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip")),
+        );
+    }
+    if !rows.is_empty() {
+        host.show([Field::section("hole_options", "Options", true, rows)]);
+    }
 }
 
 /// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks

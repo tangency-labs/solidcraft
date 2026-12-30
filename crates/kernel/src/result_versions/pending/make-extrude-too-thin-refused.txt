@@ -1,0 +1,1 @@
+make: an extrude no longer than 0.00001 mm is refused, where it made a body of two faces (#42645)

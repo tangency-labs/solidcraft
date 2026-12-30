@@ -1,0 +1,1 @@
+blend: a round whose end face crosses the ball section at a smooth edge of its side once is cut by the end face on the pieces on both sides of the edge, where it was refused, failed with status 1001, or (the side concave) was built on a face's surface carried past its tangent line (#24318)

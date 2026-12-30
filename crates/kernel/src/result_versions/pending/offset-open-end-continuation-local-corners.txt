@@ -1,0 +1,1 @@
+offset: open-end continuation of a non-planar end face uses only corners at that end so partial surfaces of revolution do not wrap back across tangent edges (#34106)

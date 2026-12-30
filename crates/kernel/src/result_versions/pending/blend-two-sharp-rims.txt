@@ -1,0 +1,1 @@
+blend: a concave round past both faces can rest on both sharp rims together, without a ledge beside a blind boss hole

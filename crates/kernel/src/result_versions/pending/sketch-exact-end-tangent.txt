@@ -1,0 +1,1 @@
+sketch: a curvature constraint reads a spline's end tangent exactly, so it solves a little elsewhere (#43035)

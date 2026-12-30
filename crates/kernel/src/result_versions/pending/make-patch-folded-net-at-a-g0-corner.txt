@@ -1,0 +1,1 @@
+make: a patch whose G2 fit folded its control net asks G1 where a G0 edge leaves no G2 surface, or is refused (#38006)

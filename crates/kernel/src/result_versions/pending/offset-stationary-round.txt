@@ -1,0 +1,1 @@
+offset: moving a face preserves the corner face and both arcs of a stationary variable round (#40434)

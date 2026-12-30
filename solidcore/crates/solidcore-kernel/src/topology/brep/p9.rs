@@ -2904,6 +2904,31 @@ pub fn farthest_end_gap(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
     Ok(worst)
 }
 
+/// How far from `v`'s stored point `b`'s boundary may run there: the zone `v`'s own tolerance
+/// covers, or [`farthest_end_gap`] with `zone` on top, whichever is more. In an imported body the
+/// point can lie off the curves of its edges, and the ends of those are known only to the body's
+/// `zone` (#42103). A gap past the skin of `v`'s own tolerance is a defect, not a tolerance, and
+/// adds nothing.
+///
+/// # Errors
+///
+/// Those of [`farthest_end_gap`].
+pub fn boundary_reach_of_vertex(k: &Kernel, b: &Brep, v: VertexId, zone: f64) -> Result<f64> {
+    let tolerance = b.vertex(v)?.tolerance;
+    let own = if tolerance.is_finite() && tolerance > 0.0 {
+        crate::geom::tol::zone_tol3d(k, tolerance)
+    } else {
+        zone
+    };
+    let gap = farthest_end_gap(k, b, v)?;
+    let reach = if gap > 0.0 && gap <= crate::geom::tol::skin_reach_3d(own) {
+        gap + zone
+    } else {
+        0.0
+    };
+    Ok(own.max(zone).max(reach))
+}
+
 #[derive(Clone, Copy)]
 struct VertexSectorInput<'a> {
     face: FaceId,

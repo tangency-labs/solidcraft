@@ -1,0 +1,1 @@
+blend: at a dip in a variable round, keep the round's section trims at the corner ball's arc parameters so a face pick preserves both edge tolerances (#40434)

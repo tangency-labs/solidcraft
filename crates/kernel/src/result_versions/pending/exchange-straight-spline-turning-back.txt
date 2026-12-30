@@ -1,0 +1,1 @@
+exchange: a straight spline edge that turns back on itself is read as the line between its ends (#12805)

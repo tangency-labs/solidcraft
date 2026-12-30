@@ -7698,7 +7698,7 @@ fn hole_keeps_planar_point_when_a_3d_wire_point_is_nearer() {
         hits.iter().find(|hit| matches!(hit, Hit::SketchPoint { id, .. } if id == "hole_point")).expect("Hole retains the nearby planar point");
     assert!(!hits.iter().any(|hit| matches!(hit, Hit::SketchPoint3d { .. })));
     let d = h.app.dialog.as_ref().unwrap();
-    let snap = d.face_snap(&h.app.session, &hits);
+    let snap = d.face_snap(&h.app.session, &hits, true);
     let selected = d.candidate_on(&h.app.session, planar, snap.as_ref()).expect("point snaps onto the face");
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![selected];
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
@@ -7749,7 +7749,7 @@ fn hole_does_not_freeze_or_preselect_a_drawn_3d_wire_point() {
     let Sel::Face { body, index, point } = face(&app, at) else { panic!("top face") };
     let face = Hit::Face { body, index, point };
     let node = Hit::SketchPoint3d { sketch, id: format!("{wire}:2"), at };
-    assert!(d.face_snap(&app.session, &[face.clone(), node.clone()]).is_none());
+    assert!(d.face_snap(&app.session, &[face.clone(), node.clone()], true).is_none());
     assert!(d.candidate(&app.session, &node).is_none());
     assert!(d.candidate(&app.session, &face).is_some(), "ordinary face placement still works");
     if let Kind::Hole { opts, .. } = &mut d.kind {
@@ -10799,6 +10799,58 @@ fn an_unchanged_ok_keeps_the_flat_tool_face_of_a_trim_or_a_split_face() {
             cut_at(&mut app, 50.0);
         }
     }
+}
+
+/// Edit Feature of a Morph opens with the base and target faces it follows, where parameters took them,
+/// and OK without a change keeps them and their names (#38548). `Stand` moved from z = 20 to 23, so its
+/// bottom lies where its top, now at 26, was picked; `Under` moved from 10 to 13, its top from 13 to 16.
+/// The block, from z = 13, is lifted by 26 - 16 = 10, to 23. A target face that is gone leaves its input
+/// empty, so OK asks for it.
+#[test]
+fn morph_dialog_reopens_on_the_reference_faces_that_moved() {
+    let reference = |z: &str, name: &str| json!({"corner":[0,0,z],"length":10,"width":10,"height":3,"operation":"new","body_name":name});
+    let picks = json!({"body":"Block","base":"Under","base_face":[5,5,13],"control":"Stand","control_face":[5,5,23],"name":"Lift"});
+    let mut app = app_with(json!([
+        {"command":"parameters.add","params":{"name":"Low","expression":"10 mm"}},
+        {"command":"parameters.add","params":{"name":"High","expression":"20 mm"}},
+        {"command":"solid.box","params":reference("Low", "Under")},
+        {"command":"solid.box","params":reference("High", "Stand")},
+        {"command":"solid.box","params":{"corner":[2,2,13],"length":6,"width":6,"height":2,"operation":"new","body_name":"Block"}},
+        {"command":"surface.morph","params":picks}
+    ]));
+    for (name, at) in [("High", "23 mm"), ("Low", "13 mm")] {
+        app.session.execute("parameters.change", &json!({"name":name,"expression":at})).unwrap();
+    }
+    let lift = app.session.doc.find_feature("Lift").unwrap().id;
+    let names = app.session.doc.feature(lift).unwrap().face_names.clone();
+    let marker = app.session.doc.marker;
+    let before = app.session.doc.feature_index(lift).unwrap();
+    app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+    let dialog = crate::dialogs::for_feature(&app, lift, marker).unwrap();
+    for (input, body, z) in [(1, "Under", 16.0), (2, "Stand", 26.0)] {
+        let items = &dialog.inputs[input].items;
+        assert!(matches!(items.as_slice(), [Sel::Face { body: on, point, .. }] if on == body && (point.z - z).abs() < 1e-6), "{body}: {items:?}");
+    }
+    let sent = apply_commands(&app, &dialog).unwrap().remove(0);
+    assert_eq!(sent.0, "timeline.redefine");
+    app.session.execute("timeline.roll_to", &json!({"position":marker})).unwrap();
+    app.session.execute(&sent.0, &sent.1).unwrap();
+    let feature = app.session.doc.feature(lift).unwrap();
+    assert!(names.len() == 2 && names.iter().all(|name| !name.is_empty()) && feature.face_names == names, "{names:?}, then {:?}", feature.face_names);
+    let shown = app.session.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!((shown.min.z - 23.0).abs() < 1e-3 && (shown.max.z - 25.0).abs() < 1e-3, "{shown:?}");
+
+    let mut gone = (*app.session.doc).clone();
+    for feature in gone.features.iter_mut().filter(|feature| feature.id == lift) {
+        if let Some(name) = feature.face_names.last_mut() {
+            *name = "no such face".into();
+        }
+    }
+    app.session = solidcraft_engine::Session::new(gone);
+    app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+    let dialog = crate::dialogs::for_feature(&app, lift, marker).unwrap();
+    assert!(dialog.inputs[1].items.len() == 1 && dialog.inputs[2].items.is_empty());
+    assert!(apply_commands(&app, &dialog).is_err());
 }
 
 /// #16400: Plane Through Three Points takes a point on a mesh body's surface, the exact point of

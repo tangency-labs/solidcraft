@@ -396,6 +396,8 @@ struct Running {
     ready: Option<Job>,
     /// The sketch open when it started (an insert into it): still open, it doesn't keep it waiting.
     sketch: Option<u64>,
+    /// When this finished result entered [`FileLoad::waiting`] (`Land::Wait`), to bound control-channel waits.
+    waiting_since: Option<web_time::Instant>,
 }
 
 /// A design opened from a file whose model cache another build of SolidCraft computed (an earlier
@@ -583,6 +585,9 @@ pub struct FileLoad {
     /// Tests: report the worker thread, then wait for the window's explicit release.
     #[cfg(test)]
     pub worker_gate: Option<(Sender<std::thread::ThreadId>, Receiver<()>)>,
+    /// Tests: override how long a control-channel waiting result waits before timing out.
+    #[cfg(test)]
+    pub(crate) waiting_timeout: std::time::Duration,
 }
 
 impl Default for FileLoad {
@@ -603,6 +608,21 @@ impl Default for FileLoad {
             hold_at: None,
             #[cfg(test)]
             worker_gate: None,
+            #[cfg(test)]
+            waiting_timeout: WAITING_TIMEOUT,
+        }
+    }
+}
+
+impl FileLoad {
+    fn waiting_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            self.waiting_timeout
+        }
+        #[cfg(not(test))]
+        {
+            WAITING_TIMEOUT
         }
     }
 }
@@ -978,6 +998,21 @@ fn default_reuse_import(app: &SolveApp, request: &mut Request) {
     }
 }
 
+/// A file of another kind that the person opens takes the units of new designs, when Preferences say
+/// so (#43384). What a program opens stays in millimetres, unless it gives `design_units`.
+fn new_design_units(app: &SolveApp, request: &mut Request) {
+    let made = solidcraft_engine::cmd::becomes_a_new_design(&request.path);
+    let person = request.reply.is_none() && request.chat_turn.is_none();
+    let split = request.options.get("split_to_files").and_then(Value::as_bool) == Some(true);
+    if request.kind == Kind::Open && person && made && !split && app.preferences.default_units_for_imports {
+        let mut asked = request.options.clone();
+        asked.insert("path".into(), json!(request.path));
+        if !solidcraft_engine::cmd::runs_plugin_importer(&app.session, "doc.open", &Value::Object(asked)) {
+            request.options.entry("design_units").or_insert_with(|| json!(app.preferences.default_units));
+        }
+    }
+}
+
 /// Import options the preferences add for `path` (with `history: solids` a FreeCAD file brings
 /// only its solids, as before its history was rebuilt; with `reader: cadmpeg` a STEP, IGES,
 /// FreeCAD or Rhino file is read by cadmpeg straight into records).
@@ -1035,6 +1070,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             request.options.entry(k).or_insert(v);
         }
         step_folder_option(app, &request.path, &mut request.options);
+        new_design_units(app, &mut request);
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1209,6 +1245,8 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>, has_pmi: bool) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
+        // Waiting for the rebuild: the status line keeps saying so, and the export is said when it runs.
+        Ok(result) if waits_for_rebuild(result) => {}
         Ok(result) => {
             let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
             crate::toolbar::exported_design(app, &request.path, result, visible_only, has_pmi)
@@ -1684,7 +1722,9 @@ fn start(app: &mut SolveApp) {
     // requests answer with every feature checked (`control::agent_background_checks`); the
     // window's own shows at the speed of the read.
     if insert || request.kind == Kind::Open {
-        scratch.set_answers_import_checks(request.reply.is_some() && !crate::control::agent_background_checks());
+        let answers = request.reply.is_some() && !crate::control::agent_background_checks();
+        scratch.set_answers_import_checks(answers);
+        scratch.set_import_check_wait_limit(answers.then_some(IMPORT_CHECK_WAIT_TIMEOUT));
     }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
@@ -1816,6 +1856,7 @@ fn start(app: &mut SolveApp) {
                 staged: None,
                 ready: None,
                 sketch: app.session.active_sketch,
+                waiting_since: None,
             })
         }
         Err(e) => {
@@ -1915,6 +1956,7 @@ fn start_staged(app: &mut SolveApp) {
         }),
         ready: None,
         sketch: app.session.active_sketch,
+        waiting_since: None,
         request,
     });
 }
@@ -2194,7 +2236,7 @@ fn preview_image(
 /// not monopolize the file worker or a software GPU. Counts each triangle's pixel box at twice the
 /// picture's size.
 #[cfg(not(target_arch = "wasm32"))]
-fn preview_work_fits(scene: &solidcraft_viewport::Scene, camera: &solidcraft_viewport::Camera) -> bool {
+pub(crate) fn preview_work_fits(scene: &solidcraft_viewport::Scene, camera: &solidcraft_viewport::Camera) -> bool {
     let mut pixels = 0.0;
     let projection = camera.view_proj(640.0 / 400.0, scene.radius.max(1.0));
     for body in &scene.meshes {
@@ -2476,7 +2518,8 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         app.file_load.cancel_import_question();
         match land {
             Land::Wait => {
-                if let Some(running) = app.file_load.running.take() {
+                if let Some(mut running) = app.file_load.running.take() {
+                    running.waiting_since = Some(web_time::Instant::now());
                     app.file_load.waiting.push(running);
                 }
             }
@@ -2502,11 +2545,20 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     }
+    let waiting_timeout = app.file_load.waiting_timeout();
     // Land each waiting result that can go now, oldest first.
     let mut at = 0;
     while at < app.file_load.waiting.len() {
         let land = landing(app, &app.file_load.waiting[at]);
         if land == Land::Wait {
+            let timed_out = app.file_load.waiting[at].request.reply.is_some()
+                && app.file_load.waiting[at].waiting_since.get_or_insert_with(web_time::Instant::now).elapsed() >= waiting_timeout;
+            if timed_out {
+                let running = app.file_load.waiting.remove(at);
+                let reason = wait_reason(app, &running);
+                timed_out_waiting(app, running, reason);
+                continue;
+            }
             at += 1;
             continue;
         }
@@ -2547,6 +2599,48 @@ pub(crate) fn wait_for_rebuild(app: &mut SolveApp, id: &str, params: Value) -> R
     Ok(json!({"waiting_for_rebuild": true}))
 }
 
+/// Whether `result` is the answer of [`wait_for_rebuild`]: the command has not run yet.
+pub(crate) fn waits_for_rebuild(result: &Value) -> bool {
+    result.get("waiting_for_rebuild").and_then(Value::as_bool) == Some(true)
+}
+
+/// A command that writes a file for the person, and says where it went once it has.
+fn writes_a_file(id: &str) -> bool {
+    matches!(id, "file.export" | "file.export_step" | "file.package" | "file.send_to_slicer" | "sheet.export_dxf" | "sheet.export_bend_table")
+}
+
+/// What the person is told once a command that waited for the rebuild has run and written its
+/// file, as when it runs at once: the same line, with the warnings and what was left out.
+fn say_after_rebuild(app: &mut SolveApp, id: &str, params: &Value, result: &Value) {
+    let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+    match id {
+        "file.export_step" => {
+            let visible_only = params.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+            crate::toolbar::exported(app, path, result, visible_only);
+        }
+        "file.export" => match params.get("format").and_then(Value::as_str) {
+            Some("urdf") => crate::dialogs_urdf::report(app, path, result),
+            Some("sdf") => crate::dialogs_sdf::report(app, path, result),
+            _ => {
+                let visible_only = params.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+                crate::toolbar::exported(app, path, result, visible_only);
+            }
+        },
+        "file.package" => crate::dialogs_package::report(app, path, result),
+        "file.send_to_slicer" => crate::dialogs_save_mesh::after_send(app, params.clone(), result),
+        "sheet.export_dxf" | "sheet.export_bend_table" => crate::dialogs_sheet::report_flat(app, path, result),
+        _ => {}
+    }
+}
+
+/// Say in Messages that a file asked for during the rebuild was not written, as its tab closed.
+fn say_dropped(app: &mut SolveApp, params: &Value) {
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+    let text = tr!(language, "file_load.export_dropped", path = &crate::display_user_path(path));
+    app.set_localized_status(text, true);
+}
+
 /// Run the commands waiting for the active tab's rebuild once its rebuilt design is in, in the
 /// order they were asked for; one that fails says so as any command does. Those of a tab closed
 /// meanwhile are dropped.
@@ -2555,7 +2649,12 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
         return;
     }
     let closed: Vec<u64> = app.rebuild_queue.iter().map(|(tab, _, _)| *tab).filter(|tab| !app.docs.tab_open(*tab)).collect();
+    let dropped: Vec<Value> =
+        app.rebuild_queue.iter().filter(|(tab, id, _)| closed.contains(tab) && writes_a_file(id)).map(|(_, _, params)| params.clone()).collect();
     app.rebuild_queue.retain(|(tab, _, _)| !closed.contains(tab));
+    for params in &dropped {
+        say_dropped(app, params);
+    }
     let tab = app.docs.current_tab();
     if app.session.provisional || app.file_load_holds() || !app.rebuild_queue.iter().any(|(t, _, _)| *t == tab) {
         return;
@@ -2563,8 +2662,10 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
     for (_, id, params) in mine {
-        if let Err(e) = app.run(&id, params) {
-            app.set_status(crate::friendly_error(&id, &e), true);
+        match app.run(&id, params.clone()) {
+            Ok(result) if writes_a_file(&id) && !waits_for_rebuild(&result) => say_after_rebuild(app, &id, &params, &result),
+            Ok(_) => {}
+            Err(e) => app.set_status(crate::friendly_error(&id, &e), true),
         }
     }
 }
@@ -2750,6 +2851,78 @@ enum Land {
 /// How many times an insert runs again for a design that keeps changing before it gives up.
 const MAX_TRIES: u8 = 3;
 
+/// How long a control-channel file operation waits in `waiting` to land before timing out with
+/// the blocking cause. User-initiated operations (`reply.is_none()`) keep waiting indefinitely.
+const WAITING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long an interactive/control import in the window waits for SMLib's part check before
+/// returning with a background-check warning (#35921).
+const IMPORT_CHECK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn agent_background_open(app: &SolveApp, r: &Running) -> bool {
+    r.request.kind == Kind::Open
+        && r.request.chat_turn.is_some()
+        && !app.preferences.agent_follow_opened_tabs
+        && !app.edit_in_place.pending_matches(&r.request.path)
+}
+
+/// Explain why [`landing`] returned [`Land::Wait`] for `r`.
+fn wait_reason(app: &SolveApp, r: &Running) -> String {
+    let mut reasons = Vec::new();
+    if r.ready.is_none() {
+        reasons.push("worker result is not ready yet");
+    }
+    if app.docs.save_prompt_busy() {
+        reasons.push("save/close prompt is open");
+    }
+    if !agent_background_open(app, r) {
+        let checks_tab = provisional_tab(app, r).is_none() && !matches!(r.request.kind, Kind::Open | Kind::Recover { .. });
+        if checks_tab && r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) {
+            reasons.push("target design tab is not active");
+        }
+        if app.dialog.is_some() {
+            reasons.push("modal dialog open");
+        }
+        if app.tool.is_some() {
+            reasons.push("active tool");
+        }
+        if app.session.active_sketch.is_some_and(|sketch| r.sketch != Some(sketch)) {
+            reasons.push("sketch open");
+        }
+        if app.applying.is_some() {
+            reasons.push("command applying");
+        }
+        if app.deferred.is_some() || !app.deferred_queue.is_empty() {
+            reasons.push("deferred rebuild running");
+        }
+        if app.delete_check.is_some() {
+            reasons.push("delete check running");
+        }
+        if app.pending_feature_edit.is_some() {
+            reasons.push("feature edit pending");
+        }
+        if app.saving.is_some() {
+            reasons.push("save in progress");
+        }
+        if app.file_picker.is_some() {
+            reasons.push("file picker open");
+        }
+        if app.control_job.is_some() {
+            reasons.push("another control job running");
+        }
+        if app.chat_jobs.job.is_some() {
+            reasons.push("background chat job running");
+        }
+        if app.agent.busy() {
+            reasons.push("agent busy");
+        }
+        if app.insert_design_options.is_some() {
+            reasons.push("insert design options dialog open");
+        }
+    }
+    if reasons.is_empty() { "waiting for the active design to become idle".to_string() } else { reasons.join(", ") }
+}
+
 /// The person isn't in the middle of something a design arriving would cut short: no dialog,
 /// tool or sketch open, nothing of theirs computing or being saved, no "save changes?" asked.
 fn quiet(app: &SolveApp, r: &Running) -> bool {
@@ -2774,19 +2947,10 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     let Some(job) = r.ready.as_ref() else { return Land::Wait };
     // An in-memory sheet reply is for the snapshot the worker started with. A written file is said
     // at once, whatever was done meanwhile: it is the design as it was asked for.
-    if r.cancelled()
-        || job.is_err()
-        || matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh | Kind::Export { .. })
-        || r.request.sheet_in_reply()
-        || r.request.sheet_batch.is_some()
-    {
+    if r.cancelled() || job.is_err() || r.request.kind.exports() {
         return Land::Now;
     }
-    let agent_background_open = r.request.kind == Kind::Open
-        && r.request.chat_turn.is_some()
-        && !app.preferences.agent_follow_opened_tabs
-        && !app.edit_in_place.pending_matches(&r.request.path);
-    if agent_background_open {
+    if agent_background_open(app, r) {
         return if app.docs.save_prompt_busy() { Land::Wait } else { Land::Behind };
     }
     if app.preferences.file_operations_wait {
@@ -2923,6 +3087,17 @@ fn gone(app: &mut SolveApp, running: Running) {
     crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Failed(e.into()));
     app.set_status(e, false);
     running.request.answer(Err(e.into()));
+}
+
+/// Answer a control-channel waiting result that stayed blocked past [`WAITING_TIMEOUT`].
+fn timed_out_waiting(app: &mut SolveApp, running: Running, reason: String) {
+    app.file_load.drop_warm(running.request.serial);
+    close_provisional(app, running.provisional.tab);
+    let command = running.request.command().0;
+    let msg = format!("timed out waiting to apply {command}: {reason}");
+    crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Failed(msg.clone()));
+    app.set_status(msg.clone(), true);
+    running.request.answer(Err(msg));
 }
 
 /// Answer a queued request whose design's tab was closed: it would wait for a number that never
@@ -3855,6 +4030,7 @@ mod tests {
             staged: None,
             ready: None,
             sketch: None,
+            waiting_since: None,
         });
     }
 
@@ -4254,6 +4430,45 @@ M30
         let mut request = Request::new("part.step", Kind::Open);
         default_reuse_import(&app, &mut request);
         assert_eq!(request.options.get("reuse_import").and_then(Value::as_bool), Some(false), "the old value restores the old behaviour");
+    }
+
+    /// "Open STEP and other files in the units of new designs" gives a file the person opens those units
+    /// (#43384). It is off at first, and a design or what a program opens never gets them.
+    #[test]
+    fn opened_files_of_another_kind_take_the_units_of_new_designs_when_asked() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.default_units = "in".into();
+        let units = |app: &SolveApp, path: &str, program: bool| {
+            let mut request = Request::new(path, Kind::Open);
+            let (reply, _answer) = std::sync::mpsc::channel();
+            request.reply = program.then_some(reply);
+            new_design_units(app, &mut request);
+            request.options.get("design_units").and_then(Value::as_str).map(str::to_string)
+        };
+        assert_eq!(units(&app, "part.step", false), None, "millimetres, as before");
+        app.preferences.default_units_for_imports = true;
+        for path in ["part.step", "part.STL", "part.dxf", "part.igs"] {
+            assert_eq!(units(&app, path, false).as_deref(), Some("in"), "{path}");
+            assert_eq!(units(&app, path, true), None, "{path} opened by a program");
+        }
+        for path in ["part.sc", "part.sc.bak"] {
+            assert_eq!(units(&app, path, false), None, "{path}: a design keeps its own");
+        }
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-new-units-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("part.step").to_string_lossy().to_string();
+        let mut made = Session::default();
+        made.execute("solid.box", &json!({"length": 25.4, "width": 10, "height": 10})).unwrap();
+        made.execute("file.export_step", &json!({"path": path})).unwrap();
+        begin_request(&mut app, Request::new(&path, Kind::Open)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !app.file_load.idle() && std::time::Instant::now() < until {
+            tick(&mut app, &egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!((app.session.doc.units.as_str(), app.session.model.state().bodies.len()), ("in", 1), "{:?}", app.status);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -5170,6 +5385,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             h.app.file_load.operations().remove(0)
         };
@@ -5298,6 +5514,7 @@ M30
             staged: None,
             ready: Some(job),
             sketch: None,
+            waiting_since: None,
         };
         land_now(&mut h.app, running);
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
@@ -5413,6 +5630,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             // No worker result is available: drawing a frame must not wait for one.
             h.frames(4);
@@ -5455,6 +5673,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             tx.send(Ok(Made { session: other, result: json!({"visible":12}), thumbnail: false, configurations: None })).unwrap();
             h.frames(2);
@@ -5481,6 +5700,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             assert!(progress.is_cancelled());
         }
@@ -5600,6 +5820,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             if change_document {
                 app.session.execute("file.new", &serde_json::json!({"name":"Newer design"})).unwrap();
@@ -5653,6 +5874,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             let mut saved = part();
             saved.provisional = true;
@@ -5748,6 +5970,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             let mut saved = part();
             saved.provisional = true;
@@ -5829,6 +6052,7 @@ M30
             staged: None,
             ready: None,
             sketch: None,
+            waiting_since: None,
         });
         tick(&mut app, &crate::fonts::test_context());
         assert!(Arc::ptr_eq(&app.session.doc, &old));
@@ -5861,6 +6085,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             let (queued_tx, queued_rx) = std::sync::mpsc::channel();
             let mut queued = Request::new("queued.step", Kind::Open);
@@ -6125,6 +6350,48 @@ M30
         assert!(app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("junk.sc")), "{:?}", app.status);
         assert!(Arc::ptr_eq(&before, &app.session.doc));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #39400: an export asked for while the tab shows its saved model waits for the rebuild; the
+    /// status keeps saying so until the file is written, then says it, and a tab closed first
+    /// reports that nothing was written.
+    #[test]
+    fn an_export_during_the_rebuild_is_said_when_written_and_a_dropped_one_is_reported() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"})).unwrap();
+        let path = h.dir.join("waits.step").to_string_lossy().into_owned();
+        h.app.session.provisional = true;
+        export(&mut h.app, &path, json!({"path": path}), true);
+        let status = h.app.status.clone().unwrap_or_default().0;
+        assert!(!status.starts_with("Exported"), "{status}");
+        assert!(status.contains("rebuilding"), "{status}");
+        assert!(!std::path::Path::new(&path).exists());
+        assert_eq!(h.app.rebuild_queue.len(), 1);
+        h.app.session.provisional = false;
+        run_after_rebuild(&mut h.app);
+        assert!(std::path::Path::new(&path).is_file());
+        let (line, error) = h.app.status.clone().map(|s| (s.0, s.2)).unwrap_or_default();
+        assert!(line.starts_with("Exported ") && !error, "{line}");
+
+        // The toolbar's STEP export with options goes through `file.export_step`.
+        let step = h.dir.join("named.step").to_string_lossy().into_owned();
+        h.app.session.provisional = true;
+        export_command(&mut h.app, &step, "file.export_step", json!({}), true);
+        assert!(h.app.status.clone().unwrap_or_default().0.contains("rebuilding"));
+        assert!(!std::path::Path::new(&step).exists());
+        h.app.session.provisional = false;
+        run_after_rebuild(&mut h.app);
+        assert!(std::path::Path::new(&step).is_file(), "{:?}", h.app.status);
+        let line = h.app.status.clone().unwrap_or_default().0;
+        assert!(line.starts_with("Exported ") && line.contains("named.step"), "{line}");
+
+        // The tab closed before the rebuild ended: nothing is written, and Messages says so.
+        let lost = h.dir.join("lost.step").to_string_lossy().into_owned();
+        h.app.rebuild_queue.push((u64::MAX, "file.export".into(), json!({"path": lost})));
+        run_after_rebuild(&mut h.app);
+        assert!(h.app.rebuild_queue.is_empty());
+        assert!(!std::path::Path::new(&lost).exists());
+        assert!(h.app.messages.iter().any(|m| m.error && m.count == 1 && m.text.contains("Not exported") && m.text.contains("lost.step")));
     }
 
     #[test]
@@ -6424,6 +6691,7 @@ M30
             staged: None,
             ready: None,
             sketch: None,
+            waiting_since: None,
         });
         let (reply, answer) = std::sync::mpsc::channel();
         app.file_load.import_question =
@@ -6495,6 +6763,7 @@ M30
             staged: None,
             ready: Some(Ok(Made { session: solidcraft_engine_app::session(), result: json!({"ok": true}), thumbnail: false, configurations: None })),
             sketch: None,
+            waiting_since: None,
             request,
         };
 
@@ -6564,6 +6833,7 @@ M30
                 configurations: None,
             })),
             sketch: None,
+            waiting_since: None,
         };
         assert!(matches!(landing(&app, &r), Land::Wait));
         app.file_load.waiting.push(r);
@@ -6665,6 +6935,29 @@ M30
         assert!(!app.request_must_hold(&doc_list_req, true, false));
         assert!(!app.request_must_hold(&rev_req, true, false));
         app.file_load.queued.clear();
+    }
+
+    #[test]
+    fn drawn_pmi_reads_wait_for_a_reload_of_the_same_tab() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let tab = app.docs.active_tab();
+        let cmd = "annotation.graphics.read";
+        let (execute, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": cmd, "params": {"feature": 7}}));
+        let (command, _) = crate::control::ControlRequest::new("command", json!({"id": cmd, "params": {"feature": 7}}));
+        for read in [&execute, &command] {
+            assert!(crate::control_job::copy_read_for(&app.session, read).is_some());
+            for kind in [Kind::UpdateLinks, Kind::ReloadCloud] {
+                let mut reload = Request::new("", kind);
+                reload.tab = Some(tab);
+                app.file_load.queued.push_back(reload);
+                // The design read itself must wait, independent of the hold on edits.
+                assert!(app.request_must_hold(read, false, false));
+                app.file_load.queued[0].tab = Some(tab + 1);
+                assert!(!app.request_must_hold(read, app.control_waits(), false));
+                app.file_load.queued.clear();
+                assert!(!app.request_must_hold(read, app.control_waits(), false));
+            }
+        }
     }
 
     #[test]
