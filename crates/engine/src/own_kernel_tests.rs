@@ -73,3 +73,23 @@ fn a_converted_mesh_does_not_enter_as_solidcores() {
     let mesh = s.model.state().bodies[0].name.clone();
     refused(&mut s, "mesh.convert", json!({"body": mesh}), "solidcore's");
 }
+
+/// The sheet of a picked cut face is made on the design's own kernel, also when the window asks for
+/// it past a command, as here: solidcore's sheet does not stand in for it. The block is 10 x 20 x
+/// 30, cut at half its height.
+#[test]
+fn a_cut_faces_sheet_is_made_on_the_designs_kernel() {
+    let sheet = |runs_on: RunsOn| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", a_block());
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": 15}));
+        let bounds = s.model.state().bodies[0].body.exact_bounds().unwrap();
+        let middle = (bounds.min + bounds.max) * 0.5;
+        std::sync::Arc::make_mut(&mut s.doc).runs_on = runs_on;
+        let face = s.cut_face_work(&crate::Sel::CutFace { body: "Block".into(), plane: 1, point: middle }).unwrap().run();
+        face.map(|face| face.sheet_ready().unwrap().body.face_count())
+    };
+    assert_eq!(sheet(RunsOn::default()), Ok(1));
+    let refused = sheet(on_the_probe().doc.runs_on.clone()).unwrap_err();
+    assert!(refused.contains("probe"), "{refused}");
+}

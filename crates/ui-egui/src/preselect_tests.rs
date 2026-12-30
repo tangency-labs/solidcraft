@@ -10954,6 +10954,29 @@ fn a_mesh_corner_in_view_is_snapped_to_whatever_lies_beside_it() {
             wrong.push(format!("under an inactive part, {by}: {p:?}"));
         }
     }
+    // Cut through the inactive part, seen on its cut: that hides the corner no more than its faces do.
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 6})).unwrap();
+    let p = picked(&mut h, middle, -4.);
+    if !near(p, middle) {
+        wrong.push(format!("under the cut of an inactive part: {p:?}"));
+    }
+
+    // A part drawn as its edges alone, among shaded ones, has no face to hide the corner.
+    let mut h = crate::scenario::Harness::new();
+    let middle = sheet(&mut h, 0.);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 2, "corner": [10.2, 10, 5]})).unwrap();
+    let plate = h.app.session.model.state().bodies.last().unwrap().name.clone();
+    if near(picked(&mut h, middle, 5.), middle) {
+        wrong.push("taken under a shaded body".into());
+    }
+    h.app.ui.use_body_styles = true;
+    h.app.session.doc_mut().body_visual_styles.insert(plate, solidcraft_engine::doc::BodyVisualStyle::Wireframe);
+    for by in [-4., 4.] {
+        let p = picked(&mut h, middle, by);
+        if !near(p, middle) {
+            wrong.push(format!("under a wireframe body, {by}: {p:?}"));
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

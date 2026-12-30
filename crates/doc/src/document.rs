@@ -2185,9 +2185,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         hand: crate::thread_forms::ThreadHand,
         /// The tapped thread's tolerance class as written, one of the internal classes the thread
-        /// service gives the thread, such as `6H` or `2B` ([`crate::ScrewThread::check_class`]):
-        /// what a drawing's callout adds to the thread. It changes neither the drill nor a
-        /// modelled thread. None: no class given.
+        /// service gives the thread, such as `6H` or `2B`, or `internal` for a G or Rp hole, the
+        /// one tolerance its standard gives it with no class letter
+        /// ([`crate::ScrewThread::check_tapped_class`]): what a drawing's callout adds to the
+        /// thread. A drill given lies within its minor diameter limits, and a modelled thread is
+        /// made at its middle. None: no class given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_class: Option<String>,
         /// The tapped thread cut into the wall (the groove between its teeth, as a modelled
@@ -2327,8 +2329,10 @@ pub enum FeatureKind {
         #[serde(default = "crate::thread_forms::default_series", skip_serializing_if = "crate::thread_forms::is_default_series")]
         series: crate::thread_forms::ThreadItem,
         /// The thread's tolerance class as written, one the thread service gives it on the face's
-        /// side (`6g` or `2A` on a shaft, `6H` or `2B` in a hole): what a drawing's callout adds
-        /// to the thread. It changes no geometry. None: no class given.
+        /// side (`6g` or `2A` on a shaft, `6H` or `2B` in a hole, `internal` in a G or Rp hole,
+        /// the one tolerance its standard gives it with no class letter): what a drawing's callout
+        /// adds to the thread. A modelled thread is made at the middle of the class; a cosmetic
+        /// one keeps its geometry. None: no class given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class: Option<String>,
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
@@ -9512,7 +9516,7 @@ pub struct NamedView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamedSelection {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json_budget::deserialize_items")]
     pub items: Vec<serde_json::Value>,
     /// The name was made by SolidCraft ("Selection3 – 4 faces"), so it follows an update; a
     /// name the user typed or renamed to stays, whatever it looks like.
