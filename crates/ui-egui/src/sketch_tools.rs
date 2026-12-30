@@ -3522,7 +3522,7 @@ pub(crate) fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
 /// The constraint kind's name in the interface language, used by the glyph hover label.
 /// `ConstraintKind::name()` is the stable English key the glyph icons also use, so the match
 /// keeps that spelling and only changes what the reader sees.
-fn constraint_name(app: &SolveApp, kind: &solidcraft_engine::sketch::ConstraintKind) -> String {
+pub(crate) fn constraint_name(app: &SolveApp, kind: &solidcraft_engine::sketch::ConstraintKind) -> String {
     match kind.name() {
         "Pattern" => tr!(app, "ui.sketch_constraint_name.pattern").to_string(),
         "Coincident" => tr!(app, "ui.sketch_constraint_name.coincident").to_string(),

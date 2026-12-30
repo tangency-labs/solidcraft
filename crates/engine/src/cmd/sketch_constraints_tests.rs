@@ -487,7 +487,7 @@ fn auto_constrain_dimensions_keep_the_measured_values() {
 
 #[test]
 fn auto_constrain_dimensions_construction_curves_without_moving_them() {
-    for command in ["sketch.auto_constrain", "sketch.auto_constrain_from_datum", "sketch.finish_auto_constrain"] {
+    for command in ["sketch.auto_constrain", "sketch.auto_constrain_from_datum", "sketch.auto_constrain_options", "sketch.finish_auto_constrain"] {
         for (create, params, dimension) in [
             ("sketch.circle.center", json!({"center": [20, 15], "radius": 5}), "diameter"),
             ("sketch.line", json!({"points": [[10, 20], [30, 35]]}), "length"),

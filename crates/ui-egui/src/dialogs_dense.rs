@@ -1026,6 +1026,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 Kind::Text(_) => "sketch_panel.text_hint",
                 Kind::TextMove(_) => "sketch_panel.move_hint",
                 Kind::EditParam { .. } => "sketch_panel.dimension_hint",
+                Kind::SketchModify(crate::sketch_modify_ui::Mod::AutoConstrain(_)) => "help.sketch.auto_constrain_options",
                 Kind::SketchModify(_) if d.line_corner.is_some() => "sketch_panel.dimension_hint",
                 _ => "dialog.selection_guidance",
             };
@@ -1273,6 +1274,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let two_parallel_lines = crate::sketch_modify_ui::picks_two_parallel_lines(app, &d.inputs);
             let allow_spatial = !app.session.sheet_sketching();
             enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines, allow_spatial, &mut d.extra);
+            if let crate::sketch_modify_ui::Mod::AutoConstrain(options) = k {
+                options.report(app, host);
+            }
             if matches!(k, crate::sketch_modify_ui::Mod::Move { .. }) && crate::sketch_move_ui::enabled(&d.extra) && d.active > 1 {
                 d.active = 0;
                 d.awaiting_pick = false;

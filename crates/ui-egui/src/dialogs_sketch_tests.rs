@@ -1831,3 +1831,108 @@ fn include_3d_picks_and_includes_other_sketch_points_in_3d() {
         "included 3D point wire must be pickable under default preferences: {hits_after:?}"
     );
 }
+
+fn auto_options(h: &mut Harness) -> &mut crate::sketch_modify_ui::auto_constrain::Options {
+    let Some(Kind::SketchModify(Mod::AutoConstrain(options))) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("missing Auto Constrain Options");
+    };
+    options
+}
+
+#[test]
+fn auto_constrain_options_preview_cancel_apply_and_undo() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,20],[110,22]],"infer":false})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    let command = crate::sketch_modify_ui::auto_constrain::COMMAND;
+    let (tools, _) = crate::workspace::layout("SKETCH", "CONSTRAIN", &solidcraft_engine_app::command_specs()).unwrap();
+    for id in ["sketch.auto_constrain", "sketch.auto_constrain_from_datum", command] {
+        assert!(tools.iter().any(|c| c.id == id), "{id}");
+    }
+    h.step(&json!({"start":command})).unwrap();
+    h.frames_after_preview(5);
+    card(&h);
+    let params = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(params[0].1, json!({"tolerance":0.01,"angle_tolerance":1.0,"dimensions":true}));
+    let preview = h.app.preview.auto_constrain.as_ref().unwrap();
+    assert!(preview.added.iter().any(|(_, k, _)| k.is_dimension()));
+    h.step(&json!({"click":{"handle":"dialog:ui.auto_constrain.dimensions"}})).unwrap();
+    assert!(!auto_options(&mut h).dimensions);
+    auto_options(&mut h).angle = "0.5 deg".into();
+    h.frames_after_preview(5);
+    let preview = h.app.preview.auto_constrain.as_ref().unwrap();
+    assert!(preview.added.is_empty() && preview.moved.is_empty());
+    assert_eq!(preview.dof, 4);
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0));
+
+    auto_options(&mut h).angle = "2 deg".into();
+    h.frames_after_preview(5);
+    let preview = h.app.preview.auto_constrain.as_ref().unwrap();
+    assert_eq!(preview.dof, 3);
+    assert_eq!(preview.added.len(), 1);
+    assert_eq!(preview.added[0].1.name(), "Horizontal");
+    assert_eq!(preview.added[0].2, "l1");
+    assert_eq!(preview.moved, "l1, l1.start, l1.end");
+    let shown = h.app.preview.sketches.iter().find(|p| p.sketch.feature == sketch).unwrap();
+    assert_eq!(shown.curves.len(), 1);
+    let points = shown.sketch.sketch.points.clone();
+    for point in points.iter().skip(1) {
+        assert!((point.pos.y - 21.0).abs() < 1e-5);
+    }
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.run("sketch.inspect", json!({})).unwrap()["dof"], 4);
+
+    h.call("ui.resize", json!({"width":800,"height":540}));
+    h.step(&json!({"start":command})).unwrap();
+    auto_options(&mut h).angle = "2 deg".into();
+    auto_options(&mut h).dimensions = false;
+    h.frames_after_preview(5);
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(1.0));
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.run("sketch.inspect", json!({})).unwrap()["dof"], 3);
+    let state = h.app.session.world_state().unwrap();
+    assert_eq!(state.sketch(sketch).unwrap().sketch.points, points);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.run("sketch.inspect", json!({})).unwrap()["dof"], 4);
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+#[test]
+fn auto_constrain_tolerance_uses_design_units_and_rejects_stale_previews() {
+    let mut h = Harness::new();
+    h.app.run("document.units", json!({"units":"cm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,20],[110,22]],"infer":false})).unwrap();
+    h.step(&json!({"start":"sketch.auto_constrain_options"})).unwrap();
+    h.frames_after_preview(5);
+    assert_eq!(auto_options(&mut h).distance, "0.001 cm");
+    let mut options = auto_options(&mut h).clone();
+    assert!(options.ready(&h.app));
+    options.distance = "0.02".into();
+    assert!(!options.ready(&h.app), "a previous answer cannot enable Apply");
+    for distance in ["0.02", "0.2 mm", "0.0002 m"] {
+        auto_options(&mut h).distance = distance.into();
+        let cmds = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!((cmds[0].1["tolerance"].as_f64().unwrap() - 0.2).abs() < 1e-9);
+    }
+    for (distance, angle) in [("", "1"), ("0 mm", "1"), ("0.1 mm", "-1 deg"), ("2 deg", "1"), ("0.1 mm", "2 mm")] {
+        auto_options(&mut h).distance = distance.into();
+        auto_options(&mut h).angle = angle.into();
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    }
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+}

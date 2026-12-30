@@ -397,7 +397,7 @@ fn computes_whole(id: &str) -> bool {
 /// The Auto Constrain commands: their time goes into solving the sketch, which running them again
 /// here would repeat on the window thread (#40053). They work on the sketch being edited.
 pub(crate) fn auto_constrains(id: &str) -> bool {
-    matches!(id, "sketch.auto_constrain" | "sketch.auto_constrain_from_datum" | "sketch.finish_auto_constrain")
+    matches!(id, "sketch.auto_constrain" | "sketch.auto_constrain_options" | "sketch.auto_constrain_from_datum" | "sketch.finish_auto_constrain")
 }
 
 impl DocJobs {

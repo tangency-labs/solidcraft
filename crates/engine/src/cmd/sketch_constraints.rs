@@ -62,6 +62,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&AUTO_CONSTRAIN_DATUM_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
         .params(concat!("datum?: point ref (default the sketch origin); like AutoConstrain with positions measured from the datum", sketch_target_doc!())),
+    CommandSpec::new("sketch.auto_constrain_options", "Auto Constrain Options", crate::checked!("sketch.auto_constrain_options", auto_constrain_options))
+        .at("SKETCH", "CONSTRAINTS")
+        .icon("auto_constrain")
+        .enabled(in_sketch)
+        .contract(&AUTO_CONSTRAIN_CONTRACT)
+        .output(output_schema_for::<AutoConstrainResult>)
+        .params(concat!("Like sketch.auto_constrain: tolerance? (mm), angle_tolerance? (degrees), dimensions?, datum?. The window previews these choices before applying them", sketch_target_doc!())),
     CommandSpec::new("sketch.finish_auto_constrain", "Finish with AutoConstrain", crate::checked!("sketch.finish_auto_constrain", auto_constrain_finish))
         .at("SKETCH", "FINISH SKETCH")
         .icon("finish")
@@ -532,6 +539,9 @@ fn auto(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 
 fn auto_constrain(s: &mut Session, p: &Value) -> Result<Value> {
     auto(s, p, "sketch.auto_constrain")
+}
+fn auto_constrain_options(s: &mut Session, p: &Value) -> Result<Value> {
+    auto(s, p, "sketch.auto_constrain_options")
 }
 fn auto_constrain_datum(s: &mut Session, p: &Value) -> Result<Value> {
     auto(s, p, "sketch.auto_constrain_from_datum")

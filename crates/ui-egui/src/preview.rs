@@ -234,6 +234,7 @@ pub struct Built {
     /// The reply of a previewed feature whose dialog reports on it (a Tab and Slot's
     /// `plate_joints`, `tabs`, `skipped`): the dialog's summary lines.
     pub report: Option<serde_json::Value>,
+    pub(crate) auto_constrain: Option<Box<crate::sketch_modify_ui::auto_constrain::Proposal>>,
     /// Bodies the preview only moves, drawn moved on the GPU instead of built where they land
     /// (a Move). `scene` is not read then.
     pub layer: Option<Layer>,
@@ -493,6 +494,7 @@ pub struct PreviewState {
     /// The reply of a previewed feature that reports on itself (see [`Built::report`]); the last
     /// good one stays while the next computes.
     pub report: Option<serde_json::Value>,
+    pub(crate) auto_constrain: Option<Box<crate::sketch_modify_ui::auto_constrain::Proposal>>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
     /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
@@ -775,6 +777,7 @@ impl PreviewState {
         self.stopped = None;
         self.placed = None;
         self.report = None;
+        self.auto_constrain = None;
         self.tapered.clear();
         self.grown = None;
         self.mirror_meets = None;
@@ -919,6 +922,7 @@ impl PreviewState {
                 self.stopped = b.stopped;
                 self.placed = b.placed;
                 self.report = b.report;
+                self.auto_constrain = b.auto_constrain;
                 self.tapered = b.tapered;
                 self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
@@ -976,6 +980,7 @@ impl PreviewState {
                 self.stopped = None;
                 self.placed = None;
                 self.report = None;
+                self.auto_constrain = None;
                 self.tapered.clear();
                 self.grown = None;
                 self.mirror_meets = None;
@@ -1035,6 +1040,9 @@ impl PreviewState {
         }
         if self.shown_key != Some(key) {
             self.sketches.clear();
+            if self.auto_constrain.take().is_some() {
+                self.shown_key = None;
+            }
             if self.error.take().is_some() {
                 self.dropped_refusal = self.shown_key;
             }
@@ -1829,6 +1837,11 @@ fn compute_visible(s: &Session, cmds: &[(String, Value)], colors: Colors, corner
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut built = build(&preview.before, &preview.after, colors);
             built.bounds = state_bounds(&preview.after);
+            if let [(cmd, params)] = cmds
+                && cmd == crate::sketch_modify_ui::auto_constrain::COMMAND
+            {
+                built.auto_constrain = crate::sketch_modify_ui::auto_constrain::proposal(s, params, &preview).map(Box::new);
+            }
             built
         }))
         .map_err(|_| "the preview failed".to_string()),
@@ -1849,6 +1862,7 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
         matches!(
             command.as_str(),
             "sketch.redefine"
+                | crate::sketch_modify_ui::auto_constrain::COMMAND
                 | "sketch.mirror"
                 | "sketch.move"
                 | "sketch.scale"
@@ -2319,6 +2333,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         plates: Vec::new(),
         members: Vec::new(),
         report: None,
+        auto_constrain: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
@@ -2964,6 +2979,7 @@ fn build_scene(
         plates: Vec::new(),
         members: Vec::new(),
         report: None,
+        auto_constrain: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
@@ -3744,6 +3760,7 @@ mod tests {
             plates: Vec::new(),
             members: Vec::new(),
             report: None,
+            auto_constrain: None,
             layer: None,
             joints: Vec::new(),
             plugin_view: None,

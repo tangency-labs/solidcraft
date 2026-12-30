@@ -232,6 +232,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.arc3d",
     "sketch.auto_constrain",
     "sketch.auto_constrain_from_datum",
+    "sketch.auto_constrain_options",
     "sketch.blend_curve",
     "sketch.blend_curve3d",
     "sketch.break",

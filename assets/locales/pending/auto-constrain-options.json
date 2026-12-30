@@ -1,0 +1,98 @@
+{
+  "ar": {
+    "cmd.sketch.auto_constrain_options": "خيارات التقييد التلقائي",
+    "help.sketch.auto_constrain_options": "عاين القيود والأبعاد قبل تطبيقها. اضبط حدود التفاوت للحفاظ على الميل المقصود.",
+    "ui.auto_constrain.angle": "تفاوت الزاوية",
+    "ui.auto_constrain.angle_help": "يسمح بانحراف بسيط عن الاتجاه الأفقي أو الرأسي أو عن التماس عند نقطة مشتركة.",
+    "ui.auto_constrain.dimensions": "إضافة أبعاد",
+    "ui.auto_constrain.distance": "تفاوت المسافة",
+    "ui.auto_constrain.distance_help": "يمكن جعل النقطتين متطابقتين إذا لم تتجاوز المسافة بينهما هذه القيمة.",
+    "ui.auto_constrain.empty": "لا توجد قيود أو أبعاد جديدة.",
+    "ui.auto_constrain.invalid": "يجب أن تكون قيمة {label} موجبة وأقل من مليار بالملليمتر أو بالدرجات.",
+    "ui.auto_constrain.moved": "العناصر التي ستتحرك: {entities}"
+  },
+  "de": {
+    "cmd.sketch.auto_constrain_options": "Automatisch bestimmen – Optionen",
+    "help.sketch.auto_constrain_options": "Prüfen Sie Abhängigkeiten und Maße vor dem Anwenden. Passen Sie die Toleranzen an, um gewollte Neigungen zu erhalten.",
+    "ui.auto_constrain.angle": "Winkeltoleranz",
+    "ui.auto_constrain.angle_help": "Zulässige Abweichung von der Horizontalen, der Vertikalen oder der Tangente an einem gemeinsamen Endpunkt.",
+    "ui.auto_constrain.dimensions": "Maße hinzufügen",
+    "ui.auto_constrain.distance": "Abstandstoleranz",
+    "ui.auto_constrain.distance_help": "Bis zu diesem Abstand können zwei Punkte koinzident werden.",
+    "ui.auto_constrain.empty": "Keine neuen Abhängigkeiten oder Maße.",
+    "ui.auto_constrain.invalid": "Für „{label}“ einen positiven Wert unter einer Milliarde in Millimetern oder Grad eingeben.",
+    "ui.auto_constrain.moved": "Diese Elemente verschieben sich: {entities}"
+  },
+  "en": {
+    "cmd.sketch.auto_constrain_options": "Auto Constrain Options",
+    "help.sketch.auto_constrain_options": "Preview constraints and dimensions before applying them. Adjust the tolerances to keep intentional slopes.",
+    "ui.auto_constrain.angle": "Angle tolerance",
+    "ui.auto_constrain.angle_help": "Allows small deviations from horizontal, vertical or tangency at a shared endpoint.",
+    "ui.auto_constrain.dimensions": "Add dimensions",
+    "ui.auto_constrain.distance": "Distance tolerance",
+    "ui.auto_constrain.distance_help": "Two points can coincide if the gap is within this distance.",
+    "ui.auto_constrain.empty": "No new constraints or dimensions.",
+    "ui.auto_constrain.invalid": "Enter a positive value for {label} below 10⁹ in mm or degrees.",
+    "ui.auto_constrain.moved": "Entities that move: {entities}"
+  },
+  "he": {
+    "cmd.sketch.auto_constrain_options": "אפשרויות אילוץ אוטומטי",
+    "help.sketch.auto_constrain_options": "אפשר לבדוק את האילוצים והמידות לפני ההחלה. כוונון הסבולות מאפשר לשמור על שיפועים מכוונים.",
+    "ui.auto_constrain.angle": "סבולת זווית",
+    "ui.auto_constrain.angle_help": "מאפשרת סטייה קטנה מהאופק, מהאנך או מהשקה בנקודת קצה משותפת.",
+    "ui.auto_constrain.dimensions": "הוספת מידות",
+    "ui.auto_constrain.distance": "סבולת מרחק",
+    "ui.auto_constrain.distance_help": "נקודות שהמרחק ביניהן אינו עולה על ערך זה יכולות להתלכד.",
+    "ui.auto_constrain.empty": "אין אילוצים או מידות חדשים.",
+    "ui.auto_constrain.invalid": "יש להזין עבור {label} ערך חיובי קטן ממיליארד במילימטרים או במעלות.",
+    "ui.auto_constrain.moved": "ישויות שיזוזו: {entities}"
+  },
+  "ja": {
+    "cmd.sketch.auto_constrain_options": "自動拘束のオプション",
+    "help.sketch.auto_constrain_options": "適用前に拘束と寸法を確認します。意図した傾きを残すには許容差を調整します。",
+    "ui.auto_constrain.angle": "角度の許容差",
+    "ui.auto_constrain.angle_help": "水平、垂直、または共通の端点での接線方向からのずれを許容します。",
+    "ui.auto_constrain.dimensions": "寸法を追加",
+    "ui.auto_constrain.distance": "距離の許容差",
+    "ui.auto_constrain.distance_help": "距離がこの値以下の点に一致拘束を適用できます。",
+    "ui.auto_constrain.empty": "新しい拘束や寸法はありません。",
+    "ui.auto_constrain.invalid": "「{label}」にはミリメートルまたは度で 10 億未満の正の値を入力してください。",
+    "ui.auto_constrain.moved": "移動する要素：{entities}"
+  },
+  "ko": {
+    "cmd.sketch.auto_constrain_options": "자동 구속 옵션",
+    "help.sketch.auto_constrain_options": "적용하기 전에 구속조건과 치수를 확인합니다. 의도한 기울기를 유지하려면 공차를 조정하세요.",
+    "ui.auto_constrain.angle": "각도 공차",
+    "ui.auto_constrain.angle_help": "수평, 수직 또는 공통 끝점에서의 접선 방향으로부터 허용할 편차입니다.",
+    "ui.auto_constrain.dimensions": "치수 추가",
+    "ui.auto_constrain.distance": "거리 공차",
+    "ui.auto_constrain.distance_help": "거리가 이 값 이하인 점에 일치 구속조건을 적용할 수 있습니다.",
+    "ui.auto_constrain.empty": "새 구속조건이나 치수가 없습니다.",
+    "ui.auto_constrain.invalid": "{label}에 밀리미터 또는 도 단위로 10억 미만의 양수를 입력하세요.",
+    "ui.auto_constrain.moved": "이동할 요소: {entities}"
+  },
+  "vi": {
+    "cmd.sketch.auto_constrain_options": "Tùy chọn ràng buộc tự động",
+    "help.sketch.auto_constrain_options": "Xem trước các ràng buộc và kích thước trước khi áp dụng. Điều chỉnh dung sai để giữ lại độ nghiêng có chủ đích.",
+    "ui.auto_constrain.angle": "Dung sai góc",
+    "ui.auto_constrain.angle_help": "Cho phép sai lệch nhỏ so với phương ngang, phương dọc hoặc tiếp tuyến tại điểm cuối chung.",
+    "ui.auto_constrain.dimensions": "Thêm kích thước",
+    "ui.auto_constrain.distance": "Dung sai khoảng cách",
+    "ui.auto_constrain.distance_help": "Hai điểm cách nhau không quá giá trị này có thể được ràng buộc trùng nhau.",
+    "ui.auto_constrain.empty": "Không có ràng buộc hoặc kích thước mới.",
+    "ui.auto_constrain.invalid": "Nhập giá trị dương nhỏ hơn một tỷ cho {label} theo milimét hoặc độ.",
+    "ui.auto_constrain.moved": "Các đối tượng sẽ di chuyển: {entities}"
+  },
+  "zh": {
+    "cmd.sketch.auto_constrain_options": "自动约束选项",
+    "help.sketch.auto_constrain_options": "应用前预览约束和尺寸。调整公差以保留有意设置的斜度。",
+    "ui.auto_constrain.angle": "角度公差",
+    "ui.auto_constrain.angle_help": "允许与水平、垂直或公共端点处的相切方向有少量偏差。",
+    "ui.auto_constrain.dimensions": "添加尺寸",
+    "ui.auto_constrain.distance": "距离公差",
+    "ui.auto_constrain.distance_help": "可对间距不超过此值的点添加重合约束。",
+    "ui.auto_constrain.empty": "没有新约束或尺寸。",
+    "ui.auto_constrain.invalid": "请为“{label}”输入小于十亿的正值，单位为毫米或度。",
+    "ui.auto_constrain.moved": "将移动的图元：{entities}"
+  }
+}

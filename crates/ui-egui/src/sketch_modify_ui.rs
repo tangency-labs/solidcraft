@@ -26,6 +26,8 @@
 //! The Chamfer Type choice is a row of icon buttons rather than a drop-down: the modes differ
 //! in shape, and a picture of each shape names it better than a line of text.
 
+pub(crate) mod auto_constrain;
+
 use cad_values::{Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Map, Value, json};
@@ -48,6 +50,7 @@ const SELECT_ONLY: &[Scope] = &[Scope::Selection, Scope::FeaturePreview];
 
 /// Per-tool modifier descriptors owned by this host file.
 pub const MODIFIERS: &[ToolModifiers] = &[
+    ToolModifiers { tool: auto_constrain::COMMAND, scopes: &[Scope::FeaturePreview], bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.scale", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.offset", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.mirror", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -134,6 +137,8 @@ pub(crate) fn offset_two_sides(mode: usize) -> bool {
 /// A sketch modify tool window's values.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mod {
+    /// Auto Constrain with an editable preview, separate from the quick action.
+    AutoConstrain(auto_constrain::Options),
     /// `sketch.scale`: the factor the picked entities scale by. The base point is the second
     /// input; with none picked the command scales about the sketch origin, as its own default
     /// already does.
@@ -232,7 +237,8 @@ impl Mod {
     pub fn previews(&self) -> bool {
         matches!(
             self,
-            Self::Mirror
+            Self::AutoConstrain(_)
+                | Self::Mirror
                 | Self::Move { .. }
                 | Self::Scale { .. }
                 | Self::PatternRect { .. }
@@ -265,6 +271,7 @@ impl Mod {
 
     pub fn title(&self) -> &'static str {
         match self {
+            Mod::AutoConstrain(_) => "cmd.sketch.auto_constrain_options",
             Mod::Scale { .. } => "SKETCH SCALE",
             Mod::Offset { .. } => "OFFSET",
             Mod::Mirror => "MIRROR",
@@ -294,7 +301,7 @@ impl Mod {
                 _ => ("X Distance", ValueKind::Length, x),
             }),
             // The handles in the viewport are its manipulator; the window has the numbers.
-            Mod::Transform { .. } => None,
+            Mod::Transform { .. } | Mod::AutoConstrain(_) => None,
             Mod::Mirror => None,
             // The length the first direction's distance type shows: its Extent when that alone
             // sets the gaps, else its Spacing. A spacing list has no one length to drag.
@@ -344,7 +351,7 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // alike (`points`). Two lines name the corner between them where more lines meet at its
         // point (#1824), for both.
         Mod::Corner { .. } => vec![SelInput::new("Corners", SKETCH_POINTS | CURVES, true)],
-        Mod::Equation { .. } => Vec::new(),
+        Mod::Equation { .. } | Mod::AutoConstrain(_) => Vec::new(),
         Mod::Divide { .. } => vec![SelInput::new("Curves", CURVES, true)],
         Mod::Group { editing: true, .. } => vec![SelInput::new("Curves", CURVES | PROFILES, true)],
         // The origin is optional: without it the group's origin goes at its curves' box centre.
@@ -363,6 +370,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         flip: false,
     };
     let k = match id {
+        auto_constrain::COMMAND => Mod::AutoConstrain(auto_constrain::Options::new(&app.session.doc)),
         "sketch.scale" => Mod::Scale { factor: "2".into() },
         "sketch.offset" => Mod::Offset {
             distance: crate::dialogs::length_default(&app.session, "2"),
@@ -876,6 +884,7 @@ pub(crate) fn command(k: &Mod) -> &'static str {
         Mod::Offset { .. } => "sketch.offset",
         Mod::Mirror => "sketch.mirror",
         Mod::Move { .. } => "sketch.move",
+        Mod::AutoConstrain(_) => auto_constrain::COMMAND,
         Mod::Transform { .. } => "sketch.transform",
         Mod::PatternRect { .. } => "sketch.pattern.rectangular",
         Mod::PatternCirc { .. } => "sketch.pattern.circular",
@@ -1012,6 +1021,7 @@ pub fn rows(
 ) -> bool {
     let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
+        Mod::AutoConstrain(options) => options.rows(host),
         Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
         Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends } => {
             let two_sides = *mode == TWO_SIDES;
@@ -1887,6 +1897,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
         return Ok(out);
     }
     let (cmd, mut params) = match k {
+        Mod::AutoConstrain(options) => (auto_constrain::COMMAND, options.params(app)?),
         Mod::Scale { factor: text } => {
             let entities = entity_ids(app, inputs, 0);
             if entities.is_empty() {
