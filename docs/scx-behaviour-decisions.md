@@ -2338,3 +2338,15 @@ Each entry says:
 - **What counts as newer:** a later number, a mark after the number that this build doesn't write, or another word altogether. An earlier number is not newer. Shapes that name another design's bytes are dropped, as before.
 - **Decided:** the port coordinator, 2026-12-30.
 - **Tests:** engine `a_model_in_a_later_form_is_said_and_kept_through_saves`, `a_model_in_a_later_form_is_left_out_once_the_design_is_changed`, `a_model_in_a_later_form_names_the_steps_that_did_not_build`; doc `a_newer_model_stands_until_what_the_design_builds_is_changed`; io `a_cache_of_another_version_with_the_same_evaluation_source_is_read`.
+
+### 269. A Form Surface says how near its rim it is known to be, and is refused where that is really looser than asked (APP-212)
+
+- **Before:** a patch's report left its distance from the loop at 0, and its distance from the points at 0 where scx's general fill made it. Form Surface compared the first with the tolerance asked, so a loose rim never refused a fit. (The points were checked all the same, by measuring each to the patch.)
+- **Now:** the distance from the loop is the largest `Face::rim_accuracy` of the patch's faces, and at least the body's resolution, 0.00001 mm. That holds the patch's own use of each edge, the edge, and its end vertices; a loose corner may show on the vertex alone. It is an upper bound: a record may come from the body as it was before the patch, or from an edge between two of the patch's faces.
+  - Where a tolerance finer than the resolution is asked and the rim is met within the resolution, the surface is built as before, with a warning that names both figures.
+  - Where the recorded distance is larger than both, the fit is refused, with both figures and the tolerance that would do.
+  - The points are held to the tolerance asked, as before.
+- **Also:** both fills say their distance from the points. The angles and curvature jumps a fill does not report are left out instead of 0, and the curvature limit of a G2 corner patch holds for the general fill too.
+- **Existing designs:** one is refused that puts a Form Surface on a face whose rim is recorded more loosely than the tolerance asked, as an import may.
+- **Decided:** the port coordinator, 2026-12-30.
+- **Tests:** kernel `a_patch_says_how_far_its_points_are_from_it_whichever_fill_made_it`, `a_patch_says_how_far_it_may_lie_from_its_loop`; doc `a_rim_is_held_noted_or_refused_by_how_near_it_is_known_to_be_met`, `a_surface_fit_asked_finer_than_the_resolution_is_built_and_says_so`, `a_surface_fit_on_a_rim_looser_than_the_tolerance_is_refused_with_both_figures`.

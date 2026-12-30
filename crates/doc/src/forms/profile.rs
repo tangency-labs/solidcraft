@@ -63,6 +63,23 @@ pub struct ProfileFit {
     pub patch: kernel::Body,
     pub solid: kernel::Body,
     pub report: kernel::PatchReport,
+    /// Said where the rim is met within the body's resolution but the tolerance asked is finer ([`rim_held`]).
+    pub note: Option<String>,
+}
+/// Whether a patch that may lie `gap` (mm) from its rim holds the `tolerance` asked. Within the body's `resolution` the
+/// distance is known no finer: the fit is built, with a note. A distance recorded larger than that is refused, with the
+/// tolerance that would do.
+fn rim_held(gap: f64, tolerance: f64, resolution: f64) -> Result<Option<String>> {
+    if gap <= tolerance {
+        return Ok(None);
+    }
+    let within = format!("{:.6}", (gap * 1e6).ceil() / 1e6);
+    let within = within.trim_end_matches('0').trim_end_matches('.');
+    let said = format!("The surface meets its rim to within {within} mm, not the {tolerance} mm asked for");
+    if gap <= resolution {
+        return Ok(Some(said));
+    }
+    Err(invalid(format!("{said}. Ask for a tolerance of {within} mm or more")))
 }
 fn invalid(message: impl Into<String>) -> DocError {
     DocError::Invalid(message.into())
@@ -447,9 +464,8 @@ impl Profile {
             // Its history over `[open]`, as the quilt's rim lookup reads it (remove_faces alone
             // gives one over `[closed]`).
             let patch = kernel::patch_alone(&open, &closed)?;
-            if report.gap > tolerance || report.point_gap > tolerance {
-                return Err(invalid("the Form Surface fit exceeds its requested tolerance"));
-            }
+            let note = rim_held(report.gap, tolerance, closed.tolerance())?;
+            // The points are held to the tolerance asked by measuring each to the patch: the report's own figure is a bound.
             let missing: Vec<_> = kernel::trimmed_guides(&patch, &guides, tolerance)?
                 .into_iter()
                 .enumerate()
@@ -462,13 +478,13 @@ impl Profile {
                     && solid.shell_count() == 1
                     && solid.validity().is_empty()
                 {
-                    return Ok(ProfileFit { open, patch: partition.body, solid, report, patch_roots: Some(partition.roots) });
+                    return Ok(ProfileFit { open, patch: partition.body, solid, report, note, patch_roots: Some(partition.roots) });
                 }
                 let solid = kernel::stitch(&[&open, &patch], tolerance)?;
                 if solid.is_surface() || solid.shell_count() != 1 || !solid.validity().is_empty() {
                     return Err(invalid("the Form Surface did not sew into one valid solid"));
                 }
-                return Ok(ProfileFit { open, patch, solid, report, patch_roots: None });
+                return Ok(ProfileFit { open, patch, solid, report, note, patch_roots: None });
             }
             let previous = selected.len();
             for i in missing {
@@ -768,5 +784,25 @@ impl crate::walk::Walk for Profile {
         if let Some(chart) = &mut self.chart {
             crate::walk::Walk::walk_geometry_mut(&mut chart.binding, f);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rim_held;
+
+    /// Within the body's resolution a finer tolerance is built and noted; past it, a distance larger than the tolerance is
+    /// refused with both figures and a tolerance that does (APP-212).
+    #[test]
+    fn a_rim_is_held_noted_or_refused_by_how_near_it_is_known_to_be_met() {
+        let resolution = 1e-5;
+        assert_eq!(rim_held(1e-5, 1e-5, resolution).unwrap(), None);
+        assert_eq!(
+            rim_held(1e-5, 2e-6, resolution).unwrap().as_deref(),
+            Some("The surface meets its rim to within 0.00001 mm, not the 0.000002 mm asked for")
+        );
+        let refused = rim_held(0.0123456789, 0.01, resolution).unwrap_err().to_string();
+        assert!(refused.contains("to within 0.012346 mm, not the 0.01 mm asked for. Ask for a tolerance of 0.012346 mm or more"), "{refused}");
+        assert_eq!(rim_held(0.0123456789, 0.012346, resolution).unwrap(), None, "the tolerance named does");
     }
 }

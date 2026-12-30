@@ -42,25 +42,26 @@ impl PatchSpec {
     }
 }
 
-/// What a patch achieved.
+/// What a patch achieved. A figure the fill does not report is `None`, never 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PatchReport {
     /// Whether the patch is not a plane (a Coons, n-sided or tangent patch).
     pub general: bool,
-    /// The farthest loop station from the surface.
+    /// How far (mm) the patch may lie from the loop: the largest accuracy recorded on its rim
+    /// ([`rim_gap`]), at least the body's resolution (an edge that records none is known to that, and no finer).
     pub gap: f64,
-    /// The largest angle (degrees) between the patch's normal and a G1/G2 neighbour's, away from
-    /// corners where the neighbours themselves disagree, and anywhere.
-    pub normal_deviation_deg: f64,
-    pub normal_deviation_all_deg: f64,
+    /// The largest angle (degrees) between the patch's normal and a neighbour's it is asked to be smooth with, at the
+    /// fill's stations away from corners where the neighbours themselves disagree, and at all of them.
+    pub normal_deviation_deg: Option<f64>,
+    pub normal_deviation_all_deg: Option<f64>,
     /// The largest angle (degrees) by which the patch's normal misses a neighbour's beyond the
     /// loop edge's own lean out of that neighbour's tangent plane.
-    pub normal_excess_deg: f64,
+    pub normal_excess_deg: Option<f64>,
     /// `jumps[k]`, k = 2 … 4: the largest jump across the edges asked for order k or more of the
     /// k-th derivative across the seam; scx reports the curvature jump (k = 2) of a G2 patch, for a
-    /// matched fill clear of the loop's corners.
-    pub jumps: [f64; solidcraft_geom::linkage::MAX_CONTINUITY + 1],
-    /// The farthest point from the surface.
+    /// matched or general fill clear of the loop's corners.
+    pub jumps: [Option<f64>; solidcraft_geom::linkage::MAX_CONTINUITY + 1],
+    /// The farthest point to pass through from the surface (0 with none).
     pub point_gap: f64,
 }
 
@@ -213,7 +214,12 @@ fn patched(body: &Body, edges: &[usize], continuity: scx_repair::Continuity, poi
     );
     let done = done.map_err(|e| KernelError::Invalid(format!("cannot patch the loop: {}", refused_words(&e))))?;
     let mut report = PatchReport::default();
+    let asked = continuity.order();
     for hole in &done.holes {
+        report.gap = report.gap.max(rim_gap(&done.done.body, &hole.faces)?);
+        if !points.is_empty() && hole.matched.is_none() && hole.iso.is_none() {
+            return Err(KernelError::Failed("the patch does not say how near its points it passes".into()));
+        }
         report.general |= !matches!(hole.fill, scx_repair::Fill::Plane);
         if let Some(m) = &hole.matched {
             report.point_gap = report.point_gap.max(m.points);
@@ -222,21 +228,33 @@ fn patched(body: &Body, edges: &[usize], continuity: scx_repair::Continuity, poi
             if m.curvature_tol.is_finite()
                 && let Some(slot) = report.jumps.get_mut(2)
             {
-                *slot = slot.max(m.curvature);
+                *slot = larger(*slot, m.curvature);
+            }
+            // Asked no tangent planes, the stations read no angle.
+            if asked >= 1 {
+                report.normal_deviation_deg = larger(report.normal_deviation_deg, m.angle.to_degrees());
             }
         }
         if let Some(iso) = &hole.iso {
-            report.normal_deviation_all_deg = report.normal_deviation_all_deg.max(iso.normal_deviation_all.to_degrees());
+            report.point_gap = report.point_gap.max(iso.point_deviation);
+            if asked >= 1 {
+                report.normal_deviation_deg = larger(report.normal_deviation_deg, iso.normal_deviation.to_degrees());
+                report.normal_deviation_all_deg = larger(report.normal_deviation_all_deg, iso.normal_deviation_all.to_degrees());
+                report.normal_excess_deg = larger(report.normal_excess_deg, iso.normal_excess.to_degrees());
+            }
+            for (slot, jump) in report.jumps.iter_mut().zip(iso.jumps).take(asked + 1).skip(2) {
+                *slot = larger(*slot, jump);
+            }
         }
         for j in &hole.jumps {
             let jump = match *j {
                 scx_make::CurvatureJump::Within { jump, .. } => jump,
                 scx_make::CurvatureJump::Unbounded { sampled } => sampled,
                 #[allow(unreachable_patterns)]
-                _ => 0.0,
+                _ => f64::INFINITY,
             };
             if let Some(slot) = report.jumps.get_mut(2) {
-                *slot = slot.max(jump);
+                *slot = larger(*slot, jump);
             }
         }
     }
@@ -245,6 +263,25 @@ fn patched(body: &Body, edges: &[usize], continuity: scx_repair::Continuity, poi
     // The edges a crease is on are the patch's own, so they are named on what was made.
     crate::scx::warned::say_all("patch", Some(&made), &warnings);
     Ok((made, report))
+}
+
+/// The larger of a figure so far, if any, and `new`.
+fn larger(so_far: Option<f64>, new: f64) -> Option<f64> {
+    Some(so_far.map_or(new, |s| s.max(new)))
+}
+
+/// How far (mm) the patch `faces` of `body` may lie from its rim: the largest [`scx_brep::Face::rim_accuracy`] of them, at
+/// least the body's resolution, within which nothing is recorded. It holds the faces' own uses of their edges, where scx
+/// records a patch's gap, the edges, and their end vertices: a curve may end anywhere within its vertex's record, so a
+/// loose corner shows on neither. An upper bound: a record may come from the body as it was before the patch, or from an
+/// edge between two of the patch's faces.
+fn rim_gap(body: &scx_brep::Brep, faces: &[scx_brep::FaceId]) -> Result<f64> {
+    let mut gap = body.resolution().zone().mm();
+    for id in faces {
+        let face = body.face(*id).ok_or_else(|| KernelError::Failed("the patch made no face".into()))?;
+        gap = gap.max(face.rim_accuracy().map_or(0.0, |a| a.length().mm()));
+    }
+    Ok(gap)
 }
 
 /// Why scx made no patch, in the user's words: scx's own text of a patch's cause is only its name for the kind
@@ -381,9 +418,11 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
     }
     let edges: Vec<usize> = chain.iter().map(|(e, _)| *e).collect();
     let (made, report) = patched(body, &edges, scx_repair::Continuity::G2, &[])?;
-    if let Some(&jump) = report.jumps.get(2)
-        && jump > curvature_tol
-    {
+    let jump = report.jumps.get(2).copied().flatten();
+    if curvature_tol.is_finite() && jump.is_none() {
+        return Err(KernelError::Failed("a G2 patch does not say how far its curvature jumps across the hole's edges".into()));
+    }
+    if let Some(jump) = jump.filter(|j| *j > curvature_tol) {
         return Err(KernelError::Invalid(format!(
             "a G2 patch's curvature jumps {jump:e} /mm across the hole's edges, more than the {curvature_tol:e} /mm allowed"
         )));

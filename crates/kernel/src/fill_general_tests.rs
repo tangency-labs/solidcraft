@@ -178,7 +178,7 @@ fn spec(g: Continuity) -> PatchSpec {
 }
 
 fn report(name: &str, r: &PatchReport) {
-    eprintln!("{name}: general {}, curvature jump {:e}", r.general, r.jumps[2]);
+    eprintln!("{name}: general {}, curvature jump {:?}", r.general, r.jumps[2]);
 }
 
 /// Whether `r` is a refusal naming what scx does not build.
@@ -783,7 +783,7 @@ fn a_patch_through_a_point_that_folds_at_the_rims_corners_says_so() {
         };
         let creases: Vec<_> =
             said.iter().filter(|n| n.contains("the patch has a crease of at least ") && n.contains(", along the edge at (")).collect();
-        assert_eq!(creases.len(), usize::from(folds), "rise {rise}: {} degrees, {said:?}", r.normal_deviation_all_deg);
+        assert_eq!(creases.len(), usize::from(folds), "rise {rise}: {:?} degrees, {said:?}", r.normal_deviation_all_deg);
     }
 }
 
@@ -897,11 +897,80 @@ fn a_saddle_hole_of_fewer_than_three_corners_is_patched_on_any_count_of_edges() 
         // Test change (c28): scx's patch comes stitched to the part, so the closed body is what is
         // checked, not the patch alone and a stitch of the two.
         check_closed(name, &open, &closed);
-        assert!(r.normal_deviation_deg <= super::PATCH_ANGLE_TOL_DEG, "{name}");
+        // Not every fill says an angle; one that is said holds.
+        assert!(r.normal_deviation_deg.is_none_or(|d| d <= super::PATCH_ANGLE_TOL_DEG), "{name}: {:?}", r.normal_deviation_deg);
         let volume = measure(&closed).unwrap().volume;
         eprintln!("{name}: sealed {volume:.2} mm³, the cut solid {cut:.2}");
         // G0 spans the rim about as the saddle did; G1 carries the walls up into a dome over it.
         let held = if g == Continuity::G0 { (volume - cut).abs() <= 0.02 * cut } else { volume > cut };
         assert!(held, "{name}: {volume} against {cut}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the report says (APP-212)
+
+/// `body` without the faces a point inside of which `gone` names.
+fn without(body: &Body, gone: impl Fn(Vec3) -> bool) -> Body {
+    let faces: Vec<usize> = (0..body.face_count()).filter(|i| gone(body.point_inside_face(*i).unwrap())).collect();
+    crate::remove_faces(body, &faces).unwrap()
+}
+
+/// A 10 x 10 x 2 box without its top, and a 20 x 20 x 4 one with the 8 x 8 opening a pocket left in its top: beside the
+/// first loop the walls stand up, beside the second the top lies flat.
+fn openings() -> [(&'static str, Body, Vec<Vec3>, Vec3); 2] {
+    let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
+    let topless = without(&b, |p| (p.z - 2.0).abs() < 1e-9);
+    let b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 4.0)).unwrap();
+    let pocket = box_solid(Vec3::new(6.0, 6.0, 2.0), Vec3::new(14.0, 14.0, 6.0)).unwrap();
+    let cut = crate::boolean(&b, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+    let within = |p: Vec3| p.x > 5.9 && p.x < 14.1 && p.y > 5.9 && p.y < 14.1 && p.z > 1.9;
+    let plate = without(&cut, within);
+    let around = |c: Vec3, half: f64| vec![c - Vec3::Y * half, c + Vec3::X * half, c + Vec3::Y * half, c - Vec3::X * half];
+    let (a, b) = (Vec3::new(5.0, 5.0, 2.0), Vec3::new(10.0, 10.0, 4.0));
+    [("topless box", topless, around(a, 5.0), a), ("pocket opening", plate, around(b, 4.0), b)]
+}
+
+/// How far a patch passes from its points is said whichever of scx's two fills made it, and is never less than what the
+/// points given measure to the surface made.
+#[test]
+fn a_patch_says_how_far_its_points_are_from_it_whichever_fill_made_it() {
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut most = 0.0_f64;
+    for (name, open, rim, middle) in openings() {
+        for g in [Continuity::G0, Continuity::G1] {
+            let points = vec![middle + Vec3::new(1.1, -0.7, 0.4), middle + Vec3::new(-1.3, 0.9, 0.25), middle + Vec3::new(0.2, 1.7, 0.3)];
+            let (closed, r) = patch_edges_report(&open, &rim, &PatchSpec { points: points.clone(), ..spec(g) }).unwrap();
+            let faces = Patch::all(&closed);
+            let off = points.iter().map(|p| nearest(&faces, *p).0.dist(*p)).fold(0.0, f64::max);
+            eprintln!("{name} {g:?}: points {off:e} off, said {:e}; gap {:e}; normal {:?}", r.point_gap, r.gap, r.normal_deviation_deg);
+            // The measure is a search from outside: rounding may leave it a hair long.
+            assert!(off <= r.point_gap + 1e-9, "{name} {g:?}: {off:e} against {:e}", r.point_gap);
+            assert!(r.point_gap <= 1e-4, "{name} {g:?}: {:e}", r.point_gap);
+            most = most.max(r.point_gap);
+            assert_eq!(r.normal_deviation_deg.is_some(), g == Continuity::G1, "{name}: an angle only where one is asked");
+            // Only the general fill says how far past the edge's own lean its normal misses.
+            if g == Continuity::G1 {
+                kinds.insert(r.normal_excess_deg.is_some());
+            }
+        }
+    }
+    assert_eq!(kinds.len(), 2, "both fills are asked");
+    assert!(most > 0.0);
+}
+
+/// How far a patch may lie from its loop is never said to be 0, a flat patch's included, and is not less than what the
+/// loop's edges measure to the surface made.
+#[test]
+fn a_patch_says_how_far_it_may_lie_from_its_loop() {
+    for (name, open, rim, middle) in openings() {
+        for points in [vec![], vec![middle + Vec3::new(0.7, 0.4, 0.5)]] {
+            let (closed, r) = patch_edges_report(&open, &rim, &PatchSpec { points, ..PatchSpec::default() }).unwrap();
+            let faces = Patch::all(&closed);
+            let off = rim_points(&open, 9).into_iter().map(|p| nearest(&faces, p).0.dist(p)).fold(0.0, f64::max);
+            eprintln!("{name}: loop {off:e} off, said {:e}", r.gap);
+            assert!(r.gap >= open.tolerance() && r.gap <= 1e-4, "{name}: {:e}", r.gap);
+            assert!(off <= r.gap, "{name}: {off:e} against {:e}", r.gap);
+        }
     }
 }

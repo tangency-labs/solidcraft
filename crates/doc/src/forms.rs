@@ -2270,10 +2270,57 @@ mod tests {
             assert_eq!(fit.patch.face_count(), 4, "a roundoff-oblique seam must not silently fall back to one CAD face");
             assert_eq!(fit.solid.face_count(), 9);
             assert!(!fit.solid.is_surface() && fit.solid.validity().is_empty());
-            assert!(fit.report.normal_deviation_deg <= 0.051);
+            assert!(fit.report.normal_deviation_deg.is_some_and(|d| d <= 0.051));
             fit.solid.history().unwrap().check(&fit.solid, &[&fit.open, &fit.patch]).unwrap();
             assert!(profile.boundary().iter().all(|&i| cage.points[i] == profile.rest[i]));
         }
+    }
+    /// Asked a tolerance finer than a body's resolution, 0.00001 mm (APP-212), a Form Surface is built, as before, and says
+    /// how near its rim it is known to be; at one the fit holds it says nothing.
+    #[test]
+    fn a_surface_fit_asked_finer_than_the_resolution_is_built_and_says_so() {
+        use solidcraft_values::Vec3;
+        let mut state = crate::ModelState::default();
+        let body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        state.bodies.push(crate::ModelBody::new("Support".into(), body, 1));
+        let (profile, cage) = Profile::seed(&state.bodies[0], top, [2, 2], 0).unwrap();
+        for (tolerance, note) in
+            [(0.01, None), (2e-6, Some("The surface meets its rim to within 0.00001 mm, not the 0.000002 mm asked for".to_string()))]
+        {
+            let fit = profile.fit(&state, &cage, &Placement::default(), tolerance).unwrap_or_else(|e| panic!("{tolerance}: {e}"));
+            assert!(fit.report.gap > 0.0 && !fit.solid.is_surface());
+            assert_eq!(fit.note, note);
+        }
+    }
+    /// A box whose top was sewn on across a gap of 0.02 mm meets its rim no nearer than that: a Form Surface on the top is
+    /// refused at 0.01 mm, with both figures, and built at a tolerance the rim holds (APP-212).
+    #[test]
+    fn a_surface_fit_on_a_rim_looser_than_the_tolerance_is_refused_with_both_figures() {
+        use crate::kernel;
+        use solidcraft_values::Vec3;
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
+        let up = |body: &kernel::Body| {
+            (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z.abs() > 0.99 && p.origin.z > 1.0)).unwrap()
+        };
+        let top = up(&body);
+        let others: Vec<usize> = (0..body.face_count()).filter(|i| *i != top).collect();
+        let (cup, lid) = (kernel::remove_faces(&body, &[top]).unwrap(), kernel::remove_faces(&body, &others).unwrap());
+        let lid = kernel::transform(&lid, Vec3::Z * 0.02, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let sewn = kernel::stitch(&[&cup, &lid], 0.05).unwrap();
+        let loosest = (0..sewn.edge_count()).filter_map(|e| sewn.edge_tolerance(e)).fold(0.0, f64::max);
+        assert!(!sewn.is_surface() && loosest > 0.01 && loosest < 0.05, "the rim must record the gap: {loosest}");
+        let top = up(&sewn);
+        let mut state = crate::ModelState::default();
+        state.bodies.push(crate::ModelBody::new("Support".into(), sewn, 1));
+        let (mut profile, mut cage) = Profile::seed(&state.bodies[0], top, [2, 2], 0).unwrap();
+        profile.partition = false;
+        cage.points[4].z += 1.0;
+        let fit = |tolerance: f64| profile.fit(&state, &cage, &Placement::default(), tolerance);
+        let refused = fit(0.01).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(refused.contains("not the 0.01 mm asked for. Ask for a tolerance of 0.0"), "{refused}");
+        let held = fit(0.05).unwrap_or_else(|e| panic!("{e}"));
+        assert!(held.note.is_none() && held.report.gap > 0.01 && held.report.gap <= 0.05, "{:?}", held.report);
     }
     #[test]
     fn face_profile_keeps_the_cad_rim_and_rebases_interior_offsets_on_source_changes() {
@@ -2298,7 +2345,7 @@ mod tests {
         let mut dome = cage.clone();
         dome.points[4].z = 7.0;
         let fitted = tangent.fit(&state, &dome, &Placement::default(), 0.01).unwrap();
-        assert!(fitted.report.normal_deviation_deg <= 0.051);
+        assert!(fitted.report.normal_deviation_deg.is_some_and(|d| d <= 0.051));
         assert!(!fitted.solid.is_surface() && fitted.solid.validity().is_empty());
         let definition = Definition {
             imported: None,
