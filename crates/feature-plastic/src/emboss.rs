@@ -63,6 +63,59 @@ fn past_end_face(region: &Region2, wall: f64, tol: f64) -> KernelError {
 /// Why a profile that goes the whole way round a wall is refused where it reaches the wall's end.
 const FULL_TURN_AT_END: &str =
     "a profile that wraps a full turn cannot reach an end face of the cylindrical wall yet; end it short of the end face or make it narrower";
+/// Why a profile as wide as a complete wall's circumference does not close into a ring
+/// ([`full_turn_bands`]), for the refusal that says so and what to change (#30309).
+#[derive(Clone, Copy, Debug)]
+enum NotBand {
+    /// It has a hole.
+    Hole,
+    /// One of its edges is not a straight line.
+    Curved,
+    /// It is narrower or wider than the circumference, so it does not wrap a full turn.
+    NotFullTurn,
+    /// It reaches or passes an end face of the wall.
+    AtEnd,
+    /// Its edges are straight, but it is not a rectangle of two edges round the wall and two along
+    /// the axis (an edge slants, or steps in from the rectangle's sides).
+    NotRectangle,
+    /// It is a band, and touches or overlaps another band along the axis.
+    Touching,
+    /// It is a band, embossed with a profile that is not one.
+    WithOthers,
+    /// It is a band, on a wall stored as several faces.
+    SplitWall,
+    /// None of the above: no profile, or a loop of no edges.
+    Unknown,
+}
+impl NotBand {
+    /// The refusal: what is wrong with the profile, and what to do.
+    fn refusal(self) -> KernelError {
+        fail(match self {
+            NotBand::Hole => {
+                "a profile that wraps a full turn cannot have a hole yet; remove the hole or make the profile narrower than the wall's circumference"
+            }
+            NotBand::Curved => {
+                "a profile that wraps a full turn cannot have a curved edge yet; give it straight edges, two round the wall and two along the axis, or make it narrower than the wall's circumference"
+            }
+            NotBand::AtEnd => FULL_TURN_AT_END,
+            NotBand::NotRectangle => {
+                "a profile that wraps a full turn cannot be any shape but a rectangle yet; give it four straight edges, two round the wall and two along the axis, or make it narrower than the wall's circumference"
+            }
+            NotBand::Touching => {
+                "two profiles that wrap a full turn cannot touch or overlap along the axis; leave a gap between them or draw them as one profile"
+            }
+            NotBand::WithOthers => {
+                "a profile that wraps a full turn cannot be embossed together with one that does not close into a ring yet; emboss it on its own"
+            }
+            NotBand::SplitWall => {
+                "a profile cannot wrap a full turn round a cylindrical wall that is in several faces yet; make it narrow enough to lie on one of the faces"
+            }
+            NotBand::NotFullTurn | NotBand::Unknown => {
+                "a profile that wraps a full turn does not close into a ring; make it narrower than the wall's circumference"
+            }
+        })
+    }
+}
 /// Why an emboss onto a picked face is refused when a profile lies off it, and what to do.
 const NOT_ON_FACE: &str = "a profile does not lie on the cylindrical face it is tangent to (it is off the face, or in a cut or hole of it)";
 /// Why a wall whose boundary has a curve the wrap cannot follow is refused: its outline is read
@@ -1099,11 +1152,13 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // full circumference (within tolerance) close into annular ribs or grooves around the
         // axis rather than meeting at a seam.
         let close_tol = (2.0 * tol).max(2.0 * rec.tolerance);
+        // Whether the wall is one face of a whole turn, which the bands are built on.
+        let one_face = ahi - alo >= std::f64::consts::TAU * (1.0 - 1e-6);
         if whole.is_some()
             && outline.is_none()
             && flats.is_empty()
-            && ahi - alo >= std::f64::consts::TAU * (1.0 - 1e-6)
-            && let Some(bands) = full_turn_bands(&unoriented, r, lo, hi, tol, close_tol)
+            && one_face
+            && let Ok(bands) = full_turn_bands(&unoriented, r, lo, hi, tol, close_tol)
         {
             if qualify {
                 let first = bands.first().ok_or_else(|| fail("empty profile"))?;
@@ -1174,8 +1229,21 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                             if bx1 - bx0 > std::f64::consts::TAU * r + close_tol {
                                 return Err(fail("profile wraps past a full turn across the cylinder seam"));
                             }
+                            // As wide as the circumference, and not built above as a band that
+                            // closes into a ring: say what about it is in the way (#30309).
                             if bx1 - bx0 >= std::f64::consts::TAU * r - close_tol {
-                                return Err(fail("profile wraps a full turn without closing cleanly around the cylinder"));
+                                let why = match full_turn_bands(std::slice::from_ref(region), r, lo, hi, tol, close_tol) {
+                                    // No profile of any shape closes on a wall in several faces.
+                                    _ if !one_face => NotBand::SplitWall,
+                                    Err(own) => own,
+                                    // A band on its own: the other profiles keep it from closing.
+                                    Ok(_) => match full_turn_bands(&unoriented, r, lo, hi, tol, close_tol) {
+                                        Err(NotBand::Touching) => NotBand::Touching,
+                                        Err(_) => NotBand::WithOthers,
+                                        Ok(_) => NotBand::Unknown,
+                                    },
+                                };
+                                return Err(why.refusal());
                             }
                         }
                         // On a partial wall, profiles clear of both endcaps can only have run
@@ -1511,37 +1579,42 @@ struct FullBand {
 
 /// Whether every region in `unoriented` is an axis-aligned rectangular band spanning the whole
 /// circumference of radius `r` (within `close_tol`), strictly between endcaps `(lo, hi)` and
-/// axially disjoint from every other band. Returns the bands sorted by increasing `y_lo`.
-fn full_turn_bands(unoriented: &[Region2], r: f64, lo: f64, hi: f64, tol: f64, close_tol: f64) -> Option<Vec<FullBand>> {
+/// axially disjoint from every other band. Returns the bands sorted by increasing `y_lo`, or
+/// what the first region that is not such a band has against it.
+fn full_turn_bands(unoriented: &[Region2], r: f64, lo: f64, hi: f64, tol: f64, close_tol: f64) -> std::result::Result<Vec<FullBand>, NotBand> {
     if unoriented.is_empty() {
-        return None;
+        return Err(NotBand::Unknown);
     }
     let turn = std::f64::consts::TAU * r;
     let numbered = solidcraft_math::numbered::number_regions(unoriented);
     let mut bands = Vec::with_capacity(numbered.len());
     for reg in &numbered {
-        if !reg.holes.is_empty() || reg.outer.lp.segs.is_empty() {
-            return None;
+        if !reg.holes.is_empty() {
+            return Err(NotBand::Hole);
+        }
+        if reg.outer.lp.segs.is_empty() {
+            return Err(NotBand::Unknown);
         }
         let (mut x_lo, mut x_hi) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut y_lo, mut y_hi) = (f64::INFINITY, f64::NEG_INFINITY);
         for seg in &reg.outer.lp.segs {
-            let Seg2::Line { a, b } = *seg else { return None };
+            let Seg2::Line { a, b } = *seg else { return Err(NotBand::Curved) };
             x_lo = x_lo.min(a.x).min(b.x);
             x_hi = x_hi.max(a.x).max(b.x);
             y_lo = y_lo.min(a.y).min(b.y);
             y_hi = y_hi.max(a.y).max(b.y);
         }
         if ((x_hi - x_lo) - turn).abs() > close_tol {
-            return None;
+            return Err(NotBand::NotFullTurn);
         }
         if !(y_lo > lo + tol && y_hi < hi - tol && y_hi - y_lo > tol) {
-            return None;
+            // Between the end faces it is one of no height, which is no rectangle.
+            return Err(if y_lo > lo + tol && y_hi < hi - tol { NotBand::NotRectangle } else { NotBand::AtEnd });
         }
         let mut lo_nums = Vec::new();
         let mut hi_nums = Vec::new();
         for (j, seg) in reg.outer.lp.segs.iter().enumerate() {
-            let Seg2::Line { a, b } = *seg else { return None };
+            let Seg2::Line { a, b } = *seg else { return Err(NotBand::Curved) };
             let on_y_lo = (a.y - y_lo).abs() <= tol && (b.y - y_lo).abs() <= tol;
             let on_y_hi = (a.y - y_hi).abs() <= tol && (b.y - y_hi).abs() <= tol;
             let on_x_lo = (a.x - x_lo).abs() <= tol && (b.x - x_lo).abs() <= tol;
@@ -1551,20 +1624,20 @@ fn full_turn_bands(unoriented: &[Region2], r: f64, lo: f64, hi: f64, tol: f64, c
             } else if on_y_hi {
                 hi_nums.extend_from_slice(reg.outer.numbers(j));
             } else if !(on_x_lo || on_x_hi) {
-                return None;
+                return Err(NotBand::NotRectangle);
             }
         }
         let area_err = (reg.outer.lp.signed_area().abs() - (x_hi - x_lo) * (y_hi - y_lo)).abs();
         if lo_nums.is_empty() || hi_nums.is_empty() || area_err > tol * 2.0 * ((x_hi - x_lo) + (y_hi - y_lo)) {
-            return None;
+            return Err(NotBand::NotRectangle);
         }
         bands.push(FullBand { y_lo, y_hi, lo_nums, hi_nums });
     }
     bands.sort_by(|a, b| a.y_lo.total_cmp(&b.y_lo));
     if bands.windows(2).any(|w| w[0].y_hi + 2.0 * tol >= w[1].y_lo) {
-        return None;
+        return Err(NotBand::Touching);
     }
-    Some(bands)
+    Ok(bands)
 }
 
 /// Build closed full-circumference ring ribs or grooves for `bands` on complete cylindrical wall
@@ -5232,5 +5305,96 @@ mod tests {
         let err = emboss_cylinder(&cyl, &pl, &[too_wide], 1.0).unwrap_err().to_string();
         assert!(err.contains("full turn"), "{err}");
         assert!(!err.contains("closed manifold"), "{err}");
+    }
+
+    /// #30309: a profile as wide as the wall's circumference that is not built as a ring is
+    /// refused with what is in its way and what to change, raised or sunk: a curved edge, a
+    /// hole, a shape other than a rectangle, an end face it reaches, a second band it touches,
+    /// or a profile beside it that is not a band. The issue's own sizes: a wall of radius 25 and
+    /// height 40, a profile 10 tall, 2 deep. With four straight edges the profile still builds
+    /// its ring, which sunk removes π (25² - 23²) × 10 and raised adds π (27² - 25²) × 10.
+    #[test]
+    fn a_full_turn_profile_that_cannot_close_into_a_ring_is_refused_with_what_to_change() {
+        let circle = |r: f64| Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: std::f64::consts::TAU }] };
+        let polygon = |points: &[(f64, f64)]| Loop2::polygon(&points.iter().map(|(x, y)| Vec2::new(*x, *y)).collect::<Vec<_>>());
+        let region = |points: &[(f64, f64)]| Region2 { outer: polygon(points), holes: vec![] };
+        let r = 25.0_f64;
+        let turn = std::f64::consts::TAU * r;
+        // The wall runs from 20 below the sketch's origin to 20 above it.
+        let cyl = solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer: circle(r), holes: vec![] }], 0.0, 40.0).unwrap().remove(0);
+        let pl = Plane { origin: Vec3::new(0.0, r, 20.0), x: Vec3::new(-1.0, 0.0, 0.0), y: Vec3::Z };
+        let (x0, x1) = (-0.5 * turn, 0.5 * turn);
+        let band = region(&[(x0, -5.0), (x1, -5.0), (x1, 5.0), (x0, 5.0)]);
+
+        // The band with its upper rim an arc that rises 2 at the middle (the issue's), or a cubic.
+        let (half, rise) = (0.5 * turn, 2.0_f64);
+        let radius = (half * half + rise * rise) / (2.0 * rise);
+        let arc = Seg2::Arc {
+            center: Vec2::new(0.0, 5.0 + rise - radius),
+            radius,
+            start: std::f64::consts::FRAC_PI_2 - (half / radius).det_asin(),
+            sweep: 2.0 * (half / radius).det_asin(),
+        };
+        assert!(arc.start().dist(Vec2::new(x1, 5.0)) < 1e-9 && arc.end().dist(Vec2::new(x0, 5.0)) < 1e-9);
+        let cubic = Seg2::Cubic { p0: Vec2::new(x1, 5.0), p1: Vec2::new(x1 - 20.0, 8.0), p2: Vec2::new(x0 + 20.0, 8.0), p3: Vec2::new(x0, 5.0) };
+        let curved = |top: Seg2| Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::new(x0, -5.0), b: Vec2::new(x1, -5.0) },
+                    Seg2::Line { a: Vec2::new(x1, -5.0), b: Vec2::new(x1, 5.0) },
+                    top,
+                    Seg2::Line { a: Vec2::new(x0, 5.0), b: Vec2::new(x0, -5.0) },
+                ],
+            },
+            holes: vec![],
+        };
+        let holed = Region2 { outer: band.outer.clone(), holes: vec![polygon(&[(0.0, -2.0), (0.0, 2.0), (6.0, 2.0), (6.0, -2.0)])] };
+        let slanted = region(&[(x0, -5.0), (x1 - 4.0, -5.0), (x1, 5.0), (x0 + 4.0, 5.0)]);
+        let stepped = region(&[(x0, -5.0), (x1, -5.0), (x1, 5.0), (x0 + 10.0, 5.0), (x0 + 10.0, 3.0), (x0, 3.0)]);
+        // Its lower rim on the wall's end face; the upper rim, clear of both ends, goes first.
+        let at_end = region(&[(x1, -15.0), (x0, -15.0), (x0, -20.0), (x1, -20.0)]);
+        let lower = region(&[(x0, -5.0), (x1, -5.0), (x1, 0.0), (x0, 0.0)]);
+        let upper = region(&[(x0, 0.0), (x1, 0.0), (x1, 5.0), (x0, 5.0)]);
+        let badge = region(&[(0.0, 10.0), (4.0, 10.0), (4.0, 14.0), (0.0, 14.0)]);
+
+        let curve = "cylinder emboss: a profile that wraps a full turn cannot have a curved edge yet; give it straight edges, two round the wall and two along the axis, or make it narrower than the wall's circumference";
+        let hole = "cylinder emboss: a profile that wraps a full turn cannot have a hole yet; remove the hole or make the profile narrower than the wall's circumference";
+        let shape = "cylinder emboss: a profile that wraps a full turn cannot be any shape but a rectangle yet; give it four straight edges, two round the wall and two along the axis, or make it narrower than the wall's circumference";
+        let end = "cylinder emboss: a profile that wraps a full turn cannot reach an end face of the cylindrical wall yet; end it short of the end face or make it narrower";
+        let touch = "cylinder emboss: two profiles that wrap a full turn cannot touch or overlap along the axis; leave a gap between them or draw them as one profile";
+        let beside = "cylinder emboss: a profile that wraps a full turn cannot be embossed together with one that does not close into a ring yet; emboss it on its own";
+        let cases: [(&str, Vec<Region2>, &str); 9] = [
+            ("arc", vec![curved(arc)], curve),
+            ("cubic", vec![curved(cubic)], curve),
+            ("hole", vec![holed], hole),
+            ("slanted", vec![slanted], shape),
+            ("stepped", vec![stepped], shape),
+            ("at an end face", vec![at_end], end),
+            ("touching", vec![lower, upper], touch),
+            ("band, then badge", vec![band.clone(), badge.clone()], beside),
+            ("badge, then band", vec![badge, band.clone()], beside),
+        ];
+        // Every case is tried, so a failure lists each profile that got another answer.
+        let mut wrong = Vec::new();
+        for (name, regions, want) in &cases {
+            for depth in [2.0, -2.0] {
+                let said = match emboss_cylinder(&cyl, &pl, regions, depth) {
+                    Ok(_) => "built".to_string(),
+                    Err(e) => e.to_string(),
+                };
+                if said != format!("invalid input: {want}") {
+                    wrong.push(format!("{name}, depth {depth}: {said}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // The rectangle itself closes into a ring, 10 tall: π |rr² - r²| × 10, added or removed.
+        for depth in [2.0, -2.0] {
+            let rr = r + depth;
+            let ring = emboss_cylinder(&cyl, &pl, std::slice::from_ref(&band), depth).unwrap();
+            assert!(ring.validity().is_empty() && ring.shell_count() == 1);
+            let want = std::f64::consts::PI * (rr * rr - r * r) * 10.0;
+            assert!((volume(&ring) - volume(&cyl) - want).abs() < 1e-6, "{depth}: {} vs {want}", volume(&ring) - volume(&cyl));
+        }
     }
 }
