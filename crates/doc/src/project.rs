@@ -5810,10 +5810,8 @@ fn exact_silhouette_traced(body: &crate::ModelBody, plane: &Plane) -> Option<Vec
     let size = body.body.size().max(1e-9);
     // The silhouettes of the curved faces, traced where they lie inside them.
     // Prepared once per body: every sketch that projects it, on any plane, shares it.
-    // The kernel prepares it from the body's record. Where the kernel holding the body gives none,
-    // an empty one stands in, which has no silhouettes: that is refused here, not taken for a body
-    // without any.
-    let def = body.body.brep_query("the outline of a body", || Ok(body.body.outline_prepared())).ok()??;
+    // The kernel prepares it from the body's record, and not at all where there is none.
+    let def = body.body.outline_prepared()?;
     let opts = hlr::Options { trim_samples: solidcraft_kernel::OUTLINE_TRIM_SAMPLES, threads: OUTLINE_HLR_THREADS, ..hlr::Options::default() };
     // A free-form face hidden lines leave out is no matter when it is a straight extrusion along
     // the sketch normal (the walls of an extruded letter or spline profile): seen edge-on all
@@ -9199,9 +9197,8 @@ mod projection_cache_tests {
         assert!(cut >= 3, "the slanted shafts and the bored block each have such an edge: {cut}");
     }
 
-    /// A kernel that gives no record of a body gives no hidden lines of it either, so the silhouettes
-    /// of its curved faces aren't known. The outline is left to the mesh, as before, and never comes
-    /// without them.
+    /// Hidden lines are prepared from the record, so there are none of a body whose kernel gives no
+    /// record. The outline is left to the mesh, as before, and never comes without the silhouettes.
     #[test]
     #[cfg(feature = "solidcore")]
     fn the_outline_of_a_body_whose_kernel_gives_no_record_is_left_to_the_mesh() {
