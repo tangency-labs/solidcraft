@@ -137,6 +137,8 @@ pub struct ModelBody {
     pub tangent_corners: usize,
     /// Sketch line that produced this frame member, independent of its current body name.
     pub(crate) frame_member_line: Option<Arc<str>>,
+    /// The input edge from which to walk a one-face sheet's boundary (#40131).
+    pub(crate) rim_anchor: Option<Arc<crate::naming::RimAnchor>>,
     // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
     // meshing any snapshot also warms every unchanged copy of this body.
     /// The box of the body's display mesh ([`ModelBody::mesh_bounds`]), worked out once: framing
@@ -645,6 +647,7 @@ impl ModelBody {
             feature,
             tangent_corners: 0,
             frame_member_line: None,
+            rim_anchor: None,
             mesh: Arc::new(MeshCell::default()),
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
@@ -5687,6 +5690,9 @@ pub struct Model {
     /// Only shows a state another build computed ([`Model::showing`]): never evaluated, never
     /// current, never saved.
     shown_only: bool,
+    /// Taken over from another build that kept no place around the rim for its sheets
+    /// ([`Model::lacks_rim_anchors`]).
+    pub(crate) rim_anchors_missing: bool,
     /// Imports whose SMLib check found a part to repair after they were shown, not yet taken by
     /// a window ([`Model::take_import_notices`]), in the order their checks were settled.
     import_notices: Vec<u64>,
@@ -14442,6 +14448,10 @@ impl Model {
         // A model that only shows another build's state is replaced, never evaluated.
         if self.shown_only {
             return;
+        }
+        // Every sheet evaluated here gets its anchor: only with no result reused has each one its own.
+        if self.no_cache {
+            self.rim_anchors_missing = false;
         }
         // Results are reused and cached as the imports were read, whatever was repaired after.
         self.repaired_imports.restore(&mut self.results);
@@ -30006,7 +30016,7 @@ pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &Featur
         .iter()
         .map(|p| {
             let edge = kernel::chain(&b.body, &[p.0]).ok().and_then(|c| c.first().map(|(edge, _)| *edge));
-            edge.and_then(|edge| b.picked_edge_name(edge, p.0)).unwrap_or_default()
+            edge.and_then(|edge| b.edge_pick_name(edge, p.0)).unwrap_or_default()
         })
         .collect();
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
@@ -46717,6 +46727,7 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
     out.source_name = body.source_name.clone();
     out.support_frame = Some(std::sync::Arc::new(crate::mat_mul(motion, &body.support_frame())));
     out.repair_issue = body.repair_issue.clone();
+    out.rim_anchor = crate::naming::moved_rim_anchor(body, &out.body, motion);
     out
 }
 
@@ -48261,6 +48272,7 @@ fn in_frame(b: &ModelBody, m: &crate::Mat, placed: &ModelBody) -> ModelBody {
     moved.support_frame = b.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(m, s)));
     moved.imported = b.imported.clone();
     moved.repair_issue = b.repair_issue.clone();
+    moved.rim_anchor = crate::naming::moved_rim_anchor(b, &placed.body, m);
     // Moving a body keeps its faces (and their order): it keeps their names, and each face's
     // sketch frame moves with it.
     moved.names = crate::naming::NameCell::same(b).moved_by(m);

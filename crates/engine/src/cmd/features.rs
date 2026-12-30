@@ -1916,6 +1916,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
+    let lacks_rim_anchors = s.model.lacks_rim_anchors();
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
@@ -1933,6 +1934,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
         f.edge_names = names;
+        f.settle_extension_names(None, lacks_rim_anchors);
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = one_piece;

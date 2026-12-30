@@ -3416,9 +3416,9 @@ impl Session {
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
         let model = model(&doc)?;
-        // Settling fold sides, or naming a feature's sheet, evaluates: not for a picture of the
-        // saved model.
-        if doc.with_fold_sides(&model).is_some() || doc.with_sheet_bodies(&model).is_some_and(|(_, names)| names) {
+        // Settling fold sides and extension edges, or naming a feature's sheet, evaluates: not for
+        // a picture of the saved model.
+        if doc.with_settled_sheet_picks(&model).is_some() || doc.with_sheet_bodies(&model).is_some_and(|(_, names)| names) {
             return None;
         }
         let mut session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
@@ -3460,7 +3460,8 @@ impl Session {
     /// evaluated on it: each feature that took its sheet by the sheets' order names the body it
     /// took where its pick would not find it ([`Document::with_sheet_bodies`]), and each fold that
     /// keeps no side of its line that stays is given the side it folds now, which stays from then
-    /// on, wherever the fold's line moves. As they are where there is neither.
+    /// on, wherever the fold's line moves. A numbered pick of an extension gets the lasting name of
+    /// the edge it is now ([`Document::with_settled_sheet_picks`]). As they are where there is none.
     fn with_sheet_choices(mut doc: Arc<Document>, mut model: Model) -> (Arc<Document>, Model) {
         if let Some((settled, names)) = doc.with_sheet_bodies(&model) {
             doc = Arc::new(settled);
@@ -3468,7 +3469,7 @@ impl Session {
                 model.evaluate_shared(&doc);
             }
         }
-        if let Some(settled) = doc.with_fold_sides(&model) {
+        if let Some(settled) = doc.with_settled_sheet_picks(&model) {
             doc = Arc::new(settled);
             model.evaluate_shared(&doc);
         }
@@ -3476,9 +3477,9 @@ impl Session {
     }
 
     /// A session on `doc` evaluated as `model`, with what it hides. A design opened from before
-    /// folds kept which side stays, or before a feature found its sheet by its pick, has those
-    /// settled first ([`Self::with_sheet_choices`]), and one from before patterns kept their copies'
-    /// places stores them, before a count changes ([`Self::keep_copy_places`]).
+    /// folds kept which side stays and extensions their edge, or before a feature found its sheet
+    /// by its pick, has those settled first ([`Self::with_sheet_choices`]), and one from before
+    /// patterns kept their copies' places stores them, before a count changes ([`Self::keep_copy_places`]).
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
         let (mut doc, mut model) = Self::with_sheet_choices(doc, model);
         let places = pattern_names::places_to_keep(&doc, &model);
