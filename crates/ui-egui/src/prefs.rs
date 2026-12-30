@@ -179,6 +179,7 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+pub(crate) mod axis_orbit;
 #[cfg(test)]
 #[path = "prefs_button_job_lists_tests.rs"]
 mod button_job_lists_tests;
@@ -3260,6 +3261,7 @@ impl solidcraft_ui_kit::prefs_navigation_page::PrefsHost for SolveApp {
     }
     fn orbit_key_rows(&mut self, ui: &mut egui::Ui) {
         level_key::row(self, ui, &Tokens::get());
+        axis_orbit::row(self, ui);
     }
     fn platform_delivers(&self, option: solidcraft_ui_kit::prefs_navigation_page::PlatformOption) -> bool {
         use solidcraft_ui_kit::prefs_navigation_page::PlatformOption;
@@ -8765,6 +8767,7 @@ mod tests {
         let fields = [
             ("default_units", json!("ft"), PAGE_DESIGN),
             ("default_projection", json!("first"), PAGE_DESIGN),
+            ("warn_other_projection", json!(true), PAGE_DESIGN),
             ("length_decimals", json!(5), PAGE_DESIGN),
             ("angle_decimals", json!(4), PAGE_DESIGN),
             ("parameter_list_rows", json!(75), PAGE_DESIGN),
@@ -15606,7 +15609,7 @@ mod tests {
         for (close, reopen) in [(Some("cancel"), false), (Some("ok"), false), (Some("cancel"), true), (None, false)] {
             h.call("ui.prefs", json!({"open": "Design"}));
             h.frames(3);
-            h.step(&json!({"widget": "Choose File…"})).unwrap();
+            h.step(&json!({"widget": "Choose File…", "near": "Template for new part drawings"})).unwrap();
             h.frames(2);
             assert!(h.app.file_picker_busy(), "the picker waits");
             if let Some(button) = close {
@@ -16865,7 +16868,7 @@ mod graphics_preset_tests {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.prefs", json!({"theme":theme,"language":"en"}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
-            for (index, (_, label)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            for (index, (label, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
                 click_graphics(&mut h, "Visual style", "prefs:visual_style");
                 h.step(&json!({"click":{"handle":format!("dialog:Visual style:{label}")}})).unwrap();
                 h.frames(3);

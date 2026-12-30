@@ -411,6 +411,31 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
 }
 
+/// #43833: a slot with one of its corners on the sketch origin, and the same slot beside it.
+#[test]
+fn auto_constrain_makes_a_corner_on_the_origin_tangent() {
+    for x in [0.0, 5.0] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "width", "expression": "16 mm"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x + 24.0, -8], "start": [x + 24.0, -16], "end": [x + 24.0, 0], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[x + 24.0, 0], [x, 0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [x, -8], "start": [x, 0], "end": [x, -16], "clockwise": false}));
+        run(&mut s, "sketch.line", json!({"points": [[x, -16], [x + 24.0, -16]]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "diameter", "value": "width"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": 24}));
+        let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+        assert_eq!(r["dof"], 0, "{r}");
+        let tangents = sketch(&s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Tangent { .. })).count();
+        assert_eq!(tangents, 4, "at x = {x}");
+        run(&mut s, "parameters.change", json!({"name": "width", "expression": "20 mm"}));
+        let sk = sketch(&s);
+        for arc in ["a1", "a2"] {
+            let radius = sk.radius(sk.curve_index(arc).unwrap()).unwrap();
+            assert!((radius - 10.0).abs() < 1e-6, "{arc} at x = {x}: {radius}");
+        }
+    }
+}
+
 /// #40053: judged in groups, the lengths and radii kept are the ones that trying each by itself
 /// keeps, and the dimensions come in the order of the curves and then of the points.
 #[test]
@@ -6046,4 +6071,31 @@ fn tangent_on_line_ending_on_two_equal_circles_succeeds_for_vertical_horizontal_
     let dim = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": 5}));
     assert_eq!(dim["sketch"]["solved"], true, "{dim}");
     assert_eq!(dim["sketch"]["dof"], 0, "{dim}");
+}
+
+/// #7705: a construction or origin plane among a constraint's operands stands for the line where
+/// it cuts the sketch. A plane parallel to the sketch has no such line and is refused, with
+/// nothing changed.
+#[test]
+fn a_plane_is_a_constraint_operand_for_the_line_where_it_cuts_the_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 10, "name": "Side"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Above"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 4], [30, 9]], "infer": false, "ids": ["l"]}));
+    let at = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        sk.point(sk.resolve_point(id).unwrap()).unwrap()
+    };
+    let before = s.doc.to_json();
+    let refused = s.execute("sketch.constraint.coincident", &json!({"a": "l.start", "b": {"plane": "Above"}})).unwrap_err().to_string();
+    assert!(refused.contains("Above") || refused.contains("parallel"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refusal changes nothing");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l.start", "b": {"plane": "Side"}}));
+    assert!((at(&s, "l.start").x - 10.0).abs() < 1e-9);
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "l", "b": {"plane": "XZ"}}));
+    assert!((at(&s, "l.start").y - at(&s, "l.end").y).abs() < 1e-9);
+    // Either pick may be the plane, and moving it takes the held point along.
+    run(&mut s, "timeline.edit", json!({"feature": "Side", "set": {"plane.distance": "12"}}));
+    assert!((at(&s, "l.start").x - 12.0).abs() < 1e-9);
 }
