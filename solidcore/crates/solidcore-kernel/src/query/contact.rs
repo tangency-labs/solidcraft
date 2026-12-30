@@ -1301,16 +1301,8 @@ const LAST_TURNS: usize = 16;
 /// The most rounds [`come_to_rest`] moves a witness.
 const ROUNDS_TO_REST: usize = 64;
 
-/// Move the nearest points on, each to the other face's nearest, until they come no nearer or the
-/// work runs out: what the search has proved of the gap stands without it.
+/// Move the nearest points on, each to the other face's nearest, until they come no nearer.
 fn come_to_rest(k: &Kernel, a: &mut Side<'_>, b: &mut Side<'_>, best: &mut Best) -> Result<()> {
-    match move_to_rest(k, a, b, best) {
-        Err(SolidError::OutOfFuel { .. }) => Ok(()),
-        moved => moved,
-    }
-}
-
-fn move_to_rest(k: &Kernel, a: &mut Side<'_>, b: &mut Side<'_>, best: &mut Best) -> Result<()> {
     let (Some((ia, ib)), Some([mut p, _])) = (best.faces, best.witness) else {
         return Ok(());
     };
@@ -5159,40 +5151,6 @@ mod tests {
             let gap = extents_apart((0.0, 0.0), (u, u), [u, 0.0, 0.0]);
             assert!(gap <= 1.0, "{u}: {gap}");
         }
-    }
-
-    #[test]
-    fn a_gap_proved_before_the_work_runs_out_is_kept() {
-        let mut k = Kernel::default();
-        let mut block = bored_block(&mut k, 6.0);
-        let mut ball = crate::primitive::api_primitives::create_sphere(
-            &mut k,
-            Point3::new(1.0, 2.0, 16.0),
-            3.0,
-        )
-        .unwrap();
-        let (pa, pb) = (
-            Prepared::new(&k, &block, Point3::ZERO).unwrap(),
-            Prepared::new(&k, &ball, Point3::ZERO).unwrap(),
-        );
-        let mut a = Side::still(&k, &mut block, &pa).unwrap();
-        let mut b = Side::still(&k, &mut ball, &pb).unwrap();
-        let mut best = Best {
-            upper: 9.0,
-            witness: Some([Point3::new(7.0, 2.0, 10.0), Point3::new(1.0, 2.0, 13.0)]),
-            faces: Some((0, 0)),
-            parted: false,
-        };
-        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
-        come_to_rest(&k, &mut a, &mut b, &mut best).unwrap();
-        assert!(best.upper <= 9.0 && best.witness.is_some());
-        // A caller that stops the work is still told so.
-        k.set_cancel_token(crate::kernel::CancelToken::after_polls(0));
-        let stopped = come_to_rest(&k, &mut a, &mut b, &mut best).unwrap_err();
-        assert!(
-            stopped.is_cancelled() && !stopped.is_out_of_fuel(),
-            "{stopped}"
-        );
     }
 
     #[test]
