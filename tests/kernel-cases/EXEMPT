@@ -479,7 +479,9 @@ material.inspect                  materials and their properties
 material.list                     materials and their properties
 material.properties.directional   materials and their properties
 material.properties.validate      materials and their properties
+mesh.fill_holes                   closes flat holes of a mesh in a copy, no solid model; tested in crates/engine/src/tests/mesh_convert.rs and solidcore's cad-geom mesh_holes
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
+mesh.remove_region                takes what lies in a box out of a mesh in a copy, no solid model; tested in crates/engine/src/tests/mesh_convert.rs and solidcore's cad-geom mesh_region
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs
 model.control_net                 exact read query: crates/engine/tests/unit/cmd/control_net_tests.rs and solidcore-ops surface_cvs tests

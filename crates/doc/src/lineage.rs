@@ -1167,6 +1167,60 @@ impl MeshInputs {
         Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
     }
 
+    /// The inputs of `filled`, a copy of `source` with holes closed as `wanted` says, placed by
+    /// `offset`.
+    pub(crate) fn of_fill(
+        source: &crate::ModelBody,
+        wanted: &crate::mesh_fill::Wanted<'_>,
+        offset: Option<&crate::Mat>,
+        filled: &Body,
+    ) -> Option<MeshInputs> {
+        use sha2::{Digest, Sha256};
+        let (_, source) = MeshInputs::of_body(source)?;
+        let mut hash = Sha256::new();
+        hash.update(b"solidcraft-mesh-fill-inputs-v1");
+        hash.update(source.as_bytes());
+        hash.update(wanted.tolerance.to_bits().to_le_bytes());
+        match wanted.holes {
+            None => hash.update((wanted.max_edges as u64).to_le_bytes()),
+            Some(points) => {
+                for value in points.iter().flatten() {
+                    hash.update(value.to_bits().to_le_bytes());
+                }
+            }
+        }
+        for value in offset.into_iter().flatten().flatten() {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        let (positions, triangles) = filled.triangle_mesh()?;
+        Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
+    }
+
+    /// The inputs of `cleaned`, a copy of `source` without the region with these `sides`, its
+    /// openings closed within `tolerance` of flat, placed by `offset`.
+    pub(crate) fn of_region(
+        source: &crate::ModelBody,
+        sides: &[cad_geom::mesh_region::Side],
+        tolerance: f64,
+        offset: Option<&crate::Mat>,
+        cleaned: &Body,
+    ) -> Option<MeshInputs> {
+        use sha2::{Digest, Sha256};
+        let (_, source) = MeshInputs::of_body(source)?;
+        let mut hash = Sha256::new();
+        hash.update(b"solidcraft-mesh-region-inputs-v1");
+        hash.update(source.as_bytes());
+        hash.update(tolerance.to_bits().to_le_bytes());
+        for value in sides.iter().flat_map(|(on, out)| [on.x, on.y, on.z, out.x, out.y, out.z]) {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        for value in offset.into_iter().flatten().flatten() {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        let (positions, triangles) = cleaned.triangle_mesh()?;
+        Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
+    }
+
     /// Whether the kernel worked out the mesh of `body`, and the digest of what it came from: the
     /// mesh itself where nothing did.
     fn of_body(body: &crate::ModelBody) -> Option<(bool, String)> {

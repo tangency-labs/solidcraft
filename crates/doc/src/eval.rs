@@ -10118,7 +10118,11 @@ impl Feature {
             // scan can take minutes, and any change before it, even deleting an unused
             // construction point, converted it again (#29661).
             FeatureKind::MeshConvert { body, .. } => bodies(named(std::slice::from_ref(&body.0))?),
-            FeatureKind::MeshReduce { body, .. } => {
+            FeatureKind::MeshRemoveRegion { body, inside, .. } => {
+                let read = named(&[body.0.clone(), inside.0.clone()])?;
+                bodies(with_overlapping_bodies(st, read, |mesh| more::exact_box(&mesh.body).map(mesh_naming_box))?)
+            }
+            FeatureKind::MeshReduce { body, .. } | FeatureKind::MeshFillHoles { body, .. } => {
                 bodies(with_overlapping_bodies(st, named(std::slice::from_ref(&body.0))?, |mesh| more::exact_box(&mesh.body).map(mesh_naming_box))?)
             }
             FeatureKind::Thread { face, additional_faces, target_bodies, up_to, .. } => {
@@ -10760,6 +10764,8 @@ fn local_geometric_naming(f: &Feature) -> bool {
             | FeatureKind::Combine { .. }
             | FeatureKind::MeshImport { .. }
             | FeatureKind::MeshReduce { .. }
+            | FeatureKind::MeshFillHoles { .. }
+            | FeatureKind::MeshRemoveRegion { .. }
     )
 }
 
@@ -12220,6 +12226,27 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.placed_body(st, body);
             if let Some(st) = st {
                 let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
+                serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+            } else {
+                reads.all = true;
+            }
+        }
+        FeatureKind::MeshFillHoles { body, .. } => {
+            reads.placed_body(st, body);
+            if let Some(st) = st {
+                let name = copy_body_name(st, f, 0, &crate::mesh_fill::copy_name(body));
+                serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+            } else {
+                reads.all = true;
+            }
+        }
+        // The region is read where it stands beside the mesh, which may be in another component.
+        FeatureKind::MeshRemoveRegion { body, inside, .. } => {
+            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, body);
+            reads.placed_body(st, inside);
+            if let Some(st) = st {
+                let name = copy_body_name(st, f, 0, &crate::mesh_region::copy_name(body));
                 serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
             } else {
                 reads.all = true;
@@ -17782,7 +17809,7 @@ fn joined_name_places(st: &ModelState, f: &Feature, sources: usize, made: usize)
     layout.made_slots.clone()
 }
 
-fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> String {
+pub(crate) fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> String {
     let base = f.body_names.get(k).filter(|name| !name.trim().is_empty()).map(String::as_str).unwrap_or(source);
     unique_body_name(state, base)
 }
@@ -46013,6 +46040,21 @@ fn eval_feature_kind(
             reduced.mesh_inputs = inputs.map(Arc::new);
             st.bodies.push(reduced);
             Ok(())
+        }
+        FeatureKind::MeshFillHoles { body, holes, tolerance, max_edges } => {
+            let tolerance = val(vals, tolerance, Kind::Length)?;
+            crate::mesh_fill::evaluate(
+                doc,
+                f,
+                st,
+                warning,
+                body,
+                &crate::mesh_fill::Wanted { holes: holes.as_deref(), tolerance, max_edges: *max_edges },
+            )
+        }
+        FeatureKind::MeshRemoveRegion { body, inside, tolerance } => {
+            let tolerance = val(vals, tolerance, Kind::Length)?;
+            crate::mesh_region::evaluate(doc, f, st, body, inside, tolerance)
         }
         FeatureKind::Repair { body, gap, patch_holes } => {
             let gap = val(vals, gap, Kind::Length)?;

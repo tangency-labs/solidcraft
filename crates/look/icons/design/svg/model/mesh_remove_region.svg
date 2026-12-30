@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Remove Region</title>
+  <path d="M8.62 36.5L32 50L32 59L8.62 45.5Z" fill="#b8c3cf"/>
+  <path d="M55.38 36.5L32 50L32 59L55.38 45.5Z" fill="#8e9faf"/>
+  <path d="M32 23L55.38 36.5L32 50L8.62 36.5Z" fill="#e2e8ef"/>
+  <path d="M32 23L55.38 36.5L55.38 45.5L32 59L8.62 45.5L8.62 36.5Z M8.62 36.5L32 50L55.38 36.5 M32 50L32 59" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 28.7L45.51 36.5L32 44.3L18.49 36.5Z" fill="#328bd3" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M18.49 30L18.49 14.5L32 6.7L45.51 14.5L45.51 30 M18.49 14.5L32 22.3L45.51 14.5" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3.4 4.6"/>
+</svg>

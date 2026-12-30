@@ -764,6 +764,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if matches!(d.kind, Kind::Align { .. }) && crate::dialogs_align::frames::enabled(&d) {
         crate::dialogs_align::frames::overlay(app, painter, proj, &d);
     }
+    if matches!(d.kind, Kind::MeshFillHoles(_)) {
+        crate::dialogs_mesh_fill::overlay(painter, proj, &d);
+    }
+    if matches!(d.kind, Kind::MeshRemoveRegion(_)) {
+        crate::dialogs_mesh_region::overlay(painter, proj, &d);
+    }
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::overlay(app, painter, proj, &d);
         app.dialog = Some(d);

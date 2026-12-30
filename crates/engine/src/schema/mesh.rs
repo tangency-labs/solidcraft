@@ -1,5 +1,6 @@
 //! Contracts for the commands in `cmd/mesh.rs`. Convert Mesh replies with the plain feature
-//! reply, [`super::features::FeatureResult`]; Section Stack with [`MeshSectionStackResult`].
+//! reply, [`super::features::FeatureResult`]; Section Stack with [`MeshSectionStackResult`]; Fill Holes with
+//! [`MeshFillHolesResult`].
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -184,4 +185,126 @@ pub struct MeshReduceResult {
     pub original_triangles: usize,
     pub target_triangles: usize,
     pub achieved_triangles: usize,
+}
+
+/// Close the flat holes of a mesh in a copy beside it, over the corners the mesh has.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshFillHolesParams {
+    /// Mesh body name; omitted or blank uses the selected body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The holes to close. Each must be closed, or the command is refused. Default: every flat hole
+    /// of at most `max_edges` edges.
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub holes: Option<Vec<MeshHoleParam>>,
+    /// How far a hole's rim may be from flat. Default: 0.1 mm.
+    #[serde(default)]
+    pub tolerance: Option<LengthExpr>,
+    /// Holes with more edges stay open, such as the outer border of a scan. Not for `holes`.
+    /// Default: 300.
+    #[serde(default)]
+    #[schemars(range(min = 3))]
+    pub max_edges: Option<usize>,
+    /// Timeline feature name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Existing participating bodies.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+}
+
+/// A hole of a mesh to close.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshHoleParam {
+    /// A point in mm near the hole's middle, no farther from it than half the hole's size; the
+    /// nearest hole is taken.
+    pub at: [f64; 3],
+}
+
+/// A hole Fill Holes closed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshHoleFilled {
+    /// The middle of the box round its rim, in mm.
+    pub at: [f64; 3],
+    /// The edges of its rim.
+    pub edges: usize,
+    /// The triangles added.
+    pub triangles: usize,
+    /// Their area, which was not measured but made up.
+    pub area_mm2: f64,
+    /// How far the rim is from flat.
+    pub rim_off_plane_mm: f64,
+}
+
+/// A hole that stays open.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshHoleLeft {
+    /// The middle of the box round its rim, in mm.
+    pub at: [f64; 3],
+    /// The edges of its rim.
+    pub edges: usize,
+    /// Why it stays open.
+    pub reason: String,
+}
+
+/// What `mesh.fill_holes` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshFillHolesResult {
+    #[serde(flatten)]
+    pub feature: super::features::FeatureResult,
+    /// The new mesh body.
+    pub body: String,
+    /// The holes closed, the first 200 of them.
+    pub filled: Vec<MeshHoleFilled>,
+    /// How many holes were closed.
+    pub filled_count: usize,
+    /// The holes that stay open, the first 200 of them.
+    pub left_open: Vec<MeshHoleLeft>,
+    /// How many holes stay open.
+    pub left_open_count: usize,
+    /// The new mesh is closed.
+    pub closed: bool,
+}
+
+/// Take what lies in a box out of a mesh, in a copy beside it, and close the opening flat.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshRemoveRegionParams {
+    /// Mesh body name; omitted or blank uses the selected body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// A box, or another convex solid with flat faces, round what to take out. Triangles that cross
+    /// its walls go whole.
+    pub inside: String,
+    /// How far the rim of an opening may be from flat. Default: 0.1 mm.
+    #[serde(default)]
+    pub tolerance: Option<LengthExpr>,
+    /// Timeline feature name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Existing participating bodies.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+}
+
+/// What `mesh.remove_region` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshRemoveRegionResult {
+    #[serde(flatten)]
+    pub feature: super::features::FeatureResult,
+    /// The new mesh body.
+    pub body: String,
+    /// How many triangles were taken out.
+    pub triangles_removed: usize,
+    /// The openings closed, the first 200 of them.
+    pub filled: Vec<MeshHoleFilled>,
+    /// How many openings were closed.
+    pub filled_count: usize,
+    /// The area of the added triangles, which was not measured but made up.
+    pub estimated_area_mm2: f64,
+    /// The new mesh is closed.
+    pub closed: bool,
 }

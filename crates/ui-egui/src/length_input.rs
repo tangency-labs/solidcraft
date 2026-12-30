@@ -295,6 +295,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         }
         D::TransformFace { translate, origin, .. } => translate.iter_mut().chain(origin).collect(),
         D::MeshConvert { tolerance, .. } => vec![tolerance],
+        D::MeshFillHoles(form) => vec![&mut form.tolerance],
+        D::MeshRemoveRegion(form) => vec![&mut form.tolerance],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
             // An offset or a clearance not typed (or emptied) stays so: the command leaves it out.

@@ -156,6 +156,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Midplane { .. } => Some("construct.plane.midplane"),
         Kind::MeshConvert { .. } => Some("mesh.convert"),
         Kind::MeshReduce { .. } => Some("mesh.reduce"),
+        Kind::MeshFillHoles(_) => Some("mesh.fill_holes"),
+        Kind::MeshRemoveRegion(_) => Some("mesh.remove_region"),
         Kind::MeshSectionStack { .. } => Some("mesh.section_stack"),
         Kind::Construct { command, .. } => Some(command),
         Kind::ConstructAuto { command, .. } => Some(command),
@@ -2339,6 +2341,14 @@ fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
+        return false;
+    }
+    if matches!(d.kind, Kind::MeshFillHoles(_)) {
+        crate::dialogs_mesh_fill::fields(host, app, d);
+        return false;
+    }
+    if matches!(d.kind, Kind::MeshRemoveRegion(_)) {
+        crate::dialogs_mesh_region::fields(host, app, d);
         return false;
     }
     let mut enter = false;

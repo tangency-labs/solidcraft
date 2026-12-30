@@ -517,6 +517,37 @@ exactly one of `percentage` or `triangle_count`, an optional `replace_source`, a
 `name` for the history feature. Without `replace_source` the reply's `created_bodies` names the reduced copy; with it the reduced
 mesh keeps the source's name.
 
+Use **Surface → Mesh → Fill Holes** (`mesh.fill_holes`) to close flat openings a scanner left, such
+as the end of a tube or the spot where the part stood on the table. Pick the mesh body: the window
+lists its holes, largest first, and outlines them in the canvas. Those that will be closed are
+marked in the list and filled in the canvas. Click a hole in the list to close it or leave it open. Each closed hole is spanned by
+flat triangles between the corners of its rim, in a copy named after the scan (`Scan Filled`); the
+scan itself and its triangles stay as they are. A hole stays open, with the reason beside it, when
+its rim lies farther from a plane than **Flatness tolerance** (0.1 mm unless you change it), when it
+has more edges than **Most edges** (300, so that the long outer border of an open scan stays), or when its
+rim branches or crosses itself. The filled area was never measured: over an opening in a curved wall
+the fill is flat, not curved, so keep the tolerance small there. **Convert Mesh** takes the copy once
+every hole is closed; its own **Repair mesh first** tries to close all of them at once, flat or not,
+without showing them, and the conversion is refused when some stay open, as for a lone flat sheet.
+Scripts call `mesh.fill_holes` with `body` and, if they like, `holes` (a list of
+`{"at": [x, y, z]}`, a point near the middle of each hole to close), `tolerance` and `max_edges`.
+Without `holes` it closes every flat hole of at most `max_edges` edges (300 unless given) that
+nothing else keeps open. The reply lists the closed holes with their area and how far the rim was from
+flat, and those left open with the reason: at most 200 of each, while `filled_count` and
+`left_open_count` count them all.
+
+Use **Surface → Mesh → Remove Region** (`mesh.remove_region`) to take lettering, a boss or a clamp
+mark out of a scan where the surface round it is flat. Make a box round the feature first: every
+triangle that reaches into it goes, those that cross its walls too, so what stays is exactly as it
+was scanned. A box may stand on the flat surface itself; triangles that only touch it stay. Pick the
+mesh body, then the box. The window shows what goes and the flat fill that will close the opening,
+and OK makes a copy, `Scan Cleaned`; the scan and the box stay. What a letter such as O encloses
+stays too, and the fill goes round it. The step is refused, with the
+distance, when the rim of the opening lies farther from a plane than **Flatness tolerance**, such as
+on a round bar. Any convex solid with flat faces can take the place of the box, and the copy follows
+when the box is changed. Scripts call `mesh.remove_region` with `body`, `inside` and, if they like,
+`tolerance`; the reply gives the triangles removed and the made-up area.
+
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
 Mesh panel customizations are kept but hidden while the legacy toolbar is enabled.

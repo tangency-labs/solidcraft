@@ -1,0 +1,93 @@
+{
+  "en": {
+    "Region": "Region",
+    "cmd.mesh_remove_region": "Remove Region",
+    "feature_name.RemoveRegion": "RemoveRegion",
+    "help.mesh.remove_region": "Takes a feature such as lettering or a boss out of a mesh, such as a scan, in a copy. A box round the feature says what goes. The opening is closed flat. The original stays unchanged.",
+    "mesh_region.done": "Region removed: {count} triangles.",
+    "mesh_region.err_body": "Pick the mesh body to take something out of.",
+    "mesh_region.err_inside": "Pick a box round what to take out.",
+    "mesh_region.how": "Pick the mesh body, then a box round what to take out.",
+    "mesh_region.searching": "Working out what goes…",
+    "mesh_region.summary": "Triangles removed: {count}. Openings closed flat: {openings}.",
+    "mesh_region.title": "REMOVE REGION"
+  },
+  "ar": {
+    "Region": "المنطقة",
+    "cmd.mesh_remove_region": "إزالة منطقة",
+    "feature_name.RemoveRegion": "إزالة_منطقة",
+    "help.mesh.remove_region": "يزيل معلمًا مثل كتابة أو نتوء من نسخة من شبكة، مثل مسح ضوئي. يحدد صندوق حول المعلم ما سيُزال. تُغلق الفتحة بشكل مستوٍ. يبقى الأصل دون تغيير.",
+    "mesh_region.done": "أُزيلت المنطقة: {count} من المثلثات.",
+    "mesh_region.err_body": "اختر جسم الشبكة المراد الإزالة منه.",
+    "mesh_region.err_inside": "اختر صندوقًا حول ما تريد إزالته.",
+    "mesh_region.how": "اختر جسم الشبكة، ثم صندوقًا حول ما تريد إزالته.",
+    "mesh_region.searching": "جارٍ تحديد ما سيُزال…",
+    "mesh_region.summary": "المثلثات المزالة: {count}. الفتحات المغلقة بشكل مستوٍ: {openings}.",
+    "mesh_region.title": "إزالة منطقة"
+  },
+  "de": {
+    "Region": "Bereich",
+    "cmd.mesh_remove_region": "Bereich entfernen",
+    "feature_name.RemoveRegion": "BereichEntfernen",
+    "help.mesh.remove_region": "Entfernt ein Merkmal wie eine Beschriftung oder einen Zapfen aus einem Netz, etwa einem Scan, in einer Kopie. Ein Quader um das Merkmal legt fest, was entfernt wird. Die Öffnung wird eben geschlossen. Das Original bleibt unverändert.",
+    "mesh_region.done": "Bereich entfernt: {count} Dreiecke.",
+    "mesh_region.err_body": "Den Netzkörper wählen, aus dem etwas entfernt werden soll.",
+    "mesh_region.err_inside": "Einen Quader um das wählen, was entfernt werden soll.",
+    "mesh_region.how": "Den Netzkörper wählen, dann einen Quader um das, was entfernt werden soll.",
+    "mesh_region.searching": "Es wird ermittelt, was entfernt wird…",
+    "mesh_region.summary": "Entfernte Dreiecke: {count}. Eben geschlossene Öffnungen: {openings}.",
+    "mesh_region.title": "BEREICH ENTFERNEN"
+  },
+  "he": {
+    "Region": "אזור",
+    "cmd.mesh_remove_region": "הסרת אזור",
+    "feature_name.RemoveRegion": "הסרת_אזור",
+    "help.mesh.remove_region": "מסיר מאפיין כגון כיתוב או בליטה מרשת, כגון סריקה, בעותק שלה. תיבה סביב המאפיין קובעת מה יוסר. הפתח נסגר במשטח ישר. המקור אינו משתנה.",
+    "mesh_region.done": "האזור הוסר: {count} משולשים.",
+    "mesh_region.err_body": "בחרו את גוף הרשת שממנו יש להסיר.",
+    "mesh_region.err_inside": "בחרו תיבה סביב מה שיש להסיר.",
+    "mesh_region.how": "בחרו את גוף הרשת, ולאחר מכן תיבה סביב מה שיש להסיר.",
+    "mesh_region.searching": "מחשב מה יוסר…",
+    "mesh_region.summary": "משולשים שיוסרו: {count}. פתחים שייסגרו במשטח ישר: {openings}.",
+    "mesh_region.title": "הסרת אזור"
+  },
+  "ja": {
+    "Region": "領域",
+    "cmd.mesh_remove_region": "領域を除去",
+    "feature_name.RemoveRegion": "領域を除去",
+    "help.mesh.remove_region": "文字やボスなどの形状を、スキャンなどのメッシュのコピーから取り除きます。形状を囲む直方体で範囲を指定します。開いた部分は平らにふさがれます。元のメッシュは変わりません。",
+    "mesh_region.done": "領域を取り除きました: 三角形 {count} 個。",
+    "mesh_region.err_body": "取り除く元のメッシュボディを選んでください。",
+    "mesh_region.err_inside": "取り除く部分を囲む直方体を選んでください。",
+    "mesh_region.how": "メッシュボディを選び、次に取り除く部分を囲む直方体を選んでください。",
+    "mesh_region.searching": "取り除く部分を調べています…",
+    "mesh_region.summary": "取り除く三角形: {count}。平らにふさぐ開口: {openings}。",
+    "mesh_region.title": "領域を除去"
+  },
+  "vi": {
+    "Region": "Vùng",
+    "cmd.mesh_remove_region": "Xóa vùng",
+    "feature_name.RemoveRegion": "XóaVùng",
+    "help.mesh.remove_region": "Loại bỏ một chi tiết như chữ nổi hoặc vấu khỏi lưới, chẳng hạn bản quét, trong một bản sao. Một khối hộp quanh chi tiết cho biết phần bị xóa. Chỗ hở được đóng phẳng. Bản gốc không thay đổi.",
+    "mesh_region.done": "Đã xóa vùng: {count} tam giác.",
+    "mesh_region.err_body": "Chọn thân lưới cần xóa bớt.",
+    "mesh_region.err_inside": "Chọn khối hộp quanh phần cần xóa.",
+    "mesh_region.how": "Chọn thân lưới, sau đó chọn khối hộp quanh phần cần xóa.",
+    "mesh_region.searching": "Đang xác định phần bị xóa…",
+    "mesh_region.summary": "Số tam giác bị xóa: {count}. Số chỗ hở được đóng phẳng: {openings}.",
+    "mesh_region.title": "XÓA VÙNG"
+  },
+  "zh": {
+    "Region": "区域",
+    "cmd.mesh_remove_region": "移除区域",
+    "feature_name.RemoveRegion": "移除区域",
+    "help.mesh.remove_region": "在副本中从网格（例如扫描）移除文字或凸台等特征。用一个长方体围住特征来指定要移除的部分。开口以平面封闭。原网格保持不变。",
+    "mesh_region.done": "已移除区域：{count} 个三角形。",
+    "mesh_region.err_body": "请选择要从中移除部分的网格实体。",
+    "mesh_region.err_inside": "请选择围住要移除部分的长方体。",
+    "mesh_region.how": "先选择网格实体，再选择围住要移除部分的长方体。",
+    "mesh_region.searching": "正在确定要移除的部分…",
+    "mesh_region.summary": "移除的三角形：{count}。以平面封闭的开口：{openings}。",
+    "mesh_region.title": "移除区域"
+  }
+}

@@ -391,6 +391,8 @@ mod measure_moments;
 pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
+pub(crate) mod mesh_fill;
+pub(crate) mod mesh_region;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
 mod metadata;

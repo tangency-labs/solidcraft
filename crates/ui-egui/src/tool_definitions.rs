@@ -231,6 +231,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::BoundaryFill { .. }
         | Kind::Align { .. }
         | Kind::ScanAlign { .. }
+        | Kind::MeshFillHoles(_)
+        | Kind::MeshRemoveRegion(_)
         | Kind::PathPattern { .. }
         | Kind::PartingDraft { .. }
         | Kind::Material { .. }
