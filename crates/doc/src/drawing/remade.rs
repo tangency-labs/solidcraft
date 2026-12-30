@@ -113,8 +113,9 @@ pub fn names_used(drawing: &Drawing, body: &str, feature: u64, placements: &[u64
     out
 }
 
-/// The most changes a design's [`RemadeLog`] keeps.
-const MAX_REMADE_LOG: usize = 100;
+/// The most changes a design's [`RemadeLog`] keeps: as many as the body renames' log, more than
+/// the model's undo history holds, so a step Undo can still reach is never cut off.
+const MAX_REMADE_LOG: usize = 400;
 
 static NEXT_REMADE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -209,5 +210,19 @@ mod tests {
         assert_eq!(tos, vec![(20, true), (30, false)]);
         assert!(base.steps_to(&base.clone()).is_empty());
         assert_eq!(base.steps_to(&a).len(), 1);
+    }
+
+    /// The log keeps a change as long as Undo can go back past it: a drawing from before as many
+    /// Break Links as the model's undo history holds still follows them.
+    #[test]
+    fn the_log_reaches_as_far_back_as_undo() {
+        let mut base = RemadeLog::default();
+        base.note(vec![remade()]);
+        let mut later = base.clone();
+        for to in 0..200 {
+            later.note(vec![RemadeBody { from: 9 + to, to: 10 + to, ..remade() }]);
+        }
+        assert_eq!(base.steps_to(&later).len(), 200);
+        assert_eq!(later.steps_to(&base).len(), 200);
     }
 }

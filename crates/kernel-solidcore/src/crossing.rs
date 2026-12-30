@@ -16,7 +16,8 @@ pub(crate) struct Crossed {
     /// The body as that kernel holds it, with its id of each face and edge of the original, in the
     /// original's order.
     pub(crate) imported: Imported,
-    /// What did not cross whole, by the original's face and edge indices.
+    /// What did not cross whole, by the original's face and edge indices, or by the body read's id
+    /// where no original is named for it.
     pub(crate) not_kept: Vec<NotKept>,
 }
 
@@ -29,7 +30,7 @@ pub(crate) struct Crossed {
 pub(crate) fn crossed(body: &Body, kernel: &dyn HeldKernel) -> Result<Option<Crossed>> {
     let given = match &body.record {
         RecordCell::Held(cell) => match cell.body.to_neutral() {
-            Some(given) => by_index(given.map_err(failed)?, cell.numbering())?,
+            Some(given) => by_index(given.map_err(failed)?, cell.numbering_or_why()?)?,
             None => return Ok(None),
         },
         RecordCell::Ready(_) | RecordCell::Moved(_) => crate::neutral::to_neutral(body)?,
@@ -47,7 +48,7 @@ pub(crate) fn crossed(body: &Body, kernel: &dyn HeldKernel) -> Result<Option<Cro
 /// The writing or the reading failed, or the record is not the body its kernel's topology gives.
 pub(crate) fn record_of(cell: &HeldCell) -> Result<Option<(Brep, Vec<NotKept>)>> {
     let Some(given) = cell.body.to_neutral() else { return Ok(None) };
-    let given = by_index(given.map_err(failed)?, cell.numbering())?;
+    let given = by_index(given.map_err(failed)?, cell.numbering_or_why()?)?;
     let own = cell.topology().ok_or_else(|| KernelError::Invalid("a body written in the neutral model has no topology".into()))?;
     let read = crate::neutral::from_neutral(&given)?;
     let of = |what: &str, pairs: &[(u64, u64)], count: usize| -> Result<Vec<u32>> {
@@ -80,6 +81,7 @@ fn by_index(mut given: NeutralBody, numbering: Option<&crate::topology::Numberin
     given.not_kept.iter_mut().try_for_each(|lost| match &mut lost.item {
         Item::Face(id) => face(id),
         Item::Edge(id) => edge(id),
+        Item::MadeFace(_) | Item::MadeEdge(_) => Err(bad("names a face or an edge of a body read, and it was only written")),
     })?;
     Ok(given)
 }
@@ -111,7 +113,31 @@ fn one_each(what: &str, pairs: &[(u64, u64)], count: usize) -> Result<Vec<u64>> 
 
 #[cfg(test)]
 mod tests {
-    use super::one_each;
+    use solidcore_record::Vec3;
+    use solidcraft_kernel_api::{DefinitionKind, Item, NotKept, NotKeptReason};
+
+    use super::{by_index, one_each};
+
+    #[test]
+    fn a_body_that_was_only_written_names_no_face_or_edge_of_a_body_read() {
+        let body = crate::build::box_solid(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, Vec3 { x: 2.0, y: 2.0, z: 2.0 }).unwrap();
+        // Its kernel's ids are ten more than the body's own indices.
+        let ids = |count: usize| (0..count as u32).map(|i| (u64::from(i) + 10, i)).collect();
+        let numbering = crate::topology::Numbering { faces: ids(body.face_count()), edges: ids(body.edge_count()), ..Default::default() };
+        let written = |item| {
+            let mut given = crate::neutral::to_neutral(&body).unwrap();
+            given.faces.iter_mut().for_each(|(id, _)| *id += 10);
+            given.edges.iter_mut().for_each(|(id, _)| *id += 10);
+            given.not_kept.push(NotKept { item, kind: DefinitionKind::Offset, reason: NotKeptReason::NotCarried });
+            by_index(given, Some(&numbering))
+        };
+        assert_eq!(written(Item::Face(13)).unwrap().not_kept[0].item, Item::Face(3));
+        assert_eq!(written(Item::Edge(11)).unwrap().not_kept[0].item, Item::Edge(1));
+        for item in [Item::MadeFace(13), Item::MadeEdge(11)] {
+            let why = written(item).unwrap_err().to_string();
+            assert!(why.contains("of a body read"), "{why}");
+        }
+    }
 
     #[test]
     fn each_original_has_one_id_in_its_place() {

@@ -4,7 +4,7 @@
 //! (A7) writes it.
 //!
 //! `drawing.scene.hit` (#4816 E7b) says what is under a point of a sheet, by the one rule the sheet
-//! page's picking uses ([`crate::drawing_scene::hit`]).
+//! page's picking uses ([`crate::drawing_scene::hit_sheet`]): a section's cutting line first, then the boxes.
 //!
 //! `drawing.status` (#4894 WE2) says where the drawing open stands: each view as the provider last
 //! drew it, and each dimension as the model has it now and whether its sheet shows that yet, in one
@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STATUS, "Drawing Status
     .doc_only()
     .contract(&HIT_CONTRACT)
     .output(output_schema_for::<SheetHitResult>)
-    .params("sheet: id or name; point_mm: [x, y] on paper; band_mm?: how near a box's edge counts as on it (default 0) → {hit: {object, kind, on_edge} or null}: of the boxes round the objects drawing.scene lists (a view's is its boundary, so one that can't be drawn is there too) that hold the point within the band, the smallest, then the topmost, with its kind as that list gives it. The drawing border is never hit. Read-only; a view of another configuration evaluates a copy of the design; the design is unchanged."),
+    .params("sheet: id or name; point_mm: [x, y] on paper; band_mm?: how near a box's edge counts as on it (default 0) → {hit: {object, kind, on_edge} or null}: a section view's cutting line or arrows within the band of the point first, as that section view (kind view, on_edge true); else of the boxes round the objects drawing.scene lists (a view's is its boundary, so one that can't be drawn is there too) that hold the point within the band, the smallest, then the topmost, with its kind as that list gives it. The drawing border is never hit. Read-only; a view of another configuration evaluates a copy of the design; the design is unchanged."),
     CommandSpec::new(LINE, "Line Under a Point", crate::checked!("drawing.scene.line", line))
     .icon("inspect")
     .in_drawing()
@@ -119,7 +119,7 @@ fn hit(s: &mut Session, p: &Value) -> Result<Value> {
     let d = s.drawing(HIT)?.clone();
     let sheet = crate::drawing_scene::sheet_id(&d, &request.sheet, HIT)?;
     let built = crate::drawing_scene::as_shown(s, &d, sheet)?;
-    let found = crate::drawing_scene::hit(&built.objects, request.point_mm.0, request.band_mm);
+    let found = crate::drawing_scene::hit_sheet(&built.objects, &built.cuts, request.point_mm.0, request.band_mm);
     let hit = found.map(|h| HitResult { object: ids::encode(h.object), kind: h.kind, on_edge: h.on_edge });
     serde_json::to_value(SheetHitResult { hit, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }

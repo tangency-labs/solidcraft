@@ -872,6 +872,7 @@ fn concentric_between_blind_slot_arc_and_round_hole_succeeds_in_dialog() {
             face: Some(Vec3::new(100.0, 20.0, 5.0)),
             normal: Some(Vec3::X),
             edge: Some(Vec3::new(100.0, 20.0, 5.0)),
+            slot_faces: None,
         },
     ));
     let other_face = face(&app_mid, Vec3::new(10.0, 20.0, 10.0));
