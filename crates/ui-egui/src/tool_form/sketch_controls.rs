@@ -214,6 +214,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
         }
         Control::Search { id, label, current, filter, options, custom, pending, font_preview, chosen } => {
             let shown = |name| if font_preview.is_some() { crate::sketch_text::shown_family(name) } else { name };
+            // The option in use by its value: once shown in the app's language, two may read alike.
+            let in_use = options.iter().find(|(_, label, _)| *label == current).map_or(current, |(value, ..)| *value);
             let options: Vec<_> =
                 options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label: shown(label), handle }).collect();
             let current = shown(current);
@@ -223,7 +225,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Op
                         solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
                         solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
                     };
-                    let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                    let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin, in_use);
                     ui_kit::searchable_dropdown_with_painter(ui, id, current, filter, &options, custom, pending, &mut preview)
                 }
                 None => ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending),

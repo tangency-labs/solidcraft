@@ -266,7 +266,7 @@ fn font_row(ui: &mut egui::Ui, drawing: &Drawing, filter: &mut String, note: Opt
     }
     let loading = families.is_none().then(|| tr!("sketch_text.loading_fonts"));
     let chosen = ui_kit::row(ui, label, |ui| {
-        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Sketch);
+        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Sketch, drawing.font.trim());
         ui_kit::searchable_dropdown_with_painter(ui, "drawing_settings_font", current, filter, &options, None, loading, &mut preview)
     });
     if let Some(note) = note {

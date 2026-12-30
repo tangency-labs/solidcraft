@@ -489,6 +489,9 @@ fn shared_state(ctx: &Context) -> Arc<Mutex<FontPreviewState>> {
 /// Per-frame dropdown preview painter passed into `ui_kit::searchable_dropdown*`.
 pub(crate) struct FontDropdownPreview {
     builtin: BuiltinFont,
+    /// The family in use, as it is saved (empty: the built-in font): two families may be shown by
+    /// one name.
+    current: String,
     state: Arc<Mutex<FontPreviewState>>,
     config: Option<AtlasConfig>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -498,9 +501,10 @@ pub(crate) struct FontDropdownPreview {
 }
 
 impl FontDropdownPreview {
-    pub(crate) fn new(ctx: &Context, builtin: BuiltinFont) -> Self {
+    pub(crate) fn new(ctx: &Context, builtin: BuiltinFont, current: &str) -> Self {
         Self {
             builtin,
+            current: current.to_owned(),
             state: shared_state(ctx),
             config: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -607,6 +611,10 @@ impl FontDropdownPreview {
 }
 
 impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
+    fn is_current(&self, option: &crate::ui_kit::SearchOption<'_>) -> Option<bool> {
+        Some(option.value == self.current)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn also_found(&self, option: &crate::ui_kit::SearchOption<'_>, query: &str) -> bool {
         crate::sketch_text::installed_family(option.value).is_some_and(|family| family.is_called(query))

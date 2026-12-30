@@ -2160,7 +2160,8 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let options: Vec<_> = values.iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle: Some(handle) }).collect();
     let chosen = ui_kit::named_control(ui, app.tr_label("Interface font"), |ui| {
-        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface);
+        let mut preview =
+            crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface, app.preferences.ui_font.trim());
         ui_kit::searchable_dropdown_with_painter(
             ui,
             "pref_ui_font",

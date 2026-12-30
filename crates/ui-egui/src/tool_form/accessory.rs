@@ -71,7 +71,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                             solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
                             solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
                         };
-                        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin, value.as_str());
                         kit::searchable_dropdown_fitting_with_painter(ui, id, current, &mut filter, &options, pending, true, &mut preview)
                     }
                     None => kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true),

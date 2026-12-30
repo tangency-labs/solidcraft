@@ -623,6 +623,23 @@ fn installed_families_know_their_names_in_other_languages() {
 }
 
 #[test]
+fn a_family_keeps_the_names_that_repeat_or_sit_beside_its_own() {
+    let (english, china, japan) = (0x409, 0x804, 0x411);
+    let folder = Folder::new("beside-its-own");
+    // Chinese calls the family by the name designs keep, Japanese gives only blanks, and English has
+    // a second name, for the typographic family.
+    let names = [(english, 1, "Gamma"), (english, 16, "Gamut W3"), (china, 1, "Gamma"), (china, 16, "Gamma 粗"), (japan, 1, "  ")];
+    std::fs::write(folder.0.join("c.ttf"), font_named(&names)).unwrap();
+    let families = crate::family_faces_in(std::slice::from_ref(&folder.0));
+    let gamma = &families[0];
+    assert_eq!(gamma.name, "Gamma");
+    for language in ["zh", "ja", "en", "de"] {
+        assert_eq!(gamma.name_in(language), "Gamma", "{language}");
+    }
+    assert!(gamma.is_called("gamut") && gamma.is_called("粗") && !gamma.is_called("delta"));
+}
+
+#[test]
 fn installed_family_faces_prefers_regular_upright_over_bold_and_italic() {
     let folder = Folder::new("family-face-rank");
     let set_mac_style = |bytes: &mut [u8], style: u16| {
