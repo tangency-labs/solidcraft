@@ -4276,9 +4276,9 @@ fn a_chamfer_one_offset_makes_near_its_size_is_not_refused() {
 /// 0.2013 on the top and the end, 0.1997 on the side, for 0.2) stay on their faces past it. The
 /// straight edge takes its size; on the end's upright, past 0.18 from the edge along the end, a tip
 /// `0.2013 - 0.18` long is left of the chamfer's triangle: 1.17 times what it is with the two the
-/// other way round. Over the kink 0.8 does not close up held: it is built with one offset, as it
-/// was before chains were held, and not refused. That offset leaves `0.8 tan(45) / tan(104.25 / 2)`
-/// = 0.622 of it at the top's wedge, a little more over the kink, and it is told.
+/// other way round. Over the kink 0.8 does not close up held as the chain comes. It does with its
+/// corners solved from their own stations (#39098), so it takes its size from the straight edge too
+/// and nothing is told: one offset, taken where that was refused as well, left 0.622 of it there.
 #[test]
 fn a_chamfer_keeps_its_sides_where_its_edge_turns_a_little_into_the_end() {
     all_fixes();
@@ -4325,14 +4325,19 @@ fn a_chamfer_keeps_its_sides_where_its_edge_turns_a_little_into_the_end() {
         assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{turn}");
         let radius = 16.25;
         let wedge = std::f64::consts::FRAC_PI_2 + det::asin(4.0 / radius);
+        let takes_its_size = |after: &Body, d: f64| {
+            let t = 2.0 * det::asin(d / 2.0 / radius);
+            let want = 10.0
+                * (d * d * det::sin(wedge - t / 2.0) / 2.0
+                    + radius * radius * (t - det::sin(t)) / 2.0);
+            let top = taken_in(&before, after, [-35.0, -11.0, 4.5], [10.0, 7.0, 5.0]);
+            assert!(
+                (top - want).abs() < 1e-3 * want,
+                "{turn} degrees, {d}: straight {top} vs {want}"
+            );
+        };
+        takes_its_size(&after, d);
         let t = 2.0 * det::asin(d / 2.0 / radius);
-        let want = 10.0
-            * (d * d * det::sin(wedge - t / 2.0) / 2.0 + radius * radius * (t - det::sin(t)) / 2.0);
-        let top = taken_in(&before, &after, [-35.0, -11.0, 4.5], [10.0, 7.0, 5.0]);
-        assert!(
-            (top - want).abs() < 1e-3 * want,
-            "{turn} degrees: straight {top} vs {want}"
-        );
         let there = det::sin(wedge - t);
         let on_end = d + d * det::sin(t / 2.0) / there;
         let on_side = d * det::sin(wedge - t / 2.0) / there;
@@ -4355,11 +4360,9 @@ fn a_chamfer_keeps_its_sides_where_its_edge_turns_a_little_into_the_end() {
         )
         .unwrap_or_else(|e| panic!("{turn} degrees, 0.8: {e:?}"));
         assert!(wide.check(CheckLevel::All).unwrap().is_valid(), "{turn}");
-        let [width, asked] = blend::take_narrow_rim_chamfer().unwrap();
-        assert!(
-            (width - 0.622).abs() < 2e-3 && (asked - 0.8).abs() < 1e-12,
-            "{width}"
-        );
+        let told = blend::take_narrow_rim_chamfer();
+        assert!(told.is_none(), "{turn} degrees, 0.8: {told:?}");
+        takes_its_size(&wide, 0.8);
     }
 }
 
