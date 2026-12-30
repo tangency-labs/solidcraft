@@ -9233,6 +9233,44 @@ fn unfold_keeps_the_panel_at_fixed_where_it_is() {
     assert!(off.is_err_and(|e| e.to_string().contains("no flat panel")), "a point off the sheet unfolds");
 }
 
+/// Unfold keeps an edge flange at `fixed` too. The plate is 100 × 60 with a 20 flange up its
+/// y = 0 side and a 10 flange down its x = 100 side. With T 2.5, R 2.5 and K 0.44 each setback
+/// is 5 and each bend (π/2)·3.6 long, so the blank is 75.65 wide from the first flange's far
+/// edge and 105.65 from the second's side of the plate. Held, a flange stays in
+/// its own plane and the blank runs on from its far edge.
+#[test]
+fn unfold_keeps_an_edge_flange_at_fixed_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[100,60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch":"Base", "body_name":"Panel"}));
+    run(&mut s, "sheet.flange", json!({"edges":[[50,0,2.5]], "height":20}));
+    run(&mut s, "sheet.flange", json!({"edges":[[100,30,2.5]], "height":10, "flip":true}));
+    let (v0, b0) = (volume(&mut s), bbox(&mut s));
+    let bend = PI / 2.0 * (2.5 + 0.44 * 2.5);
+    let (along, across) = (15.0 + bend + 55.0, 95.0 + bend + 5.0);
+    let n = |v: &Value, k: &str, i: usize| v[k][i].as_f64().unwrap_or(f64::NAN);
+    // The fixed point, then (axis, min, max) of the flat along the flange's thickness and along
+    // the way the blank runs from the flange.
+    for (fixed, thin, long) in
+        [([50.0, 1.0, 15.0], (1, 0.0, 2.5), (2, 20.0 - along, 20.0)), ([99.0, 30.0, -6.0], (0, 97.5, 100.0), (2, -7.5, -7.5 + across))]
+    {
+        run(&mut s, "sheet.unfold", json!({"fixed": fixed}));
+        let b = bbox(&mut s);
+        for (axis, min, max) in [thin, long] {
+            assert!((n(&b, "min", axis) - min).abs() < 1e-6 && (n(&b, "max", axis) - max).abs() < 1e-6, "{fixed:?} axis {axis}: {b}");
+        }
+        run(&mut s, "sheet.refold", json!({}));
+        assert!(rel(volume(&mut s), v0) < 1e-9, "{fixed:?}: {} vs {v0}", volume(&mut s));
+        let b1 = bbox(&mut s);
+        assert!(
+            (0..3).all(|i| (n(&b1, "min", i) - n(&b0, "min", i)).abs() < 1e-6 && (n(&b1, "max", i) - n(&b0, "max", i)).abs() < 1e-6),
+            "{b1} vs {b0}"
+        );
+    }
+}
+
 /// A C on XY pushed 40 along z. Its lips are 18 and 12 wide, its walls 24 high,
 /// and its back 54 wide. With T=2, R=1 all four outer setbacks are 3: the straight
 /// lengths total 18+24+54+24+12 - 8*3 = 108. Each flat bend is (pi/2)*1.8 long.

@@ -4833,10 +4833,7 @@ fn sheet_eval_ending(
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
                 if let (Some(at), false) = (fixed, *refold) {
-                    let flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
-                    let p = flat.inverse().point(at.0);
-                    sk.flat = flat;
-                    sk.held = Some(Vec2::new(p.x, p.y));
+                    sk.hold_flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
                 }
                 sk.unfolded = !*refold;
             }
