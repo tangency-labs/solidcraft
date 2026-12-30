@@ -7072,6 +7072,81 @@ fn edit_joint_keep_in_place_defaults_off_and_emits_keep_in_place_when_enabled() 
     assert!(dt < 1e-6 && da < 1e-8, "Block moved by ({dt}, {da})");
 }
 
+/// Reverse Direction in the Joint dialog turns a revolute joint the other way (#33564): sent when
+/// ticked, shown again by Edit Joint, and sent there only when changed. Other types don't have it.
+#[test]
+fn the_joint_dialog_reverses_a_revolute_joint() {
+    let mut app = cube_on_plate();
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    let type_of = |name: &str| TYPES.iter().position(|t| *t == name).unwrap();
+    let doc = app.session.doc.clone();
+    let set = |d: &mut Dialog, kind: &str, reverse: bool| {
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("joint form") };
+        f.select_kind(type_of(kind), &doc);
+        f.reverse = reverse;
+    };
+    set(&mut d, "slider", true);
+    assert!(apply_commands(&app, &d).unwrap()[0].1.get("reverse").is_none(), "a slider has no direction to reverse");
+    set(&mut d, "revolute", false);
+    assert!(apply_commands(&app, &d).unwrap()[0].1.get("reverse").is_none());
+    set(&mut d, "revolute", true);
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    assert!(app.session.doc.assembly.joints[0].reverse);
+    let id = app.session.doc.assembly.joints[0].id;
+    let mut edit = edit_joint(&app, id).unwrap();
+    assert!(apply_commands(&app, &edit).unwrap()[0].1.get("reverse").is_none(), "unchanged");
+    let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+    assert!(std::mem::replace(&mut f.reverse, false), "Edit Joint shows it");
+    for (id, p) in apply_commands(&app, &edit).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    assert!(!app.session.doc.assembly.joints[0].reverse);
+}
+
+/// Reverse Direction turns the joint's own X and Y, not the offsets the window shows: they still
+/// place the part along world X and Y once it is ticked in Edit Joint (#33564).
+#[test]
+fn reversing_a_joint_keeps_its_offsets_along_world_x_and_y() {
+    let mut app = cube_on_plate();
+    app.start("joint.create");
+    let mut d = app.dialog.clone().unwrap();
+    for at in [Vec3::new(210.0, 10.0, 0.0), Vec3::new(50.0, 50.0, 10.0)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    let doc = app.session.doc.clone();
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("joint form") };
+    f.select_kind(TYPES.iter().position(|t| *t == "revolute").unwrap(), &doc);
+    f.offset[..2].clone_from_slice(&["10 mm".into(), "4 mm".into()]);
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    // At an angle, side A's axes turn with the direction.
+    let hinge = app.session.doc.assembly.joints[0].name.clone();
+    app.run("joint.drive", json!({"joint": hinge, "value": 30})).unwrap();
+    let centre = |app: &SolveApp| {
+        let b = occurrence_bounds(&app.session, &[occ(app, "Block")]);
+        [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0, b.min.z]
+    };
+    let before = centre(&app);
+    for reverse in [true, false] {
+        let mut edit = edit_joint(&app, app.session.doc.assembly.joints[0].id).unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &mut edit.kind else { panic!("joint form") };
+        f.reverse = reverse;
+        for (id, p) in apply_commands(&app, &edit).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        assert_eq!(app.session.doc.assembly.joints[0].reverse, reverse);
+        let after = centre(&app);
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{reverse}: {before:?} {after:?}");
+    }
+}
+
 /// Hovering a filled single-pick field in Edit Joint (such as Component 1 whose body/face label is
 /// truncated in the narrow control column) shows the full picked label in the hover tooltip and
 /// highlights that face in the viewport without triggering transient alignment preview (#25363).
