@@ -4146,12 +4146,13 @@ fn edit_feature_on_a_face_pattern_on_a_body_in_another_moved_component_selects_i
 /// body and rebuilds unchanged (#15903). Its points are stored in the component's frame: placed
 /// through the frame of a root body that stands at the component's own origin, they lie on that
 /// body too, and OK then sent a point on no face of the feature's body ("no face at …") or moved
-/// the feature onto the root body.
+/// the feature onto the root body: a Delete Face of the hole's wall took the root body's (#44854).
 #[test]
 fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
     let cases = [
         ("solid.offset_face", json!({"faces": [[3, 43, 10]], "distance": 1, "body": "Inner"}), Vec3::new(3.0, 43.0, 10.0)),
         ("solid.replace_face", json!({"faces": [[3, 43, 10]], "target": "Lid", "body": "Inner"}), Vec3::new(3.0, 43.0, 10.0)),
+        ("face.delete", json!({"faces": [[11.8, 52.4, 5]], "body": "Inner"}), Vec3::new(11.8, 52.4, 5.0)),
     ];
     for (command, params, picked) in cases {
         // The same holed box in the root and in component Part, which then moves 40 mm along Y.
@@ -4172,6 +4173,11 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
         // Replace Face's target: a plane that Edit Feature shows again as it was.
         h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 12, "name": "Lid"})).unwrap();
         let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        let volumes = |h: &crate::scenario::Harness| {
+            let world = h.app.session.world_state().unwrap();
+            world.bodies.iter().map(|b| (b.name.clone(), b.volume().unwrap())).collect::<Vec<_>>()
+        };
+        let before = volumes(&h);
         h.app.edit_feature(id);
         h.frames(1);
         let items: Vec<Sel> = h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items.clone();
@@ -4184,6 +4190,9 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
         let feature = h.app.session.execute("timeline.inspect", &json!({"feature": id})).unwrap();
         assert!(feature["error"].is_null(), "{command}: {feature}");
         assert_eq!(feature["definition"]["body"], "Inner", "{command}: the feature stays on its body");
+        for ((name, was), (_, now)) in before.iter().zip(volumes(&h)) {
+            assert!((was - now).abs() < 1e-6, "{command}: {name} was {was} mm³ and is {now} mm³");
+        }
     }
 }
 

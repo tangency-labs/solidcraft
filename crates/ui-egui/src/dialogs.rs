@@ -15193,6 +15193,18 @@ fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::d
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
 }
 
+/// The face picks `faces` of feature `f` as the feature finds them: by their saved names, else at
+/// their points as [`body_face_sels`] does. A point alone also lies on another part's body that
+/// has a face there in its own frame, and OK then moved the feature to that part (#44854).
+fn saved_face_sels(s: &Session, f: &solidcraft_engine::doc::Feature, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
+    let body = f.kind.face_body();
+    let one = |(i, p): (usize, &solidcraft_engine::doc::FacePick)| {
+        let named = f.face_names.get(i).and_then(|name| named_refill(s, body, name, p.0, false));
+        named.or_else(|| body_face_sels(s, body, std::slice::from_ref(p)).pop())
+    };
+    faces.iter().enumerate().filter_map(one).collect()
+}
+
 /// [`face_sel`] for a face a feature saved on `body`: when another body answers at the point (one
 /// touching it there, or lying on it), the face on `body` instead.
 pub(crate) fn saved_face_sel(s: &Session, body: Option<&str>, p: Vec3) -> Option<Sel> {
@@ -18093,7 +18105,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = start("face.delete")?;
             d.kind = Kind::DeleteFaces { heal: *heal };
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = faces.iter().filter_map(|p| face_sel(s, p.0)).collect();
+                inp.items = saved_face_sels(s, &f, faces);
             }
             if let Some(b) = body {
                 d.extra.insert("body".into(), json!(b));
