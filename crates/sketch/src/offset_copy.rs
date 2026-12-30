@@ -66,6 +66,8 @@ impl Sketch {
                 }
             }
             offset.sources.iter_mut().map(|(id, _)| id).chain(&mut offset.outputs).try_for_each(|id| rename(id, ids))?;
+            // An arc the offset left out may not be among the copied curves.
+            offset.left_out = offset.left_out.iter().filter_map(|id| ids.get(id).cloned()).collect();
             self.offsets.push(offset);
         }
         let mut splines = BTreeSet::new();

@@ -184,6 +184,7 @@ fn same_key(k: &ConstraintKind) -> Option<SameKey> {
         Fix { p } => (14, p, 0, 0),
         Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
         SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
+        EqualLineArc { a, b } => (17, a, b, 0),
         _ => return None,
     })
 }
@@ -606,6 +607,11 @@ pub enum ConstraintKind {
         a: usize,
         b: usize,
     },
+    /// Line `a` has the length along circular arc `b`. Equal between two arcs still compares radii.
+    EqualLineArc {
+        a: usize,
+        b: usize,
+    },
     Concentric {
         a: usize,
         b: usize,
@@ -857,7 +863,7 @@ impl ConstraintKind {
             Perpendicular { .. } => "Perpendicular",
             Collinear { .. } => "Collinear",
             Tangent { .. } => "Tangent",
-            Equal { .. } => "Equal",
+            Equal { .. } | EqualLineArc { .. } => "Equal",
             Concentric { .. } => "Concentric",
             Midpoint { .. } => "MidPoint",
             Symmetric { .. } | SymmetricLines { .. } => "Symmetry",
@@ -912,7 +918,7 @@ impl ConstraintKind {
             Fix { p } => (vec![p], vec![]),
             // The pierced curve belongs to another sketch: it has no index here.
             Pierce { p, .. } => (vec![p], vec![]),
-            Smooth { a, b } => (vec![], vec![a, b]),
+            Smooth { a, b } | EqualLineArc { a, b } => (vec![], vec![a, b]),
             ArcLength { c, .. } => (vec![], vec![c]),
             LinearDiameter { p, l, .. } => (vec![p], vec![l]),
             OffsetDistance { .. } | PatternSpacing { .. } => (vec![], vec![]),
@@ -999,7 +1005,7 @@ impl ConstraintKind {
             // Only the point of this sketch is renumbered; the pierced curve is another
             // sketch's, named by id.
             Pierce { p, .. } => fp(p),
-            Smooth { a, b } => {
+            Smooth { a, b } | EqualLineArc { a, b } => {
                 fc(a);
                 fc(b);
             }
@@ -1107,9 +1113,19 @@ impl PartialEq for SketchFrame {
 
 /// A sketch array shared by unchanged document and undo snapshots.
 /// Mutable access detaches the array, preserving independent sketch edits.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(test), derive(Clone))]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+/// Counted in this crate's tests: a copy of a sketch is two of these (its points and its curves).
+#[cfg(test)]
+impl<T: Clone> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        crate::tests::count_array_copy();
+        Self(self.0.clone())
+    }
+}
 
 impl<T: PartialEq> PartialEq<SharedVec<T>> for [T] {
     fn eq(&self, other: &SharedVec<T>) -> bool {
@@ -1238,6 +1254,14 @@ pub struct Sketch {
     /// Next number per id prefix (`l` → l1, l2…).
     #[serde(default)]
     counters: std::collections::BTreeMap<String, u64>,
+    /// Points, by id, that a rebuilt offset's curve no longer uses, until
+    /// [`Sketch::drop_offset_leftovers`] removes them. Not saved.
+    #[serde(skip)]
+    pub(crate) offset_leftovers: std::collections::BTreeSet<String>,
+    /// IDs of angles entered as diameter ratios. Their parameters are ordinary angle
+    /// formulas, so this display choice has no effect on solving or its fingerprint.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub diametral_tapers: std::collections::BTreeSet<String>,
     /// Display options (Sketch Palette).
     #[serde(default, skip_serializing_if = "is_default_view")]
     pub view: SketchView,
@@ -1266,6 +1290,8 @@ impl Sketch {
             plane_translation: _, // Already included in the resolved frame.
             equations,
             counters: _,
+            offset_leftovers: _,
+            diametral_tapers: _,
             view: _,
             frame,
         } = self;
@@ -1324,6 +1350,8 @@ impl Sketch {
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
+            offset_leftovers: Default::default(),
+            diametral_tapers: Default::default(),
             view: SketchView::default(),
         }
     }
@@ -1354,6 +1382,11 @@ impl Sketch {
         }
         self.links.truncate(mark.links);
         self.counters = mark.counters;
+        // A dropped point's id can be given again.
+        if !self.offset_leftovers.is_empty() {
+            let points = &self.points;
+            self.offset_leftovers.retain(|id| points.iter().any(|p| p.id == *id));
+        }
     }
 
     /// A new unused id with the given prefix (`l` → `l3`).
@@ -1481,7 +1514,13 @@ impl Sketch {
     }
 
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
-        if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
+        if in_range(p) {
+            Ok(p)
+        } else if p.is_finite() {
+            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (±{MAX_COORD} mm)", [p.x, p.y])))
+        } else {
+            Err(SketchError::Invalid("a point of a sketch must have finite coordinates".into()))
+        }
     }
 
     /// Add a free point (or reuse an existing one within `merge_tol` of `p` when `merge_tol > 0`).
@@ -1518,7 +1557,7 @@ impl Sketch {
 
     /// The id a new entity gets: `id` if it is free, else a fresh one with `prefix`. `taken`, when
     /// given, holds every id the sketch has (a [`SketchBatch`]'s).
-    fn new_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
+    pub(crate) fn new_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
         match id {
             Some(i) if taken.map_or_else(|| self.id_taken(i), |t| t.contains(i)) => Err(SketchError::Duplicate(i.into())),
             Some("") => Err(SketchError::Invalid("empty id".into())),
@@ -1855,9 +1894,12 @@ impl Sketch {
                     }
                 }
             }
-            ArcLength { c, .. } | ArcSweep { c, .. } if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) => {
+            ArcLength { c, .. } | ArcSweep { c, .. } | EqualLineArc { b: c, .. }
+                if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) =>
+            {
                 return Err(SketchError::WrongKind(name(c), "arc length needs an arc".into()));
             }
+            EqualLineArc { a, .. } => need_line(a)?,
             Smooth { a, b } => {
                 if self.smooth_ends(a, b).is_none() {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
@@ -2146,7 +2188,8 @@ impl Sketch {
             // An explicit endpoint or the length of the axis segment does give a size.
             if !axes.is_empty()
                 && (points.iter().copied().any(axis_point)
-                    || matches!(c.kind, ConstraintKind::Equal { .. }) && curves.iter().any(|&i| self.curves.get(i).is_some_and(|c| c.link.is_some())))
+                    || matches!(c.kind, ConstraintKind::Equal { .. } | ConstraintKind::EqualLineArc { .. })
+                        && curves.iter().any(|&i| self.curves.get(i).is_some_and(|c| c.link.is_some())))
             {
                 return None;
             }
@@ -2639,11 +2682,18 @@ impl Sketch {
             v.extend(f.radii.iter().map(|(c, _)| n + c));
             v
         });
-        let edges = own.chain(groups).chain(self.constraints.iter().filter(|c| !c.driven).map(|c| {
-            let (mut v, curves) = c.kind.indices();
-            v.extend(curves.into_iter().flat_map(curve_nodes));
-            v
-        }));
+        let held_constraints = self.held_mask();
+        let edges = own.chain(groups).chain(
+            self.constraints
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| !c.driven && !held_constraints.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false)))
+                .map(|(_, c)| {
+                    let (mut v, curves) = c.kind.indices();
+                    v.extend(curves.into_iter().flat_map(curve_nodes));
+                    v
+                }),
+        );
         for e in edges {
             let mut join = e.iter().copied().filter(|&v| free(v));
             let first = if e.iter().any(|v| seed.get(*v).copied().unwrap_or(false)) { Some(held) } else { join.next() };
@@ -2779,6 +2829,26 @@ impl Sketch {
             Some(segs) => segs,
             None => self.segs(ci),
         }
+    }
+
+    /// The unit direction from the corner point `point` into the corner that curves `sides` make
+    /// there: halfway between the ways the two leave the point, on their exact tangents. `None`
+    /// where they run straight on into each other, or where one does not end at the point.
+    pub fn corner_bisector(&self, point: usize, sides: (usize, usize)) -> Option<Vec2> {
+        let leaving = |ci: usize| {
+            let (a, b) = self.curves.get(ci)?.kind.ends()?;
+            let pieces = self.exact_pieces(ci);
+            if a == point {
+                Some(pieces.first()?.start_tangent())
+            } else if b == point {
+                Some(-pieces.last()?.end_tangent())
+            } else {
+                None
+            }
+        };
+        let way = leaving(sides.0)? + leaving(sides.1)?;
+        let [x, y, _] = (way.len() > 1e-6).then(|| cad_geom::vector::direction_between([0.0; 3], [way.x, way.y, 0.0])).flatten()?;
+        Some(Vec2::new(x, y))
     }
 
     /// Polyline of a free-form curve (ellipse, spline, conic); other curves: their segments'
@@ -3175,7 +3245,7 @@ impl Sketch {
     /// sketch before that check, and a whole number such as `18446744073709551615` passes it.
     pub fn validate_point_positions(&self) -> Result<()> {
         match self.points.iter().find(|p| !in_range(p.pos)) {
-            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (+-{MAX_COORD} mm)", p.id))),
+            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (±{MAX_COORD} mm)", p.id))),
             None => Ok(()),
         }
     }
@@ -3337,6 +3407,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Points held on one of the curves `which` exactly at one of its ends, and that end: a point
@@ -3516,6 +3587,7 @@ impl Sketch {
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);
+        self.prune_patterns();
     }
 
     /// Resolve a point reference: a point id (`origin`, `l1.end`, `p3`) or `<curve>.start|end|center`.

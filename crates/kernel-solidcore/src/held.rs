@@ -19,17 +19,48 @@ use solidcraft_kernel_api::HeldBody;
 /// A held body and its record once made ([`crate::body::RecordCell::Held`]).
 pub(crate) struct HeldCell {
     pub(crate) body: Arc<dyn HeldBody>,
-    /// The record once made, and why the body did not give one when it did not.
-    made: OnceLock<(Arc<Brep>, Option<String>)>,
+    /// The record once made ([`HeldCell::record`]).
+    made: OnceLock<Made>,
     reads: AtomicU64,
     /// The topology the kernel gave, numbered into canonical order, once asked for; `None` when
     /// it gives none or gives one that does not hold together (the record answers then).
-    topology: OnceLock<Option<(crate::topology::Topology, crate::topology::Numbering)>>,
+    topology: OnceLock<Walked>,
 }
+
+/// What came of asking a held body for its record.
+struct Made {
+    record: Arc<Brep>,
+    /// Why the body did not give one, when it did not.
+    failure: Option<String>,
+    /// What the record does not hold of the body, by its own indices, where solidcore read it from
+    /// the neutral model.
+    not_kept: Vec<solidcraft_kernel_api::NotKept>,
+}
+
+/// A kernel's topology of a body, numbered: `None` when it gives none that holds together, an
+/// error when it said it was stopped ([`HeldCell::topology`]).
+type Walked = Result<Option<(crate::topology::Topology, crate::topology::Numbering)>, String>;
 
 impl std::fmt::Debug for HeldCell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HeldCell").field("body", &self.body).field("made", &self.made.get().is_some()).finish_non_exhaustive()
+    }
+}
+
+/// What `ask` gives of a held body, for a cell every later user of the body reads: run so that no
+/// stop reaches it: not the work's own, not the one over its direct calls of solidcore-ops
+/// ([`crate::watch::under_stop`]), and not its watch. A kernel that says it was stopped all the
+/// same is asked once more, since that says nothing of the body. The answer is final then, and not
+/// left open for the next work: what this work reads of the body meanwhile (its bounds, its edges) is
+/// kept with it, and would be of an empty record.
+fn unstopped<T>(what: &str, ask: impl Fn() -> crate::Result<T>) -> crate::Result<T> {
+    let run = || solidcraft_smlib::stop::unstoppable(|| solidcore_ops::cancel::without(|| crate::watch::scoped(None, &ask)));
+    match run() {
+        Err(crate::KernelError::Stopped(why)) => {
+            log::warn!("{what}: the kernel says it was stopped ({why}), and nothing stops it here; it is asked again");
+            run()
+        }
+        given => given,
     }
 }
 
@@ -42,33 +73,55 @@ impl HeldCell {
     /// ([`HeldBody::topology`]) and kept; `None` when the kernel gives none, or gives one that does
     /// not hold together or panics giving it (logged): the caller reads the record then.
     pub(crate) fn topology(&self) -> Option<&crate::topology::Topology> {
-        self.topology
-            .get_or_init(|| {
-                let given = crate::guard("held body topology", || match self.body.topology() {
-                    None => Ok(None),
-                    Some(t) => crate::topology::canonical(&t.map_err(crate::KernelError::from)?).map(Some).map_err(crate::KernelError::from),
-                });
-                given.unwrap_or_else(|e| {
-                    log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
-                    None
-                })
-            })
-            .as_ref()
-            .map(|(t, _)| t)
+        self.walked().as_ref().ok()?.as_ref().map(|(t, _)| t)
     }
 
     /// The canonical index of each of the kernel's ids, from the same walk as
     /// [`HeldCell::topology`]; `None` when that gives none.
     pub(crate) fn numbering(&self) -> Option<&crate::topology::Numbering> {
-        self.topology()?;
-        self.topology.get().and_then(Option::as_ref).map(|(_, n)| n)
+        self.walked().as_ref().ok()?.as_ref().map(|(_, n)| n)
     }
 
-    /// The record, exported the first time it is read; every read counted at `at`. A body that
-    /// does not export (or panics exporting), or exports a record that fails the record check,
-    /// reads as an empty record, and every operation on it is refused with why
-    /// ([`HeldCell::failure`], [`crate::Body::require_brep`]): never taken as a body with nothing
-    /// in it.
+    /// [`HeldCell::numbering`], for work that has no other way to number the body.
+    ///
+    /// # Errors
+    /// The kernel said it was stopped each time it was asked for the topology. That is the answer
+    /// for good, so it is no stop of the work that asks here.
+    pub(crate) fn numbering_or_why(&self) -> crate::Result<Option<&crate::topology::Numbering>> {
+        match self.walked() {
+            Ok(walked) => Ok(walked.as_ref().map(|(_, n)| n)),
+            Err(why) => Err(crate::KernelError::Invalid(format!("the kernel gives no topology of the body: it says it was stopped ({why})"))),
+        }
+    }
+
+    /// What [`HeldCell::topology`] keeps. The kernel is asked under no stop ([`unstopped`]): a
+    /// body numbered by its record for the work that was stopped, and by its kernel for the next,
+    /// could be numbered two ways, since nothing checks that the two list a body alike. The error is
+    /// a kernel that says it was stopped each time; the body has no topology then, for good.
+    fn walked(&self) -> &Walked {
+        self.topology.get_or_init(|| {
+            let ask = || match self.body.topology() {
+                None => Ok(None),
+                Some(t) => crate::topology::canonical(&t.map_err(crate::crossing::failed)?).map(Some).map_err(crate::KernelError::from),
+            };
+            let given = crate::guard("held body topology", || unstopped("the topology of a held body", ask));
+            given.or_else(|e| {
+                log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
+                match e {
+                    crate::KernelError::Stopped(why) => Err(why),
+                    _ => Ok(None),
+                }
+            })
+        })
+    }
+
+    /// The record, exported the first time it is read; every read counted at `at`. Where the
+    /// kernel gives no records ([`solidcraft_kernel_api::BackendError::Unsupported`]), solidcore
+    /// reads the body from the neutral model ([`crate::crossing::record_of`]), and what that did
+    /// not keep is named ([`HeldCell::not_kept`]). A body that does not export (or panics
+    /// exporting), or exports a record that fails the record check, reads as an empty record, and
+    /// every operation on it is refused with why ([`HeldCell::failure`],
+    /// [`crate::Body::require_brep`]): never taken as a body with nothing in it.
     pub(crate) fn record(&self, at: &'static Location<'static>) -> &Arc<Brep> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         note(at, false);
@@ -79,24 +132,42 @@ impl HeldCell {
                 let backend = self.body.backend();
                 log::trace!("the record of a body {backend} holds is made, read at {}:{}", at.file(), at.line());
                 let made = crate::guard("held body export", || {
-                    let out = self.body.export().map_err(crate::KernelError::from)?;
-                    crate::body::solid_record(out.record)
+                    let (record, not_kept) = match self.body.export() {
+                        Ok(out) => (out.record, Vec::new()),
+                        // Read once for all who ask, so not under the token of the one asking first.
+                        Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => {
+                            unstopped("the record of a held body", || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))?
+                                .ok_or_else(|| crate::KernelError::from(none))?
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    Ok((crate::body::solid_record(record)?, not_kept))
                 });
                 match made {
-                    Ok(record) => (Arc::new(record), None),
+                    Ok((record, not_kept)) => {
+                        for lost in &not_kept {
+                            log::info!("a body {backend} holds did not cross whole to solidcore: {lost}");
+                        }
+                        Made { record: Arc::new(record), failure: None, not_kept }
+                    }
                     Err(e) => {
                         let why = format!("the body {backend} holds gives no record ({e})");
                         log::error!("{why}");
-                        (Arc::new(crate::body::empty_record()), Some(why))
+                        Made { record: Arc::new(crate::body::empty_record()), failure: Some(why), not_kept: Vec::new() }
                     }
                 }
             })
-            .0
+            .record
+    }
+
+    /// What the record, once made, does not hold of the body.
+    pub(crate) fn not_kept(&self) -> &[solidcraft_kernel_api::NotKept] {
+        self.made.get().map_or(&[], |made| &made.not_kept)
     }
 
     /// Why the body gave no record, once its record was read and it did not.
     pub(crate) fn failure(&self) -> Option<&str> {
-        self.made.get().and_then(|(_, why)| why.as_deref())
+        self.made.get().and_then(|made| made.failure.as_deref())
     }
 
     /// Whether the record was made.
@@ -111,13 +182,16 @@ impl HeldCell {
 }
 
 /// A body brought into a kernel the route asks for an operation on it, a kernel that did not make
-/// it ([`solidcraft_kernel_api::HeldKernel::import`]): the body as that kernel holds it, and the
-/// operand's own index (its record's, as the router numbers it) of each of that kernel's face and
-/// edge ids, so an operation's history renumbers over the operand exactly.
+/// it ([`solidcraft_kernel_api::HeldKernel::import`], or [`crate::crossing`]): the body as that
+/// kernel holds it, and the operand's own index (its record's, as the router numbers it) of each of
+/// that kernel's face and edge ids, so an operation's history renumbers over the operand exactly.
 #[derive(Debug)]
 pub(crate) struct Exchanged {
     pub(crate) cell: HeldCell,
     pub(crate) numbering: crate::topology::Numbering,
+    /// What did not cross whole, by the operand's own indices. Nothing for a record: it is all
+    /// there is of the body.
+    pub(crate) not_kept: Vec<solidcraft_kernel_api::NotKept>,
 }
 
 impl Exchanged {
@@ -125,12 +199,21 @@ impl Exchanged {
     /// record, none twice, each one the imported body's topology has. An error says what does
     /// not hold; a face is never matched by guessing.
     pub(crate) fn of(imported: solidcraft_kernel_api::Imported, record: &Brep) -> crate::Result<Exchanged> {
+        Exchanged::numbered(imported, record.faces.len(), record.edges.len())
+    }
+
+    /// [`Exchanged::of`] a body of so many `faces` and `edges`.
+    pub(crate) fn numbered(imported: solidcraft_kernel_api::Imported, faces: usize, edges: usize) -> crate::Result<Exchanged> {
         let bad = |why: String| crate::KernelError::Invalid(format!("the kernel {} imported a body {why}", imported.body.backend()));
         let cell = HeldCell::new(imported.body.clone());
+        // A stop says nothing of the body, and the cell is this import's alone: the next asks anew.
+        if let Err(why) = cell.walked() {
+            return Err(crate::KernelError::Stopped(why.clone()));
+        }
         let Some(own) = cell.numbering() else { return Err(bad("whose topology it does not give".into())) };
         let index = |ids: &[u64], count: usize, has: &std::collections::HashMap<u64, u32>, what: &str| {
             if ids.len() != count {
-                return Err(bad(format!("with {} {what} ids for the record's {count}", ids.len())));
+                return Err(bad(format!("with {} {what} ids for the original's {count}", ids.len())));
             }
             let mut map = std::collections::HashMap::with_capacity(ids.len());
             for (i, &id) in ids.iter().enumerate() {
@@ -144,10 +227,10 @@ impl Exchanged {
             }
             Ok(map)
         };
-        let faces = index(&imported.faces, record.faces.len(), &own.faces, "face")?;
-        let edges = index(&imported.edges, record.edges.len(), &own.edges, "edge")?;
+        let faces = index(&imported.faces, faces, &own.faces, "face")?;
+        let edges = index(&imported.edges, edges, &own.edges, "edge")?;
         let numbering = crate::topology::Numbering { faces, edges, face_ids: imported.faces, edge_ids: imported.edges, ..Default::default() };
-        Ok(Exchanged { cell, numbering })
+        Ok(Exchanged { cell, numbering, not_kept: Vec::new() })
     }
 }
 
@@ -242,6 +325,16 @@ pub(crate) mod imports {
             })
             .clone();
         (got, made)
+    }
+
+    /// Forgets what `kernel` made of `record`, so that the next operation asks it again: for an
+    /// import that was stopped, which says nothing of the body.
+    pub(crate) fn forget(kernel: &str, record: &RecordCell) {
+        let (at, _) = Record::of(record);
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(here) = kept.as_mut().and_then(|store| store.get_mut(&at)) {
+            here.retain(|(r, k, _)| *k != kernel || !r.is(record));
+        }
     }
 
     /// What `kernel` made of `record` before, if it was asked.
@@ -527,7 +620,7 @@ mod tests {
                 let p: [f64; 3] = std::array::from_fn(|i| origin[i] + t * direction[i]);
                 let inside = (0..3).filter(|&i| i != axis).all(|i| p[i] >= self.lo[i] - 1e-9 && p[i] <= self.hi[i] + 1e-9);
                 if t >= 0.0 && inside {
-                    hits.push(solidcraft_kernel_api::FaceHit { face: f, point: p, distance: t * len });
+                    hits.push(solidcraft_kernel_api::FaceHit { face: f, point: p, distance: t * len, enters: None });
                 }
             }
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
@@ -733,6 +826,34 @@ mod tests {
         assert!(held.record().faces.is_empty());
         assert!(crate::measure_mass(&held).is_err());
         let refused = crate::boolean(&held, &held_box().0, crate::BoolOp::Union);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
+    }
+
+    /// A kernel need not give its triangles ([`HeldBody::tessellate`]): the body's record is meshed
+    /// then, and a body that has neither is refused with why it has no record.
+    #[test]
+    fn a_held_body_whose_kernel_gives_no_triangles_is_meshed_from_its_record() {
+        #[derive(Debug)]
+        struct Neither;
+        impl HeldBody for Neither {
+            fn backend(&self) -> BackendId {
+                BackendId("neither")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Exchange("no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let t = crate::MeshTolerance::chord(0.1);
+        let (_, held) = held_box();
+        let mesh = held.mesh(&t).unwrap();
+        // The block of 10 by 20 by 30: two triangles on each of its six sides, and its twelve edges.
+        assert_eq!((mesh.triangles.len(), mesh.edges.len()), (12, 12));
+        assert!((mesh.measure().volume - 6000.0).abs() < 1e-9, "{}", mesh.measure().volume);
+        assert_eq!(held.unmeshed_faces(), 0);
+        let refused = Body::held(Arc::new(Neither)).mesh(&t);
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
@@ -1198,6 +1319,82 @@ mod tests {
         assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refusal had the record answer");
     }
 
+    /// Many points measured together on a body another kernel holds are its kernel's answers,
+    /// asked once a point as [`Body::face_distances_near`] asks it (#28832 review): the same faces
+    /// and distances as each point's own call, and the same face a point lies on or lies within
+    /// reach of, with no record made. A point the kernel gives no answer for is measured on the
+    /// record with the others, in its place.
+    #[test]
+    fn a_held_bodys_faces_at_many_points_are_its_kernels_point_by_point() {
+        use cad_geom::det::DetMath;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        #[derive(Debug)]
+        struct Counted {
+            solid: Body,
+            asked: AtomicUsize,
+            /// The kernel answers no point further along x than this one: the record does.
+            answers_to: f64,
+        }
+        impl HeldBody for Counted {
+            fn backend(&self) -> BackendId {
+                BackendId("counted")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Ok(Exported { record: self.solid.record().clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn tolerance(&self) -> Option<f64> {
+                Some(self.solid.tolerance())
+            }
+            fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+                Some(Ok(solidcraft_kernel_api::topology::of_record(self.solid.record())))
+            }
+            fn face_distances(&self, point: [f64; 3], reach: f64) -> Option<Result<Vec<(u64, f64)>, BackendError>> {
+                self.asked.fetch_add(1, Relaxed);
+                if point[0] > self.answers_to {
+                    return None;
+                }
+                let near = self.solid.face_distances_near(Vec3::from(point), reach);
+                Some(near.map(|all| all.into_iter().map(|(f, d)| (f as u64, d)).collect()).map_err(BackendError::from))
+            }
+        }
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let drilled = crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        // On, near and off the hole's wall and its rims, then the block's corners, a side, just
+        // over its top and away from it.
+        let mut pts: Vec<Vec3> = (0..80)
+            .map(|k: i32| {
+                let (t, d) = (f64::from(k) / 80.0 * std::f64::consts::TAU, [0.0, 1e-9, 1e-4, 0.03, 0.5][k as usize % 5]);
+                Vec3::new(5.0 + (3.0 + d) * t.det_cos(), 5.0 + (3.0 + d) * t.det_sin(), 30.0 * f64::from(k % 7) / 6.0)
+            })
+            .collect();
+        pts.extend([Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0), Vec3::new(0.0, 15.0, 15.0), Vec3::new(5.0, 15.0, 30.01), Vec3::new(50.0, 50.0, 50.0)]);
+        let tol = 0.05;
+        // Every point answered by the kernel, then those past x = 5 by the record.
+        for answers_to in [f64::INFINITY, 5.0] {
+            let kernel = Arc::new(Counted { solid: drilled.clone(), asked: AtomicUsize::new(0), answers_to });
+            let held = Body::held(kernel.clone());
+            let one: Vec<Vec<(usize, f64)>> = pts.iter().map(|p| held.face_distances_near(*p, tol).unwrap()).collect();
+            assert_eq!(kernel.asked.load(Relaxed), pts.len(), "answers_to {answers_to}");
+            let all = held.face_distances_near_each(&pts, tol, |near| near).unwrap();
+            assert_eq!(kernel.asked.load(Relaxed), 2 * pts.len(), "answers_to {answers_to}: the kernel asked once a point");
+            assert_eq!(all, one, "answers_to {answers_to}");
+            let at: Vec<Option<usize>> = pts.iter().map(|p| held.face_at_point(*p).unwrap()).collect();
+            let near: Vec<Option<(f64, usize)>> = pts.iter().map(|p| held.face_and_dist_at(*p, tol)).collect();
+            assert_eq!(held.faces_at_points(&pts).unwrap(), at, "answers_to {answers_to}");
+            assert_eq!(held.faces_and_dists_at(&pts, tol).unwrap(), near, "answers_to {answers_to}");
+            // Solidcore's own answers on the same shape.
+            assert_eq!(near, drilled.faces_and_dists_at(&pts, tol).unwrap(), "answers_to {answers_to}");
+            let (on, within) = (at.iter().flatten().count(), near.iter().flatten().count());
+            assert!(on > 20 && within > on && within < pts.len(), "answers_to {answers_to}: {on} on a face, {within} within reach");
+            let made = held.held_record_reads().is_some_and(|(made, _)| made);
+            assert_eq!(made, answers_to.is_finite(), "answers_to {answers_to}: {:?}", record_reads().sites);
+        }
+    }
+
     /// A body another kernel holds is shown and picked from that kernel's own answers: its
     /// triangles, its box and size, a ray's faces and a point's side. Its record is
     /// never made, so nothing of solidcore runs on it.
@@ -1625,6 +1822,65 @@ mod tests {
         seen.sort_unstable();
         assert_eq!(seen, [2, 2, 3, 3, 6, 6]);
         assert_eq!(held.face_area(solid.face_count()).unwrap(), None, "past the faces");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// [`OffsetBox`], of a kernel that stops when the work it is asked in is stopped, and that meets
+    /// rays itself.
+    #[derive(Debug)]
+    struct ObeyingBox(OffsetBox);
+
+    impl HeldBody for ObeyingBox {
+        fn backend(&self) -> BackendId {
+            self.0.backend()
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            self.0.export()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn counts(&self) -> Option<(usize, usize)> {
+            self.0.counts()
+        }
+        fn topology(&self) -> Option<Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+            if crate::watch::stopped() {
+                return Some(Err(BackendError::Cancelled("topology".into())));
+            }
+            self.0.topology()
+        }
+        fn ray(&self, origin: [f64; 3], direction: [f64; 3]) -> Option<Result<Vec<solidcraft_kernel_api::FaceHit>, BackendError>> {
+            let mut hits = self.0.0.ray(origin, direction)?;
+            for hit in hits.iter_mut().flatten() {
+                hit.face += usize::try_from(FACE_ID).unwrap();
+            }
+            Some(hits)
+        }
+    }
+
+    /// Work that is stopped may be the first to ask how a body's faces connect. The body is
+    /// numbered by its kernel all the same: for that work and for the next, a pick names the face
+    /// that is hit.
+    #[test]
+    fn a_body_first_numbered_by_stopped_work_keeps_its_numbers() {
+        let (lo, hi) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0));
+        let solid = crate::box_solid(lo, hi).unwrap();
+        let Ok(stub) = held_stub_box(lo, hi) else { panic!("stub box") };
+        let inner = stub.held_body().and_then(|h| h.as_any().downcast_ref::<StubBox>()).unwrap();
+        let inner = StubBox { record: inner.record.clone(), faces: inner.faces.clone(), edges: inner.edges.clone(), ..*inner };
+        let held = Body::held(Arc::new(ObeyingBox(OffsetBox(inner))));
+        let picks_name_the_face_hit = |when: &str| {
+            for dir in [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y, -Vec3::Z] {
+                // From the middle, out through one face.
+                let (_, face) = held.raycast_face(Vec3::new(0.5, 1.0, 1.5), dir).unwrap();
+                let plane = solid.planar_face(face).unwrap_or_else(|| panic!("{when}: {dir:?} names face {face}"));
+                assert!(plane.x.cross(plane.y).dot(dir) > 0.999, "{when}: {dir:?} names face {face}, which looks another way");
+            }
+        };
+        let stop = crate::Stop::new();
+        stop.stop();
+        stop.within(|| picks_name_the_face_hit("in the stopped work"));
+        picks_name_the_face_hit("after it");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 }

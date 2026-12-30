@@ -316,7 +316,15 @@ pub(crate) fn ranked(made: Vec<Option<(SheetPart, Option<f64>)>>) -> Vec<Option<
 fn hole_at(sheet: &Sheet, dev: &Development, holes: &[HoleRecord], run: [Vec2; 3]) -> Option<(SheetPart, f64)> {
     let small = sheet.thickness * 1e-3;
     let mut found: Option<(SheetPart, f64)> = None;
-    for h in holes {
+    let mut late = false;
+    // The records builds always had first: a wall one of them names keeps that name.
+    for h in holes.iter().filter(|h| !h.unnamed_before).chain(holes.iter().filter(|h| h.unnamed_before)) {
+        if h.unnamed_before && !late {
+            if found.is_some() {
+                break;
+            }
+            late = true;
+        }
         // The hole's chart is its panel's (by key), which a fold's pieces keep.
         let Some(Some(at)) = sheet.panels.iter().position(|p| p.name == h.panel).and_then(|k| dev.placements.get(k)) else { continue };
         let back = at.inverse();
@@ -646,31 +654,81 @@ impl SurfaceSheet {
     /// by its position's setback), as the sheet reports it ([`SheetPart::Rim`]): the nearest
     /// straight edge of the panel's outline parallel to the line, by what made it as
     /// [`rim_edges`] tells it, read from the panel itself (no lay-out). None where no such edge
-    /// is, or nothing says what made it.
+    /// is, or nothing says what made it. Where only the body the sheet was converted from does (the
+    /// rim is on one edge of it and nothing cut it since), by that edge ([`RimEdge::Converted`]).
     pub(crate) fn rim_part_along(&self, panel: usize, origin: Vec2, dir: Vec2, band: f64) -> Option<SheetPart> {
         let r = root(&self.sheet, &self.recipes, panel);
         let key = self.sheet.panels.get(r)?.name.clone();
         let small = (self.thickness * 1e-3).max(1e-6);
         let region = &self.sheet.panels.get(panel)?.region;
-        let outline: Vec<(Vec2, Vec2)> = region
+        // Each with its place in the whole outline, arcs counted too.
+        let outline: Vec<(usize, (Vec2, Vec2))> = region
             .outer
             .segs
             .iter()
-            .filter_map(|s| match *s {
-                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((a, b)),
+            .enumerate()
+            .filter_map(|(k, s)| match *s {
+                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((k, (a, b))),
                 _ => None,
             })
             .collect();
         let off = |p: Vec2| (p - origin).cross(dir);
-        let &(a, b) = outline
+        let &(at, (a, b)) = outline
             .iter()
-            .filter(|(a, b)| (off(*a) - off(*b)).abs() <= small && off(*a).abs() <= band + small)
-            .min_by(|x, y| off(x.0).abs().total_cmp(&off(y.0).abs()))?;
-        let edge = match bend_making(&self.sheet, r).or_else(|| contour_bend(&self.sheet, &self.recipes, r)) {
+            .filter(|(_, (a, b))| (off(*a) - off(*b)).abs() <= small && off(*a).abs() <= band + small)
+            .min_by(|(_, x), (_, y)| off(x.0).abs().total_cmp(&off(y.0).abs()))?;
+        let made = match bend_making(&self.sheet, r).or_else(|| contour_bend(&self.sheet, &self.recipes, r)) {
             None => sketch_line(&self.sheet, &self.sketch_curves, r, a, b),
-            Some((an, span)) => edge_of_bend(&self.sheet, &outline, an, span, a, b),
-        }?;
+            Some((an, span)) => {
+                let outline: Vec<(Vec2, Vec2)> = outline.iter().map(|(_, line)| *line).collect();
+                edge_of_bend(&self.sheet, &outline, an, span, a, b)
+            }
+        };
+        let edge = match made {
+            Some(edge) => edge,
+            None => {
+                let origins = self.panel_origins(panel);
+                let [source] = origins.outer.get(at)?.as_deref()? else { return None };
+                RimEdge::Converted { edge: source.edge, faces: source.faces }
+            }
+        };
         Some(SheetPart::Rim { panel: key, edge })
+    }
+
+    /// The rim of the panel with key `panel` on edge `edge` of the body it was converted from
+    /// (between `faces`), by where it lies to the bend that makes the panel, as [`rim_edges`] tells
+    /// a bent panel's rims apart: what builds up to 0.51.2 named it by. None on a panel no bend
+    /// makes, and where the edge gives several rims that lie otherwise.
+    pub(crate) fn converted_rim_by_bend(&self, panel: &str, edge: usize, faces: [usize; 2]) -> Option<RimEdge> {
+        let i = self.sheet.panels.iter().position(|p| p.name == panel)?;
+        let (an, (lo, hi)) = bend_making(&self.sheet, i).or_else(|| contour_bend(&self.sheet, &self.recipes, i))?;
+        let origins = self.panel_origins(i);
+        let segs = &self.sheet.panels.get(i)?.region.outer.segs;
+        let lines: Vec<(usize, (Vec2, Vec2))> = segs
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| match *s {
+                Seg2::Line { a, b } if a.dist(b) > 1e-9 => Some((k, (a, b))),
+                _ => None,
+            })
+            .collect();
+        let outline: Vec<(Vec2, Vec2)> = lines.iter().map(|(_, line)| *line).collect();
+        let mut found = None;
+        for (k, (a, b)) in lines {
+            let Some([source]) = origins.outer.get(k).and_then(|s| s.as_deref()) else { continue };
+            if source.edge != edge || source.faces != faces {
+                continue;
+            }
+            let by_bend = |lo: f64| edge_of_bend(&self.sheet, &outline, an, (lo, hi), a, b);
+            let Some(rim) = by_bend(lo) else { continue };
+            // An edge past both ends of the bend is a rim at each: past its far end also where the
+            // bend is taken to start before every edge.
+            let both = rim == RimEdge::Past { at_origin: true } && by_bend(f64::NEG_INFINITY).is_some();
+            if both || found.replace(rim.clone()).is_some_and(|other| other != rim) {
+                return None;
+            }
+        }
+        found
     }
 
     /// Keeps what names the walls of a hole the cut `feature` makes in the panel with key `panel`
@@ -713,7 +771,7 @@ impl SurfaceSheet {
                 }
             })
             .collect();
-        self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None });
+        self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None, unnamed_before: false });
     }
 }
 
