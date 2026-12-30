@@ -111,6 +111,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             for (setting, help, target, legacy) in [
                 (
+                    setting::default_units_for_imports as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
+                    "prefs.default_units_for_imports_tip",
+                    "default_units_for_imports",
+                    "Open STEP and other files in the units of new designs",
+                ),
+                (
                     setting::step_values as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
                     "ui.step_values_tip",
                     "step_values",
