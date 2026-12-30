@@ -191,7 +191,7 @@
   "widget": "Revolute"
  },
  {
-  "widget": "OK"
+  "widget": "Done"
  },
  {
   "call": "engine.execute",

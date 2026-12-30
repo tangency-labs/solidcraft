@@ -1,1 +1,0 @@
-exchange: a point level with the tip of a cone is no longer read on the wrong side of the cone when a STEP file with a cavity or a cone's tip is read (#37969)
