@@ -85,6 +85,8 @@
 //!   is `topology::brep::p2::notify` on an empty notify state (no B-rep cache, no
 //!   attribute state on the heal path).
 
+use std::collections::BTreeMap;
+
 use crate::boolean::merge::p1::MergeState;
 use crate::boolean::merge::p2::MergeOperand;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
@@ -617,6 +619,7 @@ fn one_curve(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<bool> {
 ///
 /// Those of the curve evaluation (upstream then reports not interior); a null curve or
 /// vertex pointer upstream dereferences.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
 pub fn check_interior_edge(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tol: f64) -> Result<bool> {
     // Check common simple case first. Note, negative tol excludes the ends.
     let domain = edge::interval(b, e)?;
@@ -648,10 +651,7 @@ pub fn check_interior_edge(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tol: f64) ->
         return Ok(false);
     }
     let v = vertex_of(edge::other_vertex(b, e, Some(v))?)?;
-    if crv_pt.distance(vertex::point(b, v)?) <= tol {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(!(crv_pt.distance(vertex::point(b, v)?) <= tol))
 }
 
 /// Why [`test_and_split_edge`] did not split (`sReasonType`).
@@ -1068,6 +1068,9 @@ pub struct Stitch<'c> {
     /// edges are not squeezed). For sheets that are each the image of a face of one valid
     /// body (the offset executive's), whose vertices an edge joins are two by construction.
     pub(crate) keep_edge_ends: bool,
+    /// Two loose copies of each known shared edge, in both directions. Only the
+    /// solid stitch uses these pairs: it neither splits nor squeezes the edges.
+    pub(crate) edge_pairs: Option<&'c BTreeMap<EdgeId, EdgeId>>,
     /// Not upstream (tangency-labs/solidcraft#38412): the faces to join at their seam before any
     /// other pair is, where more than two sheets end on one curve and the order the edges are
     /// stored in would choose; empty by default, and then the gluing is upstream's.
@@ -1304,7 +1307,9 @@ impl<'c> Stitch<'c> {
     /// final trims and faces: each live edge's tolerance is raised to cover the proved
     /// distance of its curve from each face a join gave it that holds none of its trims
     /// ([`crate::topology::edgeuse::p3::cover_joined_faces`]). A trim set or fitted after the
-    /// join raised the tolerance for its own face when it was set, so only trimless faces
+    /// join raised the tolerance for its own face when it was set, and one the edge brought
+    /// into the stitch is covered by the stitch's entry points
+    /// ([`crate::topology::edgeuse::p3::cover_joined_trims`]), so only trimless faces
     /// are covered here, against the faces and curve the operation ends with. `outcome` is
     /// the operation's; after a failure the covers still run (the joins made stand), unless
     /// it was cancelled or unported, and the failure is returned.
@@ -1472,6 +1477,7 @@ impl<'c> Stitch<'c> {
             remove_laminar_slivers: false,
             strict_tolerance: false,
             keep_edge_ends: false,
+            edge_pairs: None,
             join_first: Vec::new(),
             report_gaps: None,
             pending_covers: Vec::new(),

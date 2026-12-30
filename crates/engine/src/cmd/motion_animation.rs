@@ -3,7 +3,7 @@
 //! installed ([`crate::capture`]) and written as an animated GIF or a folder of PNG frames. Sampled
 //! on a copy, as a trace is: the design is not changed, nor its placements.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use cad_values::Vec3;
 use serde_json::{Map, Value};
@@ -204,7 +204,7 @@ pub(super) fn export_with_budget(
         }
         Motion::None | Motion::Drive(..) => crate::view::home_camera(s),
     };
-    let cam = camera(s, home, p.get("camera"), cmd)?;
+    let mut cam = camera(s, home, p.get("camera"), cmd)?;
     let camera_keys = p
         .get("camera_keys")
         .map(|v| -> Result<Vec<ResolvedCameraKey>> {
@@ -242,6 +242,24 @@ pub(super) fn export_with_budget(
     solidcraft_io::vfs::check(path).map_err(io)?;
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
     let cuts = s.section_cuts();
+    if matches!(motion, Motion::Drive(..)) && s.camera.is_none() && p.get("camera").is_none() && camera_keys.is_none() {
+        // The largest excursion need not be at either end or the midpoint. Replay the
+        // export samples in order with a separate plan so model keys and contact history
+        // cannot change the first rendered frame. Fit once to avoid a moving camera.
+        let (_, mut preview) = prepare_motion(s, p, cmd, false)?;
+        let mut staging = frame_session(s);
+        staging.clear_pending_moves();
+        let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+        let mut stop = None;
+        let mut unmoved = Vec::new();
+        for k in 0..n {
+            advance_frame(&mut staging, &mut preview, k, n, &mut stop, &mut unmoved)?;
+            bounds = bounds.union(&crate::view::bounds(&staging)?);
+        }
+        if !bounds.is_empty() && !cam.fit_aspect(&solidcraft_render::view_bounds(&bounds), f64::from(width) / f64::from(height)) {
+            return Err(bad(cmd, "motion exceeds the camera framing range"));
+        }
+    }
     let mut ctx = RenderCtx {
         section: &cuts,
         guides,
@@ -464,23 +482,12 @@ fn camera(s: &Session, home: impl FnOnce() -> Result<Camera>, given: Option<&Val
 }
 
 fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotMotion> {
-    let transforms: HashMap<u64, Mat> =
-        s.doc.occurrences.iter().map(|o| (o.id, s.pending_moves.get(&o.id).copied().unwrap_or(o.transform))).collect();
     let mut out = Vec::new();
     for tr in tracked {
-        let mut world_now = solidcraft_doc::IDENTITY;
-        let mut valid = true;
-        for id in &tr.path {
-            let Some(m) = transforms.get(id) else {
-                valid = false;
-                break;
-            };
-            world_now = solidcraft_doc::mat_mul(&world_now, m);
-        }
-        if !valid {
-            continue;
-        }
-        let delta = solidcraft_doc::mat_mul(&world_now, &tr.inv_base);
+        // Match the shown placement used to upload the base scene, including each flexible
+        // occurrence's own pose and any pending move, rather than its shared definition.
+        let Ok(placement) = s.occurrence_placement(&tr.path) else { continue };
+        let delta = solidcraft_doc::mat_mul(&placement.world, &tr.inv_base);
         if !solidcraft_doc::is_identity(&delta) {
             let rows: [[f32; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| delta[c][r] as f32));
             out.push((tr.slot, rows));

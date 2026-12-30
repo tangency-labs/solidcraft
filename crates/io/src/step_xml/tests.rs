@@ -887,3 +887,235 @@ fn names_in_another_encoding() {
         assert_eq!(read(&bytes).unwrap().structure.parts[1].label(), "Mutter ü");
     }
 }
+
+// Small Domain Model projections. The two supplier readings deliberately share a unit.
+// The expected ownership below is independent of both element order and numerical order.
+const INSPECTION_E2: &str = "http://standards.iso.org/iso/ts/10303/-4442/-ed-1/tech/xml-schema/domain_model";
+const INSPECTION_E4: &str = "https://standards.iso.org/iso/ts/10303/-4442/ed-5/tech/xml-schema/domain_model";
+
+fn inspection_e2(evaluation: &str, measurement: &str, value: &str) -> String {
+    format!(
+        r#"<EvaluatedCharacteristic uid="{evaluation}">
+    <ActualCharacteristic uid="{measurement}"><MeasuredCharacteristics>
+      <PropertyValueAssignment uid="a-{measurement}">
+        <PropertyValue uid="v-{measurement}" xsi:type="n0:NumericalValue"><Unit uidRef="u-mm"/><ValueComponent>{value}</ValueComponent></PropertyValue>
+      </PropertyValueAssignment>
+    </MeasuredCharacteristics></ActualCharacteristic>
+    </EvaluatedCharacteristic>"#
+    )
+}
+
+fn inspection_link(evaluation: &str, measurement: &str) -> String {
+    format!(r#"<EvaluatedCharacteristic uid="{evaluation}"><ActualCharacteristic uidRef="{measurement}"/></EvaluatedCharacteristic>"#)
+}
+
+fn inspection_reading(measurement: &str, value: &str) -> String {
+    format!(
+        r#"<MeasuredCharacteristic uid="{measurement}">
+      <MeasuredCharacteristics uid="v-{measurement}" xsi:type="n0:NumericalValue">
+        <Unit uidRef="u-mm"/><ValueComponent>{value}</ValueComponent>
+      </MeasuredCharacteristics>
+    </MeasuredCharacteristic>"#
+    )
+}
+
+#[test]
+fn inspection_embedded_and_referenced_readings_have_the_same_owners() {
+    let second = inspection_e2("e2", "m1", "8.012");
+    let first = inspection_e2("e1", "m2", "8.006");
+    let embedded = file_in(INSPECTION_E2, &format!("{MM}<Activity uid=\"check\">{second}{first}</Activity>"));
+    let links = inspection_link("e1", "m2") + &inspection_link("e2", "m1");
+    let values = inspection_reading("m1", "8.012") + &inspection_reading("m2", "8.006");
+    for (schema, input) in [
+        (Schema::Edition2, embedded),
+        (Schema::Edition3, file(&format!("{links}{values}{MM}"))),
+        (Schema::Edition4, file_in(INSPECTION_E4, &format!("{MM}{values}{links}"))),
+    ] {
+        let data = read_inspections(input.as_bytes()).unwrap();
+        assert_eq!(data.schema, schema);
+        assert_eq!((data.evaluations.len(), data.measurements.len()), (2, 2));
+        for (evaluation, uid, value) in [("e1", "m2", 8.006), ("e2", "m1", 8.012)] {
+            assert_eq!(data.evaluations[evaluation], uid);
+            assert_eq!(data.measurements[uid], Measurement { value, unit: LengthUnit::MILLIMETRE, unit_uid: "u-mm".into() });
+        }
+        if schema != Schema::Edition3 {
+            assert_eq!(read(input.as_bytes()), Err(Error::Edition(schema)));
+        }
+    }
+}
+
+#[test]
+fn inspection_sharing_is_local_to_one_member() {
+    let member = |reading: &str| file(&[MM, &inspection_link("a", "m"), reading, &inspection_link("b", "m")].concat());
+    let first = read_inspections(member(&inspection_reading("m", "8.006")).as_bytes()).unwrap();
+    let second = read_inspections(member(&inspection_reading("m", "8.012")).as_bytes()).unwrap();
+    for (data, value) in [(first, 8.006), (second, 8.012)] {
+        assert_eq!(data.evaluations["a"], "m");
+        assert_eq!(data.evaluations["b"], "m");
+        assert_eq!(data.measurements.len(), 1);
+        assert_eq!(data.measurements["m"].value, value);
+    }
+    for wrong in [
+        String::new(),
+        r#"<Part uid="m"/>"#.to_string(),
+        inspection_reading("m", "8.006") + r#"<Other uid="m"/>"#,
+        inspection_reading("m", "8.012") + &inspection_reading("m", "8.006"),
+    ] {
+        let why = read_inspections(member(&wrong).as_bytes()).unwrap_err().to_string();
+        assert!(why.contains("`m`"), "{why}");
+    }
+}
+
+#[test]
+fn inspection_follows_the_value_unit_even_when_the_assembly_default_is_different() {
+    let inch = r#"<Unit uid="u-in"><Name><ClassString>inch</ClassString></Name></Unit>"#;
+    let reading = inspection_reading("m", "0.375").replace("u-mm", "u-in");
+    let xml = file(&[MM, inch, &reading, &inspection_link("e", "m")].concat());
+    let data = read_inspections(xml.as_bytes()).unwrap();
+    let m = &data.measurements[&data.evaluations["e"]];
+    assert_eq!((m.value, m.unit_uid.as_str(), m.unit.mm), (0.375, "u-in", 25.4));
+}
+
+#[test]
+fn inspection_refuses_two_assignments_instead_of_picking_one() {
+    let original = inspection_e2("e", "bore", "8.006");
+    let pair = original.replace(
+        "</MeasuredCharacteristics>",
+        r#"<PropertyValueAssignment uid="another">
+        <PropertyValue uid="other" xsi:type="n0:NumericalValue"><Unit uidRef="u-mm"/><ValueComponent>8.012</ValueComponent></PropertyValue>
+    </PropertyValueAssignment></MeasuredCharacteristics>"#,
+    );
+    let why = read_inspections(file_in(INSPECTION_E2, &format!("{MM}{pair}")).as_bytes()).unwrap_err().to_string();
+    assert!(why.contains("`bore`") && why.contains("exactly one PropertyValueAssignment"), "{why}");
+}
+
+#[test]
+fn inspection_binding_comes_from_the_namespace_and_not_a_location_hint() {
+    let records = format!("{MM}{}{}", inspection_link("e", "m"), inspection_reading("m", "8.006"));
+    let xml = file(&records).replace(&format!("{ED3} DomainModel.xsd"), &format!("{INSPECTION_E2} DomainModel.xsd"));
+    assert_eq!(read_inspections(xml.as_bytes()).unwrap().schema, Schema::Edition3);
+    for wrong in [
+        file_in(INSPECTION_E2, &records),
+        file_in(&INSPECTION_E2.replace("-ed-1", "ed-2"), &format!("{MM}{}", inspection_e2("e", "m", "8.006"))),
+        file_in(&INSPECTION_E4.replace("ed-5", "ed-4"), &records),
+        file(&format!("{MM}{}", inspection_e2("e", "m", "8.006"))),
+        xml.replace(&format!(r#"xmlns:n0="{ED3}""#), ""),
+        xml.replace("uidRef=\"m\"", "uidRef=\"m\" href=\"other.stpx\""),
+        xml.replace("<MeasuredCharacteristic ", "<MeasuredCharacteristic xmlns=\"urn:foreign\" "),
+        xml.replace(r#"uidRef="m""#, r#"uidRef="m" documentRef="foreign""#),
+        xml.replace("n0:NumericalValue", "other:NumericalValue"),
+        xml.replace("n0:NumericalValue", "n0:other:NumericalValue"),
+        xml.replace("n0:AP242DataContainer", "n0:OtherContainer"),
+        xml.replace(r#"uid="m""#, r#"uid="m" xsi:type="n0:Part""#),
+        xml.replace(r#"uidRef="m""#, r#"uidRef="other.stpx#m""#),
+        xml.replace("<MeasuredCharacteristic ", "<Other><MeasuredCharacteristic ")
+            .replace("</MeasuredCharacteristic>", "</MeasuredCharacteristic></Other>"),
+        xml.replace("<ActualCharacteristic", r#"<ActualCharacteristic uidRef="m"/><ActualCharacteristic"#),
+        xml.replace("<ValueComponent>", "<ValueComponent>9.500</ValueComponent><ValueComponent>"),
+        xml.replace("<Prefix>", "<Prefix><ClassString>micro</ClassString></Prefix><Prefix>"),
+        xml.replace("8.006", "NaN"),
+        xml.replace("8.006", "1e400"),
+        xml.replace("8.006", "8.006<Extra/>"),
+        xml.replace("uidRef=\"u-mm\"", "uidRef=\"missing\""),
+        xml.replace(">length<", ">time<"),
+    ] {
+        assert!(read_inspections(wrong.as_bytes()).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn inspection_type_aliases_follow_the_namespace_in_scope_in_each_edition() {
+    let xsi = "http://www.w3.org/2001/XMLSchema-instance";
+    let linked = inspection_link("e", "m") + &inspection_reading("m", "8.006");
+    for (ns, records) in [(INSPECTION_E2, inspection_e2("e", "m", "8.006")), (ED3, linked.clone()), (INSPECTION_E4, linked)] {
+        let xml = file_in(ns, &format!("{MM}{records}"));
+        let alias = format!(r#"xmlns:i="{xsi}" xmlns:dm="{ns}""#);
+        let original = format!(r#"xmlns:xsi="{xsi}""#);
+        let typed = xml.replace(r#"xsi:type="n0:NumericalValue""#, r#"i:type="dm:NumericalValue""#);
+        for valid in [
+            xml.replace(&original, &format!("{original} {alias}")),
+            typed.replace(&original, &format!("{alias} {original}")),
+            typed.replace(r#"i:type="dm:NumericalValue""#, &format!(r#"i:type="dm:NumericalValue" {alias}"#)),
+            typed
+                .replace("<DataContainer ", &format!("<DataContainer {alias} "))
+                .replace(r#"<Unit uid="u-mm">"#, r#"<Unit uid="u-mm" i:type="dm:Unit" xmlns:type="urn:other">"#)
+                .replace("<ValueComponent>", r#"<ValueComponent i:nil="0">"#),
+        ] {
+            let data = read_inspections(valid.as_bytes()).unwrap();
+            assert_eq!(data.evaluations["e"], "m");
+            assert_eq!(data.measurements["m"], Measurement { value: 8.006, unit: LengthUnit::MILLIMETRE, unit_uid: "u-mm".into() });
+        }
+        for wrong in [
+            xml.replace("<ValueComponent>", r#"<ValueComponent uidRef="x">"#),
+            xml.replace("<ValueComponent>", r#"<ValueComponent xsi:nil="true">"#),
+            xml.replace(r#"<Unit uid="u-mm">"#, r#"<Unit uid="u-mm" xsi:type="n0:Part">"#),
+        ] {
+            assert!(matches!(read_inspections(wrong.as_bytes()), Err(Error::Inspection(_))), "{wrong}");
+        }
+    }
+}
+
+#[test]
+fn inspection_namespace_shadowing_stops_at_the_end_of_an_element() {
+    let records = inspection_link("e", "m") + &inspection_reading("m", "8.006");
+    let xml = file(&format!("{MM}{records}"));
+    let shadow = r#"<Other xmlns:n0="urn:foreign"><Child/></Other><Other xmlns:xsi="urn:other"/>"#;
+    let restored = xml.replace("<MeasuredCharacteristic ", &format!("{shadow}<MeasuredCharacteristic "));
+    assert_eq!(read_inspections(restored.as_bytes()).unwrap().measurements["m"].value, 8.006);
+    for wrong in [
+        xml.replace("<MeasuredCharacteristic ", r#"<MeasuredCharacteristic xmlns:n0="urn:foreign" "#),
+        xml.replace("<MeasuredCharacteristic ", r#"<MeasuredCharacteristic xmlns:xsi="urn:foreign" "#),
+        xml.replace("n0:NumericalValue\"", &format!("n0:NumericalValue\" xmlns:n0=\"{INSPECTION_E4}\"")),
+        xml.replace("n0:NumericalValue\"", r#"n0:NumericalValue" xmlns:xsi="urn:foreign""#),
+        xml.replace("<MeasuredCharacteristic ", &format!(r#"<Other xmlns:dm="{ED3}"/><MeasuredCharacteristic "#))
+            .replace("n0:NumericalValue", "dm:NumericalValue"),
+        xml.replace("<MeasuredCharacteristics ", r#"<MeasuredCharacteristics xmlns:i="http://www.w3.org/2001/XMLSchema-instance" i:type="n0:Part" "#),
+    ] {
+        assert!(matches!(read_inspections(wrong.as_bytes()), Err(Error::Inspection(_))), "{wrong}");
+    }
+}
+
+#[test]
+fn inspection_conflicting_numbers_and_unit_types_leave_the_assembly_intact() {
+    let parts = read_ok(&bracket()).structure;
+    let records = inspection_link("e", "m") + &inspection_reading("m", "8.006");
+    let xml = bracket().replace("</DataContainer>", &format!("{records}</DataContainer>"));
+    let component = |attrs: &str| xml.replace("<ValueComponent>", &format!("<ValueComponent {attrs}>"));
+    let valid = component(r#"xsi:nil="false""#);
+    let linked = read_ok(&valid);
+    assert_eq!(linked.structure, parts);
+    assert!(linked.warnings.iter().any(|w| w.contains("`e` uses `m` (8.006 mm)")), "{:?}", linked.warnings);
+    for (wrong, reason) in [
+        (component(r#"uidRef="x""#), "uidRef"),
+        (component(r#"uidRef="x" xsi:nil="true""#), "ValueComponent"),
+        (component(r#"xsi:nil="1""#), "ValueComponent"),
+        (component(r#"xsi:nil="unknown""#), "ValueComponent"),
+        (component(r#"xsi:nil="false" i:nil="0" xmlns:i="http://www.w3.org/2001/XMLSchema-instance""#), "ValueComponent"),
+        (component(r#"i:nil="true" xmlns:i="http://www.w3.org/2001/XMLSchema-instance""#), "ValueComponent"),
+        (component(r#"xsi:nil="false" xmlns:xsi="urn:other""#), "ValueComponent"),
+        (xml.replace(r#"<Unit uid="u-mm">"#, r#"<Unit uid="u-mm" xsi:type="n0:Part">"#), "wrong unit"),
+    ] {
+        let why = read_inspections(wrong.as_bytes()).unwrap_err().to_string();
+        assert!(why.contains(reason), "{why}");
+        let result = read_ok(&wrong);
+        assert_eq!(result.structure, parts);
+        assert!(result.warnings.iter().any(|w| w.contains(&why)), "{:?}", result.warnings);
+        assert!(!result.warnings.iter().any(|w| w.contains("8.006")));
+    }
+}
+
+#[test]
+fn inspection_assembly_reports_the_link_or_its_failure_and_keeps_the_same_parts() {
+    let original = bracket();
+    let parts = read_ok(&original).structure;
+    let add = |reading: &str| {
+        let activity = format!("<Activity uid=\"check\">{}</Activity>", inspection_link("e", "m"));
+        read_ok(&original.replace("</DataContainer>", &format!("{activity}{reading}</DataContainer>")))
+    };
+    let linked = add(&inspection_reading("m", "8.006"));
+    assert_eq!(linked.structure, parts);
+    assert!(linked.warnings.iter().any(|w| w.contains("`e` uses `m` (8.006 mm)")), "{:?}", linked.warnings);
+    let broken = add("");
+    assert_eq!(broken.structure, parts);
+    assert!(broken.warnings.iter().any(|w| w.contains("`e`") && w.contains("missing or wrong measurement `m`")), "{:?}", broken.warnings);
+}
