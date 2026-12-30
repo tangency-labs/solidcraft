@@ -3150,17 +3150,6 @@ fn look_key(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::
     h.finish()
 }
 
-/// How `mesh`, drawn for the weld bead `name`, lies along its run ([`BeadStrips`]): a Move's preview
-/// lays the bead's texture on it as the model does.
-pub(crate) fn bead_strips(
-    app: &SolveApp,
-    name: &str,
-    mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>,
-    dome: bool,
-) -> std::sync::Arc<solidcraft_engine::weld_beads::Strips> {
-    app.viewport.bead_strips.of(app, name, mesh, dome)
-}
-
 /// A body's own colour (its look, or its component's identification colour, else the theme's)
 /// and each face's (a face with a look of its own takes that), opaque: how a Move's preview draws
 /// the bodies it moves, so they keep their look while they move.
