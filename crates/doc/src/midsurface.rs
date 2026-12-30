@@ -6269,6 +6269,24 @@ mod tests {
         }
     }
 
+    /// A 300 x 300 x 2 plate with a 20 x 20 tube under it, 100 long and open at both ends, the plate
+    /// its fourth wall, and a pad on it, 3 high. The pair across the tube is small enough for a patch
+    /// on the plate, but no longer competes with it: it says nothing of the pad. A pad on a ninth of
+    /// the plate leaves it for a decision, one of 10 x 10 doesn't.
+    #[test]
+    fn a_tube_under_a_plate_does_not_change_what_a_pad_on_it_means() {
+        let plate = cuboid([0.0, 0.0, 0.0], [300.0, 300.0, 2.0]);
+        let channel = less(&cuboid([200.0, 100.0, -18.0], [220.0, 200.0, 0.0]), &cuboid([202.0, 99.0, -16.0], [218.0, 201.0, 1.0]));
+        let part = union(&plate, &channel);
+        // The tube's bottom and sides; the pairs across it, both ways.
+        let (tube, across) = ([2.0; 3], [20.0; 2]);
+        let large = analyze(&union(&part, &cuboid([20.0, 20.0, 2.0], [120.0, 120.0, 5.0])), &opts(21.0)).unwrap();
+        assert_eq!(settled(&large), [tube.to_vec(), [&[2.0, 5.0][..], &across].concat()], "{:?}", large.pairs);
+        // The small pad's sides are 10 apart.
+        let small = analyze(&union(&part, &cuboid([20.0, 20.0, 2.0], [30.0, 30.0, 5.0])), &opts(21.0)).unwrap();
+        assert_eq!(settled(&small), [[&[2.0][..], &tube].concat(), [&[5.0, 10.0, 10.0][..], &across].concat()], "{:?}", small.pairs);
+    }
+
     /// A closed channel round a solid core in a 100 x 100 x 10 plate, 86 x 86 outside and 60 x 60
     /// inside: the skins over it reach over 7396 of the plate's 10000 mm² with the core, but hide a
     /// hollow over 3796 only.
