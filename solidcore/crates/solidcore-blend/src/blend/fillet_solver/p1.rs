@@ -2367,6 +2367,47 @@ pub(crate) fn period_name_nearest(
     uv: Point2,
     near: Point2,
 ) -> Result<Point2> {
+    name_nearest(k, surface, seam_periods(k, surface)?, uv, near)
+}
+
+/// Not upstream (tangency-labs/solidcraft#12432): [`period_name_nearest`], and also round the
+/// axis of a surface that does not close itself but does once it is continued as itself (the wall
+/// of a cylinder less than a whole turn round, [`closed_turn`]): the solve of a rail's end takes
+/// it so, and can name the end a whole turn away from the wall.
+///
+/// # Errors
+///
+/// Those of [`period_name_nearest`] and [`closed_turn`].
+pub(crate) fn turn_name_nearest(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    near: Point2,
+) -> Result<Point2> {
+    let mut periods = seam_periods(k, surface)?;
+    if let Some(turns) = closed_turn(k, surface)? {
+        for (period, turn) in periods.iter_mut().zip(turns) {
+            if let (None, Some((turn, true))) = (*period, turn) {
+                *period = Some(turn);
+            }
+        }
+    }
+    name_nearest(k, surface, periods, uv, near)
+}
+
+/// The name of the point `uv` of `surface` nearest `near`, moved by whole `periods` only, as
+/// [`period_name_nearest`] says.
+///
+/// # Errors
+///
+/// Those of the singularity test.
+fn name_nearest(
+    k: &Kernel,
+    surface: &Surface,
+    periods: [Option<Extent1d>; 2],
+    uv: Point2,
+    near: Point2,
+) -> Result<Point2> {
     let sing = match surface.is_singularity(k, near, EFF_ZERO, false) {
         Ok(sing) => sing,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -2381,7 +2422,6 @@ pub(crate) fn period_name_nearest(
                 && matches!(sing.direction, SurfParamType::Neither | SurfParamType::Both))
     };
     let mut named = uv;
-    let periods = seam_periods(k, surface)?;
     for (period, (value, near, dir)) in periods.iter().zip([
         (&mut named.x, near.x, SurfParamType::U),
         (&mut named.y, near.y, SurfParamType::V),

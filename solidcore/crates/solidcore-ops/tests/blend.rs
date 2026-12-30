@@ -57015,6 +57015,96 @@ fn a_round_just_too_large_for_a_wall_rolls_onto_its_top_edge() {
     }
 }
 
+/// #12432: a plate `width` wide whose end is an arc from corner to corner bulging by a third of
+/// the width, its corners (100, 0) and (100, `width`). Each is rounded by `r`, which a round
+/// touching the arc at `phi` from its middle has, at `turned` about the z axis and `shift` from the
+/// origin, all sizes times `scale`. At `width / 2` the round touches the arc's middle, where the
+/// ball is nearly as large as the arc: its centre is then within a tenth of the arc's radius of the
+/// arc's own centre, and so is that of its mirror image on the arc's far side. The rails' ends
+/// were sought from there at one end of the edge, and the round was refused ("would take off part
+/// of the body beyond its sheet") at 9.95 to 10.05 of a plate 20 wide.
+///
+/// Exact: the round takes off the corner's patch between the plate's straight side, the arc and
+/// the ball's circle: the quadrilateral of the ball's centre, its two contacts and the corner,
+/// with the arc's segment and without the ball's sector.
+fn arc_ended_plate_round(width: f64, phi: f64, turned: f64, shift: f64, scale: f64, far: bool) {
+    let (height, bulge) = (8.0, width / 3.0);
+    let big_r = (width * width / 4.0 + bulge * bulge) / (2.0 * bulge);
+    let (cx, cy) = (100.0 + bulge - big_r, width / 2.0);
+    let half = (width / 2.0 / big_r).asin();
+    let r = (cy + big_r * phi.sin()) / (1.0 + phi.sin());
+    let place = |x: f64, y: f64, z: f64| {
+        let (x, y) = (scale * x, scale * y);
+        let (sin, cos) = turned.sin_cos();
+        [shift + x * cos - y * sin, x * sin + y * cos, scale * z]
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: place(a[0], a[1], 0.0),
+        end: place(b[0], b[1], 0.0),
+    };
+    let profile = [
+        line([0.0, 0.0], [100.0, 0.0]),
+        Curve::Arc {
+            center: place(cx, cy, 0.0),
+            axis: [0.0, 0.0, 1.0],
+            reference: [turned.cos(), turned.sin(), 0.0],
+            radius: scale * big_r,
+            start: -half,
+            end: half,
+        },
+        line([100.0, width], [0.0, width]),
+        line([0.0, width], [0.0, 0.0]),
+    ];
+    let up = [0.0, 0.0, 1.0];
+    let b = extrude(
+        &profile,
+        up,
+        scale * height,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let before = volume(&b);
+    let corner = if far { width } else { 0.0 };
+    let e = nearest_edge(&b, place(100.0, corner, height / 2.0));
+    let what = format!("width {width} r {r} turned {turned} shift {shift} scale {scale} far {far}");
+    blend(&b, Blend::Round, &[e], &[scale * r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {report}");
+    assert_eq!(b.counts().unwrap()[0], 7, "{what}");
+    // the ball's centre, and its contact with the arc
+    let ball_x = cx + (big_r - r) * phi.cos();
+    let (qx, qy) = (cx + big_r * phi.cos(), cy + big_r * phi.sin());
+    let across = [[ball_x, 0.0], [100.0, 0.0], [qx, qy], [ball_x, r]];
+    let quad = (0..4)
+        .map(|i| (across[i], across[(i + 1) % 4]))
+        .map(|(a, b)| 0.5 * (a[0] * b[1] - b[0] * a[1]))
+        .sum::<f64>();
+    let swept = half + phi;
+    let segment = 0.5 * big_r * big_r * (swept - swept.sin());
+    let sector = 0.5 * r * r * (PI / 2.0 + phi);
+    let want = scale.powi(3) * height * (quad + segment - sector);
+    let removed = before - volume(&b);
+    assert!(
+        (removed - want).abs() <= 1e-9 * before,
+        "{what}: removed {removed}, not {want}"
+    );
+}
+
+#[test]
+fn a_round_that_ends_at_the_middle_of_an_arc_end_builds() {
+    all_fixes();
+    for width in [20.0, 30.0] {
+        for phi in [-45.0_f64, -12.0, -4.5, -3.0, 0.0, 0.5, 3.0, 6.0, 20.0, 45.0] {
+            for far in [false, true] {
+                arc_ended_plate_round(width, phi.to_radians(), 0.0, 0.0, 1.0, far);
+            }
+        }
+    }
+}
+
 /// #41435 on a round ledge: a boss of radius 5.5 on a disc of radius 8, the foot's round only just wider
 /// than the 2.5 between them. It was refused up to 2.52, and built from there on. The ball touches
 /// the boss's wall and the disc's edge; the round is summed in rings, each as high as the ball's
@@ -57383,6 +57473,21 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
                     "{case}: {added}, want {want}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn a_round_that_ends_at_the_middle_of_an_arc_end_builds_wherever_the_plate_lies() {
+    all_fixes();
+    for phi in [-3.0_f64, 0.0, 3.0] {
+        let phi = phi.to_radians();
+        for turned in [15.0_f64, 90.0, 200.0] {
+            arc_ended_plate_round(20.0, phi, turned.to_radians(), 0.0, 1.0, false);
+        }
+        arc_ended_plate_round(20.0, phi, 0.3, 1000.0, 1.0, false);
+        for scale in [0.01, 100.0] {
+            arc_ended_plate_round(20.0, phi, 0.3, 0.0, scale, false);
         }
     }
 }

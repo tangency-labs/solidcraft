@@ -208,10 +208,11 @@ use std::borrow::Cow;
 
 use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::FilletCorner;
-use crate::blend::fillet_custom_solver::ConstantRadiusAssistedFs;
+use crate::blend::fillet_custom_solver::{ConstantRadiusAssistedFs, OffsetSurface};
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{
-    FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
+    turn_name_nearest, FilletSolver, FilletSolverOps, FilletSolverType, FilletSurfaceGeneratorType,
+    SeamDomain,
 };
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p3::PointSolveOptions;
@@ -1575,6 +1576,68 @@ fn own_rail_end(
     Ok(found)
 }
 
+/// Where rail `rail_index` of `g` ends on `side_eu`, on the ball that rolls along the solver's own
+/// edge (tangency-labs/solidcraft#12432): solved from both contacts of that ball's section at the
+/// corner `vertex` ([`own_corner_section`]). The side edge's parameter, `tsect` then the end's
+/// section; `None` where the section or the end is not found.
+///
+/// # Errors
+///
+/// Those of [`corner_section_on_side_edge`], the drop and [`own_rail_end`].
+fn end_on_own_ball(
+    fb: &mut FilletBrep,
+    k: &Kernel,
+    g: FilletGeomId,
+    solvers: &mut RailSolvers<'_>,
+    target: &mut Brep,
+    vertex: VertexId,
+    rail_index: usize,
+    side_eu: EdgeuseId,
+    tsect: &mut TsectPnt,
+) -> Result<Option<f64>> {
+    let side_edge =
+        eu1::edge(target, side_eu)?.ok_or_else(|| edge_use_without_edge(OP_RAIL_EU, side_eu))?;
+    let interval = edge::interval(target, side_edge)?;
+    let si = RailSolvers::geom_solver(fb, g)?;
+    let guess = corner_section_on_side_edge(
+        k,
+        solvers.solver_ops_mut(si)?,
+        target,
+        Some(vertex),
+        rail_index,
+        side_edge,
+        &interval,
+        true,
+    )?;
+    let Some((mut guess, uv)) = guess.and_then(|guess| Some((guess, guess.other?))) else {
+        return Ok(None);
+    };
+    let at = target.vertex(vertex)?.point;
+    // named beside the wall, not whole turns round its cylinder
+    if let Some(other) = solvers.offset_surface(fb, g, 1 - rail_index)? {
+        let base = other.base_surface();
+        let domain = base.natural_uv_domain_with_nurb(k)?;
+        let foot = base.drop_point::<NoObject>(k, at, &domain, &DropPointOptions::default())?;
+        if foot.success {
+            guess.other = Some(turn_name_nearest(k, base, uv, foot.result_uv)?);
+        }
+    }
+    own_rail_end(
+        fb,
+        k,
+        g,
+        solvers,
+        target,
+        None,
+        rail_index,
+        side_eu,
+        guess.t,
+        Some(guess),
+        Some(at),
+        tsect,
+    )
+}
+
 /// Side-edge metadata and initial curve-parameter guesses for `rail_edgeuse_intersect`
 /// along `side_eu` starting from its `cp_vertex` end (using `radius`, when present, for
 /// the first radius-based guess).
@@ -1838,22 +1901,60 @@ fn own_section(
     };
     // the ball's centre and its contacts, read past a face's end as the solve read them
     ops.setup_offset_values(&section, None)?;
-    let (Some(first), Some(second)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) else {
+    own_section_of(k, ops.solver(), at, normal, &section)
+}
+
+/// `section`, a ball's section of `solver` with its surfaces at the ball's offsets, where it is
+/// shown to be the edge's own at its point `at`, `normal` the edge's direction there: `None`
+/// unless the ball's centre lies in the plane normal to the edge there and `at` lies between the
+/// contacts ([`lies_between`]).
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn own_section_of(
+    k: &Kernel,
+    solver: &FilletSolver,
+    at: Point3,
+    normal: Vec3,
+    section: &TsectPnt,
+) -> Result<Option<OwnSection>> {
+    let Some(contacts) = section_contacts(k, solver, section)? else {
         return Ok(None);
     };
-    let (first, second) = (&first.surface.surface, &second.surface.surface);
+    let Some(first) = solver.surface(0)? else {
+        return Ok(None);
+    };
     let uvs = [
         section.uv_pos(SrfIndex::First),
         section.uv_pos(SrfIndex::Second),
     ];
-    let centre = first.evaluate_point(k, uvs[0])?;
-    let contacts = [
-        first.base_point_extending_for_call(k, uvs[0])?,
-        second.base_point_extending_for_call(k, uvs[1])?,
-    ];
-    let in_plane = (centre - at).dot(normal).abs() <= ops.solver().approx_tol_3d;
+    let centre = first.surface.surface.evaluate_point(k, uvs[0])?;
+    let in_plane = (centre - at).dot(normal).abs() <= solver.approx_tol_3d;
     let own = in_plane && lies_between(at, contacts[0], contacts[1]);
     Ok(own.then_some(OwnSection { uvs, contacts }))
+}
+
+/// Where the ball of `section` touches the two faces of `solver`, read past a face's end as the
+/// solve read it (a face's surface read at its own domain's end is the end of the face instead).
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn section_contacts(
+    k: &Kernel,
+    solver: &FilletSolver,
+    section: &TsectPnt,
+) -> Result<Option<[Point3; 2]>> {
+    let (Some(first), Some(second)) = (solver.surface(0)?, solver.surface(1)?) else {
+        return Ok(None);
+    };
+    let on =
+        |surface: &OffsetSurface, uv: Point2| surface.surface.base_point_extending_for_call(k, uv);
+    Ok(Some([
+        on(&first.surface, section.uv_pos(SrfIndex::First))?,
+        on(&second.surface, section.uv_pos(SrfIndex::Second))?,
+    ]))
 }
 
 /// How many sections [`own_corner_section`] solves on its way along the edge before it gives up.
@@ -1924,7 +2025,8 @@ fn own_corner_section(
         }
     }
     let Some((mut at, mut own)) = found else {
-        return Ok(None);
+        // every solve started on the edge ended at another edge's ball
+        return grown_section(k, ops, &curve, t, &domains);
     };
     let mut step = t - at;
     for _ in 0..OWN_SECTION_SOLVES {
@@ -1943,6 +2045,106 @@ fn own_corner_section(
         }
     }
     Ok((at == t).then_some(own))
+}
+
+/// How many sections [`grown_section`] solves on its way to the full radius before it gives up.
+const GROWN_SECTION_SOLVES: usize = 64;
+
+/// The ball's section in the plane normal to `curve` (the solver's edge) at `t`, reached by a
+/// ball that grows there from nothing to the solver's radius (tangency-labs/solidcraft#12432).
+///
+/// A ball of radius 0 touches both faces at the edge's point, and as it grows its contacts move
+/// away from there without a jump, so each section is solved from the one before, and the last
+/// is this edge's ball. A solve of the full radius started at the edge's point has no such hold:
+/// where the ball is nearly as large as a cylinder it rolls in, its centre lies close to the
+/// cylinder's axis, and so does the centre of its mirror image, the ball of the other line the
+/// two faces' surfaces meet along. Every section is shown to be this edge's ([`lies_between`]),
+/// in steps halved where one is not. `None` where that does not reach the full radius.
+///
+/// # Errors
+///
+/// Those of the evaluations and the drops; a cancellation in a solve.
+fn grown_section(
+    k: &Kernel,
+    ops: &dyn FilletSolverOps,
+    curve: &Curve,
+    t: f64,
+    domains: &[Extent2d; 2],
+) -> Result<Option<OwnSection>> {
+    let solver = ops.solver();
+    let (Some(first), Some(second)) = (solver.surface(0)?, solver.surface(1)?) else {
+        return Ok(None);
+    };
+    let jet = curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&at), Some(&tangent)) = (jet.first(), jet.get(1)) else {
+        return Ok(None);
+    };
+    let normal = tangent.unitize()?;
+    let offsets = [&first.surface, &second.surface].map(OffsetSurface::offset_distance);
+    let mut uvs = [Point2::UNDEF; 2];
+    for ((slot, domain), uv) in [first, second].into_iter().zip(domains).zip(&mut uvs) {
+        let base = slot.surface.base_surface();
+        let drop = base.drop_point::<NoObject>(k, at, domain, &DropPointOptions::default())?;
+        if !drop.success {
+            return Ok(None);
+        }
+        *uv = drop.result_uv;
+    }
+    // the ball's section at `share` of the radius, solved from the parameters `from`
+    let at_share = |share: f64, from: [Point2; 2]| -> Result<Option<OwnSection>> {
+        let mut ball = ConstantRadiusAssistedFs::from_parts(
+            solver.approx_tol_3d,
+            solver.ang_tol_rad,
+            solver.tangency_tolerance,
+            offsets.map(|offset| share * offset.abs()),
+            [Some(first.surface.clone()), Some(second.surface.clone())],
+            offsets.map(f64::signum),
+            [None, None],
+        );
+        for (rail, offset) in offsets.into_iter().enumerate() {
+            if let Some(slot) = ball.solver.surface_mut(rail)? {
+                slot.surface.set_offset_distance(share * offset);
+            }
+        }
+        let mut section = TsectPnt::new();
+        let found = ball.guess_point_on_plane_solve(
+            k,
+            at,
+            normal,
+            &domains[0],
+            &domains[1],
+            from[0],
+            from[1],
+            &mut section,
+        )?;
+        if !found {
+            return Ok(None);
+        }
+        own_section_of(k, &ball.solver, at, normal, &section)
+    };
+    let mut reached = 0.0;
+    let mut step: f64 = 0.25;
+    let mut own = None;
+    for _ in 0..GROWN_SECTION_SOLVES {
+        let next = (reached + step).min(1.0);
+        match at_share(next, uvs) {
+            Ok(Some(section)) => {
+                // (a solve can name a contact whole turns round a cylinder from the last one)
+                let bases = [&first.surface, &second.surface].map(OffsetSurface::base_surface);
+                for ((base, uv), found) in bases.into_iter().zip(&mut uvs).zip(section.uvs) {
+                    *uv = turn_name_nearest(k, base, found, *uv)?;
+                }
+                reached = next;
+                own = Some(OwnSection { uvs, ..section });
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(None) | Err(_) => step *= 0.5,
+        }
+        if reached >= 1.0 {
+            return Ok(own);
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a ball's section of the solver's edge is told from another edge's by
@@ -5677,6 +5879,41 @@ impl FilletBrep {
                 return Ok(());
             }
 
+            // Not upstream (tangency-labs/solidcraft#12432): the solve can end at the ball of
+            // another line the two faces' surfaces meet along (a cylinder's far side, where the
+            // ball is nearly as large as the cylinder), and the trace from there never comes to
+            // the edge's other end. The end on this edge's own ball is taken instead, where one
+            // is found
+            if let (None, Some(vertex), true) = (
+                own_end,
+                section_vertex,
+                corners.corner(corner)?.ends_one_blend()
+                    && own_section_is_told(solvers.solver(si)?)?,
+            ) {
+                let at = target.vertex(vertex)?.point;
+                let astray = match section_contacts(k, solvers.solver(si)?, &tsect1) {
+                    Ok(Some([a, b])) => !lies_between(at, a, b),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(None) | Err(_) => false,
+                };
+                if astray {
+                    let mut own = tsect1.clone();
+                    let found = end_on_own_ball(
+                        self, k, g1, solvers, target, vertex, rail_index, curr_eu1, &mut own,
+                    );
+                    match found {
+                        Ok(Some(t)) => {
+                            tsect1 = own;
+                            edgeuse_parameter = t;
+                            self.fillet_vertexuse_mut(vu1)?.set_tsect_pnt(&tsect1);
+                        }
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        // the end stays as the solve found it
+                        Ok(None) | Err(_) => {}
+                    }
+                }
+            }
+
             // force solution to lie on SideEdge->Curve: the rail/base surface point
             let pnt = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
             // Not upstream (tangency-labs/solidcraft#41907): the end is taken as it is, and one on
@@ -8532,7 +8769,7 @@ mod tests {
                 .unwrap();
         geom.solver = Some(FilletSolverId(91));
         geom.off_surfs[0] = Some(
-            crate::blend::fillet_custom_solver::OffsetSurface::new(
+            OffsetSurface::new(
                 &k,
                 2.75,
                 bilinear(0.0),
