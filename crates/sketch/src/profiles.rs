@@ -2912,6 +2912,9 @@ fn chord_crossing_from_sampling(chord: &Shape, seg: &Seg2, other: &Shape, tol: f
 /// touch is looked for up to twice as far. `None` where the two don't run the same way in that reach.
 ///
 /// `None` too where the two are further apart there than [`MERGE_TOL`], and so share no point.
+///
+/// An end of the segment that near `other` is the touch itself: the piece between the two would lie on
+/// `other` within the tolerance all along, a side the kernel refuses beside the other's.
 fn touch_point(seg: &Seg2, other: &Shape, on: Vec2, tol: f64) -> Option<Vec2> {
     let t0 = seg.closest_param(on);
     // How far the segment turns off `other`, times its speed: of either sign beside the touch.
@@ -2927,6 +2930,7 @@ fn touch_point(seg: &Seg2, other: &Shape, on: Vec2, tol: f64) -> Option<Vec2> {
     let apart = ((off(t0 + dt) - off(t0 - dt)) / (2.0 * dt)).abs() / (speed * speed).max(1e-300);
     let step = 2.0 * (4.0 * tol / apart.max(1e-12)).sqrt() / speed.max(1e-12);
     let (mut lo, mut hi) = ((t0 - step).max(0.0), (t0 + step).min(1.0));
+    let (lo_reach, hi_reach) = (lo, hi);
     let first = off(lo);
     if !(first.is_finite() && off(hi).is_finite()) || first * off(hi) > 0.0 {
         return None;
@@ -2937,7 +2941,12 @@ fn touch_point(seg: &Seg2, other: &Shape, on: Vec2, tol: f64) -> Option<Vec2> {
         if off(mid) * first > 0.0 { lo = mid } else { hi = mid }
     }
     let at = seg.point_at(0.5 * (lo + hi));
-    (at.is_finite() && side_of(other, at).abs() <= MERGE_TOL).then_some(at)
+    let touches = |p: &Vec2| p.is_finite() && side_of(other, *p).abs() <= MERGE_TOL;
+    if !touches(&at) {
+        return None;
+    }
+    let near = [(0.0, seg.start()), (1.0, seg.end())].into_iter().find(|(t, p)| (lo_reach..=hi_reach).contains(t) && touches(p));
+    Some(near.map_or(at, |(_, p)| p))
 }
 
 /// How far apart two curves' pieces must be to search them separately: well past every

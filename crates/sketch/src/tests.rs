@@ -9143,6 +9143,58 @@ fn a_line_that_touches_an_ellipse_anywhere_leaves_both_areas() {
     }
 }
 
+/// #43948: a circle that touches an ellipse up to 0.05 mm beside the end of an axis, where the pieces the
+/// ellipse is made of meet, leaves both areas, and none of their sides is a piece shorter than 0.001 mm that lies on the
+/// other curve: an extrusion of such an outline was refused.
+#[test]
+fn a_circle_that_touches_an_ellipse_beside_the_end_of_an_axis_leaves_both_areas() {
+    for (a, b, radius) in [(14.67, 11.289, 4.4928), (8.3565, 5.2765, 2.1147), (55.3, 21.7, 6.1)] {
+        let mut sk = Sketch::new();
+        let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(a, 0.0), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: b }, None).unwrap();
+        let (round, whole) = (radius * radius * PI, a * b * PI);
+        for k in 0..160 {
+            let quarter = f64::from(k % 4);
+            let along = 1e-6 * 10.0_f64.powf(4.7 * f64::from(k / 8) / 19.0) * if k % 8 < 4 { 1.0 } else { -1.0 };
+            let t = quarter * FRAC_PI_2 + along / if k % 2 == 0 { b } else { a };
+            let (sin, cos) = t.det_sin_cos();
+            let (at, out) = (v(a * cos, b * sin), v(b * cos, a * sin).normalized().unwrap());
+            let mut both = sk.clone();
+            let c = both.add_point(at - out * radius, None).unwrap();
+            both.add_curve(CurveKind::Circle { c, r: radius }, None).unwrap();
+            let profiles = find_profiles(&both);
+            let mut areas: Vec<f64> = profiles.iter().map(|p| p.area).collect();
+            areas.sort_by(f64::total_cmp);
+            let when = format!("{a} x {b}, axis end {quarter}, {along:e} beside it");
+            assert_eq!(areas.len(), 2, "{when}: {areas:?}");
+            assert!((areas[0] - round).abs() < 1e-3 && (areas[1] - (whole - round)).abs() < 1e-3, "{when}: {areas:?} for {round}, {whole}");
+            let shortest = profiles.iter().flat_map(|p| p.region.loops()).flat_map(|l| &l.segs).map(Seg2::length).fold(f64::INFINITY, f64::min);
+            assert!(shortest > 1e-3, "{when}: a side of {shortest:e} mm");
+        }
+    }
+}
+
+/// #43948, #44022: a circle that touches the ellipse 0.0009 mm beside the end of its long axis, one that touches it near the
+/// top, and a line across all three. The areas make up the whole ellipse.
+#[test]
+fn a_line_across_two_circles_that_touch_an_ellipse_leaves_every_area() {
+    let mut sk = Sketch::new();
+    let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(14.67, 0.0), None).unwrap());
+    sk.add_curve(CurveKind::Ellipse { c, m, r: 11.289 }, None).unwrap();
+    for (at, r) in [(v(10.17718140890661, 0.00042353260167566807), 4.492818569710141), (v(0.9080764122480219, 5.544898220587201), 5.7131476120741205)]
+    {
+        let c = sk.add_point(at, None).unwrap();
+        sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+    }
+    let ends = [v(-37.29981679237982, -24.025452470362037), v(55.19619294049567, 23.519139056916867)];
+    let [a, b] = ends.map(|p| sk.add_point(p, None).unwrap());
+    sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    let whole = 14.67 * 11.289 * PI;
+    assert!((areas.iter().sum::<f64>() - whole).abs() < 0.01, "{areas:?} for {whole}");
+    assert!(areas.iter().any(|a| (a - 109.312_138).abs() < 1e-3), "{areas:?}");
+}
+
 /// #43948: a circle that runs 9e-6 mm over the ellipse beside the end of its axis, where the ellipse is
 /// sampled, only touches it still. A line that crosses the circle there at 0.004 rad does cross it.
 #[test]
