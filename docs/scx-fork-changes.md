@@ -203,6 +203,7 @@ The list also holds decisions that are not built yet, such as 216. This table do
 | 182 | File format | `split-face-attachment`: a feature saves which targets and faces stand for a whole that a cut may split. | D | 94 | `a4a78772fa7` | not started | no |
 | 183 | File format | `tied-profile-order`: older picks of profiles with equal areas are rewritten to the one order. | D | – | `ffb3bdd277c`, `4b4b66b186e` | not started | no |
 | 184 | File format | `torus-side-face-name`: a torus's face saves its role as its name. | D | 104 | `b3c7d9fee89` | not started | no |
+| 196 | File format | `draft-from-face`: a Draft saved on solidcore keeps adding its angle to the lean the face has. | D | 262 | round 55 | not started | no |
 | 185 | Checks in `cargo xtask` | New checks: kernel thread stacks, failure locations, decisions taken from meshes, copies of maths functions, hand-made samplers. | A | – | `4914ad58031`, `14fcdbbd98f`, `02bce9c6f53`, `82c84a4fbf3` | not started | yes |
 | 186 | Robustness | Threads that run the kernel get its larger stack. | A | – | `33af9fb4979`, `5661fbff42e`, `ca33d28f19c` | not started | yes |
 | 187 | Tests | The unit-entry recipes work their rule out live and hold no recorded readings. | A | – | `57c6be022ca` | not started | no |
@@ -251,6 +252,7 @@ Two lines in the plan also need correcting:
 | 182 | D | **File format:** `split-face-attachment`: a feature saves which targets and faces stand for a whole that a cut may split. |
 | 183 | D | **File format:** `tied-profile-order`: older picks of profiles with equal areas are rewritten to the one order. |
 | 184 | D | **File format:** `torus-side-face-name`: a torus's face saves its role as its name. |
+| 196 | D | **File format:** `draft-from-face`: a Draft saved on solidcore keeps adding its angle to the lean the face has. |
 | 106 | C | **Picks:** A pick on one piece of a parted edge, at a loft's corner, on a stacked copy or on a round of one face goes by its saved point. |
 | 114 | C | **Sketches:** A saved projection or body section keeps its curves and its regions when the kernel reads them as other curves. |
 | 115 | C | **Saved designs:** Surfaces, lofts and revolves of older designs keep the side and the closing they were saved with. |
@@ -387,16 +389,17 @@ These need no new decision, but the connecting code has to keep them.
 
 ## 3. Figures
 
-**Topics:** 195: 31 in group A, 47 in group B, 95 in group C, 18 in group D, 4 in group N.
+**Topics:** 196: 31 in group A, 47 in group B, 95 in group C, 19 in group D, 4 in group N.
 
 **Commits:** 1,246, of which 86 are housekeeping, 52 only move the prototype's own geometry baseline (topic 193) and 200 only change tests (topic 190).
 
 **Behaviour decisions:** 208, numbered 1 to 233 with gaps. The titles of four say they were withdrawn or are gone: 34, 194, 197 and 229. The last rule of 233 is withdrawn for now.
 
-**Format changes against main:** 18, all in `crates/doc/src/format/pending/`. No step of these names is on main at `91e42b42b24`.
+**Format changes against main:** 19, all in `crates/doc/src/format/pending/`. No step of these names is on main at `91e42b42b24`.
 
 - `blend-ends` (topic 167)
 - `chamfer-one-plane` (topic 168)
+- `draft-from-face` (topic 196)
 - `edit-and-rebuild-loft-net` (topic 169)
 - `edit-face-parameter-box` (topic 170)
 - `exact-piece-numbers` (topic 171)

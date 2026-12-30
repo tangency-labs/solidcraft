@@ -2582,6 +2582,12 @@ pub enum FeatureKind {
         /// Find the reflect lines on the picked rounds and fill out to the plane.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tangent: bool,
+        /// The angle is added to the lean a face has already, as solidcore turned it, and is not
+        /// measured from the pull direction (behaviour decision 262): set on each draft of a design
+        /// last saved on solidcore (`format/pending/draft-from-face.rs`), so it keeps its shape. A new
+        /// draft has none. A tangent draft doesn't read it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_face: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },

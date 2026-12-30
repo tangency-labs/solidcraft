@@ -227,8 +227,8 @@ fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
 /// `4000 tan a`. The design opens as saved (5°), says that Block came out differently and keeps it,
 /// and Undo shows the side at 5° + 3° = 8° with no step failing.
 ///
-/// Test change (r45, behaviour decision 95): a draft's angle is measured from the pull direction, whatever
-/// the face leaned before, so Lean More leaves the side at its own 3°.
+/// A new draft's angle is measured from the pull direction (behaviour decision 95); this one was saved
+/// on solidcore, so it is added to the side's lean (behaviour decision 262).
 #[test]
 fn a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened() {
     let leaning = |degrees: f64| 8000.0 - 4000.0 * degrees.to_radians().det_tan();
@@ -245,7 +245,53 @@ fn a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened() {
     holds(&mut s, "kept as saved", 5.0);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", 3.0);
+    holds(&mut s, "rebuilt", 8.0);
+}
+
+/// Behaviour decision 262: the 20 mm cube, its side at x = 20 drafted 5° about z = 0 and then 3°, as each
+/// kernel meant it. A side leaning `a` takes `4000 tan a` off the cube. Made here, or saved by one of our
+/// builds on scx before the mark, the second draft sets the side to 3°; saved on solidcore it leaves it at
+/// 5° + 3° = 8°. An angle edited to 4 or a draft made again with 4 keeps that: 4° or 9°. A draft added
+/// to the saved design is a new one and sets its own angle.
+#[test]
+fn a_draft_on_a_leaning_side_keeps_the_angle_of_the_kernel_that_saved_it() {
+    let leaning = |degrees: f64| 8000.0 - 4000.0 * degrees.to_radians().det_tan();
+    let holds = |s: &mut Session, when: &str, degrees: f64| {
+        let now = body_volumes(s);
+        assert!(matches!(&now[..], [(_, v)] if (v - leaning(degrees)).abs() < 1e-6), "{when}: {now:?}, not {}", leaning(degrees));
+    };
+    let more = |angle: f64| json!({"faces": [[20, 10, 0.1]], "angle": angle, "neutral": "XY"});
+    let mut made = Session::default();
+    run(&mut made, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut made, "solid.draft", json!({"faces": [[20, 10, 10]], "angle": 5, "neutral": "XY", "name": "Lean"}));
+    holds(&mut made, "the first draft", 5.0);
+    let mut second = more(3.0);
+    second["name"] = json!("Lean More");
+    run(&mut made, "solid.draft", second);
+    holds(&mut made, "made here", 3.0);
+    assert!(!made.doc.to_json().contains("from_face"), "a new draft writes no mark");
+    for (kernel, before, after) in [(Some("scx"), 3.0, 4.0), (Some("solidcore"), 8.0, 9.0), (None, 8.0, 9.0)] {
+        let mut file: Value = serde_json::from_str(&made.doc.to_json()).unwrap();
+        file["format_pending"].as_array_mut().unwrap().retain(|n| n != "draft-from-face");
+        file.as_object_mut().unwrap().remove("kernel");
+        if let Some(kernel) = kernel {
+            file["kernel"] = json!({"route": {"*": kernel}});
+        }
+        let open = |text: &str| Session::new(solidcraft_doc::Document::from_json(text).unwrap());
+        let mut s = open(&file.to_string());
+        holds(&mut s, &format!("{kernel:?}"), before);
+        // Saved now, each draft says it itself, whoever's stamp the file has.
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        saved["kernel"] = json!({"route": {"*": "scx"}});
+        holds(&mut open(&saved.to_string()), &format!("{kernel:?}, saved again"), before);
+        run(&mut s, "timeline.redefine", json!({"feature": "Lean More", "command": "solid.draft", "params": more(4.0)}));
+        holds(&mut s, &format!("{kernel:?}, made again with 4"), after);
+        let mut s = open(&file.to_string());
+        run(&mut s, "timeline.edit", json!({"feature": "Lean More", "set": {"angle": "4 deg"}}));
+        holds(&mut s, &format!("{kernel:?}, edited to 4"), after);
+        run(&mut s, "solid.draft", more(2.0));
+        holds(&mut s, &format!("{kernel:?}, a new draft on it"), 2.0);
+    }
 }
 
 /// A side drawn as a spline through 40 points on a straight 900 mm line, 19 m from the origin and

@@ -1023,9 +1023,30 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 }
 
 /// [`crate::draft`] on scx: the faces under the points `at` tilted by `angle` about their lines
-/// on `neutral`, leaning in going along `pull`; the faces around them extended or trimmed.
-pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64) -> Result<Body> {
-    draft_of(b, Draft::At(at), neutral, pull, angle)
+/// on `neutral`, leaning in going along `pull`, the angle measured from `from`; the faces around
+/// them extended or trimmed.
+pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64, from: DraftFrom) -> Result<Body> {
+    draft_of(b, Draft::At(at), neutral, pull, angle, from)
+}
+
+/// What a draft's angle is measured from (behaviour decisions 95 and 262). It differs only for a face
+/// that leans already.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftFrom {
+    /// The pull direction: the face leans by the angle, wherever it stood. 0 stands it upright.
+    #[default]
+    Pull,
+    /// Where the face stands, as solidcore turned it: the angle is added to its lean, and 0 moves nothing.
+    Face,
+}
+
+impl DraftFrom {
+    fn ops(self, angle: f64) -> scx_local::DraftAngle {
+        match self {
+            Self::Pull => scx_local::DraftAngle::FromPull(angle),
+            Self::Face => scx_local::DraftAngle::FromFace(angle),
+        }
+    }
 }
 
 /// Which faces [`draft`] tilts.
@@ -1039,8 +1060,8 @@ pub(crate) enum Draft<'a> {
 }
 
 /// [`draft`] of the faces `faces` names.
-pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64) -> Result<Body> {
-    // A draft of 0° sets each picked face upright, parallel to the pull about its trace on the
+pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::Plane, pull: Vec3, angle: f64, from: DraftFrom) -> Result<Body> {
+    // A draft of 0° from the pull sets each picked face upright, parallel to the pull about its trace on the
     // neutral plane (scx PF5888, behaviour decision 95): a face already upright is left as it
     // is, a tilted one is straightened and said so ([`straightened`]). Main refuses 0°. The
     // largest angle taken is a right angle less 0.001 rad (89.9427°) either way.
@@ -1075,7 +1096,7 @@ pub(crate) fn draft_of(b: &Body, faces: Draft<'_>, neutral: &solidcraft_values::
     // scx_offset's draft carries the blends on the drafted faces (made again on the drafted
     // faces' new edges); with none beside them it is scx_local's draft, to the bit (PF2679).
     let done = with_cx(|cx| {
-        scx_offset::draft_faces(b.scx()?, &chosen, &plane, pull, scx_local::DraftAngle::FromPull(angle), cx).map_err(|e| match e {
+        scx_offset::draft_faces(b.scx()?, &chosen, &plane, pull, from.ops(angle), cx).map_err(|e| match e {
             OffsetError::Local(e) => {
                 let place = moved_place(b, &chosen, &e);
                 draft_refused(b, e).at(place)

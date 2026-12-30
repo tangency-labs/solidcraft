@@ -618,7 +618,7 @@ pub use native::shared_brep_record;
 pub use native::{EncodedIdentity, encoded_identity};
 pub use native::{SavedBody, decode_native_body, decode_saved_body};
 pub use offset::with_same_surface;
-pub use offset_backend::{KeptRounds, kept_rounds_scope};
+pub use offset_backend::{DraftFrom, KeptRounds, kept_rounds_scope};
 pub use offset_curve::CurveSide;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
@@ -720,6 +720,7 @@ pub use route::cylinder;
 pub use route::developables;
 pub use route::draft;
 pub use route::draft_faces;
+pub use route::draft_from;
 pub use route::dxf;
 /// A surface's point at a parameter and a display plan's mesh, as `solidcraft_kernel::evaluate`.
 pub use route::evaluate;

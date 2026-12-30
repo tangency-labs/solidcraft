@@ -4865,11 +4865,12 @@ mod tests {
         // `a_large_design_with_a_patterned_combine_saved_by_0_69_0_opens`).
         let on_text: Vec<&str> =
             FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING).filter(|p| p.text_step.is_some()).map(|p| p.name).collect();
-        // Test change: the port has five of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
+        // Test change: the port has six of its own. `edit-and-rebuild-loft-net` reads the steps before a net edit, so it can't go
         // feature by feature; it opens such a design in `former_names::tests::a_large_design_has_its_net_edits_on_a_loft_told`.
         // `chamfer-one-plane` opens one in
-        // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`. The two that follow former numbers open such a
-        // design in `former_names::tests::a_large_design_has_its_former_numbers_followed`; the fifth
+        // `former_names::tests::a_large_design_has_its_chamfers_marked_by_who_saved_it`, and `draft-from-face` in
+        // `former_names::tests::a_large_design_has_its_drafts_marked_by_who_saved_it`. The two that follow former numbers open such a
+        // design in `former_names::tests::a_large_design_has_its_former_numbers_followed`; the sixth
         // leaves every design past format 88, so any the last release saved, before it builds any of it.
         // They are pending here, so they come after all of main's: since 0.74.0 `pattern-combine-names` is in format 103.
         assert_eq!(
@@ -4878,6 +4879,7 @@ mod tests {
                 "patch-3d-loop-arc-names",
                 "pattern-combine-names",
                 "chamfer-one-plane",
+                "draft-from-face",
                 "edit-and-rebuild-loft-net",
                 "exact-piece-numbers",
                 "pole-edge-numbers",

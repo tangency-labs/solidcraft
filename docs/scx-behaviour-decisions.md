@@ -2110,3 +2110,15 @@ these ends only, where Run on was refused.
 - **Existing designs:** the same rule; the port has built them so since scx 0.3.0 at the latest. A design saved by SolidCraft that differs is reported as come out differently.
 - **Decided:** scx, 2026-12-30.
 - **Tests:** engine `a_spline_wall_the_end_meets_twice_keeps_its_lip` (still red for two moves of the end that scx refuses because the result doesn't close).
+
+### 262. A draft saved by SolidCraft on solidcore keeps adding its angle to the lean the face has (APP-183)
+- **What it is about:** a draft on a face that leans already. On a 20 mm cube one side is drafted 5° about its foot and then 3°.
+- **solidcore:** adds the angles, 5° + 3° = 8°: 8000 - 4000 tan 8° = 7437.837 mm³.
+- **scx (decision 95):** measures the angle from the pull direction, so the second draft sets the side to 3°: 8000 - 4000 tan 3° = 7790.369 mm³. A saved design with two such drafts came out differently.
+- **Now:** each draft of a design last saved on solidcore gets the mark `from_face` as the file opens and is built as solidcore built it (scx's `DraftAngle::FromFace`). A new draft has no mark and is measured from the pull.
+- **Designs of our own builds** on scx, known by the kernel they record, get no mark: they were built from the pull and stay so. This also holds for a draft made on solidcore in a file that one of our builds has saved since.
+- **Edits:** changing the angle or making the draft again keeps what it is measured from. An angle of 0 in a saved draft leaves the face where it stands; in a new one it stands the face upright.
+- **Not shown:** the Draft window doesn't say which of the two a draft uses.
+- **Needs:** scx 0.5.0.
+- **Decided:** this port, 2026-12-30. What a new draft should mean in SolidCraft is a question for its maintainers.
+- **Tests:** doc `a_draft_saved_before_the_mark_keeps_the_angle_its_kernel_built`, `a_large_design_has_its_drafts_marked_by_who_saved_it`; engine `a_draft_on_a_leaning_side_keeps_the_angle_of_the_kernel_that_saved_it`, `a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened` (8° again, as in main).

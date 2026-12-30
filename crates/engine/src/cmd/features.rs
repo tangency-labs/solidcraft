@@ -10671,6 +10671,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
             neutral,
             pull: Dir(pull),
             tangent,
+            from_face: false,
             body: picked.body.clone().map(BodyName),
         },
     )
