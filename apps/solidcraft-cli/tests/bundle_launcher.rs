@@ -64,7 +64,6 @@ impl Drop for Package {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        eprintln!("could not remove {}", self.0.display());
     }
 }
 
