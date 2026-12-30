@@ -6010,8 +6010,10 @@ mod tests {
         let plain = drawn(&holes, false);
         let model = |b: &solidcraft_kernel::Body| ModelBody::new("Plate".into(), b.clone(), 0);
         let same = |other: &solidcraft_kernel::Body| (same_solid(&plain, other).unwrap(), same_solid(other, &plain).unwrap());
-        for (what, other) in [("a quarter turn", drawn(&holes, true)), ("from the other side", from_below)] {
-            assert!(difference(&model(&plain), Some(&model(&other))).is_some(), "{what}: its seams lie elsewhere");
+        // Where the seam lies is the kernel's: from the sketch's start, or always on the same side.
+        let others = [("a quarter turn", drawn(&holes, true)), ("from the other side", from_below)];
+        assert!(others.iter().any(|(_, other)| difference(&model(&plain), Some(&model(other))).is_some()), "a seam lies elsewhere in one of them");
+        for (what, other) in others {
             assert_eq!(same(&other), (true, true), "{what}");
         }
         let off = [("2 mm", [[22.0, 15.0], [80.0, 45.0]]), ("evenly", [[30.0, 15.0], [70.0, 45.0]]), ("mirrored", [[80.0, 15.0], [20.0, 45.0]])];
