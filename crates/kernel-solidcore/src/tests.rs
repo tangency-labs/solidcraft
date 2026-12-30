@@ -6743,6 +6743,44 @@ fn a_panic_the_mesher_catches_counts_as_guarded() {
     assert_eq!(unguarded.load(Ordering::SeqCst), 0, "the panic is inside a guard the crash reports see");
 }
 
+/// The picks of a variable round are grouped by the edges they round (#44398): 65 picks along one
+/// tangent chain of 67 edges (a plate whose side is 65 half circles of radius 1, turning one way
+/// and the other, between two straight sides they run on into) each round that whole chain, 4355
+/// points in all, and are 65 groups of one pick, the chain rounded once, as rounded before the
+/// picks were grouped: a chain of 67 edges is far from the most one blend takes. The 4 top edges
+/// of a box, picked each alone, are one run of 4 edges.
+#[test]
+fn many_picks_along_one_long_tangent_chain_are_grouped_by_their_edges() {
+    let (r, n, wide, tall) = (1.0, 65, 10.0, 5.0);
+    let x = |k: usize| 2.0 * r * k as f64;
+    let mut segs = vec![Seg2::Line { a: Vec2::new(0.0, wide), b: Vec2::new(0.0, 0.0) }];
+    for k in 0..n {
+        // down first, so the last of an odd number turns down too and runs on into the right side
+        let sweep = if k % 2 == 0 { PI } else { -PI };
+        segs.push(Seg2::Arc { center: Vec2::new(x(k) + r, 0.0), radius: r, start: PI, sweep });
+    }
+    segs.push(Seg2::Line { a: Vec2::new(x(n), 0.0), b: Vec2::new(x(n), wide) });
+    segs.push(Seg2::Line { a: Vec2::new(x(n), wide), b: Vec2::new(0.0, wide) });
+    let body = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, tall).unwrap().pop().unwrap();
+    let picks: Vec<Vec3> = (0..n).map(|k| Vec3::new(x(k) + r, if k % 2 == 0 { -r } else { r }, tall)).collect();
+    let units: Vec<Vec<Vec3>> = picks.iter().map(|p| crate::tangent_chain(&body, &[*p]).unwrap()).collect();
+    assert!(units.iter().all(|unit| unit.len() == n + 2), "{:?}", units.iter().map(Vec::len).collect::<Vec<_>>());
+    assert!(units.iter().map(Vec::len).sum::<usize>() > MAX_BLEND_EDGES);
+    let groups = crate::joined_runs(&body, &units).unwrap();
+    let alone: Vec<(Vec<usize>, Vec<Vec3>)> = (0..n).map(|i| (vec![i], Vec::new())).collect();
+    assert_eq!(groups, alone);
+
+    let square = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let (p0, p1, p2, p3) = (Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 30.0), Vec2::new(0.0, 30.0));
+    let outline = Loop2 { segs: vec![square(p0, p1), square(p1, p2), square(p2, p3), square(p3, p0)] };
+    let block = extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, tall).unwrap().pop().unwrap();
+    let top = [Vec3::new(20.0, 0.0, tall), Vec3::new(40.0, 15.0, tall), Vec3::new(20.0, 30.0, tall), Vec3::new(0.0, 15.0, tall)];
+    let groups = crate::joined_runs(&block, &top.iter().map(|p| vec![*p]).collect::<Vec<_>>()).unwrap();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0].0, [0, 1, 2, 3]);
+    assert_eq!(groups[0].1.len(), 4);
+}
+
 /// A curve chain picked by edge index walks from that edge, even where a picked point would be
 /// ambiguous: every edge of a box (each a chain of its own) at the corner all three share, and an
 /// index the body does not have is refused.

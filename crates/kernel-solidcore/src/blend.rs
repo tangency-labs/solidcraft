@@ -3619,81 +3619,102 @@ pub fn tangent_chain_closes(body: &Body, pick: Vec3) -> Result<bool> {
 /// edges one pick rounds, each by a point on it (the pick's open tangent chain as
 /// [`tangent_chain`] gives it, or the picked edge alone). Picks whose edges share a vertex,
 /// directly or through other picks, are one run where their edges together make one open
-/// chain or one closed loop (no vertex an end of three of them) and are more than any one
-/// pick's edges: one radius law runs along it ([`crate::fillet_variable_spline_chain`]).
-/// Every other pick is a group of its own, among them the picks of edges that branch. The
-/// groups come in the order of the picks, a run where its first pick is: each with its picks'
-/// indices and, for a run, a point on each of its edges (its middle), each edge once and in
-/// the body's edge order, so that a run is the same whatever the order of its picks.
-/// Picks that find no edge are refused.
+/// chain or one closed loop (no vertex an end of three of them), are more than any one pick's
+/// edges and no more than one blend takes ([`MAX_BLEND_EDGES`]): one radius law runs along it
+/// ([`crate::fillet_variable_spline_chain`]). Every other pick is a group of its own, among
+/// them the picks of edges that branch, and every pick where there are more picks than one
+/// blend takes. The groups come in the order of the picks, a run where its first pick is: each
+/// with its picks' indices and, for a run, a point on each of its edges (its middle), each edge
+/// once and in the body's edge order, so that a run is the same whatever the order of its
+/// picks. A point given more than once is looked up once: many picks along one long chain are
+/// as many points as the chain has edges. Picks that find no edge are refused.
 pub fn joined_runs(body: &Body, units: &[Vec<Vec3>]) -> Result<Vec<(Vec<usize>, Vec<Vec3>)>> {
-    let picks: Vec<Vec3> = units.iter().flatten().copied().collect();
-    if units.iter().any(Vec::is_empty) || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+    if units.iter().any(Vec::is_empty) || units.iter().flatten().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
     }
-    let resolved = if picks.is_empty() { Vec::new() } else { crate::blend_smlib::picked_edges(body, &picks)?.0 };
-    let mut taken = resolved.into_iter();
-    let mut edges: Vec<Vec<usize>> = Vec::new();
+    if units.len() > MAX_BLEND_EDGES {
+        return Ok((0..units.len()).map(|i| (vec![i], Vec::new())).collect());
+    }
+    // each point once, and each unit as the indices of its points
+    let mut points: Vec<Vec3> = Vec::new();
+    let mut seen: std::collections::BTreeMap<[u64; 3], usize> = std::collections::BTreeMap::new();
+    let mut unit_points: Vec<Vec<usize>> = Vec::new();
     for unit in units {
-        let mut own: Vec<usize> = taken.by_ref().take(unit.len()).collect();
-        own.sort_unstable();
-        own.dedup();
-        edges.push(own);
+        let mut own = Vec::new();
+        for p in unit {
+            let index = *seen.entry([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).or_insert_with(|| {
+                points.push(*p);
+                points.len() - 1
+            });
+            own.push(index);
+        }
+        unit_points.push(own);
+    }
+    let resolved = if points.is_empty() { Vec::new() } else { crate::blend_smlib::picked_edges(body, &points)?.0 };
+    let mut edges: Vec<Vec<usize>> = Vec::new();
+    for own in &unit_points {
+        let mut mine: Vec<usize> = own.iter().filter_map(|&i| resolved.get(i).copied()).collect();
+        mine.sort_unstable();
+        mine.dedup();
+        edges.push(mine);
     }
     let topology = body.topology();
-    let mut ends: Vec<Vec<u32>> = Vec::new();
-    for own in &edges {
-        let mut vertices = Vec::new();
-        for &e in own {
-            vertices.extend(topology.edge_vertices(e).ok_or_else(|| KernelError::Failed("an edge of a pick".into()))?);
+    let vertices_of = |e: usize| topology.edge_vertices(e).ok_or_else(|| KernelError::Failed("an edge of a pick".into()));
+    // each pick's group, named by its first pick: picks whose edges share a vertex join. Each
+    // link points to a smaller pick, so a walk to a group's name ends.
+    let mut parent: Vec<usize> = (0..units.len()).collect();
+    let name = |parent: &[usize], mut i: usize| {
+        while let Some(&p) = parent.get(i).filter(|&&p| p < i) {
+            i = p;
         }
-        ends.push(vertices);
-    }
-    // each pick's group, named by its first pick: picks whose edges share a vertex join
-    let mut group: Vec<usize> = (0..units.len()).collect();
-    for (i, mine) in ends.iter().enumerate() {
-        for (j, theirs) in ends.iter().enumerate().take(i) {
-            let (Some(&a), Some(&b)) = (group.get(i), group.get(j)) else { continue };
-            if a != b && mine.iter().any(|v| theirs.contains(v)) {
-                let (kept, gone) = (a.min(b), a.max(b));
-                for g in &mut group {
-                    if *g == gone {
-                        *g = kept;
-                    }
+        i
+    };
+    let mut first_at: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+    for (i, mine) in edges.iter().enumerate() {
+        for &e in mine {
+            for v in vertices_of(e)? {
+                let j = *first_at.entry(v).or_insert(i);
+                let (a, b) = (name(&parent, i), name(&parent, j));
+                if let Some(slot) = parent.get_mut(a.max(b)) {
+                    *slot = a.min(b);
                 }
             }
         }
     }
+    let names: Vec<usize> = (0..units.len()).map(|i| name(&parent, i)).collect();
+    let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, &n) in names.iter().enumerate() {
+        groups.entry(n).or_default().push(i);
+    }
     // each group that is a run, by its first pick: its picks and a point on each of its edges
-    let mut runs: Vec<(usize, Vec<usize>, Vec<Vec3>)> = Vec::new();
-    for (first, _) in group.iter().enumerate().filter(|&(i, &g)| i == g) {
-        let members: Vec<usize> = group.iter().enumerate().filter(|&(_, &g)| g == first).map(|(j, _)| j).collect();
+    let mut runs: std::collections::BTreeMap<usize, (Vec<usize>, Vec<Vec3>)> = std::collections::BTreeMap::new();
+    for (first, members) in groups {
         let mut run: Vec<usize> = members.iter().filter_map(|&j| edges.get(j)).flatten().copied().collect();
         run.sort_unstable();
         run.dedup();
         let most = members.iter().filter_map(|&j| edges.get(j)).map(Vec::len).max().unwrap_or(0);
-        let mut uses: Vec<(u32, usize)> = Vec::new();
+        if run.len() <= most || run.len() > MAX_BLEND_EDGES {
+            continue;
+        }
+        let mut uses: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
         for &e in &run {
-            for v in topology.edge_vertices(e).ok_or_else(|| KernelError::Failed("an edge of a pick".into()))? {
-                match uses.iter_mut().find(|(w, _)| *w == v) {
-                    Some((_, n)) => *n += 1,
-                    None => uses.push((v, 1)),
-                }
+            for v in vertices_of(e)? {
+                *uses.entry(v).or_default() += 1;
             }
         }
-        if run.len() <= most || uses.iter().any(|&(_, n)| n > 2) {
+        if uses.values().any(|&n| n > 2) {
             continue;
         }
         let mut middles = Vec::new();
         for &e in &run {
             middles.push(crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a picked edge".into()))?);
         }
-        runs.push((first, members, middles));
+        runs.insert(first, (members, middles));
     }
     let mut out = Vec::new();
-    for (i, first) in group.into_iter().enumerate() {
-        match runs.iter().find(|(f, ..)| *f == first) {
-            Some((f, members, middles)) if *f == i => out.push((members.clone(), middles.clone())),
+    for (i, n) in names.into_iter().enumerate() {
+        match runs.get(&n) {
+            Some((members, middles)) if n == i => out.push((members.clone(), middles.clone())),
             Some(_) => {}
             None => out.push((vec![i], Vec::new())),
         }

@@ -6526,12 +6526,14 @@ fn gap_to_an_edge(b: &Body, p: [f64; 3]) -> f64 {
 /// the radius is 2 + s / 34 up to s = 34 and 3 - (s - 34) / 34 after: 2 + 10/34, 2 + 27/34,
 /// 3 - 10/34 and 3 - 27/34 at the middles, and the law's peak at the corner (30, 22, 12) is a
 /// corner of neither round. Every one of the 24 orders of the edges gives the same body, its
-/// faces and its volume, within 1e-12 of it: the round takes the edges in the order given, which
-/// can move the last bit of a sum. Along the open run of the first two edges, 2 at the start
-/// and 3 at the end, 34 long, the middles have 2 + 10/34 and 2 + 27/34, in both orders. Round the loop
-/// with the 3 a quarter of the way round (s = 17), the loop runs anticlockwise seen from above,
-/// so the 3 is on the first edge, 17 from the start (at x = 27), and the middle of the third
-/// edge (s = 44) has 3 - 27/51.
+/// faces and its volume, within 1e-12 of it: the round takes the edges in the order given,
+/// which can move the last bit of a sum. Along the open run of the first two edges, 2 at the
+/// start and 3 at the end, 34 long, the middles have 2 + 10/34 and 2 + 27/34, in both orders.
+/// Round the loop with the 3 a quarter of the way round (s = 17), the loop runs anticlockwise
+/// seen from above, so the 3 is on the first edge, 17 from the start (at x = 27), and the
+/// middle of the third edge (s = 44) has 3 - 27/51. From the floor's middle (20, 15, 12) all
+/// four corners are as near, the square root of 149: the loop starts at the first of them by x,
+/// then y, (10, 8, 12), whatever the order of its edges, and the 3 is at x = 27 again.
 ///
 /// A round of these edges one after the other gave each edge the whole law over what the rounds
 /// before it had left of it, so the shape depended on their order.
@@ -6578,13 +6580,15 @@ fn a_variable_round_of_edges_joined_end_to_end_runs_one_law_whatever_their_order
         }
         all
     };
-    let round = |order: &[usize], knots: &[f64], radii: &[f64]| {
+    let round_from = |start: [f64; 3], order: &[usize], knots: &[f64], radii: &[f64]| {
         let (b, edges, _) = floor_of_a_pocket();
         let picked: Vec<usize> = order.iter().map(|&i| edges[i]).collect();
         fillet_variable_chain_from(&b, &picked, start, 1, knots, radii)
             .unwrap_or_else(|e| panic!("{order:?}, {radii:?}: {e:?}"));
         b
     };
+    let round =
+        |order: &[usize], knots: &[f64], radii: &[f64]| round_from(start, order, knots, radii);
     let (_, _, middles) = floor_of_a_pocket();
     let peak = [0.0, 0.0, 0.5, 1.0, 1.0];
     let loop_radii = [
@@ -6634,6 +6638,11 @@ fn a_variable_round_of_edges_joined_end_to_end_runs_one_law_whatever_their_order
         (2, middles[2], 3.0 - 27.0 / 51.0),
     ];
     check(&b, "a quarter of the way round", &at);
+    let quarter = [0.0, 0.0, 0.25, 1.0, 1.0];
+    for order in [[0, 1, 2, 3], [2, 3, 0, 1]] {
+        let b = round_from([20.0, 15.0, 12.0], &order, &quarter, &[2.0, 3.0, 2.0]);
+        check(&b, &format!("from the middle, {order:?}"), &at);
+    }
 }
 
 /// A variable round of a closed edge whose law ends at another radius than it starts at is

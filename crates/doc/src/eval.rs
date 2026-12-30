@@ -2134,7 +2134,8 @@ fn law_units(body: &Body, edges: &[Vec3], tangent_chain: bool) -> Result<Vec<Vec
 /// to start from, and every pick of a round without `tangent_chain` take the picked edge alone. A chain
 /// or a run the kernel cannot round with the law (SMLib refuses some laws that vary along a
 /// chain through a curved edge) falls back to its picks one at a time, the picked edge alone,
-/// as before chains and runs were followed, with `warning` noting the reason; if that
+/// as before chains and runs were followed, with `warning` noting the reason (a run whose work
+/// was stopped is passed on, [`surface::stopped`]); if that
 /// single-edge fallback also fails (other than an internal error), the chain's own error is
 /// returned rather than a single-edge fallback message. In a run without proofs
 /// ([`kernel::rigor::Rigor::Fast`]) the picked edge is not taken alone where only a shorter way
@@ -2176,6 +2177,8 @@ fn law_in_turns(
                     continue;
                 }
                 Err(e @ kernel::KernelError::Internal(_)) => return Err(e.into()),
+                // Stopped work (a cancel, out of fuel) is passed on, never tried another way.
+                Err(e) if surface::stopped(&DocError::Kernel(e.clone())) => return Err(e.into()),
                 Err(e) => {
                     let p = run.first().copied().unwrap_or(start);
                     append_warning(

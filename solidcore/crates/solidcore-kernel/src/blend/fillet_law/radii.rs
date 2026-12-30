@@ -293,10 +293,11 @@ impl FilletLaw {
 
     /// One radius law along a run of edges joined end to end: along an open chain as
     /// [`FilletLaw::chain_of_radii`] runs it, or round a closed loop from its vertex nearest
-    /// `start` (0) back to that vertex (1). A loop goes round anticlockwise about the world axis
-    /// it faces most: the area vector of the polygon through its vertices and the middles of its
-    /// edges taken in the sense [`Vec3::canonical_axis_direction`] gives it, so a loop in a
-    /// plane square to z runs anticlockwise seen from above, whatever the order of `edges`. Each
+    /// `start` (0) back to that vertex (1), of vertices as near the first by x, then y, then z.
+    /// A loop goes round anticlockwise about the world axis it faces most: the area vector of
+    /// the polygon through its vertices and the middles of its edges taken in the sense
+    /// [`Vec3::canonical_axis_direction`] gives it, so a loop in a plane square to z runs
+    /// anticlockwise seen from above, whatever the order of `edges`. Each
     /// edge takes its part of the law as along a chain. Where the law's two ends differ, the
     /// loop's last edge ends at another radius than its first edge starts at.
     ///
@@ -527,7 +528,7 @@ pub(super) fn chain_path(
 }
 
 /// The edges of `edges` (of `b`) as one closed loop, in the form of [`chain_path`]: from its
-/// vertex nearest `start` (of two as near, the one `edges` names first), round the loop
+/// vertex nearest `start` (of those as near, the first by x, then y, then z), round the loop
 /// anticlockwise about the world axis it faces most. That axis is the largest coordinate of the
 /// area vector of the polygon through the loop's vertices and the middles of its edges, and
 /// the loop goes round so that the coordinate is positive, as an axis is given its sense
@@ -551,15 +552,23 @@ pub(super) fn loop_path(
     if counts.is_empty() || counts.iter().any(|&(_, c)| c != 2) {
         return Ok(None);
     }
-    let mut at = None;
-    let mut nearest = f64::INFINITY;
+    // the vertex nearest `start`, of those as near the first by x, then y, then z
+    let mut at: Option<([f64; 4], VertexId)> = None;
     for &(v, _) in &counts {
-        let d = topo_vertex::point(b, v)?.distance(start);
-        if d < nearest {
-            (at, nearest) = (Some(v), d);
+        let p = topo_vertex::point(b, v)?;
+        let key = [p.distance(start), p.x, p.y, p.z];
+        let before = |other: &[f64; 4]| {
+            key.iter()
+                .zip(other)
+                .map(|(a, b)| a.total_cmp(b))
+                .find(|o| o.is_ne())
+                == Some(std::cmp::Ordering::Less)
+        };
+        if at.as_ref().is_none_or(|(other, _)| before(other)) {
+            at = Some((key, v));
         }
     }
-    let Some(at) = at else {
+    let Some((_, at)) = at else {
         return Ok(None);
     };
     let Some(mut path) = walk(&ends, at) else {
