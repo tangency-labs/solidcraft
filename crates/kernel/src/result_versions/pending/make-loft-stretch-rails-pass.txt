@@ -1,0 +1,1 @@
+make: a loft stretched along two guide rails whose guided points pass each other on the outline while the rails are apart is refused by name, not left to the final check, which let a solid folded through itself pass (#42907)

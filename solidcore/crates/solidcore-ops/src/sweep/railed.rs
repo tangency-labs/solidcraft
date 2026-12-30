@@ -114,9 +114,9 @@ impl RailLoft {
     }
 }
 
-/// Where two rails' guided wire parameters pass each other in a span of a scale loft, as
-/// fractions of the span, asked before its stations are made. Unless the rails themselves are at
-/// one point there, the loft has no scale at that height ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
+/// Where two rails' guided wire parameters pass each other in a span of a loft, as fractions of
+/// the span, asked before its stations are made. Unless the rails themselves are at one point
+/// there, the loft has no size at that height, scaled or stretched ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
 /// `ends[r]` is rail `r`'s parameter on the first and last sections, after pairing their
 /// `curves` curves; `closed` says whether each section closes.
 ///

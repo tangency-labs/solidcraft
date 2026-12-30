@@ -75,27 +75,82 @@ fn two_level_guides_beside_a_kept_side_do_not_enlarge_the_loft() {
 
 /// Two equal trapezoids 200 mm apart, the upper one moved aside. The first rail's guided point
 /// goes round the corner from the top edge onto the slanted side (wire parameter 2.22 to 3.25),
-/// past the second one's (2.58 to 2.91), while the rails are apart: at that height the stretch has
-/// no size. The turned way built 3,969,017 mm³ there, in a box round everything of
+/// past the second one's (2.58 to 2.91), at 0.36 / 0.70 = 18/35 of the height. The rails are
+/// 9.79 mm apart there, so the stretch, |r| / |a| for the chords r between the rails and a between
+/// their points, has no size: a thousandth of the height to either side it is 254, turned half
+/// round from one side to the other. It is refused by name whichever way the outline runs,
+/// mirrored or not, and in either order of the rails. One of the eight built a body of
+/// 4,065,990 mm³ that passed every check, in a box round everything of
 /// 104.9 x 72.5 x 200 = 1,521,050 mm³.
 #[test]
 fn stretch_rails_whose_guided_points_pass_apart_stay_refused() {
-    for mirror in [1.0, -1.0] {
-        let p = |x: f64, y: f64| Vec2::new(mirror * x, y);
+    for (mirror, turned, swapped) in [1.0, -1.0].into_iter().flat_map(|m| [(m, false, false), (m, false, true), (m, true, false), (m, true, true)]) {
+        let outline = |mut corners: [[f64; 2]; 4]| {
+            if turned {
+                corners.reverse();
+            }
+            Loop2::polygon(&corners.map(|[x, y]| Vec2::new(mirror * x, y)))
+        };
         let sections = [
-            (at(0.0), Loop2::polygon(&[p(-50.0, -35.0), p(50.0, -35.0), p(30.0, 35.0), p(-25.0, 35.0)])),
-            (at(200.0), Loop2::polygon(&[p(-45.1, -32.5), p(54.9, -32.5), p(34.9, 37.5), p(-20.1, 37.5)])),
+            (at(0.0), outline([[-50.0, -35.0], [50.0, -35.0], [30.0, 35.0], [-25.0, 35.0]])),
+            (at(200.0), outline([[-45.1, -32.5], [54.9, -32.5], [34.9, 37.5], [-20.1, 37.5]])),
         ];
-        let rails = [
+        let mut rails = [
             vec![Vec3::new(mirror * 17.9, 35.0, 0.0), Vec3::new(-mirror * 26.35, 20.0, 200.0)],
             vec![Vec3::new(-mirror * 1.9, 35.0, 0.0), Vec3::new(-mirror * 15.15, 37.5, 200.0)],
         ];
-        for fit in [RailFit::Scale, RailFit::Stretch] {
+        if swapped {
+            rails.reverse();
+        }
+        for (fit, why) in [
+            (RailFit::Scale, "guide rails pass each other round the sections between sections 1 and 2"),
+            (RailFit::Stretch, "guide rails guide pass each other on the outline between section 1 and section 2 while the rails are apart"),
+        ] {
             // checked as a feature's result is at its end
             let (made, _) = crate::validating(crate::Validation::EachStep, || loft_with_rails(&sections, &rails, fit));
-            if let Ok(body) = made {
-                panic!("mirror {mirror}, {fit:?}: a sound body of {} mm³", volume(&body));
+            match made {
+                Err(KernelError::Invalid(m)) => assert!(m.contains(why), "mirror {mirror}, turned {turned}, swapped {swapped}, {fit:?}: {m}"),
+                Err(e) => panic!("mirror {mirror}, turned {turned}, swapped {swapped}, {fit:?}: {e:?}"),
+                Ok(body) => panic!("mirror {mirror}, turned {turned}, swapped {swapped}, {fit:?}: a sound body of {} mm³", volume(&body)),
             }
+        }
+    }
+}
+
+/// Squares of 20 mm, 40 mm apart. One rail's point goes round a corner at half the height (wire
+/// parameter 0.5 + f), after the other's on the side beyond it (1.75 to 1.6): they come within 2 mm
+/// at the top and keep their order, so the stretch builds. The points are a = (10 - 20f, 15 - 3f)
+/// apart, from f = 1/2 on (0, 25 - 23f), and the rails r = (10 - 10f, 15 - 13f). A stretch has the
+/// plain area, 400, times |r| / |a|, so the volume is `16000 integral_0^1 |r| / |a| df` =
+/// 13,419.70 mm³ (Simpson's rule on each half).
+///
+/// With the second rail ending 2.5 mm lower the points pass each other: 0.5 + f = 1.75 - 0.275f at
+/// f = 50/51, where the rails are 10/51 (1, -1), 0.277 mm, apart. That is refused.
+#[test]
+fn stretch_rails_build_until_their_guided_points_pass() {
+    for (mirror, turned, swapped) in [(1.0, false, false), (1.0, true, true), (-1.0, false, true), (-1.0, true, false)] {
+        let mut corners = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+        if turned {
+            corners.reverse();
+        }
+        let outline = Loop2::polygon(&corners.map(|[x, y]| Vec2::new(mirror * x, y)));
+        let sections = [(at(0.0), outline.clone()), (at(40.0), outline)];
+        let made = |end: f64| {
+            let mut rails = [
+                vec![Vec3::new(0.0, -10.0, 0.0), Vec3::new(mirror * 10.0, 0.0, 40.0)],
+                vec![Vec3::new(mirror * 10.0, 5.0, 0.0), Vec3::new(mirror * 10.0, end, 40.0)],
+            ];
+            if swapped {
+                rails.reverse();
+            }
+            loft_with_rails(&sections, &rails, RailFit::Stretch)
+        };
+        let before = made(2.0).unwrap_or_else(|e| panic!("mirror {mirror}, turned {turned}, swapped {swapped}: {e:?}"));
+        let got = measure(&before).unwrap().volume;
+        assert!(close(got, 13_419.70, 0.01), "mirror {mirror}, turned {turned}, swapped {swapped}: volume {got}");
+        match made(-0.5) {
+            Err(KernelError::Invalid(m)) => assert!(m.contains("pass each other on the outline"), "{m}"),
+            other => panic!("mirror {mirror}, turned {turned}, swapped {swapped}: {other:?}"),
         }
     }
 }
@@ -492,8 +547,10 @@ fn scale_rails_that_cross_at_one_point_keep_the_prism() {
     let along = vec![Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 40.0)];
     let rails = [along.clone(), vec![Vec3::new(0.0, -10.0, 0.0), Vec3::new(-5.0, -10.0, 40.0)]];
     for order in [rails.clone(), [rails[1].clone(), rails[0].clone()]] {
-        let v = volume(&loft_with_rails(&sections, &order, RailFit::Scale).unwrap());
-        assert!(close(v, 16_000.0, 1e-7), "volume {v} vs 16000");
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            let v = volume(&loft_with_rails(&sections, &order, fit).unwrap());
+            assert!(close(v, 16_000.0, 1e-7), "{fit:?}: volume {v} vs 16000");
+        }
     }
     let sheet: Vec<_> = sections.iter().map(|(plane, shape)| (*plane, shape.segs.clone())).collect();
     let area = measure(&loft_sheet_with_rails(&sheet, &rails, RailFit::Scale).unwrap()).unwrap().area;

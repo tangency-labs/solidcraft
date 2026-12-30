@@ -2052,32 +2052,33 @@ fn a_rail_with_no_nurbs_form_is_refused_as_a_rail_not_a_section_curve() {
     }
 }
 
+/// The outline `corners` at the height `z`, reflected in x with `mirror` -1, its corners taken
+/// the other way round with `turned`.
+fn outline(mut corners: [[f64; 2]; 4], z: f64, mirror: f64, turned: bool) -> Vec<Curve> {
+    if turned {
+        corners.reverse();
+    }
+    let corners = corners.map(|[x, y]| Point3::new(mirror * x, y, z));
+    corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| line(a, b))
+        .collect()
+}
+
 /// Two equal trapezoids 200 mm apart, the upper one moved aside. The first rail's guided point
-/// passes the second one's on the way up (wire parameters 2.22 to 3.25 and 2.58 to 2.91) while
-/// the rails are apart, so the stretch has no size there. It may be refused; a body has to stay
-/// inside the box round everything, 104.9 x 72.5 x 200 = 1,521,050 mm³. The turned map made one
-/// of 3,969,017 mm³.
+/// passes the second one's (wire parameters 2.22 to 3.25 and 2.58 to 2.91) at 18/35 of the height,
+/// where the rails are 9.79 mm apart, so the stretch has no size there. It is refused by name for
+/// either direction of the outline, the mirrored part and both orders of the rails.
 #[test]
-fn stretch_guides_that_pass_apart_do_not_take_the_turned_map() {
-    for mirror in [1.0, -1.0] {
+fn stretch_guides_that_pass_apart_are_refused_by_name() {
+    let lower = [[-50.0, -35.0], [50.0, -35.0], [30.0, 35.0], [-25.0, 35.0]];
+    let upper = [[-45.1, -32.5], [54.9, -32.5], [34.9, 37.5], [-20.1, 37.5]];
+    for (mirror, turned) in [(1.0, false), (1.0, true), (-1.0, false), (-1.0, true)] {
         let mut k = Kernel::default();
-        let outline = |corners: [[f64; 2]; 4], z: f64| -> Vec<Curve> {
-            let at = |[x, y]: [f64; 2]| Point3::new(mirror * x, y, z);
-            let [a, b, c, d] = corners;
-            vec![
-                line(at(a), at(b)),
-                line(at(b), at(c)),
-                line(at(c), at(d)),
-                line(at(d), at(a)),
-            ]
-        };
-        let lower = outline(
-            [[-50.0, -35.0], [50.0, -35.0], [30.0, 35.0], [-25.0, 35.0]],
-            0.0,
-        );
-        let upper = outline(
-            [[-45.1, -32.5], [54.9, -32.5], [34.9, 37.5], [-20.1, 37.5]],
-            200.0,
+        let (lower, upper) = (
+            outline(lower, 0.0, mirror, turned),
+            outline(upper, 200.0, mirror, turned),
         );
         let sections = [
             RailSection {
@@ -2105,13 +2106,86 @@ fn stretch_guides_that_pass_apart_do_not_take_the_turned_map() {
             fit: RailFit::Stretch,
             ..RailLoftOptions::new(1e-4)
         };
-        if let Ok(mut made) = loft_rails(&mut k, &sections, &[&first, &second], &opts) {
-            let got = brep_volume_default(&k, &mut made.skin.brep, 1e-9)
-                .unwrap_or_else(|e| panic!("mirror {mirror}: volume: {e:?}"));
-            assert!(
-                got > 0.0 && got < 1_521_050.0,
-                "mirror {mirror}: volume {got}"
-            );
+        for rails in [[&first, &second], [&second, &first]] {
+            match loft_rails(&mut k, &sections, &rails, &opts) {
+                Err(e) => assert!(
+                    e.to_string()
+                        .contains("pass each other on the outline while the rails are apart"),
+                    "mirror {mirror}, turned {turned}: {e}"
+                ),
+                Ok(_) => panic!("mirror {mirror}, turned {turned}: built"),
+            }
+        }
+    }
+}
+
+/// One rail's point goes round a square's corner at half the height (wire parameter 0.5 + f),
+/// after the other's on the side beyond it (1.75 - 0.15f). They keep their order, 2 mm apart at
+/// the top: a = (10 - 20f, 15 - 3f), from f = 1/2 on (0, 25 - 23f), and the rails are
+/// r = (10 - 10f, 15 - 13f) apart. The stretch keeps lengths square to the chord and takes |a| to
+/// |r|, so a station's area is 400 |r| / |a| and V = 16000 integral |r| / |a| df, smooth on each
+/// half: Simpson's rule there, 13,419.70 mm³.
+///
+/// With the second rail ending at y = -0.5 its parameter is 1.75 - 0.275f, and the points pass at
+/// f = 50/51, the rails 10/51 (1, -1) apart: refused.
+#[test]
+fn stretch_guides_build_until_they_pass() {
+    let ratio = |f: f64| {
+        let (ax, ay) = if f <= 0.5 {
+            (10.0 - 20.0 * f, 15.0 - 3.0 * f)
+        } else {
+            (0.0, 25.0 - 23.0 * f)
+        };
+        let (rx, ry) = (10.0 - 10.0 * f, 15.0 - 13.0 * f);
+        det::sqrt((rx * rx + ry * ry) / (ax * ax + ay * ay))
+    };
+    let steps = 800;
+    let sum: f64 = (0..steps)
+        .map(|i| {
+            let at = |j: i32| f64::from(2 * i + j) / f64::from(2 * steps);
+            ratio(at(0)) + 4.0 * ratio(at(1)) + ratio(at(2))
+        })
+        .sum();
+    let want = 16_000.0 * sum / f64::from(6 * steps);
+    assert!((want - 13_419.70).abs() < 0.01, "integral {want}");
+    let square = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+    for (mirror, turned) in [(1.0, false), (1.0, true), (-1.0, false), (-1.0, true)] {
+        let mut k = Kernel::default();
+        let (lower, upper) = (
+            outline(square, 0.0, mirror, turned),
+            outline(square, 40.0, mirror, turned),
+        );
+        let sections = scale_sections(&lower, &upper);
+        let round = line(
+            Point3::new(0.0, -10.0, 0.0),
+            Point3::new(mirror * 10.0, 0.0, 40.0),
+        );
+        let ahead = |end: f64| {
+            line(
+                Point3::new(mirror * 10.0, 5.0, 0.0),
+                Point3::new(mirror * 10.0, end, 40.0),
+            )
+        };
+        let opts = RailLoftOptions {
+            closed: true,
+            cap: true,
+            fit: RailFit::Stretch,
+            ..RailLoftOptions::new(1e-3)
+        };
+        let mut made = loft_rails(&mut k, &sections, &[&round, &ahead(2.0)], &opts)
+            .unwrap_or_else(|e| panic!("mirror {mirror}, turned {turned}: {e:?}"));
+        let got = brep_volume_default(&k, &mut made.skin.brep, 1e-9)
+            .unwrap_or_else(|e| panic!("mirror {mirror}, turned {turned}: volume: {e:?}"));
+        assert!(
+            (got - want).abs() < want * 0.01,
+            "mirror {mirror}, turned {turned}: volume {got}, integral {want}"
+        );
+        match loft_rails(&mut k, &sections, &[&round, &ahead(-0.5)], &opts) {
+            Err(e) => assert!(
+                e.to_string().contains("pass each other on the outline"),
+                "mirror {mirror}, turned {turned}: {e}"
+            ),
+            Ok(_) => panic!("mirror {mirror}, turned {turned}: passing rails built"),
         }
     }
 }

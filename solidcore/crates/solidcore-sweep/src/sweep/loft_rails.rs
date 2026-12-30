@@ -88,10 +88,12 @@
 //! (the station shrinks to nothing, within `1e-6` of the loft's size, SolidCraft's convention);
 //! a tolerance not finite and positive.
 //! Two rails whose guided points pass each other round a section while the rails themselves are
-//! apart are refused before stations are made: the scale fit would divide by the guided points'
-//! vanishing chord, whether or not a station happened to stand there ([`scale_rails_pass`]).
-//! Rails that cross at that height, at one point within the loft's tolerance, keep the scale
-//! finite on both sides of it, and are lofted.
+//! apart are refused before stations are made, with either fit: both divide the rails' chord by
+//! the guided points' vanishing one, whether or not a station happened to stand there
+//! ([`scale_rails_pass`]). With [`RailFit::Stretch`] a station's area is the plain one's times
+//! that quotient: without bound on both sides of the height, and turned half round from one to
+//! the other. Rails that cross at that height, at one point within the loft's tolerance, keep
+//! the quotient finite on both sides of it, and are lofted.
 //!
 //! **One profile along two rails ([`sweep_two_rails`]).** The two-rail sweep (Piegl and
 //! Tiller, *The NURBS Book*, 2nd ed., §10.4: a sweep as a skin through placed sections): an open
@@ -1201,9 +1203,11 @@ fn interpolate_g(g0: f64, g1: f64, f: f64, n: usize, closed: bool) -> f64 {
     (g0 + f * d).rem_euclid(n)
 }
 
-/// Where two rails' guided points pass each other in one span of a scale loft, as fractions of
-/// the span: empty when they keep their order. The fit is singular there unless the rails
-/// themselves are at one point too.
+/// Where two rails' guided points pass each other in one span of a loft, as fractions of
+/// the span: empty when they keep their order. The scale fit is singular there unless the rails
+/// themselves are at one point too, and so is the stretch fit, whose size along the chord is the
+/// scale's `|r| / |a|` below. Which way round the curves run, and which rail is first, change
+/// neither whether the parameters meet nor where.
 /// `ends[r]` is rail `r`'s wire parameter on the first and last sections, each with `curves`
 /// curves. The parameters are those used by the station fit, after section pairing.
 ///
@@ -1669,17 +1673,17 @@ impl<'a> Loft<'a> {
         }
         loft.normals = normals;
         loft.anchors = loft.anchor_rails(k, &planar_hits)?;
-        if opts.fit == RailFit::Scale && loft.guides_pass_apart(k)? {
-            return Err(invalid(
-                "the two guide rails pass each other round the sections: the loft's scale fit would turn over",
-            ));
+        if loft.guides_pass_apart(k)? {
+            return Err(invalid(if opts.fit == RailFit::Scale {
+                "the two guide rails pass each other round the sections: the loft's scale fit would turn over"
+            } else {
+                "the points the two guide rails guide pass each other on the outline while the rails are apart: the loft's stretch fit has no size there, so the rails have to keep their order round the outline"
+            }));
         }
         // Decide once over the height, not independently at the stations. Otherwise a
         // component of the guided chord can vanish between stations and the kept map
         // approaches a pole before switching to the turn (and back again).
-        // Where the guided points pass each other with the rails apart, the turned map has no
-        // size either: the kept map stays, and with it what it builds or refuses.
-        if loft.kept_chord_loses_direction(k)? && !loft.guides_pass_apart(k)? {
+        if loft.kept_chord_loses_direction(k)? {
             loft.planes.clear();
             let ends: Vec<[f64; 2]> = loft
                 .anchors
