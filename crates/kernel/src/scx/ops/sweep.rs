@@ -187,7 +187,7 @@ fn sweep_refused(what: &str, e: &scx_make::MakeError) -> BackendError {
     if let scx_make::MakeError::Refused(scx_make::Refusal::Law(_)) = e {
         return BackendError::Invalid(format!("the sweep's guide rails or laws: {e}"));
     }
-    refused(what, e)
+    crate::sweeps::path_refused(e).unwrap_or_else(|| refused(what, e))
 }
 
 /// [`sweep_refused`], a guide rail that ends short of the path's end saying how far short, in mm

@@ -3130,6 +3130,27 @@ fn join_touching_along_an_edge_keeps_a_separate_body() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// A ring and a rod that stand in each other by less than the resolution share one point (scx's
+/// `Pinched`, PF5039): the join leaves two bodies and says so, naming the point contact. The ring is 20
+/// and 5 about z; the rod of radius 3 lies across the diagonal, its axis 28 - 0.0000042 mm from the
+/// ring's, where 25 + 3 is touching. By hand: 2 pi^2 x 20 x 25 and pi x 9 x 80, the overlap being
+/// far below what the volume shows.
+#[test]
+fn a_ring_and_a_rod_that_overlap_by_a_hair_stay_two_bodies_and_say_so() {
+    use std::f64::consts::PI;
+    // The rod's line and its start, 40 back along it, on steps of 2^-22 as scx's own test has them.
+    let (off, back) = (83_042_970.0 / 4_194_304.0, 118_632_828.0 / 4_194_304.0);
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major": 20, "minor": 5, "center": [0, 0, 0], "operation": "new", "body_name": "Ring"}));
+    let rod = json!({"radius": 3, "height": 80, "base": [off + back, off - back, 0], "axis": [-1, 1, 0], "operation": "join", "targets": ["Ring"]});
+    let r = run(&mut s, "solid.cylinder", rod);
+    assert_eq!(r["notice"]["contact"], "at_point", "{r}");
+    assert_eq!(r["notice"]["message"], "These bodies only touch at a point, so they were kept as separate bodies.", "{r}");
+    let volumes: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+    let [ring, rod] = volumes[..] else { panic!("two bodies: {volumes:?}") };
+    assert!(rel(ring, 2.0 * PI * PI * 20.0 * 25.0) < 1e-6 && rel(rod, PI * 9.0 * 80.0) < 1e-6, "{volumes:?}");
+}
+
 /// #34911: two parallel cylinders overlapping by one tolerance (0.00001 mm) or tangent over a
 /// shorter span meet along a line, not at a point; both the join result and `document.inspect`
 /// (which `solidcraft-cli eval` reports) carry the line-contact notice, while a true point contact

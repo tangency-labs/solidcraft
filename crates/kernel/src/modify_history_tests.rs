@@ -2434,6 +2434,25 @@ mod scx_offset_ops {
         });
         let said = crate::offset_backend::refused("offset faces", None, parted).to_string();
         assert!(said.contains("not supported yet: offset faces: the outline of a face would cross itself"), "{said}");
+        // Each other cause has words and a place of its own, and so has a refusal without one
+        // (behaviour decision 264).
+        use scx_offset::TopologyCause as T;
+        let other = b.face_id(g).unwrap();
+        for (cause, words, on_edge) in [
+            (Some(T::MayPass { face, passed: other }), format!("{named} would pass face {}", g + 1), false),
+            (Some(T::EdgesMeet { edges: [None, Some(edge)] }), format!("two edges would come to lie on each other at {between}"), true),
+            (Some(T::ShellsMeet { on: [None, Some(scx_brep::Entity::Face(face))] }), format!("another wall of the body at {named}"), false),
+            (Some(T::CornerUndecided { face }), format!("whether {named} rounds a corner or cuts through it"), false),
+            (None, format!("{named} and the faces beside it no longer meet as they did"), false),
+        ] {
+            let e = scx_offset::OffsetError::Unsupported(scx_offset::OffsetUnsupported::TopologyChanges { faces: vec![face], cause });
+            let e = crate::offset_backend::refused_on(Some(&b), "offset faces", None, e);
+            let said = e.to_string();
+            assert!(said.contains(&words), "{said}");
+            let at = e.location().unwrap_or_else(|| panic!("no place: {said}"));
+            let index = if on_edge { at.edge.and_then(|e| e.index) } else { at.face.and_then(|f| f.index) };
+            assert_eq!(index, Some(if on_edge { 0 } else { f }), "{said}");
+        }
     }
 
     /// A round that can't follow an offset is refused in plain words with the number of the face they mean
@@ -2502,4 +2521,30 @@ fn a_face_moved_past_the_far_side_is_refused_unless_another_lump_is_left() {
     assert!(e.contains("nothing of the body would be left"), "{e}");
     let other = crate::scx::ops::offset::offset_faces(&kernel, rod.scx_held().unwrap(), &[end], -20.0).unwrap();
     assert!(other.is_err_and(|e| format!("{e:?}").contains("nothing of the body would be left")));
+}
+
+/// A top turned or drafted down onto the plate its block stands on, ending 0.000015 mm short of the
+/// far side or past it, is refused (scx PF11477): the user reads how wide the strip is, where, and
+/// what to do (behaviour decision 264). A 10 mm cube on a plate that shares its side at x = 10. The
+/// strip is worked out by hand: the top falls 10 over 10 - short, and so meets the plate's top
+/// `short` before that side. A strip of 0.001 mm is built: 1728 for the plate and 10 x 10 x (10 - short) / 2 above it.
+#[test]
+fn a_top_that_leaves_a_strip_too_narrow_says_how_wide_and_what_to_do() {
+    let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let plate = crate::box_solid(Vec3::new(-8.0, -6.0, -4.0), Vec3::new(10.0, 18.0, 0.0)).unwrap();
+    let b = crate::boolean(&plate, &cube, crate::BoolOp::Union).unwrap().unwrap();
+    let (top, hinge) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 10.0));
+    let turned = |short: f64| crate::transform_face(&b, top, Vec3::ZERO, hinge, Vec3::Y, (10.0 / (10.0 - short)).det_atan());
+    for short in [0.000_015, -0.000_015] {
+        let e = turned(short).map(|b| b.face_count()).unwrap_err();
+        let said = e.to_string();
+        assert!(said.contains("a strip only 0.000015 mm wide would be left at (10, "), "{short}: {said}");
+        assert!(said.contains("Move the face by a little more, or a little less"), "{short}: {said}");
+        let [x, y, z] = e.location().and_then(|l| l.point).unwrap_or_else(|| panic!("no place: {said}"));
+        assert!((x - 10.0).abs() < 1e-9 && z.abs() < 1e-9 && (y.abs() < 1e-9 || (y - 10.0).abs() < 1e-9), "({x}, {y}, {z})");
+    }
+    let built = crate::measure(&turned(0.001).unwrap()).unwrap().volume;
+    let want = 18.0 * 24.0 * 4.0 + 10.0 * 10.0 * (10.0 - 0.001) / 2.0;
+    // Where the top runs on under the plate for its last 0.001 mm, 0.000005 mm³ goes too.
+    assert!((built - want).abs() < 1e-4, "{built} for {want}");
 }

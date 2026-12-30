@@ -2805,7 +2805,7 @@ fn sheet_sweep_error(e: scx_make::MakeError) -> KernelError {
     if matches!(e, scx_make::MakeError::Refused(scx_make::Refusal::Placement { .. })) {
         return unported(Gap::ObliqueProfile, format!("a surface sweep of curves scx does not place on the path: {e}")).into();
     }
-    make_error("surface sweep", e)
+    crate::sweeps::path_refused(&e).map_or_else(|| make_error("surface sweep", e), KernelError::from)
 }
 
 /// [`sweep_sheet`] with sweep options: orientation, twist, end scale and guide rails as scx's
