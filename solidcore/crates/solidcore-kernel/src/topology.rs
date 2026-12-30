@@ -147,11 +147,58 @@ impl<T: Clone> core::ops::DerefMut for Shared<T> {
 /// be removed (upstream's `delete` of a topology object, unit `topology.brep_p4`),
 /// which empties its slot for good: ids are never reused, so the ids of the other
 /// items do not change, and iteration skips the empty slots.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// The arena also numbers its writes and keeps, for every slot, the number of the last one
+/// that reached it ([`Arena::unwritten_since`]). Every mutable access goes through
+/// [`Arena::insert`], [`Arena::remove`], [`Arena::get_mut`], [`Arena::for_each_mut`] or
+/// [`Arena::undo`], so none is missed. The numbers are no part of the arena's value:
+/// `PartialEq` and `Debug` leave them out. The slots hold them, since a [`Brep`] has its
+/// arenas inline and is kept small.
+#[derive(Clone)]
 pub struct Arena<I, T> {
-    items: Vec<Option<T>>,
+    items: Vec<Slot<T>>,
     live: usize,
+    /// How many writes the arena has had.
+    writes: u64,
     _id: PhantomData<fn() -> I>,
+}
+
+/// One slot of an [`Arena`].
+#[derive(Clone)]
+struct Slot<T> {
+    /// `None` once the item was removed.
+    item: Option<T>,
+    /// The number of the last write to the slot.
+    written: u64,
+}
+
+impl<T: PartialEq> PartialEq for Slot<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.item == other.item
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Slot<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.item.fmt(f)
+    }
+}
+
+impl<I, T: PartialEq> PartialEq for Arena<I, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items && self.live == other.live
+    }
+}
+
+#[allow(clippy::missing_fields_in_debug)] // the write numbers are not the value
+impl<I, T: core::fmt::Debug> core::fmt::Debug for Arena<I, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Arena")
+            .field("items", &self.items)
+            .field("live", &self.live)
+            .field("_id", &self._id)
+            .finish()
+    }
 }
 
 impl<I, T> Default for Arena<I, T> {
@@ -159,6 +206,7 @@ impl<I, T> Default for Arena<I, T> {
         Self {
             items: Vec::new(),
             live: 0,
+            writes: 0,
             _id: PhantomData,
         }
     }
@@ -180,7 +228,11 @@ impl<I: ArenaId, T> Arena<I, T> {
                 operation: "topology::Arena::insert",
                 reason: "arena cannot grow",
             })?;
-        self.items.push(Some(item));
+        self.writes = self.writes.wrapping_add(1);
+        self.items.push(Slot {
+            item: Some(item),
+            written: self.writes,
+        });
         self.live = self.live.saturating_add(1);
         Ok(I::from_index(index))
     }
@@ -190,7 +242,7 @@ impl<I: ArenaId, T> Arena<I, T> {
     /// an edit under way, keeps the item as it is first.
     fn remove(&mut self, id: I, log: Option<&mut ArenaLog<T>>) -> Option<T> {
         self.keep_in(id, log);
-        let item = self.items.get_mut(id.index() as usize)?.take()?;
+        let item = self.written_slot(id)?.item.take()?;
         self.live = self.live.saturating_sub(1);
         Some(item)
     }
@@ -217,8 +269,13 @@ impl<I: ArenaId, T> Arena<I, T> {
         self.items.truncate(log.slots);
         self.live = log.live;
         for (index, item) in log.into_kept() {
+            // (a write like any other: what was read of the slot since the log began is not it)
+            self.writes = self.writes.wrapping_add(1);
             if let Some(slot) = self.items.get_mut(index as usize) {
-                *slot = Some(item);
+                *slot = Slot {
+                    item: Some(item),
+                    written: self.writes,
+                };
             }
         }
     }
@@ -226,20 +283,50 @@ impl<I: ArenaId, T> Arena<I, T> {
     /// The item with id `id`, or `None` if the id is out of range or removed.
     #[must_use]
     pub fn get(&self, id: I) -> Option<&T> {
-        self.items.get(id.index() as usize)?.as_ref()
+        self.items.get(id.index() as usize)?.item.as_ref()
     }
 
     /// Mutable access to the item with id `id`, which `log`, the undo log of an edit under
     /// way, keeps as it is first.
     fn get_mut(&mut self, id: I, log: Option<&mut ArenaLog<T>>) -> Option<&mut T> {
         self.keep_in(id, log);
-        self.items.get_mut(id.index() as usize)?.as_mut()
+        self.written_slot(id)?.item.as_mut()
+    }
+
+    /// The slot of `id`, for a write, which is numbered.
+    fn written_slot(&mut self, id: I) -> Option<&mut Slot<T>> {
+        self.writes = self.writes.wrapping_add(1);
+        let slot = self.items.get_mut(id.index() as usize)?;
+        slot.written = self.writes;
+        Some(slot)
+    }
+
+    /// How many writes the arena has had: a mark for [`Arena::unwritten_since`].
+    #[must_use]
+    pub(crate) const fn write_count(&self) -> u64 {
+        self.writes
+    }
+
+    /// Whether the slot of `id` exists and no write has reached it since the arena had
+    /// `mark` writes ([`Arena::write_count`]). A mutable access that changes nothing counts
+    /// as a write.
+    #[must_use]
+    pub(crate) fn unwritten_since(&self, id: I, mark: u64) -> bool {
+        self.items
+            .get(id.index() as usize)
+            .is_some_and(|slot| slot.written <= mark)
     }
 
     /// Calls `write` with each item, for a write no undo log need keep (a cache started
     /// again).
-    fn for_each_mut(&mut self, write: impl FnMut(&mut T)) {
-        self.items.iter_mut().flatten().for_each(write);
+    fn for_each_mut(&mut self, mut write: impl FnMut(&mut T)) {
+        self.writes = self.writes.wrapping_add(1);
+        for slot in &mut self.items {
+            if let Some(item) = &mut slot.item {
+                write(item);
+                slot.written = self.writes;
+            }
+        }
     }
 
     /// Number of items (removed ones not counted).
@@ -300,7 +387,7 @@ pub(crate) fn remove_listed<I: Copy + Ord>(list: &mut Vec<I>, id: I) {
 /// removed items.
 #[derive(Debug, Clone)]
 struct ArenaIter<'a, I, T> {
-    inner: core::iter::Enumerate<core::slice::Iter<'a, Option<T>>>,
+    inner: core::iter::Enumerate<core::slice::Iter<'a, Slot<T>>>,
     remaining: usize,
     _id: PhantomData<fn() -> I>,
 }
@@ -312,7 +399,7 @@ impl<'a, I: ArenaId, T> Iterator for ArenaIter<'a, I, T> {
         // Arena length never exceeds u32::MAX (checked in `insert`), so the cast is
         // lossless.
         for (i, slot) in self.inner.by_ref() {
-            if let Some(t) = slot {
+            if let Some(t) = &slot.item {
                 self.remaining = self.remaining.saturating_sub(1);
                 return Some((I::from_index(i as u32), t));
             }
@@ -328,7 +415,7 @@ impl<'a, I: ArenaId, T> Iterator for ArenaIter<'a, I, T> {
 impl<I: ArenaId, T> DoubleEndedIterator for ArenaIter<'_, I, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
         while let Some((i, slot)) = self.inner.next_back() {
-            if let Some(t) = slot {
+            if let Some(t) = &slot.item {
                 self.remaining = self.remaining.saturating_sub(1);
                 return Some((I::from_index(i as u32), t));
             }
@@ -820,7 +907,8 @@ pub struct Brep {
     trim_cover_raises: Stamped<TrimCoverRaises>,
     /// (not upstream) The edges, edge uses and faces written since an edit last left no
     /// geometry owned under its identities ([`Brep::mark_geometry_writes`]). A copy starts
-    /// without one.
+    /// without one. A classification snapshot logs its vertex/face gap
+    /// writes here too ([`Brep::mark_gap_writes`]).
     geometry_writes: Stamped<GeometryWriteLog>,
     /// (not upstream) Faces whose skeleton caches (`Face::loops` and every member
     /// `Loop::{face, edges}`) are verified equal to their authoritative use-arena derivation
@@ -850,11 +938,16 @@ impl core::fmt::Debug for FaceCacheSyncTracker {
     }
 }
 
-/// [`Brep::mark_geometry_writes`]' log, if marked. Its `Debug` shows nothing of it: no
-/// result reads it, and a B-rep printed whole prints the same with or without one. Boxed, so
-/// a `Brep` grows by one pointer, not by the log.
+/// The write logs of a B-rep, each kept only once marked. No result reads them, and `Debug`
+/// shows nothing of them: a B-rep printed whole prints the same with or without one. Boxed,
+/// so a `Brep` grows by two pointers, not by the logs.
 #[derive(Default)]
-pub(crate) struct GeometryWriteLog(Option<Box<GeometryWrites>>);
+pub(crate) struct GeometryWriteLog {
+    /// [`Brep::mark_geometry_writes`]' log.
+    geometry: Option<Box<GeometryWrites>>,
+    /// [`Brep::mark_gap_writes`]' log.
+    vertex_face_gaps: Option<Box<WriteLog<VertexuseId>>>,
+}
 
 impl core::fmt::Debug for GeometryWriteLog {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1032,7 +1125,7 @@ impl Brep {
             surface_owner_cleared: Stamped::new((*self.surface_owner_cleared).clone(), &origin),
             naming: Stamped::new(*self.naming, &origin),
             locked_bounding_box: Stamped::new(*self.locked_bounding_box, &origin),
-            notify_identity: Stamped::new((*self.notify_identity).clone(), &origin),
+            notify_identity: Stamped::new(self.notify_identity.of_a_copy(), &origin),
             progress_tag: Stamped::new((*self.progress_tag).clone(), &origin),
             removals: Stamped::new((*self.removals).clone(), &origin),
             geometry_owner_keys: Stamped::new((*self.geometry_owner_keys).clone(), &origin),
@@ -1058,17 +1151,58 @@ pub struct WriteStamps {
 
 /// Compact write stamps for the B-rep arenas that determine a face's loops, edges,
 /// vertices, UV trims, and tolerances (`faces`, `faceuses`, `loopuses`, `edgeuses`,
-/// `vertexuses`, `vertices`, `edges`), sharing one [`Origin`].
+/// `vertexuses`, `vertices`, `edges`), sharing one [`Origin`]. A gap to its face filled into
+/// the empty cache of an edge use or vertex use is none of these and is not counted
+/// ([`Brep::store_edge_face_gap`], [`Brep::store_vertex_face_gap`]; #36542): a curve
+/// classified on one face fills those of that face, and what is kept of another stays good.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FaceTopologyStamps {
     origin: Origin,
     faces: u64,
     faceuses: u64,
     loopuses: u64,
-    edgeuses: u64,
-    vertexuses: u64,
+    /// Of `edgeuses` and `vertexuses` together ([`Brep::use_writes_but_fills`]).
+    edge_and_vertex_uses: u64,
     vertices: u64,
     edges: u64,
+}
+
+/// Where a classification snapshot stood at [`Brep::mark_gap_writes`]: the writes of every
+/// arena a lazy face query could edit besides the logged vertex/face gaps, and of the body's
+/// tolerance. Not a [`FaceTopologyStamps`]: that leaves out a gap filled into an empty cache,
+/// and an edge/face gap filled on the snapshot has to reach the B-rep.
+#[derive(Debug)]
+pub(crate) struct GapMark {
+    origin: Origin,
+    faceuses: u64,
+    loopuses: u64,
+    edgeuses: u64,
+    vertices: u64,
+    edges: u64,
+    shells: u64,
+    loops: u64,
+    regions: u64,
+    tolerance: u64,
+}
+
+impl GapMark {
+    /// Whether nothing but vertex uses and faces was written since the mark.
+    ///
+    /// `faces` cannot be compared: the gap queries clear and restore a face surface's owner
+    /// (`query::face::p2`'s `clear_surface_owner` scopes), which writes the face and leaves it
+    /// as it was. A face query must not leave any other edit on a face of its snapshot.
+    fn matches_besides_gaps(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
+            && b.faceuses.writes() == self.faceuses
+            && b.loopuses.writes() == self.loopuses
+            && b.edgeuses.writes() == self.edgeuses
+            && b.vertices.writes() == self.vertices
+            && b.edges.writes() == self.edges
+            && b.shells.writes() == self.shells
+            && b.loops.writes() == self.loops
+            && b.regions.writes() == self.regions
+            && b.tolerance.writes() == self.tolerance
+    }
 }
 
 impl FaceTopologyStamps {
@@ -1080,10 +1214,15 @@ impl FaceTopologyStamps {
             && b.faces.writes() == self.faces
             && b.faceuses.writes() == self.faceuses
             && b.loopuses.writes() == self.loopuses
-            && b.edgeuses.writes() == self.edgeuses
-            && b.vertexuses.writes() == self.vertexuses
+            && b.use_writes_but_fills() == self.edge_and_vertex_uses
             && b.vertices.writes() == self.vertices
             && b.edges.writes() == self.edges
+    }
+
+    /// Whether the snapshot is of `b` itself, as it was then or as it is.
+    #[must_use]
+    pub(crate) fn is_of(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
     }
 
     /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loopuses`,
@@ -1095,8 +1234,7 @@ impl FaceTopologyStamps {
         b.faces.origin() == &self.origin
             && b.faceuses.writes() == self.faceuses
             && b.loopuses.writes() == self.loopuses
-            && b.edgeuses.writes() == self.edgeuses
-            && b.vertexuses.writes() == self.vertexuses
+            && b.use_writes_but_fills() == self.edge_and_vertex_uses
             && b.vertices.writes() == self.vertices
             && b.edges.writes() == self.edges
     }
@@ -1111,11 +1249,20 @@ impl Brep {
             faces: self.faces.writes(),
             faceuses: self.faceuses.writes(),
             loopuses: self.loopuses.writes(),
-            edgeuses: self.edgeuses.writes(),
-            vertexuses: self.vertexuses.writes(),
+            edge_and_vertex_uses: self.use_writes_but_fills(),
             vertices: self.vertices.writes(),
             edges: self.edges.writes(),
         }
+    }
+
+    /// How many writes the edge uses and vertex uses have had together, without those that only
+    /// filled an empty cache ([`Stamped::fill`]). Neither count ever goes back, so the sum is
+    /// the same only while both are.
+    fn use_writes_but_fills(&self) -> u64 {
+        self.edgeuses
+            .writes()
+            .wrapping_add(self.vertexuses.writes())
+            .wrapping_sub(self.edgeuses.origin().fills())
     }
 
     /// Current arena write stamps covering every authoritative source of `Face::loops` and
@@ -1160,6 +1307,11 @@ impl Brep {
     #[must_use]
     pub(crate) fn faces_write_stamp(&self) -> (&Origin, u64) {
         (self.faces.origin(), self.faces.writes())
+    }
+
+    /// (not upstream) The identity of this B-rep value ([`Origin`]): a copy is another.
+    pub(crate) fn origin(&self) -> &Origin {
+        self.faces.origin()
     }
 
     /// (not upstream) The stamps of every field (see [`stamped`]). Two readings are
@@ -2105,6 +2257,93 @@ impl Brep {
             .ok_or_else(|| not_found("topology::Brep::edgeuse_mut", id))
     }
 
+    /// Starts logging the vertex/face gaps written from now on, for one classification on this
+    /// classification snapshot ([`Brep::gaps_written`]).
+    pub(crate) fn mark_gap_writes(&mut self) -> GapMark {
+        self.geometry_writes.vertex_face_gaps =
+            Some(Box::new(WriteLog::new(self.vertexuses.stamp())));
+        GapMark {
+            origin: self.faces.origin().clone(),
+            faceuses: self.faceuses.writes(),
+            loopuses: self.loopuses.writes(),
+            edgeuses: self.edgeuses.writes(),
+            vertices: self.vertices.writes(),
+            edges: self.edges.writes(),
+            shells: self.shells.writes(),
+            loops: self.loops.writes(),
+            regions: self.regions.writes(),
+            tolerance: self.tolerance.writes(),
+        }
+    }
+
+    /// Mutable access to the cached vertex/face gap of the vertex use `id`, logged after
+    /// [`Brep::mark_gap_writes`].
+    fn vertex_face_gap_mut(&mut self, id: VertexuseId) -> Result<&mut VertexFaceGap> {
+        self.note_vertex_face_gap_write(id);
+        Ok(&mut self.vertexuse_mut(id)?.vertex_face_gap)
+    }
+
+    /// Logs one mutable access of the vertex use arena that reaches the vertex/face gap of `id`
+    /// at most.
+    fn note_vertex_face_gap_write(&mut self, id: VertexuseId) {
+        let slots = self.vertexuses.slot_count();
+        if let Some(log) = self.geometry_writes.vertex_face_gaps.as_mut() {
+            log.note(id, slots);
+        }
+    }
+
+    /// The vertex uses whose vertex/face gap was written since `mark`, or `None` when that is
+    /// not all that was written (a trim, an edge/face gap, a tolerance, or a vertex use the log
+    /// did not see): the caller then has to compare the whole snapshot.
+    pub(crate) fn gaps_written(&self, mark: &GapMark) -> Option<Vec<VertexuseId>> {
+        if !mark.matches_besides_gaps(self) {
+            return None;
+        }
+        self.geometry_writes
+            .vertex_face_gaps
+            .as_ref()?
+            .written(&self.vertexuses.stamp())
+    }
+
+    /// Stores the largest gap of edge use `id`'s edge to its face
+    /// ([`Edgeuse::max_edge_face_gap`]; not upstream, #36542). The first one stored in an edge
+    /// use is not a write for [`FaceTopologyStamps`].
+    pub(crate) fn store_edge_face_gap(&mut self, id: EdgeuseId, gap: EdgeFaceGap) -> Result<()> {
+        if self.edgeuse(id)?.max_edge_face_gap != EdgeFaceGap::new() {
+            self.edgeuse_mut(id)?.max_edge_face_gap = gap;
+            return Ok(());
+        }
+        self.note_edgeuse_write(id);
+        self.edgeuses
+            .fill()
+            .writable(self.undo.as_deref().map(|u| &u.edgeuses))
+            .get_mut(id, undo::log(&mut self.undo, |u| &mut u.edgeuses))
+            .ok_or_else(|| not_found("topology::Brep::store_edge_face_gap", id))?
+            .max_edge_face_gap = gap;
+        Ok(())
+    }
+
+    /// Stores the gap of vertex use `id`'s vertex to its face
+    /// ([`Vertexuse::vertex_face_gap`]; not upstream, #36542). The first one stored in a vertex
+    /// use is not a write for [`FaceTopologyStamps`].
+    pub(crate) fn store_vertex_face_gap(
+        &mut self,
+        id: VertexuseId,
+        gap: VertexFaceGap,
+    ) -> Result<()> {
+        if self.vertexuse(id)?.vertex_face_gap != VertexFaceGap::new() {
+            *self.vertex_face_gap_mut(id)? = gap;
+            return Ok(());
+        }
+        self.note_vertex_face_gap_write(id);
+        self.vertexuses
+            .fill()
+            .get_mut(id, undo::log(&mut self.undo, |u| &mut u.vertexuses))
+            .ok_or_else(|| not_found("topology::Brep::store_vertex_face_gap", id))?
+            .vertex_face_gap = gap;
+        Ok(())
+    }
+
     /// Mutable access to the vertex use `id`.
     pub fn vertexuse_mut(&mut self, id: VertexuseId) -> Result<&mut Vertexuse> {
         self.vertexuses
@@ -2387,7 +2626,7 @@ impl Brep {
             edgeuses: WriteLog::new(self.edgeuses.stamp()),
             faces: WriteLog::new(self.faces.stamp()),
         };
-        *self.geometry_writes = GeometryWriteLog(Some(Box::new(writes)));
+        self.geometry_writes.geometry = Some(Box::new(writes));
     }
 
     /// The edges, edge uses and faces written since [`Brep::mark_geometry_writes`] for
@@ -2396,7 +2635,7 @@ impl Brep {
     pub(crate) fn geometry_written(&self, serial: u64) -> Option<GeometryWritten> {
         let log = self
             .geometry_writes
-            .0
+            .geometry
             .as_ref()
             .filter(|w| w.serial == serial)?;
         Some(GeometryWritten {
@@ -2409,7 +2648,7 @@ impl Brep {
     /// Logs one mutable access of the edge arena, which reaches edge `id` at most.
     fn note_edge_write(&mut self, id: EdgeId) {
         let slots = self.edges.slot_count();
-        if let Some(log) = self.geometry_writes.0.as_mut() {
+        if let Some(log) = self.geometry_writes.geometry.as_mut() {
             log.edges.note(id, slots);
         }
     }
@@ -2417,7 +2656,7 @@ impl Brep {
     /// Logs one mutable access of the edge use arena, which reaches edge use `id` at most.
     fn note_edgeuse_write(&mut self, id: EdgeuseId) {
         let slots = self.edgeuses.slot_count();
-        if let Some(log) = self.geometry_writes.0.as_mut() {
+        if let Some(log) = self.geometry_writes.geometry.as_mut() {
             log.edgeuses.note(id, slots);
         }
     }
@@ -2425,7 +2664,7 @@ impl Brep {
     /// Logs one mutable access of the face arena, which reaches face `id` at most.
     fn note_face_write(&mut self, id: FaceId) {
         let slots = self.faces.slot_count();
-        if let Some(log) = self.geometry_writes.0.as_mut() {
+        if let Some(log) = self.geometry_writes.geometry.as_mut() {
             log.faces.note(id, slots);
         }
     }

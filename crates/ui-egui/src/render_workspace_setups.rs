@@ -462,12 +462,15 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
     view.draft = setup;
 }
 
-/// Creating or undoing a user parameter group allocates from `Document.next_id` without changing
-/// model geometry or materials. Because undo keeps the engine's issued-ID floor, recreating a
-/// group can skip undone IDs in `start..later.next_id`; require the highest allocated ID to belong
-/// to a newly allocated parameter group (possibly deleted before refresh) and every newly added group in the span to be absent in
-/// `earlier`, while still rejecting unrelated `next_id` advances.
-fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current: &solidcraft_engine::doc::Document) -> bool {
+/// Creating or undoing a user parameter group, or keeping a measurement, allocates from
+/// `Document.next_id` without changing model geometry or materials. Because undo keeps the engine's
+/// issued-ID floor, recreating one can skip undone IDs in `start..later.next_id`; require the
+/// highest allocated ID to belong to a newly allocated parameter group or measurement (possibly
+/// deleted before refresh) and every newly added group in the span to be absent in `earlier`, while
+/// still rejecting unrelated `next_id` advances.
+fn next_id_change_keeps_source(session: &solidcraft_engine::Session, source: &solidcraft_engine::doc::Document) -> bool {
+    use solidcraft_engine::doc::Document;
+    let current = session.doc.as_ref();
     let (earlier, later) = match source.next_id.cmp(&current.next_id) {
         std::cmp::Ordering::Equal => return true,
         std::cmp::Ordering::Less => (source, current),
@@ -482,8 +485,12 @@ fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current:
     if last_id < start {
         return false;
     }
-    let added_last = later.user_parameter_groups.allocated_group_id(last_id) && !earlier.user_parameter_groups.allocated_group_id(last_id);
-    if !added_last {
+    let added_group = later.user_parameter_groups.allocated_group_id(last_id) && !earlier.user_parameter_groups.allocated_group_id(last_id);
+    // An id is never given twice: a measurement deleted or taken back since still has it in the
+    // step of the history that has the measurement.
+    let measures = |d: &Document| d.measurements.iter().any(|m| m.id.number() == Some(last_id));
+    let added_measurement = || !measures(earlier) && (measures(later) || session.undo.iter().chain(&session.redo).any(|step| measures(&step.doc)));
+    if !added_group && !added_measurement() {
         return false;
     }
     later
@@ -518,23 +525,30 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 load_warnings: _,
                 faces_renumbered: _,
                 pieces_named_before: _,
+                rounds_named_before: _,
+                renamed_faces: _,
                 pieces_never_asked: _,
+                tangents_estimated: _,
                 joins_saved_as_one: _,
                 weld_touches: _,
+                copied_bodies: _,
                 body_name_log: _,
+                param_name_log: _,
+                remade_log: _,
                 container_generator: _,
                 kernel: _,
                 deleted_feature_names: _,
                 // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
                 kept_faces: _,
                 user_parameter_groups: _,
-                // Design notes record changes; they draw nothing.
+                // Design notes record changes; they draw nothing. Nor do kept measurements.
                 design_notes: _,
+                measurements: _,
                 weld_symbol_look: _,
                 next_id,
                 $($field),*
             } = source.as_ref();
-            (*next_id == app.session.doc.next_id || group_only_next_id_change(source.as_ref(), app.session.doc.as_ref()))
+            (*next_id == app.session.doc.next_id || next_id_change_keeps_source(&app.session, source.as_ref()))
                 $(&& $field == &app.session.doc.$field)*
         }};
     }
@@ -545,6 +559,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         name,
         units,
         certify_geometry,
+        runs_on,
         metadata,
         params,
         text_params,
@@ -573,10 +588,13 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         print_faces,
         plugin_screens,
         collision_shapes,
+        body_visual_styles,
         edgeless_bodies,
         triangle_edge_bodies,
         massless_bodies,
+        body_masses,
         user_materials,
+        material_contacts,
         appearances,
         body_components,
         body_offsets,
