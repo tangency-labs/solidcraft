@@ -38,7 +38,8 @@ struct Side {
 /// an edge it runs on into. A bend past [`SMOOTH_BEND`] is a corner of the part, and there the
 /// blend ends as at any sharper one, wherever that End fits on the edges.
 ///
-/// The three edges at `vertex` are straight and C is flat. The rail on each face F of the blended
+/// The three edges at `vertex` are straight, C is flat, and E meets it at [`SMOOTH_BEND`] or more:
+/// a shallower face continues E, also where its own edge turns further aside in it. The rail on each face F of the blended
 /// edge E runs along E and meets the line of F's other edge there, on C. Where that edge turns
 /// towards the rail, they meet on it: the End fits where the edge is long enough for it and for the
 /// blend ending on it from its other vertex ([`taken_along`]), and where nothing else of F or C
@@ -146,7 +147,14 @@ pub fn ends_on_the_face_past_a_bend(
     let Some(surface) = face.surface.as_ref() else {
         return Ok(None);
     };
-    if !surface.is_planar(k, tol)?.is_planar {
+    let plane = surface.is_planar(k, tol)?;
+    // (a face that E runs on into at a smooth bend continues it, however far the edges bend within it)
+    if !plane.is_planar
+        || !plane
+            .normal
+            .unitize()
+            .is_ok_and(|n| along.dot(n).abs() >= det::sin(SMOOTH_BEND))
+    {
         return Ok(None);
     }
     if let &[h0, h1] = met.as_slice() {
