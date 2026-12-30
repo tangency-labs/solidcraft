@@ -1978,11 +1978,13 @@ fn round_on_a_thickened_square(name: &str, at: [f64; 3]) -> Document {
             "points": [{"id": "origin", "fixed": true, "pos": [0.0, 0.0]}, {"id": "l1.start", "fixed": false, "pos": [0.0, 0.0]},
                 {"id": "l1.end", "fixed": false, "pos": [20.0, 0.0]}],
             "curves": [{"id": "l1", "type": "line", "construction": false, "a": 1, "b": 2}]}}),
-        json!({"type": "surface_extrude", "sketch": 1, "curves": ["l1"], "whole_curves": true, "body_names": ["Sheet"],
+        json!({"type": "surface_extrude", "sketch": 1, "curves": ["l1"], "whole_curves": true,
             "extent": {"convention": "total_distance", "direction": "positive", "distance": "20"}}),
-        json!({"type": "thicken", "bodies": ["Sheet"], "thickness": "2", "operation": "new_body", "body_names": ["Plate"]}),
+        json!({"type": "thicken", "bodies": ["Sheet"], "thickness": "2", "operation": "new_body"}),
         json!({"type": "fillet", "body": "Plate", "edges": [at], "radius": "0.5"}),
     ]);
+    doc.features[1].body_names = vec!["Sheet".into()];
+    doc.features[2].body_names = vec!["Plate".into()];
     doc.features.last_mut().unwrap().edge_names = vec![name.into()];
     doc
 }
