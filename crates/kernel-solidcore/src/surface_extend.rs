@@ -2558,7 +2558,8 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// its ends for its middle to reach the target, which can lie under the wall's top. Two sides at one
 /// corner move one after the other, and the first passes a wall the second makes longer. A side
 /// beside a rounded corner passes the round's end to end on the wall. And a target over the wall's
-/// top is met by a strip that runs on free past it, as an extension by that distance has it.
+/// top is met by a strip that runs on free past it, as an extension of a sheet with straight sides by
+/// that distance has it. A strip that would run through another part of the sheet is refused either way.
 ///
 /// Tried only after a refusal, so what was built stays as it was, the wall's part that is left known
 /// as the edge it was. Refused as before where that builds nothing either.

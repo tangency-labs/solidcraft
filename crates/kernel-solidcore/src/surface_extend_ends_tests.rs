@@ -891,6 +891,44 @@ fn a_side_beside_a_rounded_inside_corner_extends_past_the_round() {
     }
 }
 
+/// A block over y = 30 stops the same strips as the plane there, past the wall's top at 25. The foot's upper
+/// side 20 wide up to it is 500 and 20 · 30, also where the corner beside it is rounded at 3 or the side
+/// dips by 2. The part over the wall ends free at x = 20: six edges.
+#[test]
+fn a_side_beside_a_round_or_that_dips_goes_on_past_the_wall_up_to_a_block() {
+    let block = crate::box_solid(Vec3::new(-5.0, 30.0, -5.0), Vec3::new(45.0, 40.0, 5.0)).unwrap();
+    let flat = &lays()[0];
+    let mut dipping = straight(&ELL);
+    dipping[2].1 = Some([30.0, 8.0]);
+    let mut rounded = straight(&ELL);
+    rounded[3] = ([23.0, 10.0], Some(round_middle([23.0, 13.0], -1.0)));
+    rounded.insert(4, ([20.0, 13.0], None));
+    for (corners, at) in [(dipping, [30.0, 8.0]), (rounded, [31.5, 10.0])] {
+        let (s, at) = (flat.sheet(&corners), [flat.at(at)]);
+        for limit in [ExtendLimit::UpTo(&falling(30.0, 0.0)), ExtendLimit::UpToBody(&block)] {
+            let out = extended(&s, &at, limit).unwrap();
+            assert_area(&out, 1100.0);
+            assert_eq!((out.face_count(), out.edge_count()), (1, 6));
+        }
+    }
+}
+
+/// The L with an arm over its foot, the pocket between them 15 high and 15 deep: (0, 0) (40, 0) (40, 10)
+/// (20, 10) (20, 25) (35, 25) (35, 35) (0, 35), 1050 in area. Up to y = 21 the foot's upper side gains 20 · 11.
+/// Up to y = 30, or 40 past the arm, it would run through the arm: it is let go past no wall there, and
+/// refused.
+#[test]
+fn a_side_under_an_arm_is_not_let_go_through_it() {
+    for lay in lays() {
+        let s = lay.sheet(&straight(&[[0.0, 0.0], [40.0, 0.0], [40.0, 10.0], [20.0, 10.0], [20.0, 25.0], [35.0, 25.0], [35.0, 35.0], [0.0, 35.0]]));
+        let at = [lay.at([30.0, 10.0])];
+        assert_flat_area(&extended(&s, &at, ExtendLimit::UpTo(&lay.target([20.0, 21.0], [0.0, 1.0]))).unwrap(), 1270.0);
+        for y in [30.0, 40.0] {
+            assert_refused(extended(&s, &at, ExtendLimit::UpTo(&lay.target([20.0, y], [0.0, 1.0]))));
+        }
+    }
+}
+
 /// A plane through (30, 11) rising 0.3 in 1 is over the L's step right of x = 26.67 and behind it left of
 /// there: refused, saying so.
 #[test]
