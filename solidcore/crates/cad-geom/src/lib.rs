@@ -95,6 +95,7 @@ pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
 pub mod moved_end;
+pub mod moved_profile;
 pub mod narrow_bump;
 pub mod near_points;
 pub mod normal_tail;
