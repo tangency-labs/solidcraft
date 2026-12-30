@@ -839,6 +839,42 @@ fn registered_tool_accounts_for_collapsed_fields_and_every_command_input() {
     assert!(audit(["test.depth"], "", &[mislabeled], schema, |_| true).is_err());
 }
 
+/// A command that only opens an exempt command's window needs no form of its own. One with an input
+/// of its own, or that names a command that is not exempt or opens nothing, still needs one.
+#[test]
+fn only_a_command_with_an_exempt_commands_own_inputs_may_open_its_window() {
+    use form::registration::{Registration, audit};
+
+    let cut = || Ok(Registration::OpensWindowOf { command: "test.cut", opens: "test.extrude" });
+    let extrude = json!({"properties":{"depth":{"type":"number"},"operation":{"type":"string"}}});
+    let same = |_: &str| Some(extrude.clone());
+    let both = ["test.cut", "test.extrude"];
+    let report = audit(both, "test.extrude", &[cut], same, |_| true).unwrap();
+    assert_eq!(report, ["test.cut: opens the window of test.extrude"]);
+
+    // an input of its own, one missing, or one of another type
+    for own in [
+        json!({"properties":{"depth":{"type":"number"},"operation":{"type":"string"},"side":{"type":"string"}}}),
+        json!({"properties":{"depth":{"type":"number"}}}),
+        json!({"properties":{"depth":{"type":"number"},"operation":{"type":"boolean"}}}),
+    ] {
+        let schema = |id: &str| Some(if id == "test.cut" { own.clone() } else { extrude.clone() });
+        let told = audit(both, "test.extrude", &[cut], schema, |_| true).unwrap_err();
+        assert_eq!(told, "test.cut: its inputs are not those of test.extrude, so it needs a definition of its own");
+    }
+    // no list of inputs to compare
+    assert!(audit(both, "test.extrude", &[cut], |_| None, |_| true).unwrap_err().contains("its inputs are not those"));
+    // the other command is not exempt, or is this one itself
+    assert!(audit(both, "", &[cut], same, |_| true).unwrap_err().contains("test.extrude is not exempt"));
+    let itself = || Ok(Registration::OpensWindowOf { command: "test.cut", opens: "test.cut" });
+    assert!(audit(["test.cut"], "", &[itself], same, |_| true).unwrap_err().contains("test.cut is not exempt"));
+    assert!(audit(["test.cut"], "test.cut", &[itself], same, |_| true).is_err());
+    // one of the two opens nothing
+    for silent in both {
+        assert!(audit(both, "test.extrude", &[cut], same, |id| id != silent).unwrap_err().contains("must both open a tool"));
+    }
+}
+
 /// A new command without a definition is told by name, with the file, and the line to copy where it
 /// opens no tool. A removed command is told where its line stands.
 #[test]

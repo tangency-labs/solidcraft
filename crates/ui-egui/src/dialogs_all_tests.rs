@@ -8848,7 +8848,9 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     // An entry whose command isn't here, or has its definition by now, is passed over.
     let defined: Vec<&str> = (crate::tools::REGISTRATIONS.iter().filter_map(|definition| definition().ok()))
         .map(|entry| match entry {
-            registration::Registration::Interactive { command, .. } | registration::Registration::NonInteractive { command, .. } => command,
+            registration::Registration::Interactive { command, .. }
+            | registration::Registration::NonInteractive { command, .. }
+            | registration::Registration::OpensWindowOf { command, .. } => command,
         })
         .collect();
     let landed = |id: &&str| commands.iter().any(|spec| spec.id == *id) && !defined.contains(id);
@@ -8869,5 +8871,15 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     .unwrap_or_else(|missing| panic!("{missing}"));
     for note in report {
         eprintln!("Viewport registration: {note}");
+    }
+    // A command that says it only opens another's window opens that window, with the same picks.
+    for definition in crate::tools::REGISTRATIONS {
+        if let Ok(registration::Registration::OpensWindowOf { command, opens }) = definition() {
+            let window = |id| Dialog::for_command(&h.app, id).unwrap_or_else(|| panic!("{command}: {id} opens no window"));
+            let (own, other) = (window(command), window(opens));
+            assert_eq!(std::mem::discriminant(&own.kind), std::mem::discriminant(&other.kind), "{command} opens another window than {opens}");
+            let picks = |d: &Dialog| d.inputs.iter().map(|input| input.label).collect::<Vec<_>>();
+            assert_eq!(picks(&own), picks(&other), "{command} asks for other picks than {opens}");
+        }
     }
 }

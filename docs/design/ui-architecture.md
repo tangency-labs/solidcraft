@@ -183,7 +183,10 @@ to each wire host before exposing a production tool. Keep new operation and
 intent variants subject to D8.
 
 **Registering a command.** Add a definition to `tools::REGISTRATIONS`. A
-command that never opens a tool gives its reason in `NonInteractive`. For an
+command that never opens a tool gives its reason in `NonInteractive`. A command
+that does nothing but open the window of an exempt command, with some of its
+choices made, names that command in `OpensWindowOf` and takes exactly the same
+inputs. For an
 interactive command, call `form::registration::Mode::bind` on each mode's
 borrowed fields, including collapsed cards. Use the same stable parent and
 child IDs as the panel. Give each command input one route, and use

@@ -342,8 +342,24 @@ impl Mode {
 /// A tool that has no command schema supplies the authoritative inventory
 /// explicitly. With a schema, the registry checks the keys against the engine.
 pub enum Registration {
-    Interactive { command: &'static str, boundary: NodeId, modes: Vec<Mode>, inventory: Option<&'static [&'static str]> },
-    NonInteractive { command: &'static str, reason: &'static str },
+    Interactive {
+        command: &'static str,
+        boundary: NodeId,
+        modes: Vec<Mode>,
+        inventory: Option<&'static [&'static str]>,
+    },
+    NonInteractive {
+        command: &'static str,
+        reason: &'static str,
+    },
+    /// A command that does nothing but open the window of `opens`, an exempt command (one of
+    /// `xtask/viewport-legacy.txt`), with some of its choices made. It takes exactly the inputs of
+    /// `opens`: a command with an input of its own needs its own definition. It counts as defined
+    /// only while `opens` is exempt, so the definition of `opens` brings this one's with it.
+    OpensWindowOf {
+        command: &'static str,
+        opens: &'static str,
+    },
 }
 
 pub type Definition = fn() -> Result<Registration, String>;
@@ -388,7 +404,9 @@ pub fn audit<'a>(
     for definition in definitions {
         let entry = definition()?;
         let &command = match &entry {
-            Registration::Interactive { command, .. } | Registration::NonInteractive { command, .. } => command,
+            Registration::Interactive { command, .. }
+            | Registration::NonInteractive { command, .. }
+            | Registration::OpensWindowOf { command, .. } => command,
         };
         if !remaining.remove(command) {
             return Err(format!("unknown or repeated registration {command}"));
@@ -399,6 +417,18 @@ pub fn audit<'a>(
                     return Err(format!("{command}: invalid non-interactive classification"));
                 }
                 report.push(format!("{command}: non-interactive ({reason})"));
+            }
+            Registration::OpensWindowOf { opens, .. } => {
+                if !legacy.lines().any(|id| id == opens) {
+                    return Err(format!("{command}: {opens} is not exempt, so {command} needs a definition of its own"));
+                }
+                if !interactive(command) || !interactive(opens) {
+                    return Err(format!("{command}: it and {opens} must both open a tool"));
+                }
+                if schema(command).is_none_or(|inputs| schema(opens) != Some(inputs)) {
+                    return Err(format!("{command}: its inputs are not those of {opens}, so it needs a definition of its own"));
+                }
+                report.push(format!("{command}: opens the window of {opens}"));
             }
             Registration::Interactive { modes, inventory, boundary, .. } => {
                 if modes.is_empty() {
