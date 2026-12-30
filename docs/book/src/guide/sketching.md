@@ -539,6 +539,12 @@ another line, or a tangency. The dimension shows the distance they set. This wor
 offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
 offset of a spline, ellipse or conic, keep a driving distance.
 
+The two ends of an open offset stay straight across from the ends of its sources. With
+**Free ends** on they slide along the offset instead. An offset gets Free ends by itself where
+its end and its source's end are held to each other in a way they can't both keep: with a
+leaning wall and its offset both ending on one level line, each would push the other on with
+every edit.
+
 A dimension placed on one of an offset's own curves drives the offset's sources: the side of
 an offset rectangle dimensioned to a new length resizes the source rectangle to keep the
 offset's distance, as if the source side were dimensioned to that length plus twice the

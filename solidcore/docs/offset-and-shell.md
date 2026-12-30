@@ -863,6 +863,19 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
   run on holds every point in it
   (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
+- **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`).
+  Where an open face stands on a flat ledge and a side turns down from the
+  ledge's other end, nearer than the wall, the side's inset passes the opening, and the piece of the
+  ledge's inset between them winds round the other way. It is under the opening, so it was kept
+  as a floor of the hollow, and left the hollow nearer to the side than the wall. The hollow
+  ends at the ledge's own level there: the piece is moved back to it, and the side's inset is
+  carried on up to it. Where two such ledges meet, as at a rib flush with the side, both move,
+  with the line they share. Only planes square on the ledge are read, and only where the side's
+  wall runs straight on: a rib whose front stands elsewhere than the side makes a corner no
+  straight piece closes, and is left as it was. `wall_room::wall_kept` lets the hollow be as near to
+  the side as the ledge is wide, at the edge the two share and nowhere else
+  (`a_lid_opened_beside_a_window_keeps_its_wall_over_the_ledge_between_them`,
+  `solidcore-ops/tests/shell_leg_beside_slot.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -1682,6 +1695,15 @@ face it stands on is kept. A feature on an open face leaves the refusal as it wa
 Under a feature taken off, the wall may not come out thicker than asked (`thicker_under_a_cap`).
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
+
+Round bosses that overlap keep their hollows joined only while the wall leaves their insets
+crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
+each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
+`shell_with_parted_columns` takes them off, shells the rest, joins them back on solid and cuts the
+columns out. `parted_row` first proves that every point of a column is at least the wall from every
+face. It leaves alone a ring of bosses, insets that just touch, and a body that is no manifold
+solid because two bosses only touch along a line (`bosses_whose_insets_part_get_a_hollow_each`,
+`solidcore-ops/src/offset/tests.rs`).
 
 **The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
 from one point that still overlap at their far ends each pass through the other's flat end, so each
