@@ -139,7 +139,7 @@ pub use unrouted::{
     half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_blend_strips, loft_regions_shaped,
     loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected,
     loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
-    mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_path, patch_region,
+    mesh_body, offset_loop, offset_on_face, offset_on_face_to, offset_surface, offset_surface_with, offset_tool, patch_path, patch_region,
     planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_noted, sew_touching_traced,
     split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane,
     trim_sheet_keep, untrim, wall_to_next,
@@ -281,6 +281,8 @@ pub use solidcraft_kernel_api::op_values::{
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
+/// Source records of a STEP table, including in builds without a reader.
+pub use solidcraft_kernel_api::step_export::TableSource;
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
 pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
@@ -538,9 +540,9 @@ pub mod tspline;
 pub mod validity;
 
 pub use axes::{
-    AxialPiece, AxisSpread, CommonAxis, axial_face_section, common_axis, extended_levels, face_neighbours, faces_about_axis, meeting_levels,
-    meeting_levels_on_axis, points_round_axis, revolution_axis, revolved_face_section, same_exact_surface, same_surface, turns_about, walls_draft_to,
-    weld_section_ends,
+    AxialPiece, AxisSpread, CommonAxis, axial_face_section, common_axis, extended_levels, face_neighbours, faces_about_axis, farthest_turn_about,
+    meeting_levels, meeting_levels_on_axis, points_round_axis, revolution_axis, revolved_face_section, same_exact_surface, same_surface, turns_about,
+    walls_draft_to, weld_section_ends,
 };
 pub use continuity::{Builds, built_by, continuity_levels};
 pub use measure::{
