@@ -13621,8 +13621,11 @@ Shape { geometry Box { size 2 2 2 } }",
         // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
         let saved = plates(&[b, c]);
         assert_eq!(rounded(&saved), [30.0, 20.0]);
-        let (mut opened, _) = open("one-more.sc", &now, &saved);
+        // The new one has a saved body's name: it is told from that by its size (#44718).
+        let (mut opened, said) = open("one-more.sc", &now, &saved);
         assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
+        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
+        assert!(said.contains("another Body1 (100") && said.contains("the Body1 of the saved design is kept"), "{said}");
         for body in &saved.model.state().bodies {
             assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
         }
@@ -13636,6 +13639,7 @@ Shape { geometry Box { size 2 2 2 } }",
         kept.sort_by(f64::total_cmp);
         assert_eq!(kept, [30.0, 120.0]);
         assert!(said.contains("This version also builds Body3") && said.contains("left out with Body1"), "{said}");
+        assert_eq!(said.matches("This version also builds").count(), 1, "{said}");
         opened.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
     }

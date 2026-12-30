@@ -2451,6 +2451,36 @@ fn pieces_beside(saved: &ModelState, rebuilt: &ModelState, removed: &BTreeSet<St
     new().filter(|body| body.split_from.is_some() && !go.contains(&body.name) && held(body) == Held::Nothing).map(|body| body.name.clone()).collect()
 }
 
+/// The bodies of `rebuilt` that are new though the saved design has another body of their name: a
+/// step finds a body more now and names those after it one on, so what has the name of one of
+/// `differing` is not that one's rebuild. The saved body is there under another name, and what has
+/// its name is no other saved one. Never more than the step makes besides those new by name too;
+/// the bodies `apart` don't count.
+fn new_namesakes<'a>(
+    saved: &ModelState,
+    rebuilt: &ModelState,
+    differing: impl Iterator<Item = &'a ModelBody>,
+    apart: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut found: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let same = |was: &ModelBody, now: &ModelBody| was.name != now.name && difference(was, Some(now)).is_none();
+    for body in differing {
+        let Some(now) = rebuilt.body(&body.name).filter(|now| now.feature == body.feature) else { continue };
+        let of_step = |b: &&ModelBody| b.feature == body.feature && !apart.contains(&b.name);
+        let was: Vec<&ModelBody> = saved.bodies.iter().filter(of_step).collect();
+        let is: Vec<&ModelBody> = rebuilt.bodies.iter().filter(of_step).collect();
+        let so_far = found.get(&body.feature).map_or(0, BTreeSet::len);
+        if is.len() <= was.len() + so_far || !is.iter().any(|now| same(body, now)) || was.iter().any(|was| same(was, now)) {
+            continue;
+        }
+        let new_by_name = is.iter().filter(|b| saved.body(&b.name).is_none() && !was.iter().any(|was| same(was, b))).count();
+        if is.len() > was.len() + so_far + new_by_name {
+            found.entry(body.feature).or_default().insert(now.name.clone());
+        }
+    }
+    found.into_values().flatten().collect()
+}
+
 /// Whether the step that made the rebuilt body `body` made one of the bodies of `saved` too.
 fn one_more_of_its_step(saved: &ModelState, body: &ModelBody) -> bool {
     saved.bodies.iter().any(|b| b.feature == body.feature)
@@ -2761,6 +2791,10 @@ fn keep_bodies(
             renamed.entry(body.name.as_str()).or_default().push(extra.name.clone());
         }
     }
+    // One new under a saved body's name goes when that one is put in its place (#44718).
+    let namesakes = new_namesakes(saved_state, &rebuilt, candidates.iter().map(|(body, ..)| *body), &apart);
+    // A copy of a piece only this version makes, by a step that had nothing to work on then (#44718).
+    let is_copy = |new: &ModelBody| new.split_from.is_none() && !built.contains(&new.feature) && opened.feature(new.feature).is_some();
     // A step edited since the design opened makes what the edit asks for, not what was saved.
     let steps: BTreeSet<u64> = model.built_features().into_iter().filter(|id| opened.feature(*id) == before.doc.feature(*id)).collect();
     let to_keep: Vec<&ModelBody> = candidates.iter().map(|(body, ..)| *body).collect();
@@ -2806,7 +2840,8 @@ fn keep_bodies(
                 .iter()
                 .filter(|name| saved_state.body(name).is_none() && !is_renamed(name))
                 .filter_map(|name| rebuilt.body(name))
-                .filter(|new| new.split_from.is_some() || one_more_of_its_step(saved_state, new) && !of_saved.contains_key(&new.name))
+                .filter(|new| new.split_from.is_some() || is_copy(new) || one_more_of_its_step(saved_state, new) && !of_saved.contains_key(&new.name))
+                .chain(rebuilt.body(&body.name).filter(|new| *still_built && namesakes.contains(&new.name)))
                 .filter(|new| held(new) != Held::Whole)
                 .map(|new| new.name.clone())
                 .collect();
@@ -2979,6 +3014,15 @@ fn keep_bodies(
         .flat_map(|k| k.left_out.iter().map(move |name| (name, k)))
         .filter_map(|(name, k)| Some((rebuilt.body(name)?, k)))
         .map(|(new, k)| {
+            if new.name == k.body {
+                return format!(
+                    "This version also builds another {}{}{}, which the saved design didn't have. It is left out, as the {} of the saved design is kept; Undo shows it",
+                    new.name,
+                    said_size(&new.name, &rebuilt),
+                    before_doc.feature(new.feature).map_or_else(String::new, |f| format!(" (from {})", f.name)),
+                    k.body
+                );
+            }
             format!(
                 "This version also builds {}{}, which the saved design didn't have. It is left out with {}, which is kept as it was saved; Undo shows it",
                 new.name,
@@ -4909,6 +4953,40 @@ mod tests {
         let opened = s.doc.clone();
         let said = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None, &super::NowBuilt::default()).0.join(" ");
         assert!(!said.contains("A came out differently") && !said.contains("This version also builds"), "{said}");
+    }
+
+    /// #44718: a board of 700 x 60 x 7 mm that 0.70.0 saved whole, its split refused, and a mirror of two
+    /// of the pieces to the other side of z = 0. The board is kept as saved here, as it is where
+    /// another step fails. Both copies lie below it, so none of their material is in the design: each
+    /// is said, once. The two slivers and what is between them are in the board, and are not.
+    ///
+    /// A sliver has 700 times the integral of `250 - sqrt(250² - y²)` from 0 to 30.
+    #[test]
+    fn copies_of_pieces_left_out_with_a_kept_body_are_said() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-refused-then-mirrored-0.70.0.sc");
+        let file = solidcraft_io::read_design_file_once(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        let model = file.model.or(file.stale).expect("the model it was saved with");
+        let saved = model.final_state().unwrap();
+        assert_eq!(saved.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["B"]);
+        let mut s = Session::with_model(std::sync::Arc::new(file.doc), solidcraft_doc::Visibility::default(), solidcraft_doc::Model::default());
+        s.refresh();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let whole = 700.0 * 60.0 * 7.0;
+        let sliver = 700.0 * (7500.0 - (30.0 * 61600f64.sqrt() + 62500.0 * 0.12f64.asin()) / 2.0);
+        for (name, volume) in [("B (1) (2)", sliver), ("B (2) (2)", whole - 2.0 * sliver)] {
+            let got = solidcraft_kernel::measure(&s.model.state().body(name).unwrap_or_else(|| panic!("no {name}")).body).unwrap();
+            assert!((got.volume - volume).abs() < 1e-7 * volume && got.bbox.max.z < 1e-6, "{name}: {got:?}, not {volume}");
+        }
+
+        let (opened, built) = (s.doc.clone(), model.built_features());
+        let (said, _, _) = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None, &super::NowBuilt::default());
+        assert_eq!(shown(&s), ["B"]);
+        let new: Vec<&String> = said.iter().filter(|line| line.starts_with("This version also builds")).collect();
+        assert_eq!(new.len(), 2, "{said:?}");
+        for name in ["B (1) (2)", "B (2) (2)"] {
+            let says = |line: &&&String| line.contains(&format!("also builds {name} (from ")) && line.contains("left out with B, which is kept");
+            assert_eq!(new.iter().filter(says).count(), 1, "{name}: {said:?}");
+        }
     }
 
     /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
