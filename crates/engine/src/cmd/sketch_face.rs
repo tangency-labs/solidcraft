@@ -29,7 +29,7 @@ pub(in crate::cmd) fn capture(s: &Session, value: &Value, cmd: &str) -> Result<P
 
 /// [`capture`], with how the pick's face index is read.
 pub(in crate::cmd) fn capture_with(s: &Session, value: &Value, cmd: &str, index: IndexMode) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, false, index, false)
+    capture_attempt(s, value, cmd, false, index, false, None)
 }
 
 /// [`capture`], with the plane's origin at the middle of the face (its area centroid) instead of
@@ -37,12 +37,13 @@ pub(in crate::cmd) fn capture_with(s: &Session, value: &Value, cmd: &str, index:
 /// the face's middle as the face changes ([`PlaneRef::Face`]'s `centred`); fixed, it stays where
 /// the middle is now.
 pub(in crate::cmd) fn capture_centred(s: &Session, value: &Value, cmd: &str) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, false, IndexMode::Exact, true)
+    capture_attempt(s, value, cmd, false, IndexMode::Exact, true, None)
 }
 
-/// Internal face-profile compatibility only; never exposed as a command parameter.
-pub(in crate::cmd) fn capture_internal(s: &Session, value: &Value, cmd: &str) -> Result<PlaneRef> {
-    capture_attempt(s, value, cmd, true, IndexMode::Exact, false)
+/// Internal face-profile compatibility only; never exposed as a command parameter. `clicked` is
+/// where the user picked the face, in its body's own coordinates, when `value` has another point of it.
+pub(in crate::cmd) fn capture_internal(s: &Session, value: &Value, cmd: &str, clicked: Option<cad_values::Vec3>) -> Result<PlaneRef> {
+    capture_attempt(s, value, cmd, true, IndexMode::Exact, false, clicked)
 }
 
 /// A planar face pick `{face, fixed?, body?, index?, path?}` as [`capture`] reads it before it
@@ -139,12 +140,20 @@ fn wrong_index(requested: usize, at: String, holding: &[(String, usize)]) -> Str
 /// Capture an exact pick validated on the input of an existing feature. The final model
 /// may no longer contain this face, or may number it differently.
 pub(in crate::cmd) fn capture_on_input(s: &Session, state: &ModelState, value: &Value, cmd: &str, centred: bool) -> Result<PlaneRef> {
-    capture_impl(s, state, value, cmd, false, true, centred)?.map_err(|NoSuchFace(error)| error)
+    capture_impl(s, state, value, cmd, false, true, centred, None)?.map_err(|NoSuchFace(error)| error)
 }
 
-fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode, centred: bool) -> Result<PlaneRef> {
+fn capture_attempt(
+    s: &Session,
+    value: &Value,
+    cmd: &str,
+    internal: bool,
+    index: IndexMode,
+    centred: bool,
+    clicked: Option<cad_values::Vec3>,
+) -> Result<PlaneRef> {
     let state = s.model.state();
-    let NoSuchFace(refused) = match capture_impl(s, &state, value, cmd, internal, true, centred)? {
+    let NoSuchFace(refused) = match capture_impl(s, &state, value, cmd, internal, true, centred, clicked)? {
         Ok(plane) => return Ok(plane),
         Err(none) => none,
     };
@@ -154,7 +163,7 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
     // Only a caller that says so retries by the point on the same body, and the retry's own
     // refusal is the answer (two faces holding the point are refused as ambiguous).
     if index == IndexMode::MayBeStale && value.get("index").is_some() {
-        return capture_impl(s, &state, value, cmd, internal, false, centred)?.map_err(|NoSuchFace(error)| error);
+        return capture_impl(s, &state, value, cmd, internal, false, centred, clicked)?.map_err(|NoSuchFace(error)| error);
     }
     Err(refused)
 }
@@ -163,7 +172,7 @@ fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index:
 /// plane to sketch on in the active component's frame: attached to the face, which it then
 /// follows, or with `fixed` as the plane is now. `internal` lets a face that cannot keep an
 /// attachment through without one, for `capture_internal` alone. `centred` puts the origin at the
-/// face's middle ([`capture_centred`]).
+/// face's middle ([`capture_centred`]). `clicked` is as in [`capture_internal`].
 fn capture_impl(
     s: &Session,
     state: &ModelState,
@@ -172,6 +181,7 @@ fn capture_impl(
     internal: bool,
     use_index: bool,
     centred: bool,
+    clicked: Option<cad_values::Vec3>,
 ) -> Result<std::result::Result<PlaneRef, NoSuchFace>> {
     let FacePickForm { point, fixed, body: requested_body, index: requested_index, path: requested_path } =
         face_pick_form(value).map_err(|why| bad(cmd, why))?;
@@ -332,12 +342,12 @@ fn capture_impl(
                     }
                     None => picked,
                 };
-                chosen = Some((body, index, path.clone(), picked));
+                chosen = Some((body, index, path.clone(), picked, clicked.unwrap_or(local_point)));
                 chosen_name = Some(world_name);
             }
         }
     }
-    let Some((body, index, path, plane)) = chosen else {
+    let Some((body, index, path, plane, local_click)) = chosen else {
         if let Some(message) = needs_fixed {
             return Err(bad(cmd, message));
         }
@@ -372,8 +382,8 @@ fn capture_impl(
         return Ok(Ok(PlaneRef::Custom { plane }));
     }
     let at = apply_point(&author_inverse, point);
-    let name = solidcraft_doc::naming::face_names(body).get(index).cloned();
-    let anchor = match doc.capture_face_anchor(body, index, &plane, &path, s.active_component, &author_path) {
+    let name = body.picked_face_name(index, local_click);
+    let anchor = match doc.capture_face_anchor_at((state, local_click), body, index, &plane, &path, s.active_component, &author_path) {
         Ok(mut anchor) => {
             solidcraft_doc::Document::hold_to_bend(&mut anchor, state, body, index);
             Some(Box::new(anchor))

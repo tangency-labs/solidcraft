@@ -134,6 +134,23 @@ fn delete_face_takes_the_faces_of_the_hole_by_name() {
     assert_eq!(s.doc.features.last().map(|f| f.face_names.clone()), Some(walls));
 }
 
+/// A saved point-only pick predates face-name capture. Rebuilding it still finds the same cap.
+#[test]
+fn a_saved_delete_face_point_rebuilds_on_the_exact_cap() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 9, "body_name": "Part"}));
+    run(&mut s, "face.delete", json!({"body": "Part", "faces": [[1, 0, 9]], "heal": false}));
+    let mut saved = (*s.doc).clone();
+    saved.features.last_mut().unwrap().face_names.clear();
+    let doc = solidcraft_doc::Document::from_json(&saved.to_json()).unwrap();
+    let mut reopened = crate::session_new(doc);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    let all = faces(&mut reopened, "Part");
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all.iter().all(|f| !f["point"].is_null()), "{all:?}");
+    assert!(all.iter().all(|f| f["centroid"][2].as_f64().unwrap() < 9.0), "the top cap stays deleted: {all:?}");
+}
+
 #[test]
 fn convert_to_sheet_metal_takes_the_plates_face_by_name() {
     // A 100 x 60 x 2.5 plate with a hole in the middle: the centroid of its large face is in the
@@ -1774,4 +1791,90 @@ fn replacement_rejects_stale_wrong_body_ambiguous_and_mechanically_incompatible_
     s.active_occurrence_path = Some(vec![44]);
     assert!(s.execute(REPLACE_PICK, &json!({"from":from,"to":to})).is_err());
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// Regression for #42312: on a sheet-metal part with tear-relief edge flanges, fillet A is
+/// absorbed onto the sheet and geometric naming falls back for the tear-slit walls, which lie
+/// back-to-back with opposite-facing bend end faces. Breaking near-ties by face normal keeps
+/// untouched faces from failing to match and being misnamed after fillet A, so fillet B keeps its
+/// tab corner edge when length parameter L changes.
+#[test]
+fn sheet_metal_fillet_keeps_untouched_tear_relief_face_names_across_length_changes() {
+    let build = |setback: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "L", "expression": "1000 mm"}));
+        run(&mut s, "sheet.manage_rules", json!({"active": true, "bend_radius": "1 mm", "k_factor": 0.3, "name": "R1", "thickness": "2 mm"}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"name": "S1", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "project_edges": false}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[0, 65], [0, 0], [100, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"curves": ["l1", "l2"], "distance": "L/2", "name": "Base", "orientation": "side2", "sketch": "S1", "type": "contour", "symmetric": true}),
+        );
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"name": "T1", "plane": {"origin": [100, 2, "L/2"], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "project_edges": false}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [70, 0], [70, 90], [0, 90]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.tab", json!({"name": "TabT1", "sketch": "T1"}));
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"name": "T2", "plane": {"origin": [100, 2, "-L/2+90 mm"], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "project_edges": false}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [70, 0], [70, 90], [0, 90]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.tab", json!({"name": "TabT2", "sketch": "T2"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "angle": "90 deg",
+                "bend_relief_shape": "tear",
+                "edges": [[86, 2, 500], [86, 2, -500]],
+                "end_setback": setback,
+                "start_setback": setback,
+                "height": "60 mm",
+                "height_from": "inner",
+                "name": "Ends",
+                "position": "inside",
+                "type": "edge"
+            }),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[1, 65, 500]], "name": "A", "radius": "5 mm"}));
+        s
+    };
+    for setback in ["0.1 mm", "0.5 mm", "1 mm"] {
+        let mut s = build(setback);
+        let mut names_at_1000: Option<Vec<String>> = None;
+        for length in ["1000 mm", "1050 mm", "1100 mm", "950 mm"] {
+            run(&mut s, "parameters.change", json!({"name": "L", "expression": length}));
+            let mut names: Vec<String> = faces(&mut s, "Body1").into_iter().filter_map(|f| f["name"].as_str().map(str::to_string)).collect();
+            names.sort();
+            let blends: Vec<&String> = names.iter().filter(|n| n.contains(":blend(")).collect();
+            assert_eq!(blends.len(), 1, "setback={setback} L={length}: unexpected blend faces: {blends:?}");
+            if setback == "0.1 mm" {
+                match &names_at_1000 {
+                    None => names_at_1000 = Some(names),
+                    Some(expected) if length == "1050 mm" => assert_eq!(&names, expected, "L=1050 mm changed face names after fillet A"),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    let mut s = build("0.1 mm");
+    let b = run(&mut s, "solid.fillet", json!({"edges": [[170, 1, 410]], "name": "B", "radius": "20 mm"}))["feature"].as_u64().unwrap();
+    // Stay above ~983 mm here: below that length Ends's own geometric tolerance (size * 1e-4)
+    // drops below the 0.1 mm tear setback, so Ends itself drops the `#1` piece even without A.
+    for length in ["1050 mm", "1010 mm", "1100 mm", "1200 mm", "990 mm"] {
+        run(&mut s, "parameters.change", json!({"name": "L", "expression": length}));
+        assert_eq!(shell_error(&s, b), None, "L={length}: fillet B lost its edge");
+    }
 }
