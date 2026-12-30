@@ -24,46 +24,100 @@ pub(super) struct BlankSheet {
     /// The preferred template's own sheet settings, what an untouched choice keeps.
     template_border: Option<Option<DrawingBorderProfile>>,
     template_block: Option<Option<TitleBlock>>,
+    /// The user edited the paper before the preferred template finished loading.
+    paper_edited: bool,
+    /// The user chose a border before the preferred template finished loading.
+    border_edited: bool,
+    /// The user chose a title block before the preferred template finished loading.
+    title_block_edited: bool,
+    /// A template file on its own thread; its result is applied only while this same form is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    template_load: Option<crate::starting::Worker<Option<Drawing>>>,
 }
 
 impl BlankSheet {
-    fn new(app: &SolveApp) -> Self {
-        let assembly = template::is_assembly(&app.session.doc);
+    fn defaults(assembly: bool) -> Self {
         let size = if assembly { PaperSize::A2 } else { PaperSize::A3 };
-        let mut form = Self {
+        Self {
             paper: PaperChoice::new(Sheet { size: SheetSize::Standard(size), orientation: Orientation::Landscape }),
             name: String::new(),
             border: Some(0),
             title_block: Some(0),
             template_border: None,
             template_block: None,
-        };
-        if let Some(drawing) = preferred_template(app)
-            && let Some(sheet) = drawing.sheets.first()
+            paper_edited: false,
+            border_edited: false,
+            title_block_edited: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            template_load: None,
+        }
+    }
+
+    fn new(app: &SolveApp, ctx: &egui::Context) -> Self {
+        let mut form = Self::defaults(template::is_assembly(&app.session.doc));
+        let name = crate::prefs::new_drawing_template(&app.session.doc, &app.preferences);
+        if let Some(made) = template::built_in(name) {
+            form.apply_template(made.ok());
+            return form;
+        }
+        if !crate::prefs::is_template_file(name) {
+            return form;
+        }
+        // A template file can be large or on slow storage: read and parse it beside the window.
+        #[cfg(not(target_arch = "wasm32"))]
         {
-            form.template_border = Some(sheet.border);
-            form.template_block = Some(sheet.title_block.clone());
-            form.border = None;
-            form.title_block = None;
-            // GOST's built-in templates bring their own paper; ISO keeps the old Blank Sheet
-            // default (A3 for a part, A2 for an assembly) and its template's border and block.
-            if sheet.border.is_some_and(|border| border.gost_2_104) || gost::is_gost_block(sheet.title_block.as_ref()) {
-                form.paper = PaperChoice::new(sheet.sheet);
+            let scope = solidcraft_engine::io::vfs::current_scope();
+            let owned = name.to_owned();
+            if let Ok(worker) = crate::starting::Worker::spawn("drawing template", ctx.clone(), move || {
+                solidcraft_engine::io::vfs::scoped(scope, || load_template_named(&owned))
+            }) {
+                form.template_load = Some(worker);
+                return form;
             }
         }
+        // The browser's VFS is in memory, and a thread that cannot start falls back to reading now.
+        let _ = ctx;
+        form.apply_template(load_template_named(name));
         form
+    }
+
+    /// Apply a loaded preferred template without replacing choices the user already made in its
+    /// form. Unreadable files leave the built-in defaults as they are.
+    fn apply_template(&mut self, drawing: Option<Drawing>) {
+        let Some(sheet) = drawing.as_ref().and_then(|drawing| drawing.sheets.first()) else { return };
+        self.template_border = Some(sheet.border);
+        self.template_block = Some(sheet.title_block.clone());
+        if !self.border_edited {
+            self.border = None;
+        }
+        if !self.title_block_edited {
+            self.title_block = None;
+        }
+        // GOST's built-in templates bring their own paper; ISO keeps the old Blank Sheet
+        // default (A3 for a part, A2 for an assembly) and its template's border and block.
+        if !self.paper_edited && (sheet.border.is_some_and(|border| border.gost_2_104) || gost::is_gost_block(sheet.title_block.as_ref())) {
+            self.paper = PaperChoice::new(sheet.sheet);
+        }
+    }
+
+    /// Take the template worker's result when ready, without waiting; a result is applied only to
+    /// this open form, and dropping the form discards any late answer.
+    fn poll_template(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = self.template_load.take() {
+            match worker.poll() {
+                crate::starting::Poll::Running => self.template_load = Some(worker),
+                crate::starting::Poll::Done(drawing) => self.apply_template(drawing),
+                crate::starting::Poll::Failed => {}
+            }
+        }
     }
 }
 
-/// The preferred template for new drawings, in memory: a built-in or a readable template file.
-/// Blank-sheet defaults follow its first sheet; an unreadable file leaves the built-in defaults.
-fn preferred_template(app: &SolveApp) -> Option<Drawing> {
-    let name = crate::prefs::new_drawing_template(&app.session.doc, &app.preferences);
+/// A built-in template, or a readable template file loaded away from the window thread.
+fn load_template_named(name: &str) -> Option<Drawing> {
     if let Some(made) = template::built_in(name) {
         return made.ok();
-    }
-    if !crate::prefs::is_template_file(name) {
-        return None;
     }
     let bytes = solidcraft_engine::io::vfs::read(name, solidcraft_engine::io::MAX_DESIGN_BYTES).ok()?;
     if solidcraft_engine::io::is_design_container(&bytes) {
@@ -157,7 +211,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect) {
                     Some(Choice::Standard) => {
                         create(app, json!({"standard_views": true}));
                     }
-                    Some(Choice::Blank) => app.drawing_workspace.first_sheet = Some(BlankSheet::new(app)),
+                    Some(Choice::Blank) => app.drawing_workspace.first_sheet = Some(BlankSheet::new(app, ui.ctx())),
                     Some(Choice::Template) => choose_template(app),
                     None => {}
                 }
@@ -235,11 +289,13 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
     if !super::active(app) || app.session.open_drawing.is_some() {
         return;
     }
+    form.poll_template();
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_drawing_first_sheet"), "new", tr!("ui.drawing_first.choose_sheet"))
         .cards(2.5)
         .fields()
         .actions(tr!("cmd.drawing_create"), tr!("ui.cancel"), None)
         .show(ctx, can_create(app) && panels::valid_sheet_name(&form.name) && form.paper.selected().is_some(), |ui| {
+            let paper_before = form.paper.selected();
             panels::sheet_columns(ui, &mut form.paper, |fields, paper| {
                 let border = form.border.is_some() || form.template_border.is_some_and(|border| border.is_some());
                 let block = match form.title_block {
@@ -258,6 +314,7 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
                         for (index, label) in border_labels.iter().enumerate() {
                             if ui_kit::list_picker(ui, &format!("drawing_first_border_{index}"), label, form.border == Some(index)).clicked() {
                                 form.border = Some(index);
+                                form.border_edited = true;
                                 ui.close();
                             }
                         }
@@ -272,14 +329,18 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::row(fields, tr!("ui.drawing_panel.title_block"), |ui| {
                     ui_kit::dropdown_menu(ui, "drawing_first_title_block", current_block, |ui| {
                         for (index, label) in blocks.iter().enumerate() {
-                            if ui_kit::list_picker(ui, &format!("drawing_first_title_block_{index}"), label, form.title_block == Some(index)).clicked() {
+                            if ui_kit::list_picker(ui, &format!("drawing_first_title_block_{index}"), label, form.title_block == Some(index))
+                                .clicked()
+                            {
                                 form.title_block = Some(index);
+                                form.title_block_edited = true;
                                 // A GOST form brings its standard's frame; ISO forms and None leave
                                 // the chosen or inherited border alone.
                                 if let Some((name, _)) = panels::NAMED_BLOCKS.get(index)
                                     && panels::named_border(name) == Some("gost")
                                 {
                                     form.border = Some(1);
+                                    form.border_edited = true;
                                 }
                                 ui.close();
                             }
@@ -287,6 +348,9 @@ pub(super) fn show_picker(app: &mut SolveApp, ctx: &egui::Context) {
                     })
                 });
             });
+            if form.paper.selected() != paper_before {
+                form.paper_edited = true;
+            }
         });
     if closed || action == ui_kit::Action::Cancel {
         return;
@@ -355,5 +419,49 @@ fn create(app: &mut SolveApp, mut params: Value) -> bool {
             super::say_refused(app, "drawing.create", &error);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_template_keeps_user_choices_and_updates_untouched_ones() {
+        let gost = template::built_in("gost-a4-part").unwrap().unwrap();
+        let gost_paper = Sheet { size: SheetSize::Standard(PaperSize::A4), orientation: Orientation::Portrait };
+
+        let mut untouched = BlankSheet::defaults(false);
+        untouched.apply_template(Some(gost.clone()));
+        assert_eq!(untouched.paper.selected(), Some(gost_paper));
+        assert_eq!((untouched.border, untouched.title_block), (None, None));
+        assert_eq!((untouched.template_border, untouched.template_block), (Some(Some(gost::border())), Some(Some(gost::form_1(false)))));
+
+        let mut edited = BlankSheet::defaults(false);
+        let chosen_paper = Sheet { size: SheetSize::Standard(PaperSize::A5), orientation: Orientation::Landscape };
+        edited.paper = PaperChoice::new(chosen_paper);
+        edited.paper_edited = true;
+        edited.border = Some(0);
+        edited.border_edited = true;
+        edited.title_block = Some(0);
+        edited.title_block_edited = true;
+        edited.apply_template(Some(gost.clone()));
+        assert_eq!(edited.paper.selected(), Some(chosen_paper), "paper chosen before the load is kept");
+        assert_eq!((edited.border, edited.title_block), (Some(0), Some(0)), "border and block choices are kept");
+        assert_eq!(edited.template_block, Some(Some(gost::form_1(false))), "the template arrived");
+
+        let mut partly_edited = BlankSheet::defaults(false);
+        partly_edited.border = Some(0);
+        partly_edited.border_edited = true;
+        partly_edited.apply_template(Some(gost));
+        assert_eq!(partly_edited.border, Some(0));
+        assert_eq!(partly_edited.title_block, None, "an untouched choice still follows the loaded template");
+        assert_eq!(partly_edited.paper.selected(), Some(gost_paper), "as does untouched paper");
+
+        let mut unreadable = BlankSheet::defaults(false);
+        let before = unreadable.paper.selected();
+        unreadable.apply_template(None);
+        assert_eq!(unreadable.paper.selected(), before);
+        assert_eq!((unreadable.border, unreadable.title_block), (Some(0), Some(0)), "an unreadable file leaves defaults");
     }
 }

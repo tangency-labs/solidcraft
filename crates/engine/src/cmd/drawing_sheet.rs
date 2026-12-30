@@ -17,10 +17,10 @@ use serde::Deserialize as _;
 use serde_json::Value;
 use solidcraft_doc::drawing::{Drawing, Excluded, OnSheet, Sheet, SheetComponent, fields, gost, template};
 use solidcraft_doc::ids;
-use solidcraft_geom::cell::PaperText;
+use solidcraft_geom::cell::{PaperText, Part, Source as CellSource};
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Margins, Orientation, SheetSize};
 use solidcraft_geom::drawing_view::Scale;
-use solidcraft_geom::title_block::TitleBlock;
+use solidcraft_geom::title_block::{CellKind, TitleBlock};
 
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
@@ -279,15 +279,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             sheet.set_title_block(Some(block));
         }
         let mut lost = apply(cmd, &mut sheet, p)?;
-        // Typed entries common to both GOST forms travel to the new sheet with the design's own
-        // fields. Per-sheet data and an explicit override list in this call are its own.
-        let same_forms = gost::is_gost_block(model.title_block.as_ref()) && gost::is_gost_block(sheet.title_block.as_ref());
-        let shared_frame = model.gost_frame() && sheet.gost_frame();
-        if p.get("title_block_overrides").is_none() && (same_forms || shared_frame) {
-            let target_frame = sheet.gost_frame();
+        // Typed entries shared by the sheets' forms travel to the new sheet, except sheet-only
+        // data and component-specific cells of a different documented component. An explicit
+        // override list in this call is the new sheet's own.
+        if p.get("title_block_overrides").is_none() {
             for (cell, text) in &model.title_block_overrides {
-                let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
-                if cell != "sheet" && fields::overridable(sheet.title_block.as_ref(), target_frame, cell) && (same_forms || (frame && shared_frame)) {
+                if shares_override(model, &sheet, cell) {
                     sheet.title_block_overrides.insert(cell.clone(), text.clone());
                 }
             }
@@ -405,15 +402,72 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     answer(s, cmd, None, outside, lost)
 }
 
-/// Copies each entry of `edits` to the other GOST sheets whose title block has that text cell, and
-/// copies GOST frame fields to the other sheets whose border lays that frame out, with or without a
-/// GOST title block. A `None` value removes the typed entry there; per-sheet cells such as the
-/// sheet number are not sent.
+/// How far a title-block or frame override can be shared: a sheet's own setting, one documented
+/// component's value, or a drawing-wide (or plain typed frame) entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverrideScope {
+    Sheet,
+    Component,
+    Shared,
+}
+
+fn override_scope(sheet: &Sheet, cell: &str) -> OverrideScope {
+    let Some(text) = sheet.title_block.as_ref().and_then(|block| {
+        block.cells.iter().find(|entry| entry.name == cell).and_then(|entry| match &entry.kind {
+            CellKind::Text(text) => Some(text),
+            _ => None,
+        })
+    }) else {
+        return OverrideScope::Shared;
+    };
+    let reads = |source: CellSource| {
+        text.content.0.iter().any(|part| match part {
+            Part::Field { source: found, .. } => *found == source,
+            Part::Text(_) => false,
+        })
+    };
+    if reads(CellSource::Sheet) {
+        OverrideScope::Sheet
+    } else if reads(CellSource::Component) {
+        OverrideScope::Component
+    } else {
+        OverrideScope::Shared
+    }
+}
+
+/// Whether `cell` typed on `source` can be shown by `target` and mean the same thing there:
+/// compatible GOST title-block forms or a GOST frame field both borders lay out, never a
+/// sheet-only cell such as its scale or sheet count, and a component-specific cell only when both
+/// sheets document the same component.
+fn shares_override(source: &Sheet, target: &Sheet, cell: &str) -> bool {
+    if cell == "sheet" {
+        return false;
+    }
+    let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
+    let same_forms = gost::is_gost_block(source.title_block.as_ref()) && gost::is_gost_block(target.title_block.as_ref());
+    let shared_frame = frame && source.gost_frame() && target.gost_frame();
+    if (!same_forms && !shared_frame) || !fields::overridable(target.title_block.as_ref(), target.gost_frame(), cell) {
+        return false;
+    }
+    let source_scope = override_scope(source, cell);
+    let target_scope = override_scope(target, cell);
+    if source_scope == OverrideScope::Sheet || target_scope == OverrideScope::Sheet {
+        return false;
+    }
+    if source_scope == OverrideScope::Component || target_scope == OverrideScope::Component {
+        return source.documents == target.documents;
+    }
+    true
+}
+
+/// Copies each entry of `edits` to the other GOST sheets that can share its meaning: compatible
+/// forms or a laid-out frame field, never sheet-only cells, and component-specific cells only
+/// between sheets documenting the same component. A `None` value removes the typed entry there.
 fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<PaperText>)]) {
     if edits.is_empty() {
         return;
     }
-    let Some(source) = d.sheets.get(from) else { return };
+    let Some(source) = d.sheets.get(from).cloned() else { return };
     let source_block = gost::is_gost_block(source.title_block.as_ref());
     let source_frame = source.gost_frame();
     if !source_block && !source_frame {
@@ -434,10 +488,7 @@ fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<Pa
         }
         let sheet = Arc::make_mut(&mut d.sheets[at]);
         for (cell, value) in edits {
-            let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
-            let allowed =
-                if same_forms { fields::overridable(sheet.title_block.as_ref(), target_frame, cell) } else { source_frame && target_frame && frame };
-            if !allowed {
+            if !shares_override(&source, sheet, cell) {
                 continue;
             }
             match value {
@@ -456,7 +507,7 @@ fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<Pa
 /// none yet: a GOST sheet given a form that shows more shared fields shows what the drawing's
 /// other sheets already carry.
 fn fill_gost_overrides(d: &mut Drawing, at: usize) {
-    let Some(target_sheet) = d.sheets.get(at) else { return };
+    let Some(target_sheet) = d.sheets.get(at).cloned() else { return };
     let target_frame = target_sheet.gost_frame();
     let target_block = gost::is_gost_block(target_sheet.title_block.as_ref());
     if !target_block && !target_frame {
@@ -487,15 +538,9 @@ fn fill_gost_overrides(d: &mut Drawing, at: usize) {
         if other_at == at {
             continue;
         }
-        let same_forms = target_block && gost::is_gost_block(other.title_block.as_ref());
-        let other_frame = other.gost_frame();
-        if !same_forms && !(target_frame && other_frame) {
-            continue;
-        }
         for cell in &target {
-            let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
-            if (same_forms || (target_frame && other_frame && frame))
-                && !from_others.contains_key(cell)
+            if !from_others.contains_key(cell)
+                && shares_override(other, &target_sheet, cell)
                 && let Some(text) = other.title_block_overrides.get(cell)
             {
                 from_others.insert(cell.clone(), text.clone());

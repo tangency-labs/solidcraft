@@ -273,7 +273,7 @@ fn labels(record: &Sheet) -> Set {
             ends: Vec::new(),
         },
         Default::default(),
-        &[],
+        (&[], &[]),
         true,
     )
     .unwrap()
@@ -765,6 +765,38 @@ fn a_sheet_with_no_views_is_its_border() {
 fn frame_text(scene: &Scene) -> Vec<String> {
     let border = scene.groups.iter().filter(|group| group.kind == ObjectKind::DrawingBorder);
     border.flat_map(|group| group.items.iter()).filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None }).collect()
+}
+
+/// A logo replaces the designation cell's text, while the separate duplicate designation in the
+/// GOST frame still prints the drawing number: frame values never flow into title-block layout.
+#[test]
+fn a_logo_title_cell_does_not_receive_the_frame_designation() {
+    let (mut s, sheet, _) = front_and_top();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "border": "gost", "title_block": "gost-form-1"}));
+    let folder = crate::tests::Folder::new("gost-logo-title");
+    let file = folder.path("logo.png");
+    std::fs::write(&file, green_png()).unwrap();
+    run(&mut s, "drawing.title_block.logo", json!({"cell": "identification_number", "file": file}));
+    let read = run(&mut s, "drawing.inspect", json!({}));
+    let number = read["sheets"][0]["frame_cells"].as_array().unwrap().iter().find(|field| field["name"] == "identification_number").unwrap()["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!number.is_empty(), "the drawing number is the frame's automatic designation: {read}");
+    let scene = settled(&mut s, sheet).scene;
+    let printed = |kind| -> Vec<String> {
+        scene
+            .groups
+            .iter()
+            .filter(|group| group.kind == kind)
+            .flat_map(|group| group.items.iter())
+            .filter_map(|item| if let Item::Text(run) = item { Some(run.text.clone()) } else { None })
+            .collect()
+    };
+    let frame = printed(ObjectKind::DrawingBorder);
+    let block = printed(ObjectKind::TitleBlock);
+    assert!(frame.contains(&number), "the frame still prints its own designation: {frame:?}");
+    assert!(!block.contains(&number), "the logo cell draws no title-block value over it: {block:?}");
 }
 
 /// A sheet's frame prints its zones' numbers and letters and its size as text of the border (#20121),
@@ -1457,7 +1489,7 @@ fn a_title_blocks_text_follows_its_sheet_and_the_model() {
     assert_eq!(bytes(&settled(&mut s, first).scene), bytes(&built(&s, first).scene));
     assert_ne!(shown(&s), with_tower, "the mass read from the model as it is");
     for cells in [shown(&s), with_tower] {
-        assert!(cells.iter().any(|cell| cell.text.ends_with("kg")), "a mass both times: {:?}", cells.iter().map(|c| &c.text).collect::<Vec<_>>());
+        assert!(cells.0.iter().any(|cell| cell.text.ends_with("kg")), "a mass both times: {:?}", cells.0.iter().map(|c| &c.text).collect::<Vec<_>>());
     }
 }
 
@@ -1485,7 +1517,7 @@ fn a_title_block_reads_name_split_properties_through_rename_undo_and_reopen() {
     let shown = |s: &mut Session, expected| {
         let scene = settled(s, sheet);
         assert_eq!(bytes(&scene.scene), bytes(&built(s, sheet).scene));
-        let cells = &s.drawing_scenes.last.as_ref().unwrap().cells;
+        let cells = &s.drawing_scenes.last.as_ref().unwrap().cells.0;
         let read = |name| cells.iter().find(|cell| cell.name == name).unwrap().text.as_str();
         assert_eq!([read("identification_number"), read("title")], expected);
     };
@@ -4072,7 +4104,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (record, on) = (sheet_of(&d, sheet).unwrap(), views_on(&s, &d, sheet).unwrap());
     let shown = crate::drawing_view::shown(&s);
     let lettering = Lettering::of(&s, &d);
-    let (text, _) = block_text(record, &lettering, (d.dates, d.prints_as_saved), &[], true).unwrap();
+    let (text, _) = block_text(record, &lettering, (d.dates, d.prints_as_saved), (&[], &[]), true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let prepared = PreparedBodies::default();
     let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &[], &prepared, None, *id, view)));

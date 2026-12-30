@@ -584,6 +584,97 @@ fn gost_later_sheets_take_form_2a_and_share_typed_fields() {
     assert_eq!(sheets(&s)[2].title_block_overrides.get("title"), None);
 }
 
+/// Typed GOST fields are shared only where they mean the same thing: sheet-only fields such as
+/// scale and sheet count stay with their sheet, and component-specific fields travel only between
+/// sheets documenting the same component, whether copied by add, synchronized by an edit or
+/// filled when a sheet changes to a fuller form.
+#[test]
+fn gost_shared_overrides_respect_sheet_and_component_scope() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    let part_a = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+    let part_b = run(&mut s, "component.create", json!({"name": "Part B"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    let source = ids::encode(s.drawing("test").unwrap().sources[0].id);
+    let docs_a = json!({"source": source, "component": part_a});
+    let docs_b = json!({"source": source, "component": part_b});
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 1", "documents": docs_a.clone(), "scale": "1:1", "title_block_overrides": {
+            "scale": "1:1 typed", "sheet_count": "9 sheets", "title": "Part A title",
+            "material": "Material A", "mass": "1 kg", "identification_number": "DRAW-1",
+            "frame_first_used": "INV-1"
+        }}),
+    );
+
+    // A new sheet on another component gets drawing-wide and frame entries, not part or sheet ones.
+    run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1", "documents": docs_b.clone(), "scale": "1:2"}));
+    let all = sheets(&s);
+    assert_eq!(all[1].documents, Some(SheetComponent { source: ids::decode(&source).unwrap(), component: part_b }));
+    for local in ["scale", "sheet_count", "title", "material", "mass"] {
+        assert_eq!(all[1].title_block_overrides.get(local), None, "{local} stays off the other sheet");
+    }
+    assert_eq!(all[1].title_block_overrides.get("identification_number"), Some(&PaperText::typed("DRAW-1")));
+    assert_eq!(all[1].title_block_overrides.get("frame_first_used"), Some(&PaperText::typed("INV-1")));
+
+    // The same component gets its part fields and the shared entries, but still not sheet-only ones.
+    run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-1", "documents": docs_a.clone(), "scale": "1:1"}));
+    let all = sheets(&s);
+    for shared in ["title", "material", "mass", "identification_number", "frame_first_used"] {
+        assert!(all[2].title_block_overrides.contains_key(shared), "same component receives {shared}");
+    }
+    for local in ["scale", "sheet_count"] {
+        assert_eq!(all[2].title_block_overrides.get(local), None, "{local} stays off the same component's other sheet");
+    }
+
+    // Sheet 2 types its own component's part fields; editing them on Sheet 1 does not replace them.
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 2", "title_block_overrides": {"title": "Part B title", "material": "Material B", "scale": "1:2 typed"}}),
+    );
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 1", "title_block_overrides": {
+            "title": "Part A revised", "material": "Material A revised", "mass": "2 kg",
+            "scale": "1:1 revised", "identification_number": "DRAW-2", "frame_first_used": "INV-2"
+        }}),
+    );
+    let all = sheets(&s);
+    assert_eq!(all[2].title_block_overrides.get("title"), Some(&PaperText::typed("Part A revised")));
+    assert_eq!(all[2].title_block_overrides.get("material"), Some(&PaperText::typed("Material A revised")));
+    assert_eq!(all[2].title_block_overrides.get("mass"), Some(&PaperText::typed("2 kg")));
+    assert_eq!(all[2].title_block_overrides.get("scale"), None);
+    assert_eq!(all[2].title_block_overrides.get("sheet_count"), None);
+    assert_eq!(all[1].title_block_overrides.get("title"), Some(&PaperText::typed("Part B title")));
+    assert_eq!(all[1].title_block_overrides.get("material"), Some(&PaperText::typed("Material B")));
+    assert_eq!(all[1].title_block_overrides.get("scale"), Some(&PaperText::typed("1:2 typed")));
+    assert_eq!(all[1].title_block_overrides.get("identification_number"), Some(&PaperText::typed("DRAW-2")));
+    assert_eq!(all[0].title_block_overrides.get("title"), Some(&PaperText::typed("Part A revised")));
+    assert_eq!(all[0].title_block_overrides.get("scale"), Some(&PaperText::typed("1:1 revised")));
+
+    // Clearing Sheet 1's part fields clears them on its same-component peer, never on Part B's sheet.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": null, "material": null, "mass": null}}));
+    let all = sheets(&s);
+    for cleared in ["title", "material", "mass"] {
+        assert_eq!(all[2].title_block_overrides.get(cleared), None, "{cleared} cleared on same component");
+    }
+    assert_eq!(all[1].title_block_overrides.get("title"), Some(&PaperText::typed("Part B title")));
+    assert_eq!(all[1].title_block_overrides.get("material"), Some(&PaperText::typed("Material B")));
+
+    // Changing a Part B sheet to the fuller form fills from Part B's sheet, not from Part A's.
+    run(&mut s, "drawing.sheet.add", json!({"title_block": "gost-form-2a", "documents": docs_b.clone()}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 4", "title_block": "gost-form-1"}));
+    let all = sheets(&s);
+    assert_eq!(all[3].title_block_overrides.get("title"), Some(&PaperText::typed("Part B title")));
+    assert_eq!(all[3].title_block_overrides.get("material"), Some(&PaperText::typed("Material B")));
+    assert_eq!(all[3].title_block_overrides.get("mass"), None, "nothing borrowed from Part A");
+    assert_eq!(all[3].title_block_overrides.get("scale"), None, "and no other sheet's typed scale");
+}
+
 /// Frame overrides follow the final block and border, not the settings halfway through an edit:
 /// narrowing GOST's columns drops only the frame value and reports it; a custom block's own text
 /// cell with a frame field's name keeps its override through unrelated sheet edits.

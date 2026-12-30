@@ -1551,7 +1551,8 @@ fn built_sheet(
         drawn.push((*id, *centre, lines, shows));
     }
     let lettering = Lettering::of(s, drawing);
-    let (text, _) = block_text(record, &lettering, (drawing.dates, drawing.prints_as_saved), &cell_texts(s, drawing, sheet), true)?;
+    let (block_cells, frame_cells) = cell_texts(s, drawing, sheet);
+    let (text, _) = block_text(record, &lettering, (drawing.dates, drawing.prints_as_saved), (block_cells.as_slice(), frame_cells.as_slice()), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
     let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| labels_on(drawing, v, sheet)), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
@@ -4519,14 +4520,17 @@ fn refused_line(drawn: &Drawn, centre: Vec2) -> Option<String> {
     Some(format!("{line} can't be drawn on the sheet: {why}"))
 }
 
-/// The text cells of sheet `sheet` of `d` as `s`'s design shows them ([`title_block_text::shown`]).
-fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> Vec<CellText> {
-    let Some(at) = d.sheets.iter().position(|x| x.id == sheet) else { return Vec::new() };
+/// The title-block text cells and the separate GOST frame value cells of sheet `sheet` of `d`
+/// as `s`'s design shows them ([`title_block_text::shown`], [`title_block_text::shown_frame`]).
+/// They stay apart: a frame field such as the duplicate designation must not fill a title-block
+/// cell that shows a logo, nor take its place in the block's text.
+fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> (Vec<CellText>, Vec<CellText>) {
+    let Some(at) = d.sheets.iter().position(|x| x.id == sheet) else { return (Vec::new(), Vec::new()) };
     let state = s.model.state();
     let mut tree = Tree::new(&s.doc, &state);
-    let mut cells = if d.sheets[at].title_block.is_some() { title_block_text::shown(s, &mut tree, d, at) } else { Vec::new() };
-    cells.extend(title_block_text::shown_frame(s, &mut tree, d, at));
-    cells
+    let block = if d.sheets[at].title_block.is_some() { title_block_text::shown(s, &mut tree, d, at) } else { Vec::new() };
+    let frame = title_block_text::shown_frame(s, &mut tree, d, at);
+    (block, frame)
 }
 
 /// Sheet `record`'s title block text, its cells as `cells` gives them, set on paper in `lettering`'s
@@ -4534,11 +4538,17 @@ fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> Vec<CellText> {
 /// a date and a change of it draws none of them again): nothing without a block. Also whether a text
 /// waits for a font to fall back to, which only the window's sheet leaves to the search's thread
 /// (`wait` false).
-fn block_text(record: &Sheet, lettering: &Lettering, (dates, as_saved): (DateFormat, bool), cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
+fn block_text(
+    record: &Sheet,
+    lettering: &Lettering,
+    (dates, as_saved): (DateFormat, bool),
+    (block_cells, frame_cells): (&[CellText], &[CellText]),
+    wait: bool,
+) -> Result<(Set, bool)> {
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let (mut set, mut pending) = match (&record.title_block, record.title_block_layout().map_err(|e| bad(CMD, e.to_string()))?) {
         (Some(block), Some(placed)) => {
-            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language, dates, as_saved);
+            let laid = title_block_text::lay(block, &placed, &fonts, block_cells, &lettering.language, dates, as_saved);
             (laid.set(), laid.pending)
         }
         _ => (Set::default(), false),
@@ -4546,7 +4556,7 @@ fn block_text(record: &Sheet, lettering: &Lettering, (dates, as_saved): (DateFor
     // The frame's labels go with the border, which a sheet has with no title block.
     if let Some(border) = &record.border {
         let layout = border.layout(&record.sheet).map_err(|e| bad(CMD, e.to_string()))?;
-        let laid = title_block_text::lay_frame(&layout, &fonts, cells);
+        let laid = title_block_text::lay_frame(&layout, &fonts, frame_cells);
         let frame = laid.set();
         (set.frame, pending) = (frame.runs, pending || laid.pending);
         set.fonts.extend(frame.fonts);
@@ -5203,7 +5213,7 @@ struct Assembled {
     lettering: Lettering,
     /// The drawing's file, which its fields can name: saving under another name changes nothing else here.
     file: Option<String>,
-    cells: Vec<CellText>,
+    cells: (Vec<CellText>, Vec<CellText>),
     text: Arc<Set>,
     /// The sheet's own notes and revision tags, set with its block.
     notes: Arc<Vec<SheetText>>,
@@ -5724,7 +5734,7 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
         Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
         None => {
             let cells = cell_texts(s, &d, sheet);
-            let (text, block_pending) = block_text(record, &lettering, (d.dates, d.prints_as_saved), &cells, wait)?;
+            let (text, block_pending) = block_text(record, &lettering, (d.dates, d.prints_as_saved), (cells.0.as_slice(), cells.1.as_slice()), wait)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, wait);
             let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, wait);
             let tables = sheet_tables(s, &d, record, &lettering, wait);
