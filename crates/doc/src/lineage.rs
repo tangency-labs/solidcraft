@@ -1319,7 +1319,11 @@ pub(crate) fn imported_tool(
     saved: Option<&FaceNumbers>,
 ) -> Traced {
     let mut last = 0;
-    let within: Vec<bool> = listed.unwrap_or_default().iter().map(|&in_file| in_file < std::mem::replace(&mut last, last.max(in_file))).collect();
+    let mut within = Vec::new();
+    for &in_file in listed.unwrap_or_default() {
+        within.push(in_file < last);
+        last = last.max(in_file);
+    }
     let read = |k: usize| -> Option<Vec<String>> {
         let in_file = match listed {
             Some(listed) => *listed.get(k)?,
