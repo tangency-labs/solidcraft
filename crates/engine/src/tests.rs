@@ -15563,6 +15563,28 @@ fn a_revolve_to_a_cylinder_that_touches_its_axis_stops_before_it() {
     assert!(rel(made, want) < 1e-6, "{made} {want}");
 }
 
+/// The profile starts inside the To cylinder, whose side holds the axis: nothing lies between them
+/// (#42580). The cylinder, of radius 45 about a line 45 from the axis at 41.5° from the profile, runs out
+/// to 90 cos(41.5°) = 67.416 along the profile. One 49.778 or 67.3 wide is inside it, one 67.5 wide
+/// reaches past it and is made. A point on the axis has no side, whatever its last digits say: taken as
+/// the profile's, it kept the revolve behind the cylinder, 166 219.1 mm³ for the narrowest.
+#[test]
+fn a_revolve_from_inside_a_cylinder_that_holds_its_axis_has_nothing_to_make() {
+    let base = [33.708_028_069_265_38, 29.812_226_412_692_11, -57.818];
+    let near = [55.851_686_885_445_89, -9.362_489_594_352_422, 17.182];
+    for (width, inside) in [(49.778, true), (67.3, true), (67.5, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": [0, 0, 1], "radius": 45, "height": 150, "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [width, 0], [width, 34.364], [0, 34.364]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let made = s.execute("solid.revolve", &json!({"sketch": "S", "axis": "y", "to": near, "operation": "new"}));
+        let refused = made.err().map(|e| e.to_string());
+        assert_eq!(refused.is_some(), inside, "{width}: {refused:?}");
+        assert!(refused.is_none_or(|e| e.contains("nothing lies between the profile and the To object")), "{width}");
+    }
+}
+
 /// A redefine that sends the stored point back keeps the plane even when it also moves the axis
 /// through that point (#8527). The revolve turns the ring about Z to XZ, so it stores a point
 /// 1 mm off Z on XZ's far half. The redefine moves the axis onto that point: XZ still holds the
