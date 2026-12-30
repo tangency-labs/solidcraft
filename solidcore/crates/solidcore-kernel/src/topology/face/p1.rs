@@ -3012,7 +3012,8 @@ pub fn split_at_seam_notified<O: LoopObject>(
 /// and
 /// `SmBrep::RemoveTopologicalEdgesAndVertices`
 /// ([`crate::topology::brep::p5::remove_topological_edges_and_vertices`]) after each one
-/// (#16866).
+/// (#16866). Returns the seam problem `HasSeamProblem` found, before any split (#40674: a
+/// near miss is left as it is here).
 ///
 /// # Errors
 ///
@@ -3023,7 +3024,7 @@ pub fn complete_merged_face_seam(
     b: &mut Brep,
     env: Option<&mut crate::topology::edge::NotifyEnv<'_>>,
     f: FaceId,
-) -> Result<()> {
+) -> Result<SeamProblem> {
     use crate::topology::brep::p1::HealLoopHandle;
     let check = crate::topology::face::p4::has_seam_problem_in_brep_mut::<HealLoopHandle>(
         k,
@@ -3033,7 +3034,7 @@ pub fn complete_merged_face_seam(
     )?;
     let problem = check.problem;
     if problem.crossed == SurfParamType::Neither && problem.missing == SurfParamType::Neither {
-        return Ok(());
+        return Ok(problem);
     }
     let (mut class_u, mut class_v) = (check.class_u, check.class_v);
     split_at_seam_notified(
@@ -3047,7 +3048,7 @@ pub fn complete_merged_face_seam(
         None,
         &|o: HealLoopHandle| o.as_topology(),
     )?;
-    Ok(())
+    Ok(problem)
 }
 
 /// Test-only fault injection for [`complete_imported_face_seams`], compiled out of every
@@ -5373,6 +5374,9 @@ mod seam_completion_fault_tests {
         let surface = surface_deref(&b, face).unwrap().clone();
         let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
         let u_period = natural.u_interval().length();
+        // (made after the vertex is moved, the surface cache would raise the vertex's tolerance
+        // over the move, and no seam would be found missing)
+        crate::query::face::p2::note_face_surface_cache(&k, &mut b, face).unwrap();
         // Move the torus's single seam vertex to u = 0.5 (45° on the outer equator) and shift
         // the cached face UV domain to [0.5, 4.5] x [0, 4], reproducing an imported face with
         // an oblique meridian seam.

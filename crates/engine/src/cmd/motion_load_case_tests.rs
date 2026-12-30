@@ -165,7 +165,7 @@ fn the_faces_a_joint_origin_names_are_listed() {
         JointOrigin::new(9, Snap::Edge { pick: Vec3::ZERO, edge: face("Edge 2"), face: face("Face 4"), corner: None, axis: None, round: None });
     assert_eq!(faces_of(&edge, "near")[0].role, "edge_face");
     // A point names no face, and a face not named gives none.
-    assert!(faces_of(&JointOrigin::new(1, Snap::Point { point: Vec3::ZERO, z: None, x: None }), "near").is_empty());
+    assert!(faces_of(&JointOrigin::new(1, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None }), "near").is_empty());
     assert!(faces_of(&JointOrigin::new(1, Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: None, mesh_centre: false }), "near").is_empty());
 }
 

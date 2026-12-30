@@ -246,6 +246,8 @@ const ANSWERING: &[&str] = &[
     "thicken_lifting_exactly",
     "thicken_closed",
     "thicken_by_joints",
+    "thicken_with",
+    "faces_touch_at_edge_end",
     "has_rim_joints",
     "offset_solid",
     "merge_faces",
@@ -298,6 +300,7 @@ const ANSWERING: &[&str] = &[
     "face_flat_corners",
     "has_trim_pole_at_middle",
     "check_owned",
+    "check_owned_stitched",
     "check_stitched",
     "make_cylinder",
     "make_sphere",
@@ -470,6 +473,8 @@ fn every_entry_point_answers() {
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
     says("thicken_by_joints", a.thicken_by_joints(1.0, false));
+    says("thicken_with", a.thicken_with(1.0, false, false, crate::ShellRules::TouchingWalls));
+    says("faces_touch_at_edge_end", a.faces_touch_at_edge_end());
     says("has_rim_joints", a.has_rim_joints());
     says("thicken_lifting_exactly", a.thicken_lifting_exactly(1.0, false));
     says("offset_solid", a.offset_solid(1.0, true));
@@ -540,6 +545,7 @@ fn every_entry_point_answers() {
     says("face_flat_corners", a.face_flat_corners(0));
     says("has_trim_pole_at_middle", a.has_trim_pole_at_middle());
     says("check_owned", a.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
+    says("check_owned_stitched", a.try_clone().and_then(|c| c.check_owned_stitched(CheckLevel::All)));
     says("make_cylinder", Brep::make_cylinder([0.0; 3], 1.0, 1.0));
     says("make_sphere", Brep::make_sphere([0.0; 3], 1.0));
     says("make_cone", Brep::make_cone([0.0; 3], 2.0, 1.0, 1.0));
