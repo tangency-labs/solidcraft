@@ -24581,3 +24581,23 @@ fn circular_hole_chamfer_replay_work_and_result() {
         assert!((joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
     }
 }
+
+/// The check of a feature's bodies in a design on one kernel copies only the bodies another
+/// kernel holds: none of three of its own, and all three where they are the other kernel's.
+#[test]
+fn the_check_of_a_designs_kernel_copies_none_of_its_own_bodies() {
+    use crate::kernel::held_kernel::WorkKernel;
+    let mut doc = Document::new("own");
+    for i in 0..3 {
+        let corner = [f64::from(i) * 20.0, 0.0, 0.0];
+        let kind = serde_json::json!({"type": "box", "corner": corner, "length": "10", "width": "10", "height": "10", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(kind).unwrap(), None).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let bodies = model.state().bodies.clone();
+    assert_eq!(bodies.len(), 3);
+    let copies = |kernel: WorkKernel| kernel.run(|| body_clones(|| crate::kernel_stamp::BodiesBefore::of(&bodies)).1);
+    assert_eq!(copies(WorkKernel::solidcore()), 0);
+    assert_eq!(copies(WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel))), 3);
+}

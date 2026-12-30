@@ -1,7 +1,8 @@
 //! An axis (a line through a point along a direction) and what is seen about it: whether a
 //! direction is square to it, the way it runs in a plane, how far a run of points turns round it
 //! and reaches along it, whether a direction at a point points to it, how wide a cone about it is
-//! within a box, and the section of a round pocket whose wall leans out from it.
+//! within a box, the section of a round pocket whose wall leans out from it, and the circle a point
+//! rides round it.
 //!
 //! Each function writes its formula out operation for operation, so a caller that had the same
 //! formula inline gets the same bits.
@@ -10,7 +11,10 @@ use std::f64::consts::{PI, TAU};
 
 use cad_values::{Plane, Vec2, Vec3};
 
+use crate::cylinder::towards_axis;
 use crate::det::DetMath;
+use crate::plane_geom::PlaneGeom;
+use crate::torus_view::circle_point;
 use crate::vec_geom::{Vec2Geom, Vec3Geom, span_along};
 
 /// Whether directions `a` and `b` are square to each other: their dot product is within `slack`
@@ -167,6 +171,68 @@ pub fn leaning_pocket_section(
         section.push(Vec2::new(mouth, top));
     }
     Some(section)
+}
+
+/// The circle a point rides as it turns about an axis: what a handle that sets an angle moves on.
+/// `x`, `y` and the axis are square to each other and unit, right-handed in that order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Orbit {
+    /// The point of the axis the circle lies round.
+    pub centre: Vec3,
+    /// The way from the centre to the point.
+    pub x: Vec3,
+    /// A quarter turn on from `x`.
+    pub y: Vec3,
+    /// How far from the axis the circle runs.
+    pub radius: f64,
+}
+
+impl Orbit {
+    /// The circle `point` rides about the axis through `on_axis` along `axis` (unit). `None` for a
+    /// point on the axis, within [`EPS`](crate::vec_geom::EPS), or one that is not finite.
+    #[must_use]
+    pub fn of(point: Vec3, on_axis: Vec3, axis: Vec3) -> Option<Orbit> {
+        let out = -Vec3::from(towards_axis(point.into(), on_axis.into(), axis.into()));
+        let x = out.normalized()?;
+        Some(Orbit {
+            centre: point - out,
+            x,
+            y: axis.cross(x),
+            radius: out.len(),
+        })
+    }
+
+    /// The circle of `radius` about `axis` (unit) round `centre`, from no point in particular.
+    #[must_use]
+    pub fn round(centre: Vec3, axis: Vec3, radius: f64) -> Option<Orbit> {
+        let plane = Plane::from_normal(centre, axis)?;
+        Some(Orbit {
+            centre,
+            x: plane.x,
+            y: plane.y,
+            radius,
+        })
+    }
+
+    /// The point `angle` round the circle, right-handed about the axis.
+    #[must_use]
+    pub fn at(&self, angle: f64) -> Vec3 {
+        circle_point(self.centre, self.x, self.y, self.radius, angle)
+    }
+}
+
+/// Of the values a whole number of `period`s from `value`, the one nearest `last`. A value read off
+/// a circle or a closed curve comes round again each time round; following `last`, it goes on past
+/// the point where the round closes instead of jumping back. `value` itself where `period` is not
+/// a positive length, or a value is not finite.
+#[must_use]
+pub fn nearest_turn(value: f64, last: f64, period: f64) -> f64 {
+    let near = value + ((last - value) / period).round() * period;
+    if period > 0.0 && near.is_finite() {
+        near
+    } else {
+        value
+    }
 }
 
 #[cfg(test)]
@@ -385,5 +451,34 @@ mod tests {
         ] {
             assert_eq!(leaning_pocket_section(seat, depth, angle, 4.0, 1.0), None);
         }
+    }
+
+    #[test]
+    fn a_point_rides_a_circle_round_an_axis() {
+        // Seen along -Y the axis runs up through (2, 3): a point 5 off it, 7 along it.
+        let (on, axis) = (Vec3::new(2.0, 0.0, 3.0), Vec3::new(0.0, -1.0, 0.0));
+        let point = Vec3::new(5.0, 7.0, 7.0);
+        let orbit = Orbit::of(point, on, axis).expect("a circle");
+        assert!((orbit.radius - 5.0).abs() < 1e-12);
+        assert!(orbit.centre.dist(Vec3::new(2.0, 7.0, 3.0)) < 1e-12);
+        assert!(orbit.at(0.0).dist(point) < 1e-12);
+        // Right-handed about -Y, x turns towards z.
+        assert!(orbit.at(PI / 2.0).dist(Vec3::new(-2.0, 7.0, 6.0)) < 1e-12);
+        assert!(orbit.at(TAU).dist(point) < 1e-12);
+        assert_eq!(Orbit::of(Vec3::new(2.0, 9.0, 3.0), on, axis), None);
+        assert_eq!(Orbit::of(Vec3::new(f64::NAN, 9.0, 3.0), on, axis), None);
+        let round = Orbit::round(on, axis, 4.0).expect("a circle");
+        assert!((round.at(1.0).dist(on) - 4.0).abs() < 1e-12);
+        assert!((round.at(1.0) - on).dot(axis).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_value_that_comes_round_again_follows_the_last_one() {
+        assert_eq!(nearest_turn(10.0, 355.0, 360.0), 370.0);
+        assert_eq!(nearest_turn(190.0, 530.0, 360.0), 550.0);
+        assert_eq!(nearest_turn(350.0, 5.0, 360.0), -10.0);
+        assert_eq!(nearest_turn(20.0, 25.0, 360.0), 20.0);
+        assert_eq!(nearest_turn(20.0, 500.0, 0.0), 20.0, "nothing comes round");
+        assert_eq!(nearest_turn(20.0, f64::NAN, 360.0), 20.0);
     }
 }

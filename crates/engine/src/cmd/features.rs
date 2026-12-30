@@ -403,7 +403,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&HOLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
+            "position: [x,y,z] (numbers, or length expressions the hole follows) on a face of a body: the hole starts at that face, its depths are measured from it, and material above it (a body over it, a taller wall beside it) is left standing; an outside position with a direction and a depth or to moves along the direction to the first face hit, and depths including cb_depth are measured from that face (the reply says how far it moved); a position on no face is otherwise refused; or {point: [x,y,z], face: name, body: name}, a place picked on a named face before a change that moved it: the hole starts straight across from it on the face as it is now; from_position?: bool (default false; start at position itself, measuring depths from there, with no run-on above it; give a direction, and omit to; refused when position is already on a face) | sketch + points: [sketch point ids] (one hole each, perpendicular to the sketch, into the material on whichever side of the sketch plane it is) | sketch alone (every sketch point: standalone points and circle centres); ",
             "flip?: bool (sketch points: drill to the other side); ",
             "single?: bool (with one sketch point: a Single hole that follows the point, drilled into the face there); ",
             "direction?: [x,y,z], each a number or an expression with no unit (\"-sin(t)\") the hole follows as the parameters change (default: into the face, against its outward normal; where faces of several bodies meet there, the face of a body in `targets`; one that leaves the face is kept: the hole removes nothing and says so; ignored with sketch points unless single); ",
@@ -411,9 +411,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "allowance?: length expr (default none; may be negative: added to the diameter the hole has without it, the given one, the clearance's or the thread's drill, so one parameter can make every hole a printer's allowance larger while it stays an M3 clearance or tapped hole; a recess `head` sizes grows by it too, one given keeps its size; not with modeled); ",
             "head?: \"ISO 4762\" (socket head) | \"ISO 7380-1\" (button head) | \"ISO 10642\" (countersunk head) (with clearance: the recess the screw's head sits in. A cap screw's: a counterbore, so type defaults to counterbore; its diameter is the head's dk plus head_gap each side, its depth the head's k plus head_gap; a cb_diameter or cb_depth given keeps its value. A countersunk head's: a countersink, so type defaults to countersink; 90° unless cs_angle is given, its diameter the head's dk plus head_gap each side, so the head sits head_gap below the face; a cs_diameter given keeps its value; not with a clearance given as a text parameter, which the recess would not follow); ",
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
-            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
+            "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point; or {point: [x,y,z], face|edge|vertex: name, body: name}, a place picked there before a change that moved it), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
-            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
+            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); edge and circle also take {point: [x,y,z], edge: name, body: name}; ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), cb_angle?: angle (counterbore: how far its wall leans out from the hole's axis, 0 to 89 deg, default 0: `cb_diameter` is then the seat's at the floor, which stays flat, and the mouth is 2 * cb_depth * tan(cb_angle) wider), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
@@ -7799,6 +7799,51 @@ impl Session {
 
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
+        let form = self.pattern_form(command, p, editing)?;
+        let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        if features.is_empty() && bodies.is_empty() {
+            return Ok(solidcraft_doc::PatternMarkerInfo::default());
+        }
+        let mut info =
+            solidcraft_doc::pattern_marker_info_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
+        for marker in &mut info.markers {
+            marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(frame, point));
+        }
+        Ok(info)
+    }
+
+    /// What a drag handle on a circular pattern's total angle, or on a Pattern on Path's spacing or
+    /// distance, moves on, in world coordinates: the axis or the path as the pattern in `p` builds
+    /// on it, a new one or an edit of `editing`. `None` where that value places no copy by itself
+    /// (one instance, even spacing) and for components on a path.
+    pub fn pattern_guide_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<Option<solidcraft_doc::PatternGuide>> {
+        use solidcraft_doc::PatternGuide;
+        let form = self.pattern_form(command, p, editing)?;
+        let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        // Copies turn about an axis alike, whatever they are of. Along a path they start where the
+        // original sits, which only features and bodies tell.
+        if command == PATH_PATTERN && features.is_empty() && bodies.is_empty() {
+            return Ok(None);
+        }
+        let guide = solidcraft_doc::pattern_guide_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
+        Ok(guide.map(|guide| match guide {
+            PatternGuide::Turn(mut turn) => {
+                turn.origin = solidcraft_doc::apply_point(frame, turn.origin);
+                turn.axis = solidcraft_doc::apply_vector(frame, turn.axis);
+                PatternGuide::Turn(turn)
+            }
+            PatternGuide::Run(mut run) => {
+                for (_, point) in &mut run.points {
+                    *point = solidcraft_doc::apply_point(frame, *point);
+                }
+                PatternGuide::Run(run)
+            }
+        }))
+    }
+
+    /// The pattern that `command` makes from `p`, or that it makes of `editing`, as its feature
+    /// holds it. One of components or of faces has no features or bodies.
+    fn pattern_form(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<PatternForm> {
         // The preview of an edit takes a listed body that is left out for now as the edit itself
         // does (#37850), and keeps saved placements as the edit does: a copy to skip is named with
         // the placement it stands at.
@@ -7810,7 +7855,7 @@ impl Session {
             let mut trial = self.scratch();
             trial.redefining = editing;
             if placed || !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
-                return trial.pattern_marker_info_for_edit(command, p, editing);
+                return trial.pattern_form(command, p, editing);
             }
         }
         let (features, mut pattern, ResolvedBodies { bodies, placements, .. }) = match command {
@@ -7819,9 +7864,6 @@ impl Session {
             PATH_PATTERN => path_pattern_input(self, p)?,
             _ => return Err(bad(command, "this command has no selectable pattern copies")),
         };
-        if features.is_empty() && bodies.is_empty() {
-            return Ok(solidcraft_doc::PatternMarkerInfo::default());
-        }
         if let Some(feature) = editing.and_then(|id| self.doc.feature(id)) {
             keep_path_pattern_placement(&feature.kind, &mut pattern);
         }
@@ -7850,7 +7892,7 @@ impl Session {
                 *expr = self.doc.with_design_unit(expr, unit).into();
             }
         }
-        let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = &kind else {
+        let FeatureKind::Pattern { features, pattern, bodies, placements, .. } = kind else {
             return Err(bad(command, "the selection is not a pattern"));
         };
         // An edited Pattern's feature copies are planned on the model as it is just before it, with
@@ -7863,13 +7905,22 @@ impl Session {
             Some(id) if copier.is_some() => self.model.state_before(id),
             _ => self.model.state(),
         };
-        let mut info =
-            solidcraft_doc::pattern_marker_info_within(&self.doc, &state, self.active_component, pattern, features, bodies, placements, copier)?;
-        for marker in &mut info.markers {
-            marker.positions = marker.positions.map(|point| solidcraft_doc::apply_point(&frame, point));
-        }
-        Ok(info)
+        Ok(PatternForm { features, pattern, bodies, placements, frame, state, copier })
     }
+}
+
+/// A pattern as its window gives it, ready to be placed ([`Session::pattern_form`]).
+struct PatternForm {
+    features: Vec<solidcraft_doc::FeatureId>,
+    pattern: solidcraft_doc::PatternKind,
+    bodies: Vec<BodyName>,
+    placements: Vec<Vec<u64>>,
+    /// The active component's place in the world, whose frame the rest is in.
+    frame: solidcraft_doc::Mat,
+    /// The model its sources are read in.
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
+    /// Its place in the timeline, for an edited pattern of features.
+    copier: Option<usize>,
 }
 
 /// One direction of a rectangular pattern as the command gives it (#8523).

@@ -195,7 +195,10 @@ impl Preset {
     /// takes this design's unit), the thread or clearance options as the command takes them,
     /// and no geometry references.
     fn capture(d: &Dialog, name: &str, doc: &Document) -> Result<Self, &'static str> {
-        let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &d.kind else {
+        // A parameter pulled in the model (#41261) is saved by its name, not with its new value.
+        let mut named = d.kind.clone();
+        crate::hole_params::settle(&mut named);
+        let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &named else {
             return Err("hole_presets.invalid_parameters");
         };
         if opts.tapped && crate::dialogs_thread::hole_thread_error(opts).is_some() {
@@ -397,7 +400,7 @@ impl Preset {
         opts.head_filled = None;
         opts.recess_record = None;
         opts.clearance_drafts.clear();
-        opts.recess_drafts = Default::default();
+        *opts.recess_drafts = Default::default();
         if let Some(clearance) = &self.clearance {
             opts.clearance_size.clone_from(&clearance.size);
             opts.clearance_fit =
@@ -785,6 +788,22 @@ mod tests {
             set(&mut dialog, 1, bad);
             assert!(Preset::capture(&dialog, "Bad", &doc).map_or(true, |p| p.validate_active(&doc).is_err()), "{bad}");
         }
+    }
+
+    /// A parameter pulled in the model stands in the window as its name with its new value
+    /// (#41261). The preset keeps the name, as one saved before the pull does.
+    #[test]
+    fn hole_presets_keep_the_name_of_a_pulled_parameter() {
+        let mut harness = crate::scenario::Harness::new();
+        harness.app.run("parameters.add", serde_json::json!({"name": "bore", "expression": "6 mm"})).unwrap();
+        let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { diameter, .. } = &mut dialog.kind else { panic!("expected Hole") };
+        *diameter = "10 mm".into();
+        crate::hole_params::write(&mut dialog.kind, "diameter", "bore");
+        let Kind::Hole { diameter, .. } = &dialog.kind else { panic!("expected Hole") };
+        assert_eq!(diameter, "bore = 10 mm");
+        let preset = Preset::capture(&dialog, "Named", &harness.app.session.doc).unwrap();
+        assert_eq!(preset.diameter, "bore");
     }
 
     /// A clearance preset keeps the bolt size, the fit and a diameter typed over the table's;
