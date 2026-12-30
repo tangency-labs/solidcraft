@@ -282,6 +282,43 @@ pub struct Selection<'a> {
     usage: Usage,
 }
 
+// Keep positional indices scoped to one exact Part 21 snapshot. The sidecar
+// carries no member paths. Only the inspected parent can supply those.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    version: u8,
+    parent: String,
+    parent_sha256: String,
+    excluded_rows: Vec<usize>,
+    excluded_paths: Vec<usize>,
+    documents: Vec<SavedDocument>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedDocument {
+    definition: u64,
+    document: u64,
+    state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+fn stale() -> IoError {
+    IoError::Invalid("stale or invalid STEP selection".into())
+}
+
+fn fingerprint(bytes: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for block in bytes.chunks(16 * 1024) {
+        checkpoint()?;
+        hash.update(block);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 impl Selection<'_> {
     pub fn usage(&self) -> Usage {
         self.usage
@@ -320,44 +357,51 @@ impl Selection<'_> {
         for name in ["assembly.step", "selection.json"] {
             names.insert(name, false).map_err(|e| IoError::Invalid(e.into()))?;
         }
-        let mut saved = BTreeSet::new();
+        let mut saved = BTreeMap::<String, String>::new();
         let mut documents = Vec::new();
         let mut remaining = self.assembly.limits.bytes.saturating_sub(self.assembly.source.len());
         // One entry per definition/document, not the Cartesian product of
         // repeated placements and long document names.
-        for (&definition, ids) in &self.assembly.by_definition {
-            let Ok(index) = self.assembly.structure.definitions.binary_search_by_key(&definition, |d| d.entity) else { continue };
-            for &id in ids {
-                checkpoint()?;
-                let state = match self.members.get(&(index, id)) {
-                    None | Some(Geometry::Pending) => "pending",
-                    Some(Geometry::Missing) => "missing",
-                    Some(Geometry::Unreadable(_)) => "unreadable",
-                    Some(Geometry::Loaded(feature)) => {
-                        let doc = self.assembly.documents.get(&id).ok_or_else(|| IoError::Invalid("missing STEP document".into()))?;
-                        let path = relative_path(&doc.path).map_err(io)?;
-                        if saved.insert(path.clone()) {
-                            names.insert(&path, false).map_err(|e| IoError::Invalid(e.into()))?;
-                            let FeatureKind::Import { step, .. } = &feature.kind else {
-                                return Err(IoError::Invalid("the STEP member has no source text".into()));
-                            };
-                            let bytes = self.originals.get(&id).map_or(step.as_bytes(), |raw| raw.as_slice());
-                            spend(&mut remaining, bytes.len(), "exported bytes")?;
-                            files.push(File { path, bytes: bytes.to_vec() });
-                        }
-                        "loaded"
-                    }
-                };
-                documents.push(serde_json::json!({"definition": definition, "document": id, "state": state}));
-            }
+        for (index, definition, id) in self.assembly.document_ids() {
+            checkpoint()?;
+            let (state, sha256) = match self.members.get(&(index, id)) {
+                None | Some(Geometry::Pending) => ("pending", None),
+                Some(Geometry::Missing) => ("missing", None),
+                Some(Geometry::Unreadable(_)) => ("unreadable", None),
+                Some(Geometry::Loaded(feature)) => {
+                    let doc = self.assembly.documents.get(&id).ok_or_else(|| IoError::Invalid("missing STEP document".into()))?;
+                    let path = relative_path(&doc.path).map_err(io)?;
+                    let digest = if let Some(digest) = saved.get(&path) {
+                        digest.clone()
+                    } else {
+                        names.insert(&path, false).map_err(|e| IoError::Invalid(e.into()))?;
+                        let FeatureKind::Import { step, .. } = &feature.kind else {
+                            return Err(IoError::Invalid("the STEP member has no source text".into()));
+                        };
+                        let bytes = self.originals.get(&id).map_or(step.as_bytes(), |raw| raw.as_slice());
+                        spend(&mut remaining, bytes.len(), "exported bytes")?;
+                        let digest = fingerprint(bytes)?;
+                        saved.insert(path.clone(), digest.clone());
+                        files.push(File { path, bytes: bytes.to_vec() });
+                        digest
+                    };
+                    ("loaded", Some(digest))
+                }
+            };
+            documents.push(SavedDocument { definition, document: id, state: state.into(), sha256 });
         }
-        let manifest = serde_json::json!({
-            "parent": "assembly.step",
-            "excluded_rows": self.excluded().collect::<Vec<_>>(),
-            "excluded_paths": self.excluded_paths().collect::<Vec<_>>(),
-            "documents": documents,
-        });
+        let manifest = Manifest {
+            version: 1,
+            parent: "assembly.step".into(),
+            parent_sha256: fingerprint(self.assembly.source)?,
+            excluded_rows: self.excluded().collect(),
+            excluded_paths: self.excluded_paths().collect(),
+            documents,
+        };
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| IoError::Invalid(e.to_string()))?;
+        if bytes.len() > self.assembly.manifest_limit() {
+            return Err(IoError::Invalid("STEP selection exceeds the manifest size limit".into()));
+        }
         files.push(File { path: "selection.json".into(), bytes });
         checkpoint()?;
         crate::safe_write::write_files_atomic(destination, &files, false).map_err(io)
@@ -386,10 +430,95 @@ struct Context<'a> {
 #[derive(Default)]
 struct Plan<'a> {
     depth: usize,
+    expected: Option<&'a str>,
     contexts: BTreeMap<Context<'a>, Vec<(usize, u64)>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SavedMember<'a> {
+    Pending,
+    Missing,
+    Unreadable,
+    Loaded(&'a str),
+}
+
 impl Assembly<'_> {
+    // Bound the JSON before parsing it. Allow for the header, two indices per
+    // row and a pretty-printed document with two u64 ids and a SHA-256 digest.
+    fn manifest_limit(&self) -> usize {
+        let references = self.limits.references - self.remaining.references;
+        512 + 256 * references.min(product::MAX_VISITS)
+    }
+
+    // ProductStructure keeps definitions in entity id order.
+    fn document_ids(&self) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+        self.structure
+            .definitions
+            .iter()
+            .enumerate()
+            .flat_map(move |(index, definition)| self.documents(index).map(move |doc| (index, definition.entity, doc.entity)))
+    }
+
+    /// Restore a filtered delivery from its `selection.json` bytes. Call
+    /// [`inspect`] on the supplied `assembly.step` first. The caller authorizes
+    /// reads of direct STEP members below `folder`, as in [`Self::load_branches`].
+    /// A legacy manifest or a change to any supplied file leaves the inventory
+    /// available and returns an error. Digests compare content, not authorship.
+    pub fn reopen_selection(&self, folder: &str, manifest: &[u8]) -> Result<Selection<'_>> {
+        checkpoint()?;
+        if manifest.len() > self.manifest_limit() {
+            return Err(stale());
+        }
+        let saved: Manifest = serde_json::from_slice(manifest).map_err(|_| stale())?;
+        if saved.version != 1 || saved.parent != "assembly.step" || saved.parent_sha256 != fingerprint(self.source)? {
+            return Err(stale());
+        }
+        if saved.excluded_rows.len() >= self.instances.len() || !saved.excluded_rows.is_sorted_by(|a, b| a < b) {
+            return Err(stale());
+        }
+        let mut rows = vec![true; self.instances.len()];
+        for &row in &saved.excluded_rows {
+            *rows.get_mut(row).ok_or_else(stale)? = false;
+        }
+        let paths = self.paths().enumerate().filter_map(|(path, (row, _))| (rows.get(row) == Some(&false)).then_some(path));
+        if paths.ne(saved.excluded_paths) {
+            return Err(stale());
+        }
+        self.load_selected(folder, rows, None, Some(&saved.documents))
+    }
+
+    // Match every association in the parent's order, including repeated ids.
+    // A document filter applies across all selected uses of the same id.
+    fn saved_members<'a>(&self, documents: &'a [SavedDocument], selected: &BTreeMap<usize, usize>) -> Result<BTreeMap<u64, SavedMember<'a>>> {
+        let mut members = BTreeMap::new();
+        let mut entries = documents.iter();
+        for (index, definition, id) in self.document_ids() {
+            checkpoint()?;
+            let doc = entries.next().ok_or_else(stale)?;
+            if (doc.definition, doc.document) != (definition, id) {
+                return Err(stale());
+            }
+            let state = match (doc.state.as_str(), doc.sha256.as_deref()) {
+                ("pending", None) => SavedMember::Pending,
+                ("missing", None) => SavedMember::Missing,
+                ("unreadable", None) => SavedMember::Unreadable,
+                ("loaded", Some(hash)) if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => SavedMember::Loaded(hash),
+                _ => return Err(stale()),
+            };
+            if selected.contains_key(&index) {
+                if members.insert(id, state).is_some_and(|previous| previous != state) {
+                    return Err(stale());
+                }
+            } else if state != SavedMember::Pending {
+                return Err(stale());
+            }
+        }
+        if entries.next().is_some() {
+            return Err(stale());
+        }
+        Ok(members)
+    }
+
     /// Load the direct STEP documents in a branch relative to a folder
     /// supplied by the caller. Never follow further external links implicitly.
     pub fn load_branch(&self, folder: &str, row: usize) -> Result<Selection<'_>> {
@@ -408,6 +537,10 @@ impl Assembly<'_> {
         for &row in branches {
             *rows.get_mut(row).ok_or_else(|| IoError::Invalid(format!("no STEP assembly row {row}")))? = true;
         }
+        self.load_selected(folder, rows, documents, None)
+    }
+
+    fn load_selected(&self, folder: &str, mut rows: Vec<bool>, documents: Option<&[u64]>, saved: Option<&[SavedDocument]>) -> Result<Selection<'_>> {
         let mut budget = self.remaining;
         // Preorder guarantees that a parent has already been seen. Overlapping
         // branches cost a single pass even when every row is selected.
@@ -416,6 +549,10 @@ impl Assembly<'_> {
             checkpoint()?;
             let parent = instance.parent.and_then(|i| rows.get(i)).copied().unwrap_or(false);
             if let Some(include) = rows.get_mut(row) {
+                if saved.is_some() && parent && !*include {
+                    // A branch always includes all its descendants.
+                    return Err(stale());
+                }
                 *include |= parent;
                 if *include {
                     let max = selected.entry(instance.definition).or_default();
@@ -424,6 +561,7 @@ impl Assembly<'_> {
             }
         }
         let wanted = documents.map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
+        let restored = saved.map(|docs| self.saved_members(docs, &selected)).transpose()?;
         let mut found = BTreeSet::new();
         let mut members = BTreeMap::new();
         let mut plans = BTreeMap::<String, Plan<'_>>::new();
@@ -436,12 +574,35 @@ impl Assembly<'_> {
                 }
                 found.insert(doc.entity);
                 let key = (definition, doc.entity);
+                // Never probe files omitted from the saved delivery, even if a
+                // different file has since appeared under the same name.
+                let expected = if let Some(states) = &restored {
+                    match states.get(&doc.entity).ok_or_else(stale)? {
+                        SavedMember::Pending => continue,
+                        SavedMember::Missing => {
+                            members.insert(key, Geometry::Missing);
+                            continue;
+                        }
+                        SavedMember::Unreadable => {
+                            members.insert(key, Geometry::Unreadable("unreadable when the STEP selection was saved".into()));
+                            continue;
+                        }
+                        SavedMember::Loaded(hash) => Some(*hash),
+                    }
+                } else {
+                    None
+                };
                 match member_path(folder, &doc.path) {
+                    Err(_) if expected.is_some() => return Err(stale()),
                     Err(e) => {
                         members.insert(key, file_error(e));
                     }
                     Ok(path) => {
                         let plan = plans.entry(path).or_default();
+                        if plan.expected.is_some() && plan.expected != expected {
+                            return Err(stale());
+                        }
+                        plan.expected = expected;
                         plan.depth = plan.depth.max(depth);
                         let context = Context { formation: d.formation, representations: &d.shapes };
                         plan.contexts.entry(context).or_default().push(key);
@@ -458,7 +619,7 @@ impl Assembly<'_> {
         let total = plans.values().map(|plan| plan.contexts.len()).sum();
         for (path, plan) in plans {
             checkpoint()?;
-            let source = read_member(&path, plan.depth, &mut budget, &mut usage)?;
+            let source = read_member(&path, plan.depth, plan.expected, &mut budget, &mut usage)?;
             for (i, keys) in plan.contexts.into_values().enumerate() {
                 checkpoint()?;
                 let state = match &source {
@@ -471,6 +632,9 @@ impl Assembly<'_> {
                     }
                     Err(state) => state.clone(),
                 };
+                if plan.expected.is_some() && !matches!(&state, Geometry::Loaded(_)) {
+                    return Err(stale());
+                }
                 if matches!(&state, Geometry::Loaded(_))
                     && let Some(watch) = watch::current()
                 {
@@ -558,7 +722,13 @@ struct MemberSource {
     original: Option<Arc<Vec<u8>>>,
 }
 
-fn read_member(path: &str, depth: usize, budget: &mut Limits, usage: &mut Usage) -> Result<std::result::Result<MemberSource, Geometry>> {
+fn read_member(
+    path: &str,
+    depth: usize,
+    expected: Option<&str>,
+    budget: &mut Limits,
+    usage: &mut Usage,
+) -> Result<std::result::Result<MemberSource, Geometry>> {
     let size = match vfs::len(path) {
         Ok(size) => size,
         Err(e) => return Ok(Err(file_error(e))),
@@ -592,6 +762,12 @@ fn read_member(path: &str, depth: usize, budget: &mut Limits, usage: &mut Usage)
         Err(e) | Ok(Ok(Some(e))) => return Ok(Err(file_error(e))),
         Ok(Err(e)) => return Err(e),
         Ok(Ok(None)) => {}
+    }
+    // Verify the exact buffer used to build the geometry, before decoding it.
+    if let Some(hash) = expected
+        && fingerprint(&bytes)? != hash
+    {
+        return Err(stale());
     }
     // Move UTF-8 bytes straight into the text without copying. Only decoding
     // a legacy encoding needs a separate snapshot of the file as delivered.
@@ -627,7 +803,7 @@ fn build_member(path: &str, source: &MemberSource, budget: &mut Limits, usage: &
         return Err(IoError::Invalid("STEP assembly exceeds the limit for resident geometry".into()));
     }
     let bytes = source.original.as_ref().map_or(source.text.as_bytes(), |raw| raw.as_slice());
-    let feature = match crate::restated_import_feature(source.text.clone(), Vec::new(), bytes, path, Default::default(), None) {
+    let feature = match crate::restated_import_feature(source.text.clone(), Vec::new(), bytes, path, Default::default(), None, Default::default()) {
         Ok(feature) => feature,
         Err(e) => return Ok(Geometry::Unreadable(e.to_string())),
     };

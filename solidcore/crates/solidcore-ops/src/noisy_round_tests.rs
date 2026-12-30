@@ -23,7 +23,8 @@ use crate::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel};
 use solidcore::math::det;
 
 fn fixes() {
-    session::set_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
 }
 
 /// The faces of `b` that are no plane, as (with a definition, without one).
