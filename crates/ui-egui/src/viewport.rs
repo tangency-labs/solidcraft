@@ -11408,13 +11408,38 @@ fn sketch_fill_lift(half_height: f64) -> f64 {
     (half_height * 0.002).min(0.01)
 }
 
-pub(crate) fn profile_fill(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: usize, fill: Color32, edge: Color32) {
-    profile_fill_through(sc, app, sketch, index, fill, edge, false);
+/// How a profile's fill and outline show where a body hides them.
+#[derive(Clone, Copy, PartialEq)]
+enum Covered {
+    /// Not at all.
+    Hidden,
+    /// The fill faint, so that the body reads as standing in front of it, and the outline on top:
+    /// a selected profile (#36849).
+    Faint,
+    /// As if nothing covered them: a profile picked through the model.
+    Full,
 }
 
-/// [`profile_fill`], or with `through` drawn over the model where a body hides it (an x-ray fill
-/// and an outline on top), for a profile picked through the model.
-fn profile_fill_through(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: usize, fill: Color32, edge: Color32, through: bool) {
+/// How much of its opacity a fill keeps where it is [`Covered::Faint`].
+const COVERED_FILL: f32 = 0.25;
+
+/// `fill` as its covered part shows, and as it is drawn under that where nothing covers it, so
+/// that the two on top of each other look like `fill`.
+fn faint_fill(fill: Color32) -> ([u8; 4], [u8; 4]) {
+    let [r, g, b, a] = c4(fill);
+    let whole = f32::from(a) / 255.0;
+    let faint = whole * COVERED_FILL;
+    let under = (whole - faint) / (1.0 - faint);
+    let with = |opacity: f32| [r, g, b, (opacity * 255.0).round().clamp(0.0, 255.0) as u8];
+    (with(faint), with(under))
+}
+
+pub(crate) fn profile_fill(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: usize, fill: Color32, edge: Color32) {
+    profile_fill_covered(sc, app, sketch, index, fill, edge, Covered::Hidden);
+}
+
+/// [`profile_fill`], with how it shows where a body hides it.
+fn profile_fill_covered(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: usize, fill: Color32, edge: Color32, covered: Covered) {
     let st = crate::open_meshing::shown_world(app);
     let Some(ss) = st.sketch(sketch) else { return };
     let Some(p) = ss.profiles.get(index) else { return };
@@ -11426,7 +11451,8 @@ fn profile_fill_through(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: u
     // Lift toward the eye so a profile on a face shows over it.
     let lift = if lies_on_section(app, plane.origin, plane.normal()) { Vec3::ZERO } else { app.cam.back() * (app.cam.half_height() * 0.002) };
     let w = |q: cad_values::Vec2| (plane.to_world(q) + lift).to_f32();
-    let col = sc.color(c4(fill));
+    let (col, under) = if covered == Covered::Faint { faint_fill(fill) } else { (c4(fill), c4(fill)) };
+    let (col, under) = (sc.color(col), sc.color(under));
     let edge = sc.color(c4(edge));
     // In the translucent pass (after the grid and edges) so it covers them.
     let proj = display_proj(app);
@@ -11434,14 +11460,17 @@ fn profile_fill_through(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: u
     let normal = plane.normal().to_f32();
     for [a, b, c] in display.as_ref().as_ref().map_or_else(Vec::new, |region| crate::sketch_display::fill_triangles(region, &mut 65_536)) {
         for q in [a, b, c] {
-            if through {
-                sc.xray_tri(w(q), normal, col);
-            } else {
-                sc.trans_tri(w(q), [0.0; 3], col);
+            match covered {
+                Covered::Hidden => sc.trans_tri(w(q), [0.0; 3], col),
+                Covered::Faint => {
+                    sc.trans_tri(w(q), normal, under);
+                    sc.xray_tri(w(q), normal, col);
+                }
+                Covered::Full => sc.xray_tri(w(q), normal, col),
             }
         }
     }
-    profile_outline(sc, app, &p.region, &plane, lift, edge, through);
+    profile_outline(sc, app, &p.region, &plane, lift, edge, covered != Covered::Hidden);
 }
 
 /// A profile's outline: its outer loop and its holes, `on_top` of everything else or not.
@@ -12859,7 +12888,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // So must a sketch profile Select Other lists behind a body (#24280).
     let select_other_profile = crate::select_other::hovered_profile(app);
     if let Some((sketch, index)) = select_other_profile {
-        profile_fill_through(&mut sc, app, sketch, index, t.hover_profile, t.hover_profile_edge, true);
+        profile_fill_covered(&mut sc, app, sketch, index, t.hover_profile, t.hover_profile_edge, Covered::Full);
     }
     // Reference widgets follow zoom; the often much larger world-space feedback does not.
     let hover_sketch = app
@@ -12982,7 +13011,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     multi_sel_faces.retain(|_, faces| faces.len() > 1);
     let mut emitted_sel_face_bodies: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(multi_sel_faces.len());
     let (unit, proj) = (dash_unit(app.cam.half_height()), display_proj(app));
-    // Keep a picked profile visible through a body, including when Select Other closes.
+    // Keep a picked profile visible through a body (its fill faint there, #36849), including when
+    // Select Other closes.
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
     let mut selected_curve_segments = Vec::new();
@@ -13139,7 +13169,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 if !through {
                     profile_fill(&mut feedback, app, *sketch, *index, t.sel_profile, t.sel_profile_edge);
                 } else if select_other_profile != Some(profile) {
-                    profile_fill_through(&mut feedback, app, *sketch, *index, t.sel_profile, t.sel_profile_edge, true);
+                    profile_fill_covered(&mut feedback, app, *sketch, *index, t.sel_profile, t.sel_profile_edge, Covered::Faint);
                 }
             }
             // A 3D sketch curve, in the sketch it names, or whichever sketch has it.
@@ -13634,7 +13664,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     && app.ui.visual_style != 2
                     && profile_fill_shown(app, *sketch)
                     && solidcraft_engine::view::sketch_shown(&app.session, *sketch);
-                profile_fill_through(&mut feedback, app, *sketch, index, t.hover_profile, t.hover_profile_edge, through);
+                let covered = if through { Covered::Full } else { Covered::Hidden };
+                profile_fill_covered(&mut feedback, app, *sketch, index, t.hover_profile, t.hover_profile_edge, covered);
             }
         }
         _ => {}
@@ -32816,6 +32847,17 @@ mod grid_plane_tests {
         assert_eq!(sketch_fill_lift(5.0), 0.01);
         // 0.001 * 0.002 = 0.000002 mm: a thousandth of a 0.002 mm profile.
         assert!((sketch_fill_lift(0.001) - 2e-6).abs() < 1e-18);
+    }
+
+    /// The faint fill over the one under it looks like the fill itself, also for a see-through colour.
+    #[test]
+    fn a_faint_fill_adds_up_to_the_whole_one() {
+        for a in [255, 160, 40, 0] {
+            let (faint, under) = faint_fill(Color32::from_rgba_unmultiplied(26, 84, 167, a));
+            let [f, u] = [faint[3], under[3]].map(|a| f64::from(a) / 255.0);
+            assert!(faint[3] <= a / 3 + 1, "{a}: {}", faint[3]);
+            assert!((1.0 - (1.0 - f) * (1.0 - u) - f64::from(a) / 255.0).abs() < 0.005, "{a}: {f} over {u}");
+        }
     }
 
     /// An open sketch has its grid, on its own plane, whatever the Grid switch and the
