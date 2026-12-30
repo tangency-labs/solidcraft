@@ -116,7 +116,7 @@ fn show_open_drawing(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions
     let node = Node {
         key: &key,
         row: Row { icon: "ws_drawing", label: &drawing.name, name: true, mark: if marked { Mark::Branch } else { Mark::None }, ..Row::default() },
-        drops: Drops { before: false, into: true },
+        drops: Drops { before: false, into: true, after: false },
         menu: NodeMenu::Host,
         accept: Some(&accept),
         ..Node::default()
@@ -282,7 +282,7 @@ fn show_sheet(app: &mut SolveApp, rows: &mut Rows<'_>, acts: &mut Actions, drawi
                 ..Row::default()
             },
             drag: Some(crate::browser::DRAG_SHEETS),
-            drops: Drops { before: true, into: false },
+            drops: Drops { before: true, into: false, after: false },
             menu: NodeMenu::Host,
             accept: Some(&accept),
             ..Node::default()
