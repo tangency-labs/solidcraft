@@ -4050,7 +4050,7 @@ fn a_strengthened_loft_is_refused_when_its_wall_passes_through_its_cap() {
 }
 
 /// Moving the upper centre to (25,0,40) gives squared point chords
-/// 2325 + 500 cos(theta). For quarters starting on +x, end_speeds takes
+/// 2325 + 500 cos(theta). For quarters starting on +x, `end_speeds` takes
 /// A=sqrt(2325+250sqrt(2)) and B=sqrt(2325-250sqrt(2)) at their midpoints,
 /// and averages adjacent values at the joints. The positive rational basis bounds
 /// the resulting speed field by A, attained at theta=0. Thus the wall first passes
