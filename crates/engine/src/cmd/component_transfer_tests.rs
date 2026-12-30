@@ -568,10 +568,10 @@ fn inherited_component_appearance_and_legacy_assignment_survive_transfer() {
     let mut s = Session::default();
     let source = run(&mut s, "component.create", json!({"name":"Source"}))["component"].as_u64().unwrap();
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
-    s.doc_mut()
-        .appearances
-        .components
-        .insert(source, solidcraft_doc::appearance::Look { name: "Green".into(), color: [0, 150, 0], opacity: 0.7, pbr: None, origin: None });
+    s.doc_mut().appearances.components.insert(
+        source,
+        solidcraft_doc::appearance::Look { name: "Green".into(), color: [0, 150, 0], opacity: 0.7, pbr: None, emissive: None, origin: None },
+    );
     s.refresh();
     let look = s.doc.model_body_look(s.model.state().body("Block").unwrap()).unwrap();
     run(&mut s, "component.move_bodies", json!({"component":0,"bodies":["Block"]}));
@@ -1574,6 +1574,137 @@ fn move_features_keeps_a_patterned_body_in_place() {
     assert_spans(&s, "Bar (2)", [0.0, 30.0, 0.0], [20.0, 40.0, 5.0], "copy");
 }
 
+/// A split pasted at an offset without its body cuts the original body again, that far along. By
+/// hand: the 20 x 20 x 10 block cut at X=7 keeps its name on the far side; the paste 5 further cuts
+/// that piece at X=12. The three pieces hold 7, 5 and 8 x 20 x 10 = 1400, 1000 and 1600.
+#[test]
+fn a_split_pasted_at_an_offset_without_its_body_cuts_there() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.split_body",
+        json!({"body": "Block", "plane": {"origin": [7, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [14, 2, 2], "name": "Cut"}),
+    );
+    run(&mut s, "timeline.copy", json!({"features": ["Cut"]}));
+    run(&mut s, "timeline.paste", json!({"translate": [5, 0, 0]}));
+    let mut volumes: Vec<f64> = s.world_state().unwrap().bodies.iter().map(|b| b.measure().unwrap().volume).collect();
+    volumes.sort_by(f64::total_cmp);
+    assert_eq!(volumes.len(), 3, "{volumes:?}");
+    assert!(volumes.iter().zip([1000.0, 1400.0, 1600.0]).all(|(v, want)| (v - want).abs() < 1e-6), "{volumes:?}");
+}
+
+/// Body edits keep their numbers in the body's frame; a pattern keeps its directions in its
+/// own frame and converts them when copying the body. Separating either feature from its body
+/// must preserve the world result, including when the two frames turn about different axes.
+#[test]
+fn move_features_keeps_body_edit_vectors_and_pattern_directions_in_their_frames() {
+    let slope = 5.0_f64.to_radians().det_tan();
+    let plain = ([0.0, 0.0, 0.0], [20.0, 20.0, 10.0], 4000.0);
+    // The block is 20 × 20 × 10. Raising its top by 2 gives volume 4800. Rotating
+    // the top about Y through (0, 0, 10) gives z = 10 - x tan(5°), so its volume is
+    // 20 ∫[0,20] (10 - x tan(5°)) dx = 4000 - 4000 tan(5°).
+    // Drafting the X side about Z=5 gives x = 20 ± (z-5)tan(5°): volume 4000,
+    // with maximum X = 20 + 5tan(5°). Splitting at X=7 gives volumes 1400 and 2600.
+    // A 2 × 2 pattern places the original block at X=0,30 and Y=0,40.
+    let raised = ([0.0, 0.0, 0.0], [20.0, 20.0, 12.0], 4800.0);
+    let cases = [
+        ("Move Face", "solid.transform_face", json!({"body": "Block", "face": [10, 10, 10], "translate": [0, 0, 2]}), vec![raised]),
+        (
+            "Transform Face",
+            "solid.transform_face",
+            json!({"body": "Block", "face": [10, 10, 10], "axis": [0, 1, 0], "origin": [0, 0, 10], "angle": "5 deg"}),
+            vec![(plain.0, plain.1, 4000.0 - 4000.0 * slope)],
+        ),
+        ("Offset Face", "solid.offset_face", json!({"body": "Block", "faces": [[10, 10, 10]], "distance": 2}), vec![raised]),
+        ("Offset Face without a saved body", "solid.offset_face", json!({"faces": [[10, 10, 10]], "distance": 2}), vec![raised]),
+        (
+            "Draft",
+            "solid.draft",
+            json!({"body": "Block", "faces": [[20, 10, 5]], "neutral": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "pull": [0, 0, 1], "angle": "5 deg"}),
+            vec![(plain.0, [20.0 + 5.0 * slope, 20.0, 10.0], plain.2)],
+        ),
+        (
+            "Draft without a saved body",
+            "solid.draft",
+            json!({"faces": [[20, 10, 5]], "neutral": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "pull": [0, 0, 1], "angle": "5 deg"}),
+            vec![(plain.0, [20.0 + 5.0 * slope, 20.0, 10.0], plain.2)],
+        ),
+        (
+            "Split",
+            "solid.split_body",
+            json!({"body": "Block", "plane": {"origin": [7, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [2, 2, 2]}),
+            vec![(plain.0, [7.0, 20.0, 10.0], 1400.0), ([7.0, 0.0, 0.0], plain.1, 2600.0)],
+        ),
+        (
+            "Pattern",
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "dir2": [0, 1, 0], "count2": 2, "spacing2": 40}),
+            vec![
+                plain,
+                ([0.0, 40.0, 0.0], [20.0, 60.0, 10.0], 4000.0),
+                ([30.0, 0.0, 0.0], [50.0, 20.0, 10.0], 4000.0),
+                ([30.0, 40.0, 0.0], [50.0, 60.0, 10.0], 4000.0),
+            ],
+        ),
+    ];
+    for (label, command, params, expected) in cases {
+        for (axis, angle) in [([0, 0, 1], 90), ([0, 0, 1], -90), ([1, 0, 0], 90)] {
+            for moving in [vec!["Base"], vec!["Change"], vec!["Base", "Change"]] {
+                let what = format!("{label}, moving {moving:?}, {angle} degrees about {axis:?}");
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Block", "name": "Base"}));
+                run(&mut s, "solid.box", json!({"corner": [100, 100, 100], "length": 3, "width": 4, "height": 5, "body_name": "Still"}));
+                let mut edit = params.clone();
+                edit["name"] = json!("Change");
+                run(&mut s, command, edit);
+                if label.contains("without a saved body") {
+                    // The pick lies on one of two bodies, so the command saves which. Older designs don't.
+                    let mut old = (*s.doc).clone();
+                    let id = old.find_feature("Change").unwrap().id;
+                    if let FeatureKind::Draft { body, .. } | FeatureKind::OffsetFace { body, .. } = &mut old.feature_mut(id).unwrap().kind {
+                        *body = None;
+                    }
+                    s = Session::new(old);
+                    s.refresh();
+                }
+                let check = |s: &Session| {
+                    let state = s.world_state().unwrap();
+                    let bodies: Vec<_> = state.bodies.iter().filter(|body| body.name != "Still").collect();
+                    assert_eq!(bodies.len(), expected.len(), "{what}");
+                    for &(min, max, volume) in &expected {
+                        // Equal theoretical X coordinates can differ by rounding after a turn;
+                        // match the analytic boxes instead of imposing an order on that noise.
+                        let body = bodies
+                            .iter()
+                            .find(|body| {
+                                let bounds = body.body.exact_bounds().unwrap();
+                                bounds.min.dist(Vec3::from(min)) < 1e-6 && bounds.max.dist(Vec3::from(max)) < 1e-6
+                            })
+                            .unwrap_or_else(|| panic!("{what}: no body spans {min:?} to {max:?}"));
+                        let measured = body.measure().unwrap().volume;
+                        assert!((measured - volume).abs() < 1e-5, "{what}: volume {measured}, expected {volume}");
+                    }
+                    assert_fills(s, "Still", [100.0, 100.0, 100.0], [103.0, 104.0, 105.0], 0.0, &what);
+                    if label.contains("without a saved body") {
+                        let kind = &s.doc.find_feature("Change").unwrap().kind;
+                        assert!(matches!(kind, FeatureKind::Draft { body: None, .. } | FeatureKind::OffsetFace { body: None, .. }), "{what}");
+                    }
+                    assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())), "{what}");
+                };
+                check(&s);
+                let part = turned_part(&mut s, axis, angle);
+                let moved = s.execute("component.move_features", &json!({"features": moving, "component": part}));
+                assert!(moved.is_ok(), "{what}: {moved:?}");
+                check(&s);
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                reopened.refresh();
+                check(&reopened);
+            }
+        }
+    }
+}
+
 /// Each kind moves by its own step, all or nothing, as one undo step: a block's features without
 /// the cut that works on it break, so the first call changes nothing; with it, the second moves
 /// the placement, the features and the body that is not made by them, and skips the block they carry.
@@ -2329,4 +2460,121 @@ fn reparenting_ancestor_and_pattern_placements_and_mirror_face_plane_rebase_clea
         }
     }
     assert_eq!(world_corners(&s), corners);
+}
+
+/// The component each named feature is in.
+fn owners_of(s: &Session, names: &[&str]) -> Vec<u64> {
+    names.iter().map(|name| s.doc.find_feature(name).unwrap().component).collect()
+}
+
+/// Where each body is in the world, by name.
+fn placed(s: &Session) -> BTreeMap<String, String> {
+    s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), format!("{:?}", b.body.exact_bounds().unwrap().min))).collect()
+}
+
+fn transfers(s: &Session) -> usize {
+    s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })).count()
+}
+
+/// Create Components from Bodies with `history` takes the sketches, planes and features that built
+/// each body along, in one undo step (#37135); without it nothing but the bodies moves, as before.
+#[test]
+fn from_bodies_takes_the_history_of_each_body_along() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Level"}));
+    run(&mut s, "sketch.create", json!({"plane": "Level", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 6, "body_name": "Plate", "name": "Raise"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 9, "corner": [40, 0, 0], "body_name": "Post", "name": "Upright"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 20, "corner": [2, 2, 0], "body_name": "Tool", "name": "Drill"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Tool"], "operation": "cut", "name": "Window"}));
+    let (corners, before, steps) = (placed(&s), s.doc.to_json(), s.undo.len());
+
+    let alone = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Post"]}));
+    assert!(alone["notices"].is_null() && alone["components"][0]["history"].is_null(), "{alone}");
+    assert_eq!((owners_of(&s, &["Level", "Base", "Raise", "Upright", "Drill", "Window"]), transfers(&s)), (vec![0; 6], 2));
+    run(&mut s, "edit.undo", json!({}));
+
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Post"], "history": true}));
+    assert!(made["notices"].is_null(), "{made}");
+    let of = |i: usize| made["components"][i]["component"].as_u64().unwrap();
+    // The body the cut used up goes with the body it cut.
+    assert_eq!(made["components"][0]["history"], json!(["Level", "Base", "Raise", "Drill", "Window"]), "{made}");
+    assert_eq!(made["components"][1]["history"], json!(["Upright"]), "{made}");
+    assert!(made["components"][0]["feature"].is_null(), "no transfer: {made}");
+    assert_eq!(owners_of(&s, &["Level", "Base", "Raise", "Upright", "Drill", "Window"]), [of(0), of(0), of(0), of(1), of(0), of(0)]);
+    assert_eq!(transfers(&s), 0);
+    assert_eq!(placed(&s), corners, "each body is where it was");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    // The history still builds its body in the new component.
+    run(&mut s, "timeline.edit", json!({"feature": "Raise", "set": {"extent.distance": "8"}}));
+    assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// With `history`, what something else depends on stays (#37135): a sketch two bodies share, and
+/// the whole history of a body built by a feature that builds another one too, which then moves as
+/// without the option and is named with the reason.
+#[test]
+fn from_bodies_leaves_history_that_something_else_needs() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Shared"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Shared", "distance": 5, "body_name": "Low", "name": "Down"}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Shared", "distance": 5, "start_offset": 20, "operation": "new", "body_name": "High", "name": "Up"}),
+    );
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, 0, 0], "body_name": "Seed", "name": "Cube"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}));
+    let corners = placed(&s);
+    let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|name| !["Low", "High", "Seed"].contains(&name.as_str())).unwrap();
+
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Low", "High", copy.clone()], "history": true}));
+    let of = |i: usize| made["components"][i]["component"].as_u64().unwrap();
+    assert_eq!(owners_of(&s, &["Shared", "Down", "Up", "Cube", "Row"]), [0, of(0), of(1), 0, 0], "{made}");
+    assert_eq!(made["components"][2]["feature"], json!(s.doc.features.last().unwrap().id), "the copy is transferred: {made}");
+    let notices = made["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{made}");
+    let why = notices[0].as_str().unwrap();
+    assert!(why.starts_with(&format!("{copy} moved without its history: Row also builds or changes ")), "{why}");
+    assert_eq!(placed(&s), corners, "each body is where it was");
+    assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())));
+}
+
+/// With `history`, the features go into a component the design made before its parts were moved
+/// or turned, a sketch on another body's face goes along and stays on that face, and a body
+/// keeps the look its component gave it (#37135).
+#[test]
+fn from_bodies_with_history_inside_a_turned_component() {
+    let mut s = Session::default();
+    let group = run(&mut s, "component.create", json!({"name": "Group"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "body_name": "Floor", "name": "Slab"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [10, 10, 5]}, "name": "Foot"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "diameter": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Foot", "distance": 12, "operation": "new", "body_name": "Pole", "name": "Rise"}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": group["occurrence"], "translate": [50, 0, 0], "axis": [1, 0, 0], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    run(&mut s, "appearance.assign", json!({"components": ["Group"], "appearance": "ABS - Blue"}));
+    let (at, look) = (placed(&s), s.doc.appearances.components.values().next().cloned().unwrap());
+
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Pole"], "history": true}));
+    let part = made["components"][0]["component"].as_u64().unwrap();
+    assert_eq!(made["components"][0]["history"], json!(["Foot", "Rise"]), "{made}");
+    assert_eq!(owners_of(&s, &["Slab", "Foot", "Rise"]), [group["component"].as_u64().unwrap(), part, part]);
+    assert_eq!(placed(&s), at, "each body is where it was");
+    assert_eq!(s.doc.appearances.bodies.get("Pole"), Some(&look));
+    // A thicker floor still lifts the pole.
+    run(&mut s, "timeline.edit", json!({"feature": "Slab", "set": {"height": "9"}}));
+    assert!(s.model.result(s.doc.find_feature("Rise").unwrap().id).is_some_and(|r| r.error.is_none()));
+    assert_ne!(placed(&s)["Pole"], at["Pole"]);
 }
