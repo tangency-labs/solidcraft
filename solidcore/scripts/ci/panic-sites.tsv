@@ -3,6 +3,8 @@
 # SolidError (checked arithmetic, .get(), a length check) and drop its row. `proven` marks
 # a site that cannot panic, with the reason; it is exempt from the ratchet.
 file	fn	pattern	n	status	code	reason
+crates/solidcore-blend/src/blend/weld_bead.rs	CornerBead::ends	with_capacity	1	proven	Vec::with_capacity(2 * self.joints.len())	twice the length of a collection already in memory
+crates/solidcore-blend/src/blend/weld_bead.rs	side_cuts	with_capacity	1	proven	Vec::with_capacity(joints.len())	the length of a collection already in memory
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	CylindricalCornerOffsets::smooth_patch	chunks	1	proven	chunks_exact_mut(ROW)	ROW is the constant 11, so the chunk size is never zero.
@@ -75,7 +77,6 @@ crates/solidcore-step/src/assembly.rs	Assembly::trim_face	with_capacity	1	proven
 crates/solidcore-step/src/assembly.rs	Assembly::trim_face	with_capacity	2	proven	Vec::with_capacity(l.len())	the length of a collection already in memory
 crates/solidcore-step/src/assembly.rs	face_domain	f64::clamp	1	proven	clamp(*n0, last)	n0 <= last is checked just above (crossed or NaN bounds are refused with an Err)
 crates/solidcore-step/src/topology.rs	full_knots	with_capacity	1	proven	Vec::with_capacity(total)	total == count + degree + 1 with count <= MAX_SPLINE_POINTS and degree <= MAX_SPLINE_DEGREE, all checked just above
-crates/solidcore-step/src/assembly.rs	loop_area	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-step/src/topology.rs	map_edge	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-step/src/topology.rs	project	Ord::clamp	1	proven	clamp(1, 8)	constant bounds, min <= max
 crates/solidcore-step/src/topology.rs	project	f64::clamp	1	proven	clamp(a, b)	a < b: the only caller, open_or_closed, refuses !(a < b) (which a NaN fails too)
@@ -669,6 +670,9 @@ crates/solidcore-kernel/src/heal/stitch/p1.rs	sort_by_param	int-div	1	proven	(lm
 crates/solidcore-hlr/src/hlr.rs	context	Ord::clamp	1	proven	clamp(1, MAX_THREADS)	constant bounds, 1 <= MAX_THREADS
 crates/solidcore-hlr/src/hlr/curve.rs	on_both_surfaces	step_by	1	proven	step_by(stride)	stride is at least 1: (samples.len() / MAX_SAMPLES).max(1) just above
 crates/solidcore-hlr/src/hlr/surface.rs	sampled_box	chunks	1	proven	chunks(FORM_STEPS + 1)	constant non-zero size
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::cut_span	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::long_cuts	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
+crates/solidcore-kernel/src/blend/foot_blend/bead_end.rs	rims_fall_away	with_capacity	1	proven	Vec::with_capacity(rims.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	1	proven	copy_from_slice(&[mn.x, mn.y, mn.z, mx.x, mx.y, mx.z, 1.0])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	2	proven	copy_from_slice(&[a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	3	proven	copy_from_slice(&[mn.x, mn.y, mn.z, mx.x, mx.y, mx.z])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage

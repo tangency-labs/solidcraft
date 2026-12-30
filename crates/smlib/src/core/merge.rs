@@ -52,7 +52,7 @@ pub(crate) fn stitch_two_sided(body: &Body, tolerance: f64, sheets: bool) -> Res
 }
 
 /// [`stitch`] without raising the body's tolerance to cover the widest sewn item
-/// ([`solidcore_ops::stitch::stitch_uncovered`]): the tolerances stay SMLib's own.
+/// ([`solidcore_ops::stitch::stitch_uncovered`]): only the sewn edges' tolerances are raised.
 pub(crate) fn stitch_uncovered(body: &Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_uncovered)
 }
