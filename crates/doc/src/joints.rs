@@ -5944,7 +5944,7 @@ pub use placed::{Inside, PlacedCopy, PlacedPose, SolvedSide, both_datums, frame_
 
 #[path = "joints_edge.rs"]
 pub(crate) mod edge;
-pub use edge::{edge_axis, edge_snap};
+pub use edge::{edge_axis, edge_snap, renumbered_corner};
 
 #[path = "joints_reach.rs"]
 mod reach;

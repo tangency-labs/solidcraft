@@ -7320,6 +7320,87 @@ fn free_offset_arc_end_meets_a_circle() {
     }
 }
 
+/// The steps of #6611: an offset of a floor and a leaning wall, a level line from the offset's top
+/// end, and the wall extended to that line. The offset's end straight across from the wall's end
+/// and both ends on one level line can't both hold, so each edit pushed the top a few millimetres
+/// further up, also when it was dragged down, and the offset left its distance. Now the offset's
+/// ends slide: the wall stays as it leans, and the top goes where it is dragged.
+#[test]
+fn an_offset_end_level_with_its_wall_goes_where_it_is_dragged() {
+    // The wall leans 100 degrees from the floor and is 60 mm long.
+    let (sin, cos) = 100f64.to_radians().det_sin_cos();
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[50, 0], [0, 0], [60.0 * cos, 60.0 * sin]]}));
+    run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": 10, "side": [30, 30]}));
+    let end = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is no line") };
+        (sk.point(a).unwrap(), sk.point(b).unwrap())
+    };
+    // Straight across from the wall's end: 10 mm along the wall's normal.
+    let top = end(&s, "l4").1;
+    assert!(close(top.dist(Vec2::new(60.0 * cos + 10.0 * sin, 60.0 * sin - 10.0 * cos)), 0.0), "{top:?}");
+    run(&mut s, "sketch.line", json!({"points": [[top.x, top.y], [top.x - 40.0, top.y]]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l5"}));
+    run(&mut s, "sketch.extend", json!({"curve": "l2", "at": [60.0 * cos, 60.0 * sin]}));
+    let (from, to) = end(&s, "l2");
+    let lean = (to - from).angle().to_degrees();
+    assert!((lean - 100.0).abs() < 1e-6 && close(to.y, top.y), "the wall leans {lean} and ends at {to:?}");
+    for y in [85.0, 60.0, 40.0, 30.0] {
+        let at = end(&s, "l4").1;
+        run(&mut s, "sketch.drag", json!({"entity": "l5.start", "from": [at.x, at.y], "to": [at.x, y]}));
+        run(&mut s, "sketch.drag_end", json!({}));
+        let ((foot, wall), (inner, across)) = (end(&s, "l2"), end(&s, "l4"));
+        assert!(close(across.y, y) && close(wall.y, y), "dragged to {y}: {across:?} {wall:?}");
+        // Still parallel, 10 mm apart.
+        let along = (wall - foot).normalized().unwrap();
+        assert!(close(along.cross(across - foot).abs(), 10.0) && close(along.cross(inner - foot).abs(), 10.0), "dragged to {y}");
+    }
+}
+
+/// The same tie made by hand: the wall's end put on the level line with Coincident, for a wall that
+/// leans over the floor and one that leans away from it (#6611). It takes one freedom away, so it
+/// is neither a conflict nor redundant, though it lets the offset's ends slide.
+#[test]
+fn a_wall_put_on_the_level_line_of_its_offsets_end_moves_with_it() {
+    for degrees in [70f64, 110.0] {
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[50, 0], [0, 0], [50.0 * cos, 50.0 * sin]]}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": 6, "side": [30, 20]}));
+        let top = [50.0 * cos + 6.0 * sin, 50.0 * sin - 6.0 * cos];
+        run(&mut s, "sketch.line", json!({"points": [top, [top[0] - 40.0, top[1]]]}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "l5"}));
+        let tied = run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": "l5"}));
+        assert!(tied.get("redundant").is_none_or(|r| r.is_null() || r == &json!(false) || r == &json!([])), "{degrees}: {tied}");
+        run(&mut s, "sketch.drag", json!({"entity": "l5.start", "from": top, "to": [top[0], 35]}));
+        run(&mut s, "sketch.drag_end", json!({}));
+        let sk = sketch(&s);
+        let y = |id: &str| sk.point(sk.point_index(id).unwrap()).unwrap().y;
+        assert!(close(y("l5.start"), 35.0) && close(y("l2.end"), 35.0), "{degrees}: {} {}", y("l5.start"), y("l2.end"));
+        assert!(close(sk.offset_distance("l4").unwrap().abs(), 6.0));
+    }
+}
+
+/// An offset whose ends only close a wall comes to rest by itself and keeps its ends straight
+/// across from its source's (#6611): a line across the end follows both.
+#[test]
+fn an_offset_end_joined_to_its_source_by_a_cap_stays_straight_across() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[50, 0], [0, 0], [-10, 50]]}));
+    run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": 10, "side": [30, 30]}));
+    let sk = sketch(&s);
+    let CurveKind::Line { b, .. } = sk.curves[sk.curve_index("l4").unwrap()].kind else { panic!("line") };
+    let top = sk.point(b).unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-10, 50], [top.x, top.y]]}));
+    run(&mut s, "sketch.drag", json!({"entity": "l2.end", "from": [-10, 50], "to": [-20, 70]}));
+    run(&mut s, "sketch.drag_end", json!({}));
+    let sk = sketch(&s);
+    assert!(!sk.offsets[0].free_ends);
+    let (wall, across) = (sk.point(sk.point_index("l2.end").unwrap()).unwrap(), sk.point(b).unwrap());
+    assert!(close(wall.dist(Vec2::new(-20.0, 70.0)), 0.0) && close(wall.dist(across), 10.0), "{wall:?} {across:?}");
+}
+
 #[test]
 fn free_offset_ends_slide_on_a_line_and_arc_but_the_join_stays_tangent() {
     let mut s = new_sketch();
