@@ -2793,17 +2793,18 @@ fn joined_best(
 }
 
 /// Whether each of `pieces` of panel `p`, in its chart, has metal in the flat `dev`: some of it lies
-/// clear of the bands under the bends and of the slots, which the layout takes from the panel.
+/// clear of the bands under the bends and of the slots, which the layout takes from the panel, and
+/// of the cuts it takes from the flat.
 fn each_has_metal(pieces: &[&Region2], p: usize, dev: &Development, tol: f64) -> std::result::Result<bool, String> {
     let Some(place) = dev.placements.get(p).copied().flatten() else { return Ok(false) };
     for piece in pieces {
         let mut left = vec![place.region(piece)];
         // One at a time: the planar booleans don't take several tools that share an edge.
-        for trim in dev.trims.iter().filter(|trim| trim.panel == p) {
+        for tool in dev.trims.iter().filter(|trim| trim.panel == p).map(|trim| &trim.region).chain(&dev.cuts) {
             if left.is_empty() {
                 break;
             }
-            left = planar_regions_boolean(&left, std::slice::from_ref(&trim.region), BoolOp::Cut, tol).map_err(|e| e.to_string())?;
+            left = planar_regions_boolean(&left, std::slice::from_ref(tool), BoolOp::Cut, tol).map_err(|e| e.to_string())?;
         }
         if area(&left) <= perimeter(&left) * tol * 10.0 {
             return Ok(false);
@@ -4497,8 +4498,8 @@ mod tests {
     use solidcraft_geom::prelude::*;
 
     use super::{
-        Cut, Development, Left, Rigid2, Slot, Slots, cuts_with_slots, fill_known_cuts, holds, left, loop_box_in, pick_largest, ray_crossings,
-        reaches, seg_box,
+        Cut, Development, Left, Rigid2, Slot, Slots, cuts_with_slots, each_has_metal, fill_known_cuts, holds, left, loop_box_in, pick_largest,
+        ray_crossings, reaches, seg_box,
     };
 
     /// How near points are one, as a body reads them.
@@ -4523,6 +4524,16 @@ mod tests {
     fn polygon(pts: &[(f64, f64)]) -> Region2 {
         let pts: Vec<Vec2> = pts.iter().map(|(x, y)| Vec2::new(*x, *y)).collect();
         Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() }
+    }
+
+    /// A piece of a panel has no metal where a cut the sheet already has took it from the flat.
+    #[test]
+    fn a_piece_inside_an_older_cut_has_no_metal() {
+        let rect = |x0: f64, x1: f64| polygon(&[(x0, 0.0), (x1, 0.0), (x1, 5.0), (x0, 5.0)]);
+        let dev = Development { placements: vec![Some(Rigid2::IDENTITY)], cuts: vec![rect(20.0, 30.0)], ..Development::default() };
+        let metal = |pieces: &[&Region2]| each_has_metal(pieces, 0, &dev, NEAR).unwrap();
+        assert!(metal(&[&rect(0.0, 10.0), &rect(18.0, 25.0)]));
+        assert!(!metal(&[&rect(0.0, 10.0), &rect(22.0, 28.0)]));
     }
 
     /// A cut of 20 × 10 the sheet had, and a new one of 10 × 10 with it, each beside a bend relief's
