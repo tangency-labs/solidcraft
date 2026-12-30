@@ -3637,7 +3637,61 @@ pub(super) fn replay_sheet_fold(
     Ok(())
 }
 
+/// The bead tool and the feature build resolve the same first centreline in definition space.
+struct BeadSource<'a> {
+    doc: &'a Document,
+    st: &'a ModelState,
+    ss: &'a SolvedSketch,
+    component: u64,
+}
+
+impl BeadSource<'_> {
+    fn line(&self, id: &str) -> Result<[Vec3; 2]> {
+        let ci = self.ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
+        match self.ss.sketch.segs(ci).as_slice() {
+            [Seg2::Line { a, b }] => Ok([self.ss.plane.to_world(*a), self.ss.plane.to_world(*b)]),
+            _ => Err(DocError::Invalid(format!("not supported yet: a bead along `{id}`, which is not a straight line"))),
+        }
+    }
+
+    /// Read the line in the component of the sheet, as for a fold.
+    fn on(&self, sheet: &crate::SurfaceSheet, [a, b]: [Vec3; 2]) -> Result<(usize, Vec2, Vec2, bool)> {
+        let comp = self.st.body(&sheet.body).map(|m| self.doc.model_body_component(m)).unwrap_or(self.component);
+        let m = relative_transform(self.doc, self.component, comp).unwrap_or(crate::IDENTITY);
+        let origin = apply_point(&m, self.ss.plane.origin);
+        let normal = crate::apply_vector(&m, self.ss.plane.normal());
+        sheet.bead_line(origin, normal, apply_point(&m, a), apply_point(&m, b))
+    }
+
+    fn sheet(&self, body: Option<&str>, curve: &str, line: [Vec3; 2]) -> Result<usize> {
+        let sheets = &self.st.surface_sheets;
+        if let Some(name) = body {
+            return sheets.iter().position(|s| s.body == name).ok_or_else(|| DocError::Invalid(crate::sheet::not_sheet_metal(name)));
+        }
+        let mut matches = sheets.iter().enumerate().filter(|(_, s)| self.on(s, line).is_ok());
+        let Some((index, _)) = matches.next() else {
+            return Err(DocError::Invalid(format!("`{curve}`: a bead's centreline must lie on a planar panel of a sheet")));
+        };
+        if matches.next().is_some() {
+            return Err(DocError::Invalid("a bead's centreline lies on more than one sheet: name the sheet with `body`".into()));
+        }
+        Ok(index)
+    }
+}
+
 impl Document {
+    /// The sheet to highlight for a bead's first centreline. A saved target must
+    /// still hold that line, even though its name alone selects it for the build.
+    pub fn bead_sheet_body<'a>(&self, st: &'a ModelState, sketch: u64, curve: &str, body: Option<&str>) -> Option<&'a str> {
+        let source = BeadSource { doc: self, st, ss: st.sketch(sketch)?, component: self.feature(sketch)?.component };
+        let line = source.line(curve).ok()?;
+        let sheet = st.surface_sheets.get(source.sheet(body, curve, line).ok()?)?;
+        if sheet.unfolded || (body.is_some() && source.on(sheet, line).is_err()) {
+            return None;
+        }
+        Some(&sheet.body)
+    }
+
     /// The rule of the sheet an edge flange on `edges` would stand on, found as its build finds
     /// the sheet: the named `body`, else the sheet with a free edge at the first pick, in
     /// `component`. `None` where the build finds no sheet either (it says why).
@@ -4735,47 +4789,19 @@ fn sheet_eval_ending(
                     shape.as_deref().unwrap_or_default()
                 )));
             }
-            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
+            let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
             if curves.is_empty() || curves.len() > crate::sheet_surface_bead::MAX_BEADS {
                 return Err(DocError::Invalid(format!("a bead feature needs 1…{} centrelines", crate::sheet_surface_bead::MAX_BEADS)));
             }
+            let source = BeadSource { doc, st, ss, component: doc.feature(sketch.0).map(|x| x.component).unwrap_or(f.component) };
             let mut lines = Vec::with_capacity(curves.len());
             for id in curves {
-                let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
-                match ss.sketch.segs(ci).as_slice() {
-                    [Seg2::Line { a, b }] => lines.push((id, ss.plane.to_world(*a), ss.plane.to_world(*b))),
-                    _ => return Err(DocError::Invalid(format!("not supported yet: a bead along `{id}`, which is not a straight line"))),
-                }
+                lines.push((id, source.line(id)?));
             }
-            // A bead is a form on a planar panel of a sheet: the named sheet's, else the one sheet
-            // with a planar panel the first centreline lies on. Which is never a matter of the
-            // sheets' order, so a centreline two sheets would take is refused.
-            let Some(&(first_curve, a0, b0)) = lines.first() else {
+            let Some(&(first_curve, first)) = lines.first() else {
                 return Err(DocError::Invalid("a bead feature needs a centreline".into()));
             };
-            // A line of the sketch on sheet `s`, read from the sketch's component into the sheet's
-            // (its body's), as a fold's line is.
-            let source = doc.feature(sketch.0).map(|x| x.component).unwrap_or(f.component);
-            let on = |s: &crate::SurfaceSheet, a: Vec3, b: Vec3| {
-                let comp = st.body(&s.body).map(|m| doc.model_body_component(m)).unwrap_or(source);
-                let m = relative_transform(doc, source, comp).unwrap_or(crate::IDENTITY);
-                let (origin, normal) = (crate::apply_point(&m, ss.plane.origin), crate::apply_vector(&m, ss.plane.normal()));
-                s.bead_line(origin, normal, crate::apply_point(&m, a), crate::apply_point(&m, b))
-            };
-            let i = match body {
-                Some(n) => {
-                    st.surface_sheets.iter().position(|s| &s.body == n).ok_or_else(|| DocError::Invalid(crate::sheet::not_sheet_metal(n.as_ref())))?
-                }
-                None => {
-                    let on: Vec<usize> =
-                        (0..st.surface_sheets.len()).filter(|&i| st.surface_sheets.get(i).is_some_and(|s| on(s, a0, b0).is_ok())).collect();
-                    match on.as_slice() {
-                        [i] => *i,
-                        [] => return Err(DocError::Invalid(format!("`{first_curve}`: a bead's centreline must lie on a planar panel of a sheet"))),
-                        _ => return Err(DocError::Invalid("a bead's centreline lies on more than one sheet: name the sheet with `body`".into())),
-                    }
-                }
-            };
+            let i = source.sheet(body.as_deref(), first_curve, first)?;
             let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding beads"))?;
             let rv = front.rule()?;
             let t = front.sheet.sheet.thickness;
@@ -4804,13 +4830,13 @@ fn sheet_eval_ending(
             }
             let sk = &mut front.sheet;
             let mut notes = Vec::new();
-            for (curve, pa, pb) in lines {
+            for (curve, line) in lines {
                 // Keep the source line with a refusal or warning, including in a multi-line preview.
                 let on_line = |err| match err {
                     DocError::Invalid(reason) => DocError::Invalid(format!("`{curve}`: {reason}")),
                     other => other,
                 };
-                let (panel, qa, qb, far) = on(sk, pa, pb).map_err(on_line)?;
+                let (panel, qa, qb, far) = source.on(sk, line).map_err(on_line)?;
                 let bead = crate::SurfaceBead {
                     feature: f.id,
                     curve: curve.clone(),

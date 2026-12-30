@@ -4456,13 +4456,23 @@ fn the_last_stretch_cannot_save_a_junction_relief() {
     assert!(edge.list.last().unwrap().relief.is_none());
 }
 
-fn bead_plate() -> (crate::scenario::Harness, u64) {
+fn bead_setup() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
+    h.app
+        .run("sheet.manage_rules", json!({"name":"Thin","thickness":"1 mm","bend_radius":"1 mm","k_factor":"0.44","gap":"0.5 mm","active":true}))
+        .unwrap();
+    h
+}
+
+fn bead_plate() -> (crate::scenario::Harness, u64) {
+    bead_plate_on(bead_setup(), 1)
+}
+
+fn bead_plate_on(mut h: crate::scenario::Harness, offset: i32) -> (crate::scenario::Harness, u64) {
     for (command, params) in [
-        ("sheet.manage_rules", json!({"name":"Thin","thickness":"1 mm","bend_radius":"1 mm","k_factor":"0.44","gap":"0.5 mm","active":true})),
-        ("solid.box", json!({"length":60,"width":40,"height":1,"body_name":"Plate"})),
+        ("solid.box", json!({"length":60,"width":40,"height":1,"body_name":"Plate","operation":"new"})),
         ("sheet.convert", json!({"mode":"thicken","body":"Plate","face":[30,20,1]})),
-        ("sketch.create", json!({"plane":"XY","offset":1,"name":"Ridges"})),
+        ("sketch.create", json!({"plane":"XY","offset":offset,"name":"Ridges"})),
         ("sketch.line", json!({"points":[[15,20],[45,20]],"ids":["ridge"],"infer":false})),
         ("sketch.finish", json!({})),
     ] {
@@ -4473,6 +4483,57 @@ fn bead_plate() -> (crate::scenario::Harness, u64) {
     let sketch = h.app.session.doc.find_feature("Ridges").unwrap().id;
     h.app.session.selection.clear();
     (h, sketch)
+}
+
+// The support comes first. Its top and the plate's underside share the sketch plane,
+// but their outward normals point in opposite directions.
+fn bead_on_underside(sheet_support: bool) -> (crate::scenario::Harness, Dialog) {
+    let mut h = bead_setup();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":1,"corner":[0,0,-1],"body_name":"Support"})).unwrap();
+    if sheet_support {
+        h.app.run("sheet.convert", json!({"mode":"thicken","body":"Support","face":[30,20,0]})).unwrap();
+    }
+    let (mut h, sketch) = bead_plate_on(h, 0);
+    h.app.session.selection = vec![Sel::SketchCurve { id: "ridge".into(), sketch: Some(sketch) }];
+    h.app.start("sheet.bead");
+    let d = h.app.dialog.take().unwrap();
+    (h, d)
+}
+
+#[test]
+fn bead_arrow_and_highlight_follow_the_sheet_even_against_a_solid() {
+    let (h, mut d) = bead_on_underside(false);
+    for flip in [false, true] {
+        let Kind::Sheet(Sm::Bead { form }) = &mut d.kind else { panic!("bead editor") };
+        form.flip = flip;
+        let shown = d.highlighted(&h.app.session);
+        let mut faces = shown.iter().filter(|p| matches!(p, Sel::Face { .. }));
+        assert!(matches!(faces.next(), Some(Sel::Face { body, .. }) if body == "Plate"));
+        assert!(faces.next().is_none());
+        let direction = if flip { Vec3::Z } else { -Vec3::Z };
+        assert_eq!(crate::canvas::anchor(&h.app, &d), Some((Vec3::new(30.0, 20.0, 0.0), Some(direction))));
+
+        let mut copy = h.app.session.scratch();
+        let commands = apply_commands(&h.app, &d).unwrap();
+        let made = copy.execute(&commands[0].0, &commands[0].1).unwrap();
+        assert!(made["changed_bodies"].as_array().is_some_and(|b| b.iter().any(|n| n == "Plate") && !b.iter().any(|n| n == "Support")), "{made}");
+        let flat = copy.execute("sheet.flat_pattern", &json!({"body":"Plate"})).unwrap();
+        assert_eq!(flat["beads"][0]["direction"], if flip { "up" } else { "down" });
+    }
+}
+
+#[test]
+fn bead_shows_no_face_or_arrow_until_the_target_sheet_is_unambiguous() {
+    let (h, mut d) = bead_on_underside(true);
+    assert!(!d.highlighted(&h.app.session).iter().any(|p| matches!(p, Sel::Face { .. })));
+    assert_eq!(crate::canvas::anchor(&h.app, &d), None);
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let err = h.app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap_err();
+    assert!(err.to_string().contains("more than one sheet"), "{err}");
+
+    d.extra.insert("body".into(), json!("Support"));
+    assert!(d.highlighted(&h.app.session).iter().any(|p| matches!(p, Sel::Face { body, .. } if body == "Support")));
+    assert_eq!(crate::canvas::anchor(&h.app, &d), Some((Vec3::new(30.0, 20.0, 0.0), Some(Vec3::Z))));
 }
 
 #[test]

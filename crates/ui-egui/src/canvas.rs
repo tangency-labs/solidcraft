@@ -66,6 +66,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
     if crate::dialogs::one_axis_angle_plane(&app.session, d).is_some() {
         return crate::dialogs::angle_axis(app, d).map(|(origin, _)| (origin, None));
     }
+    if let Kind::Sheet(crate::dialogs_sheet::Sm::Bead { form }) = &d.kind {
+        let Sel::Face { body, index, point } = crate::dialogs_sheet::bead::panel(&app.session, d)? else { return None };
+        let (_, outward) = crate::dialogs::planar_face(&app.session, &body, index)?;
+        return Some((point, Some(if form.flip { -outward } else { outward })));
+    }
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
@@ -155,15 +160,6 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
                 Kind::SketchModify(crate::sketch_modify_ui::Mod::Offset { flip, mode, .. }) => {
                     let n = if *flip && !crate::sketch_modify_ui::offset_symmetric(*mode) { -tangent.perp() } else { tangent.perp() };
                     Some(ss.plane.to_world(mid + n) - ss.plane.to_world(mid))
-                }
-                Kind::Sheet(crate::dialogs_sheet::Sm::Bead { form }) => {
-                    let panel = crate::dialogs_sheet::bead::panel(&app.session, d);
-                    let outward = match panel {
-                        Some(Sel::Face { body, index, .. }) => crate::dialogs::planar_face(&app.session, &body, index).map(|(_, n)| n),
-                        _ => None,
-                    }
-                    .unwrap_or_else(|| ss.plane.normal());
-                    Some(if form.flip { -outward } else { outward })
                 }
                 // A thin extrude's curves extrude along their sketch's normal.
                 Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => Some(ss.plane.normal()),

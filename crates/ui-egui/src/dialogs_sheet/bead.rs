@@ -142,17 +142,62 @@ pub(crate) fn lines(s: &Session, id: u64) -> Vec<Sel> {
         .collect()
 }
 
-/// Only for highlighting and the canvas arrow. The engine resolves the target independently.
+// Resolving a line develops each candidate sheet. Share the result between the
+// highlight and the arrow until either the design, placement or first pick changes.
+struct PanelPick {
+    doc: std::sync::Weak<solidcraft_engine::doc::Document>,
+    model: std::sync::Weak<ModelState>,
+    world: std::sync::Weak<ModelState>,
+    sketch: u64,
+    curve: String,
+    body: Option<String>,
+    face: Option<Sel>,
+}
+
+thread_local! {
+    static PANEL: std::cell::RefCell<Option<PanelPick>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn panel(s: &Session, d: &Dialog) -> Option<Sel> {
+    use std::sync::Arc;
     let picks = items(&d.inputs, 0);
     let Sel::SketchCurve { id, .. } = picks.first()? else { return None };
-    let st = crate::open_meshing::session_world(s);
-    let ss = st.sketch(crate::dialogs::picks_sketch_in(s, picks, None)?)?;
-    let sk = &ss.sketch;
-    let CurveKind::Line { a, b } = sk.curves.get(sk.curve_index(id)?)?.kind else { return None };
-    let at = ss.plane.to_world((sk.point(a)? + sk.point(b)?) * 0.5);
-    match d.extra.get("body").and_then(Value::as_str) {
-        Some(body) => crate::dialogs::face_sel_shown_on(s, body, at),
-        None => crate::dialogs::face_sel_shown(s, at),
-    }
+    let sketch = crate::dialogs::picks_sketch_in(s, picks, None)?;
+    let body = d.extra.get("body").and_then(Value::as_str);
+    let state = s.model.state();
+    let shown = crate::open_meshing::session_world(s);
+    let (doc, model, world) = (Arc::downgrade(&s.doc), Arc::downgrade(&state), Arc::downgrade(&shown));
+    PANEL.with(|slot| {
+        if let Some(last) = slot.borrow().as_ref()
+            && last.doc.ptr_eq(&doc)
+            && last.model.ptr_eq(&model)
+            && last.world.ptr_eq(&world)
+            && last.sketch == sketch
+            && last.curve == *id
+            && last.body.as_deref() == body
+        {
+            return last.face.clone();
+        }
+        let face = s.doc.bead_sheet_body(&state, sketch, id, body).and_then(|name| {
+            let source = state.body(name)?.definition_name();
+            let ss = shown.sketch(sketch)?;
+            let curve = ss.sketch.curve_index(id)?;
+            let (mid, _) = cad_geom::extrude::poly_mid(&ss.sketch.polyline(curve))?;
+            let point = ss.plane.to_world(mid);
+            // A point on a shared edge or in two coincident occurrences names no unique face.
+            let mut found = None;
+            for b in shown.bodies.iter().filter(|b| b.definition_name() == source) {
+                for (index, _) in b.body.faces_within(point, b.body.tolerance()).ok()? {
+                    if found.is_some() {
+                        return None;
+                    }
+                    crate::dialogs::planar_face(s, &b.name, index)?;
+                    found = Some(Sel::Face { body: b.name.clone(), index, point });
+                }
+            }
+            found
+        });
+        *slot.borrow_mut() = Some(PanelPick { doc, model, world, sketch, curve: id.clone(), body: body.map(str::to_owned), face: face.clone() });
+        face
+    })
 }
