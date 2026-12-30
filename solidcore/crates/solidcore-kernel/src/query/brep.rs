@@ -1361,7 +1361,7 @@ pub fn face_hits_lent(
             }
             PlaneCrossing::OnWhole(at) => {
                 let query = kept.query.get_or_insert_with(|| BrepQuery::of_brep(b));
-                let mut on = Vec::with_capacity(at.len());
+                let mut on = Vec::new();
                 let mut told = true;
                 for p in at {
                     match round_place(k, b, query, f, p, (tolerance, solve_reach))? {
