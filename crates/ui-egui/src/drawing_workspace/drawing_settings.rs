@@ -231,6 +231,7 @@ fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: 
     ui_kit::text(ui, tr!("ui.drawing_settings.layers"), ui_kit::Text::Note("drawing_settings_layers"));
     let mut change = line_group_row(ui, drawing);
     let group = Pens::from(drawing.line_group);
+    ui_kit::text(ui, tr!("ui.drawing_settings.layer_overrides"), ui_kit::Text::Note("drawing_settings_layer_overrides"));
     let t = solidcraft_theme::Tokens::get();
     // The swatch, the gap and the reset button, so the column is never narrower than they are.
     let colour = 2.0 * ui_kit::row_height() + t.space_6 + ui.spacing().item_spacing.x;
