@@ -13,6 +13,8 @@ use solidcraft_engine::{
     status_items::{StatusItem, StatusSetting},
 };
 
+pub(crate) mod pick;
+
 fn tr(msg: solidcraft_ui_text::Msg) -> String {
     solidcraft_ui_text::tr(msg).to_owned()
 }
@@ -84,6 +86,9 @@ pub(crate) fn primary(effect: &StatusItem) -> &'static str {
 }
 
 pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
+    if let Some(details) = pick::details(app, effect) {
+        return details;
+    }
     let mut details = Details::default();
     match effect.setting {
         StatusSetting::Draft { pull, angle_deg } => {
@@ -336,30 +341,31 @@ fn direction_params(effect: &StatusItem, direction: Vec3) -> Option<Value> {
 /// All of them are unit vectors.
 fn selected_direction(app: &SolveApp) -> Option<Vec3> {
     let [sel] = app.session.selection.as_slice() else { return None };
+    reference_direction(app, sel).map(|(_, direction)| direction)
+}
+
+fn reference_direction(app: &SolveApp, sel: &Sel) -> Option<(Vec3, Vec3)> {
     // A short arc can look straight to the chord check in picked_axis. Use its
     // exact axis first, oriented the same way as other round picks.
-    if let Sel::Edge { body, index, .. } = sel
+    if let Sel::Edge { body, index, point } = sel
         && let Some(part) = crate::open_meshing::session_world(&app.session).body(body)
         && !part.body.is_mesh()
         && let solidcraft_kernel::EdgeCurveKind::Circle { axis, .. } = part.body.edge_curve_kind(*index)
     {
-        return Some(solidcraft_engine::doc::construct::canonical_dir(*axis));
+        return Some((*point, solidcraft_engine::doc::construct::canonical_dir(*axis)));
     }
-    Some(match sel {
+    match sel {
         // A part's origin plane picked by its Browser row counts while the part's Origin folder is
         // off, as its origin axes do.
         Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature)
             .or_else(|| {
                 let origin = feature.is_none() && app.session.doc.find_feature(name).is_none();
                 origin.then(|| app.session.origin_plane(name)).flatten()
-            })?
-            .normal(),
-        Sel::Face { body, index, .. } => match crate::dialogs::planar_face(&app.session, body, *index) {
-            Some((_, normal)) => normal,
-            None => crate::dialogs::axis_of(app, sel)?.1,
-        },
-        _ => crate::dialogs::picked_axis(app, sel)?.1,
-    })
+            })
+            .map(|plane| (plane.origin, plane.normal())),
+        Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).or_else(|| crate::dialogs::axis_of(app, sel)),
+        _ => crate::dialogs::picked_axis(app, sel),
+    }
 }
 
 /// Rebuild a complete command from current Session values for every single-field edit.
@@ -517,6 +523,10 @@ fn axis_value(value: &DetailValue) -> Option<[f64; 3]> {
 
 pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, event: DetailEvent) {
     let Some(effect) = app.session.status_items().into_iter().find(|effect| crate::viewport_status::identity(effect) == owner) else { return };
+    if pick::dispatch(app, &effect, &event) {
+        ctx.request_repaint();
+        return;
+    }
     match event {
         DetailEvent::Change(id, DetailValue::Choice { selected, .. }) if id == "record" && effect.command == "inspect.continuity" => {
             app.viewport_status.selected_record = app.session.continuity_details().get(selected).map(record_id);
@@ -561,6 +571,19 @@ pub(crate) fn dispatch(app: &mut SolveApp, ctx: &egui::Context, owner: &str, eve
             let params = json!({"camera":{"target":camera.target,"yaw":camera.yaw,"pitch":camera.pitch,"distance":camera.distance,"fov":camera.fov,"roll":camera.roll}});
             if let Err(error) = app.run("view.apply", params) {
                 app.set_status(error, true);
+            }
+        }
+        DetailEvent::Action(id) if id == "overhang_report" && effect.command == "inspect.overhang" => {
+            // The standalone report has its own defaults. Supply the entire live setting,
+            // including the tolerance and the unrounded vector, as for an angle edit.
+            let Some(params) = direction_of(&effect).and_then(|v| direction_params(&effect, v)) else { return };
+            match app.run("inspect.overhang.report", params) {
+                Ok(report) => {
+                    let text = report.to_string();
+                    ctx.copy_text(text.clone());
+                    app.clipboard_text = Some(text);
+                }
+                Err(error) => app.set_status(error, true),
             }
         }
         DetailEvent::Action(id) if id == "copy" && effect.command == "inspect.continuity" => {

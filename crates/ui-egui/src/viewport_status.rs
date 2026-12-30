@@ -1,5 +1,6 @@
 //! Thin presentation adapter: persistent effects and activation order belong to the session.
 use crate::ui_intent::{Arg, MessageId, Node, Text};
+use crate::viewport_details::pick;
 use crate::{
     SolveApp,
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
@@ -219,6 +220,10 @@ pub(crate) fn escape(app: &mut SolveApp, repeat: bool) -> bool {
     if repeat {
         return owns_escape(app);
     }
+    if app.viewport.inspect_pick.take().is_some() {
+        app.viewport_status.picking = false;
+        return true;
+    }
     if let Some(open) = app.viewport_status.open_key.clone()
         && app.session.status_items().iter().any(|effect| presentation(app, effect).is_some_and(|item| item.has_key && item.id == open))
     {
@@ -287,6 +292,10 @@ pub(crate) fn reconcile(app: &mut SolveApp, ctx: &egui::Context) {
         || app.ui.palette_open
         || ctx.memory(|memory| memory.top_modal_layer().is_some());
     app.viewport_status.suspend_summary(ctx, higher_owner);
+    if higher_owner || !enabled(app) {
+        app.viewport.inspect_pick = None;
+    }
+    pick::reconcile(app);
 }
 
 type StatusControls = ui_kit::present::viewport_overlay::StatusControls;
@@ -358,6 +367,10 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
         }
     }
     let modern = app.preferences.viewport_status_details;
+    let pick_owner = effects
+        .iter()
+        .find(|effect| pick::available(app, effect) && app.viewport.inspect_pick.is_none())
+        .map(|effect| (identity(effect), matches!(effect.setting, StatusSetting::Overhang { .. })));
     let descriptions: Vec<_> = effects
         .iter()
         .filter_map(|effect| {
@@ -393,7 +406,25 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
             // (in a very low window some of the card shows, over the navigation bar if it must)
             let max_height = if listed { free.height() * 0.6 } else { below.max(free.height() * 0.3) };
             ui.push_id(session_uid, |ui| {
-                edits.extend(ui_kit::details(ui, id, description, max_height, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)));
+                let top = ui.cursor().top();
+                if let Some((_, report)) = pick_owner.as_ref().filter(|(owner, _)| owner == id) {
+                    ui.set_width(solidcraft_theme::Tokens::get().form_card_width.min(ui.available_width()));
+                    ui.horizontal_wrapped(|ui| {
+                        let mut action = |name: &str, text: &str| {
+                            let button = ui_kit::button(ui, text, ui_kit::Button::Normal);
+                            crate::scenario::publish_target(&format!("details:action:{name}"), button.rect);
+                            if button.clicked() {
+                                edits.push((id.to_owned(), ui_kit::DetailEvent::Action(name.into())));
+                            }
+                        };
+                        action("direction_pick", tr!("inspect_pick.start"));
+                        if *report {
+                            action("overhang_report", tr!("inspect_pick.report"));
+                        }
+                    });
+                }
+                let remaining = (max_height - (ui.cursor().top() - top)).max(0.0);
+                edits.extend(ui_kit::details(ui, id, description, remaining, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)));
             });
         }
     };
@@ -410,6 +441,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
     for (owner, event) in edits {
         crate::viewport_details::dispatch(app, ctx, &owner, event);
     }
+    pick::reconcile(app);
 }
 
 /// Resolve requests against current represented effects, never a menu-open snapshot.

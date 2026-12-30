@@ -51,6 +51,8 @@ pub struct StatusPresentation {
     pub focus_field: Option<String>,
     pub selected_record: Option<String>,
     pub live_details: bool,
+    /// The open card is waiting for input elsewhere in the workspace.
+    pub picking: bool,
     return_focus: Option<Id>,
     return_pending: bool,
     pub card_owner: Option<String>,
@@ -550,7 +552,8 @@ pub fn show_card(
             },
         );
     solidcraft_ui_registry::publish_target("viewport_status:card", result.response.rect);
-    if state.opened_frame != Some(ctx.cumulative_frame_nr())
+    if !state.picking
+        && state.opened_frame != Some(ctx.cumulative_frame_nr())
         && !popup_was_open
         && !(egui::Popup::is_any_open(ctx) || super::Menu::any_open(ctx))
         && ctx.input(|input| {

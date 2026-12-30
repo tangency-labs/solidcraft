@@ -212,6 +212,7 @@ impl ViewScenes {
 
 #[derive(Default)]
 pub struct ViewportState {
+    pub(crate) inspect_pick: Option<crate::viewport_details::pick::Pick>,
     pub(crate) ink_move: Option<crate::brush_3d::Move>,
     pub(crate) ink_pick: std::sync::Mutex<crate::brush_3d::InkPickCache>,
     pub(crate) ink_selected_paths: crate::brush_3d::InkPickPaths,
@@ -15336,7 +15337,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && !last_release_moved_value
         {
-            if crate::sketch_move_ui::anchor_click(app, &proj, p) {
+            if app.viewport.inspect_pick.is_some()
+                && crate::viewport_details::pick::viewport_click(app, cand.as_ref().map(|(hit, _)| hit), proj.ray(p))
+            {
+                // A reference for the card, not a change to the design selection.
+                ui.ctx().request_repaint();
+            } else if crate::sketch_move_ui::anchor_click(app, &proj, p) {
                 // Setting the anchor must never replace the entity selection.
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
@@ -16520,6 +16526,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::select_other::show(app, ui.ctx());
         app.record_viewport_module(ui.ctx(), "viewport_overlay");
         crate::viewport_status::show(app, ui.ctx(), notice);
+        if let Some((point, direction)) = crate::viewport_details::pick::preview(app) {
+            crate::canvas::inspect_arrow(&painter, &proj, point, direction);
+        }
         crate::viewport_status_fixture::show(app, ui.ctx(), notice);
     }
     // The operations under way first, then the selection's measurement in the corner (clear of

@@ -5387,15 +5387,37 @@ fn draw_normal_arrows(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
     // the blue arrows that drag a value.
     let t = Tokens::get();
     let ink = if d.command().is_some_and(crate::dialogs::reversible) { t.construction_geom } else { t.manipulator };
-    let step = app.cam.half_height() * 0.01;
     for (at, n) in arrows {
-        let (Some(a), Some(b)) = (proj.to_screen(at), proj.to_screen(at + n * step)) else { continue };
-        // The arrow is 48 points long on screen, whatever the zoom.
-        let pixels = (b - a).length();
-        if pixels < 1e-3 {
-            continue;
+        if let Some((a, b)) = projected_arrow(proj, at, n, app.cam.half_height()) {
+            arrow(painter, a, b, ink);
         }
-        arrow(painter, a, a + (b - a) * (48.0 / pixels), ink);
+    }
+}
+
+/// The same 48 point arrow at every zoom, for both normal and direction previews.
+fn projected_arrow(proj: &Proj, at: Vec3, n: Vec3, half_height: f64) -> Option<(Pos2, Pos2)> {
+    let step = half_height * 0.01;
+    let (a, b) = (proj.to_screen(at)?, proj.to_screen(at + n * step)?);
+    let pixels = (b - a).length();
+    (pixels >= 1e-3).then(|| (a, a + (b - a) * (48.0 / pixels)))
+}
+
+pub(crate) fn inspect_arrow(painter: &egui::Painter, proj: &Proj, at: Vec3, n: Vec3) {
+    let t = Tokens::get();
+    if let Some((a, b)) = projected_arrow(proj, at, n, proj.cam.half_height()) {
+        arrow(painter, a, b, t.manipulator);
+    } else if let Some(a) = proj.to_screen(at) {
+        // End on, the arrowhead is a dot coming towards the eye, the tail a cross going away.
+        let stroke = Stroke::new(t.space_2, t.manipulator);
+        painter.circle_stroke(a, t.space_8, stroke);
+        if solidcraft_kernel::affine::distance_along(at.into(), n.into(), proj.cam.eye().into()) > 0.0 {
+            painter.circle_filled(a, t.space_2, t.manipulator);
+        } else {
+            for y in [-t.space_4, t.space_4] {
+                let v = vec2(t.space_4, y);
+                painter.line_segment([a - v, a + v], stroke);
+            }
+        }
     }
 }
 

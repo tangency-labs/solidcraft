@@ -2966,6 +2966,10 @@ impl SolveApp {
                 sheet_views::command_closed(self, v);
             }
             sheet_views::command_opened(self, id, v);
+            // Two commands can switch analyses and back between paints.
+            if self.viewport.inspect_pick.is_some() {
+                viewport_details::pick::reconcile(self);
+            }
             brush_3d::forget_picks(self);
             // What an edit says of the feature it changed: a Delete Face's own message, or the
             // reply's note.
