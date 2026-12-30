@@ -28410,9 +28410,10 @@ fn feature_tools_with_constructor(
             let (operation, _) = feature_op(f);
             // A side along one ellipse or spline is one face, whatever pieces the profile holds it
             // in, as Extrude makes it one wall (#11687): a fit spline through 96 points turned into
-            // 95 faces, each ring between two of them an edge (#27291). A Revolve saved before
-            // `join_profile_curves` keeps a face per span, and one saved before
-            // `join_profile_arcs` a face per piece of its arcs too.
+            // 95 faces, each ring between two of them an edge (#27291). So is a straight side the
+            // profile holds in pieces where other profiles' lines meet it (#44585). A Revolve saved
+            // before `join_profile_curves` keeps a face per span and per piece of a straight side,
+            // and one saved before `join_profile_arcs` a face per piece of its arcs too.
             let curves = crate::config::ExactSketchCurves::new(&ss);
             let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
                 curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))

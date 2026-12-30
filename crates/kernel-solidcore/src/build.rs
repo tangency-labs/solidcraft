@@ -286,7 +286,9 @@ pub fn revolve_whole_sides(
 /// [`revolve_joining_arcs`] and [`revolve_whole_sides`] at once: contiguous pieces of one circle joined, and each
 /// run of free-form segments that `one_curve` says are pieces of one curve (a spline's spans) turned as that curve
 /// into one face. For the Revolve feature, whose faces must not multiply with the spans of its splines (#27291), as
-/// the Extrude feature's walls do not (#11687).
+/// the Extrude feature's walls do not (#11687). Each run of lines that carry on one another in a straight line (a
+/// side split where another profile's lines meet it) turns into one face too, as [`extrude_whole_sides`] sweeps
+/// such a run into one side face (#1788).
 pub fn revolve_joining_arcs_and_curves(
     plane: &Plane,
     regions: &[Region2],
@@ -342,9 +344,9 @@ pub(crate) struct RevolutionPlan {
     pub angle: f64,
 }
 
-/// [`revolve`], [`revolve_whole`] and [`revolve_whole_sides`]'s revolution of `regions`, checked
-/// and planned region by region (for [`revolve_joining_arcs`], the pieces before the arcs join):
-/// what another kernel builds the same solids from, and what names them after.
+/// The revolution of `regions` with sides as `sides` says, checked and planned region by region
+/// as [`revolve`] and the other revolutions plan it (for one that joins arcs, the pieces before
+/// the arcs join): what another kernel builds the same solids from, and what names them after.
 #[cfg(feature = "backend-occt")]
 pub(crate) fn revolution_plans_of(
     plane: &Plane,
@@ -352,11 +354,13 @@ pub(crate) fn revolution_plans_of(
     axis_origin: Vec2,
     axis_dir: Vec2,
     angle: f64,
-    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+    sides: solidcraft_kernel_api::RevolveSides<'_>,
 ) -> Result<Vec<RevolutionPlan>> {
-    let profile = match one_curve {
-        Some(f) => RevolveProfile::JoinFreeForm(f),
-        None => RevolveProfile::AsDrawn,
+    use solidcraft_kernel_api::RevolveSides;
+    let profile = match sides {
+        RevolveSides::AsDrawn | RevolveSides::JoinArcs => RevolveProfile::AsDrawn,
+        RevolveSides::JoinFreeForm(f) => RevolveProfile::JoinFreeForm(f),
+        RevolveSides::JoinArcsAndFreeForm(f) => RevolveProfile::JoinArcsAndFreeForm(f),
     };
     revolved(plane, regions, axis_origin, axis_dir, angle, profile, Ok)
 }
@@ -424,9 +428,14 @@ fn revolved<T>(
             let (a, b, c) = (s.start(), s.end(), t.end());
             on_axis(a) && on_axis(b) && on_axis(c) && (b - a).dot(c - b) > 0.0
         };
+        // The Revolve feature's sides are whole, as the Extrude feature's are (#1788): lines that
+        // carry on one another in a straight line turn into one face. A side another profile's
+        // lines meet is held in pieces split where they meet it, and those pieces are such a run.
+        let whole_lines = matches!(profile, RevolveProfile::JoinArcsAndFreeForm(_));
+        let run = |s: &Seg2, t: &Seg2| axis_run(s, t) || (whole_lines && continues_straight(s, t));
         // Partial turns go toward the side the sketch normal points to (as features extrude
         // toward it).
-        let given = numbered_region(r)?.map_loops(|l| snap_loop(l).merged_lines(axis_run));
+        let given = numbered_region(r)?.map_loops(|l| snap_loop(l).merged_lines(run));
         // The profile must lie on one side of the axis, once its corners are on it.
         let (mut neg, mut pos) = (false, false);
         let mut far = (0.0, r.centroid());

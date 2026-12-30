@@ -284,7 +284,9 @@ pub enum RevolveSides<'a> {
     JoinFreeForm(OneCurve<'a>),
     /// [`RevolveSides::JoinArcs`] and [`RevolveSides::JoinFreeForm`] together: contiguous pieces
     /// of one circle joined, and each run of free-form segments the predicate calls one curve
-    /// turned as that curve into one face.
+    /// turned as that curve into one face. Each run of lines that continue one another in a
+    /// straight line turns into one face too, as [`ExtrudeSides::Whole`] sweeps it; the face's
+    /// history lists every piece under it.
     JoinArcsAndFreeForm(OneCurve<'a>),
 }
 

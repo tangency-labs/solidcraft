@@ -1,0 +1,1 @@
+make: a Revolve turns a straight side that other profiles' lines split into pieces into one face, not a face per piece (#44585)

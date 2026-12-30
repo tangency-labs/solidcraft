@@ -3525,6 +3525,7 @@ mod primitive_points;
 mod reduced_rim_round_saved;
 mod renamed_join_pieces;
 mod repair_flat_face_with_a_hole_saved;
+mod revolve_split_side_saved;
 mod rib_roots_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;

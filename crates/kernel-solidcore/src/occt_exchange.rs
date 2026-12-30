@@ -295,17 +295,13 @@ pub fn revolve(
     whole: bool,
     sides: solidcraft_kernel_api::RevolveSides<'_>,
 ) -> Option<Result<Vec<Body>>> {
-    use solidcraft_kernel_api::{Modelling, RevolveSides};
+    use solidcraft_kernel_api::Modelling;
     run_each(
         &crate::backend::Occt,
         OpKind::Revolve,
         |k| k.revolve(plane, regions, axis, angle, whole, sides),
         |bodies| {
-            let one_curve = match sides {
-                RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => Some(f),
-                _ => None,
-            };
-            let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, one_curve)?;
+            let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, sides)?;
             if plans.len() != bodies.len() {
                 return Err(KernelError::Failed("not one solid per region".into()));
             }

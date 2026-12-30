@@ -214,7 +214,9 @@ pub fn revolve_whole_sides(
 
 /// [`revolve_joining_arcs`] and [`revolve_whole_sides`] at once: contiguous pieces of one circle
 /// joined, and each run of free-form segments that `one_curve` says are pieces of one curve turned
-/// as that curve into one face ([`RevolveSides::JoinArcsAndFreeForm`]). For the Revolve feature.
+/// as that curve into one face ([`RevolveSides::JoinArcsAndFreeForm`]). Each run of profile lines
+/// that continue one another in a straight line turns into one face too, as
+/// [`extrude_whole_sides`] sweeps it into one side face. For the Revolve feature.
 ///
 /// # Errors
 /// As [`revolve`].
