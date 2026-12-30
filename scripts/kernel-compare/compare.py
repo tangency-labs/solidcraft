@@ -116,7 +116,8 @@ CHANGED = "changed behaviour"
 NOT_CHOSEN = "differs from the rule we chose"
 SHARP = "sharp edge along a round"
 # The smoothness reading gives no angle where a round runs out to a point, at the very end of its seam. These parts' seams were
-# measured along their whole length on the exported STEP files of the new build, with another reader (12/2026).
+# measured along their whole length on the exported STEP files of the new build, with another reader. That holds for this one commit of scx only.
+MEASURED_ON = "94b35ca2b2508e345b1fd06f28029cd9dedbb413"
 SMOOTH_INSIDE = {
     "1207-fillet-bar-top-edge-and-boss-arc-together", "1207-fillet-bar-top-edge-and-boss-arc-together-curvature-corners", "1207-fillet-bar-top-edge-and-boss-arc-together-reduce-fit",
     "1207-fillet-bar-top-edge-and-boss-arc-together-taper-fit", "cov-fillet-turn-swept-boss-base-r1", "cov-junction-tee-equal-round", "cov-junction-y-junction-120-round",
@@ -124,11 +125,14 @@ SMOOTH_INSIDE = {
     "report-peg-front-and-concave-rounds-together-r2", "report-peg-front-round-r1-5-then-concave-round-r3", "report-peg-front-round-then-concave-round-r2",
     "report-peg-step-front-and-concave-rounds-together-r2",
 }
-# Parts whose reading names a real sharp edge that is no fault.
-SHARP_ELSEWHERE = {
-    "4174-fillet-cylinder-base-arc-ending-at-block-edge": "the sharp edges it reads are the block's own and those of its front face, where the round ends: the other build has the same ones, and the same volume, area and centre",
-    "1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain": "the round of the picked edge alone stops with a flat end, whose edge is sharp; the command warns that the edge it runs on into stays sharp. The case allows a refusal, which the other build gives",
+# What is known about the sharp edge that a part's reading names. Whether it counts is decided in new_sharp_edge.
+SHARP_NOTE = {
+    "556-fillet-edge-ending-on-curved-boss": "scx ends the round flat before the curved wall, by its own rule",
+    "4174-fillet-cylinder-base-arc-ending-at-block-edge": "the sharp edges it reads are the block's own and those of its front face, where the round ends",
+    "1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain": "the round of the picked edge alone stops with a flat end, whose edge is sharp; the command warns that the edge it runs on into stays sharp",
 }
+# Parts whose sharp edges belong to the shape. They are excused only while the volume, area and centre are the old build's.
+SHARP_IN_BOTH = {"4174-fillet-cylinder-base-arc-ending-at-block-edge"}
 OTHER, UNDECIDED, BUILT, DIFFERS = "another check fails", "not decided", "built, not refused", "measures differ"
 REWORDED, FELL_BACK, LOST, CRASHES = "refused for another reason", "fell back", "refused, another check failed before", "crashes, not right before"
 COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve hole fillet chamfer shell draft split_body press_pull combine "
@@ -273,7 +277,7 @@ def graded(r, name):
     m = r.get("measured") or {}
     said = r.get("refused_with") or (r.get("error") or "" if v == REFUSED else "")
     step = re.match(r"step (\d+) ", said)
-    return {"verdict": v, "why": why, "sharp": sharp_edge({"raw": r}) is not None and name not in SHARP_ELSEWHERE, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "reduces": name in REDUCES, "not_chosen": name in CHOSEN and (along or v == BUILT),
+    return {"verdict": v, "why": why, "sharp": sharp_edge({"raw": r}) is not None, "sharp_in_both": name in SHARP_IN_BOTH, "seconds": r.get("seconds"), **{k: m.get(k) for k in ("volume_mm3", "area_mm2", "body_count")}, "centre": centre, "other_rule": along, "reduces": name in REDUCES, "not_chosen": name in CHOSEN and (along or v == BUILT),
             "refuses": bool(r.get("refused_with")), "step": int(step[1]) if step else None, "unsupported": "not supported yet" in said or "unported" in said,
             "mesh": r.get("mesh"), "kernel": r.get("kernel"), "fallbacks": r.get("fallbacks") or {}, "raw": r}
 
@@ -288,6 +292,13 @@ def sharp_edge(side):
     return None
 
 
+def new_sharp_edge(old, new):
+    """Whether the new build leaves a sharp edge along a round where the old build made a shape without one."""
+    if not new.get("sharp") or old.get("sharp") or old.get("refuses") or old["verdict"] not in SHAPED:
+        return False
+    return not new.get("sharp_in_both") or bool(moved(old, new))
+
+
 def smoothness(row):
     """What is known about a part whose smoothness check fails, in words, or an empty text."""
     name = row["case"].rsplit("/", 1)[-1]
@@ -295,8 +306,13 @@ def smoothness(row):
         return ""
     angle = sharp_edge(row["new"])
     if angle is not None:
-        return SHARP_ELSEWHERE.get(name) or f"an edge of the round is {angle:.3g} degrees sharp"
-    return "smooth along the seam, not readable at its end" if name in SMOOTH_INSIDE else "smoothness not readable at the seam's end, and not measured along it"
+        what = f"an edge is {angle:.3g} degrees sharp" + (f": {SHARP_NOTE[name]}" if name in SHARP_NOTE else "")
+        if row["finding"] == SHARP:
+            return what
+        if row["old"].get("refuses"):
+            return f"{what}. The case allows a refusal, which the other build gives"
+        return f"{what}. Volume, area and centre are the other build's" if name in SHARP_IN_BOTH else what
+    return f"smooth along the seam, not readable at its end (measured on scx {MEASURED_ON[:10]})" if name in SMOOTH_INSIDE else "smoothness not readable at the seam's end, and not measured along it"
 
 
 def short(v):
@@ -505,7 +521,7 @@ def finding_by_shape(old, new):
         same = old.get("refuses") and old.get("step") is not None and old.get("step") == new.get("step")
         return "as good" if same and (old.get("unsupported") or not new.get("unsupported")) else REWORDED
     if now in (OTHER, UNDECIDED, BUILT):
-        if now == OTHER and new.get("sharp") and not old.get("sharp"):
+        if now == OTHER and new_sharp_edge(old, new):
             return SHARP
         if was != now:
             return now
@@ -628,7 +644,7 @@ def report(rows, names):
             groups[r["group"]][r["finding"]] += 1
             groups[r["group"]]["slow"] += is_slower(r)
         out += ["", "## By kind of part", "", "| Kind | Parts | Wrong or different | Refused | Slower |", "|---|---|---|---|---|"]
-        out += [f"| {g} | {size[g]} | {c['wrong shape'] + c[OPENS_DIFFERENTLY]} | {c['refused'] + c[LOST] + c[CRASHES]} | {c['slow']} |" for g, c in sorted(groups.items(), key=lambda x: (-sum(x[1].values()), x[0]))]
+        out += [f"| {g} | {size[g]} | {c['wrong shape'] + c[SHARP] + c[OPENS_DIFFERENTLY]} | {c['refused'] + c[LOST] + c[CRASHES]} | {c['slow']} |" for g, c in sorted(groups.items(), key=lambda x: (-sum(x[1].values()), x[0]))]
     if beside:
         out += ["", "## Slower, and listed under another finding too", ""]
         out += [f"- `{r['case']}` ({r['finding']}): {r['old']['seconds']:.2f} s, now {r['new']['seconds']:.2f} s" for r in beside]

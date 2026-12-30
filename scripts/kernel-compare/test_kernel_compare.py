@@ -282,12 +282,21 @@ class Grading(unittest.TestCase):
         self.assertIn(compare.SHARP, compare.WORSE)
         self.assertEqual(compare.finding(answer(90.0), answer(90.0)), "as good")
         self.assertEqual(compare.finding(fine, answer(None)), compare.OTHER)
-        for name in compare.SHARP_ELSEWHERE:
-            self.assertEqual(compare.finding(fine, answer(90.0, name)), compare.OTHER)
-        row = {"case": "g/part", "new": answer(None)}
+        # Not worse than a refusal that the case allows, and the old build gives.
+        refused = {**fine, "refuses": True, "volume_mm3": None}
+        self.assertEqual(compare.finding(refused, answer(90.0)), compare.OTHER)
+        # Excused by name only while the measures are the old build's.
+        block = "4174-fillet-cylinder-base-arc-ending-at-block-edge"
+        self.assertEqual(compare.finding(fine, answer(90.0, block)), compare.OTHER)
+        self.assertEqual(compare.finding({**fine, "volume_mm3": 1.1}, answer(90.0, block)), compare.SHARP)
+        row = {"case": "fillets/556-fillet-edge-ending-on-curved-boss", "group": "fillets", "common": True, "mesh_opened": False, "old": fine, "new": answer(90.0), "finding": compare.SHARP, "worked_out_mm3": 1.0, "path": "c"}
+        text = compare.report([row], ("a", "b"))[0]
+        self.assertIn("90 degrees sharp: scx ends the round flat before the curved wall, by its own rule", text)
+        self.assertIn("| fillets | 1 | 1 | 0 | 0 |", text)
+        row = {"case": "g/part", "old": fine, "new": answer(None), "finding": compare.OTHER}
         self.assertIn("not measured along it", compare.smoothness(row))
-        self.assertEqual(compare.smoothness({**row, "case": "fillets/cov-junction-tee-equal-round"}), "smooth along the seam, not readable at its end")
-        self.assertEqual(compare.smoothness({"case": "g/part", "new": fine}), "")
+        self.assertEqual(compare.smoothness({**row, "case": "fillets/cov-junction-tee-equal-round"}), f"smooth along the seam, not readable at its end (measured on scx {compare.MEASURED_ON[:10]})")
+        self.assertEqual(compare.smoothness({**row, "new": fine}), "")
 
     def test_parts_without_a_proved_mesh_are_named_at_the_top(self):
         side = {"verdict": compare.RIGHT, "seconds": 0.1, "volume_mm3": 1.0, "why": ""}
