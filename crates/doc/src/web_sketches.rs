@@ -3,10 +3,11 @@
 
 use std::collections::BTreeSet;
 
+use cad_geom::det::DetMath;
 use cad_geom::facing::opposed;
-use cad_geom::plane_geom::{PlanesLie, planes_lie};
+use cad_geom::plane_geom::{PlaneGeom, PlanesLie, planes_lie};
+use cad_values::Plane;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::Plane;
 
 use crate::{DocError, Document, Feature, FeatureKind, ModelState, Result, SketchId, SolvedSketch};
 
@@ -124,7 +125,7 @@ fn on_one_plane(a: &Plane, b: &Plane) -> std::result::Result<bool, String> {
 
 /// `x` to four significant digits, so a small gap doesn't read as none.
 fn rounded(x: f64) -> String {
-    let digits = 3 - x.abs().log10().floor().clamp(-9.0, 3.0) as i32;
+    let digits = 3 - x.abs().det_log10().floor().clamp(-9.0, 3.0) as i32;
     let text = format!("{x:.*}", digits.max(0) as usize);
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text }
 }

@@ -5,6 +5,7 @@ use cad_values::curve_query::PlaneSection;
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
+use crate::det::DetMath;
 use crate::rigid::{Rigid2, Rigid3};
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
@@ -1761,5 +1762,49 @@ mod swept_through_tests {
         ));
         assert!(swept_through(&plane, &[], &to, tol) && swept_through(&plane, &from, &[], tol));
         assert!(swept_through(&plane, &from, &[v(f64::NAN, 0.0, 0.0)], tol));
+    }
+
+    /// A plane is one with itself moved within it, turned in it or flipped over, and not with one
+    /// 1/1000 off it or turned 1/1000 rad about a line in it.
+    #[test]
+    fn planes_lie_together_whichever_way_they_face() {
+        let plane = Plane::new(
+            Vec3::new(3.0, -2.0, 5.0),
+            Vec3::new(1.0, 2.0, 2.0),
+            Vec3::new(2.0, 1.0, -2.0),
+        )
+        .unwrap();
+        let moved = Plane {
+            origin: plane.to_world(Vec2::new(40.0, -7.0)),
+            ..plane
+        };
+        for same in [
+            plane,
+            moved,
+            moved.turned(0.7),
+            moved.flipped(true),
+            moved.flipped(false).turned(2.0),
+        ] {
+            assert_eq!(planes_lie(&plane, &same), PlanesLie::Together);
+        }
+        for d in [1e-3, -5.0] {
+            let PlanesLie::Apart(gap) = planes_lie(&plane, &moved.flipped(true).offset(d)) else {
+                panic!("{d}")
+            };
+            assert!((gap - f64::abs(d)).abs() < 1e-9, "{gap}");
+        }
+        let (n, t) = (plane.normal(), 1e-3_f64);
+        let tilted = Plane::new(
+            plane.origin,
+            plane.x,
+            plane.y * t.det_cos() + n * t.det_sin(),
+        )
+        .unwrap();
+        for tilted in [tilted, tilted.flipped(false)] {
+            let PlanesLie::Tilted(angle) = planes_lie(&plane, &tilted) else {
+                panic!()
+            };
+            assert!((angle - t).abs() < 1e-12, "{angle}");
+        }
     }
 }

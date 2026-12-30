@@ -2142,6 +2142,229 @@ fn rib_and_web_make_separate_fitted_walls() {
     }
 }
 
+/// A plate 100 x 60 x 5 with dividers in two sketches 10 mm above it, each a line `l1` (#36495):
+/// `Long` runs along y = 30 from x 10 to 90, `Cross` along x = 50 from y 10 to 50. `Cross` is on the
+/// plane given, whose x axis runs along the world's y from (50, 30).
+fn dividers(cross: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":100,"width":60,"height":5,"corner":[0,0,0],"body_name":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"Long"}));
+    run(&mut s, "sketch.line", json!({"points":[[10,30],[90,30]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":cross,"name":"Cross"}));
+    run(&mut s, "sketch.line", json!({"points":[[-20,0],[20,0]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// `Cross` facing as `Long` does, its axes a quarter turn round.
+fn turned_plane() -> Value {
+    json!({"origin":[50,30,15],"x_dir":[0,1,0],"y_dir":[-1,0,0]})
+}
+
+/// `Cross` facing against `Long`.
+fn facing_plane() -> Value {
+    json!({"origin":[50,30,15],"x_dir":[0,1,0],"y_dir":[1,0,0]})
+}
+
+/// One Web of both sketches: walls 2 thick, a body of their own.
+fn dividing_web() -> Value {
+    json!({"sketch":"Long","curves":["l1",{"sketch":"Cross","curve":"l1"}],"direction":"normal","thickness":2,
+        "operation":"new","name":"Dividers","body_name":"Walls"})
+}
+
+fn web_error(s: &Session) -> String {
+    let id = s.doc.find_feature("Dividers").unwrap().id;
+    s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default()
+}
+
+/// The walls are 10 high. From above they cover 80 x 2 and 40 x 2, less the 2 x 2 they share: 236 mm².
+/// With `Cross` ending 10 short it is 216 mm², and 351 mm² for walls 3 thick.
+#[test]
+fn a_web_takes_a_curve_of_the_same_id_from_each_of_two_sketches() {
+    for plane in [turned_plane(), facing_plane()] {
+        let mut s = dividers(plane);
+        run(&mut s, "solid.web", dividing_web());
+        assert!(rel(body_volume(&s, "Walls"), 2360.) < 1e-8, "{}", body_volume(&s, "Walls"));
+        let names = |s: &Session| {
+            let names = solidcraft_doc::naming::face_names(s.model.state().body("Walls").unwrap());
+            let mut named: Vec<String> = names.iter().filter(|n| n.contains("wall:")).cloned().collect();
+            named.sort();
+            named
+        };
+        let first = names(&s);
+        for role in ["wall:l1:left", "wall:l1:right", "wall:s1.l1:left", "wall:s1.l1:right"] {
+            assert!(first.iter().any(|n| n.contains(role)), "{role}: {first:?}");
+        }
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(body_volume(&s, "Walls"), 2360.) < 1e-8);
+        assert_eq!(names(&s), first);
+
+        run(&mut s, "sketch.edit", json!({"sketch":"Cross"}));
+        run(&mut s, "sketch.move_point", json!({"point":"l1.end","to":[10,0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(rel(body_volume(&s, "Walls"), 2160.) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(rel(body_volume(&s, "Walls"), 2360.) < 1e-8);
+
+        let mut thicker = dividing_web();
+        thicker["thickness"] = json!(3);
+        run(&mut s, "timeline.redefine", json!({"feature":"Dividers","command":"solid.web","params":thicker}));
+        assert!(rel(body_volume(&s, "Walls"), 3510.) < 1e-8);
+        // The plate takes both walls in one join, and a mirrored copy brings both again.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        let mut s = dividers(facing_plane());
+        let mut joined = dividing_web();
+        joined["operation"] = json!("join");
+        joined.as_object_mut().unwrap().remove("body_name");
+        run(&mut s, "solid.box", json!({"length":100,"width":60,"height":5,"corner":[0,60,0],"operation":"join","targets":["Plate"]}));
+        run(&mut s, "solid.web", joined);
+        assert!(rel(body_volume(&s, "Plate"), 60_000. + 2360.) < 1e-8);
+        run(&mut s, "solid.mirror", json!({"features":["Dividers"],"plane":{"origin":[0,60,0],"normal":[0,1,0]}}));
+        assert!(rel(body_volume(&s, "Plate"), 60_000. + 2. * 2360.) < 1e-8);
+    }
+}
+
+/// With a depth and no part on either side, the Web's own sketch decides: its walls stand on the side
+/// it faces, those of the sketch facing against it too. In the plane they grow to a line's left as
+/// seen from that side: `Long`'s towards +y, `Cross`'s towards -x, 80 x 10 and 40 x 10 less the
+/// 10 x 10 they share.
+#[test]
+fn the_first_sketch_of_a_web_decides_the_side_of_every_wall() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let mut web = dividing_web();
+    web["depth"] = json!(10);
+    let classify = |s: &Session, points: &[[f64; 3]]| {
+        let points: Vec<Vec3> = points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+        s.model.state().body("Walls").unwrap().body.classify_points(&points).unwrap()
+    };
+    for plane in [turned_plane(), facing_plane()] {
+        let mut s = dividers(plane);
+        let plate = s.doc.features[0].id;
+        run(&mut s, "timeline.delete", json!({"feature":plate}));
+        run(&mut s, "solid.web", web.clone());
+        assert!(rel(body_volume(&s, "Walls"), 2360.) < 1e-8);
+        assert_eq!(classify(&s, &[[20., 30., 20.], [50., 15., 20.], [20., 30., 10.], [50., 15., 10.]]), [Inside, Inside, Outside, Outside]);
+        run(&mut s, "edit.undo", json!({}));
+        let mut flat = web.clone();
+        flat["direction"] = json!("in_plane");
+        run(&mut s, "solid.web", flat);
+        assert!(rel(body_volume(&s, "Walls"), 2200.) < 1e-8, "{}", body_volume(&s, "Walls"));
+        assert_eq!(classify(&s, &[[20., 35., 15.], [45., 15., 15.], [20., 25., 15.], [55., 15., 15.]]), [Inside, Inside, Outside, Outside]);
+    }
+    // Picked the other way round, `Cross` decides, and it faces down.
+    let mut s = dividers(facing_plane());
+    let plate = s.doc.features[0].id;
+    run(&mut s, "timeline.delete", json!({"feature":plate}));
+    web["sketch"] = json!("Cross");
+    web["curves"] = json!(["l1",{"sketch":"Long","curve":"l1"}]);
+    run(&mut s, "solid.web", web);
+    assert_eq!(classify(&s, &[[20., 30., 20.], [50., 15., 20.], [20., 30., 10.], [50., 15., 10.]]), [Outside, Outside, Inside, Inside]);
+}
+
+#[test]
+fn a_web_refuses_a_sketch_off_its_plane_naming_it_and_how_it_lies() {
+    for (plane, how) in [
+        (json!({"origin":[50,30,20],"x_dir":[0,1,0],"y_dir":[1,0,0]}), "lies 5 mm away from it"),
+        (json!({"origin":[50,30,15],"x_dir":[0,1,0],"y_dir":[0,0,1]}), "is tilted by 90° to it"),
+    ] {
+        let mut s = dividers(plane);
+        let before = s.doc.to_json();
+        let error = s.execute("solid.web", &dividing_web()).unwrap_err().to_string();
+        assert!(error.contains("Cross is not on the plane of Long") && error.contains(how), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    let mut s = dividers(turned_plane());
+    let mut web = dividing_web();
+    let error = s.execute("solid.rib", &web).unwrap_err().to_string();
+    assert!(error.contains("solid.web"), "{error}");
+    web["curves"] = json!(["l1",{"sketch":"Cross","curve":"l7"}]);
+    let error = s.execute("solid.web", &web).unwrap_err().to_string();
+    assert!(error.contains("no curve `l7` in the sketch Cross"), "{error}");
+}
+
+/// `Long`'s wall alone is 80 x 2 x 10.
+#[test]
+fn a_web_that_loses_a_sketch_stays_and_says_which_walls_are_missing() {
+    for (gone, kept, alone) in [("Cross", "Long", 1600.), ("Long", "Cross", 800.)] {
+        let mut s = dividers(facing_plane());
+        run(&mut s, "solid.web", dividing_web());
+        let whole = s.doc.to_json();
+        let id = s.doc.find_feature(gone).unwrap().id;
+        run(&mut s, "timeline.delete", json!({"feature":id}));
+        let error = web_error(&s);
+        assert!(error.contains("walls along `l1` is missing") && error.contains(&format!("sketch {id}")), "{error}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), whole);
+        assert!(rel(body_volume(&s, "Walls"), 2360.) < 1e-8);
+        run(&mut s, "edit.redo", json!({}));
+        let mut rest = dividing_web();
+        rest["sketch"] = json!(kept);
+        rest["curves"] = json!(["l1"]);
+        run(&mut s, "timeline.redefine", json!({"feature":"Dividers","command":"solid.web","params":rest}));
+        assert!(rel(body_volume(&s, "Walls"), alone) < 1e-8);
+        // The last sketch takes the Web with it, as the only one always has.
+        let id = s.doc.find_feature(kept).unwrap().id;
+        run(&mut s, "timeline.delete", json!({"feature":id}));
+        assert!(s.doc.find_feature("Dividers").is_none());
+    }
+    // A curve deleted in its sketch takes its wall along, and leaves the other sketch's.
+    let mut s = dividers(facing_plane());
+    run(&mut s, "solid.web", dividing_web());
+    run(&mut s, "sketch.edit", json!({"sketch":"Cross"}));
+    run(&mut s, "sketch.delete", json!({"entities":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(web_error(&s), "");
+    assert!(rel(body_volume(&s, "Walls"), 1600.) < 1e-8);
+}
+
+/// `Cross` drawn in a component 15 mm up is on `Long`'s plane where it is shown. Its wall goes with
+/// the component along x, and the Web says so once the component leaves the plane.
+#[test]
+fn a_web_follows_a_sketch_of_another_component() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let mut s = dividers(turned_plane());
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Inner"}));
+    run(&mut s, "sketch.line", json!({"points":[[50,10],[50,50]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.move", json!({"occurrence":part["occurrence"],"translate":[0,0,15]}));
+    let mut web = dividing_web();
+    web["curves"] = json!(["l1",{"sketch":"Inner","curve":"l1"}]);
+    run(&mut s, "solid.web", web);
+    let probes = [Vec3::new(50., 15., 10.), Vec3::new(60., 15., 10.)];
+    let at = |s: &Session| s.model.state().body("Walls").unwrap().body.classify_points(&probes).unwrap();
+    assert_eq!(at(&s), [Inside, Outside]);
+    run(&mut s, "occurrence.move", json!({"occurrence":part["occurrence"],"translate":[10,0,0]}));
+    assert_eq!(at(&s), [Outside, Inside]);
+    assert!(rel(body_volume(&s, "Walls"), 2360.) < 1e-8);
+    let _ = s.execute("occurrence.move", &json!({"occurrence":part["occurrence"],"translate":[0,0,5]}));
+    assert!(web_error(&s).contains("lies 5 mm away"), "{}", web_error(&s));
+}
+
+/// An older build keeps the further sketches in the file and builds only the first one's walls: a model
+/// it saved is evaluated again. A Web of one sketch saves nothing new.
+#[test]
+fn a_web_of_several_sketches_is_marked_in_the_saved_model() {
+    let mut s = dividers(turned_plane());
+    run(&mut s, "solid.web", dividing_web());
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+    assert_eq!(manifest["format"], "solidcraft-model-cache/12+rib-new-body+web-sketches");
+    assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_ok());
+    saved.records.as_object_mut().unwrap().remove("web_sketch_records");
+    assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
+    let mut one = dividing_web();
+    one["curves"] = json!(["l1"]);
+    run(&mut s, "timeline.redefine", json!({"feature":"Dividers","command":"solid.web","params":one}));
+    assert!(!s.doc.to_json().contains("other_sketches"));
+    assert!(s.model.saved(&s.doc).unwrap().records.get("web_sketch_records").is_none());
+}
+
 /// The first line is in free space, the second is buried in the block. Uniting
 /// the two walls first used to hide the loss of the second when cutting the block.
 #[test]
