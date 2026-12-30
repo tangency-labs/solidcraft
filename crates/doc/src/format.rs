@@ -1215,7 +1215,7 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
 /// one's place: a design from before either is told.
 const WELD_BEADS_CHANGED: &str = "weld-rows-run-on-past-notches";
 
-/// Say of `d`, just read from a design from before then, that its welds can differ in size, length or number:
+/// Say of `d`, just read from a design from before then, that its welds can differ in size, length, number or place:
 /// their beads are built again as it opens. Only where it shows one: a suppressed weld has no bead, and one converted to
 /// bodies keeps those as they were saved.
 fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>) {
@@ -1225,7 +1225,7 @@ fn tell_rebuilt_welds(d: &mut Document, version: u32, applied: Option<&[String]>
     let shown = |feature: u64| d.features.iter().any(|f| f.id == feature && !f.suppressed);
     let converted = |weld: u64| d.weld_bodies.iter().any(|b| b.weld == weld && shown(b.feature));
     if d.welds.iter().any(|w| !w.suppressed && !converted(w.id)) {
-        d.load_warnings.push("Welds were built again in this version and can differ in size, length or number. Check them.".into());
+        d.load_warnings.push("Welds were built again in this version and can differ in size, length, number or place. Check them.".into());
     }
 }
 
@@ -4717,7 +4717,7 @@ mod tests {
             }
             let d = read(&v.to_string()).unwrap();
             let told = |d: &Document| {
-                let whole = "Welds were built again in this version and can differ in size, length or number. Check them.";
+                let whole = "Welds were built again in this version and can differ in size, length, number or place. Check them.";
                 d.load_warnings.iter().filter(|w| w.as_str() == whole).count()
             };
             assert_eq!(told(&read(&d.to_json()).unwrap()), 0, "saved again");
