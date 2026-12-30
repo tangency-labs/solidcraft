@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use cad_geom::circle_points::{cross_turn, turned_plane};
-use cad_values::{Plane, Vec3};
+use cad_geom::loop_lines::same_way;
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
@@ -107,6 +108,28 @@ impl CentreMark {
     /// How far each arm runs past the circle on paper, in [`ARMS`] order.
     pub fn ends(&self) -> [f64; 4] {
         self.end_overshoot_mm.unwrap_or([self.overshoot_mm; 4])
+    }
+
+    /// Its arms once the view is seen as `to` takes directions on the sheet: each arm's own length goes
+    /// to the arm that now points where it did, or for a turn that isn't a quarter, nearest there.
+    pub(super) fn carry_arms(&mut self, to: impl Fn(Vec2) -> Vec2) {
+        let Some(own) = self.end_overshoot_mm else { return };
+        let (x, y) = (to(Vec2::X), to(Vec2::Y));
+        // The arm +x goes to, then the others round from it, the other way round in a mirrored picture.
+        let first = match (x.x.abs() >= x.y.abs(), x.x >= 0.0, x.y >= 0.0) {
+            (true, true, _) => 0,
+            (true, false, _) => 2,
+            (false, _, true) => 1,
+            (false, _, false) => 3,
+        };
+        let step = if same_way(x.perp(), y) { 1 } else { 3 };
+        let mut ends = own;
+        for (arm, length) in own.into_iter().enumerate() {
+            if let Some(end) = ends.get_mut((first + arm * step) % ARMS.len()) {
+                *end = length;
+            }
+        }
+        self.end_overshoot_mm = Some(ends);
     }
 
     /// Arm `arm` (an index of [`ARMS`]) set to run `value` past the circle; the others keep theirs.
