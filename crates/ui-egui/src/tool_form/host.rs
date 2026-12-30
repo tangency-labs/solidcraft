@@ -9,6 +9,7 @@ pub(crate) struct ToolHost<'a> {
     drag_key: &'a str,
     moved: egui::Vec2,
     docked: egui::Pos2,
+    session: Option<(&'a str, u64)>,
 }
 
 impl<'a> ToolHost<'a> {
@@ -16,16 +17,19 @@ impl<'a> ToolHost<'a> {
     pub fn window(
         ctx: &egui::Context,
         id: egui::Id,
+        session: (&str, u64),
         header: ToolHeader<'a>,
         actions: ToolActions<'a>,
         body: impl FnOnce(&mut egui::Ui),
     ) -> (bool, ui_kit::Action) {
         let accept = actions.can_accept();
-        ui_kit::Window::new(id, header.icon, header.title)
-            .fields()
-            .actions(actions.accept.unwrap_or_default(), actions.cancel, actions.secondary.map(SecondaryAction::label))
-            .apply_enabled(accept)
-            .show(ctx, accept, body)
+        super::adapter::show(ctx, session.0, Some(session.1), header, actions, || {
+            ui_kit::Window::new(id, header.icon, header.title)
+                .fields()
+                .actions(actions.accept.unwrap_or_default(), actions.cancel, actions.secondary.map(SecondaryAction::label))
+                .apply_enabled(accept)
+                .show(ctx, accept, body)
+        })
     }
 
     pub fn new(
@@ -36,7 +40,21 @@ impl<'a> ToolHost<'a> {
         moved: egui::Vec2,
         docked: egui::Pos2,
     ) -> Self {
-        Self { panel: panel.actions(actions.accept.unwrap_or_default(), actions.cancel), header, actions, drag_key, moved, docked }
+        Self { panel: panel.actions(actions.accept.unwrap_or_default(), actions.cancel), header, actions, drag_key, moved, docked, session: None }
+    }
+
+    pub fn session(mut self, key: &'a str, epoch: u64) -> Self {
+        self.session = Some((key, epoch));
+        self
+    }
+
+    fn capture<R>(&self, ctx: &egui::Context, body: impl FnOnce() -> R) -> R {
+        if let Some((key, epoch)) = self.session {
+            super::adapter::show(ctx, key, Some(epoch), self.header, self.actions, body)
+        } else {
+            let key = format!("tool:card:{:x}", egui::Id::unique(self.drag_key).value());
+            super::adapter::show(ctx, &key, None, self.header, self.actions, body)
+        }
     }
 
     fn heading(&self) -> ui_kit::FeatureOptions<'a> {
@@ -56,7 +74,7 @@ impl<'a> ToolHost<'a> {
         folded: Option<&mut bool>,
         body: impl FnOnce(&mut egui::Ui) -> ui_kit::ComputeStatus,
     ) -> (bool, ui_kit::Action) {
-        self.panel.feature_impl(ui, self.heading(), self.actions.applying, self.actions.valid, folded, body)
+        self.capture(&ui.ctx().clone(), || self.panel.feature_impl(ui, self.heading(), self.actions.applying, self.actions.valid, folded, body))
     }
 
     pub fn with_diagram(
@@ -65,6 +83,8 @@ impl<'a> ToolHost<'a> {
         body: impl FnOnce(&mut egui::Ui) -> ui_kit::ComputeStatus,
         diagram: (f32, impl FnOnce(&mut egui::Ui)),
     ) -> (bool, ui_kit::Action) {
-        self.panel.feature_with_diagram(ui, self.heading(), (self.actions.applying, self.actions.valid), body, diagram)
+        self.capture(&ui.ctx().clone(), || {
+            self.panel.feature_with_diagram(ui, self.heading(), (self.actions.applying, self.actions.valid), body, diagram)
+        })
     }
 }

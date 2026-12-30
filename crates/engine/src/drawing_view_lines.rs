@@ -180,7 +180,7 @@ const ONE_NAME: &str = "two shown bodies have one name: the view can't tell thei
 /// The lines of the bodies `shown` holds in the view `frame` places on paper, as `request` asks. The
 /// bodies the exact lines need come from `prepared` when another view of `shown` prepared them, and
 /// stay there for the next.
-pub fn lines(s: &Session, shown: &ShownSet, frame: &ViewFrame, request: &LineRequest, prepared: &mut PreparedBodies, cmd: &str) -> Result<Lines> {
+pub fn lines(s: &Session, shown: &ShownSet, frame: &ViewFrame, request: &LineRequest, prepared: &PreparedBodies, cmd: &str) -> Result<Lines> {
     lines_with(s, shown, frame, request, &exact::options(), prepared, cmd)
 }
 
@@ -215,7 +215,7 @@ fn lines_with(
     frame: &ViewFrame,
     request: &LineRequest,
     opts: &hlr::Options,
-    prepared: &mut PreparedBodies,
+    prepared: &PreparedBodies,
     cmd: &str,
 ) -> Result<Lines> {
     let chord_mm = request.chord_mm;
@@ -312,7 +312,7 @@ fn meshed(
     request: &LineRequest,
     model_chord_mm: f64,
     keep: &dyn Fn(Owner) -> bool,
-    prepared: &mut PreparedBodies,
+    prepared: &PreparedBodies,
     cmd: &str,
 ) -> Result<Lines> {
     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
@@ -330,11 +330,10 @@ fn meshed(
         && !has_reference
         && prepared.serves(&shown.state);
     let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
-    let saved = key.as_ref().and_then(|key| prepared.projection(key));
-    let (drawing, sources, prepare_ms) = if let Some(view) = saved {
+    let saved = key.as_ref().and_then(|key| prepared.projection(key, |view| (view.intervals.replay(want_hidden), view.sources.clone())));
+    let (drawing, sources, prepare_ms) = if let Some((drawing, sources)) = saved {
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
-        let drawing = view.intervals.replay(want_hidden).map_err(|e| bad(cmd, refused(e)))?;
-        (drawing, view.sources.clone(), prepare_ms)
+        (drawing.map_err(|e| bad(cmd, refused(e)))?, sources, prepare_ms)
     } else {
         let (mut scene, index) = prepared.meshes(&shown.state, of, |kept| {
             let ask = Ask { tangent_edges, sources: true, tangent_joins: true };
@@ -1161,9 +1160,9 @@ mod tests {
     /// as a view draws them, and every one from the mesh.
     fn both_ways(s: &Session, view: solidcraft_geom::drawing_view::NamedView, tangent_edges: bool) -> (Lines, Lines) {
         let (set, frame, request) = asked(s, view, tangent_edges);
-        let exact = lines(s, &set, &frame, &request, &mut PreparedBodies::default(), "test").unwrap();
+        let exact = lines(s, &set, &frame, &request, &PreparedBodies::default(), "test").unwrap();
         let placed = mesh_lines::placed(s, &set.state, |_| true, "test").unwrap();
-        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
+        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &PreparedBodies::default(), "test").unwrap();
         (exact, mesh)
     }
 
@@ -1188,11 +1187,11 @@ mod tests {
         run(&mut s, "solid.box", serde_json::json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
         let (set, frame, request) = asked(&s, solidcraft_geom::drawing_view::NamedView::IsoFrontRight, false);
         let budget = hlr::Options { max_tracks: 1, ..exact::options() };
-        let refused = lines_with(&s, &set, &frame, &request, &budget, &mut PreparedBodies::default(), "test").unwrap();
+        let refused = lines_with(&s, &set, &frame, &request, &budget, &PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.made.exact, refused.made.provenance()), (0, "mesh_projection"), "{:?}", refused.made);
         assert_eq!(refused.made.from_mesh, BTreeMap::from([(Fallback::Refused, 1)]));
         let placed = mesh_lines::placed(&s, &set.state, |_| true, "test").unwrap();
-        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &mut PreparedBodies::default(), "test").unwrap();
+        let mesh = meshed(&placed, &set, &frame, &request, CHORD_MM, &|_| true, &PreparedBodies::default(), "test").unwrap();
         assert_eq!((refused.lines.len(), edges(&refused, None)), (mesh.lines.len(), edges(&mesh, None)));
     }
 
@@ -1211,7 +1210,7 @@ mod tests {
         let mut prepared = PreparedBodies::default();
         // A reference-only style on a model-only view must not precompute hidden intervals.
         let reference_only = LineRequest { hidden: false, reference_hidden: true, ..request };
-        let visible = lines_with(&s, &set, &frame, &reference_only, &budget, &mut prepared, "test").unwrap();
+        let visible = lines_with(&s, &set, &frame, &reference_only, &budget, &prepared, "test").unwrap();
         assert_eq!(visible.lines, draw(false, &mut PreparedBodies::default()).lines);
         prepared.rest();
         let first = draw(true, &mut prepared);

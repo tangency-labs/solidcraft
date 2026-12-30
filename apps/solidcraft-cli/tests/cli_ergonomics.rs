@@ -306,6 +306,28 @@ fn snapshot_refuses_an_out_name_that_is_not_a_png() {
     assert_eq!(reply["bytes"], bytes.len());
 }
 
+#[test]
+fn render_refuses_an_existing_image_before_rendering_and_names_overwrite() {
+    let dir = Scratch::new("render-existing");
+    let design = parametric_design(&dir);
+    let image = dir.0.join("product.png");
+    std::fs::write(&image, b"an earlier picture").unwrap();
+    let render = || {
+        let mut command = cli();
+        command.env("SOLIDCRAFT_GPU", "cpu").arg("render").arg(&design).arg("--out").arg(&image).args(["--width", "16", "--height", "16"]);
+        command
+    };
+    let refused = render().output().unwrap();
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("already exists: pass --overwrite"), "{message}");
+    assert_eq!(std::fs::read(&image).unwrap(), b"an earlier picture");
+
+    let replaced = render().arg("--overwrite").output().unwrap();
+    assert!(replaced.status.success(), "{}", String::from_utf8_lossy(&replaced.stderr));
+    assert!(std::fs::read(&image).unwrap().starts_with(b"\x89PNG"));
+}
+
 /// A picture that cannot be written in full (a full disk) leaves the file that was there whole:
 /// it is written beside it and moved into place, as every export is, not truncated first. The
 /// size limit of `ulimit -f` stands in for the full disk; the signal it raises is ignored so the
@@ -601,6 +623,26 @@ fn a_run_leaves_the_step_import_it_converted_for_the_next_one() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let kept = std::fs::read_dir(&cache).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "step-import")).count();
     assert_eq!(kept, 1, "the import is kept when the run has ended");
+}
+
+/// A file browser runs `thumbnail` for every design of a folder, so it leaves the kept STEP imports
+/// alone. A command that opens designs drops an entry of another build that went unused for weeks.
+#[test]
+fn thumbnail_does_not_go_through_the_kept_imports() {
+    let dir = Scratch::new("thumbnail-imports");
+    let design = parametric_design(&dir);
+    let imports = dir.0.join("imports");
+    std::fs::create_dir(&imports).unwrap();
+    let stale = imports.join(format!("{}.step-import", "0".repeat(64)));
+    std::fs::write(&stale, b"kept by another build").unwrap();
+    let weeks_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    std::fs::File::options().append(true).open(&stale).unwrap().set_modified(weeks_ago).unwrap();
+    // The clean-up runs beside the command, which may end first, so one run would prove little.
+    for i in 0..10 {
+        let out = dir.0.join(format!("picture-{i}.png"));
+        json_output(cli().arg("thumbnail").arg(&design).arg("--out").arg(&out).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &imports).output().unwrap());
+        assert!(stale.exists(), "run {i} cleaned up the kept imports");
+    }
 }
 
 fn thumbnail(design: &Path, out: &Path) -> Output {
