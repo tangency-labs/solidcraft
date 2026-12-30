@@ -157,6 +157,7 @@ mod paste_job;
 pub use solidcraft_ui_kit::frame;
 pub mod frame_rate;
 pub mod frame_section_picker;
+mod gerber_options;
 pub mod gizmo;
 pub mod gpu;
 pub mod help;
@@ -1406,6 +1407,7 @@ pub struct SolveApp {
     /// Add Drawing Revision's window, while it is open.
     pub revision_dialog: Option<revision_dialog::AddRevision>,
     pub import_options: Option<import_options::Ask>,
+    pub(crate) gerber_options: Option<gerber_options::Review>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
     /// The picks of several files in File > Open that wait for a file's answer.
@@ -1924,6 +1926,7 @@ impl SolveApp {
             mesh_units: None,
             revision_dialog: None,
             import_options: None,
+            gerber_options: None,
             import_options_waiting: Default::default(),
             open_picks: Vec::new(),
             insert_design_options: None,
@@ -6350,6 +6353,7 @@ impl SolveApp {
     fn file_question_open(&self) -> bool {
         self.mesh_units.is_some()
             || self.import_options.is_some()
+            || self.gerber_options.is_some()
             || !self.import_options_waiting.is_empty()
             || !self.plugin_menu.dialogs.is_empty()
             || self.file_load.has_refusal()

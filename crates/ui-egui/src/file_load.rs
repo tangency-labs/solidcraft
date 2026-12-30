@@ -252,7 +252,7 @@ impl Request {
         }
         Value::Object(params)
     }
-    fn command(&self) -> (&'static str, Value) {
+    pub(crate) fn command(&self) -> (&'static str, Value) {
         match &self.kind {
             Kind::Open if self.plugin_import => ("file.import", self.params()),
             Kind::Open => ("doc.open", self.open_params()),
@@ -976,6 +976,11 @@ pub(crate) fn insert_board(app: &mut SolveApp, path: &str, web: bool) {
     }
     let mut request = Request::new(path, Kind::Insert);
     request.pcb = true;
+    if !board {
+        request.tab = Some(app.docs.active_tab());
+        crate::import_options::enqueue(app, crate::import_options::Prompt::Gerber(Box::new(request)));
+        return;
+    }
     if let Err(e) = begin_request(app, request) {
         app.set_status(e, true);
     }

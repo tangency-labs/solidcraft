@@ -1468,6 +1468,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         // question up, and does not close the page behind it.
         && app.mesh_units.is_none()
         && app.import_options.is_none()
+        && app.gerber_options.is_none()
         // The recovery banner's Discard all asks on this page too: Escape cancels that question.
         && !app.recovery_discard_all
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
