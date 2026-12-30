@@ -2900,6 +2900,29 @@ fn rounded_pocket_plate() -> Session {
 /// The mitre seam where the Rim's two rounds meet, at the pocket's inside corner.
 const POCKET_SEAM: [f64; 3] = [9.121320343559642, 9.121320343559642, 19.121320343559642];
 
+/// #11335: the reported steps. A 100 x 60 plate, 20 mm high, its four top edges rounded 10 mm, then
+/// its four bottom ones, then the corner 2 mm at the three places picked in the report: on its
+/// upper mitre, just below where the mitres meet, and on its lower mitre. The corner is rounded all
+/// the way up (10.942129 mm³ less, worked out in the kernel's test of it).
+#[test]
+fn the_corner_of_a_plate_with_fully_rounded_sides_takes_a_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -450, 0], "length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+    let rim = |z: f64| json!([[40, -450, z], [90, -420, z], [40, -390, z], [-10, -420, z]]);
+    for (z, name) in [(20.0, "Top"), (0.0, "Bottom")] {
+        run(&mut s, "solid.fillet", json!({"edges": rim(z), "radius": "10 mm", "body": "Block", "name": name}));
+    }
+    let before = volume(&mut s);
+    let picks = json!([
+        [-6.417231970900403, -446.41723197090045, 17.500542662473794],
+        [-10.0, -450.0, 9.95],
+        [-6.453059651191413, -446.4530596511914, 2.474462764150937]
+    ]);
+    run(&mut s, "solid.fillet", json!({"edges": picks, "radius": "2 mm", "body": "Block", "name": "Corner"}));
+    let taken = before - volume(&mut s);
+    assert!((taken - 10.942129).abs() < 2e-5, "{taken}");
+}
+
 /// #34474 review: the pocket's mitre seam picked alone, rounded 1 mm without its tangent chain.
 /// On the plate the Rim made it is refused, as in 0.69.0 and main (it has no round of its own).
 /// On a copy, moved (by nothing or by 10 mm) or mirrored, 0.69.0 and main kept no rounds on
