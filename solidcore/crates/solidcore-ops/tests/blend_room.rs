@@ -366,18 +366,23 @@ fn block_against_a_wall_with_a_round_foot(degrees: f64, far_side: bool) -> Body 
 /// round (3^2 (1 - pi/4) of section) are 50 long. The block stands from the foot round's height
 /// h = 3 - sqrt(9 - (3 - x)^2) (0 past x = 3) to z = 12, and at (x, z) it is
 /// 14 - z tan(lean) - g / cos(lean) deep, g = r - sqrt(r^2 - (x - 5 + r)^2) the round's depth
-/// square to the side, past x = 5 - r. The integral over z is taken in closed form. Each
+/// square to the side, past x = 5 - r; a chamfer of `r` there is g = x - 5 + r deep (the block's
+/// end x = 5 is square to the side however it leans). The integral over z is taken in closed form. Each
 /// span of x between the places where a formula changes is run over by
 /// x = lo + (hi - lo) s^2 (3 - 2 s), in which the square roots at its ends are smooth, so the
 /// midpoint sum is exact to far below what is asked.
-fn rounded_block_against_a_wall(degrees: f64, r: f64) -> f64 {
+fn blended_block_against_a_wall(how: Blend, degrees: f64, r: f64) -> f64 {
     let lean = degrees.to_radians();
     let (tan, cos) = (det::tan(lean), det::cos(lean));
     let area = |x: f64| {
         let t = (3.0 - x).max(0.0);
         let h = 3.0 - (9.0 - t * t).max(0.0).sqrt();
         let u = (x - 5.0 + r).max(0.0);
-        let g = r - (r * r - u * u).max(0.0).sqrt();
+        let g = if how == Blend::Chamfer {
+            u
+        } else {
+            r - (r * r - u * u).max(0.0).sqrt()
+        };
         (14.0 - g / cos) * (12.0 - h) - tan * (144.0 - h * h) / 2.0
     };
     let (near, far) = ((5.0 - r).min(3.0), (5.0 - r).max(3.0));
@@ -398,10 +403,10 @@ fn rounded_block_against_a_wall(degrees: f64, r: f64) -> f64 {
     50.0 * (50.0 * 6.0 + 12.0 * 18.0 + foot) + block
 }
 
-/// Rounds the leaning side's free edge of [`block_against_a_wall_with_a_round_foot`] and holds
-/// the body to 15 faces and to [`rounded_block_against_a_wall`].
-fn assert_the_round_ends_on_the_floor_and_the_foot(degrees: f64, r: f64, far_side: bool) {
-    let at = format!("lean {degrees} r {r} far side {far_side}");
+/// Blends the leaning side's free edge of [`block_against_a_wall_with_a_round_foot`] and holds
+/// the body to 15 faces and to [`blended_block_against_a_wall`].
+fn assert_ends_on_the_floor_and_the_foot(how: Blend, degrees: f64, r: f64, far_side: bool) {
+    let at = format!("{how:?} lean {degrees} r {r} far side {far_side}");
     let b = block_against_a_wall_with_a_round_foot(degrees, far_side);
     let in_from_side = 6.0 * det::tan(degrees.to_radians());
     let y = if far_side {
@@ -410,13 +415,13 @@ fn assert_the_round_ends_on_the_floor_and_the_foot(degrees: f64, r: f64, far_sid
         in_from_side
     };
     let edge = edge_at(&b, [5.0, y, 6.0]);
-    blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+    blend(&b, how, &[edge], &[r], &[], Corners::Filled)
         .unwrap_or_else(|e| panic!("{at}: {e:?}"));
     assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
     assert_eq!(b.solid_count().unwrap(), 1, "{at}");
     assert_eq!(b.counts().unwrap()[0], 15, "{at}: faces");
     let got = b.volume(1e-9).unwrap();
-    let want = rounded_block_against_a_wall(degrees, r);
+    let want = blended_block_against_a_wall(how, degrees, r);
     // the strip an end on the floor alone left standing is only 0.001 at r = 3
     assert!((got - want).abs() < 1e-4, "{at}: {got} against {want}");
 }
@@ -446,12 +451,12 @@ fn a_round_past_the_flat_floor_ends_on_the_floor_and_on_the_foot_s_round() {
         (8.0, 3.0, 26_635.714_4),
         (8.0, 4.0, 26_617.533_4),
     ] {
-        let integral = rounded_block_against_a_wall(degrees, r);
+        let integral = blended_block_against_a_wall(Blend::Round, degrees, r);
         assert!(
             (integral - volume).abs() < 1e-3,
             "lean {degrees} r {r}: the integral is {integral}, not {volume}"
         );
-        assert_the_round_ends_on_the_floor_and_the_foot(degrees, r, false);
+        assert_ends_on_the_floor_and_the_foot(Blend::Round, degrees, r, false);
     }
 }
 
@@ -461,8 +466,21 @@ fn a_round_past_the_flat_floor_ends_on_the_floor_and_on_the_foot_s_round() {
 fn a_round_past_the_flat_floor_on_the_block_s_other_side_ends_on_both_faces_too() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     for (degrees, r) in [(0.0, 3.0), (3.0, 3.0), (-3.0, 4.0), (8.0, 4.0)] {
-        assert_the_round_ends_on_the_floor_and_the_foot(degrees, r, true);
+        assert_ends_on_the_floor_and_the_foot(Blend::Round, degrees, r, true);
     }
+}
+
+/// A chamfer there is the plane through the same two contact lines, and ends on both faces too.
+#[test]
+fn a_chamfer_past_the_flat_floor_ends_on_the_floor_and_on_the_foot_s_round() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for degrees in [0.0, 3.0, -3.0, 8.0] {
+        for d in [1.0, 2.0, 3.0, 4.0] {
+            assert_ends_on_the_floor_and_the_foot(Blend::Chamfer, degrees, d, false);
+        }
+    }
+    assert_ends_on_the_floor_and_the_foot(Blend::Chamfer, 0.0, 3.0, true);
+    assert_ends_on_the_floor_and_the_foot(Blend::Chamfer, 3.0, 4.0, true);
 }
 
 /// #18506's design, the body as the app hands it to the kernel (`tests/data`): a body revolved

@@ -5013,7 +5013,8 @@ impl FilletBrep {
     /// ([`side_edgeuse_across_end_face_run_on`]). A convex round takes material off up to the
     /// body's surface, the end face and its continuation; a concave round adds material up to
     /// its end face's plane, which a face beyond does not bound. A chamfer keeps its End as
-    /// before, and so does a sheet's edge (no material to call it convex). `None` there, and
+    /// before, but for one whose End the topology built across both faces (#44195); so does a
+    /// sheet's edge (no material to call it convex). `None` there, and
     /// where a lookup fails: the run-on is then not taken, the path before #23834.
     ///
     /// # Errors
@@ -5040,9 +5041,10 @@ impl FilletBrep {
             {
                 return Ok(None);
             }
+            let across = the_corner.across_faces.is_some();
             let geom = self.geom(g1)?;
             match geom.fillet_solver() {
-                Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
+                Some(id) if across || solvers.solver(id)?.chamfer.is_none() => {}
                 _ => return Ok(None),
             }
             let Some(eu) = the_corner

@@ -1,4 +1,5 @@
-//! The End of a convex round across its end face G and the face H that G runs on into smoothly.
+//! The End of a convex round or chamfer across its end face G and the face H that G runs on
+//! into smoothly.
 //!
 //! A block stands on a floor whose far part curves up into a wall. Its upright edge is rounded,
 //! and the round is wide enough that one of its contact lines meets the block's foot past the
@@ -22,6 +23,9 @@
 //! cylinder with its axis along T. S is a root of a quadratic, and so is R. Nothing is sampled,
 //! and nothing is tried after another construction failed.
 //!
+//! A chamfer of one size there is the plane through the same two contact lines, so all of this
+//! holds for it too, with S where T's line crosses that plane.
+//!
 //! [`SeamCap`]: crate::blend::fillet_corner::p3::SeamCap
 
 use super::{invalid, tangent_leaving, CURVE_TOL, DIR_TOL};
@@ -30,7 +34,9 @@ use crate::blend::blend_corner::rollover::SeamEnd;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletBrep, FilletGeomId};
-use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
+use crate::blend::fillet_solver::p1::{
+    FilletSolver, FilletSurfaceGenerator, FilletSurfaceGeneratorType,
+};
 use crate::blend::fillet_tangent_rollover::{
     planar_section, prismatic_profile, PlanarSection, Profile,
 };
@@ -83,20 +89,39 @@ struct Side {
     past: bool,
 }
 
-/// The solver's faces and signed offsets, where it is a constant round of one radius that rolled
-/// nowhere; `None` for any other blend.
-fn round_faces(target: &Brep, solver: &SolverObject) -> Result<Option<([FaceId; 2], [f64; 2])>> {
+/// The section of a blend between its contacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    /// A round's: the shorter arc of the ball's circle.
+    Arc,
+    /// A chamfer's: the chord.
+    Chord,
+}
+
+/// A blend's two faces, its signed offsets on them, and its section.
+type BlendFaces = ([FaceId; 2], [f64; 2], Section);
+
+/// The solver's faces, signed offsets and section, where it is a constant round of one radius or
+/// a constant chamfer of one size that rolled nowhere; `None` for any other blend.
+fn blend_faces(target: &Brep, solver: &SolverObject) -> Result<Option<BlendFaces>> {
     let SolverObject::ConstantRadius(cr) = solver else {
         return Ok(None);
     };
     let fs = &cr.solver;
-    let circular = fs.fillet_surface_generator().map(
-        crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type,
-    ) == Some(FilletSurfaceGeneratorType::Circular);
+    let shape = match fs
+        .fillet_surface_generator()
+        .map(FilletSurfaceGenerator::fillet_surface_generator_type)
+    {
+        Some(FilletSurfaceGeneratorType::Circular) if fs.chamfer.is_none() => Section::Arc,
+        Some(FilletSurfaceGeneratorType::Linear) if fs.chamfer_section_feet.is_none() => {
+            Section::Chord
+        }
+        _ => return Ok(None),
+    };
     let one_radius = cr.fillet_radius(0)?.to_bits() == cr.fillet_radius(1)?.to_bits();
     let rolled =
         fs.rolled_faces.iter().any(Option::is_some) || fs.rolled_edges.iter().any(Option::is_some);
-    if !circular || !one_radius || rolled || fs.chamfer.is_some() {
+    if !one_radius || rolled {
         return Ok(None);
     }
     let [Some(u0), Some(u1)] = fs.edgeuses else {
@@ -112,7 +137,7 @@ fn round_faces(target: &Brep, solver: &SolverObject) -> Result<Option<([FaceId; 
         };
         *offset = slot.surface.offset_distance();
     }
-    Ok((f0 != f1).then_some(([f0, f1], offsets)))
+    Ok((f0 != f1).then_some(([f0, f1], offsets, shape)))
 }
 
 /// The contact line on `side`'s face against its side edge; `None` where the side edge is no
@@ -208,12 +233,27 @@ fn between_contacts(a0: Vec3, a1: Vec3, q: Vec3, tol: f64) -> bool {
         && (q - a1).length() > tol
 }
 
-/// S: where the round first crosses T's line continued from `p` along the unit `out`, if it
+/// Where the line `w0 + t w1` crosses the chord from `a0` to `a1`, all square to the unit `d`: its
+/// parameter, if that is inside the chord by more than `tol` at both ends.
+fn chord_crossing([a0, a1]: [Vec3; 2], [w0, w1]: [Vec3; 2], d: Vec3, tol: f64) -> Option<f64> {
+    let along = (a1 - a0).unitize().ok()?;
+    let across = d.cross(along);
+    let slope = w1.dot(across);
+    if slope.is_nan() || slope.abs() <= DIR_TOL {
+        return None;
+    }
+    let t = (a0 - w0).dot(across) / slope;
+    let q = w0 + w1 * t;
+    ((q - a0).dot(along) > tol && (a1 - q).dot(along) > tol).then_some(t)
+}
+
+/// S: where the blend first crosses T's line continued from `p` along the unit `out`, if it
 /// crosses that line exactly once between its contacts, past `p` by more than `tol`. The end
-/// curve then passes from G to H once: T's line and the round's arc cross once in the section, so
+/// curve then passes from G to H once: T's line and the blend's section cross once, so
 /// the two contact lines stand on the two sides of T's line.
 fn crossing_of_t(
     section: &PlanarSection,
+    shape: Section,
     contacts: [Point3; 2],
     p: Point3,
     out: Vec3,
@@ -226,6 +266,10 @@ fn crossing_of_t(
     let a = w1.dot(w1);
     if a.is_nan() || a <= DIR_TOL {
         return None;
+    }
+    if shape == Section::Chord {
+        let t = chord_crossing([a0, a1], [w0, w1], section.d, tol)?;
+        return (t > tol).then(|| p + out * t);
     }
     let found = roots(a, w0.dot(w1), w0.dot(w0) - a0.dot(a0))?;
     let on_arc = |t: f64| between_contacts(a0, a1, w0 + w1 * t, tol);
@@ -298,11 +342,11 @@ fn rail_end_on(
     Ok(on_n)
 }
 
-/// The End of the round of `solver` at `vertex` across its end face and the next one (module
-/// docs), where all of it is proved: the round is a constant one of one radius between two planes
-/// along a straight edge; both side edges are straight and lie on one planar face G; exactly one
+/// The End of the blend of `solver` at `vertex` across its end face and the next one (module
+/// docs), where all of it is proved: the blend is a constant round of one radius, or a constant
+/// chamfer of one size, between two planes along a straight edge; both side edges are straight and lie on one planar face G; exactly one
 /// contact line runs past its side edge, where G runs on smoothly into H across a straight edge
-/// T; H is a circular cylinder along T; the round crosses T's line once, at S; and that contact
+/// T; H is a circular cylinder along T; the blend crosses T's line once, at S; and that contact
 /// line ends inside F's edge on H. `None` for every other corner: a plane H is G itself, so an
 /// End there needs no second face, and an end that runs on over more than one smooth edge is not
 /// built.
@@ -317,7 +361,7 @@ pub(super) fn end_across_faces(
     sides: [EdgeuseId; 2],
     tangency_tol_radians: f64,
 ) -> Result<Option<AcrossFaces>> {
-    let Some((faces, offsets)) = round_faces(target, solver)? else {
+    let Some((faces, offsets, shape)) = blend_faces(target, solver)? else {
         return Ok(None);
     };
     let Some(filleted) = solver.base().edgeuse(0)?.map(|eu| eu1::edge(target, eu)) else {
@@ -431,7 +475,7 @@ pub(super) fn end_across_faces(
     if !flat || off.is_nan() || off.abs() > tol {
         return Ok(None);
     }
-    let Some(split) = crossing_of_t(&section, contacts, p, out, tol) else {
+    let Some(split) = crossing_of_t(&section, shape, contacts, p, out, tol) else {
         return Ok(None);
     };
     let (Some(&contact), Some(&opposite)) = (contacts.get(missed.rail), contacts.get(other.rail))
@@ -534,7 +578,7 @@ pub(crate) fn place_rail_end(
 
 #[cfg(test)]
 mod tests {
-    use super::{between_contacts, roots};
+    use super::{between_contacts, chord_crossing, roots};
     use crate::math::Vec3;
 
     /// The two roots come in order whichever sign the middle term has, and a double root or none
@@ -546,6 +590,20 @@ mod tests {
         assert_eq!(roots(1.0, 1.0, 1.0), None);
         assert_eq!(roots(1.0, 0.0, 1.0), None);
         assert_eq!(roots(0.0, 1.0, 1.0), None);
+    }
+
+    /// A line that crosses a chamfer's chord is told from one that passes its end or runs along it.
+    #[test]
+    fn a_line_across_a_chamfers_chord_is_told() {
+        let chord = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let at = |x: f64, way: Vec3| {
+            chord_crossing(chord, [Vec3::new(x, -1.0, 0.0), way], Vec3::Z, 1e-6)
+        };
+        assert!(at(0.25, up).is_some_and(|t| (t - 1.75).abs() < 1e-12));
+        assert_eq!(at(1.5, up), None);
+        assert_eq!(at(0.0, up), None);
+        assert_eq!(at(0.25, Vec3::new(-1.0, 1.0, 0.0)), None);
     }
 
     /// A point of the round's arc is told from the rest of its circle and from the contacts.
