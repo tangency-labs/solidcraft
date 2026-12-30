@@ -207,6 +207,10 @@ pub struct ExportStepParams {
     /// and PMI records are the same in each. Default: 1.
     #[serde(default)]
     pub ap242_edition: Option<StepEditionParam>,
+    /// Read the final AP242 file before replacing the destination. Refuse duplicate
+    /// uncertainty names within a context or an inconclusive check. Default: false.
+    #[serde(default)]
+    pub check_uncertainty: Option<bool>,
 }
 
 /// The sketches an exact export writes the curves of.
@@ -1861,6 +1865,12 @@ pub struct OpenParams {
     /// box is centred on X and Y with its base on Z = 0. Default: false.
     #[serde(default)]
     pub origin: Option<bool>,
+    /// For a file of another kind that SolidCraft reads itself: the units the new design it opens as
+    /// shows lengths in and reads a bare number in; the bodies keep their size. Refused for a
+    /// design, its backup or a drawing, which keep their own, for a file an importer plugin opens,
+    /// and with `split_to_files`. Default: mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_units: Option<super::browser::DesignUnits>,
     /// For a design: saving to its own file is refused (`file.save_as` keeps the changes
     /// elsewhere); `read_only: true` sets a clean already-open tab read-only when reused, or opens
     /// a separate tab if it has unsaved edits. Default: false.
