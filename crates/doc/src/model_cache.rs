@@ -1651,7 +1651,8 @@ impl SavedModel {
                 let invalid = || bad("saved model: pattern layouts");
                 for layout in layouts.as_object().ok_or_else(invalid)?.values() {
                     let slots = layout.get("made_slots").and_then(Json::as_array).ok_or_else(invalid)?;
-                    held = held.saturating_add(1).saturating_add(slots.len());
+                    let walls = ["shared", "webs"].iter().filter_map(|key| layout.get(*key)?.as_array()).map(Vec::len).sum::<usize>();
+                    held = held.saturating_add(1).saturating_add(slots.len()).saturating_add(walls);
                 }
             }
             if held > MAX_HELD {

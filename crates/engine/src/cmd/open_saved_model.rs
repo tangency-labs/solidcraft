@@ -1475,8 +1475,8 @@ impl Session {
         if saved.is_unchecked() {
             return Vec::new();
         }
-        let refused = refused_ids(&self.model.results, &saved.built_features());
-        let Ok(saved) = saved.final_state() else { return Vec::new() };
+        let Ok((saved, built)) = saved_beside_web_groups(saved, &self.doc, &self.model) else { return Vec::new() };
+        let refused = refused_ids(&self.model.results, &built);
         let rebuilt = self.model.state();
         let spent = all_used_up(&self.doc, refused.iter().copied(), &saved, &rebuilt);
         let (changes, _) = differing(&saved, (&self.model, &rebuilt), &self.doc, &spent);
@@ -1535,20 +1535,55 @@ fn keep_saved_bodies(s: &mut Session, saved: &SavedModel) -> Vec<String> {
     if !saved.supports_wall_directions(&s.doc) {
         return vec!["The saved model predates custom Rib and Web directions. The design was rebuilt from its timeline.".into()];
     }
-    if !saved.supports_rib_draft(&s.doc)
-        || !saved.supports_rib_new_body(&s.doc)
-        || !saved.supports_web_groups(&s.doc)
-        || !saved.reads_own_distances(&s.doc)
+    if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) || !saved.reads_own_distances(&s.doc) || saved.final_state().is_err()
     {
         return Vec::new();
     }
-    let Ok(saved_state) = saved.final_state() else { return Vec::new() };
     let mut said = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
-    let (opened, built, rebuilt) = (s.doc.clone(), saved.built_features(), s.model.state());
+    let Ok((saved_state, built)) = saved_beside_web_groups(saved, &s.doc, &s.model) else { return said };
+    let (opened, rebuilt) = (s.doc.clone(), s.model.state());
     let new = new_bodies(&opened, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
     said.extend(keep_bodies(s, (saved, &opened), &saved_state, &built, None).0);
     said.extend(shown_new(&new, &saved_state, &rebuilt, s, str::to_string));
     said
+}
+
+/// The final state of `saved`, the saved model of `doc`, and the features it has built, to compare
+/// `model`, the rebuild of `doc`, with. An older version makes one body of the walls of a Web that
+/// now has a body for each group of them: what follows from that is no difference between the
+/// versions' shapes, so those bodies are as rebuilt, and a step that fails for it was not built. The
+/// design is evaluated as that version read it to tell which they are. The other bodies stay as saved.
+fn saved_beside_web_groups(
+    saved: &SavedModel,
+    doc: &Document,
+    model: &solidcraft_doc::Model,
+) -> solidcraft_doc::Result<(Arc<ModelState>, BTreeSet<u64>)> {
+    let (state, mut built) = (saved.final_state()?, saved.built_features());
+    if saved.supports_web_groups(doc) {
+        return Ok((state, built));
+    }
+    let mut older = doc.clone();
+    for f in &mut older.features {
+        if let FeatureKind::Rib { body_per_group, .. } = &mut f.kind {
+            *body_per_group = false;
+        }
+    }
+    let mut read = model.clone();
+    read.keep(model.kept());
+    read.evaluate(&older);
+    let (now, was) = (model.state(), read.state());
+    let mut state = (*state).clone();
+    for name in now.bodies.iter().chain(&was.bodies).map(|b| &b.name).collect::<BTreeSet<_>>() {
+        let same = was.body(name).is_some_and(|body| difference(body, now.body(name)).is_none());
+        if same {
+            continue;
+        }
+        state.bodies.retain(|b| b.name != *name);
+        state.bodies.extend(now.body(name).cloned());
+    }
+    let fails = |model: &solidcraft_doc::Model, id: u64| model.result(id).is_some_and(|r| r.error.is_some());
+    built.retain(|id| !fails(model, *id) || fails(&read, *id));
+    Ok((Arc::new(state), built))
 }
 
 /// The bodies of `rebuilt`, the rebuild of `doc`, that the saved model `saved` does not have. One that
@@ -2127,7 +2162,9 @@ fn moved_with(piece: &ModelBody, whole: &ModelBody) -> Option<solidcraft_kernel:
 /// rebuilt bodies from before the edit, by the base feature each kept body got, and the edited
 /// design before any body is kept ([`KeptDesign::before`]).
 fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, ModelBody>, Arc<Document>) {
-    let Ok(original) = early.saved.final_state() else { return (Vec::new(), BTreeMap::new(), s.doc.clone()) };
+    let Ok((original, _)) = saved_beside_web_groups(&early.saved, &early.opened, &early.model) else {
+        return (Vec::new(), BTreeMap::new(), s.doc.clone());
+    };
     let doubled = super::kept_body::settle_built_again(s, &early.saved, &early.opened);
     // With a body there twice, what later features make had other names than in the saved model: one
     // that made as many bodies there made none that is new.
@@ -3037,11 +3074,14 @@ impl Recheck {
             // A cancelled rebuild may have been cut short: it is never taken.
             let rebuilt = (!watched.is_cancelled()).then(|| {
                 let state = model.state();
-                let built = against.as_ref().map(|saved| saved.built_features()).unwrap_or_default();
+                let beside = against.as_ref().and_then(|saved| saved_beside_web_groups(saved, &design, &model).ok());
+                let (saved_state, built) = beside.map_or_else(
+                    || (None, against.as_ref().map(|saved| saved.built_features()).unwrap_or_default()),
+                    |(state, built)| (Some(state), built),
+                );
                 let refused = refused_ids(&model.results, &built);
                 // Adopting a thinned file can already have rebuilt its missing steps in
                 // the window. Compare with the file, even if the window now matches (#41946).
-                let saved_state = against.as_ref().and_then(|saved| saved.final_state().ok());
                 let original = saved_state.as_deref().unwrap_or(&shown);
                 let spent = all_used_up(&design, refused.iter().copied(), original, &state);
                 let (changes, unsaved) = differing_and_unsaved(original, (&model, &state), &design, &built, &spent);

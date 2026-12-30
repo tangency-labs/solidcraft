@@ -5782,6 +5782,105 @@ fn a_mirrored_webs_bodies_keep_their_names() {
     assert_eq!(divider_places(&s), places(&all), "apart again");
 }
 
+/// A wall put before the only one, which it crosses, leads the body in the mirror too. The copy
+/// keeps the name it was given: two walls of 720 less the 1 x 2 x 12 they share.
+#[test]
+fn a_mirrored_webs_body_keeps_its_name_when_a_wall_is_put_before_its_own() {
+    let mut s = plate_with_dividers(&["a"]);
+    let web = s.doc.features.last().unwrap().id;
+    let plane = json!({"origin":[100,0,0],"normal":[1,0,0]});
+    run(&mut s, "solid.mirror", json!({"features":["Web"],"plane":plane,"body_names":["Custom"]}));
+    assert_eq!(divider_places(&s), places(&[("Left", [20.0, 5.0, 720.0]), ("Custom", [180.0, 5.0, 720.0])]));
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":divider_web(&["c", "a"])}));
+    let crossed = places(&[("Left", [20.0, 19.5, 1416.0]), ("Custom", [180.0, 19.5, 1416.0])]);
+    assert_eq!(divider_places(&s), crossed);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(divider_places(&reopened), crossed, "reopened");
+}
+
+/// Two walls in one line are apart at the web, where a post 4 wide stands between them (each is
+/// 13 x 2 x 12 = 312), and one body of 720 in the copy, where none does. When the lines change
+/// places, the copy keeps the name it shows, not the one that waits for its second wall.
+#[test]
+fn a_copy_of_a_web_goes_by_its_own_groups_of_walls() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":200,"width":50,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+    run(&mut s, "solid.box", json!({"length":4,"width":20,"height":12,"corner":[18,10,3],"operation":"join"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"R"}));
+    for (id, from, to) in [("a", [5, 20], [20, 20]), ("b", [20, 20], [35, 20])] {
+        run(&mut s, "sketch.line", json!({"points":[from, to],"ids":[id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let mut p = divider_web(&["a", "b"]);
+    p["name"] = json!("Web");
+    p["body_names"] = json!(["Left", "Right"]);
+    let web = run(&mut s, "solid.web", p)["feature"].clone();
+    let pattern = json!({"features":["Web"],"dir1":[1,0,0],"count1":2,"spacing1":60,"body_names":["CopyA","CopyB"]});
+    run(&mut s, "solid.pattern.rectangular", pattern);
+    let all = places(&[("Left", [11.5, 20.0, 312.0]), ("Right", [28.5, 20.0, 312.0]), ("CopyA", [80.0, 20.0, 720.0])]);
+    assert_eq!(divider_places(&s), all);
+    run(&mut s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":divider_web(&["b", "a"])}));
+    assert_eq!(divider_places(&s), all, "in another order");
+}
+
+/// The bodies of a mirrored pattern of a web keep their names when its lines change places, as
+/// those of the pattern do.
+#[test]
+fn copies_of_a_webs_copies_keep_their_names() {
+    let mut s = plate_with_dividers(&["a", "b"]);
+    let web = s.doc.features.last().unwrap().id;
+    let pattern = json!({"features":["Web"],"dir1":[1,0,0],"count1":2,"spacing1":40,"name":"Row","body_names":["P-a","P-b"]});
+    run(&mut s, "solid.pattern.rectangular", pattern);
+    let plane = json!({"origin":[100,0,0],"normal":[1,0,0]});
+    run(&mut s, "solid.mirror", json!({"features":["Row"],"plane":plane,"body_names":["M-a","M-b"]}));
+    let named = divider_places(&s);
+    for (name, y) in [("Left", 5.0), ("Right", 35.0), ("P-a", 5.0), ("P-b", 35.0), ("M-a", 5.0), ("M-b", 35.0)] {
+        assert_eq!(named.get(name).map(|at| at[1]), Some(y), "{name} in {named:?}");
+    }
+    let edit = |s: &mut Session, params: Value| run(s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":params}));
+    edit(&mut s, divider_web(&["b", "a"]));
+    assert_eq!(divider_places(&s), named, "in another order");
+    // One body for all walls, and one for each group again.
+    let mut one = divider_web(&["b", "a"]);
+    one["body_per_group"] = json!(false);
+    edit(&mut s, one);
+    assert_eq!(divider_places(&s).into_keys().collect::<Vec<_>>(), ["M-b", "P-b", "Right"], "one body");
+    edit(&mut s, divider_web(&["b", "a"]));
+    let apart = divider_places(&s);
+    for name in ["M-b", "P-b", "Right"] {
+        assert_eq!(apart.get(name), named.get(name), "{name} apart again");
+    }
+}
+
+/// A pattern of a web and a peg that had one copy more stores more names than it has bodies. Only
+/// the names of the copies there are go by the lines, wherever the timeline's marker is, also where
+/// a line is cut in two.
+#[test]
+fn names_of_a_webs_copies_do_not_count_copies_there_are_no_more() {
+    let mut s = plate_with_dividers(&["a", "b"]);
+    let web = s.doc.features.last().unwrap().id;
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"corner":[8,20,3],"operation":"new","name":"Peg","body_name":"Peg"}));
+    let pattern = |count: usize| json!({"features":["Web","Peg"],"dir1":[1,0,0],"count1":count,"spacing1":40});
+    let made = run(&mut s, "solid.pattern.rectangular", pattern(3))["feature"].clone();
+    run(&mut s, "timeline.redefine", json!({"feature":made,"command":"solid.pattern.rectangular","params":pattern(2)}));
+    let named = divider_places(&s);
+    assert_eq!(named.len(), 6);
+    assert!(s.doc.features.last().unwrap().body_names.len() > 3, "names wait for the third copy");
+    let edit =
+        |s: &mut Session, curves: &[&str]| run(s, "timeline.redefine", json!({"feature":web,"command":"solid.web","params":divider_web(curves)}));
+    edit(&mut s, &["b", "a"]);
+    assert_eq!(divider_places(&s), named, "in another order");
+    let at = s.doc.features.iter().position(|f| f.id == web).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": at}));
+    edit(&mut s, &["a", "b"]);
+    run(&mut s, "timeline.rollback", json!({}));
+    assert_eq!(divider_places(&s), named, "rolled back");
+    run(&mut s, "sketch.edit", json!({"sketch":"R"}));
+    run(&mut s, "sketch.break", json!({"curve":"a","points":[[14, 5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(divider_places(&s), named, "a line cut in two");
+}
+
 /// #37901: a separate rib joined to its plate by a Combine is patterned with that Combine, and a
 /// copy can be skipped. The plate is 40 x 50 x 3 = 6000 mm³. The rib fills the gap from the plate's
 /// top (z = 3) to its sketch (z = 15): 30 x 2 x 12 = 720 mm³. Copies stand at y = 15, 25 and 35.

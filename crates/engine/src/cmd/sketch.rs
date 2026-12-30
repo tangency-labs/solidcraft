@@ -638,6 +638,7 @@ fn edit_solved_reading<T, U>(
     if let Some(rep) = rep.as_mut() {
         rep.forget_points(&gone);
     }
+    doc.follow_edited_webs(&s.doc, |webs| super::edit::model_with_webs(s, webs));
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok((out, rep))

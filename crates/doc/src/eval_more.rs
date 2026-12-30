@@ -632,7 +632,7 @@ fn apply_wall_groups(doc: &Document, st: &mut ModelState, f: &Feature, walls: Ve
         st.pattern_left_out.insert(f.id, idle);
     }
     let copies_per_source = f.kind.grouped_walls().map_or(0, <[String]>::len);
-    st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source, made_slots: firsts, shared });
+    st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source, made_slots: firsts, shared, webs: Vec::new() });
     Ok(())
 }
 

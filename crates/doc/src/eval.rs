@@ -2899,6 +2899,10 @@ pub struct PatternBodyLayout {
     /// each with the slot of that body ([`crate::web_bodies`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) shared: crate::web_bodies::SharedWalls,
+    /// For each copy of a Web with a body for each group of walls, the Web and the slot of the
+    /// copy's first wall, those of skipped and buried copies included. Its other walls follow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) webs: Vec<(u64, usize)>,
 }
 
 impl PatternBodyLayout {
@@ -31405,7 +31409,7 @@ fn pattern_bodies(
     if let FeatureKind::Pattern { pattern, join, .. } = &f.kind
         && (!skipped_instances(pattern).is_empty() || !skipped_members(pattern).is_empty() || (!join && !left_out.is_empty()))
     {
-        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: mats.len(), made_slots, shared: Vec::new() });
+        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: mats.len(), made_slots, shared: Vec::new(), webs: Vec::new() });
     }
     // Kept so the names stored for the left-out copies stay theirs when the session pins
     // the names the copies have now (`Feature::pattern_pins`).
@@ -34177,7 +34181,7 @@ fn line_in_box(b: &solidcraft_geom::Aabb3, o: Vec3, d: Vec3) -> Option<(f64, f64
 }
 
 /// The deepest a pattern or mirror reaches through patterns and mirrors of features (#395).
-const MAX_NESTING: usize = 8;
+pub(crate) const MAX_NESTING: usize = 8;
 
 /// The feature a pattern or mirror names as a source. Seeds are keyed by id (#1134): a
 /// reference that names no feature dangles, as a missing name did before.
@@ -36221,6 +36225,10 @@ struct ReplayBuilt {
     idle: Vec<usize>,
     /// The walls of a Web's copies that share a body with an earlier one, by output slot.
     shared: crate::web_bodies::SharedWalls,
+    /// The same walls by name place, where only the copies made or found buried have places.
+    shared_places: crate::web_bodies::SharedWalls,
+    /// How many copies of a Web with a body for each group of walls have such places.
+    web_copies: usize,
     /// Whether each copy's drill ends on the face it leaves, aligned with `reaches` (#34136).
     exits: Vec<Vec<bool>>,
     /// Extra regions read while building this source's copies (source tools before moving, or
@@ -37267,6 +37275,8 @@ fn replay_planned(
         let mut buried: Vec<(usize, usize)> = Vec::new();
         let mut idle: Vec<usize> = Vec::new();
         let mut shared_slots = crate::web_bodies::SharedWalls::new();
+        let mut shared_places = crate::web_bodies::SharedWalls::new();
+        let mut web_copies = 0usize;
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
@@ -37651,6 +37661,7 @@ fn replay_planned(
                 let walls = match more::rib_walls(doc, vals, &shown, src, Some(&m), &own, direction)? {
                     Ok(walls) => walls,
                     Err(why) => {
+                        web_copies += usize::from(grouped.is_some());
                         buried.push((placement.slot.number, copies.len()));
                         idle.extend((1..grouped.unwrap_or(1)).map(|_| copies.len()));
                         why_buried.get_or_insert(why);
@@ -37665,7 +37676,10 @@ fn replay_planned(
                         let before = walls.iter().filter(|(group, _)| group.first().is_some_and(|first| first < wall)).count();
                         copies.len() + before
                     }));
+                    let place = web_copies.saturating_mul(tools_per_placement);
+                    shared_places.extend(shared.iter().map(|(wall, first)| (place.saturating_add(*wall), place.saturating_add(*first))));
                     shared_slots.extend(shared.into_iter().map(|(wall, first)| (slot.saturating_add(wall), slot.saturating_add(first))));
+                    web_copies += 1;
                 }
                 // The copies of one placement are pieces apart from each other already.
                 let mut placed = Vec::new();
@@ -37771,6 +37785,8 @@ fn replay_planned(
             buried,
             idle,
             shared: shared_slots,
+            shared_places,
+            web_copies,
             probe_boxes,
             probe_rays,
             frame,
@@ -37833,7 +37849,7 @@ fn replay_planned(
         }
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
-        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, buried, idle, .. } = built;
+        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, buried, idle, shared_places, .. } = built;
         // A Combine whose tools are all left out (their features are suppressed) changes nothing,
         // and neither do its copies.
         if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
@@ -37881,6 +37897,7 @@ fn replay_planned(
                 let start = st.bodies.iter().filter(|b| b.feature == f.id).count();
                 let mut named = f.clone();
                 named.body_names = f.body_names.iter().skip(start).cloned().collect();
+                let name_slots = crate::web_bodies::name_places(&named.body_names, &name_slots, &shared_places);
                 apply_traced_with(doc, st, &named, copies, op, &targets, &[], &name_slots, &output_seeds, cut_slots)?;
             }
         }
@@ -38000,6 +38017,7 @@ fn replay_planned(
     let mut any_buried = false;
     let grouped = plan.iter().any(|(src, _, _)| src.kind.grouped_walls().is_some());
     let mut shared = crate::web_bodies::SharedWalls::new();
+    let mut webs: Vec<(u64, usize)> = Vec::new();
     // In a mixed plan the copies take the stored names in the order they are made. For each
     // buried copy, how many bodies of this feature come before the name it passes over.
     let mut gaps: Vec<usize> = Vec::new();
@@ -38572,10 +38590,22 @@ fn replay_planned(
                 }
             }
             // So does the place of a removed copy among the stored names a mixed plan passes over.
-            if !gaps.is_empty() {
+            if !keep_output_slots && (!gaps.is_empty() || !webs.is_empty()) {
                 let made: Vec<usize> = st.bodies.iter().enumerate().filter(|(_, b)| b.feature == f.id && !b.kept_removed).map(|(i, _)| i).collect();
                 for i in gone.iter().rev() {
                     if let Some(k) = made.iter().position(|m| m == i) {
+                        // The walls after it move one place on, and its own web's no longer follow
+                        // one another.
+                        let place = k + gaps.iter().filter(|at| **at <= k).count();
+                        webs.retain(|(web, first)| {
+                            let walls = doc.feature(*web).and_then(|g| g.kind.grouped_walls()).map_or(0, <[String]>::len);
+                            !(*first..first.saturating_add(walls)).contains(&place)
+                        });
+                        shared.retain(|(wall, first)| *wall != place && *first != place);
+                        let later = webs.iter_mut().map(|(_, first)| first).chain(shared.iter_mut().flat_map(|(wall, first)| [wall, first]));
+                        for at in later.filter(|at| **at > place) {
+                            *at -= 1;
+                        }
                         for at in gaps.iter_mut().filter(|at| **at > k) {
                             *at -= 1;
                         }
@@ -39156,6 +39186,10 @@ fn replay_planned(
                 crate::web_bodies::name_places(&f.body_names, &slots, &own_shared)
             };
             shared.extend(own_shared);
+            if src.kind.grouped_walls().is_some() {
+                let first = |copy: usize| next_output.saturating_add(copy.saturating_mul(tools_per_placement));
+                webs.extend((0..*placement_count).map(|copy| (src.id, first(copy))));
+            }
             let per_copy = placements_per_copy * tools_per_placement;
             let before = st.bodies.len();
             let output_slots = std::mem::take(&mut built.output_slots);
@@ -39192,6 +39226,11 @@ fn replay_planned(
             let made = st.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
             gaps.extend(built.buried.iter().map(|(_, at)| at).chain(&built.idle).map(|at| made + at));
         }
+        if built.web_copies > 0 {
+            let start = earlier + st.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
+            webs.extend((0..built.web_copies).map(|copy| (src.id, start.saturating_add(copy.saturating_mul(built.tools_per_placement)))));
+            shared.extend(built.shared_places.iter().map(|(wall, first)| (start.saturating_add(*wall), start.saturating_add(*first))));
+        }
         if built.copies.is_empty() {
             continue;
         }
@@ -39219,13 +39258,13 @@ fn replay_planned(
         flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
     }
     if keeps_layout && (skips || any_buried || grouped) {
-        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: next_output, made_slots, shared });
-    }
-    // Recorded so that the session keeps a buried copy's name in its place when it stores them.
-    if !gaps.is_empty() {
+        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: next_output, made_slots, shared, webs });
+    } else if !gaps.is_empty() || !webs.is_empty() && !matches!(f.kind, FeatureKind::Pattern { join: true, .. }) {
+        // Recorded so that the session keeps a buried copy's name in its place when it stores them,
+        // and the names of a Web's copies follow its curves. A Join names pieces, not copies.
         let made = st.bodies.iter().filter(|b| b.feature == f.id && !b.kept_removed).count();
         let slots = (0..made).map(|k| k + gaps.iter().filter(|&&at| at <= k).count()).collect();
-        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: made + gaps.len(), made_slots: slots, shared: Vec::new() });
+        st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: made + gaps.len(), made_slots: slots, shared, webs });
     }
     record(&mut previous, &mut produced, st);
     if missed > 0 {

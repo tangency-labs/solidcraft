@@ -2359,6 +2359,66 @@ fn a_saved_model_says_that_it_has_a_body_for_each_group_of_walls() {
     assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &older).is_err());
 }
 
+/// Which walls share a body is read after the edits before it in a batch, and past the timeline's
+/// marker: the body of all walls keeps its name when another line comes first, and not the one that
+/// waits for that line's wall.
+#[test]
+fn a_webs_body_keeps_its_name_in_a_batch_and_behind_the_marker() {
+    let mut s = plate_for_dividers();
+    let mut p = dividers(&["a", "b"]);
+    p["body_names"] = json!(["Left", "Right"]);
+    run(&mut s, "solid.web", p);
+    let web = s.doc.features.last().unwrap().id;
+    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let edit = |curves: &[&str]| json!({"feature":web,"set":{"curves":curves}});
+    t.set_defer_edit_refreshes(true);
+    run(&mut t, "timeline.edit", edit(&["a", "b", "c"]));
+    t.set_defer_edit_refreshes(false);
+    run(&mut t, "timeline.edit", edit(&["b", "a", "c"]));
+    check_dividers(&t, &[("Left", JOINED_DIVIDERS)], "in a batch");
+    run(&mut s, "timeline.edit", edit(&["a", "b", "c"]));
+    check_dividers(&s, &[("Left", JOINED_DIVIDERS)], "connected");
+    let at = s.doc.features.iter().position(|f| f.id == web).unwrap();
+    let redefine = json!({"feature":web,"command":"solid.web","params":dividers(&["b", "a", "c"])});
+    for (command, params) in [("timeline.edit", edit(&["b", "a", "c"])), ("timeline.redefine", redefine)] {
+        let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut t, "timeline.rollback", json!({"position": at}));
+        run(&mut t, command, params);
+        run(&mut t, "timeline.rollback", json!({}));
+        check_dividers(&t, &[("Left", JOINED_DIVIDERS)], command);
+        run(&mut t, "timeline.edit", edit(&["b", "a"]));
+        check_dividers(&t, &[("Left", DIVIDER), ("Right", DIVIDER)], "apart again");
+    }
+}
+
+/// An older version built the two walls as one body. They are built anew, a peg joined to one of
+/// them too, while a block that came out differently (10 x 10 x 12 when it was saved) is kept.
+#[test]
+fn a_saved_model_with_one_body_of_all_walls_keeps_its_other_bodies() {
+    let mut s = plate_for_dividers();
+    let mut p = dividers(&["a", "b"]);
+    p["body_names"] = json!(["Left", "Right"]);
+    run(&mut s, "solid.web", p);
+    let web = s.doc.features.last().unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[10,4,15],"operation":"join","participants":["Left"]}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[80,0,0],"operation":"new","body_name":"Block"}));
+    let block = s.doc.features.last().unwrap().id;
+    check_dividers(&s, &[("Left", DIVIDER + 8.0), ("Right", DIVIDER), ("Block", 1000.0)], "rebuilt");
+    let mut older = Session::new((*s.doc).clone());
+    let solidcraft_doc::FeatureKind::Rib { body_per_group, .. } = &mut older.doc_mut().feature_mut(web).unwrap().kind else { panic!("a web") };
+    *body_per_group = false;
+    run(&mut older, "timeline.edit", json!({"feature":block,"set":{"height":"12"}}));
+    assert!(rel(body_volume(&older, "Left"), 2.0 * DIVIDER + 8.0) < 1e-9);
+    let saved = older.model.saved(&older.doc).unwrap();
+    assert!(!saved.supports_web_groups(&s.doc));
+    let said = crate::cmd::open_saved_model::keep_saved_model(&mut s, &saved).join(" ");
+    assert!(said.contains("Block") && !said.contains("Left") && !said.contains("Right"), "{said}");
+    let volume = |name: &str| body_volume(&s, name);
+    for (name, expected) in [("Left", DIVIDER + 8.0), ("Right", DIVIDER), ("Block", 1200.0)] {
+        assert!(rel(volume(name), expected) < 1e-9, "{name}: {}", volume(name));
+    }
+}
+
 /// The first line is in free space, the second is buried in the block. Uniting
 /// the two walls first used to hide the loss of the second when cutting the block.
 #[test]
