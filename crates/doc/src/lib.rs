@@ -762,6 +762,26 @@ pub fn reselect_lost(text: &str) -> Option<&str> {
     read_reselect(text)?.2
 }
 
+const MAKER: &str = ": it uses a face or edge made by `";
+const MAKER_FAILED: &str = "`, which failed; fix `";
+const MAKER_FIRST: &str = "` first, the pick is kept";
+
+/// What a feature says whose pick is on a face of the feature `maker`, where that one failed itself:
+/// said in place of a [`DocError::Reselect`], as picking again can't help until `maker` builds.
+pub fn maker_failed_message(feature: &str, maker: &str) -> String {
+    format!("{feature}{MAKER}{maker}{MAKER_FAILED}{maker}{MAKER_FIRST}")
+}
+
+/// The feature and the failed one of a [`maker_failed_message`], read back from its text: `None` for
+/// any other message.
+pub fn maker_failed_parts(text: &str) -> Option<(&str, &str)> {
+    let (feature, rest) = text.split_once(MAKER)?;
+    // The maker's name stands there twice, and may hold any words.
+    let names = rest.strip_suffix(MAKER_FIRST)?;
+    let maker = names.get(..names.len().checked_sub(MAKER_FAILED.len())? / 2)?;
+    (names.strip_prefix(maker)?.strip_prefix(MAKER_FAILED)? == maker).then_some((feature, maker))
+}
+
 const LOST_ONE: &str = " is lost; delete the projection or project it again";
 const LOST_SEVERAL: &str = " projected references are lost: ";
 const LOST_MORE: &str = " and ";

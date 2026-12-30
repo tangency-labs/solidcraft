@@ -3196,6 +3196,60 @@ fn a_round_lists_every_edge_an_upstream_edit_removed() {
     assert_eq!(error(&s, "Round"), None);
 }
 
+/// A pick on a face of a feature that failed names that feature: nothing is there to pick again until
+/// it builds, and then the pick is found. A round on the lug's corner, and one on that round's end:
+/// `size` 0 is refused as the lug's height or as the first round's radius, and in a design opened
+/// again the words are the same. Where the lug's own outline was deleted, they still ask to pick again.
+#[test]
+fn a_pick_on_a_feature_that_failed_names_that_feature() {
+    let design = |height: &str, radius: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "size", "expression": "2 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": height, "operation": "new", "name": "Lug"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 1]], "radius": radius, "name": "First"}));
+        // The middle of the round's top edge.
+        let mid = 2.0 - std::f64::consts::SQRT_2;
+        run(&mut s, "solid.fillet", json!({"edges": [[mid, mid, 2]], "radius": 0.5, "name": "Second"}));
+        assert_eq!([error(&s, "First"), error(&s, "Second")], [None, None]);
+        s
+    };
+    let named = |feature: &str, maker: &str| Some(solidcraft_doc::maker_failed_message(feature, maker));
+    for (height, radius, failed) in [("2 mm", "size", "First"), ("size", "2 mm", "Lug")] {
+        let mut s = design(height, radius);
+        let picks = |s: &Session| ["First", "Second"].map(|n| s.doc.find_feature(n).unwrap().edge_names.clone());
+        let saved = picks(&s);
+        run(&mut s, "parameters.change", json!({"name": "size", "expression": "0 mm"}));
+        let says = |s: &Session, when: &str| {
+            assert!(error(s, failed).is_some_and(|e| solidcraft_doc::maker_failed_parts(&e).is_none()), "{failed} fails itself, {when}");
+            if failed == "Lug" {
+                assert_eq!(error(s, "First"), named("First", "Lug"), "{when}");
+            }
+            assert_eq!(error(s, "Second"), named("Second", failed), "{when}");
+            assert_eq!(picks(s), saved, "{when}");
+        };
+        says(&s, "changed");
+        let dir = tempfile::tempdir().unwrap();
+        run(&mut s, "file.save", json!({"path": dir.path().join("failed.sc")}));
+        let mut opened = crate::session();
+        run(&mut opened, "doc.open", json!({"path": dir.path().join("failed.sc")}));
+        says(&opened, "opened");
+        run(&mut opened, "timeline.compute_all", json!({}));
+        says(&opened, "computed again");
+        run(&mut opened, "parameters.change", json!({"name": "size", "expression": "2 mm"}));
+        assert_eq!(["Lug", "First", "Second"].map(|n| error(&opened, n)), [None, None, None], "{failed} builds again");
+    }
+
+    let mut s = design("2 mm", "2 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(error(&s, "Lug").is_some());
+    assert!(reselect(&s, "First").is_some() && reselect(&s, "Second").is_some(), "{:?}, {:?}", error(&s, "First"), error(&s, "Second"));
+}
+
 /// A rounded clearance barely enters the walls of a pocket. Its small spherical caps
 /// are new cut faces, even when their entire display mesh lies near a pocket plane.
 #[test]

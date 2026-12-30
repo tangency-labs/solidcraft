@@ -708,6 +708,7 @@ fn eval_component_chain(
         let cached = CachedEval {
             error: None,
             error_code: None,
+            failed_itself: false,
             warning,
             import_report,
             repair,

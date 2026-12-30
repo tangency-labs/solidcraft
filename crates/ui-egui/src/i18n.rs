@@ -797,6 +797,9 @@ impl LocaleNames for Locale {
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
+        if let Some((feature, maker)) = solidcraft_engine::doc::maker_failed_parts(text) {
+            return tr!(self, "diagnostic.pick_maker_failed", feature = &self.given_name(feature), maker = &self.given_name(maker));
+        }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
             // Where the message describes what is gone, that is shown in place of the saved name.
             let described = solidcraft_engine::doc::reselect_lost(text)
@@ -1979,6 +1982,21 @@ mod tests {
                 let translated = locale.diagnostic(&message);
                 assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");
             }
+        }
+    }
+
+    /// A pick on a face of a feature that failed is said in each language with both names as given.
+    #[test]
+    fn a_pick_on_a_failed_feature_keeps_both_names() {
+        install();
+        let message = solidcraft_engine::doc::maker_failed_message("Fillet {2}", "Rim `, which failed; fix ` {5}");
+        assert_eq!(solidcraft_engine::doc::maker_failed_parts(&message), Some(("Fillet {2}", "Rim `, which failed; fix ` {5}")));
+        assert_eq!(solidcraft_engine::doc::reselect_parts(&message), None);
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "de", "eu", "he", "ja", "ko", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(&message);
+            assert_ne!(translated, message, "{language}");
+            assert!(translated.contains("Fillet {2}") && translated.contains("{5}"), "{language}: {translated}");
         }
     }
 
