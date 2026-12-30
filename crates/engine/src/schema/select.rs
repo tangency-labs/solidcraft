@@ -247,7 +247,9 @@ pub enum EdgeConvexity {
 /// name the edge together; without them, the last selected edge. `face` says which of the edge's
 /// faces gives the loop. Without it, a flat face comes before a curved one (a fillet or a hole's
 /// wall), then a face with more than one loop (the edge bounds a pocket, a hole or a boss on it),
-/// then the face with the lowest index. The loop follows the face, so a vertex where three or more
+/// then the face with the lowest index. A free edge of a sheet, with only one face, gives without
+/// `face` the loop of free edges round the opening it bounds, across as many faces as it takes, as
+/// Patch closes it. The loop follows the face, so a vertex where three or more
 /// edges meet does not make the choice ambiguous. A mesh body has no edge loops and is refused.
 /// Not an undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -258,7 +260,8 @@ pub struct EdgeLoopParams {
     pub body: Option<String>,
     /// The index of an edge of that body. Given with `body`; default: the last selected edge.
     pub edge: Option<usize>,
-    /// The index of the face whose loop is selected: one of the edge's faces.
+    /// The index of the face whose loop is selected: one of the edge's faces. Give it to take the
+    /// loop round a sheet's face from one of its free edges.
     pub face: Option<usize>,
     /// Add the loop to the current selection instead of replacing it. Default: false.
     pub add: Option<bool>,
@@ -269,7 +272,7 @@ pub struct EdgeLoopParams {
 pub struct EdgeLoopResult {
     /// How many items are selected now.
     pub selected: usize,
-    /// The face whose loop was selected.
+    /// The face whose loop was selected; for a sheet's opening, the face of the edge given.
     pub face: usize,
     /// The loop's edges, in the order the loop runs, each once.
     pub edges: Vec<usize>,

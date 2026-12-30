@@ -4403,8 +4403,8 @@ fn select_sharp_edges(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// `select.edge_loop`: the loop of edges around one of an edge's faces, from the body's exact
-/// topology (#18094). See [`EdgeLoopParams`] for which face gives the loop.
+/// `select.edge_loop`: the loop of edges around one of an edge's faces, or round the opening of a
+/// sheet that a free edge bounds, from the body's exact topology (#18094, #18126). See [`EdgeLoopParams`] for which face gives the loop.
 fn select_edge_loop(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "select.edge_loop";
     let request: EdgeLoopParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
@@ -4428,12 +4428,11 @@ fn select_edge_loop(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("`{name}` is a mesh body: it has no edge loops")));
     }
     let wanted = u32::try_from(edge).ok().filter(|_| edge < topology.edge_count()).ok_or_else(|| bad(CMD, format!("no edge {edge} of `{name}`")))?;
-    let face_loops: Vec<Vec<TopoLoop>> = (0..topology.face_count()).map(|f| topology.face_loops(f).unwrap_or_default()).collect();
+    let face_loops: BTreeMap<usize, Vec<TopoLoop>> = (0..topology.face_count()).map(|f| (f, topology.face_loops(f).unwrap_or_default())).collect();
     // Each face's loop that runs along the edge (a face holds an edge in one loop; a seam twice in it).
     let loops: Vec<(usize, &[(u32, bool)])> = face_loops
         .iter()
-        .enumerate()
-        .filter_map(|(f, face)| {
+        .filter_map(|(&f, face)| {
             face.iter().find_map(|l| match l {
                 TopoLoop::Edges(edges) if edges.iter().any(|(e, _)| *e == wanted) => Some((f, edges.as_slice())),
                 _ => None,
@@ -4447,15 +4446,20 @@ fn select_edge_loop(s: &mut Session, p: &Value) -> Result<Value> {
         None => loops
             .iter()
             .max_by_key(|(f, _)| {
-                let several_loops = face_loops.get(*f).is_some_and(|face| face.len() > 1);
+                let several_loops = face_loops.get(f).is_some_and(|face| face.len() > 1);
                 (body.body.planar_face(*f).is_some(), several_loops, std::cmp::Reverse(*f))
             })
             .ok_or_else(|| bad(CMD, format!("edge {edge} of `{name}` bounds no face")))?,
     };
     let (face, used) = *chosen;
+    // The free edge of a sheet: the opening it bounds, which runs on along the faces beside this
+    // one, is what gets closed; the face round it is still there by `face` (#18126).
+    let uses = edge_uses(&face_loops);
+    let opening = (request.face.is_none() && uses.get(&edge).is_some_and(|u| u.len() == 1))
+        .then(|| boundary_walks(&face_loops, &uses).into_iter().find(|walk| walk.contains(&edge)))
+        .flatten();
     let mut edges: Vec<usize> = Vec::new();
-    for (e, _) in used {
-        let e = *e as usize;
+    for e in opening.unwrap_or_else(|| used.iter().map(|(e, _)| *e as usize).collect()) {
         if !edges.contains(&e) {
             edges.push(e);
         }
@@ -4739,18 +4743,7 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
         None => (0..topology.face_count()).collect(),
     };
     let face_loops: BTreeMap<usize, Vec<TopoLoop>> = set.iter().map(|&f| (f, topology.face_loops(f).unwrap_or_default())).collect();
-    // Every use of an edge in the set's loops: (face, loop, place in the loop). One use is the
-    // boundary; two are an edge between two faces of the set, or a seam of one face.
-    let mut uses: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
-    for f in &set {
-        for (l, lp) in face_loops.get(f).map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
-            if let TopoLoop::Edges(edges) = lp {
-                for (i, (e, _)) in edges.iter().enumerate() {
-                    uses.entry(*e as usize).or_default().push((*f, l, i));
-                }
-            }
-        }
-    }
+    let uses = edge_uses(&face_loops);
     let loops = boundary_walks(&face_loops, &uses);
     if loops.is_empty() {
         return Err(bad(CMD, if face_set { format!("the faces of `{name}` have no boundary") } else { format!("`{name}` has no free edges") }));
@@ -4781,6 +4774,22 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
     let result =
         crate::schema::select::BoundaryResult { selected, body: name, edges, loops: kept.len(), holes_left: left.len(), param_warnings: Vec::new() };
     reply(CMD, result)
+}
+
+/// Every use of an edge in the loops of a face set: (face, loop, place in the loop). One use is
+/// the boundary; two are an edge between two faces of the set, or a seam of one face.
+fn edge_uses(face_loops: &BTreeMap<usize, Vec<TopoLoop>>) -> BTreeMap<usize, Vec<(usize, usize, usize)>> {
+    let mut uses: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for (f, loops) in face_loops {
+        for (l, lp) in loops.iter().enumerate() {
+            if let TopoLoop::Edges(edges) = lp {
+                for (i, (e, _)) in edges.iter().enumerate() {
+                    uses.entry(*e as usize).or_default().push((*f, l, i));
+                }
+            }
+        }
+    }
+    uses
 }
 
 /// The closed walks round the boundary of a face set: each boundary edge (one use in the set) is
