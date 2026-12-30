@@ -237,9 +237,8 @@ pub(crate) fn solids_apart(solids: &[Body], changed: &BTreeSet<usize>) -> Result
 
 /// Whether the solids `a` and `b` share no space, though they may touch. Where the test of their
 /// faces does not decide (walls that lie on each other along a slanted cut), their booleans are
-/// asked: nothing is in both, `a` less `b` holds as much as `a`, and `b` less `a` as much as `b`. Two
-/// of these must say so and none otherwise; the third is asked only where one of the first two is
-/// refused. `false` where they don't tell.
+/// asked: nothing is in both, `a` less `b` holds as much as `a`, and `b` less `a` as much as `b`. The
+/// third is asked only where one of the first two is refused ([`said_apart`]).
 ///
 /// # Errors
 /// A stop.
@@ -251,22 +250,26 @@ fn share_no_space(a: &Body, b: &Body) -> Result<bool> {
     if let Some(apart) = apart {
         return Ok(apart);
     }
-    // each `None` where it is refused
-    let nothing_in_both = unless_stopped(crate::boolean(a, b, BoolOp::Intersect))?.map(|both| both.is_none());
     let volume = |b: &Body| unless_stopped(b.measured_volume());
     let kept_whole = |a: &Body, b: &Body| -> Result<Option<bool>> {
         let Some(left) = unless_stopped(crate::boolean(a, b, BoolOp::Cut))? else { return Ok(None) };
         let Some(left) = left else { return Ok(Some(false)) };
         Ok(volume(a)?.zip(volume(&left)?).map(|(whole, left)| (whole - left).abs() <= SWEPT_SHARE * whole))
     };
-    let mut said = vec![nothing_in_both];
-    if nothing_in_both != Some(false) {
+    let mut said = vec![unless_stopped(crate::boolean(a, b, BoolOp::Intersect))?.map(|both| both.is_none())];
+    for (a, b) in [(a, b), (b, a)] {
+        if said.contains(&Some(false)) || said_apart(&said) {
+            break;
+        }
         said.push(kept_whole(a, b)?);
     }
-    if said.contains(&None) && !said.contains(&Some(false)) {
-        said.push(kept_whole(b, a)?);
-    }
-    Ok(!said.contains(&Some(false)) && said.iter().flatten().count() >= 2)
+    Ok(said_apart(&said))
+}
+
+/// Whether the answers `said`, each whether two solids are apart and `None` where it was refused, tell
+/// that they are: two of them say so. One that finds them in each other is never outvoted.
+fn said_apart(said: &[Option<bool>]) -> bool {
+    !said.contains(&Some(false)) && said.iter().flatten().count() >= 2
 }
 
 /// The body with its flat face moved by `along`, where the kernel refused the move because an edge
@@ -1101,4 +1104,39 @@ fn source(body: &Body, face: usize, sheet: &Body, swept: &Body, g: usize) -> Opt
     let from =
         sheet.history()?.edges.get(edge)?.origins.iter().find_map(|o| if let EdgeOrigin::Edge { edge, .. } = o { Some(*edge) } else { None })?;
     faces_of(body.record().edges.get(from)?).into_iter().find(|&f| f != face)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_answer_that_finds_an_overlap_is_never_outvoted() {
+        let all = [None, Some(false), Some(true)];
+        for a in all {
+            for b in all {
+                for c in all {
+                    let said = [a, b, c];
+                    let apart = said.iter().filter(|s| **s == Some(true)).count();
+                    assert_eq!(said_apart(&said), apart >= 2 && !said.contains(&Some(false)), "{said:?}");
+                }
+            }
+        }
+        assert!(!said_apart(&[Some(true)]), "one answer is not enough");
+        assert!(!said_apart(&[Some(true), Some(true), Some(false)]));
+    }
+
+    /// Two blocks with a wall on each other are apart; one that stands into the other by 0.001 mm is
+    /// not, whichever is asked about first.
+    #[test]
+    fn blocks_that_touch_are_apart_and_blocks_that_overlap_are_not() {
+        let block = |x: f64| crate::build::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 20.0, 30.0)).unwrap();
+        let one = block(0.0);
+        for (x, apart) in [(10.0, true), (9.999, false), (5.0, false), (25.0, true)] {
+            let other = block(x);
+            assert_eq!(share_no_space(&one, &other).unwrap(), apart, "{x}");
+            assert_eq!(share_no_space(&other, &one).unwrap(), apart, "{x}, asked the other way round");
+        }
+    }
 }

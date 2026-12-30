@@ -351,7 +351,7 @@ fn a_round_saved_on_an_edge_between_two_solids_is_found_on_their_rim() {
     let rim = [15.0, 15.0, 20.0];
     let mut s = crate::session();
     block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
-    run(&mut s, "solid.split_body", json!({"body": "P", "plane": {"origin": [20, 15, 10], "normal": [1.0, 0.2, 0.5]}}));
+    run(&mut s, "solid.split_body", json!({"body": "P", "plane": {"origin": [20, 15, 10], "normal": [1.0, 0.0, 0.5]}}));
     sew(&mut s, &["P", "P (1)"], 12);
     let edges = run(&mut s, "model.edges", json!({"body": "Sewn"}));
     let at_rim: Vec<Vec<String>> = (edges["edges"].as_array().unwrap().iter())
