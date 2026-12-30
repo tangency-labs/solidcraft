@@ -1586,12 +1586,12 @@ mod tests {
             let volume = crate::measure::measure_mass(&round).unwrap().volume;
             assert!((volume - want).abs() < 1e-6, "{volume} != {want}");
             assert_eq!(crate::offset_surface(&block, &[0], 1.0, 0.01).unwrap().face_count(), 1);
-            does_not_take(tetra().unwrap_err());
+            assert!(tetra().unwrap().is_mesh(), "triangles are no kernel's");
+            does_not_take(crate::tspline::sheet(&crate::tspline::flat_cage([10.0; 2], [2; 2], 3).unwrap(), false).unwrap_err());
             let boxed = box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
             does_not_take(crate::offset_surface(&boxed, &[0], 1.0, 0.01).unwrap_err());
             does_not_take(fillet(&boxed, &[v(5.0, 0.0, 0.0)], 2.0).unwrap_err());
         });
-        assert!(WorkKernel::solidcore().run(tetra).is_ok() && tetra().is_ok());
     }
 
     /// Bodies an operation finds inside its arguments, and bodies cut at a plane, are held to the

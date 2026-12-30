@@ -618,7 +618,6 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
 #[allow(clippy::too_many_arguments)]
 pub fn mesh_body(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Body> {
     let _ = which(OpKind::Exchange);
-    crate::held_kernel::only_solidcore(&[], OpKind::Exchange.name())?;
     solidcraft_kernel_solidcore::mesh_body(positions, triangles)
 }
 
