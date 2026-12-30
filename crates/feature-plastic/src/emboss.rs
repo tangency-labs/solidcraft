@@ -836,6 +836,36 @@ fn runs_on_from_flat(
     Ok(flat::tangent_flats(body, surfaces, face, wall, span, heights, true, tol).iter().any(|f| f.x.abs() <= tol * 10.0))
 }
 
+/// How far a wrap reaches round a wall, its own part `wall` and the faces it carries on onto.
+fn strip_round(flats: &[flat::Flat], wall: (f64, f64)) -> (f64, f64) {
+    let lo = flats.iter().filter(|f| f.side < 0.0).map(|f| f.x - f.width).fold(wall.0, f64::min);
+    let hi = flats.iter().filter(|f| f.side > 0.0).map(|f| f.x + f.width).fold(wall.1, f64::max);
+    (lo, hi)
+}
+
+/// Whether raised profiles lie, round the wall face `face`, within what a wrap on it reaches.
+#[allow(clippy::too_many_arguments)]
+fn wrap_holds(
+    body: &Body,
+    surfaces: &[Option<Surf>],
+    face: usize,
+    wall: &flat::Axes,
+    span: (f64, f64),
+    plane: &Plane,
+    regions: &[Region2],
+    tol: f64,
+) -> Result<bool> {
+    let Some(heights) = face_axial_bounds(body, face, wall.o, wall.axis)? else { return Ok(false) };
+    let along = |direction: Vec3| cad_geom::vector::distance_along(arr(plane.origin), arr(wall.o), arr(direction));
+    let Some(segs) = wall_segments(plane, regions, along(wall.tangent), along(wall.axis), wall.tangent, wall.axis) else {
+        return Ok(false);
+    };
+    let flats = flat::tangent_flats(body, surfaces, face, wall, span, heights, true, tol);
+    let (lo, hi) = strip_round(&flats, (span.0 * wall.r, span.1 * wall.r));
+    let (lo, hi) = (Vec2::new(lo + tol, f64::NEG_INFINITY), Vec2::new(hi - tol, f64::INFINITY));
+    Ok(segs.iter().all(|s| clear_within(*s, lo, hi, tol, &mut 256)))
+}
+
 /// Whether faces `a` and `b` of `body` share a straight edge.
 fn meet_along_a_line(body: &Body, a: usize, b: usize) -> bool {
     let edges = |f: usize| -> Vec<u32> { body.topology().face_edge_loops(f).unwrap_or_default().into_iter().flatten().map(|(e, _)| e).collect() };
@@ -962,6 +992,12 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         if candidates.iter().any(|c| !from_flat.contains(&c.0)) {
             candidates.retain(|c| !from_flat.contains(&c.0));
         }
+        // Two rounds that meet along the line the sketch touches.
+        let meeting = match candidates.as_slice() {
+            [first, second] if from_flat.contains(&first.0) && meet_along_a_line(body, first.0, second.0) => Some([*first, *second]),
+            _ => None,
+        };
+        let mut anchor = anchor;
         if candidates.len() > 1
             && let Some(at) = anchor
         {
@@ -976,6 +1012,24 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             }
             candidates = picked;
         }
+        // The wrap from either of the two follows both, but each carries on past its own far edge
+        // only, onto a face tangent there. The round picked (or the first) stands unless the
+        // profiles need the other one's.
+        if let Some([first, second]) = meeting
+            && let Some(kept) = candidates.first().copied()
+        {
+            let other = if kept.0 == first.0 { second } else { first };
+            let holds = |c: &(usize, Vec3, Vec3, f64, bool, Vec3, Vec3, f64, f64)| {
+                let axes = flat::Axes { o: c.1, axis: c.2, radial: c.5, tangent: c.6, r: c.3 };
+                wrap_holds(body, &surfaces, c.0, &axes, (c.7, c.8), plane, regions, tol)
+            };
+            candidates = if !holds(&kept)? && holds(&other)? {
+                anchor = None;
+                vec![other]
+            } else {
+                vec![kept]
+            };
+        }
         let chosen = match candidates.as_slice() {
             [] => {
                 // A wall whose boundary could not be read says why, not only that it was passed over.
@@ -983,8 +1037,6 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 return Err(fail(&format!("sketch must be tangent to one cylindrical wall, outside or inside, clear of its seam{why}")));
             }
             [one] => *one,
-            // Two rounds that meet along the line the sketch touches: the wrap is the same from either.
-            [first, second] if from_flat.contains(&first.0) && meet_along_a_line(body, first.0, second.0) => *first,
             [first, ..] if from_flat.contains(&first.0) => {
                 return Err(fail(
                     "the profiles run off the flat face onto a round on each side of it, which is not supported yet; emboss each side on its own",
@@ -1042,8 +1094,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         } else {
             Vec::new()
         };
-        let strip_lo = flats.iter().filter(|f| f.side < 0.0).map(|f| f.x - f.width).fold(alo * r, f64::min);
-        let strip_hi = flats.iter().filter(|f| f.side > 0.0).map(|f| f.x + f.width).fold(ahi * r, f64::max);
+        let (strip_lo, strip_hi) = strip_round(&flats, (alo * r, ahi * r));
         // An infinite cylinder can be tangent while its finite wall is far from
         // the selected footprint. Conservative analytic/control-polygon bounds
         // exclude that body before unsupported-profile or depth diagnostics.
@@ -3839,15 +3890,17 @@ mod tests {
 
     /// A block whose side is two tangent rounds: radius 10 about the origin from (-10, 0) by (0, -10)
     /// to (10, 0), then radius 20 about (-10, 0) on to (-10, 20), closed by the line x = -10; 10 tall.
-    fn two_rounds() -> Body {
+    /// `first` is the piece of the outline it starts with, which the order of the faces follows.
+    fn two_rounds(first: usize) -> Body {
         let pi = std::f64::consts::PI;
-        let outline = Loop2 {
+        let mut outline = Loop2 {
             segs: vec![
                 Seg2::Arc { center: Vec2::ZERO, radius: 10., start: pi, sweep: pi },
                 Seg2::Arc { center: Vec2::new(-10., 0.), radius: 20., start: 0., sweep: pi / 2. },
                 Seg2::Line { a: Vec2::new(-10., 20.), b: Vec2::new(-10., 0.) },
             ],
         };
+        outline.segs.rotate_left(first);
         solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0., 10.).unwrap().remove(0)
     }
 
@@ -3855,7 +3908,7 @@ mod tests {
     /// from a sketch that touches one of them inside, and from one that touches both on that line.
     #[test]
     fn a_raised_wrap_carries_on_onto_a_second_round() {
-        let body = two_rounds();
+        let body = two_rounds(0);
         let before = volume(&body);
         let c = 5. * std::f64::consts::PI;
         // What a profile's area on each round adds, 0.5 high: a slice of a ring.
@@ -3897,6 +3950,19 @@ mod tests {
                 assert!(result.validity().is_empty(), "{name}");
                 let (change, want) = (volume(&result) - before, added(on_small, on_big));
                 assert!((change - want).abs() < 1e-4, "{name} at {at:?}: {change} vs {want}");
+            }
+        }
+        // Over the big round, the whole small one and onto the flat side past it, which only the small
+        // round's wrap reaches: whichever round comes first in the body or was picked.
+        for first in 0..3 {
+            let body = two_rounds(first);
+            let regions = [rect(-33., 4.)];
+            let (_, at) = infer_unpicked_cylinder_emboss(&body, &on_line, &regions, 0.5).unwrap().map(|(f, at, _)| (f, at)).expect("a round");
+            for at in [at, Vec3::new(0., -10., 5.), Vec3::new(20. * h - 10., 20. * h, 5.)] {
+                let result = emboss_cylinder_at(&body, at, &on_line, &regions, 0.5).unwrap_or_else(|e| panic!("{first} at {at:?}: {e}"));
+                assert_eq!(result.shell_count(), 1, "{first}");
+                let (change, want) = (volume(&result) - before, added(8. * c, 16.) + 4. * (33. - 2. * c) * 0.5);
+                assert!((change - want).abs() < 1e-4, "{first} at {at:?}: {change} vs {want}");
             }
         }
         // Past the big round's far edge, 10π on from the line, nothing carries it on.
