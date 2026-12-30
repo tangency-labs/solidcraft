@@ -1959,7 +1959,11 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// A POLY_LOOP (ISO 10303-42: a closed polygon of points) as edge uses: a line from each
     /// point to the next and from the last back to the first, a point written twice in a row
     /// skipped. Each point is a vertex and each side an edge, shared with every other loop that
-    /// has the same two points, as the faces of a FACETED_BREP share them.
+    /// has the same two points, as the faces of a FACETED_BREP share them. A side shorter than the
+    /// tolerance is an edge too, as a short EDGE_CURVE is: [`feature_tolerance`] then has the solid
+    /// read at a tolerance that tells its ends apart. Two points closer than any edge the kernel
+    /// keeps ([`SHORTEST_EDGE`]) are one corner: joined, and the loop runs on without that side, as
+    /// an EDGE_LOOP does without a line of no length.
     fn poly_loop(&mut self, lp_id: u64, edges_so_far: &mut usize) -> R<Vec<(u32, bool)>> {
         let lp = entity(self.ex, lp_id)?;
         let mut pts = refs(lp.params().get(1), "poly loop")?;
@@ -1982,8 +1986,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             let (va, vb) = (self.point_vertex(key.0)?, self.point_vertex(key.1)?);
             let (pa, pb) = (self.asm.point(va)?, self.asm.point(vb)?);
-            if v3(pa).dist(v3(pb)) <= self.asm.tol {
-                return Err(format!("poly loop #{lp_id}: a side of no length"));
+            if v3(pa).dist(v3(pb)) < SHORTEST_EDGE && self.meet(va, vb)? {
+                continue;
             }
             let e = index(self.asm.edges.len())?;
             self.asm.edges.push(EdgeB {
@@ -1997,6 +2001,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             });
             self.poly_edges.insert(key, e);
             uses.push((e, forward));
+        }
+        if uses.is_empty() {
+            return Err(format!("poly loop #{lp_id} has only sides of no length"));
         }
         Ok(uses)
     }
