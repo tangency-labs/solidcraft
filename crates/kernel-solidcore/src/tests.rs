@@ -375,6 +375,12 @@ fn a_small_rim_round_builds_on_a_primitive_cylinder_as_on_an_extruded_one() {
 fn hostile_inputs_are_errors() {
     assert!(extrude(&Plane::XY, &[rect(1.0, 1.0)], 0.0, 0.0).is_err());
     assert!(extrude(&Plane::XY, &[rect(1.0, 1.0)], 0.0, f64::NAN).is_err());
+    // a distance within the tolerance leaves no walls: refused with a reason (#42645)
+    for thin in [5e-7, 2.5e-6, 1e-5] {
+        let why = extrude(&Plane::XY, &[rect(20.0, 9.0)], 0.0, thin).unwrap_err().to_string();
+        assert!(why.contains("the extrusion is too thin"), "{thin}: {why}");
+    }
+    assert_eq!(extrude(&Plane::XY, &[rect(20.0, 9.0)], 0.0, 2e-5).unwrap()[0].face_count(), 6);
     assert!(extrude(&Plane::XY, &[], 0.0, 1.0).is_err());
     assert!(extrude(&Plane::XY, &[rect(0.0, 1.0)], 0.0, 1.0).is_err());
     assert!(box_solid(Vec3::ZERO, Vec3::new(1.0, 0.0, 1.0)).is_err());
@@ -4564,6 +4570,48 @@ fn edges_may_reach_never_rules_out_an_edge_within_reach() {
     assert!(ruled_out > checked / 4, "{ruled_out} of {checked} ruled out");
 }
 
+/// #42580: `Body::edges_within` finds an edge by any point on its own curve, that edge alone away
+/// from its ends, and measures it exactly. On a tilted cylinder (its rims and its seam), a cone, a
+/// spring of twelve turns, and a plate whose side is the cubic y = 100 t (t - 1/2)(t - 1) over
+/// x = 100 t: halfway it is back on the line between its ends, and its two ends run the same way,
+/// so neither tells it from a straight edge, but at t = 1/4 it is 4.6875 off that line. The
+/// plate's lower edges lie in z = 0, so a point half a millimetre under one is that far from it.
+#[test]
+fn edges_within_finds_every_edge_by_a_point_on_its_curve() {
+    let v = |x: f64, y: f64| Vec2::new(x, y);
+    let bend = Seg2::Cubic { p0: v(0.0, 0.0), p1: v(100.0 / 3.0, 50.0 / 3.0), p2: v(200.0 / 3.0, -50.0 / 3.0), p3: v(100.0, 0.0) };
+    let sides = [(v(100.0, 0.0), v(100.0, 60.0)), (v(100.0, 60.0), v(0.0, 60.0)), (v(0.0, 60.0), v(0.0, 0.0))].map(|(a, b)| Seg2::Line { a, b });
+    let outer = Loop2 { segs: std::iter::once(bend).chain(sides).collect() };
+    let plate = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 5.0).unwrap().pop().unwrap();
+    let quarter = Vec3::new(25.0, 4.6875, 0.0);
+    let [(side, off)] = plate.edges_within(quarter, 1e-6).unwrap()[..] else { panic!("one edge passes through {quarter:?}") };
+    assert!(off < 1e-9, "{off}");
+    let under = plate.edges_within(quarter - Vec3::Z * 0.5, 0.6).unwrap();
+    assert!(matches!(under[..], [(e, off)] if e == side && (off - 0.5).abs() < 1e-9), "{under:?}");
+    assert_eq!(plate.edges_within(quarter - Vec3::Z * 0.5, 0.4).unwrap(), []);
+    let square = Region2 { outer: Loop2::polygon(&[v(18.0, -2.0), v(22.0, -2.0), v(22.0, 2.0), v(18.0, 2.0)]), holes: vec![] };
+    let spring = sweep_helix(&Plane::XZ, &square, Vec3::ZERO, Vec3::Z, 8.0, 12.0).unwrap();
+    let pin = cylinder(Vec3::new(3.0, -2.0, 1.0), Vec3::new(0.3, 0.4, 1.0), 6.0, 15.0).unwrap();
+    let half = Region2 { outer: Loop2::polygon(&[v(0.0, 0.0), v(9.0, 0.0), v(0.0, 12.0)]), holes: vec![] };
+    let cone = revolve(&Plane::XZ, &[half], Vec2::ZERO, Vec2::Y, 2.0 * PI);
+    for (what, body) in [("plate", plate), ("spring", spring), ("cylinder", pin), ("cone", cone.unwrap().pop().unwrap())] {
+        let mut found = 0;
+        for e in 0..body.edge_count() {
+            let Some(curve) = body.edge_curve(e).filter(|c| c.tangent(c.interval()[0]).is_some()) else { continue };
+            let [t0, t1] = curve.interval();
+            for k in 0..23 {
+                let on = curve.point(t0 + (t1 - t0) * (f64::from(k) + 0.6) / 23.0).unwrap();
+                let near = body.edges_within(on, 1e-6).unwrap();
+                assert!(matches!(near[..], [(f, off)] if f == e && off < 1e-8), "{what}: edge {e} at {on:?}: {near:?}");
+                found += 1;
+            }
+        }
+        assert!(found >= 2 * 23, "{what}: {found} points");
+        assert_eq!(body.edges_within(Vec3::new(f64::NAN, 0.0, 0.0), 1.0).unwrap(), [], "{what}");
+        assert_eq!(body.edges_within(Vec3::new(1e3, 1e3, 1e3), 1.0).unwrap(), [], "{what}");
+    }
+}
+
 /// Boolean identities on primitives the robustness runs found failing: cylinders tangent to box
 /// faces from inside and out, crossing cylinders touching along a line (their seams used to lie
 /// exactly where the other body cut them).
@@ -8478,6 +8526,33 @@ fn boxes_whose_edges_cross_by_a_hair_combine_in_every_turn() {
                 });
                 assert!((v - whole).abs() <= 1e-9 * 2000.0, "{row}: {v} for {whole}");
             }
+        }
+    }
+}
+
+/// #29806: two boxes whose edges cross deeper than the tolerance (1e-5) join to one body, whichever
+/// way the scene is turned. From 1.16e-5 to 1.41e-5 the first reading, of the short lines between
+/// the crossings as running along the edges, makes two valid bodies that touch at a point. Up to
+/// the tolerance the edges do only touch.
+#[test]
+fn boxes_whose_edges_cross_by_a_hair_join_to_one_body() {
+    let h = 0.5f64.sqrt();
+    let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for (depth, pieces) in [(9e-6, 2), (1.01e-5, 1), (1.1e-5, 1), (1.2e-5, 1), (1.3e-5, 1), (1.41e-5, 1), (1.45e-5, 1), (3e-5, 1)] {
+        let mut a = box_solid(Vec3::new(-5.0, -10.0, -10.0), Vec3::new(5.0, 0.0, 0.0)).unwrap();
+        let b = box_solid(Vec3::new(0.0, 0.0, -10.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let s = -depth * h;
+        // turned 45 degrees about z, then about x: its edge runs along (0, -1, 1), `depth` inside a
+        let mut b = transform_matrix(&b, [[h, 0.5, 0.5, 0.0], [-h, 0.5, 0.5, 0.0], [0.0, -h, h, 0.0], [0.0, s, s, 1.0]]).unwrap();
+        for quarters in 0..4 {
+            let row = format!("depth {depth:e}, {quarters} quarter turns");
+            for (way, made) in [("boolean", boolean(&a, &b, BoolOp::Union).map(Option::unwrap)), ("union_all", union_all(&[&a, &b]))] {
+                let made = made.map_err(|e| format!("{row}, {way}: {e}")).unwrap();
+                assert!(made.validity().is_empty(), "{row}, {way}: {:?}", made.validity());
+                assert_eq!(made.material_region_count(), pieces, "{row}, {way}");
+                assert!((measure(&made).unwrap().volume - 3000.0).abs() <= 3e-6, "{row}, {way}");
+            }
+            (a, b) = (transform_matrix(&a, quarter).unwrap(), transform_matrix(&b, quarter).unwrap());
         }
     }
 }

@@ -47,6 +47,16 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
     .map(|made| made.inherit_split_lines(&[body]))
 }
 
+/// A body the registered kernel made from `body` in a later step of the operation that made `body`
+/// itself from no operands (a loft kept between two of its sections), held, with its history
+/// carried back to what `body` was made from, as solidcore's own step has it.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_on(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
+    Ok(crate::record::after(made_from(made, body)?, body, &[]))
+}
+
 /// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
 /// history renumbered and checked over `bodies`.
 ///

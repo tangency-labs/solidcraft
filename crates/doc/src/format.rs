@@ -3156,6 +3156,7 @@ mod tests {
                         to_snapped_face: false,
                         to_guessed_end: false,
                         to_next: false,
+                        profile_offset: None,
                     },
                     operation: Operation::NewBody,
                     targets: vec![],
@@ -4430,7 +4431,7 @@ mod tests {
         let component =
             |id: u64, parent: u64| crate::Component { id, name: if id == 1 { "Big".into() } else { "P".into() }, parent, ..Default::default() };
         let mut short = Document::new("two short of the cap");
-        short.components = vec![component(1, 0), component(2, 0), component(3, 0), component(4, 0)];
+        short.components = vec![component(1, 0), component(2, 0), component(3, 0), component(4, 0)].into();
         short.occurrences = (1..=99_998).map(|i| occurrence(10 + i, 1, 0, format!("Big:{i}"))).collect();
         short.next_id = 200_000;
         let mut full = short.clone();

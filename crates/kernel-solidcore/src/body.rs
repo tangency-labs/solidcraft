@@ -3348,6 +3348,48 @@ impl Body {
         Ok(self.face_distances_near(p, reach)?.into_iter().filter(|(_, d)| *d <= reach).collect())
     }
 
+    /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve between its
+    /// ends, in edge order: the seam a round face closes along is one of them. A point on a vertex
+    /// is within reach of each edge that ends there. None for a mesh body, which has no edges, and
+    /// for a point that is not finite.
+    ///
+    /// An edge is ruled out by the box that holds its curve ([`edge_curve_bounds`]), never by
+    /// points along it, and each edge left is searched as a whole
+    /// ([`crate::curvature_comb::edge_closest_point`]). A body another kernel holds is measured by
+    /// its kernel, or on the curves it gives, and its record is not made for it.
+    ///
+    /// # Errors
+    /// The kernel's refusal to measure an edge that can be within reach, or its stop.
+    pub fn edges_within(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
+        if self.is_mesh() || !p.is_finite() {
+            return Ok(Vec::new());
+        }
+        let mut near = Vec::new();
+        if self.held_body().is_some() {
+            // How far its kernel may let a curve stray from the points it looks for the nearest on.
+            let held = self.held_query().map(|held| (held, (self.size() * 1e-4).max(1e-4)));
+            for edge in 0..self.edge_count() {
+                let off = match &held {
+                    Some((held, sag)) => held.edge_distance(edge, p, *sag),
+                    None => crate::curvature_comb::edge_distance(self, edge, p)?,
+                };
+                near.extend(off.map(|off| (edge, off)));
+            }
+        } else {
+            let corner = |v: Vec3| [v.x, v.y, v.z];
+            for (edge, e) in self.record().edges.iter().enumerate() {
+                let mut b = Aabb3::EMPTY;
+                let held_in = edge_curve_bounds(e.parameters(), e.interval, &mut b);
+                if held_in.is_some() && !solidcore_ops::affine::point_may_reach_box(corner(b.min), corner(b.max), corner(p), reach) {
+                    continue;
+                }
+                near.extend(crate::curvature_comb::edge_closest_point(self, edge, p)?.map(|on| (edge, on.dist(p))));
+            }
+        }
+        near.retain(|(_, off)| *off <= reach);
+        Ok(near)
+    }
+
     /// The faces the kernel answers a distance for from `p` within `reach`, in face order: every
     /// face within the reach, and perhaps others past it (the nearest is always answered).
     pub(crate) fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
@@ -3585,6 +3627,41 @@ impl Body {
         })
     }
 
+    /// For each of `faces`, a point inside it ([`Body::point_inside_face`]) with the face's outward
+    /// normal there ([`Body::face_normal_at`]); `None` for a face without one of the two. All are
+    /// read from one copy of the body, so a body with many faces is not copied for each.
+    ///
+    /// # Errors
+    /// A stop, or a body the kernel cannot copy.
+    pub fn points_inside_faces(&self, faces: &[usize]) -> Result<Vec<Option<(Vec3, Vec3)>>> {
+        let form = if matches!(self.record, RecordCell::Held(_)) { None } else { self.ops_body() };
+        let Some(form) = form else {
+            // A mesh, or a body another kernel holds: face by face.
+            let one = |face: usize| self.point_inside_face(face).and_then(|p| Ok(self.face_normal_at(face, p)?.map(|n| (p, n))));
+            return faces
+                .iter()
+                .map(|&face| match one(face) {
+                    Err(e @ KernelError::Stopped(_)) => Err(e),
+                    other => Ok(other.ok().flatten()),
+                })
+                .collect();
+        };
+        const WHAT: &str = "points inside the faces";
+        let (ops, order) = &*form;
+        // The queries fill in trims and tolerances, which must not reach the body others read.
+        // The copy numbers its faces anew, so they are asked for by its own order.
+        let read = || {
+            let (copy, order) = ops.copy_with_order(order)?;
+            let points = copy.internal_points_of_faces(&order, faces)?;
+            let at: Vec<(usize, [f64; 3])> = faces.iter().zip(&points).filter_map(|(&face, p)| Some((face, (*p)?))).collect();
+            let normals = copy.face_normals_at_points(&order, &at)?;
+            Ok((points, normals))
+        };
+        let (points, normals) = crate::watch::under_stop(read).map_err(|e| ops_failure(WHAT, e))?;
+        let mut normals = normals.into_iter();
+        Ok(points.into_iter().map(|p| p.and_then(|p| Some((Vec3::from(p), Vec3::from(normals.next()??.value))))).collect())
+    }
+
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
     pub fn with_cylinder_certificate(mut self, producer: u64) -> Result<Self> {
         if producer == 0 {
@@ -3769,6 +3846,12 @@ impl Body {
     /// Is this a mesh body (no B-rep)?
     pub fn is_mesh(&self) -> bool {
         self.mesh.is_some()
+    }
+
+    /// [`Body::require_brep`]'s refusal of a mesh body, reading no record of a body another kernel
+    /// holds: for operations that kernel makes.
+    pub(crate) fn refuse_mesh(&self, what: &str) -> Result<()> {
+        if self.is_mesh() { self.require_brep(what) } else { Ok(()) }
     }
 
     /// Error for operations that need a B-rep.
@@ -4995,7 +5078,7 @@ impl Body {
     pub fn flag_mesh_edges(&self, mesh: &mut Mesh) {
         if !self.is_mesh() {
             mesh.seams = crate::topo::seam_flags(self, mesh);
-            (mesh.smooth_edges, mesh.sharp_edges) = crate::smooth_edges::flags(self, mesh);
+            (mesh.smooth_edges, mesh.sharp_edges, mesh.tangent_edges) = crate::smooth_edges::flags(self, mesh);
         }
     }
 

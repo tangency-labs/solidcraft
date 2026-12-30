@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane")
         .contract(&REDEFINE_SKETCH_CONTRACT)
         .output(output_schema_for::<RedefineSketchResult>)
-        .params("sketch: id or name; plane: as sketch.create; flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature; the reply's `failing?`: [{feature, error}] lists features that worked before and fail with the sketch on its new plane"),
+        .params("sketch: id or name; plane?: as sketch.create (omit only to edit the attachment on the current support); attachment?: as sketch.create (omitted keeps it, null clears it); flip?: bool | \"x\" | \"y\" as sketch.create (not on a face; default: when the new plane faces the other way, it is turned so the sketch keeps facing the way it did and stays upright, and the reply's `flip` says about which axis; false keeps the new plane's own side); frame?: as sketch.create; author_path?: exact owner occurrence ids; explicitly rebinds or freezes the plane while preserving geometry and dimension names; a construction plane later in the timeline that the sketch can't use where it is moves the sketch to just after that plane in the same step (note says so), refused with why when the plane uses the sketch or the move breaks a feature; the reply's `failing?`: [{feature, error}] lists features that worked before and fail with the sketch on its new plane"),
     CommandSpec::new("browser.group", "New Group", crate::checked!("browser.group", group))
         .icon("folder")
         .contract(&GROUP_CONTRACT)
@@ -1399,6 +1399,33 @@ fn flag(p: &Value, key: &str, cmd: &str) -> Result<bool> {
     }
 }
 
+/// The browser groups that hold bodies, or components and so the bodies in them.
+fn body_groups(doc: &crate::doc::Document) -> HashSet<ObjectId> {
+    doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| g.id).collect()
+}
+
+/// Whether the browser folder or group `key` holds bodies in the placement at `path` or in one inside it: its Bodies
+/// folder, or one of `groups` ([`body_groups`]).
+fn holds_bodies_in(key: &str, path: &[u64], groups: &HashSet<ObjectId>) -> bool {
+    let Some((scope, folder)) = key.strip_prefix("o:").and_then(|key| key.rsplit_once('/')) else { return false };
+    let group = || folder.strip_prefix('g').and_then(|id| id.parse().ok()).is_some_and(|id: u64| groups.contains(&ObjectId::numbered(id)));
+    let mut ids = scope.split('/').map(|id| id.parse::<u64>().ok());
+    path.iter().all(|id| ids.next() == Some(Some(*id))) && (folder == "bodies" || group())
+}
+
+/// Whether something in the placement at `path` is hidden that `browser.visibility` with `folder: bodies` and that path
+/// brings back: a body, a placement in it or itself, or a Bodies folder or group there. The hides of the placements
+/// around it do not count.
+pub fn bodies_hidden_in(s: &Session, path: &[u64]) -> bool {
+    let v = &s.visibility;
+    if v.hidden_occurrences.iter().any(|hidden| hidden.starts_with(path)) {
+        return true;
+    }
+    let groups = body_groups(&s.doc);
+    v.hidden_folders.iter().any(|key| holds_bodies_in(key, path, &groups))
+        || (!v.hidden_bodies.is_empty() && s.occurrence_bodies(path, true).is_ok_and(|bodies| bodies.iter().any(|b| v.hidden_bodies.contains(b))))
+}
+
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.visibility";
     let visible = bool_(p, "visible").ok_or_else(|| bad(cmd, "`visible` must be true or false"))?;
@@ -1475,8 +1502,14 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
-        if ["items", "folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        let every_body = str_(p, "folder") == Some("bodies");
+        if ["items", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+            || (!every_body && p.get("folder").is_some_and(|v| !v.is_null()))
+        {
             return Err(bad(cmd, "give `paths`, `items`, `folder`, `features`, `joints` or `routes`, not several"));
+        }
+        if every_body && (!visible || isolate) {
+            return Err(bad(cmd, "`folder: bodies` goes with `paths` only to show every body in them"));
         }
         let paths = placement_paths(s, value, cmd)?;
         if isolate {
@@ -1534,7 +1567,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         // only the hidden occurrences, so such a body stayed hidden under a shown component.
         // A placement that is hidden itself is different (#42537): showing it takes back that hide
         // alone, so hiding and showing leaves each body as it was. Unless every body under it is
-        // hidden one by one: then nothing would appear, and they show too.
+        // hidden one by one: then nothing would appear, and they show too. Asked for every body in
+        // them (#42087), they all show.
         // Every shown path's bodies are expanded before anything changes, as the folder keys
         // above are: an invalid path or an expansion over the limit leaves the state as it was.
         let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
@@ -1542,7 +1576,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             let hidden: HashSet<&String> = s.visibility.hidden_bodies.iter().collect();
             for path in &paths {
                 let bodies = s.occurrence_bodies(path, true)?;
-                if !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
+                if every_body || !s.visibility.hidden_occurrences.contains(path) || bodies.iter().all(|name| hidden.contains(name)) {
                     shown.extend(bodies);
                 }
             }
@@ -1557,6 +1591,12 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         s.visibility.hidden_bodies.retain(|n| !shown.contains(n));
+        // Every body in them (#42087): also in the placements inside, in Bodies folders and in groups.
+        if every_body {
+            let groups = body_groups(&s.doc);
+            s.visibility.hidden_occurrences.retain(|hidden| !paths.iter().any(|path| hidden.starts_with(path)));
+            s.visibility.hidden_folders.retain(|key| !paths.iter().any(|path| holds_bodies_in(key, path, &groups)));
+        }
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
@@ -4315,6 +4355,9 @@ fn apply_feature_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
+    // The same renames with the feature that made each body: what kept measurements are found by.
+    let maker = |old: &str| st.body(old).map_or(fid, |b| b.feature);
+    let mut measured: Vec<(u64, String, String)> = pairs.iter().map(|(old, new)| (maker(old), old.clone(), new.clone())).collect();
     let mut remapped_inactive: Vec<u64> = Vec::new();
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         let mut piece_renames: BTreeMap<String, String> = BTreeMap::new();
@@ -4361,6 +4404,7 @@ fn apply_feature_body_renames(
             for (orig, final_name) in before.iter().zip(&f.body_names) {
                 if orig != final_name {
                     renamed_copies.push((orig.clone(), final_name.clone()));
+                    measured.push((f.id, orig.clone(), final_name.clone()));
                     piece_renames.entry(orig.clone()).or_insert_with(|| final_name.clone());
                 }
             }
@@ -4401,6 +4445,7 @@ fn apply_feature_body_renames(
     }
     d.rename_body_keys_batch(pairs);
     d.rename_body_keys_batch(&renamed_copies);
+    d.rename_measured_bodies(&measured);
     if !d.canvases.is_empty() {
         d.rename_canvas_bodies_batch(pairs, st);
     }
@@ -4481,8 +4526,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
 /// on an import feature `fid`: validates each `(old, _slot, target)` via [`validate_body_rename`]
 /// (a taken `target` gives a numbered name), records per-body warnings, applies all accepted
 /// renames in a single pass via [`apply_feature_body_renames`], records body-rename history, and
-/// refreshes once. Returns `true` when at least one body was renamed. `timeline.redefine` renames
-/// the bodies of the feature it edits with it, too.
+/// refreshes once. Returns `true` when at least one body was renamed.
 pub(super) fn rename_import_bodies_batch(
     s: &mut Session,
     cmd: &str,
@@ -4694,6 +4738,46 @@ pub(super) fn rename_import_bodies_batch(
     true
 }
 
+/// Rename bodies feature `fid` makes, `(old, new)` all at once, for `timeline.redefine`: also those a
+/// later feature takes away, which goes on doing so by the new name (#43075). What is kept under the
+/// names of `gone`, bodies the edit takes away, goes when another body takes the name. The caller
+/// has seen that no other body has any of the names. False, with nothing changed, when a feature
+/// can't follow.
+pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, String)], gone: &BTreeSet<String>) -> bool {
+    if pairs.is_empty() {
+        return true;
+    }
+    let Some(made) = s.model.result(fid).map(|r| r.state.clone()) else { return false };
+    // Each body is there in the model shown, or else in what the feature made.
+    let shown = s.model.state();
+    let st = if pairs.iter().all(|(old, _)| shown.body(old).is_some()) { shown } else { made };
+    let before = s.doc.clone();
+    let placed = s.doc.body_frames_with_source(&st);
+    let renames: BTreeMap<String, String> = pairs.iter().cloned().collect();
+    let taken: BTreeSet<String> = pairs.iter().map(|(_, new)| new).filter(|new| gone.contains(*new)).cloned().collect();
+    if !taken.is_empty() {
+        s.doc_mut().forget_bodies(&taken);
+    }
+    if apply_feature_body_renames(s, "timeline.redefine", fid, pairs, &renames, &st).is_err() {
+        s.doc = before;
+        return false;
+    }
+    // Nor is the body that takes the name hidden, locked, see-through or selected for the one that is gone.
+    let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
+    let shown: BTreeSet<String> = copies.chain(taken.iter().cloned()).collect();
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
+    s.follow_body_renames_batch(&before, &st, &renames);
+    s.refresh();
+    if !placed.is_empty() {
+        let state = s.model.state();
+        if super::sketch_project::follow_placed_renames_batch_session(s, &state, &placed, &renames) {
+            s.refresh();
+        }
+    }
+    true
+}
+
 /// Whether sketch `id` fails on its new plane (`trial`) only for projections it lost, so the
 /// plane is no reason to refuse: a lost projection fails a sketch on any plane, and a name is
 /// looked up on its body, not on the plane, so no plane loses one more. On its old plane (`before`,
@@ -4728,7 +4812,7 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => f.id,
         None => return Err(bad(cmd, format!("no sketch `{key}`"))),
     };
-    if p.get("plane").is_none() {
+    if p.get("plane").is_none() && (p.get("attachment").is_none() || ["offset", "flip", "frame"].iter().any(|key| p.get(key).is_some())) {
         return Err(bad(cmd, "`plane` is required"));
     }
     let feature = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
@@ -4812,7 +4896,8 @@ fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str, ta
 
 /// Redefine sketch `id` where it is in the timeline: its new plane may only use what comes before it.
 fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &RedefineTarget) -> Result<RedefineSketchResult> {
-    let component = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?.component;
+    let feature = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
+    let component = feature.component;
     let index = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
     let marker = s.doc.marker;
     let worked = super::working_features(s);
@@ -4835,18 +4920,38 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
             _ => None,
         })
         .cloned();
-    let mut plane = super::sketch::plane_ref_numbers_with(&trial, p, cmd, super::sketch::face::IndexMode::MayBeStale)?;
-    if super::sketch::face::is_face(p) {
-        super::sketch::face::capture_positions(&mut trial, &plane)?;
-    }
-    // Compare the destination in the author frame that the saved sketch will use.
-    solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
-    let flipped = match p.get("flip") {
-        None | Some(Value::Null) if !super::sketch::face::is_face(p) => keep_facing(&trial, id, evaluated_plane, &plane),
-        _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
+    let (mut plane, flipped) = if p.get("plane").is_none() {
+        // Editing only the local frame must retain the exact face, offset and side.
+        let FeatureKind::Sketch { plane, .. } = &feature.kind else { return Err(bad(cmd, "sketch disappeared")) };
+        let support = match plane {
+            PlaneRef::Attached { base, .. } => base.as_ref(),
+            other => other,
+        };
+        (support.clone(), None)
+    } else {
+        let mut plane = super::sketch::plane_ref_numbers_with(&trial, p, cmd, super::sketch::face::IndexMode::MayBeStale)?;
+        if super::sketch::face::is_face(p) {
+            super::sketch::face::capture_positions(&mut trial, &plane)?;
+        }
+        // Compare the destination in the author frame that the saved sketch will use.
+        solidcraft_doc::capture_sketch_plane_placement(&trial.design_document(), &mut plane, component, &trial.active_component_frame())?;
+        let flipped = match p.get("flip") {
+            None | Some(Value::Null) if !super::sketch::face::is_face(p) => {
+                keep_facing(&trial, id, evaluated_plane, &plane, p.get("attachment").is_none())
+            }
+            _ => super::sketch::flip_param(&trial, p, &plane, cmd)?,
+        };
+        if let Some(about_y) = flipped {
+            plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
+        }
+        (plane, flipped)
     };
-    if let Some(about_y) = flipped {
-        plane = PlaneRef::Flipped { base: Box::new(plane), about_y };
+    if p.get("attachment").is_none()
+        && let FeatureKind::Sketch { plane: PlaneRef::Attached { attachment, .. }, .. } = &feature.kind
+    {
+        plane = PlaneRef::Attached { base: Box::new(plane), attachment: attachment.clone() };
+    } else {
+        super::construct::attach(&trial, p, cmd, &mut plane)?;
     }
     if let Some(anchor) = old_anchor
         && super::sketch::face::anchor(&plane)
@@ -4933,18 +5038,27 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &Re
 ///
 /// `evaluated`: where the sketch is now as the model placed it (a face attachment follows its
 /// face, which may have turned since it was picked); without it, its stored plane.
-fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, next: &PlaneRef) -> Option<bool> {
+fn keep_facing(s: &Session, sketch: u64, evaluated: Option<cad_values::Plane>, next: &PlaneRef, retain: bool) -> Option<bool> {
     use solidcraft_geom::{PlaneGeom, Vec3Geom};
     let vals = s.doc.evaluation_values();
     let state = s.model.state();
-    let now = match evaluated {
-        Some(plane) => plane,
-        None => {
-            let FeatureKind::Sketch { plane: now, .. } = &s.doc.feature(sketch)?.kind else { return None };
-            s.doc.resolve_plane_in(&vals, now, 0, s.active_component, Some(&state)).ok()?
-        }
+    let FeatureKind::Sketch { plane: stored, .. } = &s.doc.feature(sketch)?.kind else { return None };
+    // When retaining a local frame, compare the evaluated sketch with the destination
+    // carrying that same frame. A replacement rotation is an explicit change of facing,
+    // so compare just the two supports before applying it.
+    let (now, next) = if let PlaneRef::Attached { attachment, .. } = stored
+        && retain
+    {
+        let candidate = PlaneRef::Attached { base: Box::new(next.clone()), attachment: attachment.clone() };
+        (evaluated?, super::sketch::resolve_attached_frame(s, &candidate).ok()?)
+    } else {
+        let now = match (stored, evaluated) {
+            (PlaneRef::Attached { base, .. }, _) => s.doc.resolve_attached_plane(&vals, base, s.active_component, &state, &state).ok()?,
+            (_, Some(plane)) => plane,
+            (_, None) => s.doc.resolve_plane_in(&vals, stored, 0, s.active_component, Some(&state)).ok()?,
+        };
+        (now, s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(&state)).ok()?)
     };
-    let next = s.doc.resolve_plane_in(&vals, next, 0, s.active_component, Some(&state)).ok()?;
     if now.normal().dot(next.normal()) >= -1e-9 {
         return None;
     }
@@ -5419,6 +5533,115 @@ mod tests {
         let r = run(&mut s, "doc.open", json!({"path": step.to_string_lossy(), "reuse_import": false}));
         let named = "solid 'BlocoOpened': needs repair before it can be modelled: SMLib's check fails it: ";
         assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with(named)))), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Timing out while `file.insert_step` waits for SMLib's check returns the import with a
+    /// timeout warning while leaving the shared check running; an explicit stop still reports the
+    /// stopped warning instead (#35921).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_step_insert_returns_on_timeout_during_a_held_check() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-insert-timeout-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_timeout.step");
+        // Unique solid name so this test does not reuse a settled entry from another test's cache.
+        let step = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoTimeout'");
+        std::fs::write(&path, step).unwrap();
+        let needs_repair = "solid 'BlocoTimeout': needs repair before it can be modelled: SMLib's check fails it: ";
+        let stopped_note = "stopped waiting for SMLib's check of the imported parts; the check is still running";
+        let timeout_30s = crate::cmd::file::import_check_timeout_warning(std::time::Duration::from_secs(30));
+        assert_eq!(
+            timeout_30s,
+            "SMLib's check of the imported parts did not finish within 30 s; returning the import while the check continues in the background"
+        );
+        let timeout = std::time::Duration::from_millis(30);
+        let timeout_note = crate::cmd::file::import_check_timeout_warning(timeout);
+
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let mut other = Session::default();
+        other.set_answers_import_checks(false);
+        let other_reply = run(&mut other, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let other_id = other_reply["feature"].as_u64().unwrap_or_else(|| panic!("{other_reply}"));
+        let shared_checks = other.model.result(other_id).and_then(|r| r.import_report.as_ref()).expect("shared report").checks.clone();
+        assert!(shared_checks.is_running());
+
+        let mut s = Session::default();
+        assert!(s.answers_import_checks());
+        let r = crate::cmd::file::with_import_check_wait_timeout_for_tests(timeout, || {
+            run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}))
+        });
+        let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
+        let warnings = r["warnings"].as_array().unwrap_or_else(|| panic!("{r}"));
+        assert!(warnings.iter().any(|w| w.as_str() == Some(timeout_note.as_str())), "{r}");
+        assert!(!warnings.iter().any(|w| w.as_str() == Some(stopped_note)), "{r}");
+        assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with(needs_repair))), "{r}");
+        let s_checks = s.model.result(id).and_then(|r| r.import_report.as_ref()).expect("session report").checks.clone();
+        assert_eq!(s_checks, shared_checks, "both sessions share one check run");
+        assert!(shared_checks.is_running(), "timing out leaves the shared check running");
+        assert!(!shared_checks.cancelling(), "timing out does not cancel the shared check");
+
+        // An explicit stop before a longer timeout still emits the stopped warning, not timeout.
+        let mut s_stopped = Session::default();
+        let session_stop = s_stopped.stop_token();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            session_stop.stop();
+        });
+        let r_stopped = crate::cmd::file::with_import_check_wait_timeout_for_tests(std::time::Duration::from_secs(5), || {
+            run(&mut s_stopped, "file.insert_step", json!({"path": path.to_string_lossy()}))
+        });
+        stopper.join().unwrap();
+        let warnings_stopped = r_stopped["warnings"].as_array().unwrap_or_else(|| panic!("{r_stopped}"));
+        assert!(warnings_stopped.iter().any(|w| w.as_str() == Some(stopped_note)), "{r_stopped}");
+        assert!(!warnings_stopped.iter().any(|w| w.as_str().is_some_and(|w| w.contains("did not finish within"))), "{r_stopped}");
+
+        drop(open);
+        assert!(shared_checks.wait().is_some(), "the shared check finishes uncancelled");
+        other.settle_import_checks();
+        s.settle_import_checks();
+        assert!(other.model.result(other_id).unwrap().warning.as_deref().is_some_and(|w| w.contains(needs_repair)));
+        assert!(s.model.result(id).unwrap().warning.as_deref().is_some_and(|w| w.contains(needs_repair)));
+        assert!(!s.model.checking_imports());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A standalone session (the default outside window callers with a deadline) has no timeout
+    /// on waiting for SMLib's import check, so scripts / CLI behave deterministically on slow runs (#35921).
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_standalone_session_waits_for_a_held_check_without_timing_out() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-insert-unlimited-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block_unlimited.step");
+        let step = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoUnlimited'");
+        std::fs::write(&path, step).unwrap();
+
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let mut other = Session::default();
+        other.set_answers_import_checks(false);
+        let other_reply = run(&mut other, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let other_id = other_reply["feature"].as_u64().unwrap_or_else(|| panic!("{other_reply}"));
+        let shared_checks = other.model.result(other_id).and_then(|r| r.import_report.as_ref()).expect("shared report").checks.clone();
+        assert!(shared_checks.is_running());
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let path_for_thread = path.to_string_lossy().into_owned();
+        let worker = std::thread::spawn(move || {
+            let mut s = Session::default();
+            assert!(s.import_check_wait_limit().is_none(), "default session has no deadline");
+            let reply = run(&mut s, "file.insert_step", json!({"path": path_for_thread}));
+            done_tx.send(reply).unwrap();
+        });
+
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(), "standalone session must keep waiting while the check is held");
+        drop(open);
+        let reply = done_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("wait finishes once released");
+        worker.join().unwrap();
+        let warnings = reply["warnings"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("did not finish within"))), "{reply}");
+        assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("needs repair"))), "{reply}");
+        other.settle_import_checks();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
