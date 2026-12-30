@@ -1000,7 +1000,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   nothing, the round is built with the columns of the faces whose feet all close into loops,
   alone, as before either kind was planned (not for a round refused as having no room, which
   was not built then); only where those give nothing too does a refusal stand, the kernel's
-  beside a run of planes, too large beside a cylinder's foot. One such vertex is built in the
+  beside a run of planes, too large beside a cylinder's foot. A column can hold a
+  picked edge within it too (the next edge along, past a low step that leans), and the
+  part given back there would undo its round. Where a sharp edge of the body built still runs
+  along a picked edge, nothing is built: the round is refused as too large at that edge.
+  Not so for the end of an edge that runs into a wall over an earlier round's foot: the round
+  stops on that wall's plane, and the piece of the edge behind it keeps its corner.
+  One such vertex is built in the
   kernel: two plane faces that only
   touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges
   on each, all four of one radius, convex, leaving the vertex along the planes' common line.
@@ -1628,12 +1634,17 @@ Each cause is decided from its own geometry, before the construction that it wou
   is turned until the vertex lies where the law is smooth, the law is read on from there, the
   corner is built as any inside the edge, and the seam goes back to its ruling
   (`blend/closed_rim.rs`). This runs only after the round failed as it closes, so what built
-  before keeps its result. Not every such rim builds so yet: a hole's rim, the inner rim of a half
-  torus, a revolved spline wall's rim, and some rims of cylinders and revolved arcs are still
-  refused (#29647). A law with no corner inside the edge is not turned: it runs along the
-  rim's length, and with a corner inside it would run in the edge's parameter. It and any other
-  closed edge keep the refusal
-  (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
+  before keeps its result. Not every such rim builds so yet: some rims of revolved arcs, a revolved
+  spline wall's rim, and some steep laws of large radii on large rims (ends of 37 to 71 round rims
+  of radius 259 to 397) are still refused (#29647). A law with no corner inside the edge (a smooth
+  law) goes half a turn on. The round reads such a law along the rim's length where the law can be
+  held to it, and a law with a corner inside in the edge's parameter, so the law is first taken
+  along the rim's length as the round takes it (a law of the rim's own parameter) and that law is
+  read on, round the rim twice from half a turn back: the turned round has at each point of the
+  rim the radius the round as it closes would have, and its run-on past the turned vertex reads
+  the law as it goes on round. A smooth law the round does not hold to the rim's length runs in
+  the rim's parameter and is read on as a law with corners is. Any other closed edge keeps the
+  refusal (`blend_refusal::law_corner_where_it_closes`), with the round's own failure as its cause.
 
 The application shows the refusal and offers that size; it does not search by retrying builds.
 

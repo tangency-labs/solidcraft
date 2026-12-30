@@ -1144,6 +1144,27 @@ fn parse_param_check(cmd: &str, args: &[String]) -> Result<solidcraft_engine::sc
     }
 }
 
+/// Refuse an `--out` name nothing writes before anything is loaded or run, so no other output of
+/// the same run is left behind. A script (`--in` or the positional one) that may install an exporter
+/// plugin, or one read from stdin, is left to the export itself. JSON can spell a command's name
+/// with `\u` escapes, so a script holding one may install too.
+fn check_out_names(args: &[String], base: Option<&str>, script: Option<&String>) -> Result<(), String> {
+    let limit = solidcraft_engine::io::limits::max_design_bytes();
+    let may_install = [base, script.map(String::as_str)].into_iter().flatten().any(|p| {
+        p == "-"
+            || script_path(p).is_ok()
+                && solidcraft_engine::io::vfs::read_to_string(p, limit).is_ok_and(|text| text.contains("plugin.install") || text.contains("\\u"))
+    });
+    if may_install {
+        return Ok(());
+    }
+    let session = Session::default();
+    for out in flags(args, "--out") {
+        solidcraft_engine::cmd::check_export_path(&session, out).map_err(|e| format!("run: --out {out}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -1406,6 +1427,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if path.is_none() && base.is_none() {
         return Err(usage());
     }
+    check_out_names(args, base, path)?;
     let want_results = args.iter().any(|a| a == "--results");
     let allow_errors = args.iter().any(|a| a == "--allow-errors");
     // `--profile` records the profiler's spans (the table goes to stderr, `profiling.rs`); for a
