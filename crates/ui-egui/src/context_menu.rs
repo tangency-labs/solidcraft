@@ -1495,8 +1495,9 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(
                 tool(app, "drawing.view.section.planned", "Section View", drawing.can_section(*one).is_ok()).with(json!({"parent": encode(*one)})),
             );
-            // A section flips from its menu (and its cutting line's) as by a double-click on an
-            // arrow: one `drawing.view.edit` of its line (#32740).
+            // What a section's menu (and its cutting line's) does to the line stands in one submenu.
+            let mut cutting_line = Vec::new();
+            // It flips as by a double-click on an arrow: one `drawing.view.edit` of the line (#32740).
             if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
                 && crate::drawing_workspace::kinds::grips(drawing, *one).is_some()
             {
@@ -1504,7 +1505,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                 let params = flipped.as_ref().map_or(json!({}), |line| crate::drawing_workspace::section::line_edit(*one, line));
                 let mut item = cmd(app, "drawing.view.edit", tr!(app, "ui.drawing_panel.flip_direction")).with(params).on(flipped.is_ok());
                 item.icon = "pattern_flip".into();
-                v.push(item);
+                cutting_line.push(item);
             }
             // A full section's straight cutting line lines up on the sheet (#33230), one undo step each.
             if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
@@ -1517,8 +1518,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                 ] {
                     let mut item = cmd(app, "drawing.view.edit", app.tr_by_id(key)).with(json!({"view": encode(*one), "set": {"line_align": to}}));
                     item.icon = icon.into();
-                    v.push(item);
+                    cutting_line.push(item);
                 }
+            }
+            if !cutting_line.is_empty() {
+                v.push(Item::submenu("ui.menu.cutting_line", tr!(app, "ui.drawing_panel.cutting_line"), "drawing_section_view", cutting_line));
             }
             // A right-click on one of the view's model lines leaves that line's body out of it.
             if let Some((view, shown)) = app.menu.drawing_line.as_ref().filter(|(view, _)| view == one) {
