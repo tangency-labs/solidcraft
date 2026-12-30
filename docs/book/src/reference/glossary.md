@@ -476,6 +476,20 @@ corner it bites that wall only; at a sharper corner it also bites the other wall
 - **For translators:** not a fillet or a round (those add material or round an edge off); the
   relief removes material beyond the corner.
 
+### drawing layer
+
+A kind of thing drawn on a sheet, such as hidden edges, dimensions or the title block, whose look
+is set in one place.
+
+SolidCraft decides which layer each line belongs to; a person can't add one or move a line to
+another.
+
+- **In SolidCraft:** the **Layer** column in Drawing Settings; the keys of `line_colours` and
+  `line_weights` of `drawing.set`, such as `hidden` or `title_block`.
+- **Don't use:** pen, line style, level.
+- **Elsewhere:** layer, line type.
+- **For translators:** not a layer of material or of a render appearance.
+
 ### edge ring
 
 A row of a Form cage's edges in which each edge lies across a four-sided face from the next.
@@ -891,6 +905,16 @@ as wide (ISO 128). A drawing has one, and a sheet or a view may choose another.
 - **Don't use:** line weight, pen, line thickness.
 - **Elsewhere:** line group, line width group.
 - **For translators:** a set of widths named by one number; not a group of lines on the sheet.
+
+### line weight
+
+The width of one *drawing layer*'s lines on the sheet, set over the width its *line group* gives.
+
+- **In SolidCraft:** `line_weights` of `drawing.create`, `drawing.set` and `drawing.sheet.set`, in
+  millimetres or as text with a unit; the **Line weight** column in Drawing Settings.
+- **Don't use:** line thickness, pen width.
+- **Elsewhere:** lineweight, line thickness.
+- **For translators:** a width, not how heavy something is.
 
 ### Linked design
 
