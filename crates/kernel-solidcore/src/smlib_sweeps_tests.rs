@@ -1303,7 +1303,8 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
         for count in 2..=4 {
             let what = format!("{family}, {count} sections");
             let sections: Vec<(Plane, Vec<Piece>)> = (0..count).map(at).collect();
-            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
+            let joined =
+                smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, Default::default()).unwrap();
             let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
             assert_eq!(joined.face_count(), alone.face_count(), "{what}");
             let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
@@ -1380,7 +1381,7 @@ fn a_piece_in_halves_stays_in_halves_at_a_matched_tangent_joint() {
     };
     let sections = [section(0, 10.0), section(1, 20.0)];
     assert!(!smlib_sweeps::loft_joined_turns_back(&sections).unwrap(), "a curve for the skin turns back past 160°");
-    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
+    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, Default::default()).unwrap();
     let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
     assert!(joined.validity().is_empty(), "{:?}", joined.validity());
     assert_eq!(joined.face_count(), alone.face_count());
@@ -1555,6 +1556,249 @@ fn non_coplanar_arc_corner_trims_cleanly_along_corner_axis() {
     }
 }
 
+/// The profile's plane at the origin across a path that leaves along +x: x to the path's left, y up.
+const ACROSS_X: Plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+
+/// The integral of `f` from `a` to `b` by Simpson's rule on `t` in `a + (b - a) sin^2 t`, which
+/// takes the square root at a round profile's sides away.
+fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let n = 400;
+    let h = FRAC_PI_2 / f64::from(n);
+    let g = |t: f64| f(a + (b - a) * t.det_sin().det_powi(2)) * (b - a) * (2.0 * t).det_sin();
+    (0..=n).map(|i| f64::from(if i == 0 || i == n { 1 } else { 2 + 2 * (i % 2) }) * g(f64::from(i) * h)).sum::<f64>() * h / 3.0
+}
+
+#[test]
+fn a_sweep_round_a_half_disc_keeps_the_corners_between_the_line_and_the_arc() {
+    // #40574: a half circle of radius R closed by its diameter. A profile point d inside the path
+    // runs round the outline moved d in: the line y = d and the arc of radius r = R - d, which
+    // cross at x = +-sqrt(r^2 - d^2). The moved outline is L(d) long and holds the area A(d).
+    let big = 41.52f64;
+    let across = |d: f64| ((big - d).det_powi(2) - d * d).sqrt();
+    let length = |d: f64| 2.0 * across(d) + 2.0 * (big - d) * (d / (big - d)).det_acos();
+    let area = |d: f64| (big - d).det_powi(2) * (d / (big - d)).det_acos() - d * across(d);
+    let half = FRAC_PI_2 * big * big;
+    let path = [
+        crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(2.0 * big, 0.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(2.0 * big, 0.0, 0.0), center: Vec3::new(big, 0.0, 0.0), axis: Vec3::Z, angle: PI },
+    ];
+    let bar = |from: f64, to: f64| region(Loop2::polygon(&[Vec2::new(from, 0.0), Vec2::new(to, 0.0), Vec2::new(to, 4.093), Vec2::new(from, 4.093)]));
+    // Outside, 3 wide: a strip along the line, a half ring, and at each corner the two 3 x 3
+    // halves up to the mitre.
+    let outside = 6.0 * big + FRAC_PI_2 * ((big + 3.0).det_powi(2) - big * big) + 2.0 * 9.0;
+    let chord = |d: f64| 2.0 * (16.0 - (d - 9.0).det_powi(2)).max(0.0).sqrt();
+    let cases = [
+        ("the issue's bar", bar(0.0, 18.668), 4.093 * (half - area(18.668)), 6),
+        ("a bar on both sides", bar(-3.0, 18.668), 4.093 * (half - area(18.668) + outside), 8),
+        ("a bar away from the path", bar(5.0, 12.0), 4.093 * (area(5.0) - area(12.0)), 6),
+        ("a round bar", region(Loop2::circle(Vec2::new(9.0, 0.0), 4.0)), integral(5.0, 13.0, |d| chord(d) * length(d)), 0),
+        // The line and the arc are at most R / 2 from both: wider, the bar fills the half disc.
+        ("a bar that fills it", bar(0.0, 0.7 * big), 4.093 * half, 0),
+    ];
+    for (what, section, want, faces) in cases {
+        let b = smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&section), &path, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{what}");
+        close(volume(&b), want, 1e-6, what);
+        if faces > 0 {
+            // Top and bottom, and each side a flat wall and a round one: nothing of the mitres.
+            // Outside, the round wall goes straight on to each of the two mitres.
+            assert_eq!(b.face_count(), faces, "{what}");
+            let named: Vec<String> = origins(&b).into_iter().filter(|o| o.contains("Profile")).collect();
+            assert_eq!(named, [0, 1, 1, 2, 3, 3].map(profile), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_sweep_meets_beside_an_arc_that_bends_away_and_between_two_arcs() {
+    // Along x to (20, 0), then a quarter turn of radius 30 that leaves along +y and bends away to
+    // the right (centre (50, 0)). Moved d in, the line y = d and the arc of radius 30 + d cross
+    // where sin(turned) = d / (30 + d).
+    let line = crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(20.0, 0.0, 0.0) };
+    let away = crate::PathSeg::Arc { a: Vec3::new(20.0, 0.0, 0.0), center: Vec3::new(50.0, 0.0, 0.0), axis: Vec3::Z, angle: -FRAC_PI_2 };
+    let bar = region(Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(8.0, 0.0), Vec2::new(8.0, 5.0), Vec2::new(0.0, 5.0)]));
+    let moved = |d: f64| {
+        let r = 30.0 + d;
+        50.0 - (r * r - d * d).sqrt() + r * (FRAC_PI_2 - (d / r).det_asin())
+    };
+    let b = smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&bar), &[line, away], false).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
+    close(volume(&b), 5.0 * integral(0.0, 8.0, moved), 1e-6, "an arc that bends away");
+    // A quarter turn of radius 30 to (30, 30) going up, then one of radius 50 about (30, -20)
+    // back to the left: moved d in, circles of radius 30 - d about (0, 30) and 50 - d about
+    // (30, -20) cross. Their centres lie D apart, and the law of cosines gives the angle at each
+    // centre between the other centre and the crossing; the corner itself is the one at d = 0.
+    let first = crate::PathSeg::Arc { a: Vec3::ZERO, center: Vec3::new(0.0, 30.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 };
+    let second = crate::PathSeg::Arc { a: Vec3::new(30.0, 30.0, 0.0), center: Vec3::new(30.0, -20.0, 0.0), axis: Vec3::Z, angle: 1.0 };
+    let apart = 3400f64.sqrt();
+    let angles = |d: f64| {
+        let (r, q) = (30.0 - d, 50.0 - d);
+        [((apart * apart + r * r - q * q) / (2.0 * apart * r)).det_acos(), ((apart * apart + q * q - r * r) / (2.0 * apart * q)).det_acos()]
+    };
+    let [r0, q0] = angles(0.0);
+    let moved = |d: f64| {
+        let [r1, q1] = angles(d);
+        (30.0 - d) * (FRAC_PI_2 - (r0 - r1)) + (50.0 - d) * (1.0 - (q0 - q1))
+    };
+    let b = smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&bar), &[first, second], false).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
+    close(volume(&b), 5.0 * integral(0.0, 8.0, moved), 1e-6, "two arcs");
+}
+
+#[test]
+fn a_sweep_meets_over_a_short_side_that_turns_the_other_way() {
+    // An arc of radius R, 30 long, into (0, 0) along +x, 90 degrees left, a line 5 long, 90 degrees
+    // right and a line 30 long. A profile point d to the left is inside the first corner and
+    // outside the second: the arc moved in meets x = -d at height R - sqrt((R - d)^2 - d^2), and
+    // that line goes on to y = 5 + d. One d to the right turns the other way at both corners, where
+    // the straight parts gain and lose d alike: only the arc is longer, by 30 d / R.
+    let path = |big: f64| {
+        let turn = 30.0 / big;
+        let start = Vec3::new(-big * turn.det_sin(), big * (1.0 - turn.det_cos()), 0.0);
+        let mut plane = Plane { origin: start, x: Vec3::ZERO, y: Vec3::Z };
+        let first = crate::PathSeg::Arc { a: start, center: Vec3::new(0.0, big, 0.0), axis: Vec3::Z, angle: turn };
+        plane.x = Vec3::Z.cross(first.tangents().unwrap().0);
+        let line = |a: [f64; 2], b: [f64; 2]| crate::PathSeg::Line { a: Vec3::new(a[0], a[1], 0.0), b: Vec3::new(b[0], b[1], 0.0) };
+        (plane, [first, line([0.0, 0.0], [0.0, 5.0]), line([0.0, 5.0], [30.0, 5.0])])
+    };
+    let length = |big: f64, d: f64| {
+        if d < 0.0 {
+            return 65.0 - 30.0 * d / big;
+        }
+        let r = big - d;
+        let foot = big - (r * r - d * d).sqrt();
+        r * (30.0 / big - (d / r).det_asin()) + (5.0 + d - foot) + 30.0 + d
+    };
+    let bar = region(Loop2::polygon(&[Vec2::new(6.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 3.0), Vec2::new(6.0, 3.0)]));
+    for big in [100.0, 1e5] {
+        let (plane, path) = path(big);
+        let b = smlib_sweeps::sweep(&plane, &pieces_of(&bar), &path, false).unwrap();
+        assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "a bar, R {big}");
+        close(volume(&b), 3.0 * integral(6.0, 10.0, |d| length(big, d)), 1e-6, &format!("a bar, R {big}"));
+    }
+    // A tube of 20 / 16 on the path.
+    let tube = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![Loop2::circle(Vec2::ZERO, 8.0)] };
+    let disc = |r: f64| {
+        let across = |d: f64| 2.0 * (r * r - d * d).max(0.0).sqrt() * length(100.0, d);
+        integral(-r, 0.0, across) + integral(0.0, r, across)
+    };
+    let (plane, path) = path(100.0);
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&tube), &path, false).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "a tube");
+    close(volume(&b), disc(10.0) - disc(8.0), 1e-6, "a tube");
+}
+
+#[test]
+fn a_sweep_joins_where_its_mitre_is_a_hair_off_the_plane() {
+    // A line and two arcs with a corner on either side of the short middle one: inside the second
+    // corner the mitre is 6e-5 off the plane halving it, too near for the runs cut along it to
+    // join: they are cut on the plane there. The volume is the profile's height times
+    // the length of the path moved d sideways, integrated over the profile's width.
+    let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let arc = |a: Vec3, center: Vec3, angle: f64| crate::PathSeg::Arc { a, center, axis: Vec3::Z, angle };
+    let path = [
+        crate::PathSeg::Line { a: Vec3::ZERO, b: at(43.11207200628277, 0.0) },
+        arc(at(43.11207200628277, 0.0), at(143.12661789411942, 63.39227964356694), 0.04201121004217786),
+        arc(at(45.862722000169356, -4.144562621149724), at(26.198716414694008, 108.06098120842037), 0.250984348303625),
+    ];
+    let (from, to, up) = (-1.5636406017023763, 0.8560846131843904, 4.082567013570767);
+    let bar = region(Loop2::polygon(&[Vec2::new(from, 0.0), Vec2::new(to, 0.0), Vec2::new(to, up), Vec2::new(from, up)]));
+    let b = smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&bar), &path, false).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
+    close(volume(&b), 759.1232960058, 1e-6, "a mitre a hair off the plane");
+}
+
+#[test]
+fn a_sweep_round_a_circle_closed_by_a_short_chord_keeps_both_its_ends() {
+    // A circle of radius 20 closed by a chord 1 long, a bar from the path to 15 inside, 4 high:
+    // the whole outline less the same outline moved 15 in, a circle of radius 5 less what the
+    // chord cuts off it.
+    let up = (400.0f64 - 0.25).sqrt();
+    let area = |r: f64, k: f64| r * r * (PI - (k / r).det_acos()) + k * (r * r - k * k).sqrt();
+    let path = [
+        crate::PathSeg::Line { a: Vec3::new(-0.5, 0.0, 0.0), b: Vec3::new(0.5, 0.0, 0.0) },
+        crate::PathSeg::Arc { a: Vec3::new(0.5, 0.0, 0.0), center: Vec3::new(0.0, up, 0.0), axis: Vec3::Z, angle: TAU - 2.0 * 0.025f64.det_asin() },
+    ];
+    let plane = Plane { origin: Vec3::new(-0.5, 0.0, 0.0), ..ACROSS_X };
+    let bar = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(15.0, 0.0), Vec2::new(15.0, 4.0), Vec2::new(0.0, 4.0)]));
+    let b = smlib_sweeps::sweep(&plane, &pieces_of(&bar), &path, false).unwrap();
+    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
+    close(volume(&b), 4.0 * (area(20.0, up) - area(5.0, up - 15.0)), 1e-6, "a bar round a circle with a short chord");
+}
+
+#[test]
+fn a_sweep_fills_an_outline_whose_sides_end_facing_each_other() {
+    // A quarter arc that ends over the other end of the line it starts from (a quarter disc), or
+    // part of the way back over it (a tombstone), and a bar more than half as wide as it is high:
+    // it fills the outline, 3 high.
+    let quarter = |r: f64, x: f64, y: f64, base: f64, round: bool| {
+        let (a, b) = (Vec2::new(x + base + r, y), Vec2::new(x + base, y + r));
+        let mut m = Vec2::new(x + base + r * 0.5f64.sqrt(), y + r * 0.5f64.sqrt());
+        if round {
+            m = Vec2::new((m.x * 1e3).round() / 1e3, (m.y * 1e3).round() / 1e3);
+        }
+        // the circle through the three
+        let (u, v) = (b - a, m - a);
+        let k = 1.0 / (2.0 * u.cross(v));
+        let c = a + Vec2::new(v.y * u.dot(u) - u.y * v.dot(v), u.x * v.dot(v) - v.x * u.dot(u)) * k;
+        let turn = 2.0 * (m - a).cross(b - m).det_atan2((m - a).dot(b - m));
+        let mut points = vec![Vec2::new(x, y), a, b];
+        if base > 0.0 {
+            points.push(Vec2::new(x, y + r));
+        }
+        let at = |p: Vec2| Vec3::new(p.x, p.y, 0.0);
+        let mut path =
+            vec![crate::PathSeg::Line { a: at(points[0]), b: at(a) }, crate::PathSeg::Arc { a: at(a), center: at(c), axis: Vec3::Z, angle: turn }];
+        path.extend((2..points.len()).map(|i| crate::PathSeg::Line { a: at(points[i]), b: at(points[(i + 1) % points.len()]) }));
+        let straight: f64 = (0..points.len()).map(|i| 0.5 * points[i].cross(points[(i + 1) % points.len()])).sum();
+        (path, straight + 0.5 * (a - c).dot(a - c) * (turn - turn.det_sin()))
+    };
+    for (r, x, y, base, round, area) in [
+        (8.0, 10.0, 20.0, 0.0, false, 150.79644737 / 3.0),
+        (6.0, 10.0, 20.0, 0.0, false, 84.82300165 / 3.0),
+        (10.0, 0.0, 0.0, 0.0, true, 235.61646790 / 3.0),
+        (10.0, 0.0, 0.0, 20.0, false, 835.61944902 / 3.0),
+        // The arc runs into the top line 1e-5 out of tangent.
+        (10.0, 0.0, 0.0, 20.0, true, 835.61646790 / 3.0),
+    ] {
+        let (path, exact) = quarter(r, x, y, base, round);
+        close(exact, area, 1e-9, "the outline");
+        let plane = Plane { origin: Vec3::new(x, y, 0.0), ..ACROSS_X };
+        let bar = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(0.6 * r, 0.0), Vec2::new(0.6 * r, 3.0), Vec2::new(0.0, 3.0)]));
+        let b = smlib_sweeps::sweep(&plane, &pieces_of(&bar), &path, false).unwrap();
+        assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "R {r}, base {base}");
+        close(volume(&b), 3.0 * exact, 1e-6, &format!("R {r}, base {base}"));
+    }
+}
+
+/// A sweep one of whose mitres lies near the plane halving its corner is checked where it is made,
+/// so that one the check refuses is made with the flat cut; the check at the feature's end takes
+/// that verdict. Any other sweep is checked at the feature's end only.
+#[test]
+fn a_sweep_with_a_mitre_near_the_plane_is_checked_where_it_is_made() {
+    let bar = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(8.0, 0.0), Vec2::new(8.0, 3.0), Vec2::new(0.0, 3.0)]));
+    for (radius, near) in [(2e4, true), (100.0, false)] {
+        let corner = Vec3::new(40.0, 0.0, 0.0);
+        let path = [
+            crate::PathSeg::Line { a: Vec3::ZERO, b: corner },
+            crate::PathSeg::Arc { a: corner, center: Vec3::new(40.0 - radius, 0.0, 0.0), axis: Vec3::Z, angle: 40.0 / radius },
+        ];
+        // As an evaluation runs it.
+        let (b, left) = crate::validating(crate::Validation::EachFeature, || smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&bar), &path, false).unwrap());
+        assert!(left);
+        assert_eq!(crate::validation::known_now(&b).map(|c| c.is_valid()), near.then_some(true), "radius {radius}");
+        crate::check_kept(&b).unwrap();
+        // d in from both: the line less x(d), the arc less the angle to where it is d high.
+        let side = |d: f64| {
+            let r = radius - d;
+            r * (40.0 / radius - (d / r).det_asin()) + 40.0 - radius + (r * r - d * d).sqrt()
+        };
+        // (Simpson's rule on 100 pairs of steps of 0.04)
+        let area: f64 = (0..100).map(|i| 0.08 * f64::from(i)).map(|d| 0.04 / 3.0 * (side(d) + 4.0 * side(d + 0.04) + side(d + 0.08))).sum();
+        close(volume(&b), 3.0 * area, 1e-6, "a bar round the corner");
+    }
+}
+
 /// The fit points of #17014's circle of radius 15 about (0, 20) and its ellipse of half-axes 20
 /// and 18, 12 each, starting at the bottom and running counter-clockwise.
 const ROUND: [[f64; 2]; 12] = [
@@ -1704,7 +1948,7 @@ fn a_loft_from_a_blob_to_a_folded_outline_does_not_pass_through_itself() {
         .record()
         .faces
         .iter()
-        .map(|f| f.nurbs.as_ref().unwrap_or(&f.surface))
+        .map(|f| f.nurbs.as_deref().unwrap_or(&f.surface))
         .find(|s| !matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }))
         .unwrap();
     let rb::Surface::Spline { points, .. } = side else { panic!("a side wall that is not a spline: {side:?}") };

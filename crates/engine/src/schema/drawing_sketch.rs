@@ -30,6 +30,20 @@ pub struct Inspect {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
+/// What a sheet sketch's lines, or some of them, are drawn with (#25625).
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LineWeight {
+    /// Exact encoded sketch id in the open drawing.
+    pub sketch: String,
+    /// Its curves' local ids (drawing.sketch.inspect's `curves`); none for the whole sketch.
+    #[serde(default)]
+    pub curves: Option<Vec<String>>,
+    /// A layer's name (`visible`, `hidden`, `tangent`, `centre`, `dimension`, `section_line`,
+    /// `hatching`, `section_outline`, `sketch`), a width in millimetres from 0.05 to 2.11, text with `mm`, `in` or `"`,
+    /// or `null`: the curves follow the sketch's choice again, the sketch the `sketch` layer.
+    pub line: serde_json::Value,
+}
 
 #[derive(Serialize, JsonSchema)]
 pub struct Point {
@@ -55,6 +69,15 @@ pub struct Reading {
     pub points: Vec<Point>,
     pub curves: Vec<String>,
     pub constraints: Vec<String>,
+    /// Parameters its expressions name that the design doesn't have. The dimensions and points
+    /// that use them keep their last sizes; give those another expression, or add the parameters
+    /// again. Left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_parameters: Vec<String>,
+    /// What its lines are drawn with, as saved: `line` (the whole sketch's: a layer's name or a
+    /// width in millimetres) and `curves` (each curve's own, by id); empty when each line is on the
+    /// drawing's `sketch` layer.
+    pub weights: serde_json::Value,
 }
 /// The sheet Cancel reply names its exact drawing, sheet, view (a view's sketch only) and sketch
 /// by encoded ids.
@@ -89,6 +112,7 @@ pub static CREATE: TypedContract<Create> = TypedContract::new();
 pub static EDIT: TypedContract<Edit> = TypedContract::new();
 pub static INSPECT: TypedContract<Inspect> = TypedContract::new();
 pub static EMPTY: TypedContract<Empty> = TypedContract::new();
+pub static LINE_WEIGHT: TypedContract<LineWeight> = TypedContract::new();
 
 /// Cancel authors no parameters. As with other converted model commands, Off
 /// keeps the legacy handler's ignored-input behavior; Warn/Strict check this shape.
