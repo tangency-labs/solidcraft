@@ -1003,6 +1003,7 @@ impl Walk for PointDef {
                 f(Geo::Pos(&c.at));
                 f(Geo::Dir(&c.along));
                 f(Geo::Dir(&c.across));
+                c.facing.iter().for_each(|n| f(Geo::Dir(n)));
             }
             other => other.refs().into_iter().for_each(|r| f(Geo::Construct(r))),
         }
@@ -1015,6 +1016,7 @@ impl Walk for PointDef {
                 f(Geo::Pos(&mut c.at));
                 f(Geo::Dir(&mut c.along));
                 f(Geo::Dir(&mut c.across));
+                c.facing.iter_mut().for_each(|n| f(Geo::Dir(n)));
             }
             other => other.refs_mut().into_iter().for_each(|r| f(Geo::Construct(r))),
         }

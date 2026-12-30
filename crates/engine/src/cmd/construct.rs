@@ -542,9 +542,7 @@ fn point_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 /// for a number, which [`choose_crossing`] reads.
 fn kept_crossing(p: &Value, cmd: &str) -> Result<Option<KeptMeet>> {
     match p.get("crossing") {
-        Some(kept @ Value::Object(_)) => {
-            serde_json::from_value(kept.clone()).map(Some).map_err(|e| bad(cmd, format!("`crossing` is not a crossing as saved: {e}")))
-        }
+        Some(kept @ Value::Object(_)) => crate::schema::types::saved_crossing(kept).map(Some).map_err(|e| bad(cmd, format!("`crossing`: {e}"))),
         _ => Ok(None),
     }
 }

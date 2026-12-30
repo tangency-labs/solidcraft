@@ -74,6 +74,14 @@ pub struct Meets {
     pub on_surface: bool,
     /// Whether the first curve closes on itself, so its order starts anywhere along it.
     pub closed: bool,
+    /// The sides the first curve and what it meets lie to, by which a turned curve is told from
+    /// one that was not: the unit normal of the plane a curve lies in, or of the plane that is
+    /// met. Zero where there is none. An intersection leaves both zero: who picked the curves
+    /// knows their planes.
+    pub facing: [Vec3; 2],
+    /// Whether the two can meet at one place only (two lines, or a line and a plane), so that the
+    /// place where they meet is always the same one.
+    pub once: bool,
 }
 
 /// One chosen place of a [`Meets`], as it is saved to be found again after the curves change.
@@ -90,6 +98,8 @@ pub struct KeptMeet {
     pub place: usize,
     /// How many crossed the same way.
     pub of: usize,
+    /// [`Meets::facing`] when it was chosen.
+    pub facing: [Vec3; 2],
 }
 
 /// Where a curve meets a plane.

@@ -1035,7 +1035,11 @@ impl Body {
     ///
     /// # Errors
     /// Always, in the stub build.
-    pub fn curve_meets_face(&self, _face_index: usize, _pieces: &[(&Curve, [f64; 2])]) -> Result<Meets> {
+    pub fn curve_meets_face(
+        &self,
+        _face_index: usize,
+        _pieces: &[(&solidcraft_kernel_api::record::brep::Curve, [f64; 2])],
+    ) -> Result<solidcraft_kernel_api::record::curve_query::Meets> {
         refused("curve through a face")
     }
 

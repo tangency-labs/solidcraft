@@ -4,6 +4,11 @@
 //! line and the cylinder are moved: the way a crossing goes through tells the two apart, where
 //! their places along the line or the distance to where one was would not (one of them may be gone,
 //! or the other may now be nearer).
+//!
+//! Which way two curves cross depends on the side they are seen from: a sketch turned over shows
+//! the same crossing the other way round. So the side is saved with the crossing
+//! ([`KeptMeet::facing`]), and where only one of the two has been turned over, which leaves open
+//! what is the same way, the crossing counts as gone rather than being taken for another one.
 
 use cad_values::Vec3;
 use cad_values::curve_query::{KeptMeet, Meet, Meets};
@@ -28,24 +33,100 @@ pub fn touches(along: Vec3, across: Vec3, on_surface: bool) -> bool {
     sine <= TOUCH
 }
 
-/// Whether two places are crossed the same way: both out of a surface or both into it, or, for
-/// curves, the second curve passing to the same side of the first. A touch goes either way.
-fn same_way(a: (Vec3, Vec3), b: (Vec3, Vec3), on_surface: bool) -> bool {
-    if touches(a.0, a.1, on_surface) || touches(b.0, b.1, on_surface) {
-        return true;
-    }
-    if on_surface {
-        (a.0.dot(a.1) > 0.0) == (b.0.dot(b.1) > 0.0)
+/// The cosine below which two unit directions say nothing of the side they lie to: rounding.
+const NO_SIDE: f64 = 1e-6;
+
+/// Whether the unit direction `now` points against `before`; a zero one never does.
+fn turned(now: Vec3, before: Vec3) -> bool {
+    now.dot(before) < -NO_SIDE
+}
+
+/// `direction`, turned round where it runs more than a right angle away from `before`: for a line
+/// whose own direction says nothing.
+#[must_use]
+pub fn towards(direction: Vec3, before: Vec3) -> Vec3 {
+    if direction.dot(before) < 0.0 {
+        -direction
     } else {
-        a.0.cross(a.1).dot(b.0.cross(b.1)) > 0.0
+        direction
     }
 }
 
-/// The places of `meets` crossed the same way as one with the directions `along` and `across`, by
-/// their index.
-fn alike(meets: &Meets, along: Vec3, across: Vec3) -> Vec<usize> {
-    let same =
-        |m: &Meet| m.touch || same_way((m.along, m.across), (along, across), meets.on_surface);
+/// How a picked curve lies.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lie {
+    /// Whether it is one straight line.
+    pub straight: bool,
+    /// The unit normal of the plane it is drawn in or bends in, where it is known.
+    pub normal: Option<Vec3>,
+}
+
+/// [`Meets::facing`] of two curves that lie as `lies` say, `kept` being the crossing chosen before.
+/// A line turned about itself is the same line, so it lies as the curve it crosses does. A curve
+/// with no plane (a freeform edge) is taken to lie as it did.
+#[must_use]
+pub fn facing(lies: [Lie; 2], kept: Option<&KeptMeet>) -> [Vec3; 2] {
+    let [a, b] = lies;
+    let one = |own: Lie, other: Lie, before: Option<Vec3>| {
+        let bent = |lie: Lie| lie.normal.filter(|_| !lie.straight);
+        let shared = bent(other).or(own.normal).or(other.normal);
+        let found = match bent(own) {
+            Some(normal) => Some(normal),
+            None if own.straight => shared,
+            None => before.or(shared),
+        };
+        found.unwrap_or(Vec3::ZERO)
+    };
+    [
+        one(a, b, kept.map(|k| k.facing[0])),
+        one(b, a, kept.map(|k| k.facing[1])),
+    ]
+}
+
+/// Whether the curves of `meets` cross at `m` to the same side as they did at `kept`: seen from
+/// each side they lie to, or, where they lie to none, in space.
+fn same_side(meets: &Meets, m: &Meet, kept: &KeptMeet) -> bool {
+    let (now, before) = (m.along.cross(m.across), kept.along.cross(kept.across));
+    let mut told = false;
+    for (n, k) in meets.facing.into_iter().zip(kept.facing) {
+        let (n, k) = (n.dot(now), k.dot(before));
+        if n.abs() <= NO_SIDE || k.abs() <= NO_SIDE {
+            continue;
+        }
+        if (n > 0.0) != (k > 0.0) {
+            return false;
+        }
+        told = true;
+    }
+    told || now.dot(before) > 0.0
+}
+
+/// Whether the curve of `meets` goes through the surface at `m` the way it did at `kept`: both out
+/// of it or both into it. A plane has no inside, so one that faces the other way (its normal
+/// reversed) is the same plane, unless the curve was turned over with it. A curve turned over by
+/// itself goes no way that can be told from the other.
+fn same_through(meets: &Meets, m: &Meet, kept: &KeptMeet) -> bool {
+    let [curve, plane] = meets.facing;
+    let [curve_before, plane_before] = kept.facing;
+    let reversed = match (turned(curve, curve_before), turned(plane, plane_before)) {
+        (true, false) => return false,
+        (false, reversed) => reversed,
+        (true, true) => false,
+    };
+    ((m.along.dot(m.across) > 0.0) != reversed) == (kept.along.dot(kept.across) > 0.0)
+}
+
+/// The places of `meets` crossed the same way as `kept`, by their index. A touch goes either way.
+fn alike(meets: &Meets, kept: &KeptMeet) -> Vec<usize> {
+    let same = |m: &Meet| {
+        m.touch
+            || touches(kept.along, kept.across, meets.on_surface)
+            || if meets.on_surface {
+                same_through(meets, m, kept)
+            } else {
+                same_side(meets, m, kept)
+            }
+    };
     (0..meets.points.len())
         .filter(|&i| meets.points.get(i).is_some_and(same))
         .collect()
@@ -56,23 +137,31 @@ fn alike(meets: &Meets, along: Vec3, across: Vec3) -> Vec<usize> {
 #[must_use]
 pub fn keep(meets: &Meets, index: usize) -> Option<KeptMeet> {
     let m = meets.points.get(index)?;
-    let alike = alike(meets, m.along, m.across);
-    Some(KeptMeet {
+    let mut kept = KeptMeet {
         at: m.at + Vec3::ZERO,
         along: m.along + Vec3::ZERO,
         across: m.across + Vec3::ZERO,
-        place: alike.iter().position(|&i| i == index)?,
-        of: alike.len(),
-    })
+        place: 0,
+        of: 0,
+        facing: meets.facing.map(|n| n + Vec3::ZERO),
+    };
+    let alike = alike(meets, &kept);
+    kept.place = alike.iter().position(|&i| i == index)?;
+    kept.of = alike.len();
+    Some(kept)
 }
 
 /// The place of `meets` that `kept` is now: the one crossed the same way, and of several the one
 /// at its place among them. Along a closed curve, whose start says nothing, and where there are
 /// more of them than there were, it is the one nearest where `kept` was. `None` when none is
-/// crossed that way, or fewer than there were: the chosen one may be the one that is gone.
+/// crossed that way, or fewer than there were: the chosen one may be the one that is gone. Two that
+/// can meet at one place only meet at the one there is.
 #[must_use]
 pub fn follow(meets: &Meets, kept: &KeptMeet) -> Option<usize> {
-    let alike = alike(meets, kept.along, kept.across);
+    if meets.once && meets.points.len() == 1 {
+        return Some(0);
+    }
+    let alike = alike(meets, kept);
     if alike.len() < kept.of {
         return None;
     }
@@ -180,29 +269,139 @@ mod tests {
         assert_eq!(follow(&turned, &kept), Some(1));
     }
 
+    /// The line along +x through the circle of radius 10 about the origin at (x, y), the circle
+    /// running anticlockwise seen from `up` (+z or -z): its tangent is `up × (x, y)`.
+    fn on_circle(x: f64, y: f64, up: Vec3) -> Meet {
+        Meet {
+            at: Vec3::new(x, y, 0.0),
+            along: Vec3::X,
+            across: up.cross(Vec3::new(x / 10.0, y / 10.0, 0.0)),
+            touch: x == 0.0,
+        }
+    }
+
+    fn in_plane(points: Vec<Meet>, facing: [Vec3; 2]) -> Meets {
+        Meets {
+            points,
+            facing,
+            ..Meets::default()
+        }
+    }
+
     #[test]
     fn curves_cross_to_one_side_or_the_other() {
-        // +x across a circle that runs anticlockwise: its tangent at angle a is (-sin a, cos a)
-        let at = |x: f64, y: f64| {
-            let across = Vec3::new(-y / 10.0, x / 10.0, 0.0);
-            Meet {
-                at: Vec3::new(x, y, 0.0),
-                along: Vec3::X,
-                across,
-                touch: touches(Vec3::X, across, false),
-            }
+        let at = |x: f64, y: f64| on_circle(x, y, Vec3::Z);
+        for facing in [[Vec3::ZERO; 2], [Vec3::Z; 2]] {
+            let meets = |points: Vec<Meet>| in_plane(points, facing);
+            let kept = keep(&meets(vec![at(-8.0, 6.0), at(8.0, 6.0)]), 1).unwrap();
+            assert_eq!((kept.place, kept.of), (0, 1));
+            assert_eq!(
+                follow(&meets(vec![at(-6.0, 8.0), at(6.0, 8.0)]), &kept),
+                Some(1)
+            );
+            assert_eq!(follow(&meets(vec![at(0.0, 10.0)]), &kept), Some(0));
+            assert_eq!(follow(&meets(vec![at(-6.0, 8.0)]), &kept), None);
+        }
+    }
+
+    #[test]
+    fn a_crossing_stays_where_the_sketch_is_turned_over() {
+        let both = |y: f64, up: Vec3, facing: [Vec3; 2]| {
+            in_plane(vec![on_circle(-8.0, y, up), on_circle(8.0, y, up)], facing)
         };
-        let meets = |points: Vec<Meet>| Meets {
-            points,
+        let kept = keep(&both(6.0, Vec3::Z, [Vec3::Z; 2]), 1).unwrap();
+        // half a turn about x takes (8, 6) to (8, -6), and what faced +z faces -z
+        let over = both(-6.0, -Vec3::Z, [-Vec3::Z; 2]);
+        assert_eq!(follow(&over, &kept), Some(1));
+        // of two bent curves only the second is turned over: which way is the same is open
+        let one = both(6.0, -Vec3::Z, [Vec3::Z, -Vec3::Z]);
+        assert_eq!(follow(&one, &kept), None);
+        // a quarter turn about x, to (8, 0, 6) with the normal -y
+        let mut quarter = both(6.0, Vec3::Z, [-Vec3::Y; 2]);
+        for m in &mut quarter.points {
+            m.at = Vec3::new(m.at.x, 0.0, m.at.y);
+            m.across = Vec3::new(m.across.x, 0.0, m.across.y);
+        }
+        assert_eq!(follow(&quarter, &kept), Some(1));
+    }
+
+    #[test]
+    fn a_plane_facing_the_other_way_is_the_same_plane() {
+        // the circle of radius 10 about the origin, anticlockwise from `up`, through y = 0
+        let meets = |up: Vec3, normal: Vec3| Meets {
+            points: [10.0, -10.0]
+                .map(|x| Meet {
+                    at: Vec3::new(x, 0.0, 0.0),
+                    along: up.cross(Vec3::new(x / 10.0, 0.0, 0.0)),
+                    across: normal,
+                    touch: false,
+                })
+                .to_vec(),
+            on_surface: true,
+            closed: true,
+            facing: [up, normal],
             ..Meets::default()
         };
-        let kept = keep(&meets(vec![at(-8.0, 6.0), at(8.0, 6.0)]), 1).unwrap();
+        let kept = keep(&meets(Vec3::Z, Vec3::Y), 0).unwrap();
+        for (up, normal, want) in [
+            (Vec3::Z, -Vec3::Y, Some(0)),
+            // half a turn about x turns both over and leaves (10, 0, 0) where it is
+            (-Vec3::Z, -Vec3::Y, Some(0)),
+            (-Vec3::Z, Vec3::Y, None),
+        ] {
+            assert_eq!(follow(&meets(up, normal), &kept), want, "{up:?} {normal:?}");
+        }
+    }
+
+    #[test]
+    fn two_lines_meet_at_the_same_place_whichever_way_they_run() {
+        let meets = |along: Vec3, across: Vec3| Meets {
+            points: vec![Meet {
+                at: Vec3::ZERO,
+                along,
+                across,
+                touch: false,
+            }],
+            once: true,
+            ..Meets::default()
+        };
+        let kept = keep(&meets(Vec3::X, Vec3::Y), 0).unwrap();
+        assert_eq!(follow(&meets(-Vec3::X, Vec3::Y), &kept), Some(0));
         assert_eq!(
-            follow(&meets(vec![at(-6.0, 8.0), at(6.0, 8.0)]), &kept),
-            Some(1)
+            follow(
+                &Meets {
+                    once: true,
+                    ..Meets::default()
+                },
+                &kept
+            ),
+            None
         );
-        assert_eq!(follow(&meets(vec![at(0.0, 10.0)]), &kept), Some(0));
-        assert_eq!(follow(&meets(vec![at(-6.0, 8.0)]), &kept), None);
+    }
+
+    #[test]
+    fn a_line_lies_as_the_curve_it_crosses() {
+        let line = |normal| Lie {
+            straight: true,
+            normal,
+        };
+        let bent = |normal| Lie {
+            straight: false,
+            normal,
+        };
+        let (y, z) = (Some(Vec3::Y), Some(Vec3::Z));
+        assert_eq!(facing([line(y), bent(z)], None), [Vec3::Z; 2]);
+        assert_eq!(facing([bent(y), bent(z)], None), [Vec3::Y, Vec3::Z]);
+        // a freeform edge has no plane: it is taken to lie as it did
+        let edge = facing([line(z), bent(None)], None);
+        assert_eq!(edge, [Vec3::Z; 2]);
+        let kept = KeptMeet {
+            facing: edge,
+            ..keep(&through(0.0, 10.0, 6.0), 0).unwrap()
+        };
+        let turned = facing([line(Some(-Vec3::Z)), bent(None)], Some(&kept));
+        assert_eq!(turned, [-Vec3::Z, Vec3::Z]);
+        assert_eq!(facing([line(None), bent(None)], None), [Vec3::ZERO; 2]);
     }
 
     #[test]
