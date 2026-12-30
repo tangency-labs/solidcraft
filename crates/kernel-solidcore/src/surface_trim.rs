@@ -134,11 +134,15 @@ fn regions_picked(regions: &[Body], sheet: &Body, at: &[Vec3]) -> Result<Vec<boo
         let mut nearest: Option<(f64, &mut bool)> = None;
         let mut next = f64::INFINITY;
         for (region, kept) in regions.iter().zip(&mut kept) {
-            let distance = match region.nearest_face_or_why(*p) {
-                Ok(Some((distance, _))) if distance.is_finite() => distance,
-                Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
-                _ => return Err(KernelError::Failed("trim: the kernel can't measure the distance from a keep point to the surface's faces".into())),
-            };
+            let measured = region.nearest_face(*p).filter(|(distance, _)| distance.is_finite());
+            // (a stop looks like any other failure here: another kernel can't say which it was)
+            let (distance, _) = measured.ok_or_else(|| {
+                if crate::blend::cancelled() {
+                    KernelError::Stopped("trim: cancelled while a keep point was measured".into())
+                } else {
+                    KernelError::Failed("trim: the kernel can't measure the distance from a keep point to the surface's faces".into())
+                }
+            })?;
             match &nearest {
                 Some((least, _)) if *least <= distance => next = next.min(distance),
                 _ => {
@@ -2794,15 +2798,16 @@ mod tests {
         assert!(matches!(&result, Err(KernelError::Failed(why)) if why.contains("surface derive failed")), "{result:?}");
     }
 
-    /// Work stopped while a keep point is measured against the regions another kernel cut ends as
-    /// stopped, not as a distance the kernel can't measure.
+    /// A keep point whose distance to a region isn't measured is a failure, but in work that was
+    /// stopped it is the stop: the caller must not read it as an answer about the point.
     #[test]
-    fn a_stop_while_the_regions_are_measured_stays_a_stop() {
-        let (left, right) = (rect(&Plane::XY, 0.0, 0.0, 10.0, 10.0), rect(&Plane::XY, 20.0, 0.0, 30.0, 10.0));
-        let regions = [left.clone(), right];
-        let picked = || regions_picked(&regions, &left, &[Vec3::new(25.0, 5.0, 0.0)]);
-        // (asked once first, so the stop meets the measuring and not the making of the exact forms)
-        assert_eq!(picked().unwrap(), [false, true]);
+    fn a_keep_point_not_measured_in_stopped_work_is_the_stop() {
+        let sheet = rect(&Plane::XY, 0.0, 0.0, 10.0, 10.0);
+        let regions = [sheet.clone(), rect(&Plane::XY, 20.0, 0.0, 30.0, 10.0)];
+        // Finite coordinates, but the distance exceeds f64::MAX.
+        let picked = || regions_picked(&regions, &sheet, &[Vec3::new(-f64::MAX, -f64::MAX, 0.0)]);
+        let failed = picked();
+        assert!(matches!(&failed, Err(KernelError::Failed(why)) if why.contains("can't measure the distance")), "{failed:?}");
         let stop = solidcraft_smlib::stop::Stop::new();
         stop.stop();
         let stopped = stop.within(picked);
