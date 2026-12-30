@@ -613,10 +613,9 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
 /// a design on a server share is the user's choice and its server is allowed for the insert,
 /// as Insert Design's file dialog allows it.
 pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
-    let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path.to_string_lossy()).into_iter().collect();
     if Kind::of(path) == Some(Kind::Design) {
         let mut request = crate::file_load::Request::new(&path.to_string_lossy(), crate::file_load::Kind::InsertDesign);
-        request.allow_hosts = hosts;
+        request.picked = true;
         request.options.insert("translate".into(), json!([at.x, at.y, at.z]));
         request.options.insert("reuse".into(), json!(true));
         request.choose_configuration = true;
@@ -625,18 +624,15 @@ pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
         request.note = Some(tr!(app, "parts_library.inserted", name = &name));
         return crate::file_load::begin_request(app, request);
     }
-    insert_allowing(app, path, at, &hosts)
+    insert_now(app, path, at)
 }
 
-/// [`insert`], allowing only the servers in `hosts` (none for `ui.library`, whose folder the
-/// caller may have set: a share then needs the server allowed as any other path does).
-fn insert_allowing(app: &mut SolveApp, path: &Path, at: Vec3, hosts: &[String]) -> Result<(), String> {
+/// [`insert`] without waiting, for `ui.library`, whose folder the caller may have set: a share
+/// needs the server allowed as any other path does.
+fn insert_now(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
     let p = path.to_string_lossy().to_string();
     match Kind::of(path) {
-        Some(Kind::Design) => solidcraft_engine::io::vfs::allowing_hosts(hosts, || {
-            app.run("component.insert_design", json!({"path": p, "translate": [at.x, at.y, at.z], "reuse": true}))
-        })
-        .map(|_| ()),
+        Some(Kind::Design) => app.run("component.insert_design", json!({"path": p, "translate": [at.x, at.y, at.z], "reuse": true})).map(|_| ()),
         Some(Kind::Step | Kind::Mesh) => {
             app.insert_path_async(&p);
             Ok(())
@@ -1357,7 +1353,7 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
                 )
             })
             .unwrap_or(Vec3::ZERO);
-        insert_allowing(app, &e.path, at, &[])?;
+        insert_now(app, &e.path, at)?;
     }
     let kind = |k: Kind| match k {
         Kind::Folder => "folder",
