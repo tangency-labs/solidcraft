@@ -426,6 +426,7 @@ pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step
 pub use eval::{LooseLettersText, loose_letters_parts};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
+pub use eval::{ThreadStartAsk, thread_start_in};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
