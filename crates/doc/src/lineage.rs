@@ -1360,6 +1360,10 @@ pub(crate) fn imported_tool(
 /// the hollow is below the least number on the outside of a solid. Where the numbers are those of the
 /// file, these are the hollows it lists before a solid; they stay so in whatever order another version
 /// lists the shells, and when a face gets a new number.
+///
+/// Known gap: when a new version adds another loose solid, its numbers are past those of a hollow the
+/// file listed last, so that hollow's faces go from `face:<n>` to `within:<n>`. The numbers alone can't
+/// tell this from a file that lists a solid, its hollow and another solid from the start.
 fn numbered_before_a_solid(body: &Body, number: impl Fn(usize) -> Option<usize>) -> HashSet<usize> {
     let topology = body.topology();
     let (shells, regions) = (topology.shells(), topology.regions());
