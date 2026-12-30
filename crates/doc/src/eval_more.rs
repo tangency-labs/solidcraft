@@ -5215,11 +5215,13 @@ pub(super) fn surface_prism_cut(
                     if out.bores.iter().any(|b| b.panel == p) {
                         return Ok(Vec::new());
                     }
-                    let Ok((kept, origins, parted)) = crate::sheet_surface_cuts::left_of_panel(sk, &out, p, std::slice::from_ref(&mapped), tol)
+                    let Ok((kept, origins, parted, ended)) =
+                        crate::sheet_surface_cuts::left_of_panel(sk, &out, p, std::slice::from_ref(&mapped), tol)
                     else {
                         return Ok(Vec::new());
                     };
                     out.set_panel_region(p, kept, origins)?;
+                    out.kept_ends.retain(|end| !ended.contains(end));
                     out.loose.extend(parted.into_iter().map(|region| crate::Loose { panel: p, region }));
                     continue;
                 }
