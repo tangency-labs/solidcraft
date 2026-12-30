@@ -15,7 +15,9 @@ use std::sync::{Arc, OnceLock};
 use scx_brep::{Brep, EdgeId, EdgeShape, FaceId};
 use scx_num::budget::Budget;
 use scx_num::extent1d::Extent1d;
-use scx_num::vector3d::Point3;
+use scx_num::interval::Ivl;
+use scx_num::vector3d::{Point3, UnitVec3};
+use scx_surface::Surface;
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_math::det::DetMath;
@@ -746,6 +748,77 @@ fn proved(short: Option<scx_surface::Short>, at_least: f64, distance: f64, scale
     }
 }
 
+/// Work for the first look of [`faces_closest`], about 0.05 s: it finds the closest points, and proves them where no
+/// others are nearly as close.
+const FIRST_WORK: u64 = 1 << 14;
+
+/// How far (radians) a flat face may lie off square to the way between two closest points to be tried as the divider:
+/// the points are found to about 1e-6 mm along the faces.
+const SQUARE_TO_THE_WAY: f64 = 1e-4;
+
+/// At least how far apart (mm) the faces are, by a plane between them: the best of the flat faces square to the way
+/// between the closest points `found`. `None` where there is none, or scx gives no range.
+///
+/// Stands in for scx, whose `faces_contact` does not try a divider (asked for: drop/solidcraft/faces-contact-divider;
+/// this goes when it does). Where a round wall is cut on a slant along a flat face, as the foot of a tube on a sloping
+/// rail, its whole rim is equally near, and the search's bound comes up only as it splits that rim: 2e-5 mm short
+/// after 2.4 s, with the closest points exact from the start.
+fn parted_by_a_plane(a: (&Brep, &[FaceId]), b: (&Brep, &[FaceId]), found: (Point3, Point3)) -> Option<f64> {
+    let way: Vec3 = v3(found.1) - v3(found.0);
+    let flat = [a, b].into_iter().flat_map(|(body, faces)| faces.iter().filter_map(|&f| body.face(f)));
+    flat.filter_map(|face| match face.surface() {
+        Surface::Plane(p) => Some((p.frame().origin(), p.frame().z())),
+        _ => None,
+    })
+    .filter(|(_, d)| solidcraft_math::affine::directions_parallel([d.as_vec().x, d.as_vec().y, d.as_vec().z], way.into(), SQUARE_TO_THE_WAY))
+    .filter_map(|(about, d)| parted_along(a, b, about, d))
+    .max_by(f64::total_cmp)
+}
+
+/// The way between two bodies' faces along one direction, proved: at least how far (mm) all of `faces` of `a` lie from
+/// all of `to` of `b` across the planes square to `d`, by scx's own enclosures rounded outward ([`range_along`]).
+/// `None` where scx gives no range.
+fn parted_along((a, faces): (&Brep, &[FaceId]), (b, to): (&Brep, &[FaceId]), about: Point3, d: UnitVec3) -> Option<f64> {
+    let (ra, rb) = (range_along(a, faces, about, d)?, range_along(b, to, about, d)?);
+    let gap = (rb - ra).lo.max((ra - rb).lo);
+    // `d`'s length is 1 to a few roundings.
+    Some((Ivl::from(gap) / Ivl::new(1.0 - 1e-15, 1.0 + 1e-15)).lo)
+}
+
+/// An enclosure of `d . (p - about)` over the points `p` of `faces`. A flat face's extremes lie on its edges, and so do
+/// a cylinder's whose axis is not square to `d`: from any point inside, a straight line of the face leads farther along
+/// `d`, up to an edge. Those are read from their edges' curves ([`Curve::reach_along_within`]), wider by what the rim
+/// records of its accuracy; every other face from its surface over its parameter box, which can be wider than the face.
+fn range_along(body: &Brep, faces: &[FaceId], about: Point3, d: UnitVec3) -> Option<Ivl> {
+    let (mut budget, stop) = (Budget::new(FIRST_WORK), crate::scx::call_stop());
+    let mut all: Option<Ivl> = None;
+    for &id in faces {
+        let face = body.face(id)?;
+        let straight = match face.surface() {
+            Surface::Plane(_) => true,
+            Surface::Cylinder(c) => c.frame().z().dot(d.as_vec()).abs() > 1e-6,
+            _ => false,
+        };
+        let range = if straight {
+            let off = face.rim_accuracy().map_or(0.0, |r| r.length().mm());
+            let mut rim: Option<Ivl> = None;
+            for used in face.loops().flat_map(|l| l.uses()) {
+                let EdgeShape::Curve { curve, interval } = used.edge().shape() else { return None };
+                let [low, high] = curve.reach_along_within((interval.min(), interval.max()), d.as_vec(), about, &mut budget, &stop).ok()??;
+                let reach = low.hull(high) + Ivl::new(-off, off);
+                rim = Some(rim.map_or(reach, |r| r.hull(reach)));
+            }
+            rim?
+        } else {
+            let at = |v: f64, o: f64| Ivl::from(v) * Ivl::from(o);
+            let (v, o) = (d.as_vec(), about);
+            scx_bodyq::face_range_along(face, v).ok()? - (at(v.x, o.x) + at(v.y, o.y) + at(v.z, o.z))
+        };
+        all = Some(all.map_or(range, |r| r.hull(range)));
+    }
+    all
+}
+
 /// The closest points between trimmed faces of two B-rep bodies, including their exact
 /// boundary curves and vertices. `None` for a mesh body, whose triangles are its geometry.
 ///
@@ -756,13 +829,26 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     let fa = faces.iter().map(|&f| a.face_id(f)).collect::<Result<Vec<_>>>()?;
     let fb = to.iter().map(|&f| b.face_id(f)).collect::<Result<Vec<_>>>()?;
     let stop = crate::scx::call_stop();
-    let mut budget = Budget::new(WORK);
     let size = a.size().max(b.size());
-    let (gap, short) = reached(scx_bodyq::faces_contact(ra, &fa, rb, &fb, aim(size), &mut budget, &stop))?;
+    let search = |work: u64| reached(scx_bodyq::faces_contact(ra, &fa, rb, &fb, aim(size), &mut Budget::new(work), &stop));
+    let (mut gap, mut short) = search(FIRST_WORK)?;
+    let mut at_least = gap.gap.lower();
+    if matches!(short, Some(scx_surface::Short::Exhausted(_))) {
+        let found = gap.witness.as_ref().map(|w| (w.a.point, w.b.point));
+        let apart = found.and_then(|(p, q)| Some((p.distance(q), parted_by_a_plane((ra, &fa), (rb, &fb), (p, q))?)));
+        match apart {
+            Some((distance, apart)) if proved(Some(scx_surface::Short::Precision), apart, distance, &|| largest_coordinate(&[a, b])) => {
+                (at_least, short) = (apart, Some(scx_surface::Short::Precision));
+            }
+            _ => {
+                (gap, short) = search(WORK)?;
+                at_least = gap.gap.lower();
+            }
+        }
+    }
     let w = gap.witness.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
     let (from, to) = (v3(w.a.point), v3(w.b.point));
     let distance = from.dist(to);
-    let at_least = gap.gap.lower();
     let exact = proved(short, at_least, distance, &|| largest_coordinate(&[a, b]));
     Ok(Some(BodyDistance { distance, from, to, exact, unproved: left_unproved(exact, distance, at_least) }))
 }

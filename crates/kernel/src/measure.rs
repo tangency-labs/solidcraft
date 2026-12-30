@@ -155,7 +155,7 @@ pub struct SaidVolume {
 impl SaidVolume {
     /// The volume in mm³ with the decimals its error leaves certain, three at most.
     pub fn text(&self) -> String {
-        let decimals = (0..=3).rev().find(|d| self.error <= 0.5 * 10f64.powi(-d)).unwrap_or(0);
+        let decimals = (0..=3).rev().find(|d| self.error <= 0.5 * solidcraft_math::det::powi(10.0, -d)).unwrap_or(0);
         format!("{:.*}", usize::try_from(decimals).unwrap_or(0), self.volume)
     }
 }
