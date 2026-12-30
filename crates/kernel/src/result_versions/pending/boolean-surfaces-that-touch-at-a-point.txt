@@ -1,0 +1,1 @@
+boolean: a body swept along a bending path cuts and joins where it touches the same profile's straight cut, instead of being refused (#15702)

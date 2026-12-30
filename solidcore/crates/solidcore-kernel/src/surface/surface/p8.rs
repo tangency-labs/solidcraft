@@ -1294,6 +1294,17 @@ impl Surface {
         let mut caches1: Vec<Option<CurveCache<OperandObject>>> = Vec::new();
         caches1.resize_with(bdrys1.len(), || None);
 
+        // Not upstream (#15702): a sample where the two match to second order counts only where
+        // they stay together beside it.
+        let one_point = |uv0: Point2, uv1: Point2| {
+            super::one_point_match::match_is_one_point(
+                k,
+                (self, &domain0, uv0),
+                (other, &domain1, uv1),
+                tol_3d,
+            )
+        };
+
         // Set this True as default, so that we can just return if found.
         res.are_coincident = true;
 
@@ -1353,6 +1364,7 @@ impl Surface {
                         // If this hits the interior of both boundaries
                         if !crv_dom0.is_value_on_boundary(t0, EFF_ZERO).0
                             && !crv_dom1.is_value_on_boundary(t1, EFF_ZERO).0
+                            && !one_point(uv0, uv1)?
                         {
                             return Ok(res);
                         }
@@ -1362,7 +1374,7 @@ impl Surface {
                             uv_binorm0.x * at3(&pvv0, 1, 0) + uv_binorm0.y * at3(&pvv0, 0, 1);
                         let binorm1 =
                             uv_binorm1.x * at3(&pvv1, 1, 0) + uv_binorm1.y * at3(&pvv1, 0, 1);
-                        if binorm0.dot(binorm1) > 0.0 {
+                        if binorm0.dot(binorm1) > 0.0 && !one_point(uv0, uv1)? {
                             return Ok(res);
                         }
                     }
@@ -1395,6 +1407,7 @@ impl Surface {
                 if evaluate_pair(k, (self, uv0, &mut pvv0), (other, uv1, &mut pvv1))?
                     && ignored(check_shape_match(&mut pvv0, &mut pvv1, tol_3d, ang_tol_rad))?
                         .unwrap_or(false)
+                    && !one_point(uv0, uv1)?
                 {
                     return Ok(res);
                 }
@@ -1425,6 +1438,7 @@ impl Surface {
                 if evaluate_pair(k, (self, uv0, &mut pvv0), (other, uv1, &mut pvv1))?
                     && ignored(check_shape_match(&mut pvv0, &mut pvv1, tol_3d, ang_tol_rad))?
                         .unwrap_or(false)
+                    && !one_point(uv0, uv1)?
                 {
                     return Ok(res);
                 }
