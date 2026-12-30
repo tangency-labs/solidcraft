@@ -48,6 +48,7 @@ pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;
 pub(super) use extract::same_shape;
+pub(super) use extract::touched;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
@@ -176,7 +177,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          (renamed `w_2` when this design has a `w`); the component keeps its id, name, placements (all of them stay placements \
          of this one component), joints and the looks given here; links inside that design are broken the same way, so nothing \
          stays linked; the design's drawings keep their dimensions, balloons and annotations on the part's edges and \
-         faces, and warnings name a drawing with references the history doesn't build. A design that can't be read \
+         faces, and warnings name a drawing with references the history doesn't build or on a body in a subcomponent \
+         the part places more than once. A design that can't be read \
          (missing, unreadable, not allowed) or whose history can't come in keeps its \
          bodies as they are, without history, and warnings say which file and why; a STEP file or a file an importer read has \
          no history and keeps its bodies. A link that keeps the design's components is the exception: its components \
@@ -222,7 +224,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LINKS_CONTRACT)
         .output(output_schema_for::<LinksResult>)
         .params(
-        "→ linked components: component, name, path, importer? ({format, plugin?, version?}: `step`, `kicad` (a board SolidCraft read, with no plugin) or the importer plugin that read the file; for a plugin also available (it is installed and on), installed_version (when it differs or it can't be used) and needs (which plugin and version the link needs and why it can't be used)), configuration (selected row id, omitted when following the saved source state), file (resolved), found (null when the file is on a network location not allowed, \
+        "component?: id or name (default: every linked component): only the design file this one is made in; for a component a linked design \
+         keeps, that is the file it is linked to there, at any depth, or else the design that holds it \
+         → linked components: component, name, path, importer? ({format, plugin?, version?}: `step`, `kicad` (a board SolidCraft read, with no plugin) or the importer plugin that read the file; for a plugin also available (it is installed and on), installed_version (when it differs or it can't be used) and needs (which plugin and version the link needs and why it can't be used)), configuration (selected row id, omitted when following the saved source state), file (resolved), found (null when the file is on a network location not allowed, \
          or names a device: it is not looked for), changed (whether the file is no longer what this design last read: Update Links \
          reads it again; null when not found or the link is older than this record), structure (whether the link keeps the linked \
          design's components as components inside the linked one), flexible (its flexible occurrences, by id), then host (the \
@@ -1898,7 +1902,7 @@ struct LinkReadKey {
 
 /// Bounded LRU negative cache of linked designs that deterministically failed evaluation (a
 /// failing feature or failing link-parameter override). Keyed by exact file path, file byte
-/// SHA-256, configuration, validation mode, tolerance-heal preference, and rigor policy, and only
+/// SHA-256, configuration, validation mode, tolerance-heal preference, rigor policy, and kernel, and only
 /// populated for designs with no links of their own (`doc.links.is_empty()`), so any file edit or
 /// nested link fix invalidates immediately (#27285).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1909,6 +1913,7 @@ struct FailedDesignKey {
     validation: solidcraft_kernel::Validation,
     heals: bool,
     follow_designs: bool,
+    made_by: solidcraft_doc::kernel_stamp::KernelKey,
 }
 
 #[derive(Clone)]
@@ -1947,6 +1952,7 @@ fn failed_design_key(
         validation,
         heals: solidcraft_kernel::heals_tolerance_defects(),
         follow_designs: solidcraft_kernel::rigor::for_design(false) == solidcraft_kernel::rigor::Rigor::Fast,
+        made_by: solidcraft_doc::kernel_stamp::KernelKey::here(),
     })
 }
 
@@ -3209,7 +3215,8 @@ fn saved_errored_feature(doc: &Document, saved: &solidcraft_doc::SavedModel, val
 /// ([`solidcraft_doc::Model::adopt_for_link_recovery`]). `None` when the file keeps no such model, one saved
 /// while its checks ran, one this build cannot take, or one with a failing feature of its own.
 fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validation) -> Option<Session> {
-    let (doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
+    let (mut doc, stale) = solidcraft_io::read_design_with_stale_model(bytes)?;
+    doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::as_here();
     if stale.is_unchecked() {
         return None;
     }
@@ -3218,6 +3225,7 @@ fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validatio
     part.model.results.iter().all(|r| r.error.is_none()).then_some(part)
 }
 
+/// `doc`, the design `source` holds, evaluated for the design that links it, on that one's kernel.
 fn evaluate_parsed_design(
     source: &Source,
     bytes: &[u8],
@@ -3277,10 +3285,11 @@ fn evaluate_parsed_design(
     let fresh = kept.is_none();
     #[cfg(test)]
     REUSED.with(|n| n.set(n.get() + usize::from(!fresh)));
-    let (doc, saved) = match kept {
+    let (mut doc, saved) = match kept {
         Some((doc, model, _)) => (doc, Some(model)),
         None => (doc, saved),
     };
+    doc.runs_on = solidcraft_doc::kernel_stamp::RunsOn::as_here();
     // A design in memory has no file: its own links stay as they are, as they do in the session
     // that holds it.
     let path = file.map(|f| f.display().to_string());
@@ -4954,8 +4963,13 @@ pub(super) fn with_before_settle_reread<T>(hook: impl FnOnce() + 'static, run: i
 /// one the link last read are read again here, as Update Links reads them. A link whose file
 /// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
 /// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
-/// as the linked designs say.
-pub(super) fn settle_old_links(s: &mut Session) {
+/// as the linked designs say. A change the open itself left unsaved (a body kept as it was saved)
+/// stays unsaved.
+///
+/// Returns a warning for the open's reply when a link could not be read. As in Update Links, the
+/// others are still settled then; but when the update as a whole fails, or is cancelled, the design
+/// is put back as it was opened. The next open tries again.
+pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     let own = s.path.as_deref();
     let comps: Vec<u64> = s
         .doc
@@ -4975,11 +4989,67 @@ pub(super) fn settle_old_links(s: &mut Session) {
         .map(|(c, _)| *c)
         .collect();
     if comps.is_empty() || comps.len() > 10_000 {
-        return;
+        return None;
     }
-    if update_links_inner(s, &json!({"components": comps}), true).is_ok() {
-        s.mark_saved();
+    let unsaved = s.is_dirty();
+    let before = s.before_change();
+    let mut failed = Vec::new();
+    let done = update_links_inner(s, &json!({"components": comps}), true, &mut failed);
+    if solidcraft_doc::progress::cancelled() {
+        s.put_back(before);
+        return None;
     }
+    let unread: Vec<String> = match done {
+        Ok(reply) => {
+            if !unsaved {
+                s.mark_saved();
+            }
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            reply["failed"].as_array().into_iter().flatten().map(|f| format!("{}: {}", text(&f["name"]), text(&f["error"]))).collect()
+        }
+        Err(e) => {
+            let unread = unsettled_links(s, &comps, &failed, e);
+            s.put_back(before);
+            unread
+        }
+    };
+    if unread.is_empty() {
+        return None;
+    }
+    // The status line shows the message whole: a design with hundreds of such links names a few.
+    const NAMED: usize = 5;
+    let mut links = unread.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ");
+    if unread.len() > NAMED {
+        links.push_str(&format!("; … (+{})", unread.len() - NAMED));
+    }
+    Some(solidcraft_ui_text::format_with_shared_english("document.old_links_not_read", &[("links", &links)]))
+}
+
+/// Which links the failed update `e` of the links `comps` is about, each once and with the reason:
+/// those it could not read (`failed`), then the others. Read from `s` as the update left it.
+fn unsettled_links(s: &Session, comps: &[u64], failed: &[LinkFailure], e: EngineError) -> Vec<String> {
+    let why = match e {
+        // The update fails for any link of the design whose bodies can't be built, read again or not.
+        EngineError::Other(_) if s.doc.links.values().any(|l| s.model.result(l.feature).is_some_and(|r| r.error.is_some())) => {
+            return unread_or_broken_links(s, failed);
+        }
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    };
+    let rest = comps.iter().filter(|c| failed.iter().all(|f| f.component != **c));
+    failed.iter().map(|f| format!("{}: {}", f.name, f.error)).chain(rest.map(|c| format!("{}: {why}", component_name(s, *c)))).collect()
+}
+
+/// The links an update could not read (`failed`), then the others whose bodies can't be built,
+/// each with the reason.
+fn unread_or_broken_links(s: &Session, failed: &[LinkFailure]) -> Vec<String> {
+    let broken = s.doc.links.iter().filter(|(c, _)| failed.iter().all(|f| f.component != **c));
+    let broken = broken.filter_map(|(c, link)| Some(format!("{}: {}", component_name(s, *c), s.model.result(link.feature)?.error.as_ref()?)));
+    failed.iter().map(|f| format!("{}: {}", f.name, f.error)).chain(broken).collect()
+}
+
+fn component_name(s: &Session, id: u64) -> String {
+    s.doc.components.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.name.clone())
 }
 
 /// Take the linked design's properties (`source`, its `metadata`, which Insert Design seeds a new
@@ -5279,7 +5349,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                         return None;
                     }
                     let stored = link_target(&resolve(s.path.as_deref(), &link.path));
-                    (same_link_target(&stored, &target)
+                    (same_link_target(s.path.as_deref(), &stored, &target)
                         && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                             == importer.as_ref().map(|i| (&i.id, linked_options(&options))))
                     .then_some((id, stored))
@@ -6301,10 +6371,12 @@ fn apply_evaluated_link(
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
-    update_links_inner(s, p, false)
+    update_links_inner(s, p, false, &mut Vec::new())
 }
 
-fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Result<Value> {
+/// `failed` takes the links that could not be read, for a caller that gets an error: the reply has
+/// them otherwise.
+fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, failed: &mut Vec<LinkFailure>) -> Result<Value> {
     let cmd = "component.update_links";
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
@@ -6684,7 +6756,6 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
 
     // Phase 3: apply all mutations in exact deterministic order without refreshing inside the loop.
     let mut link_warnings: Vec<Vec<String>> = vec![Vec::new(); count];
-    let mut failed: Vec<LinkFailure> = Vec::new();
     let mut read_components: Vec<u64> = Vec::new();
     let mut kept_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
     let mut rebind_queue: Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
@@ -6980,8 +7051,8 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         }
     }
     solidcraft_doc::progress::item(None);
-    // None could be read: nothing to take back either.
-    if post_entries.is_empty() && !failed.is_empty() {
+    // None could be read: nothing to take back either. Opening a design has each from the reply.
+    if post_entries.is_empty() && !failed.is_empty() && !only_if_unchanged {
         if let Some(paths) = failed[0].cycle.clone() {
             return Err(EngineError::LinkCycle { paths });
         }
@@ -7150,6 +7221,10 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     }
 
     if let Some(e) = s.doc.links.values().find_map(|l| s.model.result(l.feature).and_then(|r| r.error.clone())) {
+        // Those it could not read are named with it, as when none could be read.
+        if !failed.is_empty() && !only_if_unchanged {
+            return Err(bad(cmd, unread_or_broken_links(s, failed).join("; ")));
+        }
         return Err(EngineError::Other(e));
     }
     for (slot, cname, tie_before) in tie_queue {
@@ -7198,7 +7273,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         s.forget_deleted_bodies(bodies_before.difference(&now).cloned().collect());
     }
     crate::plugin::record_link_reads(s, &read_components);
-    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
+    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed: std::mem::take(failed), param_warnings: Vec::new() })
 }
 
 /// What an Import feature's bodies are made from: its STEP text and its records.
@@ -8225,6 +8300,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.identification.bodies.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
+    doc.body_visual_styles.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
     doc.body_masses.retain(|name, _| !stale.contains(name.as_str()));
     doc.material_axes.retain(|name, _| !stale.contains(name.as_str()));
@@ -8878,7 +8954,8 @@ fn relink_placement(
     // is there stays as it is. The placement comes rigid unless asked for flexible: the joints
     // and the pose it had for itself were its old design's.
     let there = s.doc.links.values().any(|other| {
-        selected_configuration(other) == configuration && same_link_target(&link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
+        selected_configuration(other) == configuration
+            && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
     });
     let mut insert = json!({
         "path": given, "parent": parent, "reuse": true,
@@ -9528,16 +9605,125 @@ enum ListEntry {
     },
 }
 
+/// How many linked designs one inside the other `component.links` follows to a component's file.
+const MAX_NESTED_LINKS: usize = 64;
+
+/// The design file that `component`, which the link of `keeper` keeps for one of its design's own
+/// components, is made in: the file it is linked to in that design or in one further down, or
+/// else the design that holds it. The designs on the way are read for their links alone. A file
+/// on the way that may not or can't be read is an error; the last one is only looked for.
+fn nested_link(s: &Session, component: u64, keeper: u64) -> Result<LinkInfo> {
+    let kept_for = |components: &std::collections::BTreeMap<u64, u64>, here: u64| components.iter().find(|(_, c)| **c == here).map(|(id, _)| *id);
+    let own = s.path.as_deref();
+    let name = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone());
+    let link = s.doc.links.get(&keeper).ok_or_else(|| bad("component.links", format!("component {keeper} is no longer linked")))?;
+    // The component's id in the design at `path`, a link of the design at `from`.
+    let mut there = link.tree.as_ref().filter(|_| link.is_design()).and_then(|tree| kept_for(&tree.components, component));
+    let mut from = own.map(str::to_string);
+    let mut path = link.path.clone();
+    let mut structure = true;
+    let mut configuration = link.configuration;
+    let importer = link_source(s, link);
+    let mut depth = 0;
+    while let Some(id) = there
+        && !path.is_empty()
+    {
+        depth += 1;
+        if depth > MAX_NESTED_LINKS {
+            return Err(EngineError::Other(format!(
+                "more than {MAX_NESTED_LINKS} linked designs, one inside the other: the last one read is {path}"
+            )));
+        }
+        let file = resolve(from.as_deref(), &path);
+        let shown = file.to_string_lossy().into_owned();
+        if let (_, Some(why), _) = link_stat(&file, from.as_deref()) {
+            return Err(EngineError::Other(why.reason));
+        }
+        let mut links =
+            solidcraft_io::read_design_linked_components_file(&shown, from.as_deref()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+        links.retain(|_, link| link.design && !link.path.is_empty());
+        if let Some(linked) = links.remove(&id) {
+            (path, structure, configuration, there) = (linked.path, linked.components.is_some(), linked.configuration, None);
+        } else if let Some((linked, inside)) =
+            links.into_values().find_map(|link| link.components.as_ref().and_then(|c| kept_for(c, id)).map(|inside| (link, inside)))
+        {
+            (path, configuration, there) = (linked.path, linked.configuration, Some(inside));
+        } else {
+            break;
+        }
+        from = Some(shown);
+    }
+    let from = from.as_deref();
+    let file = resolve(from, &path);
+    let shown = file.to_string_lossy().into_owned();
+    if path.is_empty() {
+        return Err(EngineError::Other("the linked design that holds this component has no file".into()));
+    }
+    let kept = stored(own, &file);
+    Ok(match link_refusal(from, &path) {
+        Some(solidcraft_io::vfs::Remote::Network(host)) => LinkInfo::Network {
+            component,
+            configuration,
+            importer,
+            name,
+            path: kept,
+            file: shown,
+            found: None,
+            state: LinkState::NotAllowed,
+            reason: format!("on the network location \\\\{host}, which is not allowed"),
+            host,
+        },
+        Some(solidcraft_io::vfs::Remote::Device) => LinkInfo::Device {
+            component,
+            configuration,
+            importer,
+            name,
+            path: kept,
+            file: shown,
+            found: None,
+            state: LinkState::Unreadable,
+            reason: "names a device, not a file".into(),
+        },
+        None => {
+            let (found, why, _) = link_stat(&file, from);
+            let (state, reason) = why.map(|why| (why.state, why.reason)).unzip();
+            LinkInfo::Looked {
+                component,
+                configuration,
+                importer,
+                name,
+                path: kept,
+                file: shown,
+                found,
+                changed: None,
+                structure,
+                flexible: Vec::new(),
+                state,
+                reason,
+            }
+        }
+    })
+}
+
 /// `component.links`: every linked component with its design file, whether the file is there and
-/// still what this design last read, and how the link keeps the design.
-fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
+/// still what this design last read, and how the link keeps the design. With `component`, the
+/// design file of that one alone ([`nested_link`] for one a linked design keeps).
+fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
+    let only = p.get("component").map(|_| component_key(s, p, "component", "component.links")).transpose()?;
+    if let Some(component) = only
+        && !s.doc.links.contains_key(&component)
+        && let Some(keeper) = s.doc.link_keeping_component(component)
+    {
+        let links = vec![nested_link(s, component, keeper)?];
+        return reply("component.links", LinksResult { links, param_warnings: Vec::new() });
+    }
     let own = s.path.as_deref();
     let comp_names: std::collections::HashMap<u64, String> = s.doc.components.iter().map(|c| (c.id, c.name.clone())).collect();
     let mut entries: Vec<ListEntry> = Vec::with_capacity(s.doc.links.len());
     let mut unique_shown: Vec<String> = Vec::new();
     let mut seen_shown = std::collections::HashSet::new();
 
-    for (&c, l) in &s.doc.links {
+    for (&c, l) in s.doc.links.iter().filter(|(c, _)| only.is_none_or(|only| only == **c)) {
         let name = comp_names.get(&c).cloned();
         // A design that came from this session has no file: it is not looked for.
         if l.path.is_empty() {
@@ -9817,7 +10003,11 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             }
         })
         .collect();
-    s.last_link_stamps = recorded_stamps;
+    if only.is_some() {
+        s.last_link_stamps.append(&mut recorded_stamps);
+    } else {
+        s.last_link_stamps = recorded_stamps;
+    }
     for (component, path, digest, read) in observations {
         crate::plugin::record_link_change(s, component, path, digest, read);
     }
@@ -13560,7 +13750,7 @@ mod tests {
 
     #[test]
     fn update_links_in_a_scope_reads_no_nested_link_outside_it() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let subs = save_scoped_subs(&dir, 10.0);
         let assembly = || {
@@ -15380,6 +15570,28 @@ mod tests {
         assert_eq!(saved_errored_feature(&doc, &suppressed_saved, validation).as_deref(), Some("cannot build feature"));
     }
 
+    /// A linked design is built on the kernel of the design that links it, whatever the program
+    /// runs on, and one that fails there is not reported as failed to a design on another: the
+    /// probe makes no ball, solidcore does.
+    #[test]
+    fn a_linked_design_is_built_on_the_kernel_of_the_design_that_links_it() {
+        let _lock = FAILED_DESIGN_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_failed_design_reads();
+        let mut part = Session::default();
+        run(&mut part, "solid.sphere", json!({"radius": 5}));
+        let bytes = solidcraft_io::write_design(&part.doc).unwrap();
+        let source = Source::File(std::env::temp_dir().join(format!("solidcraft-linked-ball-{}.sc", std::process::id())));
+        let read = || design_bodies(&source, &bytes, None, Default::default(), false, false).map(drop);
+        let probe = solidcraft_kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let refused = probe.run(read).unwrap_err().to_string();
+        assert!(refused.contains("has a feature that fails") && refused.contains("probe"), "{refused}");
+        read().unwrap();
+        FAILED_CACHE_HITS.with(|n| n.replace(0));
+        assert_eq!(probe.run(read).unwrap_err().to_string(), refused);
+        assert_eq!(FAILED_CACHE_HITS.with(std::cell::Cell::get), 1, "remembered for the kernel it failed on");
+        clear_failed_design_reads();
+    }
+
     /// `--release` A+B benchmark comparing cold full evaluation of a multi-feature errored linked
     /// `.sc` design against (B1) saved-cache fast-fail and (B2) repeated negative-cache hits.
     #[test]
@@ -17115,9 +17327,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save_box(&dir.join("a.sc"), 5.0);
         save_box(&dir.join("b.sc"), 6.0);
-        assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
+        assert!(super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("a.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("b.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("sub").join("a.sc")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -17125,7 +17337,7 @@ mod tests {
     /// its folder is allowed, judged against the open design (not the subassembly's folder).
     #[test]
     fn stale_nested_importer_outside_open_design_is_not_hashed() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sub_dir = dir.join("sub");
         let host_dir = dir.join("host");

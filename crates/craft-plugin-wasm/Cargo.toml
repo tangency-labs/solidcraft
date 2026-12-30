@@ -20,6 +20,7 @@ serde_json = { workspace = true }
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 cap-std = { workspace = true }
 log = { workspace = true }
+sha2 = { workspace = true }
 wasmtime = { workspace = true, default-features = false, features = ["call-hook", "component-model", "cranelift", "runtime", "cache", "parallel-compilation", "reexport-wasmparser", "std", "winch"] }
 
 [dev-dependencies]

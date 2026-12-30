@@ -283,11 +283,13 @@ enum Note {
     /// The section of a wall turned off level was taken as the wall's own curve
     /// ([`ContactReadings::tracing_turned_walls`]).
     WallsOwnCurve = 1 << 25,
+    /// A piece of a thin band was read by its proof ([`ContactReadings::by_sectors`]).
+    BandPiece = 1 << 26,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -314,6 +316,7 @@ impl Note {
         Self::ThinStrip,
         Self::LineBeside,
         Self::WallsOwnCurve,
+        Self::BandPiece,
     ];
 }
 
@@ -482,6 +485,8 @@ pub struct ContactReadings {
     drops_lines_beside: bool,
     /// ([`Self::tracing_turned_walls`])
     traces_turned_walls: bool,
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    by_sectors: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -916,6 +921,36 @@ impl ContactReadings {
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
         self.keep(Note::PairTurned);
+    }
+
+    /// These readings, with the pieces of a thin band between two walls left to the radial sectors
+    /// at their edges (not upstream, tangency-labs/solidcraft#31836), and none given yet. Without
+    /// this they are read by their proof (`boolean::band_pieces`), which can meet other faces that
+    /// the sectors read another way.
+    #[must_use]
+    pub fn by_sectors(self) -> Self {
+        Self {
+            by_sectors: true,
+            given: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
+    pub(crate) const fn reads_by_sectors(&self) -> bool {
+        self.by_sectors
+    }
+
+    /// Notes that a piece of a thin band was read by its proof.
+    pub(crate) fn note_band_piece(&self) {
+        self.keep(Note::BandPiece);
+    }
+
+    /// Whether some piece of a thin band was read by its proof, so an operation that failed with
+    /// these may succeed with [`Self::by_sectors`].
+    #[must_use]
+    pub fn proved_a_band_piece(&self) -> bool {
+        self.has(Note::BandPiece)
     }
 
     /// Keeps `note`.
@@ -1446,6 +1481,12 @@ pub struct Caches {
     /// quantization rounding proportional to `S`; parallel-cylinder tangent membership
     /// accounts for that rounding rather than testing solely against shifted magnitude.
     pub(crate) origin_shift_scale: Cell<f64>,
+    /// Not upstream (tangency-labs/solidcraft#40674): where the origin of the frame a boolean
+    /// has moved its operands to lies in the model (the centre they were moved from;
+    /// `TemporaryBrepTransform::inverse_placement`), zero when they were not moved. What is
+    /// decided inside the boolean by a point's size is decided by its size in the model
+    /// ([`Kernel::size_in_model`]), as the check of the result reads it.
+    pub(crate) origin_shift_back: Cell<[f64; 3]>,
     /// Not upstream (tangency-labs/solidcore#3399): whether a UV trim built now that would
     /// raise its edge's tolerance is fitted again, tighter, before it does
     /// (`topology::edgeuse::p3::refit_raising_trim`). Set only while a boolean's cleanup tests
@@ -1566,6 +1607,7 @@ impl Default for Caches {
             sample_long_trim_raise: false,
             hold_trim_raise: Cell::new(false),
             origin_shift_scale: Cell::new(0.0),
+            origin_shift_back: Cell::new([0.0; 3]),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
             trims_meet_at_vertex: false,
@@ -1597,6 +1639,7 @@ impl Caches {
             sample_long_trim_raise: self.sample_long_trim_raise,
             hold_trim_raise: Cell::new(self.hold_trim_raise.get()),
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
+            origin_shift_back: Cell::new(self.origin_shift_back.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
             trims_meet_at_vertex: self.trims_meet_at_vertex,
@@ -5312,6 +5355,15 @@ impl Kernel {
     #[must_use]
     pub(crate) fn origin_shift_scale(&self) -> f64 {
         self.caches.origin_shift_scale.get()
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40674): the size (largest coordinate) of
+    /// `point` where it lies in the model: `point` itself, or, while a boolean has its
+    /// operands moved to the origin, the point moved back.
+    #[must_use]
+    pub(crate) fn size_in_model(&self, point: crate::geom::vector3d::Vec3) -> f64 {
+        let [x, y, z] = self.caches.origin_shift_back.get();
+        (point + crate::geom::vector3d::Vec3::new(x, y, z)).max_dimension()
     }
 
     /// What the profiler recorded since the last call (feature `profile`;

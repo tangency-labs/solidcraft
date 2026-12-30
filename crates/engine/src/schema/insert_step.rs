@@ -335,13 +335,13 @@ impl<'de> Deserialize<'de> for InsertStepParams {
             && !path.and_then(Value::as_str).is_some_and(crate::cmd::usable_path)
         {
             let only = json!({"path": path.cloned().unwrap_or(Value::Null)});
-            return serde_path_to_error::deserialize::<_, InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
+            return super::path_de::deserialize_value::<InsertStepKeys>(&only).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)));
         }
         leave_unread(&mut value);
         if value.get("matrix").is_some_and(|v| !v.is_null()) && value.get("translate").is_some_and(|v| !v.is_null()) {
             return Err(D::Error::custom(whole("give either matrix or translate, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(InsertStepParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -473,6 +473,9 @@ pub struct StepInserted {
     /// Only for a STEP file that names alternatives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub representations: Vec<StepRepresentation>,
+    /// AP242 Edition 4 work instructions, as file-local records for inspection only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tasks: Vec<StepTask>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,6 +483,41 @@ pub struct StepInserted {
     /// With `pmi: true`: what of the file's semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiRead>,
+}
+
+/// A supplied task, relationship, condition or target. References never denote design objects.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StepTask {
+    /// For STEP XML, the selected part file relative to the assembly. All references stay in that file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// Part 21 entity number within this file.
+    pub id: u64,
+    /// STEP entity type, including the distinction between concurrent and simultaneous groups.
+    pub kind: String,
+    /// Literal attributes, including relationship names and condition descriptions.
+    pub text: std::collections::BTreeMap<String, String>,
+    /// Named references, each with one entity number or the members of a SET in id order.
+    pub references: std::collections::BTreeMap<String, Vec<u64>>,
+    /// For links in cycles: `loop_return` leaving a loop element, or `unmarked` for a cycle without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
+    /// Missing and unsupported references or invalid records. Conditions are never evaluated.
+    pub issues: Vec<String>,
+}
+
+impl StepTask {
+    pub(crate) fn from_record(record: &solidcraft_kernel::api::import::StepTaskRecord, source_file: Option<&str>) -> Self {
+        Self {
+            source_file: source_file.map(str::to_owned),
+            id: record.id,
+            kind: record.kind.clone(),
+            text: record.text.clone(),
+            references: record.references.clone(),
+            cycle: record.cycle.clone(),
+            issues: record.issues.clone(),
+        }
+    }
 }
 
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
