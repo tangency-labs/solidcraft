@@ -651,6 +651,37 @@ fn editing_a_hole_on_a_moved_body_it_does_not_cut_keeps_it_there() {
     assert!(position.dist(saved) < 1e-6, "OK keeps the hole at {saved:?}, not at {position:?}");
 }
 
+/// #44846: a hole picked on a Lid it does not cut, with only the Lid moved: its place is in the
+/// Lid's frame, not in that of the Block it cuts. The window shows it on the Lid, not on a Shelf
+/// that has a face where the Block's frame would put the place, and OK leaves the hole there.
+#[test]
+fn editing_a_hole_picked_on_a_moved_lid_it_does_not_cut_keeps_it_there() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    let plate = |name: &str, height: f64, z: f64| json!({"length": 40, "width": 30, "height": height, "corner": [0, 0, z], "operation": "new", "body_name": name});
+    for (part, body, z, to) in [("Lid", "LidBody", 20.0, [0, 0, -10]), ("Shelf", "ShelfBody", 0.0, [0, 0, 20])] {
+        let made = h.app.run("component.create", json!({"name": part, "grounded": false})).unwrap();
+        h.app.run("solid.box", plate(body, 5.0, z)).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": made["occurrence"], "translate": to})).unwrap();
+    }
+    h.app.run("solid.box", plate("Block", 10.0, 0.0)).unwrap();
+    let at = Vec3::new(20.0, 15.0, 15.0);
+    let hole = json!({"position": [at.x, at.y, at.z], "diameter": 6, "through": true, "participants": ["Block"], "name": "H"});
+    let hole = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+    h.settle();
+    let (_, saved) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": hole}})).unwrap();
+    h.frames(3);
+    let seeded = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(seeded.as_slice(), [Sel::Face { body, point, .. }] if body == "LidBody" && point.dist(at) < 1e-6), "{seeded:?}");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (again, position) = last_hole(&h);
+    assert_eq!(again, hole, "the same feature");
+    assert!(position.dist(saved) < 1e-6, "OK keeps the hole at {saved:?}, not at {position:?}");
+}
+
 /// Single holes on two faces with the depth typed as `ScrewDepth = 5`: OK runs one command per
 /// hole, the first defines `ScrewDepth` and both holes use it, instead of the second hole being
 /// refused because the parameter already exists.
