@@ -37,12 +37,12 @@ use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
-use solidcore::geom::tol::approx_tol3d;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW, NOZ};
 use solidcore::nurbs::srf_basic::Surface as NurbSurface;
+use solidcore::offset::offset_executive::written_net;
 use solidcore::query::brep::{BoundingBoxOptions, calculate_bounding_box};
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::cone::Cone;
@@ -62,7 +62,6 @@ use solidcore::topology::{Brep, EdgeId, EdgeuseId, FaceId, ShellId, VertexId, ed
 use solidcore::{EntityRef, Kernel, Point2, Point3, SolidError, Vec3};
 use solidcore_ops::face_surface::AnalyticSupport;
 use solidcore_ops::pcurve::drop_unsupported_knots;
-use solidcore_record::brep::approximation_tolerance;
 
 use crate::flat::*;
 use crate::import::Arrays;
@@ -75,6 +74,11 @@ use super::{Body, answer, run, with_body, with_own_body};
 /// A solidcore error from `call`.
 fn sc(call: &'static str) -> impl Fn(SolidError) -> Error {
     move |e| Error::Solidcore(format!("{call}: {e}"))
+}
+
+/// [`sc`] of a kernel error that comes with its call ([`written_net::Called`]).
+fn called((call, e): (&'static str, SolidError)) -> Error {
+    sc(call)(e)
 }
 
 /// The arrays (or the body) are not what the conversion can carry: SMLib's `SM_ERR`.
@@ -764,127 +768,6 @@ fn zone_tol_with_faces(b: &Brep, own: f64, brep_tol: f64, faces: &[FaceId]) -> R
     Ok(tol)
 }
 
-/// `GetMaxZoneTol3d`: the largest of the B-rep's, its faces', edges' and vertices' tolerances.
-fn max_zone_tol(b: &Brep) -> Result<f64> {
-    let mut max = b.tolerance();
-    let mut take = |t: f64| {
-        if t.is_finite() && t >= 0.0 && t > max {
-            max = t;
-        }
-    };
-    for f in bl::faces(b, None).map_err(sc("GetFaces"))? {
-        take(face_tolerance(b, f)?);
-    }
-    for e in bl::edges(b, None).map_err(sc("GetEdges"))? {
-        take(edge::tolerance(b, e).map_err(sc("SmEdge::GetTolerance"))?);
-    }
-    for v in bl::vertices(b, None).map_err(sc("GetVertices"))? {
-        take(vertex::tolerance(b, v).map_err(sc("SmVertex::GetTolerance"))?);
-    }
-    Ok(max)
-}
-
-/// The B-spline written for a face surface with no B-spline form, within `tol` of it (#21926).
-/// An implicit offset surface gets the kernel's certified net of it, proved within `tol` at
-/// every parameter ([`solidcore_ops::offset::certified_offset_net`], the net a shell or a thicken
-/// puts in an offset face's place). Where no certificate is made (an offset of an offset, a base
-/// with no B-spline form, a pole) and for every other kind, `SmSurface::ApproximateSurface`
-/// fits it to `tol`, splitting its spans up to 5 times and checking it at sampled points only;
-/// its failure to reach `tol` fails the export, as does no surface, which would leave the arrays
-/// without this face's NURBS: the face's tolerance in the record cannot be raised to cover a
-/// coarser fit (the record caps it at the body's), so a fit outside it would be a record whose
-/// face is not where it says.
-///
-/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) not proved
-/// smooth is written only where that fit fails. There the base is only `C0` in its parameter (a
-/// revolution's circle at its quarter knots) though tangent continuous, and the net keeps the
-/// knot `C0`. Its certificate bounds the net's distance from the offset, not its normal, so the
-/// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
-/// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
-/// face as creased, though the face is smooth. `zone` is the face's tolerance in the record,
-/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]). A net that is
-/// its base's circles turned (#28775: the offset of a surface of revolution, built as one) is
-/// written: its every such knot is one of the base's circles or a profile knot where the net holds
-/// the offset's one-sided derivatives, and across each its normal turns exactly as the base's does
-/// (a crease only where the base's face has one). The base's own face is written with those knots
-/// too. Where the fit does not reach `tol` (a base with double knots, or one extended past its
-/// smooth neighbours), the net is still within `tol`, and a face that a later offset may refuse is
-/// better than none.
-fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64, zone: f64) -> Result<Surface> {
-    let unproved = match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound, circle_joints))) if bound <= tol => {
-            if circle_joints
-                || !has_interior_c0_knot(k, &net)?
-                || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)
-            {
-                return Ok(net);
-            }
-            Some(net)
-        }
-        Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
-        Ok(_) | Err(_) => None,
-    };
-    let fitted = match (surface.approximate_surface(k, approx_tol3d(k, tol), 5, true), unproved) {
-        (Err(e), Some(net)) if !e.is_unported_or_cancelled() => return Ok(net),
-        (fitted, _) => fitted,
-    };
-    fitted.map_err(sc("SmSurface::ApproximateSurface"))?.surface.ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
-}
-
-/// Whether `surface` is an implicit offset whose base has no knot of multiplicity its degree
-/// (not upstream): every joint is at least `C1` in its parameters (an imported degree-12 loft's
-/// knot of multiplicity 11), so its offset is one tangent continuous surface and a certified
-/// net's `C0` knot there is the offset's own. A base with a knot of full multiplicity (a
-/// revolution's circle at its quarter knots, or a net written so before and offset again) is
-/// refitted, as before: even where its two sides are proved to meet tangentially, a written
-/// net across such a joint left a later Thicken of the sheet (an emboss on a revolved dome)
-/// unable to prove its offset regular, where the refitted face builds.
-fn base_is_tangent_continuous(k: &Kernel, surface: &Surface) -> Result<bool> {
-    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
-        return Ok(false);
-    };
-    let base = offset.extended_base_surface().unwrap_or_else(|| offset.base_surface());
-    if bspline_surface_part(k, base)?.and_then(|part| part.gw_nurb()).is_none() {
-        return Ok(false);
-    }
-    Ok(!has_interior_c0_knot(k, base)?)
-}
-
-/// Whether the certified `net` written for the implicit offset `surface` is itself proved
-/// tangent continuous at its `C0` knots (not upstream; `offset_joints_meet` at the offset's own
-/// distance and `tol`): the gate that a later offset of the written face (a Thicken of the
-/// sheet, #22180, or an Offset of it again) meets the same joints as one surface, not a crease.
-/// `tol` is the face's tolerance as the record states it, the zone a later operation reads the
-/// face within, not the finer one its net is fitted to: a bicubic net is a patchwork joined
-/// `C0` at every knot, its normal turning there by about its fit over a patch's width, so at
-/// its own fit tolerance no net finer than a few patches would ever pass.
-fn net_is_tangent_continuous(k: &Kernel, surface: &Surface, net: &Surface, tol: f64) -> Result<bool> {
-    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
-        return Ok(false);
-    };
-    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
-        return Ok(false);
-    };
-    Ok(solidcore_ops::offset::offset_joints_meet(nurb, offset.offset_distance(), tol).unwrap_or(false))
-}
-
-/// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
-/// direction, where it is only `C0` in its parameter. A surface with no NURB has none.
-fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> Result<bool> {
-    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
-        return Ok(false);
-    };
-    let (p, q) = nurb.degrees();
-    let c0 = |knots: &[f64], deg: usize| {
-        let (Some(&lo), Some(&hi)) = (knots.get(deg), knots.len().checked_sub(deg + 1).and_then(|i| knots.get(i))) else {
-            return false;
-        };
-        let interior: Vec<f64> = knots.iter().copied().filter(|&x| x > lo && x < hi).collect();
-        deg > 0 && interior.chunk_by(|a, b| a == b).any(|run| run.len() >= deg)
-    };
-    Ok(c0(nurb.u_knots(), p) || c0(nurb.v_knots(), q))
-}
-
 /// The shells in `SmBrepData::FromBrep`'s order: the regions, the infinite one first, each
 /// region's shells in list order.
 fn shells_in_order(b: &Brep) -> Result<Vec<ShellId>> {
@@ -961,9 +844,9 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
     // entity to the B-rep's), so every crossing between the kernels spread the largest tolerance
     // over the body. Curves are still approximated to the largest; a face's surface is
     // approximated to its own tolerance ([`solidcore_record::brep::approximation_tolerance`]).
-    let zone = max_zone_tol(b)?;
+    let zone = written_net::max_zone_tol(b).map_err(called)?;
     let brep_tol = b.tolerance();
-    let xsect = 2.0 * if brep_tol.is_finite() && brep_tol > 0.0 && brep_tol < zone { brep_tol } else { zone };
+    let xsect = written_net::record_tolerance(b, zone);
     let approx_tol = zone / 2.0;
     let bbox = calculate_bounding_box(k, b, BoundingBoxOptions { approx: false, tight: false, expand_by_zone_tol_3d: false })
         .map_err(sc("CalculateBoundingBox"))?;
@@ -1153,13 +1036,15 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             // Every analytic class is an SmBSplineSurface: its own NURBS, in face order with the
             // NURBS faces' surfaces. Another surface (an offset) is approximated within half the
             // tolerance the record states for the face ([`solidcore_record::brep::approximation_tolerance`]), never the body's
-            // largest (#21926); see [`approximate_face_surface`].
+            // largest (#21926); see [`written_net::written_face_surface`], which a grown solid's faces with a seam
+            // got their nets from already.
             let approximated;
             let part = match bspline_surface_part(k, surface)? {
                 Some(part) => part,
                 None => {
-                    let zone = face_tolerance(b, f)?;
-                    approximated = approximate_face_surface(k, surface, approximation_tolerance(zone, xsect), zone)?;
+                    approximated = written_net::written_face_surface(k, b, f, surface, xsect)
+                        .map_err(called)?
+                        .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))?;
                     bspline_surface_part(k, &approximated)?.ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
                 }
             };
@@ -3114,6 +2999,8 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
     let infinite = b.infinite_region();
     let mut tests = 0usize;
     let mut proven = true;
+    // the body's search trees, one for all its shells
+    let mut rays = None;
     for r in bl::regions(b, None).map_err(sc("GetRegions"))? {
         if Some(r) == infinite {
             continue;
@@ -3153,7 +3040,8 @@ fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
                 if tests > MAX_CONTAINMENT_TESTS {
                     return Err(bad("too many shells to order (SmShell::IsInnerShellOf)"));
                 }
-                if shell::is_inner_shell_of(k, b, s, Some(candidate)).map_err(sc("SmShell::IsInnerShellOf"))? != shell::SM_TRUE {
+                let rays = rays.get_or_insert_with(|| shell::NestingRays::new(b));
+                if shell::is_inner_shell_of_kept(k, b, s, Some(candidate), rays).map_err(sc("SmShell::IsInnerShellOf"))? != shell::SM_TRUE {
                     encloses = false;
                     break;
                 }
