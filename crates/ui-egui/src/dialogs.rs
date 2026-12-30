@@ -7381,6 +7381,16 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
         let field = if let Some(tip) = inp.tip { field.with_help(solidcraft_ui_text::tr_by_id(tip)) } else { field };
         crate::tool_form::render(ui, [field]);
+        if i == 0
+            && let Some(total) = shell_count
+        {
+            // A body pick can scope the faces without opening another face.
+            let picked = inp.items.iter().filter(|item| matches!(item, Sel::Face { .. })).count();
+            if total > picked {
+                let message = tr!("dialog.shell_chain_faces", picked = &picked.to_string(), extra = &(total - picked).to_string());
+                crate::tool_form::render(ui, [crate::tool_form::Field::hint("shell_chain_faces", &message)]);
+            }
+        }
         let single = if inp.multi { None } else { inp.items.first() };
         surrender |= events.note((i, inp.label), &outcome, single, gone, |row| item_at(row).cloned());
     }
@@ -8911,7 +8921,8 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
     }
 }
 
-/// Which distance of a pair the Measure panel shows (and the canvas draws).
+/// Which distance of a pair, or which size of a single circle, the Measure panel shows (and the
+/// canvas draws).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
     /// Centre to centre, or from a round item's axis.
@@ -8920,6 +8931,10 @@ pub enum Shown {
     Min,
     /// Farthest points.
     Max,
+    /// A single circle's diameter, across it through its centre.
+    Diameter,
+    /// A single circle's radius, from its centre to the rim.
+    Radius,
 }
 
 /// A finite `[x, y, z]` of plain numbers.
@@ -8937,11 +8952,38 @@ pub(crate) fn shown_distance(r: &Value, show: Option<Shown>) -> Option<(Shown, f
             Shown::Centre => ("center_distance", "center_from", "center_to"),
             Shown::Min => ("distance_mm", "from", "to"),
             Shown::Max => ("max", "max_from", "max_to"),
+            Shown::Diameter | Shown::Radius => return None,
         };
         Some((which, r.get(d)?.as_f64()?, vec3_of(r.get(from)?)?, vec3_of(r.get(to)?)?))
     };
     let default = if r.get("measure").and_then(Value::as_str) == Some("center") { Shown::Centre } else { Shown::Min };
     show.and_then(get).or_else(|| get(default)).or_else(|| get(Shown::Min))
+}
+
+/// The plane, centred on it, and the radius of the one whole circle a measurement is of (a round
+/// edge, a sketch circle), as `inspect.measure` gives them from the exact curve. None for a pair,
+/// an arc or a round face.
+pub(crate) fn measured_circle(r: &Value) -> Option<(cad_values::Plane, f64)> {
+    let [item] = r.get("items")?.as_array()?.as_slice() else { return None };
+    if item.get("round").and_then(Value::as_str) != Some("circle") {
+        return None;
+    }
+    let plane = cad_values::Plane::from_normal(vec3_of(item.get("center")?)?, vec3_of(item.get("axis")?)?)?;
+    let radius = item.get("radius")?.as_f64()?;
+    (radius.is_finite() && radius > 0.0).then_some((plane, radius))
+}
+
+/// The size chosen of a single measured circle, as [`shown_distance`] gives a pair's distance:
+/// which one, its value and its two ends, the last on the rim. None until one is chosen.
+pub(crate) fn shown_circle(r: &Value, show: Option<Shown>) -> Option<(Shown, f64, Vec3, Vec3)> {
+    let which = show.filter(|which| matches!(which, Shown::Diameter | Shown::Radius))?;
+    let (plane, radius) = measured_circle(r)?;
+    // Halfway between the plane's axes: none of the standard views looks along it.
+    let rim = |radius: f64| plane.to_world(cad_values::Vec2::new(radius, radius) * std::f64::consts::FRAC_1_SQRT_2);
+    Some(match which {
+        Shown::Diameter => (which, 2.0 * radius, rim(-radius), rim(radius)),
+        _ => (which, radius, plane.origin, rim(radius)),
+    })
 }
 
 /// A new To Object target of a new extrude sets the distance to how far it is, so the length

@@ -8830,7 +8830,20 @@ fn blend_routes(
                             }
                     ));
             if square_runs && !options.square_wall_runs {
-                SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // counted only where such walls are planned: where none is, the caller's last
+                // try would only repeat every answer above
+                let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
+                match round_into_wall::plans_square_runs(body, order, edges, &each) {
+                    Ok(true) => {
+                        SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Ok(false) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
+                }
             } else if square_runs {
                 let note = crate::session::note();
                 let failed = crate::session::failed_so_far();
@@ -9173,12 +9186,15 @@ fn blend_routes(
         // (not upstream, tangency-labs/solidcraft#42477) rounds of one side whose edges end at one
         // corner opposite each other, with no face between them, where the corner of the two
         // could not be solved: they share no wall there, so one after the other, each ending as
-        // it does alone. Two chamfers there are not turned: which goes first moves the other's
-        // bevel. Tried after every route above, so whatever one of them builds keeps its result.
+        // it does alone. Two chamfers of one side are not turned: which goes first moves the
+        // other's bevel. Tried after every route above, so whatever one of them builds keeps its result.
         // (tangency-labs/solidcraft#43494) The same for an inside edge opposite an outside one,
         // which the corner refuses by name before it is solved: the outside one goes first
+        // (tangency-labs/solidcraft#12925) and for an inside and an outside chamfer, where both
+        // orders make the same part ([`crossing_in_turns`])
         Err(refused)
-            if kind == Blend::Round
+            if (kind == Blend::Round
+                || (kind == Blend::Chamfer && refused_as_mixed_corner(&refused)))
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
@@ -9200,7 +9216,7 @@ fn blend_routes(
             let failed = crate::session::failed_so_far();
             match crate::attempts::run_opt("ops.blend.touching_in_turns", || {
                 let mixed = refused_as_mixed_corner(&refused);
-                match touching_at_corners(body, order, edges, mixed)? {
+                match touching_at_corners(body, order, edges, kind, mixed)? {
                     Some((CornerTouches { pairs, group }, inside)) => {
                         let touching = Touching { group, inside };
                         crossing_in_turns(body, asked, kind, options, &pairs, Some(touching))
@@ -9376,6 +9392,7 @@ fn touching_at_corners(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
+    kind: Blend,
     mixed: bool,
 ) -> Result<Option<(CornerTouches, Vec<bool>)>> {
     let Some(places) = native_places(body, order, edges)? else {
@@ -9387,11 +9404,18 @@ fn touching_at_corners(
         let Some(picked) = picked else {
             return Ok(None);
         };
-        let touches = corner_touches(k, b, &picked, BAND_CHAIN_TANGENCY)?;
         let mut inside = Vec::with_capacity(picked.len());
         for &e in &picked {
             inside.push(is_concave_edge(k, b, e)?);
         }
+        // (tangency-labs/solidcraft#12925) an inside and an outside chamfer are apart even with a
+        // wall in common: the other order must make the same part ([`crossing_in_turns`])
+        let sides = if kind == Blend::Chamfer {
+            &inside[..]
+        } else {
+            &[]
+        };
+        let touches = corner_touches(k, b, &picked, BAND_CHAIN_TANGENCY, sides)?;
         if !mixed
             && touches
                 .pairs
@@ -9410,7 +9434,7 @@ const HIDDEN_ID: u64 = ids::USER_1 - 12;
 
 /// The rounds of `asked` whose bands the kernel found crossing only past free ends of their edges
 /// (`crossing`, each pair by its places in `asked.edges`; #22798), or the chamfers whose bands meet
-/// near them (#19967: [`Turned::whole`], a tangent chain in one turn), or the rounds whose edges
+/// near them (#19967: [`Turned::whole`], a tangent chain in one turn), or the blends whose edges
 /// only touch at a corner ([`touching_at_corners`]: `touching`, each of its groups in one turn),
 /// built in turns on a copy of
 /// `body`: no two that cross in one turn, each turn a blend of its own on what the earlier ones
@@ -9430,6 +9454,10 @@ const HIDDEN_ID: u64 = ids::USER_1 - 12;
 /// `body` takes the result. `None`, `body` untouched, where an asked edge is not found again,
 /// fewer than two turns are needed, or a turn is refused in both orders
 /// of the turns (the body's, then the other way round: [`in_turns`]).
+///
+/// Chamfers of `touching` are answered only where both orders build and leave the same volume
+/// (tangency-labs/solidcraft#12925): where the first one's bevel takes a piece of a wall the
+/// second one is measured on, the second one's bevel moves, and neither order is the one asked.
 ///
 /// # Errors
 /// The kernel's errors from tagging and reading the copies; a turn's cancellation.
@@ -9464,6 +9492,7 @@ fn crossing_in_turns(
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
+    let both_orders = kind == Blend::Chamfer && touching.is_some();
     let (group, inside) = touching.map_or((None, Vec::new()), |t| (Some(t.group), t.inside));
     let chain_of = if group.is_some() {
         group
@@ -9572,12 +9601,26 @@ fn crossing_in_turns(
         };
         let built = match in_turns(&snapshot, turned, &sequence) {
             // the other order is only a comparison: out of work, the one already built stands
-            Err(Error::OutOfFuel { .. }) if held.is_some() => break,
+            Err(Error::OutOfFuel { .. }) if held.is_some() && !both_orders => break,
             built => built?,
         };
         let Some((out, made, _)) = built else {
+            if both_orders {
+                return Ok(None);
+            }
             continue;
         };
+        if both_orders {
+            if let Some((first, _)) = &held {
+                let volumes = [first.volume(1e-12)?, out.volume(1e-12)?];
+                if !solidcore::blend::run_out::same_volume(volumes[0], volumes[1]) {
+                    return Ok(None);
+                }
+            } else {
+                held = Some((out, made));
+            }
+            continue;
+        }
         if let Some((first, _)) = &held {
             if out.counts()?[1] < first.counts()?[1] {
                 held = Some((out, made));

@@ -605,6 +605,25 @@ fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
     assert!((m.volume - volume).abs() < 0.06, "volume {} vs {volume}", m.volume);
 }
 
+/// A bar with a side hole, its walls circles swept a hair off their axes and its points rounded to
+/// five decimals (#8721). The bar's own wall meets the hole in a curve no closed form fits, so the
+/// kernel makes the trims of the wall; with its seam and rims put on looser closed forms first,
+/// they did not meet and the wall was left out.
+#[test]
+fn a_swept_bar_with_a_side_hole_keeps_its_wall() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/bar_side_hole_swept_walls.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("left out")), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (5, 6, 4, 1));
+    // The hole runs from the axis to the wall: the integral of sqrt(2.5² - y²) over its round
+    // section, of radius 1.441235, worked out apart from the kernel.
+    // Five decimals move a wall of 314 mm² by up to 5e-6 mm.
+    let volume = PI * 2.5 * 2.5 * 20.0 - 15.604639;
+    assert!((m.volume - volume).abs() < 2e-3, "volume {} vs {volume}", m.volume);
+}
+
 /// The same ring with its flat's plane a hair off the edge round it (#39138), further than the
 /// 1e-5 mm the file states allows an exact pcurve: moved along x either way, or turned about y.
 /// The flat's loop still runs the way it did, so the ring is still the rest of the torus; from

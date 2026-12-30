@@ -59,6 +59,7 @@ pub mod also_export;
 pub(crate) mod annotation;
 mod annotation_audit;
 pub(crate) mod annotation_check;
+pub(crate) mod annotation_coverage;
 pub(crate) mod annotation_mode;
 mod annotation_review;
 pub(crate) mod annotation_rules;
