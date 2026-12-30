@@ -302,15 +302,19 @@ fn midsurface_asked(vals: &BTreeMap<String, Value>, kind: &FeatureKind) -> Resul
 
 type MidsurfaceAsked = (crate::midsurface::Options, crate::midsurface::Build, Vec<[[f64; 3]; 2]>);
 
-/// The solid the Midsurface `f` of `doc` is built on in the state `before` it, `f` with its points on the
-/// faces it names there, and the values it is evaluated with.
-fn midsurface_solid(doc: &Document, before: &ModelState, f: &Feature) -> Result<(ModelBody, Feature, BTreeMap<String, Value>)> {
+/// The values the Midsurface `f` of `doc` is evaluated with on the state `before` it.
+fn midsurface_vals(doc: &Document, before: &ModelState, f: &Feature) -> BTreeMap<String, Value> {
     let at = doc.feature_index(f.id).unwrap_or(doc.features.len());
-    let vals = super::evaluation_values_for_state(doc, at, before, &doc.param_defs(), &doc.driven_params()).0;
-    let named = super::with_named_face_points(doc, &vals, before, f)?.map_or_else(|| f.clone(), |(f, _)| f);
+    super::evaluation_values_for_state(doc, at, before, &doc.param_defs(), &doc.driven_params()).0
+}
+
+/// The solid the Midsurface `f` is built on in the state `before` it, and `f` with its points on the faces
+/// it names there.
+fn midsurface_solid(doc: &Document, vals: &BTreeMap<String, Value>, before: &ModelState, f: &Feature) -> Result<(ModelBody, Feature)> {
+    let named = super::with_named_face_points(doc, vals, before, f)?.map_or_else(|| f.clone(), |(f, _)| f);
     let FeatureKind::SurfaceMidsurface { body, faces, .. } = &named.kind else { return Err(DocError::Invalid("not a Midsurface".into())) };
     let solid = before.bodies.get(body_at(before, body, &crate::plain(faces))?).cloned();
-    Ok((solid.ok_or_else(|| DocError::Invalid("body".into()))?, named, vals))
+    Ok((solid.ok_or_else(|| DocError::Invalid("body".into()))?, named))
 }
 
 /// The sides for the pairs of the Midsurface `f`, `was` before an edit, on the state `before` it: those `was`
@@ -322,12 +326,30 @@ pub fn midsurface_kept_sides(doc: &Document, before: &ModelState, was: &Feature,
     let pairs =
         |f: &Feature| -> Vec<[[f64; 3]; 2]> { f.kind.face_points().as_chunks::<2>().0.iter().map(|pair| pair.map(|p| [p.x, p.y, p.z])).collect() };
     let open = vec![SheetSide::Unknown; pairs(f).len()];
-    let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &was.kind else { return open };
-    let (Ok((on, was, _)), Ok((solid, f, _))) = (midsurface_solid(doc, before, was), midsurface_solid(doc, before, f)) else { return open };
-    if on.name != solid.name || pairs(&was).len() != sheet_sides.len() {
+    let FeatureKind::SurfaceMidsurface { faces, sheet_sides, .. } = &was.kind else { return open };
+    let vals = midsurface_vals(doc, before, was);
+    let Ok((solid, f)) = midsurface_solid(doc, &vals, before, f) else { return open };
+    if faces.len() != 2 * sheet_sides.len() {
         return open;
     }
-    crate::midsurface::sides_of_same_walls(&solid.body, &pairs(&was), sheet_sides, &pairs(&f))
+    let on_solid = |was: &Feature| midsurface_solid(doc, &vals, before, was).ok().filter(|(on, _)| on.name == solid.name).map(|(_, was)| pairs(&was));
+    let (had, sides) = match on_solid(was) {
+        Some(had) => (had, sheet_sides.clone()),
+        // A face of one pair is gone: the other pairs are found each on its own.
+        None => {
+            let mut one = was.clone();
+            let alone = |(k, side): (usize, &SheetSide)| {
+                let at = 2 * k..2 * k + 2;
+                one.face_names = was.face_names.get(at.clone()).unwrap_or_default().to_vec();
+                if let FeatureKind::SurfaceMidsurface { faces: one, .. } = &mut one.kind {
+                    *one = faces.get(at)?.to_vec();
+                }
+                Some((on_solid(&one)?.pop()?, *side))
+            };
+            sheet_sides.iter().enumerate().filter_map(alone).unzip()
+        }
+    };
+    crate::midsurface::sides_of_same_walls(&solid.body, &had, &sides, &pairs(&f))
 }
 
 pub(super) fn eval(
