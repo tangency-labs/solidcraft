@@ -33,17 +33,21 @@ fn with_the_side_used_up(r: f64) -> f64 {
 ///
 /// A round now runs on over the short side, and one of more than `7.6722 sin 7° = 0.935` uses up its
 /// whole edge. The second round then has nothing left to round: it says so, names the first, and the
-/// part is the plate with the first round alone. The design opens as saved.
+/// part is the plate with the first round alone. The design opens as saved and says that it came out
+/// differently; Undo shows the rebuilt plate, and it is made again at both sizes.
 #[test]
 fn a_round_on_a_side_that_the_round_before_it_used_up_saved_by_0_75_0_rebuilds() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-used-up-side-0.75.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    s.settle_recheck(true);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!(rel(volume(&mut s), 99_188.478_356_346_88) < 1e-9, "kept as 0.75.0 saved it");
+    run(&mut s, "edit.undo", json!({}));
     let fillets: Vec<(u64, String)> =
         s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Fillet { .. })).map(|f| (f.id, f.name.clone())).collect();
     let [(_, first), (second, _)] = fillets.as_slice() else { panic!("{fillets:?}") };
-    for r in [1.179, 1.5] {
+    for r in [1.179, 1.5, 1.2155] {
         run(&mut s, "parameters.change", json!({"name": "A1", "expression": r}));
         assert!(s.model.results.iter().all(|x| x.error.is_none()), "A1 {r}: {:?}", s.model.results);
         let said = s.model.results.iter().find(|x| x.id == *second).and_then(|x| x.warning.clone()).unwrap_or_default();
