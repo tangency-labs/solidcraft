@@ -415,14 +415,24 @@ impl<'a> Thread<'a> {
                 return Ok(None);
             };
             lines.insert(face, meridian);
-            if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            if let SurfaceKind::Plane(plane) = surface.kind() {
                 // (a flat end that moves takes the body's sides with it)
                 if moved.contains(&face) {
                     return Ok(None);
                 }
                 if reach.caps.iter().any(|&(cap, _)| cap == face) {
-                    // (a plane goes on exactly, its parameters kept)
-                    let mut whole = extended_by_margin(k, surface, reach.margin(face), &[])?;
+                    // (a plane goes on as a plane, its parameters kept)
+                    let mut plane = plane.clone();
+                    let (over, scale) = (plane.step_uv_domain(), plane.uv_scale());
+                    let (du, dv) = (reach.margin(face) / scale.x, reach.margin(face) / scale.y);
+                    let (low, high) = (over.min(), over.max());
+                    plane.adjust_step_uv_domain(&Extent2d::from_bounds(
+                        low.x - du,
+                        low.y - dv,
+                        high.x + du,
+                        high.y + dv,
+                    ))?;
+                    let mut whole = Surface::from(plane);
                     let _ = whole.set_owner(None);
                     flats.insert(face, whole);
                     grown.insert(face);
