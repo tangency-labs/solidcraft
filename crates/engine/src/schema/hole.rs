@@ -81,7 +81,8 @@ pub struct HoleParams {
     #[serde(default)]
     pub head: Option<String>,
     /// With `head`: the room left each side of the head and below it, 0 up to the head's diameter.
-    /// An expression with parameters is kept, so the recess follows them. Default: 0.5 mm.
+    /// A bare number is in the design's unit. An expression with parameters is kept, so the recess
+    /// follows them. Default: 0.5 mm.
     #[serde(default)]
     pub head_gap: Option<LengthExpr>,
     /// A print allowance added to the diameter the hole has without it (`diameter`, the
