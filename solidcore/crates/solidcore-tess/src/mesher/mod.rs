@@ -1621,7 +1621,15 @@ fn boundary(
             // box takes what the body's own plan does: a pcurve that far off draws a face, not a hole.
             let accept = (whole * 10.0).max(1e-6) + edge.tolerance.max(0.0);
             let mut ep: Vec<Vec3> = n.points.clone();
-            let mut es: Vec<bool> = n.params.iter().map(|t| n.snapped.contains(t)).collect();
+            // Looked up by hash: an edge may have thousands of nodes, many of them snapped
+            // (#29441). Adding 0.0 makes -0.0 and 0.0 one key, as they are equal.
+            let snapped_at: std::collections::HashSet<u64> =
+                n.snapped.iter().map(|t| (t + 0.0).to_bits()).collect();
+            let mut es: Vec<bool> = n
+                .params
+                .iter()
+                .map(|t| snapped_at.contains(&(t + 0.0).to_bits()))
+                .collect();
             let mut eq: Vec<[f64; 2]> = Vec::with_capacity(ep.len());
             let pcurve = solidcore_convert::curve2(&oe.pcurve).evaluator();
             for (k, (t, p)) in n.params.iter().zip(&n.points).enumerate() {
@@ -1775,6 +1783,17 @@ fn boundary(
     // that edge too, the node takes the other's parameters, so the face's boundary passes one
     // point of its (u, v) twice (a pinch) and does not cross itself there. Its own pcurve puts it
     // within the chord tolerance of that point, not on it.
+    // The other nodes' parameters by their point, in loop order, gathered once: an edge may have
+    // thousands of snapped nodes (#29441). Only snapped nodes are moved below.
+    let point_key = |p: Vec3| [p.x, p.y, p.z].map(|x| (x + 0.0).to_bits());
+    let mut unsnapped: HashMap<[u64; 3], Vec<[f64; 2]>> = HashMap::new();
+    if snapped.iter().flatten().any(|f| *f) {
+        for (lp, flags) in out.loops.iter().zip(&snapped) {
+            for ((&p, &uv), _) in lp.pts.iter().zip(&lp.uv).zip(flags).filter(|(_, f)| !**f) {
+                unsnapped.entry(point_key(p)).or_default().push(uv);
+            }
+        }
+    }
     for (l, flags) in snapped.iter().enumerate() {
         for (k, _) in flags.iter().enumerate().filter(|(_, f)| **f) {
             let Some((&p, &q)) = out
@@ -1784,13 +1803,11 @@ fn boundary(
             else {
                 continue;
             };
-            let partner = out
-                .loops
-                .iter()
-                .zip(&snapped)
-                .flat_map(|(lp, fs)| lp.pts.iter().zip(&lp.uv).zip(fs))
-                .filter(|((r, _), f)| !**f && **r == p)
-                .map(|((_, w), _)| *w)
+            let partner = unsnapped
+                .get(&point_key(p))
+                .into_iter()
+                .flatten()
+                .copied()
                 .min_by(|a, b| det::hypot(a[0] - q[0], a[1] - q[1]).total_cmp(&det::hypot(b[0] - q[0], b[1] - q[1])));
             if let (Some(mut w), Some(slot)) = (partner, out.loops.get_mut(l).and_then(|lp| lp.uv.get_mut(k))) {
                 for (d, per) in dom.period.into_iter().enumerate() {
@@ -2477,7 +2494,7 @@ fn touch(
                 segs.get(k).map(|s| s.0),
                 segs.get((k + m - 1) % m).map(|s| s.0),
             ];
-            if edges_at.contains(&Some(e)) || n.points.contains(&p) {
+            if edges_at.contains(&Some(e)) {
                 continue;
             }
             let f = (p - a).dot(ac) / len2;
@@ -2486,6 +2503,11 @@ fn touch(
             if !(f > 0.0 && f < 1.0 && t > ta && t < tc && p != a && p != c && d <= tol)
                 || best.is_some_and(|(bd, _, _)| bd <= d)
             {
+                continue;
+            }
+            // Asked last: it reads every node of the edge, and an edge split at its crossings
+            // may have thousands, against every node of the face (#29441).
+            if n.points.contains(&p) {
                 continue;
             }
             if l == at.0 && inside_out(lp, at.1, k, tol) {
