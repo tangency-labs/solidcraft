@@ -438,9 +438,9 @@ fn a_revolve_by_length_turns_its_point_that_far_along_its_arc() {
         p
     };
     for (more, z) in [
-        (json!({"length": "10 mm"}), (0.0, 20.0 * 0.5f64.sin())),
-        (json!({"length": "-10 mm"}), (-20.0 * 0.5f64.sin(), 0.0)),
-        (json!({"length": "10 mm", "direction": "symmetric"}), (-20.0 * 0.25f64.sin(), 20.0 * 0.25f64.sin())),
+        (json!({"length": "10 mm"}), (0.0, 20.0 * 0.5f64.det_sin())),
+        (json!({"length": "-10 mm"}), (-20.0 * 0.5f64.det_sin(), 0.0)),
+        (json!({"length": "10 mm", "direction": "symmetric"}), (-20.0 * 0.25f64.det_sin(), 20.0 * 0.25f64.det_sin())),
     ] {
         let mut t = s.scratch();
         run(&mut t, "solid.revolve", with(more.clone()));
