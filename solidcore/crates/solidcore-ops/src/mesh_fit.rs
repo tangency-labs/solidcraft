@@ -1,3 +1,5 @@
+//! Open patches from height samples ([`mesh_heights`]).
+//!
 //! Convert Mesh's rebuild at the record boundary: a source triangle mesh fitted by the kernel
 //! ([`solidcore::mesh_reconstruction`]) and its solid written as a record, and a damaged source
 //! mesh repaired toward a closed one ([`crate::faceted_exchange::repair`]). This module converts
@@ -8,6 +10,7 @@ use solidcore::mesh_reconstruction::{
     convert, MeshReconstruction as KernelReconstruction, ReconstructionError, Strips, MAX_TRIANGLES,
 };
 pub use solidcore::mesh_reconstruction::{Overlaps, ReconstructionKind, FACE_ORDER_VERSION};
+use solidcore::scan_mesh::{self, ScanMeshError};
 use solidcore::SolidError;
 use solidcore_convert::vec3;
 use solidcore_record::{brep::Brep, Vec3};
@@ -17,6 +20,87 @@ pub use crate::faceted_exchange::repair::RepairReport;
 use crate::faceted_exchange::repair::{self, RepairError};
 use crate::session::run;
 use crate::{Error, Result};
+
+/// Maximum number of input rows before duplicate removal.
+pub const MAX_HEIGHT_SAMPLES: usize = scan_mesh::MAX_SAMPLES;
+
+/// One edge-connected patch of the measured surface.
+#[derive(Debug)]
+pub struct HeightPatch {
+    /// Number of consecutive triangles in the patch.
+    pub faces: usize,
+    /// Oriented boundary walks over the original sample rows.
+    pub boundaries: Vec<Vec<u32>>,
+    /// Surface area in square millimetres.
+    pub area: f64,
+}
+
+/// An indexed open mesh or the rows that disagree in the chosen projection.
+#[derive(Debug)]
+pub enum HeightMesh {
+    /// Two different heights at one projected point.
+    Conflict([u32; 2]),
+    /// Triangles retained after checking their edges in 3D.
+    Patches {
+        /// Connected patches in triangle order.
+        patches: Vec<HeightPatch>,
+        /// Number of candidate triangles over the edge limit.
+        discarded: usize,
+        /// Input rows unused by any triangle, including duplicates.
+        unused: Vec<u32>,
+        /// Exact repeat measurements.
+        duplicates: Vec<u32>,
+        /// Original sample row of each vertex.
+        vertex_rows: Vec<u32>,
+        /// Three vertex indices per triangle in patch order.
+        indices: Vec<u32>,
+        /// Upper median of the shortest incident edges in millimetres.
+        spacing: Option<f64>,
+    },
+}
+
+/// Mesh height samples along `direction` with an edge limit in millimetres.
+///
+/// # Errors
+/// Invalid or oversized input, cancellation or a failure to triangulate or index the scan.
+pub fn mesh_heights(points: &[Vec3], direction: Vec3, max_edge: f64) -> Result<HeightMesh> {
+    let too_many = |count: usize| {
+        Error::Mesh(format!("{count} samples exceed the limit of {MAX_HEIGHT_SAMPLES}").into())
+    };
+    if points.len() > MAX_HEIGHT_SAMPLES {
+        return Err(too_many(points.len()));
+    }
+    run("mesh height samples", |kernel| {
+        let samples = native_points(points);
+        let mesh = match scan_mesh::mesh_heights(kernel, &samples, vec3(direction), max_edge) {
+            Err(ScanMeshError::Kernel(error)) => return Err(error),
+            Err(ScanMeshError::TooManySamples { count }) => return Ok(Err(too_many(count))),
+            Err(ScanMeshError::ConflictingHeights { rows }) => {
+                return Ok(Ok(HeightMesh::Conflict(rows)));
+            }
+            Ok(mesh) => mesh,
+        };
+        let indexed = mesh.indexed(kernel, &samples)?;
+        let patches = mesh
+            .patches
+            .into_iter()
+            .map(|p| HeightPatch {
+                faces: p.triangle_count(),
+                boundaries: p.boundaries,
+                area: p.area,
+            })
+            .collect();
+        Ok(Ok(HeightMesh::Patches {
+            patches,
+            discarded: mesh.discarded,
+            unused: mesh.unused,
+            duplicates: mesh.duplicates,
+            vertex_rows: indexed.vertex_rows,
+            indices: indexed.indices,
+            spacing: indexed.spacing,
+        }))
+    })?
+}
 
 /// A converted source mesh at the record boundary.
 #[derive(Clone, Debug)]

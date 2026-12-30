@@ -12,8 +12,9 @@ use solidcraft_kernel_api::mesh_fit::{
 
 use super::Solidcore;
 
-// The construction order kernel-api names is solidcore's.
+// The construction order and sample limit in kernel-api agree with solidcore's.
 const _: () = assert!(solidcraft_kernel_api::mesh_fit::FACE_ORDER_VERSION == mesh_fit::FACE_ORDER_VERSION);
+const _: () = assert!(MAX_HEIGHT_SAMPLES == mesh_fit::MAX_HEIGHT_SAMPLES);
 
 /// solidcore's failure in its own words: a cancellation apart, everything else as it says it.
 fn failed(error: Error) -> MeshFitError {
@@ -40,43 +41,23 @@ fn fitted(solid: mesh_fit::MeshReconstruction) -> MeshReconstruction {
     MeshReconstruction { body: solid.body, kind, overlapping: solid.overlapping }
 }
 
+/// The measured patches and their original sample rows in kernel-api's types.
+fn measured(mesh: mesh_fit::HeightMesh) -> HeightMesh {
+    match mesh {
+        mesh_fit::HeightMesh::Conflict(rows) => HeightMesh::Conflict(rows),
+        mesh_fit::HeightMesh::Patches { patches, discarded, unused, duplicates, vertex_rows, indices, spacing } => {
+            let patches = patches.into_iter().map(|p| HeightPatch { faces: p.faces, boundaries: p.boundaries, area: p.area }).collect();
+            HeightMesh::Patches { patches, discarded, unused, duplicates, vertex_rows, indices, spacing }
+        }
+    }
+}
+
 impl MeshFit for Solidcore {
     fn mesh_heights(&self, points: &[Vec3], direction: Vec3, max_edge: f64) -> Result<HeightMesh, MeshFitError> {
-        use solidcore::scan_mesh::{MAX_SAMPLES, ScanMeshError, mesh_heights};
-        const _: () = assert!(MAX_HEIGHT_SAMPLES == MAX_SAMPLES);
-        if points.len() > MAX_SAMPLES {
-            return Err(MeshFitError::Failed(format!("{} samples exceed the limit of {MAX_SAMPLES}", points.len()).into()));
-        }
-        let native = |p: Vec3| solidcore::Vec3::new(p.x, p.y, p.z);
-        let work = || {
-            solidcore_ops::session::run("mesh height samples", |kernel| {
-                let samples: Vec<_> = points.iter().copied().map(native).collect();
-                match mesh_heights(kernel, &samples, native(direction), max_edge) {
-                    Err(ScanMeshError::Kernel(error)) => Err(error),
-                    Err(ScanMeshError::TooManySamples { count }) => {
-                        Ok(Err(Error::Mesh(format!("{count} samples exceed the limit of {MAX_SAMPLES}").into())))
-                    }
-                    Err(ScanMeshError::ConflictingHeights { rows }) => Ok(Ok(HeightMesh::Conflict(rows))),
-                    Ok(mesh) => {
-                        let indexed = mesh.indexed(kernel, &samples)?;
-                        Ok(Ok(HeightMesh::Patches {
-                            patches: mesh
-                                .patches
-                                .into_iter()
-                                .map(|p| HeightPatch { faces: p.triangle_count(), boundaries: p.boundaries, area: p.area })
-                                .collect(),
-                            discarded: mesh.discarded,
-                            unused: mesh.unused,
-                            duplicates: mesh.duplicates,
-                            vertex_rows: indexed.vertex_rows,
-                            indices: indexed.indices,
-                            spacing: indexed.spacing,
-                        }))
-                    }
-                }
-            })
-            .flatten()
-            .map_err(failed)
+        let work = || match mesh_fit::mesh_heights(points, direction, max_edge) {
+            Ok(mesh) => Ok(measured(mesh)),
+            Err(Error::Mesh(reason)) => Err(MeshFitError::Failed(reason)),
+            Err(error) => Err(failed(error)),
         };
         match solidcraft_smlib::stop::token() {
             Some(token) => solidcore_ops::cancel::within(&token, work),
