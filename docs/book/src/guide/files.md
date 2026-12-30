@@ -190,7 +190,13 @@ solid, and the features after it are rebuilt on it. A copied object outside a Pa
 left out, with a warning, when FreeCAD hides it, whatever its type. A copied object that FreeCAD
 shows comes in as its own feature when its type is rebuilt (a Part box, for one); when its type is
 not rebuilt (a solid read from a STEP file, for one), the file's bodies come in as a base feature
-as before. Preferences › General › Import with cadmpeg (off
+as before. A FreeCAD assembly's revolute, slider and cylindrical joints come in as joints between
+the imported parts, with limits that have both a minimum and a maximum, and the parts stay where
+the file has them: the joined parts are free to move as the joints allow, and the other parts
+stay held together, with the part the assembly grounds. That part is grounded itself only when a
+joint comes in and the assembly is the design's first part. A part that a joint left out ties to
+another stays held too, so nothing comes loose. A warning names each joint and each limit that
+is left out, and why. Preferences › General › Import with cadmpeg (off
 by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into B-rep instead of
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.

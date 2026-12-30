@@ -437,7 +437,7 @@ fn renumbered(n: &StepNode, at: &HashMap<usize, usize>) -> StepNode {
 }
 
 /// A definition's name: its label, else its name in the file, else its part number.
-fn product_name(d: &ProductDefinition) -> String {
+pub(crate) fn product_name(d: &ProductDefinition) -> String {
     // Trimmed, as SolidCraft's STEP reader trims a product's name ("Guma NR 60ShA černá " is
     // "Guma NR 60ShA černá").
     [&d.label, &d.source_name, &d.part_number].into_iter().flatten().map(|n| n.trim()).find(|n| !n.is_empty()).unwrap_or_default().to_string()

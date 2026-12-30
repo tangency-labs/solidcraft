@@ -639,6 +639,7 @@ impl Build<'_> {
             warnings: said,
             history: None,
             features_added: (features.len() > 1).then_some(features),
+            joints_added: None,
             system: structure.header.originating_system.clone().unwrap_or_default(),
             content_sha256: {
                 use sha2::{Digest, Sha256};

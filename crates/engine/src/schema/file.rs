@@ -2296,6 +2296,9 @@ pub struct OpenedFile {
     /// `sketches`, the sketches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
+    /// A FreeCAD assembly only: the ids of the joints made from the file's joints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joints_added: Option<Vec<u64>>,
     /// A KiCad PCB opened from a project file: the board file that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_path: Option<String>,

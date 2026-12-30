@@ -6,6 +6,9 @@ mod easyprint;
 #[path = "file_import.rs"]
 pub(crate) mod import;
 
+#[path = "file_import_joints.rs"]
+mod import_joints;
+
 #[path = "file_open_steps.rs"]
 pub(crate) mod open_steps;
 
@@ -156,7 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name? (the feature's and the component's); ",
             "up?: z|y (default z: the file's axes are kept; y: the file has Y up, so the import's component is turned a quarter turn about X, Y becoming Z → stand_up: its occurrence); ",
             "names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); ",
-            "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"; a file with no solid or surface, only sketches, brings its sketches alone in the new component, with no bodies and a warning that it has no solids → features_added, history: \"sketches\"; with solids, such a file is refused, saying so); ",
+            "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"; a file with no solid or surface, only sketches, brings its sketches alone in the new component, with no bodies and a warning that it has no solids → features_added, history: \"sketches\"; with solids, such a file is refused, saying so; a FreeCAD assembly, whose history is not rebuilt, has its revolute, slider and cylindrical joints made between the parts its solids come in as, which leave the rigid group unless a joint left out ties them → joints_added, and a warning names each joint and limit left out); ",
             "reader?: solidcraft|cadmpeg for a .step/.stp, .igs/.iges, FreeCAD or Rhino file (default solidcraft: SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file restated as STEP), a FreeCAD or Rhino file's solids restated as STEP by cadmpeg's STEP writer first; cadmpeg: cadmpeg's model read straight into B-rep records, with no STEP text in between, a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder, to compare the two; `flatten` works with either); ",
             "body_index?: zero-based STEP body occurrence in the reader's order, counting a body that cannot be read and each placement of a repeated part (.step/.stp, SolidCraft reader only); only that body is converted, with its placement and product names, and the design keeps the choice; an index past the last body, or a file or reader that cannot select, is refused; default: every body; ",
             "translate?: [x, y, z] in mm (numeric, or {\"x\", \"y\", \"z\"}; moves the new component's occurrence in the active component, after `up`, as component.insert_design takes it, including with `split_to_files`; not with `matrix`); ",
@@ -954,6 +957,9 @@ fn add_step_bytes(
     if freecad_history {
         add_freecad_sketches(s, path, bytes, &mut reply);
     }
+    if solidcraft_io::is_freecad_path(path) {
+        import_joints::add_freecad_joints(s, path, bytes, &mut reply);
+    }
     Ok(reply)
 }
 
@@ -1053,6 +1059,7 @@ fn add_read_step(
         warnings: sf.warnings,
         history: None,
         features_added: None,
+        joints_added: None,
         system: sf.import.system.clone(),
         content_sha256,
         exporter: known.map(|(_, exporter)| exporter.to_string()),
@@ -1246,6 +1253,7 @@ fn add_rebuilt(
         warnings: design.warnings.clone(),
         history: Some("features".to_string()),
         features_added: Some(ids),
+        joints_added: None,
         // A rebuilt history has no restated STEP header to take it from: name the program the
         // file was read from.
         system: "FreeCAD".to_string(),
@@ -1325,6 +1333,7 @@ fn add_sketches_alone(
         warnings,
         history: Some("sketches".to_string()),
         features_added: Some(ids),
+        joints_added: None,
         // No STEP text was read: name the program the file was read from.
         system: "FreeCAD".to_string(),
         content_sha256: {
@@ -2847,6 +2856,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             pmi: r.pmi,
             history: r.history,
             features_added: r.features_added,
+            joints_added: r.joints_added,
             board_path: r.board_path,
             board_solid: r.board_solid,
             param_warnings: Vec::new(),
@@ -3600,6 +3610,9 @@ struct ImportedFile {
     /// With `history`: the ids of the features it added.
     #[serde(default)]
     features_added: Option<Vec<u64>>,
+    /// A FreeCAD assembly only: the ids of the joints made from the file's joints.
+    #[serde(default)]
+    joints_added: Option<Vec<u64>>,
     #[serde(default)]
     board_path: Option<String>,
     #[serde(default)]

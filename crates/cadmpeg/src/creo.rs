@@ -325,7 +325,7 @@ impl Externals {
         let Some((file, bytes)) = fresh.or_else(|| (siblings.0)(&object, ext)) else {
             return Err(missing());
         };
-        let options = ImportOptions { name: file.clone(), bodies: true, history: false, meshes: false, ..self.options.clone() };
+        let options = ImportOptions { name: file.clone(), bodies: true, history: false, meshes: false, joints: false, ..self.options.clone() };
         let below = Chain { reach: Rc::default(), level, ..self.chain.clone() };
         let read = crate::read_nested(&bytes, Format::Creo, &options, &below).map(|(imported, sources)| {
             let mut records = imported.records;
