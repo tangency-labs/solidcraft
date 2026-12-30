@@ -184,6 +184,7 @@ fn same_key(k: &ConstraintKind) -> Option<SameKey> {
         Fix { p } => (14, p, 0, 0),
         Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
         SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
+        EqualLineArc { a, b } => (17, a, b, 0),
         _ => return None,
     })
 }
@@ -606,6 +607,11 @@ pub enum ConstraintKind {
         a: usize,
         b: usize,
     },
+    /// Line `a` has the length along circular arc `b`. Equal between two arcs still compares radii.
+    EqualLineArc {
+        a: usize,
+        b: usize,
+    },
     Concentric {
         a: usize,
         b: usize,
@@ -857,7 +863,7 @@ impl ConstraintKind {
             Perpendicular { .. } => "Perpendicular",
             Collinear { .. } => "Collinear",
             Tangent { .. } => "Tangent",
-            Equal { .. } => "Equal",
+            Equal { .. } | EqualLineArc { .. } => "Equal",
             Concentric { .. } => "Concentric",
             Midpoint { .. } => "MidPoint",
             Symmetric { .. } | SymmetricLines { .. } => "Symmetry",
@@ -912,7 +918,7 @@ impl ConstraintKind {
             Fix { p } => (vec![p], vec![]),
             // The pierced curve belongs to another sketch: it has no index here.
             Pierce { p, .. } => (vec![p], vec![]),
-            Smooth { a, b } => (vec![], vec![a, b]),
+            Smooth { a, b } | EqualLineArc { a, b } => (vec![], vec![a, b]),
             ArcLength { c, .. } => (vec![], vec![c]),
             LinearDiameter { p, l, .. } => (vec![p], vec![l]),
             OffsetDistance { .. } | PatternSpacing { .. } => (vec![], vec![]),
@@ -999,7 +1005,7 @@ impl ConstraintKind {
             // Only the point of this sketch is renumbered; the pierced curve is another
             // sketch's, named by id.
             Pierce { p, .. } => fp(p),
-            Smooth { a, b } => {
+            Smooth { a, b } | EqualLineArc { a, b } => {
                 fc(a);
                 fc(b);
             }
@@ -1243,6 +1249,14 @@ pub struct Sketch {
     /// Next number per id prefix (`l` → l1, l2…).
     #[serde(default)]
     counters: std::collections::BTreeMap<String, u64>,
+    /// Points, by id, that a rebuilt offset's curve no longer uses, until
+    /// [`Sketch::drop_offset_leftovers`] removes them. Not saved.
+    #[serde(skip)]
+    pub(crate) offset_leftovers: std::collections::BTreeSet<String>,
+    /// IDs of angles entered as diameter ratios. Their parameters are ordinary angle
+    /// formulas, so this display choice has no effect on solving or its fingerprint.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub diametral_tapers: std::collections::BTreeSet<String>,
     /// Display options (Sketch Palette).
     #[serde(default, skip_serializing_if = "is_default_view")]
     pub view: SketchView,
@@ -1270,6 +1284,8 @@ impl Sketch {
             plane_translation: _, // Already included in the resolved frame.
             equations,
             counters: _,
+            offset_leftovers: _,
+            diametral_tapers: _,
             view: _,
             frame,
         } = self;
@@ -1327,6 +1343,8 @@ impl Sketch {
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
+            offset_leftovers: Default::default(),
+            diametral_tapers: Default::default(),
             view: SketchView::default(),
         }
     }
@@ -1357,6 +1375,11 @@ impl Sketch {
         }
         self.links.truncate(mark.links);
         self.counters = mark.counters;
+        // A dropped point's id can be given again.
+        if !self.offset_leftovers.is_empty() {
+            let points = &self.points;
+            self.offset_leftovers.retain(|id| points.iter().any(|p| p.id == *id));
+        }
     }
 
     /// A new unused id with the given prefix (`l` → `l3`).
@@ -1527,7 +1550,7 @@ impl Sketch {
 
     /// The id a new entity gets: `id` if it is free, else a fresh one with `prefix`. `taken`, when
     /// given, holds every id the sketch has (a [`SketchBatch`]'s).
-    fn new_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
+    pub(crate) fn new_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
         match id {
             Some(i) if taken.map_or_else(|| self.id_taken(i), |t| t.contains(i)) => Err(SketchError::Duplicate(i.into())),
             Some("") => Err(SketchError::Invalid("empty id".into())),
@@ -1864,9 +1887,12 @@ impl Sketch {
                     }
                 }
             }
-            ArcLength { c, .. } | ArcSweep { c, .. } if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) => {
+            ArcLength { c, .. } | ArcSweep { c, .. } | EqualLineArc { b: c, .. }
+                if !matches!(self.curves.get(c).map(|c| &c.kind), Some(CurveKind::Arc { .. })) =>
+            {
                 return Err(SketchError::WrongKind(name(c), "arc length needs an arc".into()));
             }
+            EqualLineArc { a, .. } => need_line(a)?,
             Smooth { a, b } => {
                 if self.smooth_ends(a, b).is_none() {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
@@ -2155,7 +2181,8 @@ impl Sketch {
             // An explicit endpoint or the length of the axis segment does give a size.
             if !axes.is_empty()
                 && (points.iter().copied().any(axis_point)
-                    || matches!(c.kind, ConstraintKind::Equal { .. }) && curves.iter().any(|&i| self.curves.get(i).is_some_and(|c| c.link.is_some())))
+                    || matches!(c.kind, ConstraintKind::Equal { .. } | ConstraintKind::EqualLineArc { .. })
+                        && curves.iter().any(|&i| self.curves.get(i).is_some_and(|c| c.link.is_some())))
             {
                 return None;
             }

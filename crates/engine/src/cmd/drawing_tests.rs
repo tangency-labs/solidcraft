@@ -3629,9 +3629,19 @@ fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
 fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
     use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
-    for (command, params, centres) in [
-        ("sketch.slot.center_to_center", json!({"p0":[30,30],"p1":[70,30],"width":10}), [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)]),
-        ("sketch.slot.overall", json!({"p0":[30,30],"p1":[90,30],"width":10}), [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)]),
+    for (command, params, centres, axis_ends) in [
+        (
+            "sketch.slot.center_to_center",
+            json!({"p0":[30,30],"p1":[70,30],"width":10}),
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+        ),
+        (
+            "sketch.slot.overall",
+            json!({"p0":[30,30],"p1":[90,30],"width":10}),
+            [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(90.0, 30.0)],
+        ),
     ] {
         let (mut s, d, sk, _) = sheet_editor();
         let before = s.doc.clone();
@@ -3648,7 +3658,7 @@ fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
         let (axis, guide) = guides[0];
         assert_eq!(result["centre_line"].as_str(), Some(guide.id.as_str()));
         let CurveKind::Line { a, b } = guide.kind else { panic!("expected slot centre line") };
-        assert!(sketch.points[a].pos.dist(centres[0]) < 1e-7 && sketch.points[b].pos.dist(centres[1]) < 1e-7);
+        assert!(sketch.points[a].pos.dist(axis_ends[0]) < 1e-7 && sketch.points[b].pos.dist(axis_ends[1]) < 1e-7);
         let middle = sketch.resolve_point(result["middle"].as_str().unwrap()).unwrap();
         assert!(sketch.points[middle].pos.dist((centres[0] + centres[1]) * 0.5) < 1e-7);
         assert!(
@@ -4145,6 +4155,11 @@ fn sheet_reviewer_reference_dimension_measures_paper_mm_and_tracks_drawing_undo(
     assert_eq!((&s.doc.params, &s.doc.features), (&source.params, &source.features));
     assert!(Arc::ptr_eq(&s.model.state(), &model));
     assert_eq!(s.evaluations, evaluations);
+
+    run(&mut s, "sketch.dimension_tolerance", json!({"dimension": dimension_id, "role": "auxiliary"}));
+    assert_eq!((s.undo.len(), s.undo.last().unwrap().part), (steps + 3, Some(drawing)), "a tolerance is the drawing's step too");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch, with_text);
 }
 
 #[test]
@@ -5862,6 +5877,58 @@ fn a_failed_save_leaves_the_drawing_file_as_it_was() {
     assert_eq!((saved.name.as_str(), saved.sources[0].path.as_deref()), ("Renamed", Some("bracket.scprt")));
 }
 
+/// Another program writes the design's file while a save of it is under way, once the drawing file is
+/// written. The refused save puts that back, but not over a version the other program wrote after it.
+#[test]
+fn a_refused_save_puts_a_drawing_file_back_only_over_its_own_version() {
+    use solidcraft_kernel::watch::{Watch, watching};
+
+    /// The other program: writes the design, and the drawing too if `both`, once the save has
+    /// written the drawing file.
+    struct Meanwhile {
+        part: String,
+        file: String,
+        before: Option<Vec<u8>>,
+        both: bool,
+        acted: std::sync::atomic::AtomicBool,
+    }
+    impl Watch for Meanwhile {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn progress(&self, stage: &'static str, _: usize, _: usize) {
+            if stage != "writing" || std::fs::read(&self.file).ok() == self.before || self.acted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if self.both {
+                std::fs::write(&self.file, b"their drawing").unwrap();
+            }
+            std::fs::write(&self.part, b"their design").unwrap();
+        }
+    }
+
+    for (there, both) in [(true, true), (true, false), (false, true), (false, false)] {
+        let folder = Folder::new(&format!("drawing-file-refused-save-{there}-{both}"));
+        let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+        let mut s = design();
+        run(&mut s, "file.save_as", json!({"path": part}));
+        run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+        run(&mut s, "drawing.save_file", json!({"path": file}));
+        run(&mut s, "file.save", json!({}));
+        run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+        if !there {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let before = std::fs::read(&file).ok();
+        let other = Arc::new(Meanwhile { part: part.clone(), file: file.clone(), before: before.clone(), both, acted: Default::default() });
+        let refused = watching(other, || s.execute("file.save", &json!({})));
+        assert!(matches!(refused, Err(EngineError::FileChangedOnDisk(_))), "there {there}, both {both}: {refused:?}");
+        assert_eq!(std::fs::read(&part).unwrap(), b"their design");
+        let want = if both { Some(b"their drawing".to_vec()) } else { before };
+        assert!(std::fs::read(&file).ok() == want, "there {there}, both {both}: the drawing file");
+    }
+}
+
 /// Putting the drawing files back removes the file the save made, not a link to it, leaves a file
 /// that can't be read as it was, and says nothing of a file the save never changed.
 #[cfg(unix)]
@@ -6200,10 +6267,12 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
         let error = refused(&mut opened, "doc.open", json!({"path": crafted}));
         assert!(error.contains(why), "{named}: {error}");
         assert!(opened.path.is_none() && opened.doc.drawings.is_empty(), "{named}: nothing opens");
+        assert_eq!(crate::cmd::drawing_file::design_of(&crafted), None, "{named}: no open tab is looked for");
     }
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
+    assert_eq!(crate::cmd::drawing_file::design_of(&file).as_deref(), Some(part.as_str()), "and its open tab is looked for");
 }
 
 /// A drawing shows no second unit unless told (#22084). `drawing.set` sets one, `null` takes it away,
