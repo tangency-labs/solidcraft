@@ -631,8 +631,8 @@ pub fn radial_profile(
     Ok(Some(runs))
 }
 
-/// An axially ruled surface has identical sections wherever its trim consists
-/// of vertical rulings and edges at the two ends.
+/// A ruled surface with trim at the two ends and along its rulings can reuse
+/// one section if their lateral drift is within the modeling tolerance.
 fn parallel_profile_span(
     b: &Brep,
     face: FaceId,
@@ -643,11 +643,19 @@ fn parallel_profile_span(
         return Ok((false, None));
     };
     let along_z = |v: Vec3| v.x == 0.0 && v.y == 0.0;
-    let parallel = match surface.kind() {
-        SurfaceKind::Plane(plane) => plane.position().z_axis().z == 0.0,
-        SurfaceKind::Cone(cone) => {
-            let cylinder = cone.semi_angle_deg == 0.0 && along_z(cone.rev.position.z_axis());
-            if cylinder
+    let span = Ivl::from(hi) - Ivl::from(lo);
+    let drift = |v: Vec3| {
+        if v.z == 0.0 {
+            return Ivl::whole();
+        }
+        let lateral = crate::geom::interval_vector::norm([v.x, v.y, 0.0].map(Into::into));
+        span * lateral / Ivl::from(v.z.abs())
+    };
+    let ruling_drift = match surface.kind() {
+        SurfaceKind::Plane(plane) if plane.position().z_axis().z == 0.0 => Ivl::from(0.0),
+        SurfaceKind::Cone(cone) if cone.semi_angle_deg == 0.0 => {
+            let axis = cone.rev.position.z_axis();
+            if along_z(axis)
                 && along_z(cone.rev.position.origin())
                 && face2::outer_loops(b, face)?.len() == 1
             {
@@ -655,15 +663,20 @@ fn parallel_profile_span(
                 // the same radius, including when a helical trim changes the arc.
                 return Ok((true, Some(cone.base_radius().abs())));
             }
-            cylinder
+            drift(axis)
         }
-        SurfaceKind::SurfOfExtrusion(surface) => along_z(surface.extrusion_vec),
-        _ => false,
+        SurfaceKind::SurfOfExtrusion(surface) if along_z(surface.extrusion_vec) => Ivl::from(0.0),
+        _ => return Ok((false, None)),
     };
-    if !parallel {
+    if ruling_drift.hi > tolerance {
         return Ok((false, None));
     }
-    let at_end = |z: f64| (z - lo).abs() <= tolerance || (z - hi).abs() <= tolerance;
+    let at_end = |heights: Ivl| {
+        [lo, hi].into_iter().any(|end| {
+            let offset = heights - Ivl::from(end);
+            offset.lo >= -tolerance && offset.hi <= tolerance
+        })
+    };
     let ids = face4::edges(b, face, None, false, None)?;
     for id in &ids {
         let Some(curve) = edge::curve(b, *id)? else {
@@ -672,11 +685,19 @@ fn parallel_profile_span(
         let proved = match curve.kind() {
             CurveKind::Line(line) => {
                 let direction = line.line_vector();
-                along_z(direction) || (direction.z == 0.0 && at_end(line.line_point().z))
+                (ruling_drift + drift(direction)).hi <= tolerance
+                    || (direction.z == 0.0 && at_end(Ivl::from(line.line_point().z)))
             }
             CurveKind::Ellipse(ellipse) => {
                 let frame = &ellipse.position;
-                frame.x_axis().z == 0.0 && frame.y_axis().z == 0.0 && at_end(frame.origin().z)
+                // Bound the height of the whole conic, including the trim arc.
+                let excursion = crate::geom::interval_vector::norm([
+                    Ivl::from(ellipse.x_radius()).mul_f64(frame.x_axis().z),
+                    Ivl::from(ellipse.y_radius()).mul_f64(frame.y_axis().z),
+                    Ivl::from(0.0),
+                ])
+                .hi;
+                at_end(Ivl::from(frame.origin().z) + Ivl::checked(-excursion, excursion))
             }
             _ => false,
         };
