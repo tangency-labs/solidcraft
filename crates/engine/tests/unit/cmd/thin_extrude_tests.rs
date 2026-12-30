@@ -917,18 +917,16 @@ fn sharp_corners_run_a_walls_narrow_corner_on_to_a_point() {
     };
     run(&mut s, "solid.extrude", wall.clone());
     assert_eq!(kept(&s), (false, false), "nothing is saved for a wall as it was");
-    let round = 185.0 + 20725.0f64.sqrt();
-    // The mitre reaches 2 mm / sin(half the angle) from the corner; the flat goes through the ends
-    // of the two sides' offsets and leaves out the kite's outer triangle.
-    let half = 0.5 * (50.0f64 / 135.0).det_atan();
-    let (reach, flat) = (2.0 / half.det_sin(), 2.0 * half.det_sin());
-    let tip = (reach - flat) * 2.0 * half.det_cos();
-    close(volume(&mut s), (round * 4.0 - tip) * 14.0);
+    // By hand: the outline is 135 + 50 + sqrt(135^2 + 50^2) = 328.9618005 mm long, so a wall with
+    // every corner a mitre is 328.9618005 x 4 x 14 = 18,421.8608274 mm³. The flat at the 20.3°
+    // corner leaves out a triangle of 21.6223153 mm² of it, x 14 = 302.7124146 mm³.
+    let (whole, cut_flat) = (18_421.860_827_4, 18_119.148_412_8);
+    close(volume(&mut s), cut_flat);
     let cut = faces(&s);
-    // Edit Feature: both sides moved 2 mm out and in with every corner a mitre is length × 4 mm.
+    // Edit Feature: every corner a mitre.
     run(&mut s, "timeline.redefine", json!({"feature": "Wall", "command": "solid.extrude", "params": with(json!(true))}));
     assert_eq!(kept(&s), (true, true));
-    close(volume(&mut s), round * 4.0 * 14.0);
+    close(volume(&mut s), whole);
     assert_eq!(faces(&s).map(|n| n + 1), cut, "without the flat");
     run(&mut s, "timeline.redefine", json!({"feature": "Wall", "command": "solid.extrude", "params": with(json!(false))}));
     assert_eq!((kept(&s), faces(&s)), ((false, false), cut));

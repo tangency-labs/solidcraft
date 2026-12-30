@@ -275,7 +275,8 @@ fn the_sharp_corners_box_runs_a_narrow_corner_on_to_a_point_and_edits_back() {
     };
     assert!(sharp(&h));
     // Every corner a mitre: a 2 mm wall centred on the outline, 10 mm high.
-    let whole = (185.0 + 20725.0f64.sqrt()) * 2.0 * 10.0;
+    // By hand: 135 + 50 + sqrt(135^2 + 50^2) = 328.9618005 mm of outline x 2 x 10.
+    let whole = 6_579.236_009_8;
     assert!((volume(&h) - whole).abs() < 1e-6, "{}", volume(&h));
     // Edit Feature opens with the box ticked and keeps the corner; unticked, it is cut off.
     let name = h.app.session.doc.features.last().unwrap().name.clone();
