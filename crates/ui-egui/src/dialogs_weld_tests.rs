@@ -2231,7 +2231,7 @@ fn weld_picks_of_several_types_make_every_weld_listed_at_one_ok() {
     place(&mut app, &mut d).unwrap();
     let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
     let Kind::Weld(state) = &d.kind else { panic!() };
-    assert_eq!((ids.len(), &state.saved), (2, &ids));
+    assert_eq!((ids.len(), &state.placed), (2, &ids));
 }
 
 /// B26-U3, B24-U1: a type chosen before the clicks holds for all of them: tacks on two ribs are two rows
@@ -3728,7 +3728,7 @@ fn a_fillet_size_taken_from_a_sheet_is_not_remembered() {
             }
             assert_eq!(state.panel.size.a, a);
             let weld = json!({"weld_type":"fillet","face":"flat","size":{"a":a}});
-            state.saved = vec![saved_unplaced(&mut app.session, &weld)];
+            state.placed = vec![saved_unplaced(&mut app.session, &weld)];
             last::remember(&mut app, state);
         }
         let mut d = Dialog::for_command(&app, "weld.create").unwrap();
@@ -5419,7 +5419,7 @@ mod through_the_panel {
         let mut d = d.clone();
         place(app, &mut d)?;
         let Kind::Weld(state) = &d.kind else { panic!("the Weld panel") };
-        state.saved.first().copied().ok_or_else(|| "OK made no weld and did not say why".to_owned())
+        state.placed.first().copied().ok_or_else(|| "OK made no weld and did not say why".to_owned())
     }
 
     /// W576: the design taken back to `steps` steps of undo.
@@ -8029,7 +8029,7 @@ fn the_weld_just_applied_tells_all_its_notices() {
     let id = app.run("weld.create", weld).unwrap()["id"].as_u64();
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
     let Kind::Weld(state) = &mut d.kind else { panic!("not the weld dialog") };
-    state.saved.extend(id);
+    state.placed.extend(id);
     applied(&mut app, &mut d, true);
     let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
     let mut shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();
@@ -8094,7 +8094,7 @@ fn a_concave_face_short_of_the_throat_is_worded_for_the_panel() {
     // after the real apply (the host's `applied`): in the panel kept open, on the status line
     let mut d = Dialog::for_command(&app, "weld.create").unwrap();
     let Kind::Weld(state) = &mut d.kind else { panic!("not the weld dialog") };
-    state.saved.extend(id);
+    state.placed.extend(id);
     applied(&mut app, &mut d, true);
     let Kind::Weld(state) = &d.kind else { panic!("not the weld dialog") };
     let shown: Vec<&str> = state.panel.notices.iter().map(|n| n.message).collect();

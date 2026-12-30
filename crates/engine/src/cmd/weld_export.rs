@@ -645,7 +645,6 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None
     };
     let status_of = |weld: &WeldRecord| statuses.as_ref().and_then(|all| all.iter().find(|status| status.id == weld.id));
-    let converted = s.converted_welds();
     let mut read_welds = Vec::new();
     // (a model that cannot be placed lays no weld: the list is then what the records hold)
     let world = s.world_state().ok();

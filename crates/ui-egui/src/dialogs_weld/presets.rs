@@ -7,7 +7,7 @@ use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::hole_presets::{MAX_PRESETS, valid_name};
-use crate::tool_form::presets::{NamePrompt, Personal, PersonalState, personal};
+use crate::tool_form::presets::{NamePrompt, Personal, PersonalState, personal, same_record};
 use crate::tool_form::{Control, Field};
 use crate::ui_kit::{self, Text};
 use serde::{Deserialize, Serialize};
@@ -107,12 +107,22 @@ impl Library {
         self.0.get(self.find(name)?)
     }
 
-    fn rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+    /// The preset of that name as it is now, for [`same_record`].
+    fn record(&self, name: &str) -> Option<Value> {
+        serde_json::to_value(self.get(name)?).ok()
+    }
+
+    /// `expected`: the preset as it was when Rename was clicked ([`Self::record`]). Another one that took its name
+    /// since then, in another tab, is not renamed.
+    fn rename(&mut self, old: &str, new: &str, expected: Option<&Value>) -> Result<(), &'static str> {
         let new = new.trim();
         if !name_valid(new) {
             return Err("hole_presets.invalid_name");
         }
         let index = self.find(old).ok_or("hole_presets.missing")?;
+        if expected.is_some_and(|expected| !self.0.get(index).is_some_and(|preset| same_record(preset, expected))) {
+            return Err("hole_presets.missing");
+        }
         if self.find(new).is_some_and(|other| other != index) {
             return Err("hole_presets.name_exists");
         }
@@ -260,7 +270,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             active,
             selected: active.and_then(|index| shown.get(index)).map_or("", String::as_str),
             modified,
-            confirming: state.confirming_delete,
+            confirming: state.confirming_delete.is_some(),
             error: state.error.filter(|_| state.prompt.is_none()),
         },
     );
@@ -280,28 +290,38 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     }
     if starred {
         star(&mut app.preferences.weld_presets, &state.selected);
+        // (starred, it is no more as it was when Delete was clicked)
+        state.confirming_delete = None;
     }
     if intent.overwrite {
         state.error = overwrite(app, d, &state.selected).err();
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.save || intent.rename {
-        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename });
+        let target = if intent.rename { app.preferences.weld_presets.record(&state.selected) } else { None };
+        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename, target });
         state.error = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.delete {
-        state.confirming_delete = true;
+        state.confirming_delete = app.preferences.weld_presets.record(&state.selected);
         state.error = None;
     }
     if intent.confirm {
         let library = &mut app.preferences.weld_presets;
-        if let Some(index) = library.find(&state.selected) {
+        let asked = state.confirming_delete.as_ref().and_then(|expected| {
+            let index = library.find(&state.selected)?;
+            same_record(library.0.get(index)?, expected).then_some(index)
+        });
+        if let Some(index) = asked {
             library.0.remove(index);
+            *state = PersonalState::default();
+        } else {
+            state.confirming_delete = None;
+            state.error = Some("hole_presets.missing");
         }
-        *state = PersonalState::default();
     } else if intent.cancel {
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     d.personal_presets = Some(state);
 }
@@ -345,7 +365,11 @@ pub(crate) fn name_prompt(ctx: &egui::Context, app: &mut SolveApp, d: &mut Dialo
     if closed || action == ui_kit::Action::Cancel {
         state.error = None;
     } else if action == ui_kit::Action::Ok {
-        let renamed = if prompt.renaming { app.preferences.weld_presets.rename(&state.selected, &prompt.name) } else { save(app, d, &prompt.name) };
+        let renamed = if prompt.renaming {
+            app.preferences.weld_presets.rename(&state.selected, &prompt.name, prompt.target.as_ref())
+        } else {
+            save(app, d, &prompt.name)
+        };
         state.error = renamed.err();
         if state.error.is_none() {
             state.selected = prompt.name.trim().into();

@@ -28648,7 +28648,7 @@ mod tests {
             crate::open_meshing::shown_world(app).body("W1 fillet 1")?;
             let scene = build_scene(app);
             let face = app.viewport.palette.lock().unwrap().slots("W1 fillet 1")?.face(0);
-            Some((scene.palette.get(face) == Some(c4(Tokens::get().error)), scene.palette.materials().iter().any(|m| m.strip.is_some())))
+            Some((scene.palette.get(face) == Some(c4(Tokens::get().error)), !scene.images.is_empty()))
         };
         let symbols = |h: &mut crate::scenario::Harness| {
             h.frames(3);

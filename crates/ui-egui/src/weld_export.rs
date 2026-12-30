@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn a_weld_in_no_component_is_named_after_the_export_h62() {
         let mut h = crate::scenario::Harness::new();
-        crate::toolbar::exported(&mut h.app, "cart.csv", &json!({ "param_warnings": ["on no body: W2"] }));
+        crate::toolbar::exported(&mut h.app, "cart.csv", &json!({ "param_warnings": ["on no body: W2"] }), false);
         let said = h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
         assert!(said.contains("cart.csv") && said.contains("W2"), "{said}");
     }

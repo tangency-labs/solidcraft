@@ -3403,8 +3403,8 @@ fn an_empty_size_box_shows_what_is_built_in_mm_and_in_inches() {
         (WeldType::Tack, |s| s.tack_mode = 2, &[("l", 5.0)], &[("l", 5.0)]),
     ];
     let emptied = |state: &mut WeldPanelState| {
-        let SizeValues { a, z, z1, z2, h, h1, h2, s, d, n, l, e, t, w } = &mut state.size;
-        for text in [a, z, z1, z2, h, h1, h2, s, d, n, l, e, t, w, &mut state.overlap] {
+        let SizeValues { a, z, z1, z2, h, h1, h2, s, d, n, l, e, t, w, o } = &mut state.size;
+        for text in [a, z, z1, z2, h, h1, h2, s, d, n, l, e, t, w, o, &mut state.overlap] {
             text.clear();
         }
     };

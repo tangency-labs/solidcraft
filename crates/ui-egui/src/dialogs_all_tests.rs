@@ -4717,9 +4717,8 @@ fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
 /// takes the spacing of 8 twice, so the third ends 2 x 44 + 28 = 116 under the first's top (it showed 64).
 #[test]
 fn coloured_pick_box_and_list_are_whole_low_in_a_dense_form_w531() {
-    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickList, PickOutcome};
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickColour, PickList, PickOutcome};
     let h = Harness::new();
-    let colour = [40, 90, 200, 255];
     let label = |index: usize| format!("Face {index}");
     let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| {
         let mut outcome = PickOutcome::default();
@@ -4733,8 +4732,18 @@ fn coloured_pick_box_and_list_are_whole_low_in_a_dense_form_w531() {
             clearable: true,
             expanded: None,
             chain: None,
-            listed: Some(PickList { count: 3, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None, rows: Some(4) }),
-            colour: Some(colour),
+            listed: Some(PickList {
+                count: 3,
+                label: &label,
+                detail: None,
+                tone: None,
+                missing: 0,
+                lit: None,
+                turn: None,
+                flip: false,
+                rows: Some(4),
+            }),
+            colour: Some(PickColour::FirstAxis),
         };
         let room = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(300.0, 60.0));
         let mut form = crate::tool_form::groups::region(ui, room, "dense");
@@ -4747,8 +4756,7 @@ fn coloured_pick_box_and_list_are_whole_low_in_a_dense_form_w531() {
     let (first, third, view) = (at("dialog:list:Faces:0"), at("dialog:list:Faces:2"), at("dialog:list_view:Faces"));
     assert!((third.bottom() - first.top() - 116.0).abs() < 0.5, "{first:?} {third:?}");
     assert!(third.bottom() <= view.bottom() + 0.5, "the third row {third:?} is cut by the list {view:?}");
-    let [r, g, b, a] = colour;
-    let ink = egui::Color32::from_rgba_premultiplied(r, g, b, a);
+    let ink = solidcraft_theme::Tokens::get().principal_axis_1;
     let bars: Vec<egui::Rect> = output
         .shapes
         .iter()

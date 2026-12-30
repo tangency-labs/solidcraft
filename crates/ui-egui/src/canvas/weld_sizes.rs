@@ -44,6 +44,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             l: size,
             signed: false,
             clear_px: 0.0,
+            keep_clear: false,
             look: ArrowLook::Plain,
             max: None,
             head_on_value: true,

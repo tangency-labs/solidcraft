@@ -344,7 +344,9 @@ impl Panel {
                 | K::Emphasis { label, .. }
                 | K::Toggles { label, .. },
             ) => deferred(label),
-            E::Accessory(A::Readouts { .. } | A::List { .. } | A::Swatches { .. } | A::ColourGrid { .. })
+            E::Accessory(
+                A::Readouts { .. } | A::List { .. } | A::Swatches { .. } | A::ColourGrid { .. } | A::Drawing(_) | A::Tiles { .. } | A::Buttons { .. },
+            )
             | E::Content(C::Report(_))
             | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results { .. }) => deferred(field.id),
         };

@@ -3313,10 +3313,8 @@ impl SolveApp {
             // (a stud or a nut now over another weld's: no panel is open that would say so)
             // (each of several by itself: together, joined by "; ", they are no text of the languages)
             let told = v.get("warning").and_then(Value::as_str).into_iter().flat_map(|all| all.split("; "));
-            let words = |one: &str| {
-                let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
-                dialogs_weld::by_command(one, language).unwrap_or_else(|| one.to_owned())
-            };
+            let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+            let words = |one: &str| dialogs_weld::by_command(one, language).unwrap_or_else(|| one.to_owned());
             let over: Vec<String> = told.filter(|one| one.contains(" stands over stud ")).map(words).collect();
             if !over.is_empty() {
                 self.set_localized_status(over.join(" "), false);
