@@ -43,6 +43,10 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         SmError::NoRoom => {
             KernelError::Invalid(format!("{op}: the wall may be too thick: no room for a cavity could be shown inside the body; try a thinner wall"))
         }
+        // Every face moved in past the middle of the solid (#39494).
+        SmError::Empty if op == "offset" => {
+            KernelError::Failed(format!("{op}: nothing is left of the body when its faces move in that far; use a smaller distance"))
+        }
         // How much room the wall needs and how much the kernel found (#27213).
         SmError::WallLeavesNoRoom { wall, needs, deepest, unproved } => KernelError::Invalid(no_room_words(op, wall, needs, deepest, unproved)),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
@@ -566,19 +570,89 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                 }
                 _ => first,
             };
-            return Err(crate::failure::remember(error, code));
+            return Err(crate::failure::remember(plain_check_refusal(error, thickness), code));
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
+    Ok((r.with_checked_history(h, &record::counts(&[b])), thick_walls(b, walls, thickness)))
+}
+
+/// The places `walls` where a shell of `b` left the wall thicker than the `thickness` asked, each
+/// with the face of `b` it is under.
+fn thick_walls(b: &Body, walls: Vec<solidcraft_smlib::ThickWall>, thickness: f64) -> Vec<solidcraft_kernel_api::ThickWall> {
     let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
     let walls = walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
         face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
         at: point(w.at),
         thickness: w.thickness,
         asked: thickness,
+        moved: thickness,
     });
-    let walls = walls.collect();
-    Ok((r.with_checked_history(h, &record::counts(&[b])), walls))
+    walls.collect()
+}
+
+/// `b` hollowed by SMLib's shell with its walls grown out of the faces by `thickness`, open at the
+/// faces under `open`. Its history is over `[b, b]`: a wall's outside is a face of the first, moved,
+/// as is what is left of an opened face; its inside, where the face was, is a face of the second.
+/// With the places where a feature of a hollow in `b` stays solid and the wall is thicker than asked.
+pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
+    if !(thickness.is_finite() && thickness > 1e-6 && thickness <= 1e6) {
+        return Err(KernelError::Invalid("shell thickness must be positive and at most 1000000 mm".into()));
+    }
+    b.require_brep("shell")?;
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?;
+    let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
+    let ((r, h), walls) = crate::validation::validating(crate::Validation::EachStep, || {
+        let made = solidcore_ops::session::settling_narrow_gaps(
+            || {
+                let once = || tagged.shell_faces_with_walls(&opened.smlib, thickness, ShellRules::Usual);
+                solidcore_ops::session::settling_node_ends(once, std::result::Result::is_ok)
+            },
+            std::result::Result::is_ok,
+        );
+        let (result, walls) = made.map_err(|e| refused("shell", Some(thickness), e))?;
+        finish_run("shell", b, &sb, order.clone(), result).map(|finished| (finished, walls))
+    })
+    .0?;
+    let faces = h.and_then(|h| with_offsets(&r, b, h, thickness)).map(|h| {
+        h.faces
+            .into_iter()
+            .map(|mut f| {
+                let mut moved = false;
+                for origin in &mut f.origins {
+                    *origin = match *origin {
+                        FaceOrigin::Offset { face, .. } => {
+                            moved = true;
+                            FaceOrigin::Face { operand: 0, face }
+                        }
+                        FaceOrigin::Face { face, .. } if !opened.input.contains(&face) => FaceOrigin::Face { operand: 1, face },
+                        kept => kept,
+                    };
+                }
+                if moved && f.change == Change::Generated {
+                    f.change = Change::Modified;
+                }
+                f
+            })
+            .collect()
+    });
+    Ok((record::attach(r, &record::counts(&[b, b]), faces, &[]), thick_walls(b, walls, thickness)))
+}
+
+/// A shell whose result SMLib's check refuses, said in words: the list of failed tests says
+/// nothing about the part (#43069), so it goes to the log. The check's phrase stays, as the
+/// evaluation reads it. Any other error as it is.
+fn plain_check_refusal(error: KernelError, thickness: f64) -> KernelError {
+    const PHRASE: &str = "SMLib's check refuses the result";
+    let KernelError::Failed(words) = &error else { return error };
+    let Some((head, rest)) = words.split_once(PHRASE) else { return error };
+    // what stands between the phrase and the list, such as that the body already fails the check
+    let Some((note, _)) = rest.split_once(": ").filter(|(_, list)| list.contains(" failed test")) else { return error };
+    log::warn!(target: "smlib", "{words}");
+    KernelError::Failed(format!(
+        "{head}{PHRASE}{note}: the hollow for a wall of {thickness} mm does not close into a valid solid; another wall thickness may work"
+    ))
 }
 
 /// The largest wall a fold refusal names for a wall of `thickness`: the smallest radius the
@@ -1488,6 +1562,27 @@ fn with_edge_walls(mut h: History, every_wall: bool) -> History {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod plain_check_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_shell_is_said_without_the_list_of_tests() {
+        let list = "8 failed tests:\nSmBrep::Test #71 Point: Edge endpoints within face domain\nAssertValid skipped";
+        let error = KernelError::Failed(format!("SMLib shell: SMLib's check refuses the result (the body already fails it): {list}"));
+        let said = plain_check_refusal(error, 0.202);
+        assert_eq!(
+            said,
+            KernelError::Failed(
+                "SMLib shell: SMLib's check refuses the result (the body already fails it): the hollow for a wall of 0.202 mm does not close into a valid solid; another wall thickness may work"
+                    .into()
+            )
+        );
+        let other = KernelError::Failed("SMLib shell: history: lost".into());
+        assert_eq!(plain_check_refusal(other.clone(), 1.0), other);
+    }
 }
 
 #[cfg(test)]

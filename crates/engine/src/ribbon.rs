@@ -246,7 +246,7 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
     // What a drag on a part moves (`drag_scope`), as the Navigation Bar's Drag menu: one button
-    // opening the four choices, its icon the one chosen.
+    // opening the choices, its icon the one chosen.
     Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish

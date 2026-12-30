@@ -324,6 +324,7 @@ pub use solver::solve_after_value_edit;
 pub use solver::solve_holding;
 pub use solver::solve_with;
 pub use solver::tangent_read_from_gap;
+pub use solver::turns_a_corner;
 pub use symmetry_seed::MirrorTarget;
 pub use symmetry_seed::axis_supports;
 pub use symmetry_seed::line_on_support;
