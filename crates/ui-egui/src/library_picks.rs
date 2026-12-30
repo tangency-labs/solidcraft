@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_engine::Session;
-use solidcraft_engine::io::library::{MAX_FAVORITES, Picks};
+use solidcraft_engine::io::library::{MAX_FAVORITES, Picks, PlaceRow};
 
 use crate::prefs::Prefs;
 use crate::render_workspace::assign;
@@ -58,20 +58,28 @@ pub(crate) fn keep(prefs: &mut Prefs, id: &str, v: &Value) -> Result<bool, Strin
     Ok(false)
 }
 
-/// The picks as they were before a dry run's batch, whose client only puts the design back.
+/// The picks and the library places as they were before a dry run's batch, whose client only puts
+/// the design back.
 pub(crate) struct Held {
     favorites: BTreeSet<String>,
     recent: VecDeque<String>,
     looks: BTreeSet<(String, String)>,
+    places: Vec<PlaceRow>,
 }
 
 impl Held {
     pub(crate) fn of(prefs: &Prefs) -> Self {
-        Held { favorites: prefs.library_favorites.clone(), recent: prefs.library_recent.clone(), looks: prefs.render_library_favorites.clone() }
+        Held {
+            favorites: prefs.library_favorites.clone(),
+            recent: prefs.library_recent.clone(),
+            looks: prefs.render_library_favorites.clone(),
+            places: prefs.library_places.clone(),
+        }
     }
     pub(crate) fn put_back(self, prefs: &mut Prefs) {
         prefs.library_favorites = self.favorites;
         prefs.library_recent = self.recent;
         prefs.render_library_favorites = self.looks;
+        prefs.library_places = self.places;
     }
 }

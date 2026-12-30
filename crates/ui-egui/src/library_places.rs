@@ -101,8 +101,8 @@ fn wanted(prefs: &Prefs) -> (Option<PlaceRow>, &[PlaceRow]) {
 }
 
 /// Give the session the places the preferences hold now, without starting a scan: the echo hook
-/// calls it, so the next command in the same batch sees the change.
-fn sync_rows(session: &mut Session, prefs: &Prefs, places: &mut Places) {
+/// calls it, so the next command in the same batch sees the change, and a dry run that put them back.
+pub(crate) fn sync_rows(session: &mut Session, prefs: &Prefs, places: &mut Places) {
     let (mine, rows) = wanted(prefs);
     // Compared in place: the rows are copied only when they changed, not every frame.
     if !places.current.as_ref().is_some_and(|c| c.my_library() == mine.as_ref() && c.rows() == rows) {

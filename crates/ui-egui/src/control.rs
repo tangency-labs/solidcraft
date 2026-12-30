@@ -479,14 +479,15 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
-/// can send the steps one by one instead. A dry run (`discard`) leaves the user's library picks as
-/// they were: its client puts back only the design.
+/// can send the steps one by one instead. A dry run (`discard`) leaves the user's library picks and
+/// places as they were: its client puts back only the design.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
     let outcome = checked_batch(app, q);
     if let Some(held) = held {
         held.put_back(&mut app.preferences);
         crate::library_picks::sync(&mut app.session, &app.preferences);
+        crate::library_places::sync_rows(&mut app.session, &app.preferences, &mut app.library_places);
     }
     outcome
 }
@@ -3326,6 +3327,7 @@ fn batch_background(
     });
     if let Some(held) = held {
         held.put_back(bg.preferences);
+        crate::library_places::sync_rows(session, bg.preferences, bg.library_places);
     }
     ok(reply)
 }

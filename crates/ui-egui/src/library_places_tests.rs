@@ -444,6 +444,8 @@ fn places_changed_through_a_background_tab_change_for_every_tab() {
 
     behind(&mut h, "library.places.remove", json!({"path": shop.path()}));
     assert!(rows(&h).is_empty() && places(&mut h).is_empty(), "removed: {:?}", rows(&h));
+    let listed = behind(&mut h, "library.places.list", json!({}));
+    assert_eq!(listed["places"].as_array().map(Vec::len), Some(1), "only the built-in library is left there: {listed}");
 
     // A batch's next step sees the step before it.
     let steps = json!([
@@ -454,6 +456,33 @@ fn places_changed_through_a_background_tab_change_for_every_tab() {
     assert_eq!(out["result"]["completed"], json!(2), "{out}");
     assert_eq!(rows(&h), [(Some(other.path()), true)], "a batch");
     assert_eq!(h.app.session.document_id, shown, "the shown tab stayed");
+}
+
+/// A dry run's batch (`discard`) leaves the library places as they were, in the shown tab and in a
+/// background one, and so do the libraries the next command reads.
+#[test]
+fn a_dry_run_leaves_the_places_as_they_were() {
+    let (shop, other) = (Shop::new("dry-places"), Shop::new("dry-places-too"));
+    let mut h = Harness::new();
+    run(&mut h, "library.places.add", json!({"path": shop.path(), "kind": "library"}));
+    let before = h.app.preferences.library_places.clone();
+    let dry = json!({"discard": true, "commands": [
+        {"command": "library.places.add", "params": {"path": other.path(), "kind": "library"}},
+        {"command": "library.places.remove", "params": {"path": shop.path()}},
+        {"command": "library.places.list", "params": {}},
+    ]});
+    let out = h.call("engine.batch", dry.clone());
+    assert_eq!(out["result"]["completed"], json!(3), "{out}");
+    assert_eq!(out["result"]["results"][2]["places"][1]["path"], json!(other.path()), "its own steps see them: {out}");
+    assert_eq!(h.app.preferences.library_places, before, "in the shown tab");
+    assert_eq!(h.app.session.libraries.rows(), before.as_slice());
+
+    let mut behind = dry;
+    behind["document"] = json!(send_behind(&mut h));
+    let out = h.call_queued("engine.batch", behind).0;
+    assert_eq!(out["result"]["completed"], json!(3), "{out}");
+    assert_eq!(h.app.preferences.library_places, before, "in a background tab");
+    assert_eq!(h.app.session.libraries.rows(), before.as_slice());
 }
 
 /// A dry run's batch (`discard`) leaves the user's picks as they were, in the shown tab and in a
