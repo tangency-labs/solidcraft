@@ -2700,7 +2700,7 @@ mod native {
             manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
             std::fs::write(&path, manifest.to_string()).unwrap();
             let mut session = Session::default();
-            fixture.install(&mut session, json!({}));
+            let installed = std::path::PathBuf::from(fixture.install(&mut session, json!({}))).join("plugin.json");
             session.plugin_state.listener_entry_failures.insert("sample".into(), BTreeMap::from([("on_show:jobs".into(), "old failure".into())]));
             session.plugin_state.listener_failures.insert("sample".into(), "on_show:jobs: old failure".into());
             design_notifications(&mut session, None, false, &[]);
@@ -2711,7 +2711,7 @@ mod native {
             } else {
                 manifest["runtime"]["ui"]["panels"][0].as_object_mut().unwrap().remove("on_show");
             }
-            std::fs::write(&path, manifest.to_string()).unwrap();
+            std::fs::write(&installed, manifest.to_string()).unwrap();
             design_notifications(&mut session, None, false, &[]);
             assert!(!session.plugin_state.listener_entry_failures.contains_key("sample"));
             assert!(!session.plugin_state.listener_failures.contains_key("sample"));
