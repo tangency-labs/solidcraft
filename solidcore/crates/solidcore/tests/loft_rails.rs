@@ -2051,3 +2051,67 @@ fn a_rail_with_no_nurbs_form_is_refused_as_a_rail_not_a_section_curve() {
         Ok(_) => panic!("a rail with no NURBS form built"),
     }
 }
+
+/// Two equal trapezoids 200 mm apart, the upper one moved aside. The first rail's guided point
+/// passes the second one's on the way up (wire parameters 2.22 to 3.25 and 2.58 to 2.91) while
+/// the rails are apart, so the stretch has no size there. It may be refused; a body has to stay
+/// inside the box round everything, 104.9 x 72.5 x 200 = 1,521,050 mm³. The turned map made one
+/// of 3,969,017 mm³.
+#[test]
+fn stretch_guides_that_pass_apart_do_not_take_the_turned_map() {
+    for mirror in [1.0, -1.0] {
+        let mut k = Kernel::default();
+        let outline = |corners: [[f64; 2]; 4], z: f64| -> Vec<Curve> {
+            let at = |[x, y]: [f64; 2]| Point3::new(mirror * x, y, z);
+            let [a, b, c, d] = corners;
+            vec![
+                line(at(a), at(b)),
+                line(at(b), at(c)),
+                line(at(c), at(d)),
+                line(at(d), at(a)),
+            ]
+        };
+        let lower = outline(
+            [[-50.0, -35.0], [50.0, -35.0], [30.0, 35.0], [-25.0, 35.0]],
+            0.0,
+        );
+        let upper = outline(
+            [[-45.1, -32.5], [54.9, -32.5], [34.9, 37.5], [-20.1, 37.5]],
+            200.0,
+        );
+        let sections = [
+            RailSection {
+                origin: Point3::ZERO,
+                normal: Vec3::Z,
+                curves: lower.iter().collect(),
+            },
+            RailSection {
+                origin: Point3::new(0.0, 0.0, 200.0),
+                normal: Vec3::Z,
+                curves: upper.iter().collect(),
+            },
+        ];
+        let first = line(
+            Point3::new(mirror * 17.9, 35.0, 0.0),
+            Point3::new(-mirror * 26.35, 20.0, 200.0),
+        );
+        let second = line(
+            Point3::new(-mirror * 1.9, 35.0, 0.0),
+            Point3::new(-mirror * 15.15, 37.5, 200.0),
+        );
+        let opts = RailLoftOptions {
+            closed: true,
+            cap: true,
+            fit: RailFit::Stretch,
+            ..RailLoftOptions::new(1e-4)
+        };
+        if let Ok(mut made) = loft_rails(&mut k, &sections, &[&first, &second], &opts) {
+            let got = brep_volume_default(&k, &mut made.skin.brep, 1e-9)
+                .unwrap_or_else(|e| panic!("mirror {mirror}: volume: {e:?}"));
+            assert!(
+                got > 0.0 && got < 1_521_050.0,
+                "mirror {mirror}: volume {got}"
+            );
+        }
+    }
+}

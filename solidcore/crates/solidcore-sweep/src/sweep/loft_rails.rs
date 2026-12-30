@@ -1669,27 +1669,17 @@ impl<'a> Loft<'a> {
         }
         loft.normals = normals;
         loft.anchors = loft.anchor_rails(k, &planar_hits)?;
-        if opts.fit == RailFit::Scale {
-            if let [a, b] = loft.anchors.as_slice() {
-                for (i, (a, b)) in a.windows(2).zip(b.windows(2)).enumerate() {
-                    k.check_cancelled(OP)?;
-                    let ([a0, a1], [b0, b1]) = (a, b) else {
-                        continue;
-                    };
-                    for f in scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, opts.closed)? {
-                        if !loft.rails_cross(k, i, f)? {
-                            return Err(invalid(
-                                "the two guide rails pass each other round the sections: the loft's scale fit would turn over",
-                            ));
-                        }
-                    }
-                }
-            }
+        if opts.fit == RailFit::Scale && loft.guides_pass_apart(k)? {
+            return Err(invalid(
+                "the two guide rails pass each other round the sections: the loft's scale fit would turn over",
+            ));
         }
         // Decide once over the height, not independently at the stations. Otherwise a
         // component of the guided chord can vanish between stations and the kept map
         // approaches a pole before switching to the turn (and back again).
-        if loft.kept_chord_loses_direction(k)? {
+        // Where the guided points pass each other with the rails apart, the turned map has no
+        // size either: the kept map stays, and with it what it builds or refuses.
+        if loft.kept_chord_loses_direction(k)? && !loft.guides_pass_apart(k)? {
             loft.planes.clear();
             let ends: Vec<[f64; 2]> = loft
                 .anchors
@@ -1720,6 +1710,27 @@ impl<'a> Loft<'a> {
             self.opts.closed,
             &self.planes,
         )
+    }
+
+    /// Whether the points two rails guide pass each other somewhere on the way, at a height
+    /// where the rails themselves are apart ([`scale_rails_pass`]).
+    fn guides_pass_apart(&self, k: &Kernel) -> Result<bool> {
+        let [a, b] = self.anchors.as_slice() else {
+            return Ok(false);
+        };
+        let curves = self.sections.first().map_or(0, Vec::len);
+        for (i, (a, b)) in a.windows(2).zip(b.windows(2)).enumerate() {
+            k.check_cancelled(OP)?;
+            let ([a0, a1], [b0, b1]) = (a, b) else {
+                continue;
+            };
+            for f in scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], curves, self.opts.closed)? {
+                if !self.rails_cross(k, i, f)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether two rails are at one point, within the loft's tolerance, `f` of the way across

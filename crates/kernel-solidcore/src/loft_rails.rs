@@ -589,9 +589,10 @@ fn railed_ending(
         };
         // Where two rails guide the same point of the section, the section has no scale unless the
         // rails are at one point there too: past that height it would turn over.
-        if matches!(fit, RailFit::Scale | RailFit::LeaningWarp)
-            && let [(a0, a1), (b0, b1)] = ends.as_slice()
-        {
+        let pass_apart = || -> Result<bool> {
+            let [(a0, a1), (b0, b1)] = ends.as_slice() else {
+                return Ok(false);
+            };
             let passes = solidcore_ops::sweep::railed::scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, closed).map_err(|e| match e {
                 solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } => KernelError::Stopped(format!("loft rails: {e}")),
                 solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("loft rails: {m}")),
@@ -599,17 +600,20 @@ fn railed_ending(
             })?;
             for f in passes {
                 let Guided { pairs, .. } = guided(f, &mut start.clone())?;
-                if matches!(pairs.as_slice(), [(_, p), (_, q)] if p.dist(*q) <= tol) {
-                    continue;
+                if !matches!(pairs.as_slice(), [(_, p), (_, q)] if p.dist(*q) <= tol) {
+                    return Ok(true);
                 }
-                // Their numbers as given, the lower first: `reversed` runs through them last given first.
-                let one = if reversed { count - i - 1 } else { i + 1 };
-                let other = one + 1;
-                return Err(KernelError::Invalid(format!(
-                    "the two guide rails pass each other round the sections between sections {one} and {other}: each has to end on its own side \
-                     of the other, or cross it at one point"
-                )));
             }
+            Ok(false)
+        };
+        if matches!(fit, RailFit::Scale | RailFit::LeaningWarp) && pass_apart()? {
+            // Their numbers as given, the lower first: `reversed` runs through them last given first.
+            let one = if reversed { count - i - 1 } else { i + 1 };
+            let other = one + 1;
+            return Err(KernelError::Invalid(format!(
+                "the two guide rails pass each other round the sections between sections {one} and {other}: each has to end on its own side \
+                 of the other, or cross it at one point"
+            )));
         }
         // The kept map must use one construction throughout the height. Its kernel
         // decision covers whole polynomial pieces, including gaps between stations.
@@ -627,7 +631,9 @@ fn railed_ending(
                     e => fail(&e.to_string()),
                 },
             )?;
-            if turns {
+            // Where they pass each other apart, the turned map has no size either: the kept map
+            // stays, and with it what it builds or refuses.
+            if turns && !pass_apart()? {
                 planes.clear();
                 contacts = solidcore_ops::sweep::railed::guide_contact_stations(&[[a0.g, a1.g], [b0.g, b1.g]], n, closed)
                     .map_err(|e| fail(&e.to_string()))?;

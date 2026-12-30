@@ -73,6 +73,33 @@ fn two_level_guides_beside_a_kept_side_do_not_enlarge_the_loft() {
     }
 }
 
+/// Two equal trapezoids 200 mm apart, the upper one moved aside. The first rail's guided point
+/// goes round the corner from the top edge onto the slanted side (wire parameter 2.22 to 3.25),
+/// past the second one's (2.58 to 2.91), while the rails are apart: at that height the stretch has
+/// no size. The turned way built 3,969,017 mm³ there, in a box round everything of
+/// 104.9 x 72.5 x 200 = 1,521,050 mm³.
+#[test]
+fn stretch_rails_whose_guided_points_pass_apart_stay_refused() {
+    for mirror in [1.0, -1.0] {
+        let p = |x: f64, y: f64| Vec2::new(mirror * x, y);
+        let sections = [
+            (at(0.0), Loop2::polygon(&[p(-50.0, -35.0), p(50.0, -35.0), p(30.0, 35.0), p(-25.0, 35.0)])),
+            (at(200.0), Loop2::polygon(&[p(-45.1, -32.5), p(54.9, -32.5), p(34.9, 37.5), p(-20.1, 37.5)])),
+        ];
+        let rails = [
+            vec![Vec3::new(mirror * 17.9, 35.0, 0.0), Vec3::new(-mirror * 26.35, 20.0, 200.0)],
+            vec![Vec3::new(-mirror * 1.9, 35.0, 0.0), Vec3::new(-mirror * 15.15, 37.5, 200.0)],
+        ];
+        for fit in [RailFit::Scale, RailFit::Stretch] {
+            // checked as a feature's result is at its end
+            let (made, _) = crate::validating(crate::Validation::EachStep, || loft_with_rails(&sections, &rails, fit));
+            if let Ok(body) = made {
+                panic!("mirror {mirror}, {fit:?}: a sound body of {} mm³", volume(&body));
+            }
+        }
+    }
+}
+
 /// Squares of 100 and 80 mm, 300 mm apart. The moving guide's wire parameter is 0.92 + 1.28 f,
 /// so it reaches a corner at f = 1/16, where an even station stands too, but for rounding.
 /// Two rows so close refused the loft.
