@@ -1288,6 +1288,11 @@ A `ui.drag` from `measure:label` or one of the axis labels moves that label (scr
 while the measured items stay the same; a double-click puts it back). It picks nothing and starts
 no box selection.
 
+With one whole circle picked (a round edge or a sketch circle), the dialog's ⌀ and R rows can be
+chosen (`dialog:list:diameter`, `dialog:list:radius`). The chosen one is drawn on the circle: the
+diameter across it, the radius from the centre to the rim, with its value at `measure:label`.
+Choosing the row again hides it, and none is chosen at first.
+
 The Measure panel's **Spacing of several holes** option (handle `measure:spacing`, off by default)
 lets picks add up past two: three or more round edges or holes then measure as a row or a bolt
 circle (`inspect.measure`'s `spacing`). The view draws each gap between neighbouring centres with
@@ -1496,6 +1501,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `angle_decimals`
 - `ask_import_options` (default true: ask for available file import options, including SVG placement when opening from the desktop File menu or its shortcut. False opens those files with their default import settings. Preferences → General → Dialogs, handle `prefs:ask_import_options`.)
 - `auto_operation` (default true: feature windows choose Join, New Body or Cut from what their material touches until one is picked; false: each keeps the operation it opens with, Extrude its own Join or Cut)
+- `axis_orbit_keys` (default false: X, Y or Z pressed during a mouse orbit drag turns the model about that world axis alone while the key is held, the last one pressed when several are; let go, the drag is an ordinary orbit again; no shortcut sees a key pressed during the drag, and at any other time the keys keep their shortcuts; #5398)
 - `background_image` (string, default empty: a picture's file, shown behind the model and covering the window from its centre; a photo stored turned by its EXIF orientation is shown upright, #19138).
 - `background_shader` (string, default empty: none; `plugin-id/shader-id` draws that installed plugin's background effect behind the model, `shaders@0.1`).
 - `browser_arrow_keys` (default true: while the Browser has the keyboard, which a click on one of its rows gives it and a click elsewhere takes back, the arrow keys stop on every row: Up/Down step to the next row, Left closes an open row or goes out to the row holding it, Right opens a closed row or goes in to its first row, Enter opens the row and F2 renames it, and the arrows, with or without Shift, Ctrl or Alt, do not move the view; nor does that Enter run a command bound to it. An item is selected when a key reaches it, as a plain click selects it; the rows whose click picks something of their own (components and the design row, joints, motion links, canvases, named views, notes, History folders, sketch groups, projections and patterns, the Render workspace's settings) are items, which a key picks alone but never unpicks (a key on a Render shot selects it without switching to it). A folder, or another row that is no item, takes the keyboard with an outline and selects nothing (a click on it gives it the keyboard too); false: the arrows always turn the view, as before #17931; the Browser also lets them go while its name editor is open)
@@ -1527,6 +1533,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `dimension_step_deg` (default 1, 0.001…180: what the dimension window's arrows, Up/Down and the wheel over its field add to an angle, in degrees)
 - `dimension_step_mm` (default 1, 0.001…1000: what the window's arrows, Up/Down and the wheel over its field add to a length, in millimetres, written in the unit the value is written in)
 - `dimension_text_scale` (default 1, 0.5…2.5: how far a sketch dimension's text is scaled; it applies in the open sketch and to Show Dimensions, #14121)
+- `dimension_values_centred` (default false; a mode of the Dimension tool, set in the Sketch Palette under More, not on a Preferences page. True: each new dimension's value goes halfway between the ends of its dimension line, halfway round an angle or arc, at the pointer's distance; a radius or diameter stays at the pointer; values already placed or dragged afterwards stay; #26661)
 - `drag_arrow_scale` (1…2, default 1: how large the arrows that drag a value in the view are drawn and how near a press takes them, a multiple of their usual size; Preferences › Tools › Drag arrow size, #38924)
 - `escape_twice_finishes_sketch` (default false: Esc only cancels the tool, dialog or selection and the sketch stays open until Finish Sketch; true: in a sketch, two quick presses of Esc (0.4 s apart or less) with no tool or dialog left to cancel finish it, #12069. Preferences saved before the default changed read it as false once)
 - `export_name` (string, default empty: each export offers the design's name, or a mesh its body's; otherwise the name File › Export and Save As Mesh offer, with `{design}`, `{body}` (the exported body's name), `{source}` (the name of the file it was imported from) and the design properties (`{project}`, `{part_number}`, `{revision}`, `{author}`, `{organization}`, `{description}`, `{license}`) replaced; [export file names](book/src/guide/files.md#export-file-names))
