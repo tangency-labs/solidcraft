@@ -120,6 +120,17 @@ pub fn projected_pressure(force: f64, diameter: f64, length: f64) -> Option<f64>
     }
 }
 
+/// How much of the whole cylinder of `diameter` and `length` a face of this `area` covers: 1 for
+/// one that runs all the way round between two square ends.
+#[must_use]
+pub fn share_of_cylinder(area: f64, diameter: f64, length: f64) -> Option<f64> {
+    if diameter > 0.0 && length > 0.0 {
+        finite(area / (PI * diameter * length))
+    } else {
+        None
+    }
+}
+
 /// How fast a journal of `diameter` slides in its bushing at `rpm` turns a minute, either way
 /// round, `π·d·n`, in m/s.
 #[must_use]
@@ -351,6 +362,7 @@ mod tests {
         assert_eq!(projected_pressure(-1000.0, 20.0, 25.0), Some(2.0));
         close(sliding_speed(20.0, -3000.0), PI);
         close(running_hours(18e6, 3000.0), 100.0);
+        close(share_of_cylinder(250.0 * PI, 20.0, 25.0), 0.5);
         assert_eq!(sliding_speed(20.0, 0.0), Some(0.0));
         assert_eq!(
             (

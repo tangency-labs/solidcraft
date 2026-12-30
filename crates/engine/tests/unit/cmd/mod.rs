@@ -202,6 +202,11 @@ pub(crate) mod render {
     mod light_union_tests;
 }
 #[path = "."]
+pub(crate) mod shaft_and_bushing {
+    #[path = "shaft_and_bushing_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod sheet {
     #[path = "sheet_batch_cuts_tests.rs"]
     mod batch_cuts_tests;

@@ -57,6 +57,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     // of a `model.*` command has its evaluation computed ahead on a copy).
     ("inspect.control_net_check", "one face's control net"),
     ("inspect.face_kernel_info", "one face"),
+    ("inspect.shaft_and_bushing", "arithmetic over the given values, and at most four cylinder faces read"),
     ("inspect.tolerance_stack", "arithmetic over the given contributors"),
     ("model.body_features", "walks the evaluated timeline's bodies, no geometry computed"),
     ("model.control_net", "one face's control net"),

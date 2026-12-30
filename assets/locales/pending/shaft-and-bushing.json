@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect.shaft_and_bushing": "Check Shaft and Bushing"
+  },
+  "ar": {
+    "cmd.inspect.shaft_and_bushing": "فحص العمود والجلبة"
+  },
+  "de": {
+    "cmd.inspect.shaft_and_bushing": "Welle und Buchse prüfen"
+  },
+  "he": {
+    "cmd.inspect.shaft_and_bushing": "בדיקת גל ותותב"
+  },
+  "ja": {
+    "cmd.inspect.shaft_and_bushing": "軸とブッシュのチェック"
+  },
+  "ko": {
+    "cmd.inspect.shaft_and_bushing": "축과 부싱 검사"
+  },
+  "vi": {
+    "cmd.inspect.shaft_and_bushing": "Kiểm tra trục và bạc lót"
+  },
+  "zh": {
+    "cmd.inspect.shaft_and_bushing": "检查轴和衬套"
+  }
+}

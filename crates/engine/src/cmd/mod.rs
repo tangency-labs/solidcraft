@@ -426,6 +426,7 @@ mod script;
 mod section;
 mod selection;
 pub mod settings;
+mod shaft_and_bushing;
 mod shaft_spline;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
@@ -1121,6 +1122,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(gears::COMMANDS.iter());
     v.extend(parts::COMMANDS.iter());
     v.extend(pulleys::COMMANDS.iter());
+    v.extend(shaft_and_bushing::COMMANDS.iter());
     v.extend(shaft_spline::COMMANDS.iter());
     v.extend(bom::COMMANDS.iter());
     v.extend(assembly_stability::COMMANDS.iter());
