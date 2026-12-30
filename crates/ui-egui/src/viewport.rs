@@ -13612,8 +13612,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 if sel.iter().any(|x| matches!(x, Sel::Profile { sketch: s2, index: i2 } if s2 == sketch && *i2 == index)) {
                     continue;
                 }
-                let picked_row =
-                    profiles_can_be_covered && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && *i == index);
+                // A row that lights a picked profile shows it through whatever covers it: a body, or
+                // the result the window previews on it (#18019).
+                let picked_row = (profiles_can_be_covered || app.preview.active && app.ui.visual_style != 2)
+                    && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && *i == index);
                 let through = (app.viewport.hover_profile_behind && app.dialog.is_some() || picked_row)
                     && app.ui.visual_style != 2
                     && profile_fill_shown(app, *sketch)

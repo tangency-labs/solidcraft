@@ -682,6 +682,37 @@ fn a_picked_extrude_profile_stays_marked_through_a_body() {
     assert!(build_highlight(&h.app).merged().xray.is_empty(), "clearing Profiles removes the highlight");
 }
 
+/// The row under the pointer in Profiles tells which profile it stands for (#18019): with no body
+/// near, the previewed result covers the profile as a body would, so it is lit through that.
+#[test]
+fn a_profiles_row_lights_its_profile_through_the_preview() {
+    use crate::viewport::build_highlight;
+    use solidcraft_engine::Sel;
+
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    for x in [-20, 20] {
+        h.app.run("sketch.circle.center", json!({"center": [x, 0], "radius": 8})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let both = [0, 1].map(|index| Sel::Profile { sketch, index });
+    h.app.session.selection = both.to_vec();
+    h.step(&json!({"start":"solid.extrude"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, both);
+    assert!(h.app.preview.active, "the extrude is previewed over its profiles");
+    assert!(build_highlight(&h.app).merged().xray.is_empty(), "no row is under the pointer");
+
+    h.step(&json!({"click":{"handle":"dialog:list_toggle:Profiles"}})).unwrap();
+    let mut lit = Vec::new();
+    for row in 0..2 {
+        h.step(&json!({"move":{"handle":format!("dialog:list:Profiles:{row}:remove")}})).unwrap();
+        lit.push(build_highlight(&h.app).merged().xray);
+        assert!(!lit[row].is_empty(), "row {row} lights its profile through the preview");
+    }
+    assert_ne!(lit[0], lit[1], "each row lights its own profile");
+}
+
 #[test]
 fn a_picked_revolve_profile_stays_marked_through_a_body() {
     use solidcraft_engine::Sel;
