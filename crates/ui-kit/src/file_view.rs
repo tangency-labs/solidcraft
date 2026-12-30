@@ -34,6 +34,8 @@ pub enum Icon<'a> {
     Kit(&'a str),
     Texture(TextureId),
     Paint(&'a dyn Fn(&egui::Painter, Rect, f32)),
+    /// Another picture with the "+" badge of an action that makes a new file of that kind.
+    New(&'a Icon<'a>),
 }
 
 impl<'a> From<&'a str> for Icon<'a> {
@@ -74,7 +76,19 @@ impl Icon<'_> {
                 );
             }
             Icon::Paint(paint) => paint(painter, rect, opacity),
+            Icon::New(_) => self.paint_over(painter, rect, opacity, Tokens::get().file_surface),
         }
+    }
+
+    /// As [`Self::paint`], on a surface filled with `fill`: a [`Icon::New`] badge keeps a gap of
+    /// that colour around it and shows it through its plus.
+    fn paint_over(&self, painter: &egui::Painter, rect: Rect, opacity: f32, fill: egui::Color32) {
+        let Icon::New(icon) = self else { return self.paint(painter, rect, opacity) };
+        icon.paint_over(painter, rect, opacity, fill);
+        // The `new_badge` master's circle on its 64 grid, and the gap the `new` icon has around it.
+        let unit = rect.width() / 64.0;
+        painter.circle_filled(rect.min + vec2(49.0, 49.5) * unit, 12.1 * unit, fill);
+        Icon::Kit("new_badge").paint(painter, rect, opacity);
     }
 }
 
@@ -301,11 +315,11 @@ impl FileView {
     pub fn action_tile<'a>(ui: &mut Ui, id: &str, width: f32, icon: impl Into<Icon<'a>>, label: &str, subtitle: &str, primary: bool) -> Response {
         let t = Tokens::get();
         let (rect, response) = allocate(ui, id, width, t.file_tile_height, label);
-        card(ui, rect, &response, primary);
+        let fill = card(ui, rect, &response, primary);
         let inner = rect.shrink(t.space_16);
         let icon_size = t.file_tile_icon.min(inner.height()).min(inner.width());
         let icon_rect = Rect::from_center_size(pos2(inner.left() + icon_size / 2.0, inner.center().y), Vec2::splat(icon_size));
-        icon.into().paint(ui.painter(), icon_rect, if ui.is_enabled() { 1.0 } else { 0.45 });
+        icon.into().paint_over(ui.painter(), icon_rect, if ui.is_enabled() { 1.0 } else { 0.45 }, fill);
         let text_rect = Rect::from_min_max(pos2((icon_rect.right() + t.space_14).min(inner.right()), inner.top()), inner.max);
         let ink = if primary { t.file_primary_ink } else { t.form_ink };
         let mut title_job = egui::text::LayoutJob::simple(label.to_owned(), crate::type_face::semibold(t.font_heading), ink, text_rect.width());
@@ -502,7 +516,8 @@ fn allocate(ui: &mut Ui, id: &str, width: f32, height: f32, label: &str) -> (Rec
     (rect, response)
 }
 
-fn card(ui: &Ui, rect: Rect, response: &Response, primary: bool) {
+/// A card's background and border; returns the background's colour.
+fn card(ui: &Ui, rect: Rect, response: &Response, primary: bool) -> egui::Color32 {
     let t = Tokens::get();
     let fill = if primary {
         t.file_primary
@@ -519,6 +534,7 @@ fn card(ui: &Ui, rect: Rect, response: &Response, primary: bool) {
         if primary || response.has_focus() { Stroke::new(if primary { 1.5 } else { 1.0 }, border) } else { t.tertiary_border(border) },
         egui::StrokeKind::Inside,
     );
+    fill
 }
 
 fn recovery_panel(

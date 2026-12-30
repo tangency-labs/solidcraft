@@ -131,6 +131,7 @@ drawing_dimension_chain	false
 drawing_dimension_suggest	false
 drawing_dimension_tidy	false
 drawing_edit_table	false
+drawing_file	false
 drawing_gdt	false
 drawing_hatch	false
 drawing_hole_callout	false
@@ -247,6 +248,7 @@ motion_link	false
 move	false
 nav_settings	false
 new	false
+new_badge	false
 normal	false
 offset	false
 offset_face	false

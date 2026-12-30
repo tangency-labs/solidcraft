@@ -86,7 +86,7 @@ commands:
   assets          check that every non-code asset file is attributed in ATTRIBUTION.md
   app-icons       regenerate shared app-icon exports for Linux, FreeBSD and Windows
   document-icons  regenerate the Part, Assembly, Drawing and Drawing Template file icons' exports
-                  (Linux, FreeBSD, Windows, macOS) from assets/icons/documents/source
+                  (Linux, FreeBSD, Windows, macOS) from the start page cards' icons
   icons           validate UI icon standards, discovery and review-tool behavior (Python 3.11+)
   plugin-examples [--run]
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide

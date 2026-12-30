@@ -35,6 +35,7 @@ pub(crate) fn python() -> Result<&'static [&'static str], String> {
 }
 
 pub fn run(root: &Path) -> Result<(), String> {
+    crate::document_icons::check(root)?;
     let python = python().map_err(|e| format!("UI icon standards: {e}"))?;
     let checks = [
         vec!["-B", "crates/look/icons/design/tools/lint_icons.py"],
