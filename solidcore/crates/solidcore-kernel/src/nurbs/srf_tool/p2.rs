@@ -343,7 +343,7 @@ fn remove_conditional_rows(
 
         // Try to remove one knot along each row. The new points are kept aside until every row
         // has passed: a row that fails leaves the net as its knots describe it.
-        let mut passed: Vec<Vec<CPoint>> = Vec::with_capacity(lines.len());
+        let mut passed: Vec<Vec<CPoint>> = Vec::new();
         for line in lines.iter() {
             let mut i = first;
             let mut j = last;
