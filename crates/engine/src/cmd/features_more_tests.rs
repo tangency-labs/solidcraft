@@ -15387,3 +15387,36 @@ fn repainting_the_other_side_of_a_seam_replaces_the_whole_quarters_colour() {
     let quarter = std::f64::consts::PI * 3.0 * 11.5;
     assert!((painted - quarter).abs() < 1e-3, "expected full painted quarter {quarter:.6} mm^2, got {painted:.6} mm^2");
 }
+
+/// #44852: a hole centred over an opening of its part is on no face, and stays in the part and goes
+/// in as the part's own face says, though a part 200 mm away has a face at the same numbers in its
+/// own frame: its top, or a side, which would turn the hole too. The same with the position given
+/// as expressions, and with the drilled part moved.
+#[test]
+fn a_hole_over_an_opening_stays_in_its_part_beside_a_moved_one() {
+    let side = json!({"corner": [20, 0, 10], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Other"});
+    let top = json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Other"});
+    for other in [top, side] {
+        for (position, moved) in [(json!([20, 15, 20]), 0), (json!(["20 mm", "15 mm", "20 mm"]), 0), (json!([20, 115, 20]), 100)] {
+            let mut s = Session::default();
+            let far = run(&mut s, "component.create", json!({"name": "Far", "grounded": false}));
+            run(&mut s, "solid.box", other.clone());
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": far["occurrence"], "translate": [200, 0, 0]}));
+            let part = run(&mut s, "component.create", json!({"name": "Drilled", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Plate"}));
+            run(&mut s, "solid.hole", json!({"diameter": 3, "depth": 15, "position": [20, 15, 20]}));
+            if moved != 0 {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, moved, 0]}));
+                run(&mut s, "component.activate", json!({"component": part["component"]}));
+            }
+            run(&mut s, "solid.hole", json!({"diameter": 6, "depth": 8, "position": position}));
+            let at = format!("{other} {position}");
+            assert!((body_volume(&s, "Other") - 24000.0).abs() < 1e-6, "the far part is whole: {at}");
+            // Ø6 x 8 straight down, and the 7 mm of the Ø3 x 15 under it.
+            let want = 24000.0 - std::f64::consts::PI * (9.0 * 8.0 + 2.25 * 7.0);
+            assert!((body_volume(&s, "Plate") - want).abs() < 1e-3, "{} instead of {want}: {at}", body_volume(&s, "Plate"));
+        }
+    }
+}
