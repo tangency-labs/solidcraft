@@ -221,7 +221,11 @@ fn localized_label_of(id: &str) -> Option<String> {
 pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
     match id {
         "repeat" => Some(match &app.last_command {
-            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").on(app.repeat_refusal().is_none()),
+            Some((id, label)) => {
+                let command_label = app.tr_command(id, label);
+                let text = tr!(app, "ui.repeat_command", command = command_label);
+                act("ui.repeat", &text, "redo").on(app.repeat_refusal().is_none())
+            }
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
         "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(!crate::delete::nothing_to_delete(app))),
@@ -1095,6 +1099,25 @@ mod tests {
     }
 
     #[test]
+    fn repeat_ring_item_translates_the_command_and_template() {
+        crate::i18n::install();
+        let mut app = app();
+        app.last_command = Some(("solid.fillet".into(), "Fillet".into()));
+        {
+            let _german = solidcraft_ui_text::scope("de");
+            app.preferences.language = "de".into();
+            let repeat = item(&app, "repeat").expect("repeat tool");
+            assert_eq!(repeat.label, "Wiederholen: Verrunden");
+        }
+        {
+            let _english = solidcraft_ui_text::scope("en");
+            app.preferences.language = "en".into();
+            let repeat = item(&app, "repeat").expect("repeat tool");
+            assert_eq!(repeat.label, "Repeat Fillet");
+        }
+    }
+
+    #[test]
     fn a_studio_uses_its_defaults_until_the_person_changes_them() {
         solidcraft_engine_app::install();
         let mut config = Config::default();
@@ -1713,6 +1736,7 @@ mod tests {
         h.call("ui.prefs", serde_json::json!({"open":"Navigation"}));
         h.frames(2);
 
+        // Toggle enabled inside Preferences (uncommitted draft), then edit rings in the separate editor.
         h.app.preferences.navigation.mouse_gestures.enabled = true;
         h.app.gesture.editor.open = true;
         h.app.gesture.editor.studio = Studio::Part;
@@ -1737,6 +1761,7 @@ mod tests {
         h.frames(2);
         assert_eq!(h.app.preferences.navigation.mouse_gestures.tools(Studio::Part), ["solid.box", "solid.extrude"]);
 
+        // Cancelling Preferences reverts the uncommitted enabled checkbox but retains the ring edits.
         h.call("ui.prefs", serde_json::json!({"button":"cancel"}));
         h.frames(2);
         assert!(!h.app.preferences.navigation.mouse_gestures.enabled, "Preferences toggle reverts on Cancel");
