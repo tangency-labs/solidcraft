@@ -152,6 +152,7 @@ fn schemas_and_the_key_check_agree() {
             "tab",
             "thickness",
             "units",
+            "unlocked",
             "up",
             "verify",
         ],

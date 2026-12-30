@@ -1186,6 +1186,59 @@ fn open_timed(path: &str) -> (Win, (f64, &'static str)) {
     (w, slowest)
 }
 
+/// An assembly a person opens has its parts locked together, as before; with Preferences > Design
+/// > "Open assemblies with their parts unlocked" on they are free and the design starts in Assemble
+/// mode, so a drag moves one at once. An insert stays locked, and a program that opens the file gets what it asked for (#25335).
+#[test]
+fn a_person_opens_an_assembly_with_its_parts_unlocked_when_the_preference_says_so() {
+    let dir = scratch("open-unlocked");
+    let path = {
+        let mut s = solidcraft_engine_app::session();
+        for (name, corner) in [("Base", [0, 0, 0]), ("Cover", [0, 0, 20])] {
+            s.execute("component.create", &json!({"name": name})).unwrap();
+            s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 8, "corner": corner, "operation": "new"})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+        }
+        let path = dir.join("two-parts.step").to_string_lossy().to_string();
+        s.execute("file.export", &json!({"path": path})).unwrap();
+        path
+    };
+    assert!(!crate::prefs::Prefs::default().unlock_opened_assemblies, "off by default");
+    for (on, insert, program, locked) in
+        [(false, false, false, true), (true, false, false, false), (true, true, false, true), (true, false, true, true)]
+    {
+        let mut w = Win::new();
+        w.app.preferences.ask_import_options = false;
+        w.app.preferences.unlock_opened_assemblies = on;
+        w.app.home.open = false;
+        if program {
+            w.app.run("doc.open", json!({"path": path})).unwrap();
+        } else {
+            crate::file_load::begin(&mut w.app, &path, insert);
+        }
+        frames_until(&mut w, "the assembly is in", |app| app.file_load.idle() && bodies(app) == 2);
+        let s = &w.app.session;
+        assert_eq!(s.doc.assembly.rigid_groups.len(), usize::from(locked), "preference {on}, insert {insert}, program {program}");
+        let cover = s.doc.occurrences.iter().find(|o| o.name.starts_with("Cover")).unwrap().id;
+        assert_eq!(s.held_by_rigid_group(cover).is_some(), locked);
+        assert_eq!(s.assembling(), !locked, "a drag moves a part in Assemble mode only");
+        assert_eq!(w.app.ui.tab == crate::workspace::ASSEMBLE_MODE_TAB, !locked);
+    }
+    // A file of a single part starts as it does without the preference.
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 8})).unwrap();
+    s.execute("file.export", &json!({"path": single})).unwrap();
+    let mut w = Win::new();
+    w.app.preferences.ask_import_options = false;
+    w.app.preferences.unlock_opened_assemblies = true;
+    w.app.home.open = false;
+    crate::file_load::begin(&mut w.app, &single, false);
+    frames_until(&mut w, "the part is in", |app| app.file_load.idle() && bodies(app) == 1);
+    assert!(!w.app.session.assembling(), "one part has nothing to pull aside");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The window stays responsive through every phase of opening a design: a STEP assembly imported,
 /// the design saved with its model and opened again, and saved without it and opened again. No
 /// frame on the window thread takes longer than the budget (the test names the phase that did).

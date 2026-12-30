@@ -1376,6 +1376,11 @@ fn add_to_rigid_group(s: &mut Session, component: u64, members: Vec<u64>) -> Res
     Ok(held)
 }
 
+/// Let the parts of the import `component` go, as `component.unlock` does: its rigid group goes.
+pub(super) fn release_contents(s: &mut Session, component: u64) {
+    s.doc_mut().assembly.rigid_groups.retain(|group| group.component != component);
+}
+
 /// Let the rigid group of `component` hold what the rigid group `from` holds, which goes. Returns
 /// what [`add_to_rigid_group`] does.
 pub(super) fn join_rigid_group(s: &mut Session, from: u64, component: u64) -> Result<(u64, usize)> {
