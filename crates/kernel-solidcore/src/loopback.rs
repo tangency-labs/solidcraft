@@ -528,6 +528,16 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::thicken(Self::own(body)?, thickness, symmetric))
     }
 
+    fn thicken_tapered(
+        &self,
+        body: &dyn HeldBody,
+        from: (solidcore_record::Vec3, f64),
+        to: (solidcore_record::Vec3, f64),
+        symmetric: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::thicken_tapered(Self::own(body)?, from.0, from.1, to.0, to.1, symmetric))
+    }
+
     fn offset_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::offset_faces(Self::own(body)?, at, distance))
     }
