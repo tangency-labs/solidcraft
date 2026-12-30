@@ -14,12 +14,13 @@ use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
-use crate::math::{Point3, Vec3};
+use crate::math::{det, Point3, Vec3};
 use crate::query::api_queries::{
     edge_closest_point, face_get_boundary_loops, face_internal_point, face_normal_at_edge,
     face_normal_at_point,
 };
 use crate::query::brep::BrepClassifier;
+use crate::surface::procedural_blend::chamfer::ChamferSize;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edge, loopuse, Brep, EdgeId, FaceId};
 
@@ -35,7 +36,41 @@ const RIM_SAMPLES: usize = 8;
 /// normals are `wedge` apart: `r tan(wedge / 2)` (the round's rail is that far from the edge
 /// on each face, for planes).
 fn band_width(r: f64, wedge: f64) -> f64 {
-    r * crate::math::det::tan(wedge / 2.0)
+    r * det::tan(wedge / 2.0)
+}
+
+/// The widest setback along either face of an edge whose outward normals are `wedge` apart,
+/// for a chamfer of `size`.
+fn chamfer_width(size: ChamferSize, wedge: f64) -> f64 {
+    match size {
+        ChamferSize::Distances([a, c]) => a.max(c),
+        ChamferSize::DistanceAngle { distance, angle } => {
+            let other = if angle > 0.0 && angle < wedge {
+                let denom = det::sin(wedge - angle);
+                if denom > 0.0 {
+                    distance * det::sin(angle) / denom
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            distance.max(other)
+        }
+        ChamferSize::Chord(chord) => band_width(radius_of_chord(chord, wedge), wedge),
+    }
+}
+
+/// The widest setback along either face of edge `e` for a chamfer of `size`, read at the edge's
+/// middle: the larger of the two distances, or for a distance-and-angle chamfer the larger of the
+/// given distance and the other face's setback `d sin(angle) / sin(wedge - angle)`.
+pub fn chamfer_band_width(k: &Kernel, b: &mut Brep, e: EdgeId, size: ChamferSize) -> Result<f64> {
+    Ok(match size {
+        ChamferSize::Distances([a, c]) => a.max(c),
+        ChamferSize::DistanceAngle { .. } | ChamferSize::Chord(_) => {
+            chamfer_width(size, wedge_at_middle(k, b, e)?)
+        }
+    })
 }
 
 /// The radius of the circular round of edge `e` of `b` whose chord is `chord` wide, at the edge's
@@ -47,7 +82,7 @@ pub fn chord_radius(k: &Kernel, b: &mut Brep, e: EdgeId, chord: f64) -> Result<f
 
 /// [`chord_radius`] between faces whose outward normals are `wedge` apart.
 fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
-    chord / (2.0 * crate::math::det::sin(wedge / 2.0))
+    chord / (2.0 * det::sin(wedge / 2.0))
 }
 
 /// The islands of `b` whose rim reaches into the band of the round of radius `r` on each
@@ -61,6 +96,21 @@ pub fn islands_in_band(
     b: &mut Brep,
     picked: &[(EdgeId, f64)],
 ) -> Result<Vec<BandIsland>> {
+    let mut widths = Vec::new();
+    for &(e, r) in picked {
+        let wedge = wedge_at_middle(k, b, e)?;
+        widths.push((e, band_width(r, wedge)));
+    }
+    islands_in_widths(k, b, &widths)
+}
+
+/// [`islands_in_band`] with each edge's face band width given directly (before [`BAND_MARGIN`]):
+/// a round's `r tan(wedge / 2)`, or a chamfer's setback width ([`chamfer_band_width`]).
+pub fn islands_in_widths(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[(EdgeId, f64)],
+) -> Result<Vec<BandIsland>> {
     let supports: BTreeSet<FaceId> = picked
         .iter()
         .map(|&(e, _)| edge::faces(b, e, None))
@@ -69,9 +119,8 @@ pub fn islands_in_band(
         .flatten()
         .collect();
     let mut found: Vec<BandIsland> = Vec::new();
-    for &(e, r) in picked {
-        let wedge = wedge_at_middle(k, b, e)?;
-        let width = band_width(r, wedge) * BAND_MARGIN;
+    for &(e, raw_width) in picked {
+        let width = raw_width * BAND_MARGIN;
         if !(width.is_finite() && width > 0.0) {
             continue;
         }
@@ -129,6 +178,24 @@ pub fn islands_rolled_onto(
     picked: &[(EdgeId, f64)],
     found: &[BandIsland],
 ) -> Result<Vec<BandIsland>> {
+    let mut widths = Vec::new();
+    for &(e, r) in picked {
+        let wedge = wedge_at_middle(k, b, e)?;
+        widths.push((e, band_width(r, wedge)));
+    }
+    islands_rolled_onto_widths(k, b, &widths, found)
+}
+
+/// [`islands_rolled_onto`] with each edge's face band width given directly (before [`BAND_MARGIN`]).
+///
+/// # Errors
+/// Those of [`islands_in_widths`].
+pub fn islands_rolled_onto_widths(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[(EdgeId, f64)],
+    found: &[BandIsland],
+) -> Result<Vec<BandIsland>> {
     let known =
         |out: &[BandIsland], f: &FaceId| found.iter().chain(out).any(|i| i.faces.contains(f));
     let mut supports: BTreeSet<FaceId> = BTreeSet::new();
@@ -136,8 +203,8 @@ pub fn islands_rolled_onto(
         supports.extend(edge::faces(b, e, None)?);
     }
     let mut out: Vec<BandIsland> = Vec::new();
-    for &(e, r) in picked {
-        let width = band_width(r, wedge_at_middle(k, b, e)?) * BAND_MARGIN;
+    for &(e, raw_width) in picked {
+        let width = raw_width * BAND_MARGIN;
         if !(width.is_finite() && width > 0.0) {
             continue;
         }
@@ -851,7 +918,9 @@ pub(crate) fn in_material(k: &Kernel, b: &Brep, points: &[Point3]) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{band_width, left_open, probe_step, radius_of_chord};
+    use crate::surface::procedural_blend::chamfer::ChamferSize;
+
+    use super::{band_width, chamfer_width, left_open, probe_step, radius_of_chord};
 
     /// Most points beside the boss covered, and most of those with none over the boss.
     #[test]
@@ -891,5 +960,30 @@ mod tests {
             let w = band_width(radius_of_chord(chord, wedge), wedge);
             assert!((w - d).abs() < 1e-12, "{degrees}: {w}");
         }
+    }
+
+    /// Distance-angle chamfer band width is the larger of the two face setbacks: equal at half
+    /// the normal angle (`angle = wedge / 2`, an isosceles triangle), and `d tan(angle)` at 90°.
+    #[test]
+    fn a_distance_angle_chamfer_band_width_matches_the_larger_setback() {
+        for degrees in [30.0_f64, 60.0, 90.0, 120.0, 150.0] {
+            let wedge = degrees.to_radians();
+            let half = chamfer_width(
+                ChamferSize::DistanceAngle {
+                    distance: 8.0,
+                    angle: 0.5 * wedge,
+                },
+                wedge,
+            );
+            assert!((half - 8.0).abs() < 1e-12, "{degrees}: {half}");
+        }
+        let right = chamfer_width(
+            ChamferSize::DistanceAngle {
+                distance: 8.0,
+                angle: crate::math::det::atan2(10.0, 8.0),
+            },
+            std::f64::consts::FRAC_PI_2,
+        );
+        assert!((right - 10.0).abs() < 1e-12, "{right}");
     }
 }

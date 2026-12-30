@@ -5356,11 +5356,14 @@ fn blend_impl_tried(
             made,
         }))
     };
-    // a round over a hole or boss inside its band: refused where it would lose it
-    // ([`band_features`], solidcraft#33635-#33637, #36692)
+    // a round (or concave chamfer, solidcraft#43467) over a hole or boss inside its band:
+    // refused where it would lose a hole, and restores a boss protruding from a fill
+    // ([`band_features`], solidcraft#33635-#33637, #36692, #43467)
     let over = || {
-        if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-            && setbacks.is_empty()
+        if matches!(
+            kind,
+            Blend::Round | Blend::Curvature | Blend::Chord | Blend::Chamfer
+        ) && setbacks.is_empty()
             && edge_turns.is_empty()
             && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
         {
@@ -5373,7 +5376,20 @@ fn blend_impl_tried(
                 edges,
                 sizes,
                 options,
-                |copy, copy_order| build(copy, Some(copy_order), sizes),
+                |copy, copy_order| {
+                    if kind == Blend::Chamfer {
+                        held_or_one_offset(
+                            kind,
+                            copy,
+                            !options.square_wall_runs,
+                            |size| builds_at(copy, Some(copy_order), sizes, size, build),
+                            || build(copy, Some(copy_order), sizes),
+                            || round_the_rim(copy, Some(copy_order), sizes),
+                        )
+                    } else {
+                        build(copy, Some(copy_order), sizes)
+                    }
+                },
             )
         } else {
             Ok(None)
@@ -16888,18 +16904,40 @@ fn chamfer_sides_tried(
     };
     // (not upstream) beside a round face, at the size asked wherever it fits
     let sized = in_turn == InTurn::No && sides_ok(edges, along, distance, second);
+    let run_plain = |body: &Body, order: Option<&crate::Order>| {
+        if sized {
+            let asked = sized_cut::Asked {
+                body,
+                order,
+                edges,
+                along,
+                size: side_size(distance, second),
+                contract,
+            };
+            sized_cut::at_the_size_asked(asked, executives)
+        } else {
+            executives(body, order)
+        }
+    };
     let made = if sized {
-        let asked = sized_cut::Asked {
+        let opts = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        match band_features::chamfer_sides_over(
             body,
             order,
             edges,
-            along,
-            size: side_size(distance, second),
-            contract,
-        };
-        sized_cut::at_the_size_asked(asked, executives)
+            side_size(distance, second),
+            opts,
+            |copy, copy_order| run_plain(copy, Some(copy_order)),
+        ) {
+            Ok(Some(())) => Ok(()),
+            Err(e) => Err(e),
+            Ok(None) => run_plain(body, order),
+        }
     } else {
-        executives(body, order)
+        run_plain(body, order)
     };
     match made {
         Err(refused) if equal && in_turn == InTurn::No => {

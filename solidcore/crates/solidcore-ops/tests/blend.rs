@@ -57386,3 +57386,160 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
         }
     }
 }
+
+/// Exact volume added by a concave chamfer (`a` up the wall, `c` along the floor, `len` long)
+/// over a cylindrical post of radius `r` and height `h` standing on the floor at distance `y0`
+/// from the wall (`y0 >= r`), by integrating `min(h, max(0, a * (1 - (y0 + u) / c)))` against
+/// the chord `2 sqrt(r^2 - u^2)` over `u in [-r, r]`.
+fn concave_chamfer_over_post_added(len: f64, a: f64, c: f64, y0: f64, r: f64, h: f64) -> f64 {
+    let f = |u: f64| {
+        let s = (r * r - u * u).max(0.0).sqrt();
+        0.5 * (u * s + r * r * det::asin((u / r).clamp(-1.0, 1.0)))
+    };
+    let g = |u: f64| {
+        let s = (r * r - u * u).max(0.0).sqrt();
+        -(s * s * s) / 3.0
+    };
+    let u_top = (c * (1.0 - h / a) - y0).clamp(-r, r);
+    let u_zero = (c - y0).clamp(-r, r);
+    let overlap = 2.0 * h * (f(u_top) - f(-r)) + 2.0 * a * (1.0 - y0 / c) * (f(u_zero) - f(u_top))
+        - 2.0 * (a / c) * (g(u_zero) - g(u_top));
+    0.5 * len * a * c - overlap
+}
+
+/// #43467: a concave chamfer filling an inside corner between a floor and a wall keeps the
+/// protruding part of a low post standing on that floor (or wall), whether equal, two-distance,
+/// or distance-and-angle, and whether only the post's far rim or its whole top pokes above the
+/// chamfer face. Before, the chamfer silently deleted the protruding cap.
+#[test]
+fn a_concave_chamfer_keeps_the_protruding_part_of_a_post() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, PointClass};
+    all_fixes();
+
+    let join = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let corner_with_post = |len: f64, y0: f64, r: f64, h: f64| {
+        let half = 0.5 * len;
+        let floor = make_box([-half, -8.0, -8.0], [len, 32.0, 8.0]).unwrap();
+        let wall = make_box([-half, -8.0, -8.0], [len, 8.0, 24.0]).unwrap();
+        let post = make_cylinder([10.0, y0, 0.0], r, h).unwrap();
+        join(join(floor, wall), post)
+    };
+
+    // #43467 report: 40 long, chamfer 10 up the wall and 8 along the floor, post (10, 4) R=3 h=4
+    // (both two-distance and distance-angle)
+    for (label, second) in [
+        ("two-distance 10x8", ChamferSecond::Distance(8.0)),
+        (
+            "distance-angle 10x8",
+            ChamferSecond::Angle(det::atan2(8.0, 10.0)),
+        ),
+    ] {
+        let b = corner_with_post(40.0, 4.0, 3.0, 4.0);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        let wall = solidcore_ops::pick::faces(&b, &[[0.0, 0.0, 8.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        chamfer_sides(&b, &[foot], &[wall], 10.0, second)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {}", report.text);
+        let want = concave_chamfer_over_post_added(40.0, 10.0, 8.0, 4.0, 3.0, 4.0);
+        let added = volume(&b) - before;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "{label}: added {added:.6}, want {want:.6}"
+        );
+        // point in the protruding cap above the chamfer plane (at y=6.5, chamfer z=1.875 < 3.5 < 4)
+        assert_eq!(
+            b.classify_point([10.0, 6.5, 3.5]).unwrap(),
+            PointClass::Inside,
+            "{label}: protruding cap must stay inside the solid"
+        );
+    }
+
+    // All 12 equal-chamfer cases from #43467 (3 fully enclosed + 9 protruding, including the two
+    // where the post's center itself rises above the chamfer plane)
+    let equal_cases = [
+        (50.0, 12.0, 5.0, 3.0, 4.0),
+        (50.0, 12.0, 4.0, 3.0, 5.0),
+        (40.0, 10.0, 5.0, 2.0, 3.0),
+        (50.0, 12.0, 6.0, 4.0, 3.0),
+        (40.0, 8.0, 4.0, 3.0, 3.0),
+        (50.0, 9.0, 4.0, 3.0, 4.0),
+        (60.0, 15.0, 8.0, 4.0, 5.0),
+        (60.0, 15.0, 6.0, 5.0, 6.0),
+        (40.0, 10.0, 3.5, 3.0, 6.0),
+        (60.0, 15.0, 5.0, 4.5, 8.0),
+        (40.0, 10.0, 6.0, 3.0, 5.0),
+        (50.0, 12.0, 8.0, 3.0, 6.0),
+    ];
+    for (len, d, y0, r, h) in equal_cases {
+        let case = format!("len={len} d={d} y0={y0} r={r} h={h}");
+        let b = corner_with_post(len, y0, r, h);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[foot], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        let want = concave_chamfer_over_post_added(len, d, d, y0, r, h);
+        let added = volume(&b) - before;
+        assert!(
+            (added - want).abs() < 1e-4,
+            "{case}: added {added:.6}, want {want:.6}"
+        );
+    }
+
+    // Square post standing on the floor and poking out of a 10x10 chamfer: y in [4, 8], z in [0, 5],
+    // width 4 along x; overlap with z = 10 - y over y in [4, 8] is width * (1*5 + 0.5*(5+2)*3) = 62
+    {
+        let floor = make_box([-20.0, -8.0, -8.0], [40.0, 32.0, 8.0]).unwrap();
+        let wall = make_box([-20.0, -8.0, -8.0], [40.0, 8.0, 24.0]).unwrap();
+        let post = make_box([8.0, 4.0, 0.0], [4.0, 4.0, 5.0]).unwrap();
+        let b = join(join(floor, wall), post);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[foot], &[10.0], &[], Corners::Filled).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "square post: {}", report.text);
+        let added = volume(&b) - before;
+        let want = 0.5 * 40.0 * 10.0 * 10.0 - 62.0;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "square post: added {added:.6}, want {want:.6}"
+        );
+    }
+
+    // Post standing on the wall (y = 0, extending along +y) and poking through a 10x8 chamfer
+    {
+        let floor = make_box([-20.0, -8.0, -8.0], [40.0, 32.0, 8.0]).unwrap();
+        let wall = make_box([-20.0, -8.0, -8.0], [40.0, 8.0, 24.0]).unwrap();
+        let post = make_box([8.0, 0.0, 4.0], [4.0, 5.0, 4.0]).unwrap();
+        let b = join(join(floor, wall), post);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        let wall_face = solidcore_ops::pick::faces(&b, &[[0.0, 0.0, 12.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        chamfer_sides(
+            &b,
+            &[foot],
+            &[wall_face],
+            10.0,
+            ChamferSecond::Distance(8.0),
+        )
+        .unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall post: {}", report.text);
+        // over z in [4, 8], chamfer reaches y = 8 * (1 - z / 10) from 4.8 down to 1.6 (< 5 everywhere):
+        // overlap = 4 * 0.5 * (4.8 + 1.6) * 4 = 51.2
+        let added = volume(&b) - before;
+        let want = 0.5 * 40.0 * 10.0 * 8.0 - 51.2;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "wall post: added {added:.6}, want {want:.6}"
+        );
+    }
+}
