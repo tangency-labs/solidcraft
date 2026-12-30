@@ -1264,8 +1264,8 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         .map_err(|e| e.to_string())
         .and_then(|bytes| app.services.download_design.as_ref().map_or(Ok(()), |download| download(&name, &bytes)));
     match result {
-        Ok(()) => app.set_localized_status(format!("Downloaded {name}"), false),
-        Err(e) => app.set_status(format!("Download design: {e}"), true),
+        Ok(()) => app.set_localized_status(tr!(app, "file.downloaded", name = &name), false),
+        Err(e) => app.set_localized_status(tr!(app, "file.download_failed", error = &crate::i18n::tr_diagnostic(&e)), true),
     }
 }
 
@@ -1339,7 +1339,7 @@ fn step_pmi_default(app: &SolveApp) -> bool {
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
-const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
+const STEP_EDITIONS: [u8; 4] = [1, 2, 3, 4];
 
 /// Opens the options dialog `kind` of an export with extension `ext`, unless a file operation is in
 /// progress.
@@ -4233,7 +4233,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     continue;
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
-                    crate::dialogs::cancel(app);
+                    crate::dialogs::escape(app);
                 } else if crate::thickness_job::cancel(app) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
@@ -4822,7 +4822,7 @@ mod header_report_tests {
     }
 
     /// #36562: STEP options › AP242 edition: as it starts the file is the one the plain STEP… row
-    /// writes; Edition 3 or 4 is what the file then declares, with or without the other options.
+    /// writes. Choosing Edition 2, 3 or 4 sets the declaration with or without the other options.
     #[test]
     fn step_options_choose_the_edition_the_file_declares() {
         let mut h = crate::scenario::Harness::new();
@@ -4852,7 +4852,11 @@ mod header_report_tests {
         let plain = export(&mut h, "file.export_step", None);
         assert!(plain.contains("{ 1 0 10303 442 1 1 4 }"));
         assert_eq!(export(&mut h, "export_step_options", None), plain);
-        for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
+        for (edition, declared) in [
+            ("step_export.edition_2", "{ 1 0 10303 442 3 1 4 }"),
+            ("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"),
+            ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }"),
+        ] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
         }
@@ -9470,7 +9474,7 @@ mod app_bar_tests {
         let name = format!("{}.{}", h.app.session.doc.name, solidcraft_engine::io::DESIGN_EXT);
         download_design(&mut h.app);
         let status = h.app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default();
-        assert_eq!(status, format!("Downloaded {name}"));
+        assert_eq!(status, format!("{name} heruntergeladen"));
     }
 }
 

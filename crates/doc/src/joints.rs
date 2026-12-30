@@ -3248,6 +3248,22 @@ impl LoopWork {
         }
         self.limit.set(self.limit.get().max(MAX_LOOP_WORK.saturating_mul(units)));
     }
+
+    /// Run `look`, a search a stuck solve ends with, on work of its own: what it spends, and
+    /// whether it runs out, is not the solve's, so neither this path nor a later group of loops
+    /// runs out where it did not before.
+    fn beside_the_budget<T>(&self, look: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !self.left() {
+            return None;
+        }
+        let (limit, spent, ran_out) = (self.limit.get(), self.spent.get(), self.ran_out.get());
+        self.limit.set(spent.saturating_add(MAX_LOOP_WORK));
+        let found = look();
+        self.limit.set(limit);
+        self.spent.set(spent);
+        self.ran_out.set(ran_out);
+        found
+    }
 }
 
 /// Held joint values by (joint, value index): the value each moves from.
@@ -4358,11 +4374,19 @@ fn close_group_by(
         t if t > tol && moves.is_empty() && start <= t => return Some(BTreeMap::new()),
         t => t,
     };
+    // How far each value goes in one such step, as `stride` counts them.
+    let units: Vec<f64> =
+        vars.iter().map(|(id, i)| if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { 5f64.to_radians() } else { 0.05 * scale }).collect();
     let (mut t, mut dt) = (if moves.is_empty() { 1.0 } else { 0.0 }, first);
     let mut at = effective(&x, t);
     while t < 1.0 {
         if dt < first * 1e-4 {
-            return None;
+            // The loops can't close further on, or they lost their way in a dead point.
+            let apart = |a: &[f64], ta: f64, b: &[f64], tb: f64| stride(&effective(a, ta), &effective(b, tb));
+            let look = DeadPoint { at: &x, t, first, units: &units, free: &free, tol, loose, sloped: slopes > 0 };
+            (x, t) = work.beside_the_budget(|| look.way_out(&mut gaps, &apart))?;
+            (dt, at) = (first, effective(&x, t));
+            continue;
         }
         let t1 = (t + dt).min(1.0);
         let mut trial = x.clone();
@@ -4395,6 +4419,137 @@ fn close_group_by(
         .collect();
     *vals = placing;
     Some(moved)
+}
+
+/// Where following a held value got stuck: the loops' values `at`, `t` of the way along, in steps
+/// of `first` that move no value by more than its `units`.
+struct DeadPoint<'a> {
+    at: &'a [f64],
+    t: f64,
+    first: f64,
+    units: &'a [f64],
+    free: &'a [(f64, f64)],
+    tol: f64,
+    loose: f64,
+    sloped: bool,
+}
+
+/// The loops' gaps for the unknowns, with the held values some of the way along, and their
+/// Jacobian when asked for (`Sloped`).
+type GapsAlong<'a> = dyn FnMut(&[f64], f64, Option<&mut [f64]>) -> Option<Vec<f64>> + 'a;
+
+impl DeadPoint<'_> {
+    /// The most of the loops' stiffness the slack motion may have for this to be a dead point.
+    const SLACK: f64 = 1e-4;
+    /// How far off the way out the stuck pose may be, in follow steps: the loops close to within
+    /// the conflict check over that much of the slack motion.
+    const OFF: f64 = 0.2;
+
+    /// In a dead point (three wheels on one coupling rod, with the rod and the axles in one line)
+    /// some values can move a little without opening the loops, whatever the held value does. A
+    /// solve started there from standing still can end between the ways the loops can go, and
+    /// close nowhere (#40913). So the next step is solved again with those values moved on along
+    /// their slack, either way. It counts only where the loops close all the way back to here,
+    /// so a stretch where they can't close is never jumped. The step looked at is a whole one, also
+    /// where the held value stops short of it: beside a dead point the ways lie too close together
+    /// to tell apart. Returns the values and how far along, at most the held value's own end.
+    /// `apart` is how many follow steps lie between two sets of values.
+    fn way_out(&self, gaps: &mut GapsAlong, apart: &dyn Fn(&[f64], f64, &[f64], f64) -> f64) -> Option<(Vec<f64>, f64)> {
+        let slack = self.slack(gaps)?;
+        let whole = self.first / apart(self.at, self.t, self.at, self.t + self.first);
+        if !whole.is_finite() {
+            return None;
+        }
+        for part in [1.0, 0.25] {
+            let to = self.t + whole * part;
+            for share in [1.0, -1.0, 0.5, -0.5, 2.0, -2.0] {
+                let mut x = self.boxed(self.at.iter().zip(&slack).map(|(v, s)| v + share * part * s));
+                if !least_squares_by(&mut |y, jac| gaps(y, to, jac), &mut x, self.free, self.tol, self.sloped) || apart(self.at, self.t, &x, to) > 2.0
+                {
+                    continue;
+                }
+                if let Some(found) = self.leads_back(gaps, apart, (x, to)) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// The motion of the unknowns that opens the loops least, its largest value one follow step:
+    /// `None` where it opens them, so that this is no dead point. By inverse iteration.
+    fn slack(&self, gaps: &mut GapsAlong) -> Option<Vec<f64>> {
+        let n = self.at.len();
+        let m = gaps(self.at, self.t, None)?.len();
+        let jac = sloped_jacobian(&mut |y, jac| gaps(y, self.t, jac), self.at, m, self.sloped)?;
+        let mut stiff = linalg::Mat::zeros(n, n);
+        for i in 0..m {
+            let row: Vec<f64> = jac.get(i * n..(i + 1) * n)?.iter().zip(self.units).map(|(a, u)| a * u).collect();
+            for (p, a) in row.iter().enumerate().filter(|(_, a)| **a != 0.0) {
+                for (q, b) in row.iter().enumerate() {
+                    stiff.add(p, q, a * b);
+                }
+            }
+        }
+        let most = (0..n).map(|p| stiff.get(p, p)).fold(0.0, f64::max);
+        if most <= 0.0 {
+            return None;
+        }
+        let mut damped = stiff.clone();
+        for p in 0..n {
+            damped.add(p, p, 1e-9 * most);
+        }
+        // No two values start alike, so that no slack motion is missed by its symmetry.
+        let mut y: Vec<f64> = (0..n).map(|k| 1.0 + 0.1 * k as f64).collect();
+        for _ in 0..4 {
+            y = linalg::solve(damped.clone(), y)?;
+            let size = largest(&y);
+            if !(size > 0.0 && size.is_finite()) {
+                return None;
+            }
+            for v in &mut y {
+                *v /= size;
+            }
+        }
+        let opens: f64 = (0..n)
+            .flat_map(|p| (0..n).map(move |q| (p, q)))
+            .map(|(p, q)| stiff.get(p, q) * y.get(p).unwrap_or(&0.0) * y.get(q).unwrap_or(&0.0))
+            .sum();
+        (opens <= Self::SLACK * most).then(|| y.iter().zip(self.units).map(|(v, u)| v * u).collect())
+    }
+
+    /// Follow the loops from the pose `found` back to the stuck one, each time half of what is left:
+    /// `None` where they don't close all the way, or end somewhere else. Returns `found`, or the
+    /// pose at the held value's end where `found` lies past it.
+    fn leads_back(&self, gaps: &mut GapsAlong, apart: &dyn Fn(&[f64], f64, &[f64], f64) -> f64, found: (Vec<f64>, f64)) -> Option<(Vec<f64>, f64)> {
+        // The values at `t` in line with those at two other positions, closed.
+        let mut in_line = |(p, tp): (&[f64], f64), (q, tq): (&[f64], f64), t: f64| {
+            let mut y = self.boxed(p.iter().zip(q).map(|(p, q)| p + (q - p) * ((t - tp) / (tq - tp))));
+            close_within_by(&mut |q, jac| gaps(q, t, jac), &mut y, self.free, self.tol, self.loose, self.sloped).map(|_| y)
+        };
+        let stuck = (self.at, self.t);
+        let (mut far, mut near) = (None::<(Vec<f64>, f64)>, found.clone());
+        let mut end = (found.1 <= 1.0).then_some(found);
+        for _ in 0..10 {
+            let t = 0.5 * (self.t + near.1);
+            let before = far.as_ref().map_or(stuck, |(x, t)| (x.as_slice(), *t));
+            let y = in_line(before, (&near.0, near.1), t)?;
+            if end.is_none() && t <= 1.0 {
+                end = Some((in_line((&y, t), (&near.0, near.1), 1.0)?, 1.0));
+            }
+            far = Some(std::mem::replace(&mut near, (y, t)));
+        }
+        if apart(&near.0, near.1, self.at, self.t) > Self::OFF {
+            return None;
+        }
+        // The held value ends all but at the stuck pose.
+        end.or_else(|| Some((in_line(stuck, (&near.0, near.1), 1.0)?, 1.0)))
+    }
+
+    /// Values kept within their limits.
+    fn boxed(&self, values: impl Iterator<Item = f64>) -> Vec<f64> {
+        values.zip(self.free).map(|(v, (lo, hi))| v.max(*lo).min(*hi)).collect()
+    }
 }
 
 fn largest(r: &[f64]) -> f64 {
@@ -5789,7 +5944,7 @@ pub use placed::{Inside, PlacedCopy, PlacedPose, SolvedSide, both_datums, frame_
 
 #[path = "joints_edge.rs"]
 pub(crate) mod edge;
-pub use edge::{edge_axis, edge_snap};
+pub use edge::{edge_axis, edge_snap, renumbered_corner};
 
 #[path = "joints_reach.rs"]
 mod reach;
@@ -6246,6 +6401,26 @@ mod tests {
     use crate::FeatureKind;
     use crate::construct::DatumItem;
     use std::cell::Cell;
+
+    /// A search a stuck solve ends with leaves the solve's own work as it was (#40913), also for a
+    /// later group of loops that raises what the solve may spend.
+    #[test]
+    fn a_search_beside_the_budget_costs_the_solve_nothing() {
+        let left = |search: usize| {
+            let work = LoopWork::new();
+            work.allow_travel(TRAVEL_STEPS_PER_WORK);
+            assert!((0..10_000).all(|_| work.spend()));
+            let _ = work.beside_the_budget(|| (0..search).try_for_each(|_| work.spend().then_some(())));
+            assert!(!work.ran_out.get() && work.left());
+            work.allow_travel(2.0 * TRAVEL_STEPS_PER_WORK);
+            (0..).take_while(|_| work.spend()).count()
+        };
+        // Three times `MAX_LOOP_WORK`, less what the solve spent itself.
+        assert_eq!(left(0), 3 * MAX_LOOP_WORK - 10_000);
+        assert_eq!(left(100_000), left(0));
+        // The search runs out of its own work.
+        assert_eq!(left(MAX_LOOP_WORK + 5), left(0));
+    }
 
     /// A closing revolute joint that is off along its pin axis, or by a half turn, says so instead
     /// of only the gap the loop solver left (#31965).
