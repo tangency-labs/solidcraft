@@ -14,6 +14,7 @@ use solidcore_record::brep::{
 };
 
 pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, SURFACE_GAP_MARGIN};
+pub use solidcore::mass::loop_area::{largest_loop, LoopArea};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -206,7 +207,7 @@ pub(crate) fn snap_trim_ends(record: &mut solidcore_record::brep::Brep) {
                 let Some(&[lo, hi]) = intervals.get(u.edge as usize) else {
                     continue;
                 };
-                match &mut u.pcurve {
+                match &mut *u.pcurve {
                     Curve2::Spline { knots, points } => {
                         snap_end_knots(knots, points, [lo, hi], ROUNDING);
                     }
@@ -420,7 +421,7 @@ fn sheet_trims(
                     let made = uses
                         .iter()
                         .find(|m| m.edge as usize == edge && m.forward == u.forward)
-                        .map(|m| m.pcurve.clone())
+                        .map(|m| (*m.pcurve).clone())
                         .ok_or("trim use lost")?;
                     // An edge that runs past its surface's patch is cut back to it: its pcurve is
                     // then of a part of the edge. The healed sheet's is the caller's to refuse.
@@ -464,7 +465,7 @@ fn trim_sheet(
         .iter()
         .map(|e| b::Edge {
             curve: e.curve.clone(),
-            nurbs: e.nurbs.cloned(),
+            nurbs: e.nurbs.cloned().map(Into::into),
             interval: e.interval,
             vertices: e.vertices,
             tolerance: e.tolerance,
@@ -503,7 +504,7 @@ fn trim_sheet(
             uses.push(OrientedEdge {
                 edge: u.edge,
                 forward: u.forward,
-                pcurve,
+                pcurve: pcurve.into(),
             });
         }
         loops.push(Loop::Edges { edges: uses });
@@ -537,7 +538,7 @@ fn trim_sheet(
         }],
         faces: vec![b::Face {
             surface: face.surface.clone(),
-            nurbs: face.nurbs.cloned(),
+            nurbs: face.nurbs.cloned().map(Into::into),
             domain: face.domain,
             loops,
         }],
@@ -634,6 +635,37 @@ pub fn boundary_covers(
     k::boundary_covers(&face.surface, converted, domain, margin, max_tolerance)
 }
 
+/// The line along a whole boundary curve of the spline patch `surface` at the pace of the edge
+/// `curve` on its `interval`, where the closed forms have none, and its proved gap (mm)
+/// ([`solidcore::eval::pcurve::boundary_paced`]): for a caller that has the kernel's trim of the
+/// edge and takes this line only where it is proved the closer. The token of this thread's ops
+/// calls ([`crate::cancel`]) is polled by the proof.
+///
+/// # Errors
+/// [`Error::Invalid`] for a malformed record or interval; [`Error::Cancelled`] where the token
+/// stopped the proof.
+pub fn boundary_paced(
+    surface: &Surface,
+    curve: &Curve,
+    interval: [f64; 2],
+) -> Result<Option<(Curve2, f64)>> {
+    let edge = EdgeUse {
+        edge: 0,
+        curve,
+        interval,
+        forward: true,
+        tolerance: 0.0,
+        given: None,
+    };
+    let face = Converted::new(surface, &[vec![edge]])?;
+    let Some(one) = face.loops.first().and_then(|l| l.first()) else {
+        return Ok(None);
+    };
+    let cancel = crate::cancel::current();
+    let found = k::boundary_paced(&face.surface, &one.curve, interval, cancel.as_ref())?;
+    Ok(found.map(|b| (solidcore_convert::record_curve2(b.pcurve), b.gap)))
+}
+
 /// The pcurve on a cylinder or cone face `label` (on its NURBS form `form` when the face has
 /// one) of a B-spline edge `curve` folded across it, on the edge's `interval`
 /// ([`solidcore::eval::folded::folded_pcurve`]). `None` for another face or curve, a record
@@ -685,6 +717,36 @@ pub fn loop_is_clockwise(pcurves: &[(&Curve2, bool)]) -> crate::Result<Option<bo
         .collect();
     crate::session::run("pcurve::loop_is_clockwise", |k| {
         k::loop_is_clockwise(k, &curves)
+    })
+}
+
+/// The certified signed areas of the loops of one face: each loop its pcurves in turn (each
+/// paired with its forward sense), and how far the area meant may lie from theirs (0 where
+/// they are the loop). They tell which way each loop runs ([`LoopArea::clockwise`]) and which
+/// encloses the most ([`largest_loop`]), as far as that can be proved
+/// ([`solidcore::mass::loop_area::pcurve_loop_areas`]).
+///
+/// # Errors
+/// The pcurve records are malformed or the kernel cancelled the check.
+pub fn loop_areas(loops: &[(Vec<(&Curve2, bool)>, f64)]) -> crate::Result<Vec<LoopArea>> {
+    let mut converted = Vec::new();
+    for (pcurves, slack) in loops {
+        let mut curves = Vec::new();
+        for &(curve, forward) in pcurves {
+            // each against a budget of its own: the caller holds them all already, and a face
+            // of many edges is no malformed one
+            check_curve2(curve, &mut Budget::input())
+                .map_err(|e| crate::Error::Record(e.to_string()))?;
+            curves.push((solidcore_convert::curve2(curve), forward));
+        }
+        converted.push((curves, *slack));
+    }
+    let loops: Vec<(Vec<_>, f64)> = converted
+        .iter()
+        .map(|(curves, slack)| (curves.iter().map(|(c, f)| (c, *f)).collect(), *slack))
+        .collect();
+    crate::session::run("pcurve::loop_areas", |k| {
+        solidcore::mass::loop_area::pcurve_loop_areas(k, &loops)
     })
 }
 
