@@ -21,7 +21,7 @@ use super::types::{
     DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
     FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
     OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
-    SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    ScaleSize, SketchRef, StringList, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -1050,6 +1050,8 @@ struct ScaleParamsRaw {
     #[serde(default)]
     factors: Option<ScaleFactors>,
     #[serde(default)]
+    size: Option<ScaleSize>,
+    #[serde(default)]
     origin: Option<Point3>,
     #[serde(default)]
     about: Option<ScaleAboutParam>,
@@ -1069,13 +1071,19 @@ pub struct ScaleParams {
     /// Upstream features whose live created bodies are scaled.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
-    /// The same factor in every direction, above 1e-9 and below 1e6. Give it or `factors`.
+    /// The same factor in every direction, above 1e-9 and below 1e6. Give it, `factors` or `size`.
     #[serde(default)]
     pub factor: Option<NumberExpr>,
     /// Different factors along X, Y and Z, each above 1e-9 and below 1e6. When given, these set
     /// the scale; a `factor` given too has no effect but must still evaluate.
     #[serde(default)]
     pub factors: Option<ScaleFactors>,
+    /// The size the bodies get along X, Y and Z of their part, instead of factors: three lengths,
+    /// null for an axis that keeps its size, `[100, null, "w / 2"]`. It is the size of the box
+    /// round all of them. The feature keeps each length over the size the bodies have now: a
+    /// parameter in the length still drives it, and a later change of the bodies scales with it.
+    #[serde(default)]
+    pub size: Option<ScaleSize>,
     /// A fixed point that stays where it is, in mm. Default: the origin. Not with `about`.
     #[serde(default)]
     pub origin: Option<Point3>,
@@ -1107,6 +1115,7 @@ impl<'de> Deserialize<'de> for ScaleParams {
             body_features: r.body_features,
             factor: r.factor,
             factors: r.factors,
+            size: r.size,
             origin: r.origin,
             about: r.about,
             name: r.name,
@@ -1834,6 +1843,10 @@ pub enum PatternResult {
         /// Why the copies were placed once, as free placements, with no pattern feature.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        /// Each part a Combine had used up a body of, tools not kept: its free copies place a copy
+        /// of it of its own instead, as `occurrence.copy` does. Left out when there is none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        independent: Vec<super::component::IndependentPlacement>,
         /// In the warn parameter-check mode: what the call's parameters got wrong.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         param_warnings: Vec<String>,

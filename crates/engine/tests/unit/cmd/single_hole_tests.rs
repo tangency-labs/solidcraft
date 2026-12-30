@@ -207,6 +207,30 @@ fn a_single_hole_on_another_components_face_starts_on_that_face() {
     assert!((body_volume(&mut s, "Plate") - 6400.0).abs() < 1e-6, "the Plate is not drilled");
 }
 
+/// #34771: a Single hole of the root at a point of a sketch above the Lid's Plate, placed on the
+/// Plate's top, drills the Plate, as a hole placed there without a point does, though the root has
+/// a body of its own.
+#[test]
+fn a_single_hole_dropped_onto_another_components_face_drills_that_body() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Lid"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "corner": [0, 0, 12], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "S"}));
+    run(&mut s, "sketch.point", json!({"point": [10, 10], "id": "m"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"sketch": "S", "points": ["m"], "single": true, "position": [10, 10, 16], "diameter": 3, "depth": 2, "name": "H"}),
+    );
+    let cut = 6400.0 - body_volume(&mut s, "Plate");
+    let bore = PI * 1.5 * 1.5 * 2.0;
+    assert!((cut - bore).abs() < 1e-3, "the Plate loses a 2 mm deep bore: {cut} of {bore} mm³");
+    assert!((body_volume(&mut s, "Block") - 16_000.0).abs() < 1e-6, "the Block is not drilled");
+}
+
 /// #17358: a hole of the root that drills only the Block, placed at points exactly on the round
 /// side of the Lid's Rod (r 5, axis along x at y 20, z 17, 2 mm over the Block), starts on the
 /// Rod: between its mesh's vertices the point lies off the mesh, and the Edit Hole dialog seeds

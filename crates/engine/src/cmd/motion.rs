@@ -785,8 +785,10 @@ fn drive_with_contact_within(
             }
             doc
         });
-    let (state, held_contents) = (s.model.state(), baseline.rigid_group_joints());
-    let prepared = std::cell::RefCell::new(if s.doc.assembly.contact_enabled {
+    // The rigid joints of its rigid groups and its welds are made once for the drive too.
+    let state = s.model.state();
+    let held_contents = if baseline.assembly.contact_enabled { baseline.held_joints(&state) } else { Vec::new() };
+    let prepared = std::cell::RefCell::new(if baseline.assembly.contact_enabled {
         joints::Prepared::new(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents)
     } else {
         None
