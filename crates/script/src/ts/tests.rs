@@ -263,6 +263,11 @@ fn printing_says_what_json_would_hide() {
     assert!(caught.starts_with("CommandError: solid.box") && caught.contains("positive length"), "{caught}");
     assert_eq!(out("console.log(NaN, -Infinity, [1 / 0], 10n, { big: 2n })"), "NaN -Infinity [\"Infinity\"] 10 {\"big\":\"2\"}\n");
     assert_eq!(out("console.log(() => 1, Symbol('s'), undefined, null, { a: 1 })"), "[function] Symbol(s) undefined null {\"a\":1}\n");
+    // What printed before still prints: a proxy that refuses to say its prototype, and a `toJSON`
+    // that gives nothing on an object with no words of its own.
+    let odd = "const p = new Proxy({ a: 1 }, { getPrototypeOf() { throw new Error('no'); } });\n\
+               const bare = Object.create(null);\nbare.toJSON = () => undefined;\nconsole.log(p, bare)";
+    assert_eq!(out(odd), "{\"a\":1} undefined\n");
 }
 
 #[test]
