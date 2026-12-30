@@ -7702,9 +7702,9 @@ fn sheet_patches(number: usize, sheet: &Sheet, corners: &[[f64; 3]], more: Vec<L
     // A curved outline is never moved by a joint, unless it is a drafted wall's, whose curves
     // were put in after them: its holes stay where the pair put them.
     let regions = if (sheet.curved && !sheet.rounded) || region.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
-    let patch = |r| patch_region(&plane, r).map_err(|e| stop_or(e, |e| bad(format!("sheet of faces {:?}: {e}", sheet.faces))));
+    let patch = |r: &Region2| patch_region(&plane, r).map_err(|e| stop_or(e, |e| bad(format!("sheet of faces {:?}: {e}", sheet.faces))));
     let corner = |s: &Seg2| ms::from_frame(&frame, [s.start().x, s.start().y]).map_err(ops_err("a sheet's corner"));
-    let made = |r: &Region2| {
+    let made = |r: &Region2| -> Result<Patch> {
         let corners = r.outer.segs.iter().map(corner).collect::<Result<_>>()?;
         Ok(Patch { sheet: number, corners, body: patch(r)? })
     };
