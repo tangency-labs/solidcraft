@@ -601,7 +601,7 @@ fn controls(k: &Tool, inputs: &[SelInput]) -> Option<Value> {
             Some((clicked, point)) if clicked == sel => json!({"face": point}),
             _ => json!({"face": at(point)}),
         },
-        Sel::Edge { point, .. } => json!({"edge": at(point)}),
+        Sel::Edge { point, .. } => json!({"edge": {"edge": at(point)}}),
         _ => json!({"dimension": plane_dimension(sel)?.1}),
     })
 }
@@ -1350,7 +1350,7 @@ mod tests {
     #[test]
     fn a_picked_hole_is_its_axis_for_position_and_a_surface_for_the_other_types() {
         use rules::Characteristic::{Concentricity, Cylindricity, Position};
-        let (axis, lost) = ("Controls the axis of the hole or boss.", "The hole or boss is no longer whole");
+        let (axis, lost) = ("Controls the axis of the hole or boss.", "Controls the axis of a hole or boss that is no longer whole");
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
