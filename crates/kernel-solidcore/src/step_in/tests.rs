@@ -3088,6 +3088,81 @@ fn offset_surface_cube_import_is_closed_and_editable() {
     assert!(rel(measure(&result).unwrap().volume, 1000.0 - 40.0 * std::f64::consts::PI) < 1e-3);
 }
 
+/// The unit cube (1 mm) with each of its six planes written as a degree 1 x 1 B-spline patch 4 mm
+/// wide, as some programs write flat faces: every face comes in as a plane facing out of the
+/// cube, in the file's order. Its volume is 1 mm³ and its area 6 mm².
+#[test]
+fn flat_faces_written_as_bsplines_import_as_planes() {
+    let mut entities = cube_entities();
+    // Each face's plane as `cube_entities` places it: a point and the outward normal.
+    let planes: [([i32; 3], [i32; 3]); 6] = [
+        ([0, 0, 0], [0, 0, -1]),
+        ([0, 0, 1], [0, 0, 1]),
+        ([0, 0, 0], [0, -1, 0]),
+        ([1, 0, 0], [1, 0, 0]),
+        ([1, 1, 0], [0, 1, 0]),
+        ([0, 1, 0], [-1, 0, 0]),
+    ];
+    for (f, (o, n)) in planes.into_iter().enumerate() {
+        let (base, first) = (400 + f * 20, 1000 + f * 10);
+        // u is the normal's coordinates moved round by one, v = n x u: u x v is the normal.
+        let u = [n[1], n[2], n[0]];
+        let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+        for (k, (a, b)) in [(-2, -2), (-2, 2), (2, -2), (2, 2)].into_iter().enumerate() {
+            let p: [i32; 3] = std::array::from_fn(|c| o[c] + a * u[c] + b * v[c]);
+            entities += &format!("#{}=CARTESIAN_POINT('',({}.,{}.,{}.));\n", first + k, p[0], p[1], p[2]);
+        }
+        let plane = format!("#{}=PLANE('',#{});", base + 10, base + 9);
+        assert!(entities.contains(&plane), "{plane}");
+        entities = entities.replace(
+            &plane,
+            &format!(
+                "#{}=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{},#{}),(#{},#{})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);",
+                base + 10,
+                first,
+                first + 1,
+                first + 2,
+                first + 3
+            ),
+        );
+    }
+    entities += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    entities += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Flat',(#101),#10);\n";
+    let import = step_import(&format!("{HEAD}{entities}{TAIL}")).unwrap();
+    assert_eq!(import.bodies.len(), 1, "{:?}", import.warnings);
+    assert!(import.bodies[0].closed, "{:?}", import.warnings);
+    let body = &import.bodies[0].body;
+    assert_eq!(body.face_count(), 6);
+    for (f, (o, n)) in planes.into_iter().enumerate() {
+        let Some(crate::FaceSurface::Plane { normal, point }) = crate::face_surface(body, f) else {
+            panic!("face {f}: {:?}", body.record().faces[f].surface)
+        };
+        let [o, n] = [o, n].map(|p| Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])));
+        assert!(normal.vec().dot(n) > 1.0 - 1e-12, "face {f}: {normal:?}");
+        assert!((point - o).dot(n).abs() < 1e-9, "face {f}: {point:?}");
+    }
+    let m = measure(body).unwrap();
+    assert!(rel(m.volume, 1.0) < 1e-6 && rel(m.area, 6.0) < 1e-6, "{} {}", m.volume, m.area);
+}
+
+/// Only a net that is flat and nowhere folded over is a plane: not one with a corner lifted by
+/// 0.001 mm, nor a flat one whose last corner is drawn in past the diagonal, where the patch turns
+/// over (its steps there, (3, -7) along u and (-7, 3) along v, turn clockwise: 3 * 3 - 7 * 7 < 0).
+#[test]
+fn a_bent_or_folded_bspline_net_is_no_plane() {
+    use solidcore_record::brep::Surface;
+    let patch = |last: [f64; 3]| Surface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![vec![[0.0, 0.0, 5.0], [0.0, 10.0, 5.0]], vec![[10.0, 0.0, 5.0], last]],
+    };
+    let square = super::flat::plane_of(&patch([10.0, 10.0, 5.0]));
+    let Some(Surface::Plane { u_axis, v_axis, .. }) = square else { panic!("a flat square is a plane") };
+    assert_eq!((u_axis, v_axis), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    assert!(super::flat::plane_of(&patch([10.0, 10.0, 5.001])).is_none(), "a lifted corner");
+    assert!(super::flat::plane_of(&patch([3.0, 3.0, 5.0])).is_none(), "a folded patch");
+}
+
 /// The unit cube whose top face has a second bound: one edge along the face run out and back (a
 /// slit of no area), written `.F.` then `.T.` or the other way round. The face is still the whole
 /// top: the solid is closed, six faces, one cubic millimetre.
@@ -9388,6 +9463,77 @@ fn a_face_no_shell_lists_is_a_one_face_sheet() {
     assert_eq!(imp.bodies[0].body.face_count(), 1, "{:?}", imp.warnings);
 }
 
+/// #13795: a FACETED_BREP written in the Part 21 short names, as STEP Tools' `clip` and `socks`
+/// are, comes in as the one closed solid it declares, also where sides of its POLY_LOOPs are
+/// shorter than the 0.1 mm its file states. A 10 mm cube whose top steps up by 0.002 mm along
+/// y = 5: 1000.1 mm³. It came in as an open surface without the riser and the two walls beside it.
+/// A step of 5e-13 mm, shorter than any edge the kernel keeps, is none: the cube, its top in two.
+#[test]
+fn a_faceted_solid_in_short_names_with_a_step_under_its_tolerance_is_closed() {
+    for (step, faces, edges, vertices, volume) in [(0.002, 8, 18, 12, 1000.1), (5e-13, 7, 15, 10, 1000.0)] {
+        let imp = step_import(&stepped_cube_in_short_names(step)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let b = &imp.bodies[0];
+        assert!(b.closed && b.refused.is_none(), "{:?}", imp.warnings);
+        let r = b.body.record();
+        assert_eq!((r.faces.len(), r.edges.len(), r.vertices.len()), (faces, edges, vertices), "step {step}: {:?}", imp.warnings);
+        let measured = measure(&b.body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-6, "step {step}: {measured}");
+    }
+}
+
+/// A FACETED_BREP in the Part 21 short names, in a file stating 0.1 mm: a 10 mm cube whose top
+/// steps up by `step` along y = 5.
+fn stepped_cube_in_short_names(step: f64) -> String {
+    let h = 10.0 + step;
+    let points: [(f64, f64, f64); 12] = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (10.0, 10.0, 0.0),
+        (0.0, 10.0, 0.0),
+        (0.0, 0.0, 10.0),
+        (10.0, 0.0, 10.0),
+        (10.0, 5.0, 10.0),
+        (0.0, 5.0, 10.0),
+        (0.0, 5.0, h),
+        (10.0, 5.0, h),
+        (10.0, 10.0, h),
+        (0.0, 10.0, h),
+    ];
+    // Each face's corners counter-clockwise seen from outside, and its outward normal.
+    let faces: [(&str, &str); 8] = [
+        ("#1,#4,#3,#2", "0.,0.,-1."),
+        ("#5,#6,#7,#8", "0.,0.,1."),
+        ("#8,#7,#10,#9", "0.,-1.,0."),
+        ("#9,#10,#11,#12", "0.,0.,1."),
+        ("#1,#2,#6,#5", "0.,-1.,0."),
+        ("#3,#4,#12,#11", "0.,1.,0."),
+        ("#2,#3,#11,#10,#7,#6", "1.,0.,0."),
+        ("#1,#5,#8,#9,#12,#4", "-1.,0.,0."),
+    ];
+    let mut data = String::new();
+    for (i, (x, y, z)) in points.iter().enumerate() {
+        data += &format!("#{}=CRTPNT('',({x:?},{y:?},{z:?}));\n", i + 1);
+    }
+    for (i, (corners, normal)) in faces.iter().enumerate() {
+        let (n, first) = (100 + 10 * i, corners.split(',').next().unwrap());
+        let across = if normal.starts_with('0') { "1.,0.,0." } else { "0.,1.,0." };
+        data += &format!("#{n}=PLYLP('',({corners}));\n#{}=FCOTBN('',#{n},.T.);\n", n + 1);
+        data += &format!("#{}=DRCTN('',({normal}));\n#{}=DRCTN('',({across}));\n", n + 2, n + 3);
+        data += &format!("#{}=A2PL3D('',{first},#{},#{});\n#{}=PLANE('',#{});\n", n + 4, n + 2, n + 3, n + 5, n + 4);
+        data += &format!("#{}=FCSRF('',(#{}),#{},.T.);\n", n + 6, n + 1, n + 5);
+    }
+    format!(
+        "{HEAD}{data}#200=CLSSHL('',(#106,#116,#126,#136,#146,#156,#166,#176));
+#201=FCTBR('Step',#200);
+#202=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#203=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#202,'','');
+#204=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#203)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#202)) REPRESENTATION_CONTEXT('',''));
+#205=SHAPE_REPRESENTATION('',(#201),#204);
+{TAIL}"
+    )
+}
+
 /// SMLib's refusal of a face by its index in the record (NIST CTC 02's face whose NURBS form is
 /// not its analytic surface, which SMLib numbers 90) names the file's face, so the face is left
 /// out and the import's warning says which: "face #1202".
@@ -15544,7 +15690,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI4corrupt".to_vec();
+            *bytes = b"SCSTEPI5corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
@@ -16987,6 +17133,38 @@ fn a_narrow_side_stays_where_a_widened_edge_would_reach_a_wall() {
         assert_eq!((bodies[0].body.face_count(), healed), (faces, faces == 12), "{wall}: {issues:?}");
         assert_eq!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), !healed, "{wall}: {issues:?}");
     }
+}
+
+/// #43399: the heal of a narrow side is kept only where it takes that side and nothing else. Where the
+/// edges at a second side hold more than that side is wide, it would take that side too, and it stops
+/// there: it is less work than where they hold less and the heal is kept, though that takes one side.
+#[test]
+fn the_heal_of_a_narrow_side_stops_where_it_would_take_more_than_the_side() {
+    let heal = |held: f64| {
+        let body = {
+            let _off = crate::heal_preference_for_tests(false);
+            let (mut bodies, _) = healed_import(&block_with_narrow_sides(&[(1, 3e-3, 1e-2), (3, 3e-3, 0.0)], false, None, 1e-3));
+            bodies.remove(0).body
+        };
+        let mut record = body.record().clone();
+        let second: Vec<bool> = record.vertices.iter().map(|v| v.point[0] < 0.1 && v.point[1] > 9.9).collect();
+        for e in record.edges.iter_mut().filter(|e| e.vertices.iter().any(|&v| second[v as usize])) {
+            e.tolerance = e.tolerance.max(held);
+            for v in e.vertices {
+                let v = &mut record.vertices[v as usize];
+                v.tolerance = v.tolerance.max(held);
+            }
+        }
+        let body = crate::body::Body::from_record(record).unwrap();
+        let own = crate::validation::failing_check(&body).unwrap();
+        let own = own.failure().expect("the part fails its check");
+        let counted = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+        let healed = solidcore_ops::cancel::within(&counted, || crate::tolerance_heal::heal_narrow_sides(&body, own)).unwrap();
+        (healed.map(|(healed, _)| healed.face_count()), counted.polls().unwrap())
+    };
+    let ((kept, whole), (refused, stopped)) = (heal(1e-3), heal(1e-2));
+    assert_eq!((kept, refused), (Some(7), None));
+    assert!(stopped < whole, "{stopped} polls, {whole} for the heal that is kept");
 }
 
 /// A sound quarter round across from the narrow side that is healed stays: its arc is 0.0168 mm long,

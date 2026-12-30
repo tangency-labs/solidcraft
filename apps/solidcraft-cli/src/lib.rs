@@ -304,15 +304,19 @@ pub fn register_kernel(kernel: Kernel) -> Result<(), String> {
 /// The kernels besides solidcore this binary is built with, for `SOLIDCRAFT_KERNEL` to choose
 /// from: the composition root's list (`docs/design/kernel-layer.md` §3, "Only the composition root
 /// names a kernel"), for the window and the CLI alike. None in the builds we ship; the probe
-/// kernel with the `kernel-probe` feature, for testing the seam; and any kernel a binary wrapping
-/// this crate registered ([`register_kernel`]).
+/// kernel with the `kernel-probe` feature, for testing the seam; scx with the `kernel-scx` feature,
+/// work in progress; and any kernel a binary wrapping this crate registered ([`register_kernel`]).
 pub fn compiled_kernels() -> Vec<Kernel> {
     #[cfg(feature = "kernel-probe")]
     let probe: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     #[cfg(not(feature = "kernel-probe"))]
     let probe: Option<Kernel> = None;
+    #[cfg(feature = "kernel-scx")]
+    let scx: Option<Kernel> = Some(std::sync::Arc::new(solidcraft_kernel_scx::ScxKernel));
+    #[cfg(not(feature = "kernel-scx"))]
+    let scx: Option<Kernel> = None;
     let registered = REGISTERED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    probe.into_iter().chain(registered).collect()
+    probe.into_iter().chain(scx).chain(registered).collect()
 }
 
 /// [`compiled_kernels`], for the router to take: after this no kernel can be registered.
@@ -1144,6 +1148,27 @@ fn parse_param_check(cmd: &str, args: &[String]) -> Result<solidcraft_engine::sc
     }
 }
 
+/// Refuse an `--out` name nothing writes before anything is loaded or run, so no other output of
+/// the same run is left behind. A script (`--in` or the positional one) that may install an exporter
+/// plugin, or one read from stdin, is left to the export itself. JSON can spell a command's name
+/// with `\u` escapes, so a script holding one may install too.
+fn check_out_names(args: &[String], base: Option<&str>, script: Option<&String>) -> Result<(), String> {
+    let limit = solidcraft_engine::io::limits::max_design_bytes();
+    let may_install = [base, script.map(String::as_str)].into_iter().flatten().any(|p| {
+        p == "-"
+            || script_path(p).is_ok()
+                && solidcraft_engine::io::vfs::read_to_string(p, limit).is_ok_and(|text| text.contains("plugin.install") || text.contains("\\u"))
+    });
+    if may_install {
+        return Ok(());
+    }
+    let session = Session::default();
+    for out in flags(args, "--out") {
+        solidcraft_engine::cmd::check_export_path(&session, out).map_err(|e| format!("run: --out {out}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -1406,6 +1431,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if path.is_none() && base.is_none() {
         return Err(usage());
     }
+    check_out_names(args, base, path)?;
     let want_results = args.iter().any(|a| a == "--results");
     let allow_errors = args.iter().any(|a| a == "--allow-errors");
     // `--profile` records the profiler's spans (the table goes to stderr, `profiling.rs`); for a
@@ -3831,6 +3857,14 @@ mod dispatch_tests {
         fn backend(&self) -> solidcraft_engine::kernel::api::BackendId {
             solidcraft_engine::kernel::api::BackendId(self.0)
         }
+    }
+
+    /// scx is among the kernels to choose from, once, in a build with its feature, and in no
+    /// other build.
+    #[test]
+    fn scx_is_offered_only_in_a_build_with_its_feature() {
+        let scx = super::compiled_kernels().iter().filter(|k| k.backend().0 == "scx").count();
+        assert_eq!(scx, usize::from(cfg!(feature = "kernel-scx")));
     }
 
     /// A kernel registered from outside the tree ([`super::register_kernel`]) joins the kernels
