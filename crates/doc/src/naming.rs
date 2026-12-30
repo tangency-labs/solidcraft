@@ -1185,7 +1185,13 @@ pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
 /// geometry: where each face's sample points lie on the input's faces. Faces sharing a name are
 /// pieces of one, told apart afterwards.
 pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec<String> {
-    geometric_names_from(b, o, nf, &face_names, moved_picks(b, o).as_deref())
+    geometric_names_at(b, o, nf, &face_names, moved_picks(b, o).as_deref())
+}
+
+/// [`geometric_names`] with the input bodies' faces named as `named` says, and a blend's edges
+/// taken to be at their saved picks, as builds before #44699 did.
+pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>) -> Vec<String> {
+    geometric_names_at(b, o, nf, named, None)
 }
 
 /// Where the edges a fillet or chamfer picked are on the body it was made on, by pick, when an
@@ -1208,9 +1214,9 @@ pub(crate) fn moved_picks(b: &ModelBody, o: &NamingOrigin) -> Option<Vec<Vec3>> 
     moved.then_some(now)
 }
 
-/// [`geometric_names`] with the input bodies' faces named as `named` says, and the round of an edge
-/// told by `picks` ([`moved_picks`]), or by the feature's saved picks as builds before #44699 did.
-pub(crate) fn geometric_names_from(
+/// [`geometric_names`] with the input bodies' faces named as `named` says, and a blend's edges at
+/// `picks` ([`moved_picks`]), or at their saved picks without them.
+pub(crate) fn geometric_names_at(
     b: &ModelBody,
     o: &NamingOrigin,
     nf: usize,
