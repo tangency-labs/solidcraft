@@ -3935,7 +3935,8 @@ mod tests {
 
     /// On the notched tee (y from 0 to 45 and 55 to 100) intermittent lengths are laid along the whole
     /// joint from one of its ends, the notch cut out (B14-6), in either pick order, the same among parts
-    /// (a block well away): 3 of 20 at a pitch of 40 are 0 to 20, 40 to 45 with 55 to 60 (the notch between)
+    /// (a block well away). A row used to keep to the stretch picked, so its lengths could not reach the rest
+    /// of the joint. 3 of 20 at a pitch of 40 are 0 to 20, 40 to 45 with 55 to 60 (the notch between)
     /// and 80 to 100, 50 mm of the triangle of 18, told as 4 pieces, on a path of 100. Two of 10 at 25
     /// lie on the first stretch alone, no gap told. A span of the stretch picked (0.2 to 0.8 of its 45) keeps to it.
     #[test]
