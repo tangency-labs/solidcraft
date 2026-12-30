@@ -373,7 +373,7 @@ mod tests {
         assert!(rect_of("dialog:note:step_pmi_checking").is_some() && listed() == 0);
         click_at_once(&mut h, "dialog:step:edition");
         click_at_once(&mut h, "dialog:AP242 edition:step_export.edition_3");
-        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::StepExport { pmi: true, edition: 1, .. }), "the dialog takes a choice");
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::StepExport { pmi: true, edition: 2, .. }), "the dialog takes a choice");
         assert!(h.app.step_pmi_preview.worker.is_some(), "the edition asks for no other check");
 
         let progress = h.app.step_pmi_preview.worker.as_ref().unwrap().progress.clone();
