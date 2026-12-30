@@ -1341,6 +1341,97 @@ mod tests {
         });
     }
 
+    /// A kernel whose face ids are not our face numbers (the probe's boxes have ids of their own):
+    /// the face a To Next names, and what each face of a wall is, come back under our numbers. A
+    /// kernel that leaves a face of the wall unnamed, or names a face the body doesn't have, is
+    /// refused. The answers are made up; only whose faces they name counts.
+    #[test]
+    fn to_next_names_faces_by_our_numbers_whatever_the_kernels_ids() {
+        use cad_geom::plane_geom::{DirectedWall, WallFace};
+        use solidcraft_kernel_api::{HeldPrismEnds, HeldToNextEnd, HeldWall};
+        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
+        type Normal = solidcraft_kernel_api::record::Vec3;
+        fn v(x: f64, y: f64, z: f64) -> Normal {
+            Normal::new(x, y, z)
+        }
+        fn role(n: Normal) -> WallFace {
+            match (n.y.round(), n.z.round()) {
+                (-1.0, _) => WallFace::Start,
+                (1.0, _) => WallFace::Far,
+                (_, -1.0) => WallFace::Below,
+                (_, 1.0) => WallFace::Above,
+                _ => WallFace::End,
+            }
+        }
+        /// Each face of `body` by its kernel's id, with its normal.
+        fn faces(body: &dyn HeldBody) -> Vec<(u64, Normal)> {
+            let topology = body.topology().expect("a topology").expect("a topology");
+            let normal = |id: u64| {
+                let plane = body.face_plane(id).expect("a plane").expect("a plane").expect("flat");
+                Normal::from(plane.x).cross(Normal::from(plane.y))
+            };
+            topology.faces.iter().map(|f| (f.id, normal(f.id))).collect()
+        }
+        /// Names the underside of the last body it is given; leaves the last face of a wall unnamed
+        /// when `lapse` says so, and names a face no body has.
+        #[derive(Debug)]
+        struct Names {
+            lapse: bool,
+        }
+        impl HeldKernel for Names {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                ProbeKernel.backend()
+            }
+            fn prism_to_next(
+                &self,
+                _: &dyn HeldBody,
+                _: Option<&HeldPrismEnds>,
+                bodies: &[&dyn HeldBody],
+                _: Normal,
+                _: bool,
+            ) -> Option<std::result::Result<HeldToNextEnd, BackendError>> {
+                let Some(last) = bodies.last() else { return Some(Ok(HeldToNextEnd::NoBody)) };
+                let (under, _) = faces(*last).into_iter().find(|(_, n)| n.z < -0.5)?;
+                Some(Ok(HeldToNextEnd::RunsOnPast { body: bodies.len() - 1, face: if self.lapse { 1 } else { under } }))
+            }
+            fn straight_wall(
+                &self,
+                _: &DirectedWall,
+                _: f64,
+                _: f64,
+                _: Option<(Normal, f64)>,
+            ) -> Option<std::result::Result<HeldWall, BackendError>> {
+                let wall = std::sync::Arc::new(ProbeBox::new([0.0; 3], [10.0, 60.0, 2.0])?);
+                let mut named: Vec<_> = faces(&*wall).into_iter().map(|(id, n)| (id, role(n))).collect();
+                named.truncate(if self.lapse { 5 } else { 6 });
+                Some(Ok(HeldWall { wall, faces: named, tip: Vec::new() }))
+            }
+        }
+        let boxes = |low: f64, high: f64| crate::box_solid(v(0.0, 0.0, low), v(10.0, 10.0, high)).expect("a box");
+        let corners = [v(4.0, 4.0, 5.0), v(6.0, 4.0, 5.0), v(4.0, 6.0, 5.0), v(4.0, 4.0, 7.0)];
+        let mesh = mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).expect("a mesh");
+        let wall = DirectedWall::new([v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], v(0.0, 1.0, 0.0), false).expect("a wall");
+        let up = v(0.0, 0.0, 1.0);
+        let [column, near, far] =
+            crate::held_kernel::WorkKernel::only(std::sync::Arc::new(ProbeKernel)).run(|| [boxes(0.0, 50.0), boxes(20.0, 22.0), boxes(30.0, 32.0)]);
+        let in_work = |lapse| crate::held_kernel::WorkKernel::only(std::sync::Arc::new(Names { lapse }));
+        in_work(false).run(|| {
+            let end = extrude_to_next(&column, &[&near, &mesh, &far], up).expect("an answer");
+            let ToNextEnd::RunsOnPast { body: 2, face } = end else { panic!("{end:?}") };
+            assert!(far.planar_face(face).expect("a flat face").normal().z < -0.5, "face {face} is not the underside");
+            let (body, roles, end) = wall_to_next(&wall, 60.0, 2.0, None, &[&mesh]).expect("a wall");
+            assert!(matches!(end, ToNextEnd::NoBody), "{end:?}");
+            let want: Vec<_> = (0..body.face_count()).map(|f| role(body.planar_face(f).expect("a flat face").normal())).collect();
+            assert_eq!((roles.len(), roles), (6, want));
+        });
+        in_work(true).run(|| {
+            let e = extrude_to_next(&column, &[&near], up).expect_err("a face the body doesn't have").to_string();
+            assert!(e.contains("names a face To Next that its body doesn't have"), "{e}");
+            let e = wall_to_next(&wall, 60.0, 2.0, None, &[]).expect_err("a face without a name").to_string();
+            assert!(e.contains("doesn't say what each face of a wall is"), "{e}");
+        });
+    }
+
     /// The loft from the rim of one round body to the rim of another, 20 mm further up, and from
     /// that rim to a square drawn in space; each with whether a section has a corner.
     fn closed_lofts(cans: &[Body; 2]) -> Result<[(Body, bool); 2]> {
