@@ -244,6 +244,12 @@ pub struct SectionMeasured {
     pub origin: [f64; 3],
     /// The plane's unit normal.
     pub normal: [f64; 3],
+    /// The direction of the X axis the second moments are about: along the world's X as seen on the
+    /// plane, or its Y on a plane square to X.
+    pub x_axis: [f64; 3],
+    /// The direction of the Y axis: a quarter turn to the left of X, seen from the side the normal
+    /// points to.
+    pub y_axis: [f64; 3],
     /// The area of the cut over every body measured.
     pub area_mm2: f64,
     /// The bodies measured.
@@ -264,6 +270,12 @@ pub struct SectionBody {
     pub perimeter_mm: f64,
     /// How many separate regions the section has.
     pub region_count: usize,
+    /// The centre of area of its regions together, in the world (mm); left out without a region.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centroid: Option<[f64; 3]>,
+    /// The second moments of area of its regions together, about axes through `centroid`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_moments: Option<SecondMoments>,
     pub regions: Vec<SectionRegion>,
 }
 
@@ -278,6 +290,19 @@ pub struct SectionRegion {
     pub centroid: [f64; 3],
     /// How many holes it has.
     pub holes: usize,
+    /// Its second moments of area, about axes through its own centroid.
+    pub second_moments: SecondMoments,
+}
+
+/// Second moments of area about a centroid, along the reply's `x_axis` and `y_axis`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct SecondMoments {
+    /// ∫ y² dA (mm⁴): bending about the X axis.
+    pub ixx_mm4: f64,
+    /// ∫ x² dA (mm⁴): bending about the Y axis.
+    pub iyy_mm4: f64,
+    /// ∫ x·y dA (mm⁴).
+    pub ixy_mm4: f64,
 }
 
 /// A body `inspect.section.measure` could not measure.

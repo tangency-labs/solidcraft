@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, ProfileSel, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
-    Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
-    mirror_target, seed_distance, solve, solve_with,
+    Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports,
+    line_on_support, mirror_target, seed_distance, solve, solve_with,
 };
 
 use super::drawing_dimension::tolerance_in;
@@ -131,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::model_selection::sketch_plane)
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<CreateResult>)
-        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
+        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; attachment?: {origin?: point ref, along?: line ref or toward?: point ref, axis?: x|y, offset?: [dx,dy,dz], rotation?: [rx,ry,rz]} in local axes after flip; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
     CommandSpec::new("sketch.edit", "Edit Sketch", crate::checked!("sketch.edit", edit_sketch)).begins_edit()
         .noundo().icon("sketch")
         .contract(&EDIT_CONTRACT).output(output_schema_for::<EditResult>)
@@ -280,7 +280,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_OVERALL_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("p0, p1: overall ends (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: a point is then added there, fixed, and follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: overall ends (always kept as outer end points at each cap's midpoint; a coordinate typed as an expression over the design's parameters, such as [\"-L/4\", 0], fixes that point so it follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the outer ends) and middle (the point held at its midpoint)", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.point", "Point", crate::checked!("sketch.point", draw_point)).in_sketch_part().at("SKETCH", "CREATE").icon("point").enabled(in_sketch).contract(&POINT_CONTRACT).output(output_schema_for::<PointResult>).params(concat!("point: [x,y] (each a number or an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is then fixed where it comes to and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point) or a snap: \"mid:<line>\" (held at the line's midpoint), \"on:<curve>:x,y\" (on the curve near x,y), \"x:<a>+<b>:x,y\" (at the crossing of two curves near x,y), {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; id? (an id naming a point already fixed or placed by expressions puts that point at `point`, keeping its id and constraints)", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.dimension", "Sketch Dimension", crate::checked!("sketch.dimension", dimension))
         .in_sketch_part()
@@ -291,7 +291,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIMENSION_CONTRACT)
         .output(output_schema_for::<DimensionResult>)
         .params(concat!(
-        "entities: [refs] (3D sketch geometry too, #10608: a drawn 3D line for its length, two 3D points such as \"w1.start\" for their distance, with type distance_x / distance_y / distance_z for the run along an axis, two drawn 3D lines for the angle between them, a drawn 3D arc for its radius, or with type diameter or arc_length for that, two points one of them an included model point or a 2D point, a 3D point and a plane (xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face) for its distance from the plane (keeping the side it is on), a drawn 3D line and a plane for its angle to the plane (0 to 90°); driven and value work as below; a line midpoint is \"mid:line_id\"; a model edge or vertex, {edge: [x,y,z], body?} or {vertex: [x,y,z], body?}, is projected into the sketch first and measured there: a point against the projected edge measures the distance to it), type?: auto|distance|aligned|offset|horizontal|distance_x|vertical|distance_y|length|radius|diameter|major|minor|angle|sweep|arc_length|overall_length (aligned and offset are distance; sweep: an arc's angle; overall_length: two arc caps, their centre distance plus both radii), orientation?: aligned|horizontal|vertical (with type auto or distance: measure that way wherever text_at is), value?: number or expression (default: current; a bare number is in the design's units, e.g. 2 means 2 in in an inch design; give a unit such as \"50 mm\" to override), or `name = expression` (e.g. \"width = 40\"; also `#name = expression`), which adds the user parameter `name` with that expression and dimensions with `name` (refused when the name is taken or reserved; the reply's `defined` names it); text_at?: [x, y]; text_offset?: [x, y], where the text goes in the form the dimension stores it (relative to the dimension, as the Dimension tool's automatic placement sends it): kept as given, where text_at's place would be converted against the sketch as the command leaves it, so it holds when a first dimension scales the sketch; text_at still chooses what is measured. driven?: bool (default false; true places a driven (reference) dimension, which measures, constrains nothing and takes no value); name?: with driven, a read-only parameter that holds the measured value (trimmed; refused when the name is taken or not valid); tolerance?: {plus, minus} or {upper, lower} in the design's units (degrees for an angle), or {fit: \"H7\"}; refused in a 3D sketch. Two points or a line off the axes: with auto, text_at across from them (between the perpendiculars through them, or a tenth of their distance past) is the distance between them; pulled further past an end, up or down from it horizontal, sideways vertical. Two midpoints: placing text above or below their bounding box measures horizontally, beside it vertically, anywhere else (inside it or past its corners) the distance between them. Two lines: the angle between them (acute, or 180° − it when the value is nearer that) unless text_at picks a sector. A line and a circle or arc: the distance from the line to its edge (the gap, or how far the edge reaches past a line that cuts it; 0 is tangent); dimension the centre point for the distance to the centre. far?: [refs] of circles or arcs among the entities (an id, or a model edge as entities names it) to measure to their far edge, the side facing away from the other entity (#26202): from a line, the distance to the far edge; from a point, the distance to the far edge, across the centre; between two circles, the far edge of each one named (both: the overall extent, centre distance plus both radii); a slot's two caps both named: its overall length. A point and a circle or arc: the distance from the point to its edge (or how far within it a point inside lies), along the radius through the point, or along x or y with type horizontal or vertical (to its leftmost or rightmost point, or its lowest or highest: the one on the point's side of the centre, with far the other one); with auto, text_at chooses as for two points. Two circles or arcs: the gap between their edges (or how far they overlap when they cross, or the narrowest gap between them when one lies inside the other), or the centre-to-centre distance when they are the two caps of a slot; along the line through their centres, or along x or y with type horizontal or vertical (between their leftmost and rightmost points, or their lowest and highest, with the same edges); with auto, text_at chooses as for two points, the circles' reach (their centres and measured edges) standing for the points: across from it aligned, pulled past an end up or down horizontal, sideways vertical. An ellipse: a half-axis, the distance from the centre to an axis end (major or minor; with auto, text_at pulled across the major axis gives the major half-axis, pulled out past an end of it the minor one, the minor without text_at; previous_axis?: major|minor, the half-axis an earlier placement chose, kept while text_at is near the boundary between them; the reply's axis names the one chosen; with auto, when a driving dimension already holds one half-axis (or its whole axis), the other one, wherever text_at is; without its major axis line the major half-axis goes to the ellipse's own major end, without its minor axis line the minor half-axis is the minor radius); any other type, radius among them, the minor radius; an ellipse's axis line with auto: its length, the whole axis, wherever text_at is; half_axes?: bool (default true; false: with auto, the minor radius wherever text_at is, as before half-axes, which the Dimension tool sends with Draw ellipses with their axes off). An arc and one of its end points: the arc's length (type arc_length does it from the arc alone). A dimension the sketch already determines is refused (naming what determines it); if_redundant?: \"driven\" places it as a driven (reference) dimension instead. scale_sketch?: bool (the dimension tool sends the Sketch preference, on by default): when this is the sketch's first length dimension and nothing in the sketch fixes a size (no other driving length dimension, nothing fixed or projected), the whole sketch scales to the value instead of distorting: about the origin when the drawing is tied to it (joined to the origin, or constrained to a sketch axis), otherwise about the middle of the drawing, so it stays where it was drawn (#11043); scale_about_origin?: bool (default false; the dimension tool sends the Sketch preference) scales about the origin always, as before #11043. Returns measured in unit (mm or deg); param: the parameter that holds the value (for a driven dimension, its name, or null); driven: true for a driven dimension; type; expression: a driving dimension's value as stored; scaled: the factor when the sketch was scaled; axis: an ellipse's half-axis; defined; redundant: true when if_redundant placed it as driven, and in a 2D sketch determined_by: the constraints that determine it, as \"id (Name)\"; constraint: a 3D sketch dimension's id",
+        "entities: [refs] (3D sketch geometry too, #10608: a drawn 3D line for its length, two 3D points such as \"w1.start\" for their distance, with type distance_x / distance_y / distance_z for the run along an axis, two drawn 3D lines for the angle between them, a drawn 3D arc for its radius, or with type diameter or arc_length for that, two points one of them an included model point or a 2D point, a 3D point and a plane (xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face) for its distance from the plane (keeping the side it is on), a drawn 3D line and a plane for its angle to the plane (0 to 90°); driven and value work as below; a line midpoint is \"mid:line_id\"; a model edge or vertex, {edge: [x,y,z], body?} or {vertex: [x,y,z], body?}, is projected into the sketch first and measured there: a point against the projected edge measures the distance to it), type?: auto|distance|aligned|offset|horizontal|distance_x|vertical|distance_y|length|radius|diameter|major|minor|angle|sweep|arc_length|overall_length (aligned and offset are distance; sweep: an arc's angle; overall_length: two arc caps, their centre distance plus both radii), orientation?: aligned|horizontal|vertical (with type auto or distance: measure that way wherever text_at is), value?: number or expression (default: current; a bare number is in the design's units, e.g. 2 means 2 in in an inch design; give a unit such as \"50 mm\" to override), or `name = expression` (e.g. \"width = 40\"; also `#name = expression`), which adds the user parameter `name` with that expression and dimensions with `name` (refused when the name is taken or reserved; the reply's `defined` names it); text_at?: [x, y]; text_offset?: [x, y], where the text goes in the form the dimension stores it (relative to the dimension, as the Dimension tool's automatic placement sends it): kept as given, where text_at's place would be converted against the sketch as the command leaves it, so it holds when a first dimension scales the sketch; text_at still chooses what is measured. driven?: bool (default false; true places a driven (reference) dimension, which measures, constrains nothing and takes no value); name?: with driven, a read-only parameter that holds the measured value (trimmed; refused when the name is taken or not valid); tolerance?: {plus, minus} or {upper, lower} in the design's units (degrees for an angle), or {fit: \"H7\"}; refused in a 3D sketch. Two points or a line off the axes: with auto, text_at across from them (between the perpendiculars through them, or a tenth of their distance past) is the distance between them; pulled further past an end, up or down from it horizontal, sideways vertical. Two midpoints: placing text above or below their bounding box measures horizontally, beside it vertically, anywhere else (inside it or past its corners) the distance between them. Two 2D lines: value can also be a signed diameter taper ratio such as 1:10 or -1:10 (diameter change : axial run). An axis, centerline or construction line is the reference in that order, otherwise pick the reference first. Positive turns counterclockwise. For ordinary angles, the angle between them (acute, or 180° − it when the value is nearer that) unless text_at picks a sector. A line and a circle or arc: the distance from the line to its edge (the gap, or how far the edge reaches past a line that cuts it; 0 is tangent); dimension the centre point for the distance to the centre. far?: [refs] of circles or arcs among the entities (an id, or a model edge as entities names it) to measure to their far edge, the side facing away from the other entity (#26202): from a line, the distance to the far edge; from a point, the distance to the far edge, across the centre; between two circles, the far edge of each one named (both: the overall extent, centre distance plus both radii); a slot's two caps both named: its overall length. A point and a circle or arc: the distance from the point to its edge (or how far within it a point inside lies), along the radius through the point, or along x or y with type horizontal or vertical (to its leftmost or rightmost point, or its lowest or highest: the one on the point's side of the centre, with far the other one); with auto, text_at chooses as for two points. Two circles or arcs: the gap between their edges (or how far they overlap when they cross, or the narrowest gap between them when one lies inside the other), or the centre-to-centre distance when they are the two caps of a slot; along the line through their centres, or along x or y with type horizontal or vertical (between their leftmost and rightmost points, or their lowest and highest, with the same edges); with auto, text_at chooses as for two points, the circles' reach (their centres and measured edges) standing for the points: across from it aligned, pulled past an end up or down horizontal, sideways vertical. An ellipse: a half-axis, the distance from the centre to an axis end (major or minor; with auto, text_at pulled across the major axis gives the major half-axis, pulled out past an end of it the minor one, the minor without text_at; previous_axis?: major|minor, the half-axis an earlier placement chose, kept while text_at is near the boundary between them; the reply's axis names the one chosen; with auto, when a driving dimension already holds one half-axis (or its whole axis), the other one, wherever text_at is; without its major axis line the major half-axis goes to the ellipse's own major end, without its minor axis line the minor half-axis is the minor radius); any other type, radius among them, the minor radius; an ellipse's axis line with auto: its length, the whole axis, wherever text_at is; half_axes?: bool (default true; false: with auto, the minor radius wherever text_at is, as before half-axes, which the Dimension tool sends with Draw ellipses with their axes off). An arc and one of its end points: the arc's length (type arc_length does it from the arc alone). A dimension the sketch already determines is refused (naming what determines it); if_redundant?: \"driven\" places it as a driven (reference) dimension instead. scale_sketch?: bool (the dimension tool sends the Sketch preference, on by default): when this is the sketch's first length dimension and nothing in the sketch fixes a size (no other driving length dimension, nothing fixed or projected), the whole sketch scales to the value instead of distorting: about the origin when the drawing is tied to it (joined to the origin, or constrained to a sketch axis), otherwise about the middle of the drawing, so it stays where it was drawn (#11043); scale_about_origin?: bool (default false; the dimension tool sends the Sketch preference) scales about the origin always, as before #11043. Returns measured in unit (mm or deg); param: the parameter that holds the value (for a driven dimension, its name, or null); driven: true for a driven dimension; type; expression: a driving dimension's value as stored; scaled: the factor when the sketch was scaled; axis: an ellipse's half-axis; defined; redundant: true when if_redundant placed it as driven, and in a 2D sketch determined_by: the constraints that determine it, as \"id (Name)\"; constraint: a 3D sketch dimension's id",
         sketch_target_doc!(),
     )),
     CommandSpec::new("sketch.constraint.horizontal_vertical", "Horizontal/Vertical", crate::checked!("sketch.constraint.horizontal_vertical", c_horizontal_vertical))
@@ -329,7 +329,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::equal)
         .contract(&EQUAL_CONTRACT)
         .output(output_schema_for::<EqualResult>)
-        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, a drawn 3D line with any line or a drawn 3D arc with any circle or arc, 2D curves and model edges included); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
+        .params(concat!("a, b: two lines (same length), two circles/arcs (same radius), two ellipses (both half-axes alike), or a 2D line and a circular arc (the line matches the length along the arc). In 3D, a drawn 3D line with any line or a drawn 3D arc with any circle or arc, 2D curves and model edges included. Or curves: [a 2D pair as above, or 3 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.parallel", "Parallel", crate::checked!("sketch.constraint.parallel", c_parallel))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -482,6 +482,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionTextResult>)
         .params(concat!("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)", sketch_target_doc!())),
     CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
+        .in_sketch_part()
         .icon("edit")
         .doc_only()
         .contract(&DIMENSION_TOLERANCE_CONTRACT)
@@ -628,6 +629,10 @@ fn edit_solved_reading<T, U>(
         .is_some_and(|(sketch, after, revision)| *sketch == id && std::sync::Arc::ptr_eq(after, &s.doc) && *revision == s.revision);
     let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
+    if !sk.diametral_tapers.is_empty() {
+        let ids: std::collections::HashSet<_> = sk.constraints.iter().filter(|c| !c.driven).map(|c| c.id.as_str()).collect();
+        sk.diametral_tapers.retain(|id| ids.contains(id.as_str()));
+    }
     let mut rep = steps.finish(&doc, &mut sk, left, analysis)?;
     let out = read(out, &sk);
     let gone = sk.drop_offset_leftovers();
@@ -699,6 +704,8 @@ impl EditSteps {
         if strict && let Some(shown) = shown_if_shrunk(s, doc, id, live_driven.as_ref(), &sk) {
             sk = shown;
         }
+        // A sketch from before offsets came to rest (#6611) would creep on with this edit.
+        sk.free_restless_offset_ends();
         // The stored sketch is solved for its stored values.
         let stored = sk.driving_values();
         // The constraints the sketch has before the edit: a conflict message must not name one the
@@ -758,8 +765,11 @@ impl EditSteps {
                 sk.refresh_offsets()?;
                 let solve = |sk: &mut Sketch| -> Result<SolveReport> {
                     let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                    let readings = DrivenReadings::of(sk);
                     let mut rep = counted_solve(sk, &Hold::default(), Some(&last.pos), first_analysis, None);
                     if offsets {
+                        // Only the last of the two solves is kept, and what the driven angles read there.
+                        readings.restore_angles(sk);
                         sk.refresh_offsets()?;
                         rep = counted_solve(sk, &Hold::default(), Some(&last.pos), analysis, None);
                     }
@@ -792,11 +802,30 @@ impl EditSteps {
             // Solved for the document's values, continuing from the stored solved state.
             Left::Solved | Left::Unsolved => {
                 let (vals, _) = doc.param_values_with(live_driven.as_ref());
+                let placed = offsets.then(|| sk.clone());
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
+                let mut unsolved = sk.clone();
                 #[cfg(test)]
                 solve_counts::record(analysis);
-                let rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                let mut rep = doc.solve_sketch_with_analysis(&vals, sk, &stored, None, analysis)?;
+                // An offset's end and its source's end that would push each other on for ever: the
+                // offset's ends slide instead (#6611), from where the edit left them, when the
+                // sketch solves that way.
+                let freed = placed.filter(|_| rep.keeps_orientation()).and_then(|mut placed| {
+                    let mut solved = sk.clone();
+                    solved.free_restless_offset_ends().then(|| {
+                        placed.offsets = solved.offsets;
+                        placed
+                    })
+                });
+                if let Some(mut slid) = freed {
+                    slid.refresh_offsets()?;
+                    let before = slid.clone();
+                    let again = doc.solve_sketch_with_analysis(&vals, &mut slid, &stored, None, analysis)?;
+                    if again.keeps_orientation() {
+                        (*sk, unsolved, rep) = (slid, before, again);
+                    }
+                }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
         };
@@ -882,7 +911,7 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
             let probed = if new.is_empty() { Vec::new() } else { conflict_probe(sk, &new) };
             let had: Vec<String> =
                 if probed.is_empty() { rep.failing.iter().filter(|id| pre.iter().any(|p| p == *id)).cloned().collect() } else { probed };
-            held = fixed_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
+            held = held_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
             if had.is_empty() {
                 return Err(EngineError::Other(format!(
                     "that would over-constrain the sketch (it conflicts with what the other constraints already determine){held}"
@@ -1702,6 +1731,7 @@ pub(crate) fn author_path_for_rebind(s: &Session, feature: &solidcraft_doc::Feat
         loop {
             match plane {
                 PlaneRef::Offset { base, .. }
+                | PlaneRef::Attached { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
                 | PlaneRef::Flipped { base, .. } => plane = base,
@@ -1944,6 +1974,16 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     Ok(out)
 }
 
+/// Evaluate the local attachment in the same placement on create and redefine.
+pub(super) fn resolve_attached_frame(s: &Session, plane: &PlaneRef) -> Result<cad_values::Plane> {
+    let model = s.model.state();
+    let doc = s.design_document();
+    let frame = s.active_component_frame();
+    let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, s.active_component, frame)?;
+    plane.frame_attachment(&doc, &mut state, s.active_component, &frame)?;
+    Ok(doc.resolve_plane_in(&s.doc.evaluation_values(), plane, 0, s.active_component, Some(&state))?)
+}
+
 /// `flip` of `sketch.create`: `None` keeps the plane's own side, otherwise the axis to turn
 /// about (`true`: about y when the plane's y axis points upward, so it stays up, else about x).
 pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
@@ -2010,6 +2050,12 @@ pub(super) fn sketch_on_plane_with_translation(
         super::component::to_active_frame(s, &mut kind);
     }
     let comp = s.active_component;
+    if p.get("attachment").is_some_and(|v| !v.is_null())
+        && let FeatureKind::Sketch { plane, .. } = &mut kind
+    {
+        super::construct::attach(s, p, "sketch.create", plane)?;
+        resolve_attached_frame(s, plane)?;
+    }
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
     if !s.selection.is_empty() {
@@ -2168,6 +2214,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         pending_joint_bases: s.pending_joint_bases.clone(),
         last_capture_state: s.last_capture_state.clone(),
         visibility: s.visibility.clone(),
+        bodies_hidden_together: s.bodies_hidden_together.clone(),
     }
 }
 
@@ -2438,6 +2485,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             pending_joint_bases: entry.pending_joint_bases.clone(),
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
+            bodies_hidden_together: entry.bodies_hidden_together.clone(),
             part: None,
             numbers: Vec::new(),
             section,
@@ -3855,6 +3903,7 @@ pub(super) struct SlotPlaced {
     pub(super) centres: [PointExprs; 2],
     pub(super) middle: PointExprs,
     pub(super) ends: [PointExprs; 2],
+    pub(super) overall: Option<[Vec2; 2]>,
 }
 
 /// Whether `e` names anything for a point to follow.
@@ -3901,14 +3950,31 @@ pub(super) fn slot_parts(
         }
         cons.push(add_c(sk, ConstraintKind::Equal { a: a0, b: a1 })?);
         let (k0, k1) = arc_centre(sk, a0).zip(arc_centre(sk, a1)).ok_or_else(|| bad(cmd, "the slot caps lost their centres"))?;
-        let axis = sk.add_line_pts(k0, k1, None)?;
+        // Points typed with expressions are fixed where they put them, and follow them (#29886).
+        let SlotPlaced { centres: [e0, e1], middle, ends, overall } = placed;
+        // An Overall Slot always keeps points at its two outer ends and spans its construction
+        // centre line between them through both arc centres (#35713); the other straight slots
+        // span between the arc centres (#7908). Allocate `mid` before the outer ends so its id
+        // stays unchanged.
+        let (axis, mid, end_pts) = if let Some([p0, p1]) = overall {
+            let mid = sk.add_point((c0 + c1) * 0.5, None)?;
+            let end0 = sk.add_point(p0, None)?;
+            let end1 = sk.add_point(p1, None)?;
+            let axis = sk.add_line_pts(end0, end1, None)?;
+            // Hold each outer end at its cap arc's midpoint (uniquely the outer extreme, so it
+            // cannot flip to the inner intersection on the supporting circle like PointOnCurve).
+            cons.push(add_c(sk, ConstraintKind::Midpoint { p: end0, l: a0 })?);
+            cons.push(add_c(sk, ConstraintKind::Midpoint { p: end1, l: a1 })?);
+            (axis, mid, Some([end0, end1]))
+        } else {
+            let axis = sk.add_line_pts(k0, k1, None)?;
+            let mid = sk.add_point((c0 + c1) * 0.5, None)?;
+            (axis, mid, None)
+        };
         if let Some(c) = sk.curves.get_mut(axis) {
             c.construction = true;
         }
-        let mid = sk.add_point((c0 + c1) * 0.5, None)?;
         cons.push(add_c(sk, ConstraintKind::Midpoint { p: mid, l: axis })?);
-        // Points typed with expressions are fixed where they put them, and follow them (#29886).
-        let SlotPlaced { centres: [e0, e1], middle, ends } = placed;
         // A middle between two fixed caps, or two fixed ends, is held there already: joined to a
         // point it lands on (the origin, for a slot drawn round it), it would only be redundant.
         let mut held = Vec::new();
@@ -3926,16 +3992,12 @@ pub(super) fn slot_parts(
         place_point(sk, Some(&k0), e0);
         place_point(sk, Some(&k1), e1);
         place_point(sk, Some(&mid), middle);
-        // An outer end is no point of the slot: one is added where the end was given, held on its
-        // cap and on the centre line (which runs on past the cap's centre), and fixed there.
-        for (exprs, (cap, at)) in ends.into_iter().zip([(a0, c0 - d * h), (a1, c1 + d * h)]) {
-            if !places(&exprs) {
-                continue;
+        if let Some([end0, end1]) = end_pts {
+            for (exprs, end) in ends.into_iter().zip([end0, end1]) {
+                if places(&exprs) {
+                    place_point(sk, Some(&end), exprs);
+                }
             }
-            let end = sk.add_point(at, None)?;
-            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: end, c: cap })?);
-            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: end, c: axis })?);
-            place_point(sk, Some(&end), exprs);
         }
         cons.extend(slot_width_dimension(sk, doc, a1, w, driven)?);
         extra = (sk.curves.get(axis).map(|c| c.id.clone()), sk.points.get(mid).map(|q| q.id.clone()));
@@ -3963,7 +4025,16 @@ fn slot_overall(s: &mut Session, p: &Value) -> Result<Value> {
     if a.dist(b) <= w {
         return Err(bad(cmd, "the slot must be longer than it is wide"));
     }
-    slot(s, p, cmd, a + d * (w / 2.0), b - d * (w / 2.0), w, driven.as_deref(), SlotPlaced { ends: [ea, eb], ..SlotPlaced::default() })
+    slot(
+        s,
+        p,
+        cmd,
+        a + d * (w / 2.0),
+        b - d * (w / 2.0),
+        w,
+        driven.as_deref(),
+        SlotPlaced { ends: [ea, eb], overall: Some([a, b]), ..SlotPlaced::default() },
+    )
 }
 
 fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4583,6 +4654,55 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
 }
 
+/// What keeps the geometry of the conflict of the constraints `conflict` (ids) in its place, in
+/// words to put after a refusal's list of them: [`joined_in_conflict`], then [`fixed_in_conflict`].
+pub(crate) fn held_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    format!("{}{}", joined_in_conflict(sk, conflict), fixed_in_conflict(sk, conflict))
+}
+
+/// The constraints among `conflict` (ids) that join a point to the sketch origin or to projected
+/// geometry, neither of which can move, in words to put after a refusal's list. A corner snapped
+/// there while drawing is held by a Coincident the person never asked for by name, and the ids
+/// alone do not say which of them that is (#17289). Empty when there is none, or too many
+/// constraints to be a set worth reading.
+fn joined_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    if conflict.len() > CONFLICT_PROBE_MAX {
+        return String::new();
+    }
+    let still = sk.fixed_points();
+    let origin = sk.point_index("origin");
+    // A point that cannot move, as the sentence calls it: a point fixed some other way is no join.
+    let anchor = |i: usize| {
+        let p = sk.points.get(i).filter(|_| still.get(i) == Some(&true))?;
+        if origin == Some(i) { Some("the sketch origin".to_string()) } else { p.link.as_ref().map(|_| format!("projected `{}`", p.id)) }
+    };
+    let id = |i: usize| sk.points.get(i).map(|p| format!("`{}`", p.id));
+    let joins: Vec<String> = sk
+        .constraints
+        .iter()
+        .filter(|c| conflict.contains(&c.id))
+        .filter_map(|c| {
+            let (point, to) = match c.kind {
+                ConstraintKind::Coincident { p, q } => match (anchor(p), anchor(q)) {
+                    (None, Some(to)) => (id(p)?, to),
+                    (Some(to), None) => (id(q)?, to),
+                    _ => return None,
+                },
+                ConstraintKind::PointOnCurve { p, c } if anchor(p).is_none() && sk.is_linked_curve(c) => {
+                    (id(p)?, format!("projected `{}`", sk.curves.get(c)?.id))
+                }
+                _ => return None,
+            };
+            Some(format!("{} joins {point} to {to}", c.id))
+        })
+        .collect();
+    match joins.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!("; {one}, which cannot move: delete it to free the point"),
+        Some((last, rest)) => format!("; {} and {last}, which cannot move: delete one of them to free its point", rest.join(", ")),
+    }
+}
+
 /// For a value change that the sketch refuses: when the conflicting constraints `conflict`
 /// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
 /// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
@@ -4676,7 +4796,7 @@ pub(crate) fn dimensions_holding(
 /// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
 /// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
 /// [`conflict_probe`] drops constraints. Empty when none takes part or there are too many to probe.
-pub(crate) fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
     // Projected geometry stays with its source: Fix/Unfix does not release it.
     let fixed: Vec<usize> = sk.curves.iter().enumerate().filter(|(_, c)| c.fixed && c.link.is_none()).map(|(i, _)| i).collect();
     if fixed.is_empty() || fixed.len() > CONFLICT_PROBE_MAX || conflict.len() > CONFLICT_PROBE_MAX {
@@ -4757,13 +4877,22 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b {
+    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
         return Err(bad(cmd, "that would over-constrain the sketch (it conflicts with what the other constraints already determine)"));
     }
     Ok(Some(determined_by(s, p, cmd, cid)))
+}
+
+/// The planar freedoms the target sketch has without constraint `cid`, when it has an offset with
+/// free ends: the edit that added `cid` may have freed them (#6611), and a count from before the
+/// edit lacks their freedoms.
+fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
+    let mut sk = sketch_store::read_for_command(s, p, cmd).ok().filter(|sk| sk.offsets.iter().any(|o| o.free_ends))?;
+    sk.constraints.retain(|c| c.id != cid);
+    Some(dof_now(&sk))
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as
@@ -5394,19 +5523,27 @@ fn c_equal(s: &mut Session, p: &Value) -> Result<Value> {
     let p = &super::sketch_project::project_operands(s, p, "sketch.constraint.equal", &["a", "b"])?;
     let cmd = "sketch.constraint.equal";
     let made = constrain(s, p, cmd, |sk| {
-        two_curves(sk, p, cmd)
-            .and_then(|ab| two_different(cmd, ab))
-            .and_then(|ab| equal_kinds(sk, ab, cmd))
-            .map(|(a, b)| ConstraintKind::Equal { a, b })
+        let (a, b) = two_different(cmd, two_curves(sk, p, cmd)?)?;
+        equal_kind(sk, a, b, cmd)
     })?;
     reply(cmd, EqualResult { made: EqualMade::Pair(made), param_warnings: Vec::new() })
 }
 
-/// Two curves Equal can compare (#24228): two lines (their lengths), two circles or arcs (their
-/// radii) or two ellipses (both half-axes). It reads any other curve's radius as 0, so another
-/// pair did nothing, or shrank a circle to a point. Designs that saved such a pair keep it as it
-/// was; only a new Equal is refused.
-fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize, usize)> {
+/// A line and an arc compare lengths (#37699). Store the line first regardless of pick order.
+fn equal_line_arc(sk: &Sketch, a: usize, b: usize) -> Option<ConstraintKind> {
+    match (&sk.curves.get(a)?.kind, &sk.curves.get(b)?.kind) {
+        (CurveKind::Line { .. }, CurveKind::Arc { .. }) => Some(ConstraintKind::EqualLineArc { a, b }),
+        (CurveKind::Arc { .. }, CurveKind::Line { .. }) => Some(ConstraintKind::EqualLineArc { a: b, b: a }),
+        _ => None,
+    }
+}
+
+/// Ordinary Equal compares lengths, radii or both half-axes (#24228). It reads any other
+/// curve's radius as 0. Designs that saved such a pair keep it as it was.
+fn equal_kind(sk: &Sketch, a: usize, b: usize, cmd: &str) -> Result<ConstraintKind> {
+    if let Some(kind) = equal_line_arc(sk, a, b) {
+        return Ok(kind);
+    }
     #[derive(PartialEq)]
     enum Size {
         Length,
@@ -5420,10 +5557,17 @@ fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize,
         _ => None,
     };
     match (size(a), size(b)) {
-        (Some(x), Some(y)) if x == y => Ok((a, b)),
+        (Some(x), Some(y)) if x == y => Ok(ConstraintKind::Equal { a, b }),
         _ => {
             let name = |c: usize| sk.curves.get(c).map(|c| c.id.clone()).unwrap_or_default();
-            Err(bad(cmd, format!("`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses", name(a), name(b))))
+            Err(bad(
+                cmd,
+                format!(
+                    "`{}` and `{}` can't be made equal: Equal takes two lines, two circles or arcs, or two ellipses. A line can also match the length along a circular arc.",
+                    name(a),
+                    name(b)
+                ),
+            ))
         }
     }
 }
@@ -5463,11 +5607,12 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
         let Some((&first, rest)) = curves.split_first() else { return Err(bad(cmd, "`curves` is empty")) };
         let mut out = Vec::new();
         for &c in rest {
-            equal_kinds(sk, (first, c), cmd)?;
-            let already =
-                sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Equal { a, b } if (a == first && b == c) || (a == c && b == first)));
-            if !already {
-                out.push(add_c(sk, ConstraintKind::Equal { a: first, b: c })?);
+            let kind = equal_kind(sk, first, c, cmd)?;
+            if rest.len() > 1 && matches!(kind, ConstraintKind::EqualLineArc { .. }) {
+                return Err(bad(cmd, "Equal takes a line and a circular arc only as a pair"));
+            }
+            if sk.same_constraint(&kind).is_none() {
+                out.push(add_c(sk, kind)?);
             }
         }
         Ok(out)
@@ -6133,6 +6278,36 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, result)
 }
 
+/// Origin, construction and sketch axes can all serve as the reference in a two-line dimension.
+fn dimension_axis(sk: &Sketch, i: usize) -> bool {
+    use solidcraft_sketch::LinkSource;
+    sk.curves
+        .get(i)
+        .and_then(|c| c.link.as_deref())
+        .and_then(|l| sk.link(l))
+        .is_some_and(|l| matches!(l.source, LinkSource::Axis { .. } | LinkSource::ConstructionAxis { .. } | LinkSource::SketchAxis { .. }))
+}
+
+/// For a taper the sign chooses the side of the axis. Neither the text position nor the
+/// direction in which either line was drawn should select the supplementary angle.
+pub(super) fn taper_angle(sk: &Sketch, a: usize, b: usize) -> Result<(ConstraintKind, f64)> {
+    let reference = |i: usize| sk.curves.get(i).map(|c| (dimension_axis(sk, i), c.centerline, c.construction));
+    let (a, b) = if reference(b) > reference(a) { (b, a) } else { (a, b) };
+    // Ask the sketch for the acute sector, keeping the reference first even for a clockwise turn.
+    for flip in [false, true] {
+        for (from, to, sign) in [(a, b, 1.0), (b, a, -1.0)] {
+            let sector = ConstraintKind::Angle { a: from, b: to, value: 0.0, flip };
+            if let Some(angle) = solidcraft_sketch::measure_dimension(sk, &sector)
+                && angle <= std::f64::consts::FRAC_PI_2
+            {
+                let value = sign * angle;
+                return Ok((ConstraintKind::Angle { a, b, value, flip }, value));
+            }
+        }
+    }
+    Err(bad("sketch.dimension", "cannot measure the taper angle"))
+}
+
 /// [`dimension`]'s reply, as the typed value the output schema describes.
 fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let cmd = "sketch.dimension";
@@ -6162,7 +6337,21 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // The model's optional-value compatibility stays untouched. A sheet value,
     // when explicitly supplied, must parse: an overlong/invalid expression must
     // not silently become an omitted value and drive the current measurement.
-    let value = if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { expr(p, "value") };
+    let taper = !s.sheet_sketching() && str_(p, "value").is_some_and(|v| v.contains(':'));
+    let value = if taper {
+        let ratio = req_expr(cmd, p, "value")?;
+        let definition = solidcraft_doc::expr::definition(&ratio);
+        let angle = solidcraft_doc::expr::diametral_taper_expression(definition.map_or(ratio.as_str(), |(_, rhs)| rhs))
+            .ok_or_else(|| bad(cmd, "enter a nonzero diameter change and a positive axial run, such as 1:10 or -1:10"))?;
+        Some(match definition {
+            Some((name, _)) => format!("{name} = {angle}").into(),
+            None => angle.into(),
+        })
+    } else if s.sheet_sketching() && p.get("value").is_some() {
+        Some(req_expr(cmd, p, "value")?)
+    } else {
+        expr(p, "value")
+    };
     if let Some(e) = &value {
         crate::cmd::features::typed(e.as_str()).map_err(|why| bad(cmd, format!("value: {why}")))?;
     }
@@ -6399,22 +6588,15 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 let (a0, a1) = line_pts(sk, a).unwrap_or_default();
                 let (b0, b1) = line_pts(sk, b).unwrap_or_default();
                 let (da, db) = (a1 - a0, b1 - b0);
-                if da.cross(db).abs() < 1e-9 * da.len() * db.len() && ty != "angle" {
+                if taper {
+                    taper_angle(sk, a, b)?
+                } else if da.cross(db).abs() < 1e-9 * da.len() * db.len() && ty != "angle" {
                     // Parallel lines: distance between them (a diameter about a centerline).
                     // The reference is a centerline, else an origin or sketch axis in either pick
                     // order, so the free line is the one kept parallel to it. Other linked lines
                     // (a projected edge) keep the pick order and get no Parallel.
                     let linked = |c: usize| sk.curves.get(c).is_some_and(|c| c.link.is_some());
-                    let axis = |c: usize| {
-                        sk.curves.get(c).and_then(|c| c.link.as_deref()).and_then(|l| sk.link(l)).is_some_and(|l| {
-                            matches!(
-                                l.source,
-                                solidcraft_sketch::LinkSource::Axis { .. }
-                                    | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
-                                    | solidcraft_sketch::LinkSource::SketchAxis { .. }
-                            )
-                        })
-                    };
+                    let axis = |c| dimension_axis(sk, c);
                     // A centerline comes first, then an axis, whichever was picked first.
                     let centerline = |c: usize| sk.curves.get(c).is_some_and(|c| c.centerline);
                     let a_ref = centerline(a) || (!centerline(b) && axis(a) && !linked(b));
@@ -6575,6 +6757,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             return Err(bad(cmd, "`far` takes a circle or arc measured from a point, a line or another circle or arc"));
         }
         let is_angle = k.is_angle();
+        if taper && (driven || !matches!(k, ConstraintKind::Angle { .. }) || !matches!(ty.as_str(), "angle" | "auto")) {
+            return Err(bad(cmd, "a diameter taper needs a driving angle between two lines"));
+        }
         // Projected geometry is sized by its source: a dimension on it alone can only measure.
         if !driven && only_projections(sk, &k) {
             if !str_(p, "if_redundant").is_some_and(|m| m.eq_ignore_ascii_case("driven")) {
@@ -6721,6 +6906,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         let name = k.name();
         let id = sk.add_constraint(k, Some(pname.clone()))?;
         new_id = id.clone();
+        if taper {
+            sk.diametral_tapers.insert(id.clone());
+        }
         // The distance holds one end of the line; it stays parallel to the linked line so the
         // whole line keeps that distance, unless something already sets its direction.
         if let Some((l, r)) = keep_parallel
@@ -6741,7 +6929,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         let value = solidcraft_sketch::measure_dimension(sk, &latest.kind).ok_or_else(|| bad(cmd, "could not measure the sheet dimension"))?;
         measured(latest.kind.is_angle(), value)
     } else {
-        solved_measure(s, p, cmd, &new_id).unwrap_or(current)
+        let (angle, unit) = solved_measure(s, p, cmd, &new_id).unwrap_or(current);
+        // Angle measurements wrap clockwise turns into the range 0 to 360 degrees.
+        if taper && angle > 180.0 { (round6(angle - 360.0), unit) } else { (angle, unit) }
     };
     if driven {
         return Ok(DimensionResult {
@@ -7646,6 +7836,15 @@ pub(super) fn exact_curve_length(sk: &Sketch, ci: usize) -> Option<f64> {
     (length.is_finite() && length > 0.0).then_some(length)
 }
 
+/// Free-form sketch curve `ci` in space, as its exact pieces in order: what Measure finds its
+/// distance to another item on. `None` for a curve with no exact form.
+pub(super) fn exact_curve_path(sk: &Sketch, ci: usize, plane: &cad_values::Plane) -> Option<Vec<solidcraft_kernel::PathSeg>> {
+    match sk.exact_segs(ci) {
+        Some(segs) => Some(segs.iter().map(|seg| solidcraft_kernel::PathSeg::of_sketch(plane, seg)).collect()),
+        None => solidcraft_kernel::curve_path(&super::sketch_rational::record_in_space(sk, ci, plane)?, [0.0, 1.0]).ok(),
+    }
+}
+
 /// Compute the model-space detach offset along the exact curve `ci` starting at endpoint `pi`,
 /// capped at half the curve's real arc length via `solidcraft_kernel::curves`.
 fn real_curve_detach_offset(sk: &Sketch, ci: usize, pi: usize, target_mm: f64) -> Option<Vec2> {
@@ -7988,7 +8187,14 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         };
         picked.into_iter().map(moved).collect()
     };
-    let (moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    // A point of a rebuilt offset that the offset no longer needs is gone from the sketch.
+    let kept = sketch_store::read(&s.doc, id)?;
+    for row in &mut moved {
+        if row.point.as_deref().is_some_and(|point| kept.point_index(point).is_none()) {
+            *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
+        }
+    }
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 

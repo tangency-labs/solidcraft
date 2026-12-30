@@ -26,9 +26,10 @@ fn refusal(s: &Session, name: &str) -> Option<String> {
 /// them, `Gap`, was then changed to 0, which 0.69.0 refused to join, and it saved the two apart.
 ///
 /// The plate has `6000 - 160 pi` mm³ and the part above it `5 (600 - A)`, with `A` the area inside the
-/// spline, 50.25996686776741 mm² (derived at `a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins`).
-/// Joined, the four sides are whole faces again: 7 + 7 faces less the two that meet and the four
-/// sides. The design opens as saved, the note says it came out differently, and Undo shows it joined.
+/// spline, 50.25996686776741 mm² (derived at
+/// `a_top_raised_round_a_hole_whose_rim_lies_off_its_wall_joins`). Joined, the four sides are whole
+/// faces again: 7 + 7 faces less the two that meet and the four sides. The design opens as saved, then
+/// shows it joined, the note naming the step that builds now, and Undo shows it as saved.
 #[test]
 fn a_join_round_a_loose_hole_rim_refused_by_0_69_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loose-hole-rim-join-refused-0.69.0.sc");
@@ -40,9 +41,10 @@ fn a_join_round_a_loose_hole_rim_refused_by_0_69_0_builds_when_its_design_is_ope
     assert!(refusal(&s, "Combine1").is_some(), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert_eq!(refusal(&s, "Combine1"), None, "it builds now");
-    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!(said.contains("Rise is no longer a body of its own"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Plate");
     holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Plate", plate + rise, 8)]);
 }

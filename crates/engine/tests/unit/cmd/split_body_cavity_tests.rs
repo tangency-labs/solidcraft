@@ -122,8 +122,8 @@ fn a_ball_loose_in_a_cut_cavity_comes_out_once_beside_another() {
 
 /// `split-beside-a-cavity-refused-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: a ball
 /// of radius 2 half sunk in the top of a block of 20 x 10 x 10, the block split by a circle, then
-/// made 14 high, which closes the dent to a cavity and had the split refused. It opens as it was
-/// saved and says so; Undo takes the rebuilt one, which is split.
+/// made 14 high, which closes the dent to a cavity and had the split refused. It opens split, the
+/// note naming the step that builds now, and Undo shows it as it was saved.
 #[test]
 fn a_split_refused_by_0_72_0_builds_when_rebuilt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-beside-a-cavity-refused-0.72.0.sc");
@@ -132,10 +132,10 @@ fn a_split_refused_by_0_72_0_builds_when_rebuilt() {
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
     let (block, core) = (2800.0 - 32.0 / 3.0 * PI, 56.0 * PI);
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Two");
     let got = volumes(&s);
     assert!(same(&got, &[block]), "as saved: {got:?} for {block}");
-    assert!(said.contains("Two came out differently"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let got = volumes(&s);
     assert!(same(&got, &[core, block - core]), "rebuilt: {got:?} for {core} and {}", block - core);
 }

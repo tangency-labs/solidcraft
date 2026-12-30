@@ -387,6 +387,8 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// The turn's button flips the row's item half a turn (⇅: an Endplate Connector's plate), not a quarter.
+    pub flip: bool,
     /// How many rows show before the list scrolls; None: ten.
     pub rows: Option<u8>,
 }
@@ -471,6 +473,8 @@ pub enum Accessory<'a> {
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
+        /// The row whose [`Readout::action`] was pressed.
+        acted: &'a mut Option<usize>,
     },
     ValidatedExpression {
         label: &'a str,
@@ -696,6 +700,7 @@ impl Report {
 }
 
 /// A named value that can be copied, selected or linked to an object under the pointer.
+#[derive(Default)]
 pub struct Readout {
     pub key: String,
     pub name: String,
@@ -707,6 +712,22 @@ pub struct Readout {
     /// Drawn in the error colour: a row standing for something refused (a face the view rings
     /// in that colour while the row is under the pointer).
     pub flagged: bool,
+    /// The row's own button at its end, such as Keep.
+    pub action: Option<ReadoutAction>,
+    /// A line under the row, such as why it has no value: in the error colour when `flagged`.
+    pub note: Option<String>,
+}
+
+/// A button at the end of a [`Readout`]'s row. `{namespace}:{key}:{row key}` names it for
+/// automation.
+pub struct ReadoutAction {
+    pub key: &'static str,
+    pub label: String,
+    /// Drawn in place of the label.
+    pub icon: Option<&'static str>,
+    /// What it does, or why it is off.
+    pub help: String,
+    pub enabled: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.
@@ -855,8 +876,7 @@ pub enum Control<'a> {
         label: &'a str,
         bold: &'a mut bool,
         italic: &'a mut bool,
-        bold_enabled: bool,
-        names: [&'a str; 3],
+        names: [&'a str; 2],
     },
     TextAlignment {
         label: &'a str,

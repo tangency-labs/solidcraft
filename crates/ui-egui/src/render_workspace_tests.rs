@@ -3874,6 +3874,50 @@ fn creating_parameter_group_preserves_cpu_reflection_bindings() {
     assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_extra)));
 }
 
+/// Keeping a measurement takes an id and changes nothing a picture shows: what was set for the
+/// bodies stays set, also once the measurement is deleted, undone or kept again.
+#[test]
+fn keeping_a_measurement_preserves_cpu_reflection_bindings() {
+    use solidcraft_engine::render::job::ReflectionMode;
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Target"})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    setups::save(&mut h.app).unwrap();
+    cpu::set_reflection(&mut h.app, "Target", Some(ReflectionMode::Mirror)).unwrap();
+    let baseline = image_request(&h.app).unwrap();
+    let source = h.app.session.doc.clone();
+    let keep = |h: &mut Harness| {
+        let volume = json!({"value":"volume","items":[{"type":"body","body":"Target"}]});
+        h.app.run("measurement.add", volume).unwrap()["id"].as_u64().unwrap()
+    };
+    let same = |h: &Harness| setups::same_model_source(&h.app, &Arc::downgrade(&source));
+
+    let first = keep(&mut h);
+    assert!(h.app.session.doc.next_id > source.next_id, "keeping a measurement allocates an id");
+    assert!(same(&h), "kept");
+    h.app.run("measurement.delete", json!({"measurement":first})).unwrap();
+    assert!(same(&h), "deleted again");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(same(&h), "undone");
+    assert!(keep(&mut h) > first, "an undone id is not given again");
+    assert!(same(&h), "kept again");
+    setups::sync_revision(&mut h.app);
+    let after = image_request(&h.app).expect("a kept measurement must not make a CPU reflection binding stale");
+    assert_eq!(after["raytrace"]["reflections"], baseline["raytrace"]["reflections"]);
+
+    // An id nothing accounts for still counts, and so does a change of the model beside it.
+    let mut bumped = (*h.app.session.doc).clone();
+    bumped.next_id += 1;
+    let kept = std::mem::replace(&mut h.app.session.doc, Arc::new(bumped));
+    assert!(!same(&h), "an unrelated id");
+    h.app.session.doc = kept;
+    h.app.run("appearance.assign", json!({"bodies":["Target"],"color":"#123456"})).unwrap();
+    assert!(!same(&h), "another material");
+}
+
 #[test]
 fn nested_parameter_groups_and_namespace_renames_handle_cpu_reflection_bindings() {
     use solidcraft_engine::render::job::ReflectionMode;
@@ -17176,13 +17220,14 @@ fn a_restored_render_projection_is_selected_before_its_first_card_paint() {
     assert_eq!(h.app.ui.up_axis, camera.up);
 }
 
-/// #28321: the frame size chip sat on the step bar and hid a step.
+/// #28321: the frame size and lens chips covered the step bar and the Shots strip.
 #[test]
-fn the_frame_size_chip_stays_below_the_step_bar() {
+fn the_frame_chips_stay_clear_of_the_step_bar_and_panels() {
     use crate::ui_kit::LayoutMode;
     for mode in [LayoutMode::Floating, LayoutMode::Docked] {
-        for (width, height) in [(1536, 930), (900, 600)] {
+        for (width, height, scale) in [(1536, 930, 2.5), (900, 600, 1.0)] {
             let mut h = frame_editor_fixture();
+            h.screen_scale = Some(scale);
             h.app.ui.layout = mode;
             h.call("ui.resize", json!({"width":width,"height":height}));
             h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
@@ -17190,6 +17235,52 @@ fn the_frame_size_chip_stays_below_the_step_bar() {
             let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
             let chip = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_size_chip"))).unwrap();
             assert!(chip.top() >= bar.bottom(), "{mode:?} {width}x{height}: chip {chip:?} over bar {bar:?}");
+            let shots = crate::scenario::rect_of("render:shots_strip").unwrap();
+            let lens = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_lens_chip"))).unwrap();
+            assert!(lens.bottom() <= shots.top(), "{mode:?} {width}x{height}: lens {lens:?} over Shots {shots:?}");
+            let navigation = h.app.viewport.layout.as_ref().unwrap().navigation;
+            assert!(!lens.intersects(navigation), "{mode:?} {width}x{height}: lens {lens:?} over navigation {navigation:?}");
+            for panel in crate::shell::left_panels(&h.app) {
+                assert!(!panel.intersects(chip) && !panel.intersects(lens), "{mode:?} {width}x{height}: {panel:?} covers {chip:?} or {lens:?}");
+            }
         }
     }
+}
+
+#[test]
+fn frame_chips_use_smaller_free_regions_and_hide_only_what_does_not_fit() {
+    use crate::panel_runtime::{logical_rect, resolve_usable_region};
+    use egui::{Pos2, Rect, Vec2, pos2, vec2};
+
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+    let panel = Rect::from_min_max(pos2(200.0, 0.0), pos2(400.0, 600.0));
+    let usable = resolve_usable_region(logical_rect(viewport), &[logical_rect(panel)]).unwrap();
+    let layout =
+        crate::viewport_layout::Layout::host_with_axis(viewport, &usable, crate::prefs::NavigatorStyle::Axes, Vec2::ZERO, Rect::NOTHING, false);
+    let chips = |width, height| {
+        let frame = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+        assert!(!layout.drawable.intersects(frame));
+        let ctx = crate::fonts::test_context();
+        for _ in 0..3 {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                shot::frame_chips(ui, Some(&layout), frame, "Custom · 1024 × 768", "35°");
+            });
+        }
+        let rect = |id: &str| ctx.memory(|m| m.area_rect(egui::Id::unique(id)));
+        let size = rect("render_frame_size_chip");
+        let lens = rect("render_frame_lens_chip");
+        for bounds in [size, lens].into_iter().flatten() {
+            assert!(frame.contains_rect(bounds) && !panel.intersects(bounds), "{bounds:?} outside the visible part of {frame:?}");
+        }
+        (size, lens)
+    };
+    let (size, lens) = chips(250.0, 300.0);
+    let (size, lens) = (size.unwrap(), lens.unwrap());
+    assert!(size.bottom() < lens.top());
+    assert!(chips(size.width() + 2.0, 300.0).0.is_some());
+    let narrow = chips(size.width() - 10.0, 300.0);
+    assert!(narrow.0.is_none() && narrow.1.is_some());
+    let short = chips(size.width() + 2.0, size.height() + 2.0);
+    assert!(short.0.is_some() && short.1.is_none());
+    assert_eq!(chips(10.0, 10.0), (None, None));
 }

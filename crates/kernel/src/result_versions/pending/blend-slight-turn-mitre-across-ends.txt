@@ -1,0 +1,1 @@
+blend: two rounds meeting at a slight turn on a shared plane build a certified mitre across their corner vertices when the B-rep side edge sits within tolerance of both rounds (#43355)
