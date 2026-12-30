@@ -138,9 +138,11 @@ exact face history.
    A missing or ambiguous pick leaves the reference unresolved.
 5. nothing: the feature fails and asks for the face to be picked again (`DocError::Reselect`).
 
-A face that was split into several pieces on one body finds nothing: the reference's point never
-chooses between them. Nor does a face that was merged into another, which has the name only as an
-alias; when the two part again, the reference finds its face.
+A face that was split into several pieces on one body finds nothing: the reference's point doesn't
+choose between them. The exception is a feature saved before a pattern's or mirror's copy could split
+a face (`Feature::plain_face_names`): its name still means the one piece the point lies on. A face
+that was merged into another finds nothing either, as the other has the name only as an alias; when
+the two part again, the reference finds its face.
 
 An edge name is found as the edge between the two faces it names, each found as above: when
 exactly one edge runs between them it is that edge, even after a split of one of its faces. Where
@@ -258,7 +260,8 @@ Designs saved before format 14 stored names worked out from geometry, and a few 
 face that history names differently (a tube's outer wall was named after the sketch curve nearest
 its centre, its inner circle). Migrating such a design marks those names (`?F2:top#2`), and a
 marked name finds no face or edge: the feature that uses it fails and asks for its reference to be
-picked again, which stores the exact name.
+picked again, which stores the exact name. Only Delete Face can go on without that, with the one face
+its saved point lies on.
 
 Their features also keep naming the pieces they split a body into in the kernel's shell order
 (`Feature::shell_piece_order`, set by the migration): the body names stored after them (fillet and

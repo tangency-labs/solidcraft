@@ -56,7 +56,8 @@ Tried in 0.76.0: something is built on the middle one of three, then one edit is
 ## 1. When a name is gone, fall back by lineage, never by geometry alone
 
 SolidCraft follows most of this rule now. A feature whose stored name finds nothing, or several
-pieces, stops and asks for the reference again (`DocError::Reselect`, since #11351). A sketch's link
+pieces, stops and asks for the reference again (`DocError::Reselect`, since #11351), but for the cases
+below and in change 5. A sketch's link
 to a projected edge whose name is gone "keeps its last geometry ... it does not take whichever edge
 is nearest now" (`docs/book/src/dev/naming.md`).
 
@@ -210,8 +211,12 @@ nothing left to compare.
 
 ## 5. A split pick resolves to all its pieces
 
-When a named face or edge was split, SolidCraft asks for it again. The stored point doesn't choose
-between the pieces of one face (`locate_in` in `crates/doc/src/name_lookup.rs`). Three kinds of
+When a named face or edge was split, SolidCraft mostly asks for it again. The stored point doesn't
+choose between the pieces of one face (`locate_in` in `crates/doc/src/name_lookup.rs`), with two
+exceptions. A face that only says where a surface lies, such as an extrude's From or To or a hole's
+start, goes on with the piece at the point, or the nearest one when the pieces lie in one plane
+(`locate_level_face_on_body`). So does a name some older designs saved, with the piece the point lies
+on (`Feature::plain_face_names`). Three kinds of
 reference take every piece already: a blend's, when the pieces of its edge join end to end in one
 chain (`recover_split_edge`); an Offset Faces list that picked every piece of the face
 (`whole_split_face_points`); and an attached sketch's, while the pieces lie in one plane
