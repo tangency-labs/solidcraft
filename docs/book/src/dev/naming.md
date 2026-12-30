@@ -64,8 +64,11 @@ curve the profile segment lies on exactly; nothing is sampled.
   their least face name, not the kernel's shell order (which an upstream edit can swap; see
   [Older designs](#older-designs)). A cut made since #29302 that first splits a single body gives
   the body's name to its largest piece, and keeps it on that piece afterwards (`name_kept_by`); a
-  cut that first splits several bodies keeps the order of their faces. A Split Body made since #39553
-  gives the name to its largest piece in the same way, unless `keep_name_at` picks another or a whole
+  cut that first splits several bodies keeps the order of their faces. The cut knows that piece by
+  the least face it made on it and, since #43524, also by the least face of the body that only that
+  piece holds (a bar's end): the cut's faces are named after the curves of its profile, so after its
+  outline is drawn anew only that face of the body still tells the piece. A Split Body made
+  since #39553 gives the name to its largest piece in the same way, unless `keep_name_at` picks another or a whole
   solid cuts, whose inside keeps the name. A copy of a cut, a join or a split carries the record, with
   the ids and face names of the copied features. A cut or a join pasted without the feature that made
   the body chooses the largest piece anew.
@@ -95,6 +98,9 @@ is not known exactly (a loft's sides, a coil's or pipe's generated profile, a ho
 named the old way, from geometry, and its names are marked **unverified** (`model.faces` reports
 `exact: false`). A reference that resolves through an unverified name while its stored point no
 longer lies on the face says so: `face ... was found by geometry, not exact history; check it`.
+The feature on which a solid loses its history says so too, on its own row in the timeline
+(`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
+features never report one.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
 lies on, where it lies on one, as later features' stored names mean.
