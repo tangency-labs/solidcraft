@@ -118,6 +118,15 @@ COMMON = {"solid." + c for c in ("box cylinder sphere cone torus extrude revolve
                                  "mirror sweep loft pattern.rectangular pattern.circular pattern.path remove").split()}
 
 
+# What such a case is with the setting left out, by the builds' own default, worked out by hand; and what went on where a build differs.
+# Both builds keep the far edge of the face beside a new fillet: the ball touches that edge instead of the face past it.
+LEFT_OUT = {
+    # Ball 6.9 inside the wall R7, its centre 0.1 off the axis, touching the boss's foot at 2.7.
+    "3435-fillet-larger-than-top-ring": (7187.433698, "rolls past the far edge without saying so, although the default is to keep it"),
+    # Ball 4 against the basin's sloped wall, touching the rim's outer edge.
+    "1080-fillet-sloped-basin-1-mm-rim-r4": (144516.393593, "rolls past the far edge without saying so, although the default is to keep it"),
+    "012-variable-into-rounded-corner": (None, "can't follow the smooth chain of edges, rounds the picked edge alone and says so in a warning"),
+}
 SHAPED = (RIGHT, WRONG, OTHER, UNDECIDED, BUILT)
 
 
@@ -497,6 +506,11 @@ def one(case, clis, timeout):
     return one_as_given(case, clis, timeout)
 
 
+def differ(volumes):
+    a, b = volumes
+    return a is None or b is None or abs(a - b) > SAME_VOLUME * max(abs(a), abs(b))
+
+
 def outdated(row):
     """A case that asked for a refusal, which the old build gives: that the new one builds is a change, not a gain."""
     return {**row, "finding": CHANGED} if row.get("outdated") and row["finding"] == "better" and row["old"]["verdict"] == REFUSED else row
@@ -536,6 +550,9 @@ def report(rows, names):
     ran = len(rows) - n["not run"]
     out = [f"# {new} beside {old}: {ran:,} parts", ""]
     out.append(f"**{len(worse):,} of {ran:,} are worse on {new}:** {n['wrong shape']} wrong without a message, {n[OPENS_DIFFERENTLY]} saved designs that come out differently, {n['refused'] + n[LOST] + n[CRASHES]} refused, {n[FELL_BACK]} that fell back to the old kernel, {sum(map(is_slower, rows))} slower. A part can be in more than one of these.")
+    apart = [f"{n[k]} {what}" for k, what in ((OTHER, "where a check fails that isn't about the shape"), (UNDECIDED, "that the kernel's own check can't decide"), (DIFFERS, "whose measures differ"), (NOT_CHOSEN, "that differ from the rule we chose")) if n[k]]
+    if apart:
+        out.append(f"Not counted as worse for that, and listed by name below: {', '.join(apart)}.")
     beside = [r for r in worse if is_slower(r) and r["finding"] != "slower"]
     out += ["", "| What | Parts | Common ones |", "|---|---|---|"]
     words = {"as good": "right on both, and not slower", "better": f"right only on {new}", "wrong shape": f"wrong on {new} without a message, not on {old}",
@@ -581,7 +598,11 @@ def report(rows, names):
         out += ["", "## Another result when a setting is left out", "", "Graded with the setting named on both builds. With the case as it is:", ""]
         for r in left:
             setting = ", ".join(f"{k}: {v}" for k, v in r["left_out"]["setting"].items())
-            out.append(f"- `{r['case']}` (without `{setting}`): volume " + ", ".join(f"{v:.9g} on {n}" if v is not None else f"none on {n}" for v, n in zip(r["left_out"]["volumes"], names)))
+            line = f"- `{r['case']}` (without `{setting}`): volume " + ", ".join(f"{v:.9g} on {n}" if v is not None else f"none on {n}" for v, n in zip(r["left_out"]["volumes"], names))
+            right, what = LEFT_OUT[r["case"].rsplit("/", 1)[-1]]
+            if right:
+                line += f"; worked out by hand {right:.9g}"
+            out.append(f"{line}. {old} {what}." if differ(r["left_out"]["volumes"]) else line)
     for k, title in (("wrong shape", "Wrong without a message"), (OPENS_DIFFERENTLY, "Saved designs that come out differently"), ("refused", f"Refused, right on {old}"), (LOST, f"Refused, built on {old} but for another check"), (CRASHES, f"Crashes, not right on {old} either"), (FELL_BACK, "Fell back to the old kernel"),
                      ("slower", "Slower"), (NOT_CHOSEN, "Differs from the rule we chose"), (CHANGED, "Changed behaviour"), (OTHER, "Built, but another check fails"), (REWORDED, "Refused as expected, but at another step or as not supported"), (UNDECIDED, "The kernel's check can't decide"), (BUILT, "Built where a refusal was expected"), (DIFFERS, "Measures differ, same checks passed on both"), ("wrong on both", "Not as expected on both")):
         some = [r for r in rows if r["finding"] == k]

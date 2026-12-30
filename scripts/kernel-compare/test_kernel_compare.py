@@ -258,6 +258,16 @@ class Grading(unittest.TestCase):
         self.assertIn(" 3 slower.", text)
         self.assertIn("## Slower, and listed under another finding too", text)
         self.assertTrue(worse)
+        self.assertIn("Not counted as worse for that, and listed by name below: 1 that the kernel's own check can't decide, 1 whose measures differ.", text)
+
+    def test_a_setting_left_out_is_shown_with_what_is_right(self):
+        self.assertEqual(set(compare.LEFT_OUT), set(compare.STATED))
+        side = {"verdict": compare.RIGHT, "seconds": 0.1, "volume_mm3": 7120.78894}
+        row = {"case": "fillets/3435-fillet-larger-than-top-ring", "group": "fillets", "common": True, "mesh_opened": False, "old": side, "new": dict(side), "finding": "as good", "worked_out_mm3": 7120.78894, "path": "c",
+               "left_out": {"setting": {"overflow": "roll_past"}, "volumes": [7120.78894, 7187.4337]}}
+        self.assertIn("worked out by hand 7187.4337. a rolls past the far edge without saying so", compare.report([row], ("a", "b"))[0])
+        row["left_out"]["volumes"] = [7187.4337, 7187.4337]
+        self.assertNotIn("without saying so", compare.report([row], ("a", "b"))[0])
 
     def test_a_whole_round_where_the_case_reduces_is_changed_behaviour(self):
         name, whole = "4782-fillet-two-end-verticals-past-a-full-round-reduce-fit", 24000 - compare._R10
