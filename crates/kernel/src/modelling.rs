@@ -1655,6 +1655,45 @@ mod tests {
         });
     }
 
+    /// The makers that were called past the router are held to the rule as well: in the probe's work
+    /// they refuse its own cube, or make nothing from nothing, and take solidcore's cube. A
+    /// rectangle 1 by 2 turned about its side is a cylinder of 2 pi in solidcore's work and nothing
+    /// in the probe's.
+    #[test]
+    fn makers_once_called_past_the_router_are_held_to_the_rule_too() {
+        use crate::bead::{self, BeadFace, End, OutsideCorners};
+        use crate::held_kernel::WorkKernel;
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let v = Vec3::new;
+        let probe = WorkKernel::only(std::sync::Arc::new(ProbeKernel));
+        let make = || box_solid(v(0.0, 0.0, 0.0), v(10.0, 10.0, 10.0)).unwrap();
+        let (own, probes) = (make(), probe.run(make));
+        let refused = |e: &crate::KernelError| matches!(e, crate::KernelError::Refused { kernel, .. } if kernel == NAME);
+        let ends = [End::default(); 2];
+        let corner = OutsideCorners::default();
+        let weld = |b: &Body| bead::weld(b, &[], BeadFace::Arc(0.0), &[], &[], ends, &corner).map(drop);
+        let among = |b: &Body| bead::weld_among(&[b], &[], BeadFace::Arc(0.0), &[], ends, &[], &[], &corner).map(drop);
+        let shelled = |b: &Body| shell_outward(b, &[v(5.0, 5.0, 10.0)], 1.0).map(drop);
+        let parts = |b: &Body| crate::rounded_parts(b, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)).map(drop);
+        let seams = |b: &Body| crate::seam_ends_set_apart(b).map(drop);
+        let rod = || crate::revolve_about_axis(Vec3::ZERO, v(0.0, 0.0, 1.0), &[[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [0.0, 2.0]]);
+        let makers: [(&str, &dyn Fn(&Body) -> Result<()>); 5] =
+            [("weld", &weld), ("weld_among", &among), ("shell_outward", &shelled), ("rounded_parts", &parts), ("seam_ends_set_apart", &seams)];
+        probe.run(|| {
+            for (name, maker) in makers {
+                assert!(refused(&maker(&probes).unwrap_err()), "{name} takes the probe's cube");
+                assert!(!maker(&own).is_err_and(|e| refused(&e)), "{name}: solidcore says itself what it thinks of its cube");
+            }
+            assert!(refused(&crate::sew(&[]).unwrap_err()));
+            assert!(refused(&crate::bridge(&[], &[], [solidcraft_kernel_api::Continuity::G0; 2], [1.0; 2]).unwrap_err()));
+            assert!(rod().is_empty());
+        });
+        let rod = rod();
+        assert_eq!(rod.len(), 1);
+        let volume = crate::measure::measure_mass(&rod[0]).unwrap().volume;
+        assert!((volume - 2.0 * std::f64::consts::PI).abs() < 1e-6, "{volume}");
+    }
+
     /// Where bodies cross by design the work's kernel takes the other's in: named by the caller,
     /// or the box a cut at a plane makes for itself. The loopback's work: a ball of radius 3
     /// inside a block of 1000 cut out of it, and the block halved.
