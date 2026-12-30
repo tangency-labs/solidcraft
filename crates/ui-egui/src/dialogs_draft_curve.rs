@@ -13,6 +13,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::LinkSource;
 use solidcraft_ui_intent::NodeId;
 use solidcraft_ui_intent::form::registration::{Input, Registration, Route, Visit};

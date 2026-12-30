@@ -109,7 +109,7 @@ fn the_dialog_makes_the_curve_and_edit_changes_it_in_place() {
     let w = &st.sketch(sid).unwrap().sketch.wires[0];
     assert_eq!(w.id, wire);
     // The kernel's points lie on the circle z = -5 to its fit, 1e-5.
-    assert!(w.polyline(1e-2).iter().all(|q| (q.z + 5.0).abs() < 1e-4));
+    assert!(w.pts.iter().all(|q| (q.z + 5.0).abs() < 1e-4));
     drop(st);
     // Reopened, the flipped axis is Z with Flip on again.
     assert!(edit(&mut h.app, link));
