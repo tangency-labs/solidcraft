@@ -58,15 +58,15 @@ pub(crate) fn keys_in_a_field(app: &mut SolveApp, ctx: &egui::Context) -> Vec<us
     }
     let presses: Vec<_> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
     let mut ran = Vec::new();
-    for (index, press) in presses.iter().enumerate() {
-        let function_key = press.key.name().strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
-        if !(press.modifiers.alt || press.modifiers.command || function_key) {
+    for (index, chord) in presses.iter().enumerate() {
+        let function_key = chord.key.name().strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
+        if !(chord.modifiers.alt || chord.modifiers.command || function_key) {
             continue;
         }
-        let bound = crate::keymap::commands_for(app, &crate::keymap::key_name(press.key, press.modifiers));
+        let bound = crate::keymap::commands_for(app, &crate::keymap::key_name(chord.key, chord.modifiers));
         if let Some((_, key)) = COMMANDS.iter().find(|(id, _)| bound.contains(id)) {
             // Held down, the key changes the side once.
-            if !press.repeat {
+            if !chord.repeat {
                 press(app, *key);
             }
             ran.push(index);
