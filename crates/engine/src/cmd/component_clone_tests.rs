@@ -3641,56 +3641,79 @@ fn a_hole_following_a_bolt_parameter_is_pasted_at_its_size() {
     }
 }
 
-/// A component `Part`: a 40 x 40 x 5 plate whose top is z = 0, and on it what `wall` makes of the
-/// lines (10, 10)-(30, 10) and (10, 20)-(30, 20) of a sketch at z = 0.5. With no operation given
-/// the wall joins the plate.
-fn ribbed_plate(cmd: &str, wall: &Value) -> (Session, u64) {
+/// Where a wall's two lines l1 and l2 are drawn on the plate of [`ribbed_plate`]: at y = 10 and 20
+/// just above its top, where nothing else is in the sketch plane, or at y = 50 and 45 beside it.
+#[derive(Clone, Copy, Debug)]
+enum Drawn {
+    Above,
+    Beside,
+}
+
+/// A component `Part`: a 40 x 40 x 5 plate whose top is z = 0, and what `wall` makes of two lines from
+/// x = 10 to 30. With no operation given the wall joins the plate.
+fn ribbed_plate(cmd: &str, wall: &Value, drawn: Drawn) -> (Session, u64) {
     let mut s = Session::default();
     let part = component(&mut s, "Part");
     run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
-    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0.5],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Lines"}));
-    run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]}));
-    run(&mut s, "sketch.line", json!({"points":[[10,20],[30,20]],"ids":["l2"]}));
+    let (z, y1, y2) = match drawn {
+        Drawn::Above => (0.5, 10, 20),
+        Drawn::Beside => (-2.5, 50, 45),
+    };
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Lines"}));
+    run(&mut s, "sketch.line", json!({"points":[[10,y1],[30,y1]],"ids":["l1"]}));
+    run(&mut s, "sketch.line", json!({"points":[[10,y2],[30,y2]],"ids":["l2"]}));
     run(&mut s, "sketch.finish", json!({}));
-    let mut params = json!({"sketch":"Lines","curves":["l1"],"thickness":2,"name":"Wall"});
-    params.as_object_mut().unwrap().extend(wall.as_object().unwrap().clone());
-    run(&mut s, cmd, params);
+    run(&mut s, cmd, wall_params("Lines", wall));
     run(&mut s, "component.activate", json!({"component":0}));
     (s, part)
 }
 
-/// The rib or web of component `part`: its feature, and the name of its thickness.
-fn wall_of(s: &Session, part: u64) -> (u64, String) {
+fn wall_params(sketch: &str, wall: &Value) -> Value {
+    let mut params = json!({"sketch":sketch,"curves":["l1"],"thickness":2});
+    params.as_object_mut().unwrap().extend(wall.as_object().unwrap().clone());
+    params
+}
+
+/// The rib or web of component `part`: its feature, its sketch and the name of its thickness.
+fn wall_of(s: &Session, part: u64) -> (u64, String, String) {
     let is_wall = |f: &&solidcraft_doc::Feature| f.component == part && matches!(f.kind, solidcraft_doc::FeatureKind::Rib { .. });
     let wall = s.doc.features.iter().find(is_wall).unwrap();
-    let solidcraft_doc::FeatureKind::Rib { thickness, .. } = &wall.kind else { unreachable!() };
-    let named = wall.param_names.iter().find(|n| s.doc.param(n).is_some_and(|p| p.expr == *thickness)).unwrap_or(&wall.param_names[0]);
-    (wall.id, named.clone())
+    let solidcraft_doc::FeatureKind::Rib { sketch, .. } = &wall.kind else { unreachable!() };
+    (wall.id, s.doc.feature(sketch.0).unwrap().name.clone(), wall.param_names[0].clone())
 }
 
-/// The sketch of rib or web `id`.
-fn sketch_of(s: &Session, id: u64) -> u64 {
-    match &s.doc.feature(id).unwrap().kind {
-        solidcraft_doc::FeatureKind::Rib { sketch, .. } => sketch.0,
-        _ => unreachable!(),
+/// The ribs and webs copied below. Beside the plate each is 2 thick and 20 long, and runs from y = 50
+/// to the plate's edge at y = 40: 400 mm³, a web's second wall inside the first.
+fn walls() -> Vec<(&'static str, Value, Drawn)> {
+    let mut walls = Vec::new();
+    for operation in ["join", "new"] {
+        for (cmd, wall) in [
+            ("solid.rib", json!({"depth":20})),
+            ("solid.rib", json!({"depth":5,"flip":true})),
+            ("solid.rib", json!({"depth":5,"symmetric":true})),
+            ("solid.web", json!({"curves":["l1","l2"],"depth":4})),
+            ("solid.rib", json!({"direction":"normal"})),
+        ] {
+            walls.push((cmd, wall, operation, Drawn::Above));
+        }
+        walls.push(("solid.rib", json!({}), operation, Drawn::Beside));
+        walls.push(("solid.web", json!({"curves":["l1","l2"]}), operation, Drawn::Beside));
     }
+    let with = |mut wall: Value, operation: &str| {
+        wall["operation"] = json!(operation);
+        wall
+    };
+    walls.into_iter().map(|(cmd, wall, operation, drawn)| (cmd, with(wall, operation), drawn)).collect()
 }
 
-/// The ribs and webs copied below, each with the volume it adds to the 8000 mm³ plate. A wall in
-/// the sketch plane is 2 thick about z = 0.5, so 1.5 of it stands on the plate and all 2 of it
-/// beside it. Along the normal it is 2 wide and `depth` high, from the sketch down to the plate.
-fn walls() -> Vec<(&'static str, Value, f64)> {
-    vec![
-        ("solid.rib", json!({"depth":5}), 20.0 * 5.0 * 1.5),
-        ("solid.rib", json!({"depth":5,"operation":"new"}), 20.0 * 5.0 * 1.5),
-        ("solid.rib", json!({"depth":5,"flip":true}), 20.0 * 5.0 * 1.5),
-        ("solid.rib", json!({"depth":5,"flip":true,"operation":"new"}), 20.0 * 5.0 * 1.5),
-        ("solid.rib", json!({"depth":5,"symmetric":true}), 20.0 * 10.0 * 1.5),
-        ("solid.web", json!({"curves":["l1","l2"],"depth":4}), 2.0 * 20.0 * 4.0 * 1.5),
-        ("solid.web", json!({"curves":["l1","l2"],"depth":4,"operation":"new"}), 2.0 * 20.0 * 4.0 * 1.5),
-        ("solid.rib", json!({"direction":"normal"}), 20.0 * 2.0 * 0.5),
-        ("solid.rib", json!({"direction":"normal","operation":"new"}), 20.0 * 2.0 * 0.5),
-    ]
+/// The volume of `part` as its wall was made.
+fn ribbed_volume(s: &mut Session, part: u64, drawn: Drawn, what: &str) -> f64 {
+    let built = volume(s, part);
+    match drawn {
+        Drawn::Above => assert!(built > 8000.0 + 1.0, "{what}: {built}"),
+        Drawn::Beside => near(built, 8000.0 + 400.0),
+    }
+    built
 }
 
 /// A copied rib or web meets the bodies its original met, its own component's: not the original's,
@@ -3698,18 +3721,19 @@ fn walls() -> Vec<(&'static str, Value, f64)> {
 /// Paste New refused it (#45002).
 #[test]
 fn paste_new_builds_a_rib_as_its_original_was_built() {
-    for (cmd, wall, adds) in walls() {
-        let what = format!("{cmd} {wall}");
-        let (mut s, part) = ribbed_plate(cmd, &wall);
-        near(volume(&mut s, part), 8000.0 + adds);
-        // Made after the wall and in its plane, within its reach on both sides.
+    for (cmd, wall, drawn) in walls() {
+        let what = format!("{cmd} {wall} {drawn:?}");
+        let (mut s, part) = ribbed_plate(cmd, &wall, drawn);
+        let built = ribbed_volume(&mut s, part, drawn, &what);
+        // Made after the wall, in its plane and within its reach on both sides.
         component(&mut s, "Later");
-        for y in [-9, 32] {
+        for y in [-9, 32, 60] {
             run(&mut s, "solid.box", json!({"corner":[8,y,0.1],"length":24,"width":5,"height":1,"body_name":format!("Block {y}")}));
         }
+        run(&mut s, "solid.box", json!({"corner":[8,54,-4],"length":24,"width":2,"height":3,"body_name":"Block 54"}));
         run(&mut s, "component.activate", json!({"component":0}));
         let mut parts = vec![part];
-        // Where the original is, beside it, and a copy of a copy.
+        // Where the original is, beside it, and copies of copies.
         for (from, y) in [(0, 0), (0, 100), (0, 0), (1, 45), (2, 200)] {
             let before = s.doc.to_json();
             let copied = s
@@ -3722,13 +3746,11 @@ fn paste_new_builds_a_rib_as_its_original_was_built() {
             run(&mut s, "edit.redo", json!({}));
             assert_eq!(s.doc.to_json(), after, "{what}");
         }
-        let check = |s: &mut Session| {
-            for id in &parts {
-                near(volume(s, *id), 8000.0 + adds);
-            }
-        };
-        check(&mut s);
-        check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for id in parts {
+            near(volume(&mut s, id), built);
+            near(volume(&mut reopened, id), built);
+        }
     }
 }
 
@@ -3736,30 +3758,33 @@ fn paste_new_builds_a_rib_as_its_original_was_built() {
 /// leaving the original's bodies alone (#45002).
 #[test]
 fn a_copied_rib_and_its_original_change_apart() {
-    for (cmd, wall, adds) in walls() {
-        let what = format!("{cmd} {wall}");
-        let (mut s, part) = ribbed_plate(cmd, &wall);
+    for (cmd, wall, drawn) in walls() {
+        let what = format!("{cmd} {wall} {drawn:?}");
+        let (mut s, part) = ribbed_plate(cmd, &wall, drawn);
+        let built = ribbed_volume(&mut s, part, drawn, &what);
         let new = run(&mut s, "component.paste_new", json!({"component":part}))["component"].as_u64().unwrap();
+        let mut grown = Vec::new();
         for (changed, other) in [(part, new), (new, part)] {
-            let (id, thickness) = wall_of(&s, changed);
-            let kept = volume(&mut s, other);
-            // In the sketch plane, 3 thick about z = 0.5 stands 2 above the plate instead of 1.5.
+            let (id, sketch, thickness) = wall_of(&s, changed);
             run(&mut s, "parameters.change", json!({"name":thickness,"expression":"3"}));
-            let grown = if wall["direction"] == "normal" { adds * 1.5 } else { adds * 2.0 / 1.5 };
-            near(volume(&mut s, changed), 8000.0 + grown);
-            near(volume(&mut s, other), kept);
+            grown.push(volume(&mut s, changed));
+            near(volume(&mut s, other), built);
             let unmet = |s: &Session| match &s.doc.feature(id).unwrap().kind {
                 solidcraft_doc::FeatureKind::Rib { unmet_components, .. } => unmet_components.clone(),
                 _ => unreachable!(),
             };
             let before = unmet(&s);
-            let mut params = json!({"sketch":s.doc.feature(sketch_of(&s, id)).unwrap().name,"curves":["l1"],"thickness":2});
-            params.as_object_mut().unwrap().extend(wall.as_object().unwrap().clone());
-            s.execute("timeline.redefine", &json!({"feature":id,"command":cmd,"params":params})).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(unmet(&s), before, "{what}");
             assert_eq!(before, if changed == new { vec![part] } else { Vec::new() }, "{what}");
-            near(volume(&mut s, changed), 8000.0 + adds);
-            near(volume(&mut s, other), kept);
+            let edit = json!({"feature":id,"command":cmd,"params":wall_params(&sketch, &wall)});
+            s.execute("timeline.redefine", &edit).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(unmet(&s), before, "{what}");
+            near(volume(&mut s, changed), built);
+            near(volume(&mut s, other), built);
+        }
+        assert!(grown[0] > built + 1.0, "{what}: {grown:?}");
+        near(grown[1], grown[0]);
+        if matches!(drawn, Drawn::Beside) {
+            near(grown[0], 8000.0 + 600.0);
         }
     }
 }
@@ -3769,19 +3794,20 @@ fn a_copied_rib_and_its_original_change_apart() {
 #[test]
 fn a_copied_rib_still_meets_what_its_original_met_outside() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner":[0,40,-5],"length":200,"width":5,"height":30,"body_name":"Fence"}));
+    run(&mut s, "solid.box", json!({"corner":[0,55,-5],"length":200,"width":5,"height":30,"body_name":"Fence"}));
     let part = component(&mut s, "Part");
     run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
-    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0.5],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Lines"}));
-    run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,-2.5],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Lines"}));
+    run(&mut s, "sketch.line", json!({"points":[[10,50],[30,50]],"ids":["l1"]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.rib", json!({"sketch":"Lines","curves":["l1"],"thickness":2,"operation":"new"}));
     run(&mut s, "component.activate", json!({"component":0}));
-    // From y = 10 to the fence at y = 40.
-    near(volume(&mut s, part), 8000.0 + 20.0 * 30.0 * 1.5);
+    // From y = 50 to the fence at y = 55, which is nearer than the plate.
+    let built = 8000.0 + 20.0 * 5.0 * 2.0;
+    near(volume(&mut s, part), built);
     for x in [0, 50] {
         let new = run(&mut s, "component.paste_new", json!({"component":part,"translate":[x,0,0]}))["component"].as_u64().unwrap();
-        near(volume(&mut s, new), 8000.0 + 20.0 * 30.0 * 1.5);
+        near(volume(&mut s, new), built);
     }
 }
 
@@ -3792,13 +3818,14 @@ fn a_copied_rib_keeps_its_pattern_and_goes_into_its_own_design() {
     let dir = std::env::temp_dir().join(format!("solidcraft-rib-copy-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for operation in ["join", "new"] {
-        let (mut s, part) = ribbed_plate("solid.rib", &json!({"depth":5,"operation":operation}));
+        let (mut s, part) = ribbed_plate("solid.rib", &json!({"depth":5,"operation":operation}), Drawn::Above);
+        let one = volume(&mut s, part) - 8000.0;
         run(&mut s, "component.activate", json!({"component":part}));
-        let (wall, _) = wall_of(&s, part);
+        let (wall, ..) = wall_of(&s, part);
         run(&mut s, "solid.pattern.rectangular", json!({"features":[wall],"dir1":[0,1,0],"count1":3,"spacing1":8}));
         run(&mut s, "component.activate", json!({"component":0}));
-        let built = volume(&mut s, part);
-        near(built, 8000.0 + 3.0 * 20.0 * 5.0 * 1.5);
+        let built = 8000.0 + 3.0 * one;
+        near(volume(&mut s, part), built);
         let new = run(&mut s, "component.paste_new", json!({"component":part}))["component"].as_u64().unwrap();
         near(volume(&mut s, new), built);
         let file = dir.join(format!("{operation}.sc"));
