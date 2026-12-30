@@ -72,8 +72,8 @@ pub use splitface::{
     split_faces_with_map, touch_on_plane,
 };
 pub use surface_trim::trim_keep;
-pub use surfaces::{thicken, thicken_creases_meet};
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
+pub use surfaces::{thicken, thicken_creases_meet};
 pub use swept_volume::{swept_parts, swept_volume, swept_volume_along, swept_volume_direct};
 pub use thicken_taper::thicken_tapered;
 #[cfg(test)]
