@@ -66,6 +66,8 @@
 # match_side, plane check and seam gap, are named in the c30 move.
 # c36 (main 58b1877ee3): main's new app sites are main's; the port's copies of main's cad-geom circle_points, line_pair,
 # runs_along, parted, mass, cylinder, label_place, loop_close and vec changes are named in the c36 move.
+# Round 56 (scx 0.5.0): SolidCraft's own reader of bodies saved before scx brings five sites and Forms' drawing of a fitted
+# surface one (bherbruck's fork PR #6); they are named with their reasons in the round 56 move.
 apps/solidcraft-cli/src/bench_agent.rs:Script::tube components=8,sqrt=1
 apps/solidcraft-cli/src/bench_assistant.rs:check components=3
 apps/solidcraft-cli/src/kernel_cases.rs:check_case components=5,powi=3,sqrt=1,triangles=3
@@ -416,6 +418,7 @@ crates/doc/src/forms/profile/partition.rs:display_mesh components=1
 crates/doc/src/forms/profile/quilt.rs:Atlas::identify components=1
 crates/doc/src/forms/profile/quilt.rs:Atlas::rounding components=1
 crates/doc/src/forms/profile/quilt.rs:edge_parameter components=5
+crates/doc/src/forms/profile/quilt.rs:nearest_parameter components=10
 crates/doc/src/forms/scx_read.rs:fc::guide_frame cross=2
 crates/doc/src/forms/selection_frame.rs:bisector unit=1
 crates/doc/src/forms/selection_frame.rs:edge_samples unit=2
@@ -3143,7 +3146,7 @@ crates/kernel/src/surface_trim.rs:stop_extension_along dot=2,normalized=1
 crates/kernel/src/surface_untrim.rs:face_point components=4
 crates/kernel/src/surfaces.rs:faced dot=1
 crates/kernel/src/surfaces.rs:legacy_loft_sides cross=1
-crates/kernel/src/surfaces.rs:legacy_revolve_sides components=12,sqrt=2
+crates/kernel/src/surfaces.rs:legacy_revolve_sides components=9,sqrt=2
 crates/kernel/src/surfaces.rs:missing_part cross=1,triangles=1
 crates/kernel/src/surfaces.rs:morph_surface normalized=1
 crates/kernel/src/surfaces.rs:rails_space dot=1,normalized=4
@@ -3986,6 +3989,11 @@ crates/sketch/src/wire_solve.rs:Sketch::join_drawn_ends components=2
 crates/sketch/src/wire_solve.rs:WireConstraintKind::measure_at cross=2,dot=1
 crates/sketch/src/wire_solve.rs:WireConstraintKind::residuals atan2=1,cross=6,dot=3,unit=11
 crates/sketch/src/wire_solve.rs:lm_with_threshold solve=1
+crates/solidcore-compat/src/build/geom.rs:frame cross=1
+crates/solidcore-compat/src/build/geom.rs:plane cross=1
+crates/solidcore-compat/src/record/validate/geometry.rs:interval components=1
+crates/solidcore-compat/src/record/validate/geometry.rs:sweep dot=1,unit=2
+crates/solidcore-compat/src/record/validate/topology.rs:pcurve_interval components=2
 crates/space-mouse/src/calibration.rs:Wizard::result solve=1
 crates/theme/src/accent.rs:to_oklch atan2=1,hypot=1
 crates/theme/src/lib.rs:Bevel::paint components=1
