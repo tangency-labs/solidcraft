@@ -928,9 +928,9 @@ fn a_plane_moves_with_its_annotations_and_is_not_tilted_when_a_dimension_would_c
     assert_eq!((tried["changed"].clone(), s.undo.len(), &s.doc.annotations), (json!(["on"]), steps, &before));
     assert_eq!(edit(&mut s, json!({"offset_mm": 20})), json!(["on"]));
     assert_eq!((texts(&mut s), at(&s), s.undo.len()), (values.map(String::from).to_vec(), [10.0, -10.0], steps + 1));
-    assert_eq!(super::annotation::plane_offset(&s.doc.annotations.planes[0].on), 20.0);
+    assert_eq!(crate::plane_offset(&s.doc.annotations.planes[0].on), 20.0);
     assert_eq!(edit(&mut s, json!({"on": {"face": [10, 0, 25]}})), json!(["on"]));
-    assert_eq!(super::annotation::plane_offset(&s.doc.annotations.planes[0].on), 20.0);
+    assert_eq!(crate::plane_offset(&s.doc.annotations.planes[0].on), 20.0);
     assert_eq!(texts(&mut s), values);
     assert_eq!(s.doc.named_views, views);
     s.undo().unwrap();
