@@ -294,6 +294,8 @@ const MAX_OVERLAP_CHECKS: usize = 7;
 impl Checks {
     pub fn new(validation: kernel::Validation) -> Checks {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        #[cfg(test)]
+        let cores = FORCED_CORES.get().unwrap_or(cores);
         let most = cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS);
         Checks {
             on: validation == kernel::Validation::EachFeature && cores > 1,
@@ -371,6 +373,11 @@ impl Checks {
         failure: Failure,
         check: impl FnOnce() -> kernel::Result<()> + Send + 'static,
     ) -> kernel::Result<()> {
+        #[cfg(test)]
+        let check = {
+            let forced = refused_for_test();
+            move || forced.and_then(|()| check())
+        };
         // Built on bodies a check refused: it does not stand, whatever its own check would say.
         if self.waiting.is_some() {
             return Ok(());
@@ -541,6 +548,36 @@ impl Checks {
     fn ended(&self) -> bool {
         self.running.iter().all(|r| r.done.is_finished())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the cores [`Checks::new`] counts on this thread.
+    static FORCED_CORES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// For tests: the rigors at which this thread's feature checks refuse whatever they check.
+    static REFUSED_AT: std::cell::Cell<&'static [kernel::rigor::Rigor]> = const { std::cell::Cell::new(&[]) };
+}
+
+/// For tests: `f` with the feature checks of this thread's evaluations detached (`cores` over 1)
+/// or in line (1) whatever the machine has, and every check of bodies built at one of the rigors
+/// `refused` refusing them.
+#[cfg(test)]
+pub(super) fn with_checks_refused<R>(cores: usize, refused: &'static [kernel::rigor::Rigor], f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>, &'static [kernel::rigor::Rigor]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCED_CORES.set(self.0);
+            REFUSED_AT.set(self.1);
+        }
+    }
+    let _restore = Restore(FORCED_CORES.replace(Some(cores)), REFUSED_AT.replace(refused));
+    f()
+}
+
+/// The refusal [`with_checks_refused`] asks of a check made now, on the evaluation's thread.
+#[cfg(test)]
+pub(super) fn refused_for_test() -> kernel::Result<()> {
+    if REFUSED_AT.get().contains(&kernel::rigor::rigor()) { Err(kernel::KernelError::Failed("refused for a test".into())) } else { Ok(()) }
 }
 
 /// A check refusal an evaluation that did not wait for its checks left to the next one: the
@@ -730,6 +767,7 @@ mod tests {
             repair: None,
             lost_projections: None,
             refused_faces: None,
+            tries_cut: false,
             ms: 0.0,
             state: Arc::new(ModelState::default()),
             unchecked: None,

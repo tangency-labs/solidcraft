@@ -2131,8 +2131,8 @@ pub struct FlatPatternResult {
     /// when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hardware: Vec<FlatHardware>,
-    /// Each bend zone's bounding box, `[min x, max x, min y, max y]` in mm.
-    pub bend_zones: Vec<[f64; 4]>,
+    /// One box per original bend in order, `[min x, max x, min y, max y]` in mm, or `null` if the whole zone was cut away.
+    pub bend_zones: Vec<Option<[f64; 4]>>,
     /// Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bores: Vec<FlatBore>,
