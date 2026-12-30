@@ -10800,7 +10800,7 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
                 .or_else(|| hits.iter().find_map(|h| crate::sketch_modify_ui::entities_candidate(d, &app.session, h).map(|s| (h.clone(), s))));
             return (pick, false);
         }
-        let snap = d.face_snap(&app.session, hits);
+        let snap = d.face_snap(&app.session, hits, crate::hole_place::drops_off_face(app));
         let snaps = crate::dialogs_assembly::takes_snaps(d);
         let take = |h: &Hit| {
             d.candidate_on(&app.session, h, snap.as_ref())
@@ -10885,7 +10885,7 @@ pub fn candidates(app: &SolveApp, hits: &[Hit]) -> Vec<(Hit, Sel)> {
         }
         // The face under the cursor is looked up once for every sketch point a face place may
         // snap to, before Select Other caps its rows.
-        let snap = d.face_snap(&app.session, hits);
+        let snap = d.face_snap(&app.session, hits, crate::hole_place::drops_off_face(app));
         let snaps = crate::dialogs_assembly::takes_snaps(d);
         return hits
             .iter()
@@ -11024,6 +11024,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         }
     }
     let target = d.active;
+    crate::dialogs::keep_picked_point(&mut d, hit, &sel);
     // With several holes on a face (Preferences), a Single hole's pick adds a hole or takes one
     // out; with holes moving by clicking, a Single hole picked again on its face moves there.
     // With Placement handles on, a Cylinder held by one reference edge moves along it on a pick.
@@ -14575,6 +14576,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
     let card = app.viewport.card;
     let notice = app.viewport.window.unwrap_or(rect);
+    if app.session.visibility.swapped {
+        let content = crate::shell::content_rect(app, notice);
+        let workspace = crate::shell::workspace_content(app, content);
+        crate::ui_kit::present::viewport_overlay::swapped_visibility(&painter, rect.intersect(workspace));
+    }
     let overlay_rect = crate::shell::bottom_readout_rect(app, notice);
     let mut legends = Vec::new();
     if !card {
