@@ -4576,6 +4576,37 @@ fn cylinder_emboss_accepts_a_pick_on_either_half_of_the_wall() {
     }
 }
 
+/// A sketch on a plane tangent to a cylinder's outside wall that faces into the cylinder is
+/// refused with what is wrong and what to do, and leaves the design as it was. The cure the
+/// refusal names builds: the same sketch redefined onto the same plane with `flip: "y"` (Redefine
+/// Sketch Plane's Flip set to Horizontal) wraps. A wall of radius 20, a rectangle 8 round it and
+/// 10 along it, 1 deep: 8 × 10 × (21² - 20²) / 40 = 82 raised, 8 × 10 × (20² - 19²) / 40 = 78 sunk.
+#[test]
+fn cylinder_emboss_of_a_sketch_facing_into_the_cylinder_says_how_to_flip_it() {
+    for (mode, change) in [("emboss", 82.0), ("deboss", -78.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":20,"height":40,"base":[0,0,-40],"body_name":"Wall"}));
+        // Offset from XZ by -20 the plane touches the wall and faces the axis; by +20 it faces outwards.
+        run(&mut s, "construct.plane.offset", json!({"base":"XZ","offset":"-20","name":"P"}));
+        run(&mut s, "sketch.create", json!({"plane":"P","name":"Label"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-4,15],"p1":[4,25]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let emboss = json!({"sketch":"Label","depth":"1 mm","mode":mode,"targets":["Wall"],"face":[0,20,-20]});
+        let before = body_volume(&s, "Wall");
+        let saved = s.doc.to_json();
+        let error = s.execute("solid.emboss", &emboss).unwrap_err().to_string();
+        let want = "cylinder emboss: the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical)";
+        assert!(error.contains(want), "{mode}: {error}");
+        assert_eq!(s.doc.to_json(), saved, "{mode}");
+        assert_eq!(body_volume(&s, "Wall"), before, "{mode}");
+        run(&mut s, "sketch.redefine", json!({"sketch":"Label","plane":"P","flip":"y"}));
+        run(&mut s, "solid.emboss", emboss);
+        let got = body_volume(&s, "Wall") - before;
+        assert!((got - change).abs() < 1e-6, "{mode}: {got} vs {change}");
+        assert_eq!(s.model.state().body("Wall").unwrap().body.shell_count(), 1, "{mode}");
+    }
+}
+
 /// #20386: on a wrap the offset along the sketch's x slides the profile round the wall by that
 /// arc length, and the one along its y slides it along the axis.
 #[test]
