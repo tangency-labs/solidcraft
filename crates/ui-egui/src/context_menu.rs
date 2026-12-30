@@ -1321,8 +1321,8 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         if values { one(dimensions) } else { dimensions },
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
-    if let Some(item) = crate::timeline_repair::menu(app, id) {
-        items.insert(1, one(item));
+    if let Some(item) = crate::timeline_repair::menu(app, id, one) {
+        items.insert(1, item);
     }
     items.extend(feature.and_then(|f| feature_color_item(app, f, &rule)));
     // The timeline folders, as in the History's feature menu (#7221).
@@ -2308,7 +2308,7 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
         items.push(Item::sep());
     }
     items.push(act("ui.editFeature", "Edit Feature", crate::timeline::icon_of(&f.kind)).with(json!({ "feature": id })));
-    items.extend(crate::timeline_repair::menu(app, id));
+    items.extend(crate::timeline_repair::menu(app, id, |item| item));
     items.push(reset_plane_size(app, id, &f.name));
     items.push(Item::sep());
     items.extend([

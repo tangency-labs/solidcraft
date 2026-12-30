@@ -43,13 +43,14 @@ fn occurrence_active(s: &Session) -> bool {
     s.active_occurrence_path.as_ref().is_some_and(|path| !path.is_empty())
 }
 
-/// Replace Reference, in the submenu Modify that a face's menu has too.
-pub(crate) fn menu(app: &SolveApp, id: u64) -> Option<ui_kit::Item> {
+/// Replace Reference, in the submenu Modify that a face's menu has too. `one` is the menu's
+/// one-feature rule: with several selected the submenu and its row are off.
+pub(crate) fn menu(app: &SolveApp, id: u64, one: impl Fn(ui_kit::Item) -> ui_kit::Item) -> Option<ui_kit::Item> {
     app.session.has_reference_inputs(id).then(|| {
         let replace = ui_kit::Item::action("ui.replaceReference", tr!("cmd.timeline.replace_reference"), "edit")
             .with(json!({ "feature": id }))
             .off_because(occurrence_active(&app.session).then(|| tr!("ui.reference.definition").to_string()));
-        ui_kit::Item::submenu("ui.menu.modify", tr!("ui.menu.modify"), "edit", vec![replace])
+        one(ui_kit::Item::submenu("ui.menu.modify", tr!("ui.menu.modify"), "edit", vec![one(replace)]))
     })
 }
 

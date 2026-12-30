@@ -937,7 +937,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !refined_weld {
         let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
         v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
-        v.extend(crate::timeline_repair::menu(app, id).map(|item| rule.one(item)));
+        v.extend(crate::timeline_repair::menu(app, id, |item| rule.one(item)));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
         // Reuse the sketch menu's in-place edit, plane and colour entries with their selection rules.
@@ -6345,6 +6345,28 @@ mod tests {
             run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
             assert!(h.app.timeline_repair.take().is_some());
             assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+
+    /// With two features selected the row is off with its submenu, and says why, also to a script
+    /// that picks it by its id.
+    #[test]
+    fn replace_reference_takes_one_selected_feature() {
+        use crate::context_menu::{Target, items};
+        let (mut h, second, fillet, _) = boxes_fillet_and_sketch();
+        select_features(&mut h, &[second, fillet]);
+        for target in [Target::Timeline { feature: fillet }, Target::Feature { id: fillet }] {
+            let modify = items(&h.app, &target).into_iter().find(|i| i.id == "ui.menu.modify").unwrap();
+            let row = modify.children.iter().find(|i| i.id == "ui.replaceReference").unwrap();
+            for item in [&modify, row] {
+                assert!(!item.enabled, "{}", item.id);
+                assert_eq!(item.tip.as_deref(), Some(SELECT_ONE), "{}", item.id);
+            }
+            crate::context_menu::open_for(&mut h.app, egui::pos2(100.0, 100.0), target);
+            let reply = h.call("ui.menuPick", json!({"item": "ui.replaceReference"}));
+            assert_ne!(reply["ok"], true, "{reply}");
+            assert!(reply.to_string().contains("is disabled"), "{reply}");
+            assert!(h.app.timeline_repair.is_none());
         }
     }
 
