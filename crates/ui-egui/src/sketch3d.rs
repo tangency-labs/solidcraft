@@ -422,24 +422,36 @@ fn axis_meets_face(app: &SolveApp, proj: &Proj, pos: Pos2, last: Vec3, on: Vec3,
     })?;
     let st = crate::open_meshing::session_world(&app.session);
     let b = st.body(&body)?;
-    let at = seen_meeting(b, index, seen, proj.ray(pos).1, on, axis)?;
+    let look = |p: Vec3| proj.to_screen(p).map(|s| proj.ray(s).1);
+    let at = seen_meeting(b, index, seen, look, on, axis)?;
     let near = |s: Pos2| screen_gap(proj, at, s).is_some_and(|gap| gap < f64::from(AXIS_REACH));
-    // A start taken on a round face is on its display mesh, a little off the exact surface.
+    // A start taken on a round face is on its display mesh, a little off the exact surface. On a flat
+    // face it is exact.
     let leaves = at.dist(last) < 1e-6
-        || proj.to_screen(last).is_some_and(near) && b.body.point_lies_on_face(index, last, b.display_tol()).ok().flatten().is_some();
+        || b.body.planar_face(index).is_none()
+            && proj.to_screen(last).is_some_and(near)
+            && b.body.point_lies_on_face(index, last, b.display_tol()).ok().flatten().is_some();
     (near(pos) && !leaves).then_some(at)
 }
 
 /// Where the line through `on` along the unit `axis` meets face `index` of `b`: of its meetings the
-/// one nearest `seen`, the point of the face under the cursor, looked at along `look`. None when
-/// that is on the side of the face turned away from the view, behind what is seen.
-pub(crate) fn seen_meeting(b: &solidcraft_engine::doc::ModelBody, index: usize, seen: Vec3, look: Vec3, on: Vec3, axis: Vec3) -> Option<Vec3> {
+/// one nearest `seen`, the point of the face under the cursor. None when that is on the side of the
+/// face turned away from the view, behind what is seen. `look` is the direction the view looks at a
+/// point along: in a perspective view each point has its own.
+pub(crate) fn seen_meeting(
+    b: &solidcraft_engine::doc::ModelBody,
+    index: usize,
+    seen: Vec3,
+    look: impl Fn(Vec3) -> Option<Vec3>,
+    on: Vec3,
+    axis: Vec3,
+) -> Option<Vec3> {
     let seen = b.body.point_lies_on_face(index, seen, b.display_tol()).ok().flatten().unwrap_or(seen);
     let through = cad_geom::stepped_lines::nearest_on_line(seen.into(), on.into(), axis.into());
     let at = b.body.face_line_hit(index, through.into(), axis).ok().flatten()?;
     let turned_away = |p: Vec3| {
         let n = b.body.face_normal_at(index, p).ok().flatten()?;
-        Some(solidcraft_kernel::directions_aligned(n.into(), look.into(), 0.0, false))
+        Some(solidcraft_kernel::directions_aligned(n.into(), look(p)?.into(), 0.0, false))
     };
     // A face with no normal to compare (a mesh body's) keeps its meeting.
     let hidden = matches!((turned_away(at), turned_away(seen)), (Some(met), Some(front)) if met != front);

@@ -1521,18 +1521,25 @@ fn a_3d_line_along_an_axis_lands_on_a_round_face_exactly() {
 }
 
 /// #44778: a last leg only 6 px long on screen, from a point off the face, still lands on the face,
-/// though the leg that starts on the face is free to be as short.
+/// though the leg that starts on the face is free to be as short. So does one from a point nearer the
+/// flat face than the display mesh is true to a round one.
 #[test]
 fn a_short_3d_line_along_an_axis_lands_on_the_face_ahead_of_it() {
-    let (mut h, sketch) = box_and_3d_sketch("AxisShortLeg");
-    let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    let at = |y: f64| view.to_screen(Vec3::new(16.5, y, 6.5)).unwrap();
-    let gap = 6.0 / f64::from(at(0.0).distance(at(-1.0)));
-    let path = [[12.5, 0.0, 6.5], [12.5, -gap, 6.5], [16.5, -gap, 6.5]];
-    let legs = draw_axis_legs(&mut h, sketch, &path, [16.5, 0.0, 6.5], 4.0);
-    assert_eq!(legs.len(), 3, "{:?}", status(&h));
-    assert!((legs[0][1].y + gap).abs() < 1e-3, "the first leg leaves the face: {:?}", legs[0]);
-    assert!(legs[2][1].y.abs() < 1e-9, "{:?} is not on the face", legs[2][1]);
+    for within_display_tol in [false, true] {
+        let (mut h, sketch) = box_and_3d_sketch("AxisShortLeg");
+        let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let at = |y: f64| view.to_screen(Vec3::new(16.5, y, 6.5)).unwrap();
+        let gap = if within_display_tol {
+            0.5 * crate::open_meshing::session_world(&h.app.session).body("AxisShortLeg").unwrap().display_tol()
+        } else {
+            6.0 / f64::from(at(0.0).distance(at(-1.0)))
+        };
+        let path = [[12.5, 0.0, 6.5], [12.5, -gap, 6.5], [16.5, -gap, 6.5]];
+        let legs = draw_axis_legs(&mut h, sketch, &path, [16.5, 0.0, 6.5], 4.0);
+        assert_eq!(legs.len(), 3, "{gap} mm: {:?}", status(&h));
+        assert!((legs[0][1].y + gap).abs() < 0.1 * gap, "{gap} mm: the first leg leaves the face: {:?}", legs[0]);
+        assert!(legs[2][1].y.abs() < 1e-9, "{gap} mm: {:?} is not on the face", legs[2][1]);
+    }
 }
 
 /// #44778: of the two places a line meets a round face, the one by the point under the cursor is
@@ -1547,14 +1554,23 @@ fn an_axis_line_meets_a_round_face_on_the_side_that_is_seen() {
     let front = Vec3::new(6.0, -8.0, 13.0);
     let side = (0..round.body.face_count()).find(|&i| round.body.point_lies_on_face(i, front, 1e-6).unwrap().is_some()).unwrap();
     // Seen from the front, with the axis snap's point nearer the far side.
-    let look = Vec3::new(0.0, 1.0, 0.0);
-    let met = crate::sketch3d::seen_meeting(round, side, front, look, Vec3::new(6.0, 5.0, 13.0), Vec3::Y).unwrap();
+    let met = crate::sketch3d::seen_meeting(round, side, front, |_| Some(Vec3::Y), Vec3::new(6.0, 5.0, 13.0), Vec3::Y).unwrap();
     assert!(met.dist(front) < 1e-9, "{met:?}");
     // The point under the cursor is on the seen side, at y = 2, nearer y = 8 than y = -8. At (6, 8)
     // the cylinder faces away: its normal (0.6, 0.8) runs along the look (-0.3, 1), the seen one's not.
     let seen = Vec3::new(96.0_f64.sqrt(), 2.0, 13.0);
-    let far = crate::sketch3d::seen_meeting(round, side, seen, Vec3::new(-0.3, 1.0, 0.0), Vec3::new(6.0, 5.0, 13.0), Vec3::Y);
+    let far = crate::sketch3d::seen_meeting(round, side, seen, |_| Some(Vec3::new(-0.3, 1.0, 0.0)), Vec3::new(6.0, 5.0, 13.0), Vec3::Y);
     assert!(far.is_none(), "{far:?} is on the far side");
+
+    // In a perspective view each point is looked at along its own ray. From an eye at x = 30 the
+    // cylinder is seen as far round as x = 100 / 30 = 3.33. The line along X at y = 9.5 meets it at
+    // x = sqrt(9.75) = 3.12, just out of sight, though it faces the ray to the seen point (8, 6).
+    let (eye, seen, on) = (Vec3::new(30.0, 0.0, 13.0), Vec3::new(8.0, 6.0, 13.0), Vec3::new(4.0, 9.5, 13.0));
+    let past = crate::sketch3d::seen_meeting(round, side, seen, |p| Some(p - eye), on, Vec3::X);
+    assert!(past.is_none(), "{past:?} is out of sight");
+    // Looked at from the same side without perspective, it is in sight.
+    let met = crate::sketch3d::seen_meeting(round, side, seen, |_| Some(seen - eye), on, Vec3::X);
+    assert!(met.is_some_and(|p| p.dist(Vec3::new(9.75_f64.sqrt(), 9.5, 13.0)) < 1e-6), "{met:?}");
 }
 
 /// #44778: in a component turned 20 degrees about Z and moved, the line along the component's own Y
