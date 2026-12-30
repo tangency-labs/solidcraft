@@ -1,0 +1,10 @@
+{
+  "en": { "ui.drawing_detail.locations": "Show sheet number and zone" },
+  "ar": { "ui.drawing_detail.locations": "إظهار رقم الورقة والمنطقة" },
+  "de": { "ui.drawing_detail.locations": "Blattnummer und Zone anzeigen" },
+  "he": { "ui.drawing_detail.locations": "הצגת מספר הגיליון והאזור" },
+  "ja": { "ui.drawing_detail.locations": "シート番号とゾーンを表示" },
+  "ko": { "ui.drawing_detail.locations": "시트 번호와 구역 표시" },
+  "vi": { "ui.drawing_detail.locations": "Hiện số tờ và vùng" },
+  "zh": { "ui.drawing_detail.locations": "显示图纸编号和分区" }
+}

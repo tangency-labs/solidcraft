@@ -214,7 +214,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "set: {align?: {bend: number, to: horizontal|vertical} or longest_edge (flat views only, resolve once to ordinary rotation, cannot accompany rotation); scale?, visual_style?, reference_style?, reference_hides_model?, tangent_edges?, line_group?: an ISO 128 line group by its wide line (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), source?: {occurrences: [[ids…]]}, hide?: [[ids…]], hide_bodies?: [{path, body}], shows?: all|design (design is refused on a view of a linked design or a flat pattern view) as drawing.view.snapshot's, exploded?, pose?, overlays?, configuration?: as drawing.view.base's: each a value, or null to follow the parent (a base or flat pattern view's scale follows its sheet's, and it keeps a scale when its sheet has none; a base view's line group follows its sheet's, then its drawing's); reference_shown_percent?; view?: a base view's direction, as drawing.view.snapshot's; line?: a section view's cutting line, as drawing.view.section takes it and checked for kind and shape by the same rules, but a line that misses the part is kept, so a drag can cross empty paper (the cut moves; the view stays where it is placed, keeps its letter and looks the new line's arrows' way); place?: {at: [x, y]} or {aligned: n}; linked?: a projected view's display settings all following its parent (true) or all its own, as they are now (false); axonometry?: a pictorial view's, as drawing.view.projected takes it; boundary? or boundary_mm?: a detail view's region, as drawing.view.detail takes it; border?: whether a detail view draws its region's outline round itself; name?: what the view is called wherever the app names it, one line of at most 256 bytes, printed as the view's label's name line when the label has none of its own (\"\" for the name the app gives it)} → {view, changed: [fields], followers: [the views projected from it whose settings changed with it], outside?: [it and the views lined up with it, when it moved or changed size and their boundary leaves the sheet's drawing space or lies over its title block, none moved back in]}. One undo step; ",
             "no model is evaluated, but to check a new source, hide or hide_bodies, a view of another configuration evaluates a copy of the design; ",
             "the design is unchanged. ",
-            "Use set.hatch_thin_faces (boolean, default false) to hatch thin faces of a section view. Offset sections keep solid fill.",
+            "Use set.hatch_thin_faces (boolean, default false) to hatch thin faces of a section view. Offset sections keep solid fill. ",
+            "On a detail, set.label.show_location (default false) adds the other view's sheet number and grid zone, when present, to the mark and label.",
         )),
     CommandSpec::new(DRAG, "Move View", crate::checked!("drawing.view.move", move_view)).begins_edit()
         .icon("move")
@@ -871,6 +872,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             name: label.name.clone(),
             show_letter: label.show_letter,
             show_scale: label.show_scale,
+            show_location: label.show_location,
             shown: label.shown,
             offset: label.offset,
             needed: d.needs_letter(view),
@@ -1157,6 +1159,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     // Placed apart, it needs a letter; then its label is typed over.
     d.give_letter(id).map_err(|e| bad(EDIT, e.to_string()))?;
     if let Some(parts) = &set.label {
+        if parts.show_location.is_some() && !matches!(before.kind, ViewKind::Detail { .. }) {
+            return Err(bad(EDIT, "only a detail label can show the other view's location"));
+        }
         let label = d.views.get_mut(at).map(Arc::make_mut).and_then(|view| view.label.as_mut());
         type_over(label.ok_or_else(|| bad(EDIT, "it has no label: a view placed apart from its projection place has one"))?, parts);
     }
@@ -1253,7 +1258,12 @@ fn type_over(label: &mut ViewLabel, parts: &LabelSet) {
             *words = PaperText::typed(given);
         }
     }
-    for (flag, given) in [(&mut label.show_letter, parts.show_letter), (&mut label.show_scale, parts.show_scale), (&mut label.shown, parts.shown)] {
+    for (flag, given) in [
+        (&mut label.show_letter, parts.show_letter),
+        (&mut label.show_scale, parts.show_scale),
+        (&mut label.show_location, parts.show_location),
+        (&mut label.shown, parts.shown),
+    ] {
         if let Some(given) = given {
             *flag = given;
         }

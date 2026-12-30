@@ -3465,9 +3465,9 @@ fn view_labels<'a>(d: &Drawing, views: impl Iterator<Item = &'a View>, lettering
 fn detail_mark(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(DetailMark, bool)> {
     let record = d.view(view)?;
     let ViewKind::Detail { parent, boundary, .. } = &record.kind else { return None };
-    let label = record.label.as_ref().filter(|label| label.shown && label.show_letter)?;
+    let letter = d.detail_mark_text(view)?;
     let resolved = d.resolve_view(view).ok()?;
-    let (paper, half) = crate::drawing_note_paper::label_group(view, &label.letter, cap_mm, fonts);
+    let (paper, half) = crate::drawing_note_paper::label_group(view, &letter, cap_mm, fonts);
     let mark = DetailMark {
         parent: *parent,
         boundary: boundary.geometry().ok()?,

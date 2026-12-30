@@ -215,6 +215,9 @@ pub struct ViewLabel {
     /// Its view's scale, shown when it isn't its sheet's ([`Drawing::sheet_scale`]).
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub show_scale: bool,
+    /// Beside a detail's letter, show the other view's sheet number and, where printed, its zone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_location: bool,
     /// Whether it is on the sheet: a hidden label keeps the view's letter.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub shown: bool,
@@ -234,6 +237,7 @@ impl ViewLabel {
             name: String::new(),
             show_letter: true,
             show_scale: true,
+            show_location: false,
             shown: true,
             offset: None,
         }
@@ -1105,6 +1109,9 @@ impl Drawing {
         let name = view.name.len() <= MAX_VIEW_NAME_BYTES && !view.name.chars().any(char::is_control) && view.name.trim() == view.name;
         require(name, || format!("its name is one line of at most {MAX_VIEW_NAME_BYTES} bytes, with no space at either end"))?;
         if let Some(label) = &view.label {
+            require(!label.show_location || matches!(view.kind, ViewKind::Detail { .. }), || {
+                "only a detail label can show the other view's location".into()
+            })?;
             let letter = (1..=MAX_LETTERS).contains(&label.letter.len()) && label.letter.bytes().all(|b| b.is_ascii_uppercase());
             require(letter, || "its letter is one to three capital letters A to Z".into())?;
             let checked = [label.words.check(), label.scale_words.check(), check_label(&label.name)];
@@ -1521,6 +1528,30 @@ impl Drawing {
         }
     }
 
+    /// A detail mark points to its detail, the label back to the parent. Read the target's current
+    /// centre and sheet order each time, keeping both out of the saved letter (#43539).
+    fn add_location(&self, text: &mut String, target: u64) {
+        let Some(view) = self.view(target) else { return };
+        let Some((at, sheet)) = self.sheets.iter().enumerate().find(|(_, sheet)| sheet.id == view.sheet) else { return };
+        let Some(number) = self.sheet_number(at) else { return };
+        let zone = self.sheet_border_layout(sheet).ok().flatten().and_then(|layout| layout.zone_at(self.view_centre(target).ok()?));
+        match zone {
+            Some(zone) => text.push_str(&format!(" ({number}/{zone})")),
+            None => text.push_str(&format!(" ({number})")),
+        }
+    }
+
+    /// The letter beside a detail's outline on its parent, including the detail's location if requested.
+    pub fn detail_mark_text(&self, id: u64) -> Option<Cow<'_, str>> {
+        let detail = self.view(id).filter(|view| matches!(view.kind, ViewKind::Detail { .. }))?;
+        let label = detail.label.as_ref().filter(|label| label.shown && label.show_letter)?;
+        let mut text = Cow::Borrowed(label.letter.as_str());
+        if label.show_location {
+            self.add_location(text.to_mut(), id);
+        }
+        Some(text)
+    }
+
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
     /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name (else the view's), then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
@@ -1541,7 +1572,13 @@ impl Drawing {
         let marker = self.decimal_marker();
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
         let turn = turn.map(|turn| marker.written(&turn).into_owned());
-        let letter = label.show_letter.then(|| view.called(words)).flatten();
+        let mut letter = label.show_letter.then(|| view.called(words)).flatten();
+        if label.show_location
+            && let ViewKind::Detail { parent, .. } = view.kind
+            && let Some(letter) = &mut letter
+        {
+            self.add_location(letter, parent);
+        }
         let lines: Vec<String> = [
             match (letter, turn) {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),

@@ -785,6 +785,10 @@ pub struct LabelSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub show_scale: Option<bool>,
+    /// A detail only: show the other view's sheet number and grid zone beside both letters.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub show_location: Option<bool>,
     /// Whether it is drawn at all: false takes it off the sheet, and the view keeps its letter.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
@@ -805,6 +809,8 @@ pub struct LabelResult {
     pub name: String,
     pub show_letter: bool,
     pub show_scale: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_location: bool,
     pub shown: bool,
     /// From the view's centre; none: above the view.
     #[serde(skip_serializing_if = "Option::is_none")]

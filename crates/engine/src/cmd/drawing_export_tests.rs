@@ -2306,6 +2306,22 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     assert_eq!(read_and_shown(&mut s, &dimensions), (plate.clone(), plate));
 }
 
+#[test]
+fn detail_locations_survive_reopening_and_print_both_ways_in_pdf() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    run(&mut s, "drawing.view.edit", json!({"view": made["view"], "set": {"label": {"show_location": true}}}));
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "detail-locations.sc");
+    let bytes = exported(&mut opened, json!({"sheet": ids::encode(sheet), "format": "pdf"}));
+    let read = pdf_text(&bytes).concat();
+    assert!(read.contains("A (1/D6)") && read.contains("DETAIL A (1/C3)"), "{read}");
+}
+
 /// The text a reader takes from a PDF, one string for each text object, in page order: each `Tj`
 /// read through its font's `ToUnicode` map, and a span's `ActualText` in place of the glyphs it covers.
 fn pdf_text(bytes: &[u8]) -> Vec<String> {

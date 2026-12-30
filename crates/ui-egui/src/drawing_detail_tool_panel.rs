@@ -46,17 +46,18 @@ pub(crate) struct Rows<'a> {
     pub(crate) centre: [&'a mut String; 2],
     pub(crate) size: [&'a mut String; 2],
     pub(crate) border: &'a mut bool,
+    pub(crate) show_location: &'a mut bool,
     /// Set when View settings… is pressed.
     pub(crate) settings: &'a mut bool,
 }
 
-/// A detail view's card: shape, centre, size, border and View settings…, with Cancel, Apply and OK
+/// A detail view's card: shape, centre, size, border, location references and View settings…, with Cancel, Apply and OK
 /// (D08). `valid`: OK and Apply can be pressed (the rows read as a region).
 pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, valid: bool, rows: Rows<'_>) -> Option<Action> {
     // Labels are keys or English labels: the card's footer translates them, as a feature form's.
     let actions = ToolActions { secondary: Some(SecondaryAction::ApplyAndContinue("Apply")), ..ToolActions::confirm(valid) };
     let card = Card { key: CARD, command: "drawing.view.detail", title: tr!("ui.drawing_detail.edit_title"), actions };
-    let Rows { shape, circle, centre: [x, y], size: [a, b], border, settings } = rows;
+    let Rows { shape, circle, centre: [x, y], size: [a, b], border, show_location, settings } = rows;
     drawing_tool_panel::show(app, ctx, card, |_, body| {
         let centre = Control::Pair { label: tr!("ui.center"), values: [x, y], axes: ["X", "Y"], names: None };
         let mut fields = vec![shape_field(shape), Field::control("drawing:detail:centre", centre)];
@@ -67,6 +68,7 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, valid: bool, rows
             fields.push(Field::expr("drawing:detail:height", tr!("ui.height"), b, "20"));
         }
         fields.push(Field::toggle("drawing:detail:border", tr!("ui.drawing_panel.border"), border));
+        fields.push(Field::toggle("drawing:detail:location", tr!("ui.drawing_detail.locations"), show_location));
         fields.push(Field::action("drawing:detail:view_settings", tr!("ui.drawing_detail.view_settings"), true, settings));
         body.fields(fields);
     })

@@ -631,6 +631,16 @@ const CLEAR_MM: f64 = 0.4;
 pub const MAX_FRAME_LABELS: usize = 200;
 
 impl SheetLayout {
+    /// The printed row and column at a point on paper, such as `C3`. On a shared line the first
+    /// field in reading order wins. A point outside the grid or without both labels has no zone.
+    pub fn zone_at(&self, at: Vec2) -> Option<String> {
+        let row = self.rows.iter().find(|field| (field.from_mm..=field.to_mm).contains(&at.y))?;
+        let column = self.columns.iter().find(|field| (field.from_mm..=field.to_mm).contains(&at.x))?;
+        let labels = self.frame_labels();
+        let printed = |field: &Field| labels.iter().any(|label| label.align == LabelAlign::Centre && label.text == field.label);
+        (printed(row) && printed(column)).then(|| format!("{}{}", row.label, column.label))
+    }
+
     /// The texts the frame prints, when its profile asks ([`DrawingBorderProfile::zone_labels`]):
     /// each column's number on the top and bottom, each row's letter on the left and right, on the
     /// sides the profile labels, centred in the strip between the drawing border and the grid

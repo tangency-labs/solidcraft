@@ -5,7 +5,7 @@
 //! third click places it there (`drawing.view.detail`). Its card chooses Circle or Rectangle and
 //! says what the next click does; Finish, Cancel and Esc put the tool away, and nothing is made
 //! until the last click. The new view's card then opens, as editing a detail view opens it: the
-//! region's shape, centre and size on the parent's plane and its border, with Cancel, Apply and OK
+//! region's shape, centre and size on the parent's plane, its border and location references, with Cancel, Apply and OK
 //! (D08), one undo step for each Apply or OK. View settings… opens Edit View for the view's other
 //! settings.
 
@@ -130,12 +130,18 @@ pub(super) fn is_detail(app: &SolveApp, view: u64) -> bool {
     saved(app, view).is_some()
 }
 
-/// Detail view `view`'s region and border as saved; none when it is gone or isn't a detail view.
-fn saved(app: &SolveApp, view: u64) -> Option<(DetailBoundary, bool)> {
-    match app.session.drawing("drawing.inspect").ok()?.view(view)?.kind {
-        ViewKind::Detail { boundary, border, .. } => Some((boundary, border)),
-        _ => None,
-    }
+#[derive(Clone, Copy, PartialEq)]
+struct DetailSettings {
+    boundary: DetailBoundary,
+    border: bool,
+    show_location: bool,
+}
+
+/// Detail view `view`'s saved settings, when it is still a detail view.
+fn saved(app: &SolveApp, view: u64) -> Option<DetailSettings> {
+    let view = app.session.drawing("drawing.inspect").ok()?.view(view)?;
+    let ViewKind::Detail { boundary, border, .. } = view.kind else { return None };
+    Some(DetailSettings { boundary, border, show_location: view.label.as_ref().is_some_and(|label| label.show_location) })
 }
 
 /// The tool's card, or detail view `view`'s while it is edited: drawn every frame either is open
@@ -167,7 +173,7 @@ fn placing(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Detail view `view`'s card. It reads the view again whenever the saved region or border changes
+/// Detail view `view`'s card. It reads the view again whenever a saved setting changes
 /// (an Apply, an undo), so OK never writes back a value the view no longer has.
 fn editing(app: &mut SolveApp, ctx: &egui::Context, view: u64) {
     let Some(read) = saved(app, view) else {
@@ -202,17 +208,17 @@ fn editing(app: &mut SolveApp, ctx: &egui::Context, view: u64) {
     }
 }
 
-/// A detail view's region and border as its card edits them: the shape, and its centre and size as
-/// typed, on the parent's plane.
+/// A detail view's settings as its card edits them, including the region typed on the parent's plane.
 pub(super) struct DetailEdit {
     view: u64,
-    /// The region and border as saved when the card read them.
-    read: (DetailBoundary, bool),
+    /// The settings as saved when the card read them.
+    read: DetailSettings,
     region: RegionRows,
     /// The rows as the card first showed them: while they still read so, the region is left as it
     /// is, since centre and size read back into corners need not give the same numbers.
     shown: RegionRows,
     border: bool,
+    show_location: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -251,9 +257,9 @@ impl RegionRows {
 }
 
 impl DetailEdit {
-    fn of(view: u64, read: (DetailBoundary, bool)) -> DetailEdit {
-        let region = RegionRows::of(read.0);
-        DetailEdit { view, read, shown: region.clone(), region, border: read.1 }
+    fn of(view: u64, read: DetailSettings) -> DetailEdit {
+        let region = RegionRows::of(read.boundary);
+        DetailEdit { view, read, shown: region.clone(), region, border: read.border, show_location: read.show_location }
     }
 
     /// The region to save: none while the rows read as first shown, or don't read.
@@ -264,11 +270,14 @@ impl DetailEdit {
     /// The `drawing.view.edit` changes the card holds; none when it holds none.
     fn set(&self) -> Option<serde_json::Value> {
         let mut set = serde_json::Map::new();
-        if let Some(typed) = self.changed().filter(|typed| *typed != self.read.0) {
+        if let Some(typed) = self.changed().filter(|typed| *typed != self.read.boundary) {
             set.insert("boundary".into(), json!(typed));
         }
-        if self.border != self.read.1 {
+        if self.border != self.read.border {
             set.insert("border".into(), json!(self.border));
+        }
+        if self.show_location != self.read.show_location {
+            set.insert("label".into(), json!({"show_location": self.show_location}));
         }
         (!set.is_empty()).then_some(serde_json::Value::Object(set))
     }
@@ -280,8 +289,15 @@ impl DetailEdit {
         let mut shape = usize::from(!self.region.circle);
         let circle = self.region.circle;
         let RegionRows { centre: [x, y], size: [a, b], .. } = &mut self.region;
-        let rows =
-            crate::drawing_detail_tool_panel::Rows { shape: &mut shape, circle, centre: [x, y], size: [a, b], border: &mut self.border, settings };
+        let rows = crate::drawing_detail_tool_panel::Rows {
+            shape: &mut shape,
+            circle,
+            centre: [x, y],
+            size: [a, b],
+            border: &mut self.border,
+            show_location: &mut self.show_location,
+            settings,
+        };
         let answer = crate::drawing_detail_tool_panel::editing(app, ctx, valid, rows);
         if (shape == 0) != circle
             && let Some(typed) = self.region.boundary()
@@ -431,8 +447,11 @@ mod tests {
     #[test]
     fn a_detail_region_is_saved_only_when_its_rows_change() {
         let shown = DetailBoundary::Rectangle { min: [0.1, 0.0], max: [0.3, 1.0] };
-        let mut edit = DetailEdit::of(1, (shown, false));
+        let mut edit = DetailEdit::of(1, DetailSettings { boundary: shown, border: false, show_location: false });
         assert_eq!((edit.changed(), edit.set()), (None, None), "untouched");
+        edit.show_location = true;
+        assert_eq!(edit.set(), Some(json!({"label": {"show_location": true}})), "locations leave the region and border alone");
+        edit.show_location = false;
         edit.border = true;
         assert_eq!(edit.changed(), None, "the border alone leaves the region");
         assert_eq!(edit.set(), Some(json!({"border": true})));
@@ -469,7 +488,7 @@ mod tests {
     #[test]
     fn a_clicked_detail_region_shows_short_numbers_and_saves_nothing_untouched() {
         let clicked = DetailBoundary::Circle { centre: [109.99999458675086, 30.00000179454267], radius: 18.00000599470451 };
-        let edit = DetailEdit::of(7, (clicked, false));
+        let edit = DetailEdit::of(7, DetailSettings { boundary: clicked, border: false, show_location: false });
         assert_eq!((edit.region.centre.clone(), edit.region.size.clone()), (["110", "30"].map(String::from), ["18", "18"].map(String::from)));
         assert_eq!(edit.set(), None, "the untouched card saves nothing");
         let exact = RegionRows::of(DetailBoundary::Rectangle { min: [-1.25, 0.0], max: [11.25, 4.5] });

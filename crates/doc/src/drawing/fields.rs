@@ -42,6 +42,14 @@ use super::Drawing;
 use crate::display_units::{DecimalMarker, format_length};
 use crate::{ComponentNameSplit, DocError, Metadata, Result};
 
+impl Drawing {
+    /// A sheet's one-based number on paper. Sheets excluded from the count have no number.
+    pub(super) fn sheet_number(&self, at: usize) -> Option<usize> {
+        let sheet = self.sheets.get(at)?;
+        (!sheet.excluded.count).then(|| self.sheets.iter().take(at).filter(|s| !s.excluded.count).count() + 1)
+    }
+}
+
 const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", "finish", "material", "mass"];
 /// The component's field that titles a drawing of it: its description, or its name while it has none. Design Info and
 /// a note's fields offer the two by themselves. Releases up to 0.70 don't have it, so a title block is saved with the
@@ -350,14 +358,10 @@ impl Values<'_> {
                 if key == "scale" {
                     return d.sheet_scale(sheet.id).map(|s| d.decimal_marker().written(&s.to_string()).into_owned());
                 }
-                if sheet.excluded.count {
-                    return (key == "name").then(|| sheet.name.clone());
-                }
-                let counted = |s: &&std::sync::Arc<super::Sheet>| !s.excluded.count;
                 match key {
                     "name" => Some(sheet.name.clone()),
-                    "number" => Some((d.sheets.iter().take(self.sheet).filter(counted).count() + 1).to_string()),
-                    "count" => Some(d.sheets.iter().filter(counted).count().to_string()),
+                    "number" => d.sheet_number(self.sheet).map(|number| number.to_string()),
+                    "count" if !sheet.excluded.count => Some(d.sheets.iter().filter(|s| !s.excluded.count).count().to_string()),
                     _ => None,
                 }
             }
