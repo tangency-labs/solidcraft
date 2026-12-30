@@ -1381,7 +1381,8 @@ fn a_shell_grown_outward_keeps_the_wall_across_a_gap() {
 /// the lid ran on to an arc of radius `r + t`, 7486.5666 mm³, while the same end drawn as one sketch came out
 /// flush. A second rounded end is closed and grows to `π (r + t)² / 2`; with the top open there is no lid. To both
 /// sides the hollow is smaller than the rounded end: beyond it the floor is left, the lid where the top is
-/// closed, and the inner half of the side walls until it meets the end's arc.
+/// closed, and the inner half of the side walls until it meets the end's arc. The pick lies beside
+/// the hollow's rounded end there: it opens all the same (#42154).
 #[test]
 fn a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours() {
     use std::f64::consts::PI;

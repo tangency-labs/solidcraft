@@ -392,6 +392,15 @@ const OP: &str = "blend::fillet_executive::session";
 /// edge's continuation (`edge_refusals`) take it.
 pub const BAND_CHAIN_TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
 
+/// Whether a blend of `edges` edges is a lone round, which keeps the far edge of a face it is
+/// bigger than where it is asked to ([`FilletSession::set_keep_edges`]). The rounds of several
+/// edges all roll past it, those that meet no other too: a session decides it for all of its
+/// edges together.
+#[must_use]
+pub const fn is_lone_round(edges: usize) -> bool {
+    edges == 1
+}
+
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
 }
@@ -769,6 +778,8 @@ struct SessionObjects<'target> {
     roll_over_classify: bool,
     /// Not upstream: see [`PastWalls`].
     past_walls: PastWalls,
+    /// Not upstream: see [`FilletSession::bar_rolls_onto`].
+    not_beyond_an_edge: Vec<FaceId>,
     /// Not upstream (#10876): the Roll-over corners noted.
     roll_overs: Vec<crate::blend::blend_corner::rollover::RollOver>,
     /// Not upstream (#10876): the session is the Roll-over's second pass
@@ -2688,6 +2699,7 @@ impl<'target> FilletSession<'target> {
                 edge_turns: Vec::new(),
                 roll_over_classify: false,
                 past_walls: PastWalls::Allowed,
+                not_beyond_an_edge: Vec::new(),
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 rail_faces: crate::query::face::p2::FaceClassifyCaches::default(),
@@ -4492,6 +4504,13 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn rolled_past_a_wall(&self) -> bool {
         self.objects.past_walls == PastWalls::Taken
+    }
+
+    /// Not upstream (solidcraft#43194): a round whose ball rolls over a sharp edge onto `face`, a
+    /// face of the target, is refused, its trim noted as a leak, as such rolls were before #40901.
+    /// For the caller that builds a blend in turns, `face` made by an earlier one.
+    pub fn bar_rolls_onto(&mut self, face: FaceId) {
+        self.objects.not_beyond_an_edge.push(face);
     }
 
     /// Not upstream (#16404): the point of the first vertex where the corners step found a

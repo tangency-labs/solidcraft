@@ -402,6 +402,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 taper_present: bool,
                 /// The second side's taper angle (two sides; empty: the same as `taper`).
                 taper2: String,
+                /// How far every side of the profile is moved first (empty: as drawn).
+                profile_offset: String,
                 /// Optional distance beyond the selected end object.
                 to_offset: String,
                 /// Offset from the selected start (empty: no offset).
@@ -1859,6 +1861,7 @@ impl Dialog {
                     taper: "0°".into(),
                     taper_present: false,
                     taper2: String::new(),
+                    profile_offset: String::new(),
                     to_offset: String::new(),
                     start: String::new(),
                     offset_start: false,
@@ -8889,10 +8892,14 @@ fn auto_operation(app: &SolveApp, d: &mut Dialog) {
     if !matches!(d.kind, Kind::Extrude { auto_op: true, .. }) {
         return;
     }
-    let Some(params) = dialog_commands(app, d).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p) else { return };
+    // In the design's unit, as OK sends them: a bare -0.025 is -0.635 mm in an inch design.
+    let Some(params) = dialog_commands(app, &with_lengths_in_unit(app, d.clone())).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p) else {
+        return;
+    };
     // A new start (From Object, a start offset) puts the extrude somewhere else: the latch was
-    // decided for the old one (#467).
-    let start = json!([params.get("from"), params.get("start_offset")]);
+    // decided for the old one (#467). So does a profile moved by its offset, which can stand over
+    // another body than the drawn one (#36512).
+    let start = json!([params.get("from"), params.get("start_offset"), params.get("profile_offset")]);
     if let Kind::Extrude { smart, .. } = &mut d.kind
         && smart.start != start
     {
@@ -8966,7 +8973,7 @@ fn point_cut_into_body(app: &SolveApp, d: &mut Dialog) {
         return;
     }
     let cuts = |d: &Dialog| {
-        let params = dialog_commands(app, d).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p)?;
+        let params = dialog_commands(app, &with_lengths_in_unit(app, d.clone())).ok().and_then(|c| c.into_iter().next()).map(|(_, p)| p)?;
         solidcraft_engine::auto_operation(&app.session, &params).ok().flatten()
     };
     if cuts(d) == Some("cut") {
@@ -9121,9 +9128,6 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::IgesExport { .. } => ("iges_export.button", "Cancel"),
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
-        // A new section is kept by Save or thrown away by Done; a section opened again is
-        // changed by Save or left as it was by Cancel.
-        Kind::Section { add: true, .. } => ("Save", "Done"),
         Kind::Section { .. } => ("Save", "Cancel"),
         _ => ("OK", "Cancel"),
     }
@@ -11665,8 +11669,12 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::Section { placement, .. } = &d.kind {
         placement.coordinates(&app.session)?;
     }
-    if let Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { body, options }) = &d.kind {
-        crate::dialogs_sheet::export_flat(app, body, Some(*options));
+    if let Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { body, every, options }) = &d.kind {
+        if *every {
+            crate::dialogs_sheet::export_every_flat(app, *options);
+        } else {
+            crate::dialogs_sheet::export_flat(app, body, Some(*options));
+        }
         return Ok(());
     }
     if let Kind::UrdfExport(f) = &d.kind {
@@ -12280,6 +12288,15 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     commands_for_apply(app, d, false)
 }
 
+/// `d` with its bare lengths read in the design's unit, as every command made from it takes them.
+fn with_lengths_in_unit(app: &SolveApp, mut d: Dialog) -> Dialog {
+    for value in crate::length_input::fields(&app.session.doc, &mut d.kind) {
+        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
+    }
+    crate::length_input::extra(&mut d.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    d
+}
+
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     if let Some(matches) = &d.align_matches {
         return matches.commands(app, d, preview);
@@ -12298,10 +12315,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     // it has when editing one; an edit that gives another name renames it after the rebuild.
     let rename = feature_dialog_rename(app, &mut normalized)?;
     normalized.sync_material(&app.session);
-    for value in crate::length_input::fields(&app.session.doc, &mut normalized.kind) {
-        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
-    }
-    crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    let normalized = with_lengths_in_unit(app, normalized);
     let mut cmds = dialog_commands_for(app, &normalized, preview)?;
     apply_keep_removed(d, &mut cmds);
     apply_body_name(app, d, &mut cmds);
@@ -12777,6 +12791,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             taper,
             taper_present,
             taper2,
+            profile_offset,
             to_offset,
             start,
             offset_start,
@@ -12820,6 +12835,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             }
             put(&mut common, &[("start_offset", start)]);
+            // Hidden for a thin wall, whose thickness says where its sides lie.
+            if !*thin {
+                put(&mut common, &[("profile_offset", profile_offset)]);
+            }
             if *direction == 2 && *offset_start && *symmetric_offset {
                 common["symmetric_offset"] = json!(true);
             }
@@ -16626,6 +16645,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0°".into()),
                 taper_present: extent.taper.is_some(),
                 taper2: extent.taper2.as_deref().map(str::to_string).unwrap_or_default(),
+                profile_offset: extent.profile_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 start: extent.start_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 offset_start: extent.start_offset.is_some(),

@@ -1836,6 +1836,7 @@ fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
         ("urdf", "URDF", None, FileAction::Export("urdf")),
         ("mjcf", "MJCF", None, FileAction::Export("mjcf")),
         ("sdf", "SDF", None, FileAction::Export("sdf")),
+        ("scad", "OpenSCAD", None, FileAction::Export("scad")),
         ("json", "JSON", Some("home.export_json_hint"), FileAction::Export("json")),
     ];
     let mut tiles: Vec<_> = formats
