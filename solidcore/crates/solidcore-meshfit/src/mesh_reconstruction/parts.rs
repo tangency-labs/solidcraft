@@ -341,10 +341,7 @@ impl CutMesh {
         if a != b && b != c && c != a {
             self.mesh.triangles.push([a, b, c]);
         }
-        if self.mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(self.mesh.triangles.len() <= MAX_ANALYTIC_TRIANGLES)
     }
 }
 

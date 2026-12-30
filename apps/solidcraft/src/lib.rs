@@ -55,6 +55,7 @@ mod open_with;
 mod openaxis;
 mod own_runner;
 mod settings_file;
+mod settings_writer;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod space_mouse;
@@ -403,9 +404,9 @@ impl eframe::App for App {
         self.window_move.follow(self.solve.preferences.windows_smooth_window_drag);
         // The file chooser that opened is not the desktop's own: the user has to be told (#10159).
         #[cfg(target_os = "linux")]
-        if let Some(reason) = desktop_chooser::take_reason() {
+        if let Some((reason, failed)) = desktop_chooser::take_reason() {
             let text = self.solve.tr_by_id(reason).to_string();
-            self.solve.set_status(text, false);
+            self.solve.set_status(text, failed);
         }
         self.dialog_folder.design(self.solve.session.path.as_deref());
         self.dialog_folder.settings(&self.solve.preferences.designs_folder, &self.solve.preferences.exports_folder);
@@ -675,7 +676,8 @@ impl eframe::App for App {
         solidcraft_3dx_client::stop();
         solidcraft_engine::crash::end_session();
         // The next start (after a lost device, or into an update) begins once the window is gone
-        // (`App::start_next`), when the settings are on disk.
+        // (`App::start_next`), when the settings are on disk. The Windows installer's command has
+        // started already (`App::closing`) and waits for this process to end.
     }
 }
 
@@ -718,27 +720,47 @@ impl App {
         // the saved designs collected by the normal quit flow.
         let graphics_restart = solidcraft_ui_egui::update::take_graphics_restart(&mut self.solve);
         if let Some((program, args)) = solidcraft_ui_egui::update::take_launch(&mut self.solve) {
-            let mut command = if graphics_restart {
+            let command = if graphics_restart {
                 graphics_restart_command(&program, &args, &self.solve.preferences.open_designs)
             } else {
                 let mut command = std::process::Command::new(&program);
                 command.args(&args);
                 command
             };
-            // This launch's notices aren't the next one's.
-            command.env_remove(startup::UNKEPT_ENV);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                // Not tied to this process: its own process group, and no console (the PowerShell
-                // that waits for an installer is hidden; the app itself is detached).
-                let hidden_shell = program.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("powershell"));
-                command.creation_flags(0x0000_0200 | if hidden_shell { 0x0800_0000 } else { 0x0000_0008 });
-            }
-            if let Err(e) = command.spawn() {
-                log::error!("update: starting {}: {e}", program.display());
-            }
+            spawn_next(command, &program);
         }
+    }
+
+    /// SolidCraft is closing and its window still shows: start the command that runs a downloaded
+    /// installer, so Windows opens the installer's permission prompt in front. Started from
+    /// `start_next`, with no window left, the prompt opened behind other programs. After a lost
+    /// device nothing is installed: `start_next` starts this version again.
+    #[cfg(windows)]
+    fn closing(&mut self) {
+        if self.gpu.as_ref().is_none_or(|gpu| gpu.lost_at.is_none())
+            && let Some((program, args)) = solidcraft_ui_egui::update::take_installer(&mut self.solve)
+        {
+            let mut command = std::process::Command::new(&program);
+            command.args(&args);
+            spawn_next(command, &program);
+        }
+    }
+}
+
+/// Start what follows this run (`program`, as `command`), not tied to this process.
+fn spawn_next(mut command: std::process::Command, program: &std::path::Path) {
+    // This launch's notices aren't the next one's.
+    command.env_remove(startup::UNKEPT_ENV);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Its own process group, and no console (the PowerShell that waits for an installer is
+        // hidden; the app itself is detached).
+        let hidden_shell = program.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("powershell"));
+        command.creation_flags(0x0000_0200 | if hidden_shell { 0x0800_0000 } else { 0x0000_0008 });
+    }
+    if let Err(e) = command.spawn() {
+        log::error!("update: starting {}: {e}", program.display());
     }
 }
 
@@ -1331,12 +1353,6 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     };
     #[cfg(not(windows))]
     let _ = native_window;
-    // The file chooser that opens may not be the desktop's own: the user is told when it does
-    // not (#10159).
-    #[cfg(target_os = "linux")]
-    let chooser_ctx = cc.egui_ctx.clone();
-    #[cfg(target_os = "linux")]
-    let chooser_many = chooser_ctx.clone();
     let open_parent = parent.clone();
     let many_parent = parent.clone();
     let program_parent = parent.clone();
@@ -1353,9 +1369,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     let any_folder = folder.clone();
     Services {
         pick_open: Some(Box::new(move |filters: &[OpenFilter]| {
-            // The chooser that opens may not be the desktop's own (#10159).
-            #[cfg(target_os = "linux")]
-            desktop_chooser::note_opening(&chooser_ctx);
+            note_file_window();
             // The groups the command names come first, so the picker opens on the first of them (#1801, #26309).
             let dialog = with_open_filters(open_folder.start(DialogKind::Open, open_parent.clone()), filters);
             let future = dialog.pick_file();
@@ -1364,8 +1378,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         })),
         // Insert Mesh: the same dialog, with several files allowed.
         pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
-            #[cfg(target_os = "linux")]
-            desktop_chooser::note_opening(&chooser_many);
+            note_file_window();
             let dialog = with_open_filters(many_folder.start(DialogKind::Open, many_parent.clone()), filters);
             let future = dialog.pick_files();
             let folder = many_folder.clone();
@@ -1375,6 +1388,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // lower and upper case (Linux dialogs match case; macOS allows just the listed types, unless
         // they hold Creo versions: see `dialog_filters`).
         pick_file: Some(Box::new(move |label: &str, exts: &[&str]| {
+            note_file_window();
             // Any other file attaches by reference, so the list is not the only choice.
             let filters = vec![(label.to_string(), any_case(exts)), ("All files".to_string(), vec!["*".to_string()])];
             let future = add_dialog_filters(file_folder.start(DialogKind::Open, file_parent.clone()), filters).pick_file();
@@ -1385,6 +1399,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // named, as `pick_file` lists them (for an endpoint, which is refused any other); with none
         // named (for a coding agent, which reads any file itself), any file.
         pick_files: Some(Box::new(move |label: &str, exts: &[&str]| {
+            note_file_window();
             let mut dialog = files_folder.start(DialogKind::Open, files_parent.clone());
             if !exts.is_empty() {
                 dialog = add_dialog_filters(dialog, vec![(label.to_string(), any_case(exts))]);
@@ -1395,6 +1410,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         })),
         // Several folders at once (the agent chat attaches them by path).
         pick_folders: Some(Box::new(move || {
+            note_file_window();
             let future = folders_folder.start(DialogKind::Open, folders_parent.clone()).pick_folders();
             let folder = folders_folder.clone();
             Box::pin(async move { folder.answer_all(future.await) })
@@ -1410,6 +1426,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         #[cfg(not(target_os = "macos"))]
         pick_files_or_folders: None,
         pick_program: Some(Box::new(move |title: &str| {
+            note_file_window();
             let dialog = program_parent.clone().set_title(title);
             let dialog = if cfg!(target_os = "windows") { dialog.add_filter("Programs", &["exe"]) } else { dialog };
             let future = dialog.pick_file();
@@ -1418,6 +1435,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // A folder: the library's root, a plugin's folder field, or a folder setting (Settings ›
         // Design › Designs folder), opening in the one it names, else in the folder last used.
         pick_folder: Some(Box::new(move |current: &str| {
+            note_file_window();
             let dialog = folder_parent.clone().set_title("Choose a folder");
             let dialog = match folder_setting(current).filter(|f| f.is_dir()) {
                 Some(folder) => dialog.set_directory(folder),
@@ -1428,6 +1446,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             Box::pin(async move { folder.answer_folder(future.await) })
         })),
         pick_save: Some(Box::new(move |name: &str, exts: &[&str]| {
+            note_file_window();
             // A design's Save As offers each type a design is saved as (`.sc`, `.scprt`, `.scasm`,
             // plain JSON), the name's own first; a drawing file's, `.scdwg`.
             let design = exts == io::formats::DESIGN_SAVE_EXTS;
@@ -3279,6 +3298,29 @@ const CHOOSER_NO_PORTAL_SERVICE: &str = "file.open.portal_fallback.no_portal_ser
 #[cfg(all(unix, not(target_os = "macos")))]
 const CHOOSER_XWAYLAND: &str = "file.open.portal_fallback.xwayland";
 
+/// No file chooser can open at all: neither the portal nor zenity is there (#34098).
+#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CHOOSER_NONE: &str = "file.open.no_chooser";
+
+/// A file or folder chooser is about to open: on Linux it may not be the desktop's own, or there
+/// may be none, and the user is told (#10159, #34098).
+fn note_file_window() {
+    #[cfg(target_os = "linux")]
+    desktop_chooser::note_opening();
+}
+
+/// What the status line says when the chooser is not the desktop's own for `reason`, and whether
+/// that is an error: without the portal `rfd` runs `zenity`, and without that too nothing opens.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn chooser_message(reason: &'static str, zenity: bool) -> (&'static str, bool) {
+    match reason {
+        CHOOSER_NO_SESSION_BUS | CHOOSER_NO_PORTAL_SERVICE if !zenity => (CHOOSER_NONE, true),
+        _ => (reason, false),
+    }
+}
+
 /// Whether the chooser that opens is NOT the desktop's own, and why.
 ///
 /// `rfd` opens the file chooser through the XDG desktop portal; when the portal is not there it
@@ -3374,6 +3416,20 @@ mod backend_tests {
             desktop_chooser_fallback(true, true, true, true).is_some(),
             "under XWayland the portal rejects the parent window: the user has to be told"
         );
+    }
+
+    /// Without the portal and without zenity no file window opens: that is an error that says what
+    /// is missing, never "the file chooser that opened" (#34098).
+    #[test]
+    fn a_file_picker_that_cannot_open_is_an_error() {
+        use super::{CHOOSER_NONE, CHOOSER_XWAYLAND, chooser_message, desktop_chooser_fallback};
+        for (bus, portal) in [(false, false), (true, false)] {
+            let reason = desktop_chooser_fallback(bus, portal, false, true).unwrap();
+            assert_eq!(chooser_message(reason, true), (reason, false));
+            assert_eq!(chooser_message(reason, false), (CHOOSER_NONE, true));
+        }
+        // The portal answers: nothing says that its window fails to open.
+        assert_eq!(chooser_message(CHOOSER_XWAYLAND, false), (CHOOSER_XWAYLAND, false));
     }
 
     #[test]
