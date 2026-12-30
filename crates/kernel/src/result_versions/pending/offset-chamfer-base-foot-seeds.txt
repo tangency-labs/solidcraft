@@ -1,0 +1,1 @@
+offset: where a chamfer with two distances is refused, it is tried once more with each end looked for on the picked edge only; it is refused, not built with one pair of offsets, where that makes a distance more than a tenth off the one asked (#42377)

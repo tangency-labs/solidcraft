@@ -572,3 +572,98 @@ fn a_chamfer_fill_is_the_same_for_sketched_and_primitive_bores() {
         }
     }
 }
+
+/// #42377: a chamfer with two distances between a shaft and a flat that leans, on either edge of the
+/// flat. One edge came out up to four times too large with no message. The volumes are worked out
+/// by hand: at each height a straight line joins the chamfer's two ends, each its distance from
+/// where the tangents of the two faces cross, and the area it cuts off is added up over the height.
+#[test]
+fn a_chamfer_on_either_edge_of_a_leaning_flat_has_the_two_sizes_asked() {
+    for (r, h, flat, lean, cut, pick, sizes, want) in [
+        (50.0, 90.0, -38.5, 0.05, 500.0, [34.437, -36.25, 45.0], [15.0, 11.0], 642_296.511_565),
+        (5.0, 7.0, -4.8, 0.3, 50.0, [3.307, -3.75, 3.5], [0.45, 0.3], 506.708_705_2),
+    ] {
+        for side in [1.0, -1.0] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": h, "operation": "new"}));
+            run(&mut s, "solid.cylinder", json!({"base": [0, flat, 0], "axis": [0, -1, lean], "radius": cut, "height": cut, "operation": "cut"}));
+            let edge = [side * pick[0], pick[1], pick[2]];
+            run(&mut s, "solid.chamfer", json!({"edges": [edge], "distance": sizes[0], "distance2": sizes[1]}));
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-6 * want, "radius {r}, side {side}: {got} against {want}");
+        }
+    }
+}
+
+/// #43332: a chamfer between the round side of a tapered shaft and a flat cut on it, on either edge of
+/// the flat, takes the corner off and keeps the shaft. The first of these came out as the 2.7 mm3
+/// corner alone, with no message; the second was right in 0.77.0. The volumes are worked out by hand:
+/// at each height the chamfer runs between its two ends, each its distance from where the tangents of
+/// the two faces cross, the first distance along the round side, and the area it cuts off is added up
+/// over the height (`FLATTED_CONES` in solidcore-ops' `tests/blend.rs` has the formula).
+#[test]
+fn a_chamfer_beside_a_flat_on_a_tapered_shaft_keeps_the_shaft() {
+    let mut wrong = Vec::new();
+    for (foot, top, height, flat, pick, sizes, want) in [
+        (8.34, 5.171, 12.19, 4.602_012, [4.94553, -4.602_012, 6.095], [0.79, 0.7], 1_579.493_932),
+        (8.29, 5.223, 20.61, 4.282_614, [5.22585, -4.282_614, 10.305], [1.08, 0.99], 2_599.199_891),
+    ] {
+        for side in [1.0, -1.0] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cone", json!({"radius": foot, "top_radius": top, "height": height, "body_name": "S"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-99, -99, -9], "length": 198, "width": 99.0 - flat, "height": height + 20.0, "operation": "cut"}),
+            );
+            let edge = [side * pick[0], pick[1], pick[2]];
+            if let Err(e) = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": sizes[0], "distance2": sizes[1]})) {
+                wrong.push(format!("radius {foot}, side {side}: {e}"));
+                continue;
+            }
+            let got = volume(&mut s);
+            if (got - want).abs() >= 1e-6 * want {
+                wrong.push(format!("radius {foot}, side {side}: {got} against {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #42377, #43332: two distances between a tapered shaft and a flat on it are built on both edges of the
+/// flat, whichever is the longer. The first shaft is like one whose edge at +X was refused and its mirror
+/// image built; the second like those refused for the sizes one pair of offsets makes, the third like
+/// those that came out as the corner. The last is of equal distances, which were always built. Volumes by the integral of the test above:
+/// `REFUSED_ON_FLATTED_CONES` in solidcore-ops' `tests/blend.rs`.
+#[test]
+fn a_two_distance_chamfer_beside_a_flat_on_a_tapered_shaft_is_built_on_both_edges() {
+    let mut wrong = Vec::new();
+    for (foot, top, height, flat, across, sizes, left) in [
+        (13.0, 9.2, 18.7, 8.03, 7.663_491, [1.7, 1.38], [6_646.326_289_0, 6_646.038_202_5]),
+        (9.8, 6.9, 11.3, 6.58, 5.140_632, [0.88, 1.0], [2_340.464_352_6, 2_340.489_084_2]),
+        (7.35, 6.45, 7.1, 6.1, 3.224_903, [1.03, 1.46], [1_034.461_426_5, 1_034.580_929_0]),
+        (8.8, 5.1, 31.0, 4.49, 5.304_941, [1.25, 1.25], [4_172.758_874_5, 4_172.758_874_5]),
+    ] {
+        for side in [1.0, -1.0] {
+            for ([first, second], want) in [(sizes, left[0]), ([sizes[1], sizes[0]], left[1])] {
+                let mut s = Session::default();
+                run(&mut s, "solid.cone", json!({"radius": foot, "top_radius": top, "height": height, "body_name": "S"}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [-99, -99, -9], "length": 198, "width": 99.0 - flat, "height": height + 20.0, "operation": "cut"}),
+                );
+                let edge = [side * across, -flat, height / 2.0];
+                if let Err(e) = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": first, "distance2": second})) {
+                    wrong.push(format!("radius {foot}, side {side}, {first} and {second}: {e}"));
+                    continue;
+                }
+                let got = volume(&mut s);
+                if (got - want).abs() >= 1e-3 {
+                    wrong.push(format!("radius {foot}, side {side}, {first} and {second}: {got} against {want}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -16,6 +16,9 @@
 //! ([`crate::blend::chamfer_section::knife`]); or, for designs saved before, the linear
 //! section on the ball of radius the distance (#2793,
 //! `FilletSession::set_chamfers_as_before`). No recursion.
+//! A one-offset retry of two unequal setbacks along an open edge is refused where the one pair of offsets makes a
+//! setback more than a tenth off the one asked somewhere along the edge
+//! ([`one_pair_changes_the_sizes`]): a retry that builds must still be the chamfer asked for.
 
 use super::own_sections::{own_sections, Member, OffsetLaws, OwnOffsets};
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
@@ -802,6 +805,35 @@ fn walls_meet_in_creases(
 
 /// A rim on one offset is noted where its setback falls under this part of the size asked.
 const NARROW_RIM: f64 = 0.9;
+
+/// Whether the one pair of offsets that `size` has at the wedge `measured` makes one of its setbacks,
+/// at one of the wedges `along` the edges, more than a tenth larger or smaller than asked. The
+/// setbacks are those in the plane square to the edge, along each face's tangent, from the contact
+/// to where the two tangents cross ([`ChamferDefinition::of_offsets`]).
+///
+/// The tenth is [`NARROW_RIM`]'s: up to there a chamfer kept on one pair of offsets already counts
+/// as the size asked, and nothing is said of it. The chamfers reported as cut to the wrong size are
+/// all past it (tangency-labs/solidcraft#42377): from 13 % too little on a shaft of radius 50
+/// under a flat leaning 1 in 20 to 86 % too little on one of radius 5 under a flat leaning 3 in 10.
+/// So is the cone of radius 10.85 to 7.703 that comes out with 6 % too much taken off in all: 24 % too
+/// much at its foot and 41 % too little at its top.
+fn one_pair_changes_the_sizes(size: ChamferSize, measured: f64, along: &[f64]) -> bool {
+    let Ok(asked) = ChamferDefinition::new(size, measured) else {
+        return true;
+    };
+    let Ok(offsets) = asked.offsets() else {
+        return true;
+    };
+    along.iter().any(|&w| {
+        // an offset pair with no setback left at `w` has none of the size asked there
+        ChamferDefinition::of_offsets(offsets, w).map_or(true, |made| {
+            made.setbacks()
+                .into_iter()
+                .zip(asked.setbacks())
+                .any(|(made, asked)| (made - asked).abs() > (1.0 - NARROW_RIM) * asked)
+        })
+    })
+}
 
 /// How closely [`note_narrow_rim`] bounds a rim's least width, as a part of it.
 const NARROW_RIM_GAP: f64 = 1e-3;
@@ -2095,7 +2127,9 @@ impl FilletSession<'_> {
     /// [`BlendRefusal::ChamferAngleTooLarge`] for an angle past the wedge's room;
     /// [`BlendFailure::SizeBelowResolution`](crate::error::blend::BlendFailure::SizeBelowResolution)
     /// at the edge for a setback (a distance, or one computed from an angle or a chord at
-    /// the wedge) below eight times the body's tolerance, along either face.
+    /// the wedge) below eight times the body's tolerance, along either face;
+    /// [`SolidError::Unsupported`] for a one-offset retry of unequal setbacks along an open edge that makes one of
+    /// them more than a tenth off the one asked.
     pub fn prepare_chamfers(
         &mut self,
         k: &Kernel,
@@ -2516,10 +2550,17 @@ impl FilletSession<'_> {
             // closed edge, or of two mirror-image arcs, #36151): its widest wedge is compared
             // too, as its ends and middle can all lie where it is narrowest.
             let closed = closed_unanchored.get(index).copied().unwrap_or(false);
-            if !conic && equal_chamfer && !varying_chain && !super::open_chains_one_offset() {
+            if !conic
+                && equal_chamfer
+                && !varying_chain
+                && (!super::open_chains_one_offset()
+                    // (a closed rim's retry is noted for how narrow it comes out, below)
+                    || (!closed && matches!(size, ChamferSize::Distances([a, b]) if a != b)))
+            {
                 let tol = 0.5 * target.tolerance();
                 let mut low = [f64::INFINITY; 2];
                 let mut high = [f64::NEG_INFINITY; 2];
+                let mut along = Vec::new();
                 // a wedge the size has no positive offsets at: the faces tangent (the chain runs
                 // out into a tangent end, where no setback can be held: its offsets grow
                 // without bound there), or, for two setbacks that differ, a wedge so sharp that
@@ -2564,6 +2605,7 @@ impl FilletSession<'_> {
                     if planes(&other) {
                         // a planar edge's wedge is its middle's all along it
                         if let Some(w) = wedges.get(other).copied() {
+                            along.push(w);
                             match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
                                 Ok([r, r2]) if r > 0.0 && r2 > 0.0 => {
                                     low[0] = low[0].min(r);
@@ -2593,6 +2635,7 @@ impl FilletSession<'_> {
                         samples.extend(widest_wedge(k, target, id, size)?);
                     }
                     for w in samples {
+                        along.push(w);
                         match ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
                             // a tangent end is one however its angle rounds (#39425)
                             Ok(_) if faces_tangent(w) => runs_out = true,
@@ -2611,18 +2654,30 @@ impl FilletSession<'_> {
                     && high.iter().all(|v| v.is_finite())
                     && (high[0] - low[0] > tol || high[1] - low[1] > tol)
                 {
-                    super::note_open_chain_stationwise();
-                    // a closed chain has no ends and keeps main's room checks
-                    for &other in on_chain.iter().filter(|_| !closed) {
-                        if let Some(&e) = edges.get(other) {
-                            open_held.push(e);
+                    if super::open_chains_one_offset() {
+                        // One pair of offsets makes other sizes along the edge. The retry is still
+                        // the chamfer asked for where they stay near those asked, and is refused
+                        // where they do not, however sound the body it would build.
+                        if one_pair_changes_the_sizes(size, wedge, &along) {
+                            return Err(SolidError::Unsupported {
+                                operation: OP_ALONG,
+                                reason: super::OTHER_SIZES_ON_ONE_PAIR,
+                            });
                         }
+                    } else {
+                        super::note_open_chain_stationwise();
+                        // a closed chain has no ends and keeps main's room checks
+                        for &other in on_chain.iter().filter(|_| !closed) {
+                            if let Some(&e) = edges.get(other) {
+                                open_held.push(e);
+                            }
+                        }
+                        varying_chain = true;
+                        wedge = wedges
+                            .get(index)
+                            .copied()
+                            .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
                     }
-                    varying_chain = true;
-                    wedge = wedges
-                        .get(index)
-                        .copied()
-                        .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
                 }
             }
             // A closed rim the retry keeps on one offset, whichever of the two ways above would
@@ -3044,6 +3099,104 @@ impl FilletSession<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// On B's shaft, `y=-4.8+0.3z` meets `x²+y²=25`. Its normal dot with the
+    /// cylinder varies with z, so `[0.45,0.3]` requires varying station offsets.
+    /// A retry that disables that construction used to prepare successfully with constant
+    /// offsets and subsequently returned 506.4351 rather than the hand volume 506.7087052.
+    /// Preparation must reject the change of size before tracing a chamfer.
+    /// The two-distance chamfer of the box is the constant-wedge neighbour and stays allowed.
+    #[test]
+    fn a_two_distance_retry_cannot_discard_a_measured_change_of_offsets() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::{create_box, create_cylinder_on};
+
+        let mut k = Kernel::default();
+        let (sine, cosine) = det::sin_cos(0.6131_f64);
+        let shaft_frame = Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(cosine, sine, 0.0),
+            Vec3::new(-sine, cosine, 0.0),
+        );
+        let cutter_frame = Axis2Placement::new(
+            Point3::new(0.0, -4.8, 0.0),
+            Vec3::X,
+            Vec3::new(0.0, 0.3 / 1.09_f64.sqrt(), 1.0 / 1.09_f64.sqrt()),
+        );
+        let shaft = create_cylinder_on(&mut k, &shaft_frame, 5.0, 7.0).unwrap();
+        let cutter = create_cylinder_on(&mut k, &cutter_frame, 50.0, 50.0).unwrap();
+        let mut body = crate::boolean::api_brep::boolean_difference(&mut k, shaft, cutter).unwrap();
+        let edges: Vec<EdgeId> = body
+            .edge_list()
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let curve = edge::curve(&body, id).unwrap().unwrap();
+                let ivl = edge::interval(&body, id).unwrap();
+                let a = curve.evaluate_point(&k, ivl.min()).unwrap();
+                let b = curve.evaluate_point(&k, ivl.max()).unwrap();
+                let p = curve.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+                (a.z - b.z).abs() > 1.0 && (p.y + 4.8 - 0.3 * p.z).abs() < 1e-7
+            })
+            .collect();
+        assert_eq!(edges.len(), 2);
+        for id in edges {
+            let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+            let size = [ChamferSize::Distances([0.45, 0.3])];
+            session.prepare_chamfers(&k, &[id], &size).unwrap();
+            let error = super::super::with_open_chains_one_offset(|| {
+                session.prepare_chamfers(&k, &[id], &size)
+            })
+            .unwrap_err();
+            assert!(matches!(error, SolidError::Unsupported { .. }), "{error:?}");
+            let said = error.to_string();
+            assert!(said.contains("other sizes than the two asked"), "{said}");
+        }
+        let mut body = create_box(&mut k, Point3::ZERO, 5.0, 5.0, 7.0).unwrap();
+        let id = body.edge_list()[0];
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        super::super::with_open_chains_one_offset(|| {
+            session.prepare_chamfers(&k, &[id], &[ChamferSize::Distances([0.45, 0.3])])
+        })
+        .unwrap();
+    }
+
+    /// The limit of a retry with one pair of offsets, by hand. Equal setbacks `d` have the offset
+    /// `d tan(w / 2)`, so the pair of the wedge `m` makes `d tan(m / 2) / tan(w / 2)` at `w`. From
+    /// 90 degrees that is `d / tan(w / 2)`: 0.933 d at 94 degrees and 1.072 d at 86, near enough;
+    /// 0.810 d at 102 and 1.235 d at 78, not. Of two setbacks one may move more than the other:
+    /// 1 and 2 have the offsets 2 and 1 at 90 degrees, so at 94, where the cosine is -0.06976 and
+    /// the sine 0.99756, they are (1 - 0.13951) / 0.99756 = 0.8626 and
+    /// (2 - 0.06976) / 0.99756 = 1.9350: the first is too far off though the second is not.
+    #[test]
+    fn a_retry_with_one_pair_of_offsets_is_refused_past_a_tenth_of_a_setback() {
+        let right = 90.0_f64.to_radians();
+        let equal = ChamferSize::Distances([1.0, 1.0]);
+        for (degrees, changed) in [(94.0, false), (86.0, false), (102.0, true), (78.0, true)] {
+            let along = [right, f64::to_radians(degrees)];
+            assert_eq!(
+                one_pair_changes_the_sizes(equal, right, &along),
+                changed,
+                "{degrees}"
+            );
+        }
+        let two = ChamferSize::Distances([1.0, 2.0]);
+        assert!(one_pair_changes_the_sizes(
+            two,
+            right,
+            &[94.0_f64.to_radians()]
+        ));
+        assert!(!one_pair_changes_the_sizes(
+            two,
+            right,
+            &[91.0_f64.to_radians()]
+        ));
+        assert!(one_pair_changes_the_sizes(
+            two,
+            right,
+            &[179.9_f64.to_radians()]
+        ));
+    }
 
     /// The preparations' refusals of their values are typed, with the status of the bare
     /// `SM_ERR_INVALID_INPUT` they replaced (#13790).

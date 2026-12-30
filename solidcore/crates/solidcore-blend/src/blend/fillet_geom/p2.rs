@@ -69,6 +69,14 @@
 //!   The same rails say whether two rounds next to each other round a vertex of four edges have
 //!   a crossing beside the vertex to mitre on (`rails_cross_beside_vertex`, read by
 //!   [`crate::blend::blend_corner::end_face_mitre`]).
+//! - **A held chamfer's rail end belongs to its selected edge (#42377).** Only within
+//!   `with_rail_ends_on_the_picked_edge`, a further try of a chamfer refused or built
+//!   wrong without it. A converged root on the same two supports can belong to their other edge. The supports' tangent
+//!   planes at the two feet identify the nearer shared support edge, including edges on
+//!   separate faces proved to lie on the same analytic supports. Connected pieces are kept
+//!   together; only a strictly nearer disconnected component continues the search.
+//!   There is no setback-sized bound on the distance to a capped edge. Rolled supports keep
+//!   their existing search.
 //! - **Rails rolled over a smooth far edge, the whole length (#15767, solidcore-native).** A
 //!   solver's rail rolled before the trace onto the face beyond a smooth far edge of its face
 //!   (`FilletSolver::rolled_faces`, [`crate::blend::fillet_tangent_rollover`]) has its section's
@@ -1510,6 +1518,8 @@ fn rail_edgeuse_intersect(
         None => DirectTemporaryRadiusChange::default(),
     };
     let si = RailSolvers::geom_solver(fb, g)?;
+    let before = crate::blend::fillet_executive::session::rail_ends_on_the_picked_edge()
+        .then(|| tsect.clone());
     let result = {
         let fs = solvers.solver_ops_mut(si)?;
         fb.rail_edgeuse_intersect_with_geometry(k, g, fs, target, rail_index, side_eu, guess, tsect)
@@ -1517,6 +1527,15 @@ fn rail_edgeuse_intersect(
     if let Some(si) = temp_radius_solver {
         if let Ok(vrfs) = solvers.variable_radius_mut(si) {
             change.revert(vrfs);
+        }
+    }
+    if let (Some(before), Ok(Some(_))) = (before, &result) {
+        if !rail_section_belongs_to_edge(fb, k, g, solvers, target, tsect)? {
+            // The equations name both supports, not which of their edges is being chamfered.
+            // Keep searching the side edge rather than ending this rail on the other root,
+            // from the section the search was at.
+            *tsect = before;
+            return Ok(None);
         }
     }
     result
@@ -1573,6 +1592,280 @@ fn own_rail_end(
         }
     }
     Ok(found)
+}
+
+/// Whether a held chamfer's section belongs to its selected edge. The supports' tangent planes
+/// at the two feet meet, in the section's plane, at the edge the section chamfers
+/// ([`tangent_planes_meet`]): on the edge itself where the supports are flat, and off it by
+/// their curvature where they are not. At a cap the meeting point can also lie beyond the
+/// edge's end, further from the bounded edge than either setback even for the correct root.
+/// Compare the shared edges instead of imposing an absolute distance bound.
+///
+/// The feet, the normals and the edge are evaluated on their exact surfaces and curve. A plane
+/// meeting a cylinder twice must not supply the other edge's perfectly converged root. A rail
+/// rolled onto another support is not measured from the selected edge and is left alone.
+fn rail_section_belongs_to_edge(
+    fb: &FilletBrep,
+    k: &Kernel,
+    g: FilletGeomId,
+    solvers: &RailSolvers<'_>,
+    target: &Brep,
+    tsect: &TsectPnt,
+) -> Result<bool> {
+    use crate::surface::procedural_blend::chamfer::StationSize;
+
+    let fs = solvers.solver(RailSolvers::geom_solver(fb, g)?)?;
+    let Some(StationSize::Setbacks(_)) = fs.station_size() else {
+        return Ok(true);
+    };
+    if fs.rolled_faces.iter().any(Option::is_some) || fs.rolled_edges.iter().any(Option::is_some) {
+        return Ok(true);
+    }
+    let Some(eu) = fs.edgeuse(0)? else {
+        return Ok(true);
+    };
+    let Some(id) = eu1::edge(target, eu)? else {
+        return Ok(true);
+    };
+    let feet = [
+        rail_surface_point(fb, k, solvers, g, 0, tsect)?,
+        rail_surface_point(fb, k, solvers, g, 1, tsect)?,
+    ];
+    let normals = [
+        rail_surface_normal(fb, k, solvers, g, 0, tsect)?,
+        rail_surface_normal(fb, k, solvers, g, 1, tsect)?,
+    ];
+    let Some(meet) = tangent_planes_meet(feet, normals) else {
+        return Ok(true);
+    };
+    let tol = fs.approx_tol_3d + edge::tolerance(target, id)?;
+    section_belongs_to_support_edge(k, target, id, meet, tol)
+}
+
+/// A section belongs to the selected component unless another component of the same two supports
+/// is strictly nearer, to the existing positional tolerance. Keep connected edges together:
+/// an end beyond a seam split must not be mistaken for another root. At a singular vertex,
+/// connectivity alone cannot distinguish roots, so it supplies no reason to reject one.
+/// Minima over both sets, with no winning index, preserve ties and do not depend on edge order.
+fn section_belongs_to_support_edge(
+    k: &Kernel,
+    target: &Brep,
+    selected: EdgeId,
+    meet: Point3,
+    tol: f64,
+) -> Result<bool> {
+    let Some(shared) = edges_of_the_same_supports(k, target, selected)? else {
+        return Ok(true);
+    };
+    section_belongs_to_edge_component(k, target, selected, meet, tol, &shared)
+}
+
+/// The edges that the two faces of `edge` (or faces on the same surfaces) also meet along and that are
+/// not joined on to it: a flat cut on a cone's side meets it along two. A rail of a chamfer of `edge`
+/// can then end on another one, which [`with_rail_ends_on_the_picked_edge`] rules out. None for an
+/// edge that is not between two faces.
+///
+/// # Errors
+///
+/// Those of the topology and curve reads; a cancellation.
+///
+/// [`with_rail_ends_on_the_picked_edge`]: crate::blend::fillet_executive::session::with_rail_ends_on_the_picked_edge
+pub fn edges_apart_on_the_same_faces(
+    k: &Kernel,
+    target: &Brep,
+    edge: EdgeId,
+) -> Result<Vec<EdgeId>> {
+    let Some(mut shared) = edges_of_the_same_supports(k, target, edge)? else {
+        return Ok(Vec::new());
+    };
+    let joined = joined_edges(target, edge, &shared)?;
+    shared.retain(|id| !joined.contains(id));
+    Ok(shared)
+}
+
+/// The edges along which the supports of `selected`'s two faces meet ([`shared_support_edges`]);
+/// `None` for an edge that is not between two faces.
+fn edges_of_the_same_supports(
+    k: &Kernel,
+    target: &Brep,
+    selected: EdgeId,
+) -> Result<Option<Vec<EdgeId>>> {
+    let faces = edge::faces(target, selected, None)?;
+    let [first, second] = faces.as_slice() else {
+        return Ok(None);
+    };
+    let first_edges = crate::topology::face::edges(target, *first, None, false, None)?;
+    let second_edges = crate::topology::face::edges(target, *second, None, false, None)?;
+    let supports = [*first, *second].map(|f| {
+        face2::surface(target, f).map(|s| {
+            s.and_then(crate::surface::implicit::AnalyticSupport::of)
+                .map(|a| a.implicit())
+        })
+    });
+    let [first_support, second_support] = supports;
+    shared_support_edges(
+        k,
+        target,
+        [&first_edges, &second_edges],
+        [first_support?, second_support?],
+    )
+    .map(Some)
+}
+
+/// `selected` and those of `shared` joined on to it, vertex to vertex.
+fn joined_edges(target: &Brep, selected: EdgeId, shared: &[EdgeId]) -> Result<Vec<EdgeId>> {
+    let mut component = vec![selected];
+    let mut next = 0;
+    while let Some(&id) = component.get(next) {
+        next += 1;
+        let (start, end) = edge::start_end_vertices(target, id)?;
+        for v in [start, end].into_iter().flatten() {
+            for adjacent in vertex::edges(target, v, None)? {
+                if shared.contains(&adjacent) && !component.contains(&adjacent) {
+                    component.push(adjacent);
+                }
+            }
+        }
+    }
+    Ok(component)
+}
+
+/// Face identity alone misses a second branch carried by another face of the same support.
+/// Keep the topologically shared edges, and add boundary curves whose entire rational form
+/// satisfies both analytic equations to evaluation rounding. No sampled membership test or
+/// distance threshold can make a cap edge another branch of the supports' intersection.
+fn shared_support_edges(
+    k: &Kernel,
+    target: &Brep,
+    [first, second]: [&[EdgeId]; 2],
+    supports: [Option<crate::surface::implicit::Implicit>; 2],
+) -> Result<Vec<EdgeId>> {
+    use crate::surface::implicit::curve_lies_on;
+
+    let mut shared = Vec::new();
+    for &id in first.iter().chain(second) {
+        if shared.contains(&id) {
+            continue;
+        }
+        if first.contains(&id) && second.contains(&id) {
+            shared.push(id);
+            continue;
+        }
+        let [Some(a), Some(b)] = supports else {
+            continue;
+        };
+        let Some(curve) = edge::curve(target, id)? else {
+            continue;
+        };
+        let on_both: Result<bool> = (|| {
+            let Some(form) = curve.bspline_part(k)? else {
+                return Ok(false);
+            };
+            Ok(curve_lies_on(&form, &a)? && curve_lies_on(&form, &b)?)
+        })();
+        match on_both {
+            Ok(true) => shared.push(id),
+            Err(e) if e.is_cancelled() => return Err(e),
+            // Missing or unsupported forms add no ownership evidence. They must not turn
+            // an optional comparison into a new refusal of a previously buildable input.
+            Ok(false) | Err(_) => {}
+        }
+    }
+    Ok(shared)
+}
+
+/// Compare components of the supports' intersection, retaining connected seam pieces.
+fn section_belongs_to_edge_component(
+    k: &Kernel,
+    target: &Brep,
+    selected: EdgeId,
+    meet: Point3,
+    tol: f64,
+    shared: &[EdgeId],
+) -> Result<bool> {
+    if !shared.contains(&selected) {
+        return Ok(true);
+    }
+    let component = joined_edges(target, selected, shared)?;
+    if shared.iter().all(|id| component.contains(id)) {
+        return Ok(true);
+    }
+    let mut local: Option<f64> = None;
+    let mut remote: Option<f64> = None;
+    for &id in shared {
+        let local_edge = component.contains(&id);
+        let Some(curve) = edge::curve(target, id)? else {
+            if local_edge {
+                return Ok(true);
+            }
+            continue;
+        };
+        let nearest = curve.global_point_solve(
+            k,
+            &edge::interval(target, id)?,
+            SolverOperation::Minimize,
+            meet,
+            tol,
+            SolutionRequested::Single,
+            &GlobalPointSolveOptions::<ObjectHandle>::default(),
+        )?;
+        let [foot] = nearest.as_slice() else {
+            // Without a unique station there is no distance comparison to make.
+            if local_edge {
+                return Ok(true);
+            }
+            continue;
+        };
+        let at = curve.evaluate_point(k, foot.start.param(0)?)?;
+        let distance = meet.distance(at);
+        if !distance.is_finite() {
+            if local_edge {
+                return Ok(true);
+            }
+            continue;
+        }
+        let best = if local_edge { &mut local } else { &mut remote };
+        *best = Some(best.map_or(distance, |old| old.min(distance)));
+    }
+    Ok(match (local, remote) {
+        (Some(local), Some(remote)) => local <= remote + tol,
+        _ => true,
+    })
+}
+
+/// The unit normal of a rail's base surface at its contact, read as [`rail_surface_point`]
+/// reads the contact.
+fn rail_surface_normal(
+    fb: &FilletBrep,
+    k: &Kernel,
+    solvers: &RailSolvers<'_>,
+    g: FilletGeomId,
+    rail_index: usize,
+    tsect: &TsectPnt,
+) -> Result<Vec3> {
+    let uv = tsect.uv_pos(srf(rail_index, OP_RAIL_EU)?);
+    let base = solvers
+        .offset_surface(fb, g, rail_index)?
+        .ok_or_else(|| missing_set_up(OP_RAIL_EU, FilletSetUp::RailOffsetSurface))?
+        .base_surface();
+    with_out_of_bounds_enabled_in_place(base, || {
+        base.evaluate_normal(k, uv, Side::Left, Side::Left)
+    })
+}
+
+/// Where the planes through `feet` square to the unit `normals` meet in the section's plane,
+/// the one through the feet along both normals; `None` where the planes are parallel to the
+/// angular tolerance. With `d` the normals' dot, the place is `a + q (n1 - d n0)` for
+/// `q = (b - a).n1 / (1 - d^2)`: that offset is square to `n0`, and brings the place onto the
+/// second plane.
+fn tangent_planes_meet([a, b]: [Point3; 2], [n0, n1]: [Vec3; 2]) -> Option<Point3> {
+    let d = n0.dot(n1);
+    let sin2 = 1.0 - d * d;
+    if sin2 <= ANG_TOL_RAD * ANG_TOL_RAD {
+        return None;
+    }
+    let q = (b - a).dot(n1) / sin2;
+    Some(a + (n1 - n0 * d) * q)
 }
 
 /// Side-edge metadata and initial curve-parameter guesses for `rail_edgeuse_intersect`
@@ -7661,6 +7954,105 @@ mod tests {
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::surface::cone::Cone;
+
+    /// The cylinder `x²+y²=25` meets `y=-4` in the two lines `x=±3`.
+    /// Separate face trims may name only one line in common. Both remain branches of
+    /// the same exact supports; the cap chord joins them but lies inside the cylinder.
+    /// At `M=(±2.5,-4,-0.5)` the capped local line is `sqrt(0.5)` away and the other
+    /// line is `sqrt(30.5)` away. Turns, mirrors and support exchange preserve that order.
+    /// Without geometric candidate discovery only the shared face edge is considered,
+    /// so the opposite root is accepted. The local roots are the working neighbours.
+    #[test]
+    fn held_sections_compare_support_branches_across_separate_face_trims() {
+        use crate::surface::implicit::Implicit;
+
+        for turned in [false, true] {
+            for mirror in [-1.0, 1.0] {
+                let place = |v: Vec3| {
+                    let x = mirror * v.x;
+                    if turned {
+                        Vec3::new(v.z, v.y, -x)
+                    } else {
+                        Vec3::new(x, v.y, v.z)
+                    }
+                };
+                let mut k = Kernel::default();
+                let mut target = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::new(-3.0, -4.0, 0.0),
+                    6.0,
+                    8.0,
+                    7.0,
+                )
+                .unwrap();
+                let at = |p: Point3| {
+                    target
+                        .edge_list()
+                        .iter()
+                        .copied()
+                        .find(|&id| {
+                            let curve = edge::curve(&target, id).unwrap().unwrap();
+                            let t = edge::interval(&target, id).unwrap().evaluate(0.5);
+                            curve.evaluate_point(&k, t).unwrap().distance(p) < 1e-10
+                        })
+                        .unwrap()
+                };
+                let left = at(Point3::new(-3.0, -4.0, 3.5));
+                let right = at(Point3::new(3.0, -4.0, 3.5));
+                let cap = at(Point3::new(0.0, -4.0, 0.0));
+                let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(place);
+                crate::topology::brep::mirror::transform_matrix(
+                    &mut k,
+                    &mut target,
+                    &[
+                        [x.x, x.y, x.z, 0.0],
+                        [y.x, y.y, y.z, 0.0],
+                        [z.x, z.y, z.z, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                    false,
+                )
+                .unwrap();
+                let plane = Some(Implicit::Plane {
+                    origin: place(Point3::new(0.0, -4.0, 0.0)),
+                    normal: place(Vec3::Y),
+                });
+                let cylinder = Some(Implicit::Cone {
+                    origin: Point3::ZERO,
+                    axis: place(Vec3::Z),
+                    radius: 5.0,
+                    tan_angle: 0.0,
+                });
+                let first = [left, right, cap];
+                let second = [left];
+                for swapped in [false, true] {
+                    let (lists, supports) = if swapped {
+                        ([second.as_slice(), first.as_slice()], [cylinder, plane])
+                    } else {
+                        ([first.as_slice(), second.as_slice()], [plane, cylinder])
+                    };
+                    let shared = shared_support_edges(&k, &target, lists, supports).unwrap();
+                    assert_eq!(shared.len(), 2, "{shared:?}");
+                    assert!(shared.contains(&left) && shared.contains(&right));
+                    for (selected, near, far) in [(left, -2.5, 2.5), (right, 2.5, -2.5)] {
+                        let owns = |x| {
+                            section_belongs_to_edge_component(
+                                &k,
+                                &target,
+                                selected,
+                                place(Point3::new(x, -4.0, -0.5)),
+                                1e-7,
+                                &shared,
+                            )
+                            .unwrap()
+                        };
+                        assert!(owns(near));
+                        assert!(!owns(far));
+                    }
+                }
+            }
+        }
+    }
 
     /// A Join's shared ball is taken as a rollover piece's end only where its contact lies on
     /// the side edge within the ordinary end search's tolerance (the solver's approximation

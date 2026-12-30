@@ -1,0 +1,1 @@
+offset: a chamfer beside a flat on a cone, which came out as the small corner it should cut off, comes out as the part without that corner, and is refused where that cannot be built (#43332)
