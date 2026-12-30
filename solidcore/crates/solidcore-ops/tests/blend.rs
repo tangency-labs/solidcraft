@@ -33187,20 +33187,41 @@ fn a_blend_ends_on_the_wall_past_a_slight_bend() {
 
 /// SolidCraft #43530: the blend still ends square to the edge at a bend that its tangent chain runs
 /// on over (1.5 degrees, where the end on the wall past it would fit), and where the ends on the walls past the bends do not fit: together they
-/// would take `2.5 (1 / tan 4 + 1 / tan 4.5) = 67.5` of an edge 60 long, though each fits alone, or
-/// meet the wall past the bend `2.5 / sin 2.2 = 65.1` along it, which is 60 long.
+/// would take `2.5 (1 / tan 4 + 1 / tan 4.5) = 67.5` of an edge 60 long, though each fits alone.
 #[test]
 fn a_blend_ends_square_at_a_smooth_bend_and_where_the_other_end_does_not_fit() {
     for (length, bends, r) in [
         (80.0, [1.5, 90.0], 1.0),
         (80.0, [-1.5, 90.0], 1.0),
         (60.0, [-4.0, -4.5], 2.5),
-        (80.0, [2.2, 2.2], 2.5),
     ] {
         let want = (1.0 - PI / 4.0) * r * r * length;
         let got = taken_between_bends(length, bends, Blend::Round, r);
         assert!(rel(got, want) < 1e-9, "{bends:?}: {got}, want {want}");
     }
+}
+
+/// SolidCraft #41815: a round of 2.5 past a bend of 2.2 degrees would meet the wall `2.5 / sin 2.2 =
+/// 65.1` along it, and the wall is 60 long. The round runs on over all of it, out through the end
+/// of the bar, which is square to the rounded edge.
+///
+/// At the depth v behind the edge it takes `h = r - sqrt(r^2 - (r - v)^2)` off the top, over
+/// `v / tan b` past the bend up to `v = 60 sin b`, and over `60 cos b` from there on. With
+/// `u = r - v`, the integral of h from u = 0 is `r u - (u sqrt(r^2 - u^2) + r^2 asin(u / r)) / 2`, that
+/// of `u h` is `r u^2 / 2 + ((r^2 - u^2)^1.5 - r^3) / 3`.
+#[test]
+fn a_blend_runs_out_over_a_wall_past_a_slight_bend_that_is_too_short() {
+    let (r, bend) = (2.5_f64, 2.2_f64);
+    let (sin, cos) = bend.to_radians().sin_cos();
+    let root = |u: f64| (r * r - u * u).sqrt();
+    let area = |u: f64| r * u - (u * root(u) + r * r * (u / r).asin()) / 2.0;
+    let moment = |u: f64| r * u * u / 2.0 + (root(u).powi(3) - r.powi(3)) / 3.0;
+    let u = r - 60.0 * sin;
+    let slope = (r * (area(r) - area(u)) - (moment(r) - moment(u))) * cos / sin;
+    let past = slope + 60.0 * cos * area(u);
+    let want = (1.0 - PI / 4.0) * r * r * 80.0 + 2.0 * past;
+    let got = taken_between_bends(80.0, [bend, bend], Blend::Round, r);
+    assert!(rel(got, want) < 1e-7, "{got}, want {want}");
 }
 
 /// SolidCraft #43530: beside another blend or a hole that the longer end on the wall past a slight

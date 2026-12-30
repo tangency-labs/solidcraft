@@ -1238,12 +1238,12 @@ impl FilletCorner {
                                 &|eu| solver_of(eu).ok(),
                             )?
                         } else {
-                            None
+                            bend::PastBend::Blocked
                         };
-                        // where that End has no room on the edges past the bend, the blend may
-                        // run up a steep end face, over their far ends (#41815)
+                        // where an edge past the bend is too short for that End, the blend may
+                        // run up the steep end face, over the edge's far end (#41815)
                         let stops = smooth
-                            && (past.is_some()
+                            && (past != bend::PastBend::TooShort
                                 || end_at_smooth_vertex_or_steep_end(
                                     k,
                                     b,
@@ -1258,7 +1258,7 @@ impl FilletCorner {
                                         ..steep
                                     },
                                 )?);
-                        if let Some(reach) = past {
+                        if let bend::PastBend::Ends(reach) = past {
                             // Not the fork's (tangency-labs/solidcraft#43530): the edge bends at
                             // the vertex, a corner of the part: the End is on the face past it,
                             // and every later step of this corner takes the bend as one
