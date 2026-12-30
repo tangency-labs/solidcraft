@@ -4264,7 +4264,112 @@ fn second_order_rail_guess(
     const OP: &str = OP_RAIL_RAIL;
     let common = face_surface(target, face, OP)?;
     let rails = rails_at_vertex(k, target, common, pairs, ends, OP)?;
-    foot_uv(k, common, rails_crossing(rails, closing), OP)
+    let along = if closing.is_none() && osculating_rails_miss(rails) {
+        ignored(rails_crossing_along_edges(
+            k, target, pairs, ends, rails, OP,
+        ))?
+        .flatten()
+    } else {
+        None
+    };
+    let guess = along.unwrap_or_else(|| rails_crossing(rails, closing));
+    foot_uv(k, common, guess, OP)
+}
+
+/// Whether an edge at the corner bends, and the rails' osculating circles at the vertex meet
+/// nowhere ([`rail_crossings`]): to second order there is no crossing to guess from, though the
+/// rails themselves can cross. The rail of an ellipse's edge offset past half the radius of
+/// curvature at the end of its long axis no longer reaches, as that end's circle, the rail
+/// along the axis; the ellipse opens out and reaches it (solidcraft#43029).
+fn osculating_rails_miss(rails: [RailAtVertex; 2]) -> bool {
+    rails.iter().any(|r| r.curvature != 0.0)
+        && rail_crossings(rails).is_none_or(|found| found.iter().all(Option::is_none))
+}
+
+/// The places along each edge [`rails_crossing_along_edges`] reads its rail at.
+const RAIL_GUESS_STATIONS: u32 = 64;
+
+/// Where two rails cross nearest their vertex, each read along its whole edge instead of from
+/// its circle at the vertex: the rail's points at even steps of the edge's parameter, joined by
+/// straight pieces and taken in the common face's tangent plane at the vertex. `None` where
+/// those pieces do not cross. It is a guess for the solve, which finds the crossing itself.
+///
+/// At a place on the edge the rail's foot is taken in the two faces' tangent planes. A chamfer
+/// held at every station stands its setback off the edge. With the unit normals towards the
+/// ball `n` (common face) and `m` (side face), `q = n . m`, and the offsets `r` and `s` on
+/// them, the ball's centre `x` from the edge has `x . n = r` and `x . m = s`. In the common
+/// face, square to the edge, it lies at `(s - r q) / sqrt(1 - q^2)`: so does the foot.
+///
+/// # Errors
+/// As [`second_order_rail_guess`].
+fn rails_crossing_along_edges(
+    k: &Kernel,
+    target: &Brep,
+    pairs: [(&FilletSolver, usize); 2],
+    ends: [Option<(EdgeId, f64, bool)>; 2],
+    rails: [RailAtVertex; 2],
+    op: &'static str,
+) -> Result<Option<Point3>> {
+    let [first, _] = rails;
+    let (origin, eu, ev) = (first.point, first.leaving, first.binormal);
+    let mut lines: [Vec<Point2>; 2] = [Vec::new(), Vec::new()];
+    for ((line, (fs, index)), end) in lines.iter_mut().zip(pairs).zip(ends) {
+        let (e, vertex_param, from_min) = end.ok_or_else(|| defect(op, NO_RAIL_END))?;
+        let ivl = edge::interval(target, e)?;
+        let far = if from_min { ivl.max() } else { ivl.min() };
+        let curve =
+            edge::curve(target, e)?.ok_or_else(|| edge_without_curve_status(op, e, SM_ERR))?;
+        let held = fs
+            .station_setbacks()
+            .and_then(|setbacks| setbacks.get(index).copied());
+        for i in 0..=RAIL_GUESS_STATIONS {
+            k.check_cancelled(op)?;
+            let part = f64::from(i) / f64::from(RAIL_GUESS_STATIONS);
+            let at = curve.evaluate_point(k, vertex_param + (far - vertex_param) * part)?;
+            // the ball's centre over the edge's point, off each face
+            let own_off = ball_side(k, fs, index, at, op)?;
+            let side_off = ball_side(k, fs, usize::from(index == 0), at, op)?;
+            let (n, m) = (own_off.unitize()?, side_off.unitize()?);
+            let q = n.dot(m);
+            let across = m - n * q;
+            let sine = across.length();
+            let setback = held.unwrap_or_else(|| (side_off.length() - own_off.length() * q) / sine);
+            let foot = at + across.unitize()? * setback - origin;
+            line.push(Point2::new(foot.dot(eu), foot.dot(ev)));
+        }
+    }
+    let [one, two] = lines;
+    let mut best: Option<Point2> = None;
+    for a in one.windows(2) {
+        for b in two.windows(2) {
+            let (&[a0, a1], &[b0, b1]) = (a, b) else {
+                continue;
+            };
+            let Some(x) = pieces_crossing([a0, a1], [b0, b1]) else {
+                continue;
+            };
+            if best.is_none_or(|kept| x.dot(x) < kept.dot(kept)) {
+                best = Some(x);
+            }
+        }
+    }
+    Ok(best
+        .filter(|x| x.x.is_finite() && x.y.is_finite())
+        .map(|x| origin + eu * x.x + ev * x.y))
+}
+
+/// Where two straight pieces, each from its first point to its second, cross; `None` where they
+/// do not, or run side by side.
+fn pieces_crossing([a0, a1]: [Point2; 2], [b0, b1]: [Point2; 2]) -> Option<Point2> {
+    let cross = |u: Point2, v: Point2| u.x * v.y - u.y * v.x;
+    let (a, b, between) = (a1 - a0, b1 - b0, b0 - a0);
+    let det = cross(a, b);
+    if det == 0.0 {
+        return None;
+    }
+    let (s, t) = (cross(between, b) / det, cross(between, a) / det);
+    let on = 0.0..=1.0;
+    (on.contains(&s) && on.contains(&t)).then(|| a0 + a * s)
 }
 
 /// [`second_order_rail_guess`] round the outside of a corner ([`rails_crossing_behind`]).
@@ -4345,6 +4450,29 @@ fn foot_uv(k: &Kernel, srf: &Surface, p: Point3, op: &'static str) -> Result<Poi
     Ok(dropped.result_uv)
 }
 
+/// How far off `at`, a point of the edge, the ball's centre lies on side `index` of `fs`: that
+/// side's normal at `at`, as long as its offset. A chamfer held at every station sets its offsets
+/// only once it is solved: before, the normal alone, a unit long, towards the ball.
+///
+/// # Errors
+/// Those of the drop and the evaluations.
+fn ball_side(
+    k: &Kernel,
+    fs: &FilletSolver,
+    index: usize,
+    at: Point3,
+    op: &'static str,
+) -> Result<Vec3> {
+    let side = solver_surface(fs, index, op)?;
+    let base = side.base_surface();
+    let uv = foot_uv(k, base, at, op)?;
+    if side.offset_distance() == 0.0 && fs.station_setbacks().is_some() {
+        let normal = base.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+        return Ok(normal * fs.orientation(index)?);
+    }
+    Ok(side.evaluate_point(k, uv)? - at)
+}
+
 /// The rails of two rounds on their common face (`common`, its surface) to second order at
 /// the vertex they meet at ([`RailAtVertex`]): each on its edge's own span of its curve
 /// (`ends`: the edge, its parameter at the vertex and whether it leaves the vertex forwards),
@@ -4392,12 +4520,15 @@ fn rails_at_vertex(
         };
         // the round's centre lies on the side face's offset surface: its point over the
         // vertex is the vertex moved by the offset, taken within the common face
-        let side = solver_surface(fs, usize::from(index == 0), op)?;
-        let side_offset = side.evaluate_point(k, uv_at(side.base_surface(), at)?)? - at;
+        let side_offset = ball_side(k, fs, usize::from(index == 0), at, op)?;
         let common_normal =
             common.evaluate_normal(k, uv_at(common, at)?, Side::Left, Side::Left)?;
         let in_face = side_offset - common_normal * side_offset.dot(common_normal);
         let binormal = in_face.unitize()?;
+        // a chamfer held at every station stands its setback off the edge
+        let held = fs
+            .station_setbacks()
+            .and_then(|setbacks| setbacks.get(index).copied());
         // the edge's curvature towards the rail side (either direction of travel)
         let curvature = (d2 - unit * d2.dot(unit)).dot(binormal) / d1.dot(d1);
         *slot = RailAtVertex {
@@ -4405,7 +4536,7 @@ fn rails_at_vertex(
             leaving,
             binormal,
             curvature,
-            offset: in_face.length(),
+            offset: held.unwrap_or_else(|| in_face.length()),
             tolerance: edge::tolerance(target, e)?,
         };
     }
@@ -4608,7 +4739,14 @@ impl FilletBrep {
             .zip(leavings.iter_mut())
             .zip(pairs)
         {
-            let offset_distance = solver_surface(fs, index, OP)?.offset_distance().abs();
+            let mut offset_distance = solver_surface(fs, index, OP)?.offset_distance().abs();
+            // Not upstream (solidcraft#43029): a chamfer held at every station has no offset until
+            // it is solved, and twice nothing along the edge is the vertex itself
+            if offset_distance == 0.0 {
+                if let Some(setbacks) = fs.station_setbacks() {
+                    offset_distance = setbacks.get(index).copied().unwrap_or(0.0);
+                }
+            }
             let eu = solver_edgeuse(fs, index, OP)?;
             let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP, eu))?;
             let ivl = edge::interval(target, e)?;
@@ -7744,6 +7882,52 @@ mod tests {
             (x.x - 2.0).abs() < 1e-12 && (x.y - 1.0).abs() < 1e-12,
             "{x:?}"
         );
+    }
+
+    /// solidcraft#43029: an ellipse with half axes 10 sqrt 2 and 10 leaves the end of its long
+    /// axis square to that axis, at the radius of curvature 100 / (10 sqrt 2) = 7.07. Its rail
+    /// is there a circle of radius 7.07 - d touching the line x = d, and the axis' rail is the
+    /// line y = d: they meet where d <= 7.07 - d, up to half that radius, 3.54. Straight edges
+    /// that do not meet ahead are no such miss: their rails are known exactly.
+    #[test]
+    fn an_ellipse_s_rail_misses_its_axis_rail_past_half_the_radius_at_its_end() {
+        let rails = |d: f64| {
+            let rail = |leaving: Vec3, binormal: Vec3, curvature: f64| RailAtVertex {
+                point: Point3::new(0.0, 0.0, 0.0),
+                leaving,
+                binormal,
+                curvature,
+                offset: d,
+                tolerance: 1e-5,
+            };
+            let radius = 100.0 / (10.0 * std::f64::consts::SQRT_2);
+            [
+                rail(Vec3::X, Vec3::Y, 0.0),
+                rail(Vec3::Y, Vec3::X, 1.0 / radius),
+            ]
+        };
+        assert!(!osculating_rails_miss(rails(3.5)));
+        assert!(osculating_rails_miss(rails(3.6)));
+        assert!(!osculating_rails_miss(straight_rails(0.0, 1.0, 1.0)));
+    }
+
+    /// Two pieces cross where they pass through each other or touch at an end, and nowhere where
+    /// one stops short or they run side by side.
+    #[test]
+    fn straight_pieces_cross_only_within_both() {
+        let piece = |a: [f64; 2], b: [f64; 2]| [Point2::new(a[0], a[1]), Point2::new(b[0], b[1])];
+        let across = piece([0.0, 1.0], [4.0, 1.0]);
+        let up = |top: f64| piece([1.0, 0.0], [1.0, top]);
+        assert_eq!(
+            pieces_crossing(across, up(2.0)),
+            Some(Point2::new(1.0, 1.0))
+        );
+        assert_eq!(
+            pieces_crossing(across, up(1.0)),
+            Some(Point2::new(1.0, 1.0))
+        );
+        assert_eq!(pieces_crossing(across, up(0.5)), None);
+        assert_eq!(pieces_crossing(across, piece([0.0, 2.0], [4.0, 2.0])), None);
     }
 
     /// Turned 30 degrees with rail 0 twice as far in as rail 1: d0 cos 30 = 1.73 > d1 = 1,

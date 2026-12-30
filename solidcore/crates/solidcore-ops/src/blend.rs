@@ -16406,7 +16406,8 @@ fn chamfer_sides_impl_in(
 /// cylinder's seam is only its parameterisation, and one that splits the chain or lies under its
 /// end must not cost the chamfer its setback (solidcraft#38020). Where no such seam was met
 /// ([`watching_seams_to_clear`]) that run is left out, as it would only be refused again after
-/// the same proofs (solidcraft#41144). Where that is refused too,
+/// the same proofs (solidcraft#41144). So it is where the only seam met parts two faces and the size is
+/// only tried to see what fits (solidcraft#43029). Where that is refused too,
 /// `round_the_rim`: where the chamfer's two ends run into each other, no blend that ends on them
 /// holds its size, and the chamfer goes on round ([`rim_round`], solidcraft#38749). Where that
 /// gives nothing or fails, `attempt` runs with each ball's trace ended at the edge's end
@@ -16449,6 +16450,9 @@ fn held_or_one_offset<T>(
     // where it builds
     let attempt = || noting_narrow_rims(&attempt);
     let before = open_chains_held_stationwise();
+    // a seam that parts two faces is left to the size asked: near the largest that fits, the proof
+    // of a chamfer across it takes up to minutes, and a search would pay it for each size it tries
+    let splits = !estimated_sizes();
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -16475,7 +16479,7 @@ fn held_or_one_offset<T>(
             if clears && !seams {
                 break;
             }
-            let (made, met) = watching_seams_to_clear(|| {
+            let (made, met) = watching_seams_to_clear(splits, || {
                 crate::attempts::run("ops.blend.chamfer_traces_ending_at_the_edge", || {
                     crate::body::expecting_unchanged(body, edits, || {
                         crate::body::keeping_ends_elsewhere(|| with_traces_ending_at_the_edge(held))
@@ -16506,8 +16510,9 @@ fn held_or_one_offset<T>(
         }
         let note = crate::session::note();
         let code = crate::session::code_now();
-        let ((made, elsewhere), seams) =
-            watching_seams_to_clear(|| crate::body::refusing_ends_elsewhere(body, edits, attempt));
+        let ((made, elsewhere), seams) = watching_seams_to_clear(splits, || {
+            crate::body::refusing_ends_elsewhere(body, edits, attempt)
+        });
         if !elsewhere
             || matches!(
                 made,
@@ -16525,8 +16530,9 @@ fn held_or_one_offset<T>(
             crate::body::keeping_ends_elsewhere(attempt)
         })
     };
-    let ((first, seam_to_clear), mut past_the_edge) =
-        watching_traces_past_the_edge(|| watching_seams_to_clear(|| own_ends_first(&attempt)));
+    let ((first, seam_to_clear), mut past_the_edge) = watching_traces_past_the_edge(|| {
+        watching_seams_to_clear(splits, || own_ends_first(&attempt))
+    });
     let refused = match first {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {

@@ -93,7 +93,8 @@
 //! station is refused as it stands, it is built once more with the seams cleared
 //! ([`with_seams_cleared`]) before anything else takes its place (solidcraft#38020). Then two
 //! picked pieces that a cylinder's or cone's seam alone splits are joined whatever their length,
-//! and a face whose seam lies where a chamfer's end can run over it is turned too
+//! whether the seam lies on one face or parts two (a half shaft's slanted end: the round edge's
+//! corner with the straight one runs on past the seam's vertex, solidcraft#43029), and a face whose seam lies where a chamfer's end can run over it is turned too
 //! ([`seams_under_end`]): a hole's rim on a slanted flat face, picked up to the face's edge, with
 //! the hole's seam on the rim of the face past it. How far the end runs there is not asked: past
 //! a slanted face's edge it runs on along the hole's wall until it leaves the face beside, many
@@ -864,13 +865,21 @@ fn pieces(
                 ball |= matches!(kind, Some(SurfaceKind::Sphere(_)));
                 cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
             }
-            if !ball && split.is_none() && cones {
+            // a split between two faces of one cylinder or cone is its seam too
+            if let Some(split) = &split {
+                cones = true;
+                for f in split.faces {
+                    let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
+                    cones &= matches!(kind, Some(SurfaceKind::Cone(_)));
+                }
+            }
+            if !ball && cones && (split.is_none() || watching_splits()) {
                 note_seam_to_clear();
             }
             let short = if ball {
                 section_cut(k, b, e, at, edges, reach)?
             } else {
-                (cleared && split.is_none() && cones)
+                (cleared && cones)
                     || within_corner_reach(k, b, e, at, edges, reach)?
                     || within_corner_reach(k, b, n, at, edges, reach)?
                     || (length == PieceLength::AnyConcave
@@ -1870,10 +1879,22 @@ pub fn with_swept_walls<T>(f: impl FnOnce() -> T) -> T {
 enum ClearSeams {
     /// Left where they are.
     Off,
-    /// Left where they are ([`watching_seams_to_clear`]); `true` once one was seen.
-    Watching(bool),
+    /// Left where they are ([`watching_seams_to_clear`]).
+    Watching {
+        /// Whether one was seen.
+        met: bool,
+        /// Whether a seam that parts two faces counts.
+        splits: bool,
+    },
     /// Taken off the chain.
     Cleared,
+}
+
+impl ClearSeams {
+    /// Whether a watched seam was seen.
+    fn met(self) -> bool {
+        matches!(self, ClearSeams::Watching { met: true, .. })
+    }
 }
 
 std::thread_local! {
@@ -1887,14 +1908,27 @@ fn seams_cleared() -> bool {
 
 /// Whether [`watching_seams_to_clear`] is running on this thread and has seen none yet.
 fn watching_seams() -> bool {
-    CLEAR_SEAMS.with(std::cell::Cell::get) == ClearSeams::Watching(false)
+    matches!(
+        CLEAR_SEAMS.with(std::cell::Cell::get),
+        ClearSeams::Watching { met: false, .. }
+    )
+}
+
+/// Whether [`watching_seams_to_clear`] is running on this thread for seams that part two faces too.
+fn watching_splits() -> bool {
+    matches!(
+        CLEAR_SEAMS.with(std::cell::Cell::get),
+        ClearSeams::Watching { splits: true, .. }
+    )
 }
 
 /// Notes for [`watching_seams_to_clear`] a seam that [`with_seams_cleared`] would clear.
 fn note_seam_to_clear() {
-    if watching_seams() {
-        CLEAR_SEAMS.with(|c| c.set(ClearSeams::Watching(true)));
-    }
+    CLEAR_SEAMS.with(|c| {
+        if let ClearSeams::Watching { splits, .. } = c.get() {
+            c.set(ClearSeams::Watching { met: true, splits });
+        }
+    });
 }
 
 /// `f` with [`CLEAR_SEAMS`] at `state`, and whether a seam was noted meanwhile. What `f` noted
@@ -1904,7 +1938,7 @@ fn clearing_seams<T>(state: ClearSeams, f: impl FnOnce() -> T) -> (T, bool) {
     impl Drop for Restore {
         fn drop(&mut self) {
             let before = self.0;
-            let noted = CLEAR_SEAMS.with(|c| c.replace(before)) == ClearSeams::Watching(true);
+            let noted = CLEAR_SEAMS.with(|c| c.replace(before)).met();
             if noted {
                 note_seam_to_clear();
             }
@@ -1912,7 +1946,7 @@ fn clearing_seams<T>(state: ClearSeams, f: impl FnOnce() -> T) -> (T, bool) {
     }
     let _restore = Restore(CLEAR_SEAMS.with(|c| c.replace(state)));
     let made = f();
-    let noted = CLEAR_SEAMS.with(std::cell::Cell::get) == ClearSeams::Watching(true);
+    let noted = CLEAR_SEAMS.with(std::cell::Cell::get).met();
     (made, noted)
 }
 
@@ -1925,8 +1959,9 @@ pub fn with_seams_cleared<T>(f: impl FnOnce() -> T) -> T {
 
 /// `f`, and whether the chains it blends on this thread have a seam [`with_seams_cleared`] would
 /// take them off. Where they have none, `f` run again so does the same work to the same end.
-pub fn watching_seams_to_clear<T>(f: impl FnOnce() -> T) -> (T, bool) {
-    clearing_seams(ClearSeams::Watching(false), f)
+/// A seam that parts two faces counts only with `splits`.
+pub fn watching_seams_to_clear<T>(splits: bool, f: impl FnOnce() -> T) -> (T, bool) {
+    clearing_seams(ClearSeams::Watching { met: false, splits }, f)
 }
 
 /// What a chain is asked of a seam that lies inside its blend's band ([`seam_inside_band`]).
