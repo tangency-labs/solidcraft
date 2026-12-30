@@ -702,6 +702,8 @@ script_fields! {
         // Grouped STEP imports and their clones contain nested components, which script export
         // refuses before collecting omissions.
         rigid_groups, poses,
+        // For undo and redo only, never saved.
+        zeros,
     ],
 }
 script_fields! {
