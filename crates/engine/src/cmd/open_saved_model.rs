@@ -5296,6 +5296,115 @@ mod tests {
         assert!((volume(&shown) - hollow).abs() < 1e-6, "shown as rebuilt: {}", volume(&shown));
     }
 
+    /// The prism of #38276, 8707 mm³ once its check healed it, with a box joined to it that adds
+    /// 125 mm³ (that issue's test works both out). The second session has the design as it is while that
+    /// check still runs, which it does until the part is read again.
+    #[cfg(feature = "solidcore")]
+    fn joined_to_a_part_its_check_heals() -> (Session, Session) {
+        let step = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let mut doc = solidcraft_doc::Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        let mut healed = Session::opened(doc, None);
+        healed.model.running_import_checks().for_each(|(_, checks)| {
+            checks.wait();
+        });
+        healed.settle_import_checks();
+        let part = healed.model.state().bodies[0].name.clone();
+        let corner = json!({"length": 10, "width": 5, "height": 5, "corner": [-5, 5, 2], "operation": "join", "targets": [part]});
+        healed.execute("solid.box", &corner).unwrap();
+        assert!((prism_volume(&healed) - 8832.0).abs() < 0.55, "{}", prism_volume(&healed));
+        let held = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        solidcraft_kernel::forget_recent_step_imports();
+        let as_read = Session::opened((*healed.doc).clone(), None);
+        assert!(as_read.model.checking_imports(), "its check still runs");
+        drop(held);
+        (healed, as_read)
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn prism_volume(s: &Session) -> f64 {
+        let state = s.model.state();
+        let [body] = state.bodies.as_slice() else { panic!("one body") };
+        solidcraft_kernel::measure_mass(&body.body).unwrap().volume
+    }
+
+    /// `old` as a window shows it that another build saved, its rebuild not started. The part's file is
+    /// read again for it.
+    #[cfg(feature = "solidcore")]
+    fn shown_from_another_build(old: &Session) -> Session {
+        let mut saved = old.model.saved(&old.doc).expect("saved model");
+        // As an older build saved it: this build takes none of its features' results.
+        for f in saved.records["features"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("results");
+        }
+        let validation = old.validation();
+        let Ok(mut shown) = Session::opened_from_another_build((*old.doc).clone(), &saved, validation) else { panic!("the saved model shows") };
+        shown.recheck = super::Recheck::start(shown.doc.clone(), Some(saved), shown.model.state(), validation);
+        solidcraft_kernel::forget_recent_step_imports();
+        shown
+    }
+
+    /// Wait for the checks of the parts `s` read and take what they healed, as the window does once they
+    /// end.
+    #[cfg(feature = "solidcore")]
+    fn end_import_checks(s: &mut Session) {
+        s.model.running_import_checks().for_each(|(_, checks)| {
+            checks.wait();
+        });
+        s.settle_import_checks();
+    }
+
+    /// #12457: a design saved with a part as its file has it, where this build heals that part. What comes
+    /// out differently is said when the rebuild ends, and the check's end changes no shape after that.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_part_healed_after_it_is_read_is_healed_before_the_rebuild_is_compared() {
+        let (mut old, as_read) = joined_to_a_part_its_check_heals();
+        for (r, read) in old.model.results.iter_mut().zip(&as_read.model.results) {
+            r.state = read.state.clone();
+            r.error.clone_from(&read.error);
+        }
+        let mut shown = shown_from_another_build(&old);
+        let said = shown.settle_recheck(true);
+        let volume = prism_volume(&shown);
+        assert!(!said.is_empty(), "the join is not what was saved: {volume}");
+        assert!(!shown.model.has_pending_import_checks(), "nothing is left to heal");
+        end_import_checks(&mut shown);
+        assert!((prism_volume(&shown) - volume).abs() < 1e-6, "{volume} became {} after {said:?}", prism_volume(&shown));
+    }
+
+    /// The same design saved with the part healed: nothing differs, so nothing is said.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_part_that_heals_to_what_was_saved_is_not_said_to_differ() {
+        let (old, _) = joined_to_a_part_its_check_heals();
+        let mut shown = shown_from_another_build(&old);
+        let said = shown.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        assert!(!shown.model.has_pending_import_checks(), "nothing is left to heal");
+        end_import_checks(&mut shown);
+        assert!((prism_volume(&shown) - prism_volume(&old)).abs() < 1e-6, "{}", prism_volume(&shown));
+    }
+
+    /// The rebuild waits for the check of a part, and one nobody takes any more ends without it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_rebuild_given_up_while_a_part_is_checked_ends_at_once() {
+        use std::time::Duration;
+        let (old, _) = joined_to_a_part_its_check_heals();
+        let mut shown = shown_from_another_build(&old);
+        let (ended, wait) = std::sync::mpsc::channel();
+        shown.on_recheck_end(Arc::new(move || {
+            let _ = ended.send(());
+        }));
+        let held = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        shown.begin_recheck();
+        assert!(wait.recv_timeout(Duration::from_secs(5)).is_err(), "it waits for the check");
+        shown.recheck = None;
+        assert!(wait.recv_timeout(Duration::from_secs(60)).is_ok(), "it ended with the check still running");
+        drop(held);
+    }
+
     /// The circles and picks of #42190, also turned over about X when `turned`. Recreate the
     /// old saved wall with the public bridge primitives: independently started rims, 33 stations,
     /// G1 at both ends, and the least radial deviation on the old 7 x 7 grid of the 25 crowns.
