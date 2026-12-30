@@ -60,9 +60,10 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_fit::p1::ParamMethod;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 const OP: &str = "curve::geodesic_offset";
 
@@ -749,6 +750,11 @@ pub fn geodesic_from(
 /// within `tolerance` of the geodesic shot at every span's middle (at most [`MAX_STATIONS`];
 /// [`GeodesicOffset::worst`] says how near).
 ///
+/// A cylinder's arc is built on its continued support, including portions outside the face's
+/// box: a caller trimming a corner arc to the face needs those portions to find its crossings.
+/// A cylinder has no pole or apex, and a radius bounds every shot's change in height; a full
+/// turn with that much more height at each end contains every shot.
+///
 /// # Errors
 /// `InvalidInput` for a radius or a tolerance not finite and positive, a centre with no foot,
 /// a direction with no part along the surface, directions the same or opposite (no short way
@@ -765,6 +771,10 @@ pub fn geodesic_arc(
     radius: f64,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
+    let support = cylinder_arc_support(k, surface, radius)?;
+    let (surface, domain) = support
+        .as_ref()
+        .map_or((surface, domain), |(surface, domain)| (surface, domain));
     let shoot = Shoot::new(k, surface, domain, None, radius, Side::Left, tolerance)?;
     let foot = surface
         .drop_point::<NoObject>(k, center, domain, &DropPointOptions::default())
@@ -838,6 +848,50 @@ pub fn geodesic_arc(
         &end,
         tolerance,
     )
+}
+
+/// A cylinder's exact support for a corner arc, before the caller clips it to its face.
+/// Other kinds keep their original support: their continuation can meet a pole or apex.
+fn cylinder_arc_support(
+    k: &Kernel,
+    surface: &Surface,
+    radius: f64,
+) -> Result<Option<(Surface, Extent2d)>> {
+    let SurfaceKind::Cone(cylinder) = surface.kind() else {
+        return Ok(None);
+    };
+    // `is_cylinder` also accepts a small nonzero semi-angle. The continuation here requires
+    // an actual cylinder: its radius is constant and its support has no apex.
+    if cylinder.semi_angle_deg() != 0.0 {
+        return Ok(None);
+    }
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(invalid("a distance finite and positive"));
+    }
+    // A label whose form does not prove the cylinder is not this exact class. Its arc still
+    // uses the original surface, as for an unlabelled spline; only a stop aborts classification.
+    match AnalyticSupport::check(k, surface) {
+        Ok(_) => {}
+        Err(e) if e.is_cancelled() => return Err(GeodesicError::Kernel(e)),
+        Err(_) => return Ok(None),
+    }
+    let step = surface
+        .step_uv_domain_with_nurb(k)
+        .map_err(GeodesicError::Kernel)?;
+    let (lo, hi) = (step.min().y - radius, step.max().y + radius);
+    if !(lo.is_finite() && hi.is_finite()) {
+        return Ok(None);
+    }
+    let mut cylinder = cylinder.as_ref().clone();
+    cylinder
+        .adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, lo, 360.0, hi))
+        .map_err(GeodesicError::Kernel)?;
+    let surface = Surface::from(cylinder);
+    AnalyticSupport::check(k, &surface).map_err(GeodesicError::Kernel)?;
+    let domain = surface
+        .natural_uv_domain_with_nurb(k)
+        .map_err(GeodesicError::Kernel)?;
+    Ok(Some((surface, domain)))
 }
 
 /// The most whole periods a periodic parameter's way may lie from a knot (2^20): past it a
