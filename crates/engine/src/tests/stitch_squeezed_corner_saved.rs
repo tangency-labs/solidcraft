@@ -7,8 +7,8 @@ use super::*;
 /// leaves an edge of about 0.0001 mm at the corner, and 0.70.0 refused the Stitch ("Bad Gap"), so
 /// the design holds the two loose sheets.
 ///
-/// Opened, both are shown as saved, the rebuild says they came out differently, and Undo shows the
-/// one sheet of two faces. A stitch only joins them, so its area is that of the two loose sheets,
+/// Opened, both are shown as saved, then the one sheet of two faces, the note naming the step that
+/// builds now, and Undo shows the two as saved. A stitch only joins them, so its area is that of the two loose sheets,
 /// less at most the sliver along the edge squeezed out (under 0.02 mm² of 22260).
 #[test]
 fn two_trimmed_sheets_left_loose_by_0_70_0_are_stitched() {
@@ -22,10 +22,10 @@ fn two_trimmed_sheets_left_loose_by_0_70_0_are_stitched() {
     };
     let area = loose(&mut opened, "shown as saved");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Fin A");
     loose(&mut opened, "kept as saved");
 
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let m = run(&mut opened, "inspect.measure", json!({}));
     let kernel = &m["bodies"][0]["kernel"];
