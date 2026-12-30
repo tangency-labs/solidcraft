@@ -482,7 +482,7 @@ pub(super) fn cut_soon(shared: &Arc<Mutex<WeldBeads>>, due: Due) -> bool {
             held.keep_cuts(due, left);
         }
     };
-    solidcraft_kernel::kernel_thread("weld-beads").spawn(all).is_ok()
+    solidcraft_kernel::kernel_thread("weld-beads").spawn(solidcraft_kernel::held_kernel::carrying(all)).is_ok()
 }
 
 /// A fillet of the design that one shown in the Weld panel may meet at a corner ([`Session::corner_neighbours`]).

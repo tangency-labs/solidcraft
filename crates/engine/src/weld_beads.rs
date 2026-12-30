@@ -2098,7 +2098,7 @@ fn start_building(
         };
         solidcraft_kernel::for_each_on_threads(&turns, solidcraft_doc::weld_follow::weld_workers(), work);
     };
-    solidcraft_kernel::kernel_thread("weld-beads").spawn(all).is_ok()
+    solidcraft_kernel::kernel_thread("weld-beads").spawn(solidcraft_kernel::held_kernel::carrying(all)).is_ok()
 }
 
 /// Says that [`look_elsewhere`] looks, until it is over, however it ends ([`Session::welds_looked_over`]).
@@ -2134,7 +2134,7 @@ fn mesh_ahead(shared: &Arc<Mutex<WeldBeads>>, beads: Vec<ModelBody>, left_out: L
         drop(done);
         look_elsewhere(&shared, &left_out);
     };
-    solidcraft_kernel::kernel_thread("weld-beads").spawn(all).is_ok()
+    solidcraft_kernel::kernel_thread("weld-beads").spawn(solidcraft_kernel::held_kernel::carrying(all)).is_ok()
 }
 
 /// Look whether the welds whose beads came from the design's file lie on another part than with the features of
@@ -2991,7 +2991,7 @@ impl Session {
         let Some((settings, beads)) = long else { return };
         // (with no thread to be had, the guard dropped with the closure says it is over)
         let (done, world) = (Measuring(self.weld_beads.clone(), of), world.clone());
-        let _ = std::thread::Builder::new().name("weld-reach".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("weld-reach".into()).spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let beads = Ok(named("", &settings, beads));
             let reach = (region(&settings, &world, &beads), touched(&settings, &world, &beads));
             if let Ok(mut held) = done.0.lock()
@@ -2999,7 +2999,7 @@ impl Session {
             {
                 held.measured = Some((done.1.clone(), reach));
             }
-        });
+        }));
     }
 
     /// Keep the `steps` of the preview just kept ([`Session::keep_weld_preview`]): each of these welds too is placed as it is.
@@ -3844,7 +3844,8 @@ impl Session {
         // the beads of a design just opened are drawn once their meshes are made
         if soon && !held.building && !held.from_file.is_empty() {
             let left_out = LeftOut::of(self, solidcraft_doc::weld_follow::left_out_key(&self.doc));
-            held.meshing = mesh_ahead(&self.weld_beads, std::mem::take(&mut held.from_file), left_out);
+            let beads = std::mem::take(&mut held.from_file);
+            held.meshing = self.doc.runs_on.run(|| mesh_ahead(&self.weld_beads, beads, left_out));
             held.building = held.meshing;
         }
         if soon && held.meshing {
@@ -3985,8 +3986,10 @@ impl Session {
         let waits = soon && held.building;
         held.shared.behind = waits && !stale.is_empty();
         if !stale.is_empty() && !waits {
+            // on the design's kernel, there too
+            let runs_on = &self.doc.runs_on;
             let left_out = Arc::new(LeftOut::of(self, left_out));
-            if soon && start_building(&self.weld_beads, &left_out, &world, &model, &stale) {
+            if soon && runs_on.run(|| start_building(&self.weld_beads, &left_out, &world, &model, &stale)) {
                 held.building = true;
                 held.newer.clear();
             } else {
@@ -4022,13 +4025,13 @@ impl Session {
                     let there = shared.lock().is_ok_and(|held| built_meanwhile(&held, weld, &world, left_out.key));
                     (!there).then(|| with_ties(weld, build_named(&weld.asked(), &world, &weld.name)))
                 };
-                let built = solidcraft_kernel::map_on_threads(&stale, solidcraft_doc::weld_follow::weld_workers(), build);
+                let built = runs_on.run(|| solidcraft_kernel::map_on_threads(&stale, solidcraft_doc::weld_follow::weld_workers(), build));
                 // (cut short: built again when they are asked for next)
                 let built: Vec<_> = if cut_short() {
                     Vec::new()
                 } else {
                     let broke_off = |weld: &Stale| with_ties(weld, (Err("its build broke off".into()), Arc::from([])));
-                    stale.iter().zip(built).map(|(weld, built)| built.unwrap_or_else(|| Some(broke_off(weld)))).collect()
+                    runs_on.run(|| stale.iter().zip(built).map(|(weld, built)| built.unwrap_or_else(|| Some(broke_off(weld)))).collect())
                 };
                 drop(building);
                 let Ok(again) = shared.lock() else { return world };
@@ -4054,12 +4057,12 @@ impl Session {
             made.sort_unstable();
             rebuilt |= held.share_metal(&made, &bodies, &self.doc.welds);
             if let Some(due) = held.shared.due(&world) {
-                if soon && shared::cut_soon(&self.weld_beads, due.clone()) {
+                if soon && self.doc.runs_on.run(|| shared::cut_soon(&self.weld_beads, due.clone())) {
                     (held.building, held.shared.cutting) = (true, true);
                 } else {
                     // (the lock let go meanwhile, as for a build)
                     drop(guard);
-                    let left = shared::cut_now(&due);
+                    let left = self.doc.runs_on.run(|| shared::cut_now(&due));
                     let Ok(again) = self.weld_beads.lock() else { return world };
                     guard = again;
                     held = &mut *guard;

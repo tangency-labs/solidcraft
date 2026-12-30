@@ -568,7 +568,6 @@ crates/engine/src/cmd/measure_sel.rs:arc_points cross=1
 crates/engine/src/cmd/measure_sel.rs:corner_cos dot=1,normalized=2
 crates/engine/src/cmd/measure_sel.rs:describe_as cross=3,dot=1,normalized=1,triangles=1
 crates/engine/src/cmd/measure_sel.rs:exact_min dot=2
-crates/engine/src/cmd/measure_sel.rs:face_slot triangles=1
 crates/engine/src/cmd/measure_sel.rs:face_tris triangles=1
 crates/engine/src/cmd/measure_sel.rs:fit_circle cross=2,dot=1
 crates/engine/src/cmd/measure_sel.rs:measure_items dot=2
@@ -702,7 +701,6 @@ crates/engine/src/drawing_dimension_paper.rs:placed components=2
 crates/engine/src/drawing_dimension_paper.rs:radial normalized=2
 crates/engine/src/drawing_dimension_paper.rs:stop_at_base dot=1,normalized=1
 crates/engine/src/drawing_revision_paper.rs:tag_group components=2
-crates/engine/src/drawing_scene.rs:Assembly::add_cut_mark components=5,sqrt=1
 crates/engine/src/drawing_scene.rs:Assembly::add_mark components=2
 crates/engine/src/drawing_scene.rs:cutting_line_strokes components=3,sqrt=1
 crates/engine/src/drawing_scene.rs:hit components=5
@@ -2052,7 +2050,7 @@ crates/ui-egui/src/control_click.rs:ControlClick::remap distance=1
 crates/ui-egui/src/dialogs.rs:Dialog::extrude_target dot=1
 crates/ui-egui/src/dialogs.rs:FaceSnap::new dot=1,triangles=2
 crates/ui-egui/src/dialogs.rs:axis_of cross=1,dot=1,normalized=2
-crates/ui-egui/src/dialogs.rs:box_corner dot=1
+crates/ui-egui/src/dialogs.rs:box_behind dot=1
 crates/ui-egui/src/dialogs.rs:edge_circle_in dot=1
 crates/ui-egui/src/dialogs.rs:face_sel_on triangles=1
 crates/ui-egui/src/dialogs.rs:facing dot=1

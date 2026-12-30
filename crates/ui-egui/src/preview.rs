@@ -1245,7 +1245,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     if cmds.is_empty() || as_new_body(cmds).is_some() {
         return None;
     }
-    let renames_an_edit = cmds.len() > 1;
+    let several = cmds.len() > 1;
     let mut setup = cmds.to_vec();
     for (command, params) in &mut setup {
         let (command, params) = if command == "timeline.redefine" {
@@ -1294,10 +1294,20 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.sphere" => &["radius", "diameter"],
             "solid.torus" => &["major", "minor"],
             "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
+            // The size pulled at the arrow in the model (#41260).
+            "solid.shell" => &["thickness"],
+            "solid.dome" => &["height"],
+            "solid.bounding_solid" => &["margin"],
+            // The parameter such a pull sets, before the feature that uses it (#41260, #41262).
+            "parameters.change" if several => &["expression"],
             // Edit Feature adds a rename after the redefine when the name changed. The name is
             // part of the setup (another name is another setup), and the values still stream. A
             // rename on its own has nothing to stream.
-            "timeline.rename" if renames_an_edit => &[],
+            "timeline.rename" if several => &[],
+            // The total angle turned, or the spacing slid along the path (#41262), with the quantity
+            // as it was: each pattern shows while the next computes.
+            "solid.pattern.circular" => &["angle"],
+            "solid.pattern.path" => &["spacing", "distance"],
             _ => return None,
         };
         let params = params.as_object_mut()?;

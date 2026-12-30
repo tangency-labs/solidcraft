@@ -1328,7 +1328,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
                 if telling.is_some() {
                     edges.wall_edges = hatch::shared_wall_edges(&section.body, planes);
                 }
-                let names = match hatch::part_names(&section.body) {
+                let names = match hatch::part_names(&body.body, &section.body) {
                     Ok(names) => Arc::new(names),
                     Err(solidcraft_kernel::KernelError::Stopped(_)) => return SectionCut::Failed("cancelled".into()),
                     Err(e) => return SectionCut::Failed(e.to_string()),
@@ -1507,6 +1507,9 @@ pub(crate) struct ViewOnSheet {
     pub breaks: Option<solidcraft_geom::drawing_break::BreakMap>,
     /// The frame its records are laid out through, centred on the view.
     pub frame: ViewFrame,
+    /// The middle of what it draws, on the frame's plane: on the view's centre, but for a revolved
+    /// section, which is at its cutting line ([`Extents::about`]), and a detail.
+    pub middle: Vec2,
     /// The view's centre, in paper mm from the sheet's lower-left corner.
     pub centre: Vec2,
     /// Its sheet's size, in paper mm.
@@ -1545,7 +1548,7 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
         return Err(NOT_DRAWN);
     };
     let breaks = d.view(id).ok_or(NOT_DRAWN)?.break_map(view.scale.value).map_err(|_| NOT_DRAWN)?;
-    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.pens(), rotation: view.rotation, breaks })
+    Ok(ViewOnSheet { frame: through, middle: on.extents.model.center(), centre, size, line_group: view.pens(), rotation: view.rotation, breaks })
 }
 
 /// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.

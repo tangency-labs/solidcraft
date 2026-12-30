@@ -209,9 +209,11 @@ impl Session {
         let shared = Arc::downgrade(&self.weld_beads);
         let work = Arc::new(move || keep(&shared, &stop, read(&of, &stop)));
         let on_thread = work.clone();
-        if solidcraft_kernel::kernel_thread("weld-vents").spawn(move || on_thread()).is_err() {
+        // (on the design's kernel, there too)
+        let on_thread = self.doc.runs_on.run(|| solidcraft_kernel::held_kernel::carrying(move || on_thread()));
+        if solidcraft_kernel::kernel_thread("weld-vents").spawn(on_thread).is_err() {
             // (no thread in the web build: read in place)
-            work();
+            self.doc.runs_on.run(|| work());
         }
     }
 

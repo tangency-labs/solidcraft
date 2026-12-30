@@ -21922,6 +21922,19 @@ fn spots_in_a_row_along_an_edge_by_count_or_pitch() {
     assert!(told.is_empty(), "{told:?}");
 }
 
+/// A kernel that refuses to offset an edge on a face is what stops a row of spots, so its refusal
+/// comes through; any other failure says the row falls off the face, as before.
+#[test]
+fn a_kernels_refusal_of_a_row_of_spots_is_not_a_row_off_the_face() {
+    use solidcraft_kernel::KernelError;
+    let refusal = KernelError::Refused { op: "offset faces".into(), kernel: "scx".into(), why: "does not do it".into() };
+    let words = refusal.to_string();
+    let got = super::row_line(Err(refusal));
+    assert!(matches!(&got, Err(e @ WeldBuildRefusal::Kernel(KernelError::Refused { .. })) if e.to_string().contains(&words)), "{got:?}");
+    let got = super::row_line(Err(KernelError::Failed("no offset".into())));
+    assert!(matches!(&got, Err(WeldBuildRefusal::Picks(why)) if why.contains("give a smaller `o`")), "{got:?}");
+}
+
 /// #24180 W48 review: a row round a hole's rim (radius 5 through the upper sheet) lays each spot
 /// 2 mm in on the face, the far side of the hole too, where the line to the click points into
 /// the hole (radius 7 every time); by a pitch of a quarter of the radius 7 row line, 4 spots, the
@@ -27849,6 +27862,23 @@ fn a_foot_not_clicked_takes_nothing_off_the_one_clicked_w516() {
             }
         }
     }
+}
+
+/// The bracket of W516 with 3 mm of plate before the foot at x 80 to 120, both feet clicked: the one with room keeps its 500 mm3, and
+/// the other is no foot left bare without a word. A leg on the plate is at most 3 there: from 4.5 x 40 = 180 mm3 (both legs 3, less
+/// the 2 % a toe stays off an edge) to 7.5 x 40 = 300 mm3 (the leg on the wall whole), and its size is told.
+#[test]
+fn both_feet_clicked_are_welded_where_one_has_little_plate() {
+    let bracket = block_less([0.0; 3], [120.0, 8.0, 50.0], [40.0, -1.0, -1.0], [80.0, 9.0, 20.0]);
+    let plate = block_less([-40.0, -60.0, -10.0], [160.0, 60.0, 0.0], [75.0, -61.0, -11.0], [125.0, -3.0, 1.0]);
+    let line = [20.0, 100.0].map(|x| face_pick_at(&bracket, "bracket", [x, 0.0, 40.0])).to_vec();
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+    let got = build_weld(&s, &[("plate", &plate), ("bracket", &bracket)]).unwrap_or_else(|e| panic!("{e}"));
+    let (volume, along) = (volume_of(&got.bodies), reach_along(&got.bodies, 0));
+    assert!(along[0].abs() < 1e-6 && (along[1] - 120.0).abs() < 1e-6, "{along:?}: {:?}", got.notices);
+    assert!((500.0 + 180.0 * 0.96..=800.0 + 1e-3).contains(&volume), "{volume}: {:?}", got.notices);
+    let smaller = |n: &WeldNotice| matches!(n, WeldNotice::SizeReduced { .. } | WeldNotice::LegCapped { .. });
+    assert!(got.notices.iter().any(smaller), "{:?}", got.notices);
 }
 
 /// W557: the same bracket, legs 3, convex 1 mm as by default, 1.5 mm of plate before the foot not clicked. A crown on

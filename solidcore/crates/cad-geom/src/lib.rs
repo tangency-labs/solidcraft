@@ -127,6 +127,7 @@ pub mod opposite_rounds;
 pub mod outline_side;
 pub mod over_face;
 pub mod panel_drill;
+pub mod paper_snap;
 pub mod parted;
 pub mod passing;
 pub mod path;
@@ -169,6 +170,7 @@ pub mod runs_along;
 pub mod seam_bead;
 pub mod seam_marks;
 pub mod section_axes;
+pub mod section_line;
 pub mod section_path;
 pub mod section_points;
 pub mod shadow_strips;
@@ -181,6 +183,7 @@ pub mod sheet_walls;
 pub mod simple_region;
 pub mod simple_shape;
 pub mod simplify;
+pub mod size_walls;
 pub mod sketch;
 pub mod slant;
 pub mod space_points;
@@ -196,6 +199,8 @@ pub mod surf;
 pub mod symmetry;
 pub mod tangent_draft;
 pub mod taper;
+#[cfg(test)]
+mod test_rng;
 pub mod thickness_ramp;
 pub mod torus_view;
 pub mod touch;
@@ -219,7 +224,7 @@ pub mod prelude {
     pub use crate::vec_geom::Vec3Geom as _;
 }
 
-pub use aabb2::Aabb2;
+pub use aabb2::{Aabb2, EdgeSnap, Snapped};
 pub use box2::Box2;
 pub use values::{Aabb3, UnitVec3};
 
