@@ -71,8 +71,9 @@ History, a step made with **Create Copy** is named Copy/Move1, one without it Mo
 While you drag one of Move/Copy's arrows, squares or its centre ball, keep the mouse button down and
 press **X**, **Y** or **Z** to hold the move to that axis, whichever handle you started with. Press
 the same key again for the part's own axis, which differs once the part is turned, and once more to
-go back. Type a number and it takes the place of the mouse: drag, **X**, 25, **Enter** moves the part
-25 mm along X. The axis stays chosen after you let go of the button, so the distance can still be
+go back. A part held by a joint moves along the joint's own axes only, so there the second press
+changes nothing. Type a number and it takes the place of the mouse: in a design in millimetres,
+drag, **X**, 25, **Enter** moves the part 25 mm along X. The axis stays chosen after you let go of the button, so the distance can still be
 changed, until you drag again or go on to another value with **Tab**. Dragging a ring takes a typed
 angle in the same way.
 

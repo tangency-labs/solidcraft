@@ -5979,19 +5979,28 @@ fn zero_fields_keeps_a_parameter_from_a_change_of_direction() {
 fn move_dragged_along_x(turned: Option<f64>) -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 10})).unwrap();
+    start_move(&mut h, "Body1", turned);
+    press_and_drag(&mut h, "x", [20.0, 0.0, 0.0]);
+    h
+}
+
+fn start_move(h: &mut crate::scenario::Harness, body: &str, turned: Option<f64>) {
     h.app.start("solid.move");
     let d = h.app.dialog.as_mut().unwrap();
-    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    d.inputs[0].items = vec![Sel::Body { name: body.into() }];
     if let (Some(angle), Kind::Move { rz, .. }) = (turned, &mut d.kind) {
         *rz = format!("{angle} deg");
     }
     h.frames(3);
-    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
-    let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+}
+
+/// Press the triad's `handle` and drag it `by`, keeping the button down.
+fn press_and_drag(h: &mut crate::scenario::Harness, handle: &str, by: [f64; 3]) {
+    let grip = h.at(&json!({"gizmo": handle})).unwrap();
+    let to = h.at(&json!({"gizmo": handle, "by": by})).unwrap();
     h.frame_with(vec![egui::Event::PointerMoved(at_pos(grip))]);
     h.frame_with(vec![primary(grip, true)]);
     h.frame_with(vec![egui::Event::PointerMoved(at_pos(to))]);
-    h
 }
 
 fn at_pos(p: [f64; 2]) -> egui::Pos2 {
@@ -6099,4 +6108,108 @@ fn the_same_axis_key_again_takes_the_parts_own_axis() {
     h.frames(2);
     let d = h.app.dialog.as_mut().unwrap();
     assert!(crate::move_keys::own_box(d).is_none() && d.primary().unwrap().0 == "Y", "Tab goes on to Y");
+}
+
+/// #18122: a parameter typed along the part's own axis stays in X and Y, also while it is zero, and
+/// so does one a distance began with: the applied move follows both.
+#[test]
+fn a_distance_along_the_own_axis_keeps_its_parameters() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 10})).unwrap();
+    for (name, value) in [("travel", "0 mm"), ("side", "3 mm")] {
+        h.app.run("parameters.add", json!({"name": name, "expression": value})).unwrap();
+    }
+    start_move(&mut h, "Body1", Some(30.0));
+    let Kind::Move { y, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("not a move") };
+    *y = "side".into();
+    h.frames(2);
+    press_and_drag(&mut h, "x", [20.0, 0.0, 0.0]);
+    let x = || typed_key(egui::Key::X, "x");
+    h.frame_with([x(), x()].concat());
+    h.frames(1);
+    let mut d = h.app.dialog.take().unwrap();
+    crate::move_keys::own_typed(&h.app, &mut d, "2*travel".into());
+    let Kind::Move { x: along_x, y: along_y, z, .. } = &d.kind else { panic!("not a move") };
+    assert!(along_x.contains("travel") && along_y.contains("travel") && along_y.contains("side"), "{along_x} | {along_y}");
+    assert!(crate::length_input::or_zero(&h.app.session.doc, z, ValueKind::Length).starts_with('0'), "Z stays: {z}");
+    for (command, params) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    // The box turns about its own middle, so its middle shows the move alone.
+    let middle = |h: &crate::scenario::Harness| {
+        let state = h.app.session.model.state();
+        let b = state.body("Body1").unwrap().body.exact_bounds().unwrap();
+        [(b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0]
+    };
+    let before = middle(&h);
+    h.app.run("parameters.change", json!({"name": "travel", "expression": "10 mm"})).unwrap();
+    h.app.run("parameters.change", json!({"name": "side", "expression": "7 mm"})).unwrap();
+    let after = middle(&h);
+    let moved = [after[0] - before[0], after[1] - before[1]];
+    let wanted = [20.0 * 30f64.to_radians().cos(), 10.0 + 4.0];
+    assert!((moved[0] - wanted[0]).abs() < 1e-6 && (moved[1] - wanted[1]).abs() < 1e-6, "{moved:?}, not {wanted:?}");
+}
+
+/// #18122: text along the own axis that is no length keeps the dialog from applying, as it does in
+/// X, Y or Z. A changed X takes over from the box, and its text no longer counts.
+#[test]
+fn a_distance_along_the_own_axis_that_is_no_length_is_not_applied() {
+    let mut h = move_dragged_along_x(Some(30.0));
+    let x = || typed_key(egui::Key::X, "x");
+    h.frame_with([x(), x()].concat());
+    h.frames(1);
+    let mut d = h.app.dialog.take().unwrap();
+    for (text, applies) in [("10/", false), ("no_such_name", false), ("w = 30", false), ("12", true)] {
+        crate::move_keys::own_typed(&h.app, &mut d, text.into());
+        assert_eq!(crate::dialogs::apply_commands(&h.app, &d).is_ok(), applies, "{text}");
+        assert!(crate::dialogs::preview_commands(&h.app, &d).is_ok(), "the preview goes on: {text}");
+    }
+    crate::move_keys::own_typed(&h.app, &mut d, "10/".into());
+    let Kind::Move { x, .. } = &mut d.kind else { panic!("not a move") };
+    *x = "4 mm".into();
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_ok(), "X was typed in the dialog");
+}
+
+/// #18122: a body of a component's second placement moves along that placement's own axis, not the
+/// first one's.
+#[test]
+fn a_body_of_a_second_placement_moves_along_its_own_axis() {
+    let mut h = crate::scenario::Harness::new();
+    let first = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 8})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence": first, "translate": [30, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": second, "axis": [0, 0, 1], "angle": "30 deg", "capture": true})).unwrap();
+    h.app.fit_view();
+    h.settle();
+    let name = h.app.session.occurrence_bodies(&[second], true).unwrap().remove(0);
+    start_move(&mut h, &name, None);
+    press_and_drag(&mut h, "x", [10.0, 0.0, 0.0]);
+    assert!(h.app.dialog.as_ref().unwrap().extra.contains_key("drag0"), "the arrow is dragged");
+    let x = || typed_key(egui::Key::X, "x");
+    h.frame_with([x(), x()].concat());
+    h.frames(1);
+    let [a, b, _] = move_distances(&h);
+    assert!(a > 1.0 && (b / a - 30f64.to_radians().tan()).abs() < 1e-6, "along the placement's X: {a} {b}");
+}
+
+/// #18122: after a ring was turned the box shows its angle, but a number typed while the centre ball
+/// is dragged is a distance, and an axis key takes it to that axis.
+#[test]
+fn a_number_typed_over_a_ball_drag_is_a_distance() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 10})).unwrap();
+    start_move(&mut h, "Body1", Some(30.0));
+    h.app.dialog.as_mut().unwrap().extra.insert("value_field".into(), json!(5));
+    h.frames(1);
+    press_and_drag(&mut h, "ball", [5.0, 5.0, 0.0]);
+    assert!(h.app.dialog.as_ref().unwrap().extra.contains_key("drag0"), "the ball is dragged");
+    h.frame_with(typed_key(egui::Key::Num7, "7"));
+    h.frames(1);
+    assert!(same_distances(move_distances(&h), [7.0, 0.0, 0.0]), "{:?}", move_distances(&h));
+    let Kind::Move { rz, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("not a move") };
+    assert_eq!(rz, "30 deg", "the angle stays");
+    h.frame_with(typed_key(egui::Key::Y, "y"));
+    h.frames(1);
+    assert!(same_distances(move_distances(&h), [0.0, 7.0, 0.0]), "{:?}", move_distances(&h));
 }

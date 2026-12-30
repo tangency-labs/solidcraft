@@ -7,8 +7,7 @@ use crate::dialogs::{Dialog, Kind};
 use cad_values::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{apply_vector, joints};
-use solidcraft_engine::geom::Vec3Geom as _;
+use solidcraft_engine::doc::{apply_vector, expr};
 
 /// Move's triad, which the keys act on.
 pub(crate) fn triad_id() -> egui::Id {
@@ -54,24 +53,25 @@ fn drag_start(d: &Dialog) -> Option<([f64; 3], [String; 3])> {
     Some(([x, y, z], serde_json::from_value(read("drag0_fields")?).ok()?))
 }
 
-/// The same direction in the moved part: the first component's axis, or that of the component the
-/// first body is in, turned by the move so far. `None` where it is the axis `along` already.
+/// The same direction in the moved part: the axis of the first component picked, or of the placement
+/// the first body is in, turned by the move so far. `None` where it is the axis `along` already.
 fn own_axis(app: &SolveApp, d: &Dialog, axis: usize, along: Vec3) -> Option<Vec3> {
-    let doc = &app.session.doc;
     let unit = [Vec3::X, Vec3::Y, Vec3::Z].get(axis).copied()?;
-    let first = d.inputs.first()?.items.first()?;
-    let occurrence = match first {
-        Sel::Occurrence { path } => path.last().copied(),
+    let path = match d.inputs.first()?.items.first()? {
+        Sel::Occurrence { path } => Some(path.clone()),
         _ => {
             let name = crate::dialogs_move::moved_bodies_of(app, d).into_iter().next()?;
-            let state = app.session.model.state();
-            let body = state.bodies.iter().find(|b| b.name == name)?;
-            doc.occurrence_of(doc.model_body_component(body)).map(|o| o.id)
+            crate::dialogs::body_placement_path(&app.session, &name)
         }
     };
-    let placed = occurrence.map_or(unit, |o| apply_vector(&joints::occurrence_world(doc, o), unit));
-    let own = Vec3::from(cad_geom::vector::unit(crate::dialogs_move::turned(app, d, placed).into())?);
-    ((own - along).len() > 1e-9).then_some(own)
+    let placed = match path {
+        Some(path) => apply_vector(&app.session.placed_document().path_placement(&path)?.1, unit),
+        None => unit,
+    };
+    let own = cad_geom::vector::unit(crate::dialogs_move::turned(app, d, placed).into())?;
+    let level = cad_geom::affine::lines_angle_deg(own, along.into()).is_some_and(|angle| angle < 1e-7);
+    let same = level && cad_geom::affine::distance_along([0.0; 3], along.into(), own) > 0.0;
+    (!same).then_some(Vec3::from(own))
 }
 
 /// X, Y or Z was pressed: hold the move to that axis, or change between the design's axis and the
@@ -89,8 +89,10 @@ fn hold(app: &mut SolveApp, d: &mut Dialog, ctx: &egui::Context, axis: usize) ->
     let again = before.as_ref().is_some_and(|h| h.field == axis);
     let own_before = before.as_ref().and_then(|h| h.own);
     // A part held by a joint moves along the joint's axes only.
-    let own = if again && own_before.is_none() && !crate::dialogs_move::joint_held(app, d) { own_axis(app, d, axis, along) } else { None };
+    let joint = crate::dialogs_move::joint_held(app, d);
+    let own = if again && own_before.is_none() && !joint { own_axis(app, d, axis, along) } else { None };
     let message = match (own, again && own_before.is_none()) {
+        _ if joint => "move.hold_joint",
         (Some(_), _) => "move.hold_own",
         (None, true) => "move.hold_own_same",
         _ => "move.hold_axis",
@@ -122,22 +124,70 @@ fn typed_text(d: &mut Dialog, hold: Option<&Hold>) -> Option<String> {
     text.trim().replace(',', ".").parse::<f64>().is_ok().then_some(text)
 }
 
+/// The distance along the own axis, in millimetres. An empty box is no distance yet.
+fn own_distance(app: &SolveApp, text: &str) -> Result<f64, String> {
+    // Written into three lengths, a definition (`w = 30`) would be made three times.
+    crate::length_input::no_definition(text, "Distance")?;
+    let far = crate::length_input::eval_or_zero(&app.session.doc, text, ValueKind::Length).map_err(|e| e.to_string())?;
+    if far.is_finite() { Ok(far) } else { Err("not a number".into()) }
+}
+
+/// Whether a length names a parameter or a point, which it then follows.
+fn follows_a_name(text: &str) -> bool {
+    expr::definition(text).is_none() && !(expr::references(text).is_empty() && expr::point_members(text).is_empty())
+}
+
+/// `start` with the distance `far` along `own` added, as X, Y and Z lengths. A parameter in the
+/// distance, or in a length the move began with, stays in them.
+fn along_own(app: &SolveApp, own: Vec3, (distance, far): (&str, f64), start: &([f64; 3], [String; 3])) -> [String; 3] {
+    let moved: [f64; 3] = (Vec3::from(start.0) + own * far).into();
+    let own: [f64; 3] = own.into();
+    let mut made = start.1.clone();
+    for (((slot, along), began), moved) in made.iter_mut().zip(own).zip(start.0).zip(moved) {
+        // Rounding left by a turned part is no part of the direction.
+        if along.abs() < 1e-12 {
+            continue;
+        }
+        let named = [follows_a_name(distance), follows_a_name(slot)];
+        if named == [false, false] {
+            if far != 0.0 {
+                *slot = crate::length_input::model(&app.session.doc, moved);
+            }
+            continue;
+        }
+        let [distance_named, start_named] = named;
+        let distance = if distance_named { distance.to_owned() } else { far.to_string() };
+        let began = if start_named { slot.clone() } else { began.to_string() };
+        let mut sum = [distance, began, "0".to_owned()].map(solidcraft_engine::doc::Expr::new);
+        let mut onto = solidcraft_engine::doc::IDENTITY;
+        onto[0] = [along, 0.0, 0.0, 0.0];
+        onto[1] = [1.0, 0.0, 0.0, 0.0];
+        solidcraft_engine::doc::map_vector_expr(&onto, &mut sum);
+        let [sum, ..] = sum;
+        *slot = sum.into();
+    }
+    made
+}
+
 /// Make X, Y and Z from the distance along the own axis.
 fn follow(app: &SolveApp, d: &mut Dialog) {
     let Some((own, distance, start)) = d.move_hold.as_ref().and_then(|h| Some((h.own?, h.distance.clone(), h.start.clone()))) else { return };
-    let far = crate::length_input::eval(&app.session.doc, &distance, ValueKind::Length).ok().filter(|v| v.is_finite());
-    let made = match far {
-        Some(far) if far != 0.0 => {
-            let moved: [f64; 3] = (Vec3::from(start.0) + own * far).into();
-            moved.map(|v| crate::length_input::model(&app.session.doc, v))
-        }
-        // Nothing typed yet, or not a length: the part stays where the drag began.
-        _ => start.1,
+    let made = match own_distance(app, &distance) {
+        Ok(far) => along_own(app, own, (&distance, far), &start),
+        // Not a length yet: the part stays where the drag began, and Apply says why (`check`).
+        Err(_) => start.1,
     };
     set_distances(d, &made);
     if let Some(h) = &mut d.move_hold {
         h.made = Some(made);
     }
+}
+
+/// Apply and OK refuse a distance along the own axis that is no length, as they do for X, Y and Z.
+pub(crate) fn check(app: &SolveApp, d: &Dialog) -> Result<(), String> {
+    let (Some(h), Kind::Move { x, y, z, .. }) = (&d.move_hold, &d.kind) else { return Ok(()) };
+    let shown = h.own.is_some() && h.made.as_ref().is_some_and(|made| made.iter().eq([x, y, z]));
+    if shown { own_distance(app, &h.distance).map(drop) } else { Ok(()) }
 }
 
 /// The own axis a drag runs along, and the distance it has moved there, as `text` writes it.
@@ -186,7 +236,13 @@ pub(crate) fn typing(d: &Dialog) -> bool {
 /// starts the number goes into it as any typed text does.
 fn type_over(app: &SolveApp, d: &mut Dialog, ctx: &egui::Context) {
     let Some(start) = drag_start(d) else { return };
-    let field = crate::dialogs_move::value_field(d);
+    let mut field = crate::dialogs_move::value_field(d);
+    // The ball and the squares drive no one value: the box may still show the angle of an earlier
+    // ring, and the number is a distance.
+    if field > 2 && !crate::gizmo::turning(ctx, triad_id()) {
+        field = crate::dialogs_move::triad(app, d).and_then(|t| t.axes.iter().position(|shown| *shown)).unwrap_or(0);
+        d.extra.insert("value_field".into(), serde_json::json!(field));
+    }
     set_distances(d, &start.1);
     let own = d.move_hold.take().and_then(|h| h.own);
     d.move_hold = Some(Hold { field, own, start, typing: true, distance: String::new(), made: None });

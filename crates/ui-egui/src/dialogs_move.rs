@@ -1114,6 +1114,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     // Keep showing the last angle while picking.
     if !preview {
         validate_directions(app, d)?;
+        crate::move_keys::check(app, d)?;
     }
     if d.extra.contains_key(FROM_PIVOT) {
         if stale_pivot(app, d) || items(d, 1).len() > 1 || items(d, 2).len() > 1 {
