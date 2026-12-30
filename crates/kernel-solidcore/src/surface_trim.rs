@@ -1616,9 +1616,12 @@ fn trimmed(
     // does not move, so it stands. One on several surfaces cut the other only where it reaches,
     // and was grown at every end already ([`reach`]).
     let (sheet_a, sheet_b) = if a_first { (b, ea.as_ref().map_or(a, |g| &g.body)) } else { (eb.as_ref().map_or(b, |g| &g.body), a) };
-    let (to_b, to_a) = (SplitTool::Face { body: b, face: 0 }, SplitTool::Face { body: a, face: 0 });
-    let (ta, tb, further_a) = match &ea {
-        Some(g) if one_a => every_short_side(a, g, &Target { one: one_b, tool: &to_b, sheet: sheet_a }, b, tb, None, sides, "first")?,
+    let to_b = SplitTool::Face { body: b, face: 0 };
+    let (ta, tb, further_a, grown_a) = match &ea {
+        Some(g) if one_a => {
+            let (ta, tb, fa) = every_short_side(a, g, &Target { one: one_b, tool: &to_b, sheet: sheet_a }, b, tb, None, sides, "first")?;
+            (ta, tb, fa, None)
+        }
         None if one_a => {
             let target_a = Target { one: one_b, tool: &to_b, sheet: sheet_a };
             let trim_a = |ext: &Body| -> Result<Body> {
@@ -1630,22 +1633,29 @@ fn trimmed(
             };
             extend_crossing_short_sides(a, ta, &target_a, b, tb, &trim_a, None, extend, sides, "first")?
         }
-        _ => (ta, tb, None),
+        _ => (ta, tb, None, None),
     };
-    let (tb, ta, further_b) = match &eb {
-        Some(g) if one_b => every_short_side(b, g, &Target { one: one_a, tool: &to_a, sheet: sheet_b }, a, ta, None, sides_b, "second")?,
+    let a_base = grown_a.as_ref().unwrap_or(a);
+    let sheet_b_eff = if grown_a.is_some() { a_base } else { sheet_b };
+    let to_a_eff = SplitTool::Face { body: a_base, face: 0 };
+    let (tb, ta, further_b, _) = match &eb {
+        Some(g) if one_b => {
+            let (tb, ta, fb) =
+                every_short_side(b, g, &Target { one: one_a, tool: &to_a_eff, sheet: sheet_b_eff }, a_base, ta, None, sides_b, "second")?;
+            (tb, ta, fb, None)
+        }
         None if one_b => {
-            let target_b = Target { one: one_a, tool: &to_a, sheet: sheet_b };
+            let target_b = Target { one: one_a, tool: &to_a_eff, sheet: sheet_b_eff };
             let trim_b = |ext: &Body| -> Result<Body> {
-                match meet(ext, a, one_a, keep_b, "second")? {
+                match meet(ext, a_base, one_a, keep_b, "second")? {
                     Meet::Cut(cut) => Ok(*cut),
                     Meet::Ends => Ok(whole(ext)),
                     Meet::Reaches | Meet::Short => Err(short_of("second")),
                 }
             };
-            extend_crossing_short_sides(b, tb, &target_b, a, ta, &trim_b, None, second.extend, sides_b, "second")?
+            extend_crossing_short_sides(b, tb, &target_b, a_base, ta, &trim_b, None, second.extend, sides_b, "second")?
         }
-        _ => (tb, ta, None),
+        _ => (tb, ta, None, None),
     };
     told.extend(further_a.into_iter().chain(further_b));
     Ok((ta, tb))
@@ -1698,16 +1708,24 @@ fn mutual_trim_faces(
     let mut further = Vec::new();
     let trim_a = |ext: &Body| cut_by(ext, &on_a, keep_a, false, "first");
     let recut_b = |ext: &Body| cut_by(b, &SplitTool::Face { body: ext, face: 0 }, keep_b, false, "second");
-    let (ta, tb, fa) =
+    let (ta, tb, fa, grown_a) =
         extend_crossing_short_sides(a, ta, &Target { one: true, tool: &on_a, sheet: b }, b, tb, &trim_a, Some(&recut_b), extend, sides, "first")?;
     further.extend(fa);
-    let trim_b = |ext: &Body| cut_by(ext, &on_b, keep_b, false, "second");
-    let recut_a = |ext: &Body| cut_by(a, &SplitTool::Face { body: ext, face: 0 }, keep_a, false, "first");
-    let (tb, ta, fb) = extend_crossing_short_sides(
+    let a_base = grown_a.as_ref().unwrap_or(a);
+    let on_b_eff = SplitTool::Face { body: a_base, face: 0 };
+    let trim_b = |ext: &Body| cut_by(ext, &on_b_eff, keep_b, false, "second");
+    let recut_a = |ext: &Body| -> Result<Body> {
+        let cut = cut_by(a_base, &SplitTool::Face { body: ext, face: 0 }, keep_a, false, "first")?;
+        Ok(match &grown_a {
+            Some(ga) => compose_history(cut, ga, a),
+            None => cut,
+        })
+    };
+    let (tb, ta, fb, _) = extend_crossing_short_sides(
         b,
         tb,
-        &Target { one: true, tool: &on_b, sheet: a },
-        a,
+        &Target { one: true, tool: &on_b_eff, sheet: a_base },
+        a_base,
         ta,
         &trim_b,
         Some(&recut_a),
@@ -2496,21 +2514,40 @@ fn crossing_short_sides(x: &Body, trimmed_x: &Body, target: &Target, other: &Bod
 
     let mut at: Vec<Vec3> = Vec::new();
     let mut first: Option<Vec3> = None;
-    for (k, ((mid, ends), &edge_id)) in trimmed_rim.edges.iter().zip(&trimmed_rim.edge_ids).enumerate() {
+    for (k, ((mid, _), &edge_id)) in trimmed_rim.edges.iter().zip(&trimmed_rim.edge_ids).enumerate() {
         if gap.at(*mid)? <= touch {
             continue;
         }
-        // Must touch the cut line at one or both endpoints so unrelated free edges are untouched.
-        let mut touches_cut = false;
-        for &vid in ends {
-            let Some(v) = trimmed_rec.vertices.get(vid as usize) else { continue };
+        // Only close an uncovered slot bounded on BOTH sides by the cut line: collect this edge's
+        // coplanar boundary run across face joins and require both outer endpoints of that run to
+        // lie on `cut_edges`. That rejects free sides and slanted sides of a narrow wall whose
+        // far end sits off the other surface.
+        let run = run_edges(&trimmed_rim, k);
+        let mut counts: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+        for &rk in &run {
+            if let Some((_, ends)) = trimmed_rim.edges.get(rk) {
+                for &vid in ends {
+                    *counts.entry(vid).or_insert(0) += 1;
+                }
+            }
+        }
+        let outer_ends: Vec<u32> = counts.into_iter().filter(|&(_, c)| c == 1).map(|(v, _)| v).collect();
+        if outer_ends.len() != 2 {
+            continue;
+        }
+        let mut both_on_cut = true;
+        for &vid in &outer_ends {
+            let Some(v) = trimmed_rec.vertices.get(vid as usize) else {
+                both_on_cut = false;
+                break;
+            };
             let pt = Vec3::new(v.point[0], v.point[1], v.point[2]);
-            if distance_to(pt, cut, Members::Edges(&cut_edges))? <= touch {
-                touches_cut = true;
+            if distance_to(pt, cut, Members::Edges(&cut_edges))? > touch {
+                both_on_cut = false;
                 break;
             }
         }
-        if !touches_cut {
+        if !both_on_cut {
             continue;
         }
         // Must head toward the target surface AND toward the actual cut edges on `cut` (rejecting
@@ -2581,16 +2618,21 @@ fn extend_crossing_short_sides(
     extend: bool,
     sides: ShortSides,
     name: &'static str,
-) -> Result<(Body, Body, Option<FurtherSide>)> {
+) -> Result<(Body, Body, Option<FurtherSide>, Option<Body>)> {
     if !extend || sides == ShortSides::Nearest || !on_one_surface(x) {
-        return Ok((trimmed_x, cut, None));
+        return Ok((trimmed_x, cut, None, None));
     }
     let main = |cut: Body, at: Option<Vec3>, why: String| {
-        Ok((trimmed_x.clone(), cut, Some(FurtherSide { surface: name, at, left_short: Some(why), nearest_let_go: false, there: OtherThere::Cut })))
+        Ok((
+            trimmed_x.clone(),
+            cut,
+            Some(FurtherSide { surface: name, at, left_short: Some(why), nearest_let_go: false, there: OtherThere::Cut }),
+            None,
+        ))
     };
     let found = match crossing_short_sides(x, &trimmed_x, target, other, &cut) {
         Ok(Some(found)) => found,
-        Ok(None) => return Ok((trimmed_x, cut, None)),
+        Ok(None) => return Ok((trimmed_x, cut, None, None)),
         Err(e) if halted(&e) => return Err(e),
         Err(e) => return main(cut, None, format!("its other sides can't be measured against the other's cut lines: {e}")),
     };
@@ -2629,7 +2671,7 @@ fn extend_crossing_short_sides(
                     Ok(None) => {
                         let told =
                             FurtherSide { surface: name, at: Some(found.first), left_short: None, nearest_let_go: false, there: OtherThere::Cut };
-                        return Ok((trimmed_ext, next_cut, Some(told)));
+                        return Ok((trimmed_ext, next_cut, Some(told), Some(extended)));
                     }
                     Ok(Some(still)) if d < longest => {
                         d = (d * 2.0).max(still.max_gap * 1.5).min(longest);
@@ -5666,5 +5708,52 @@ mod tests {
         .unwrap();
         assert!(rel(area(&tw_f), 400.0) < 1e-6, "wide floor {}", area(&tw_f));
         assert!(rel(area(&tw_w), 200.0) < 1e-6, "narrow wall must not widen: {}", area(&tw_w));
+
+        // Slanted narrow trapezoid wall (wider at top than bottom) crossing a wider floor is also
+        // NOT widened sideways because its slanted sides' top endpoints do not lie on the cut line.
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let trap_pts = [Vec2::new(-8.0, -5.0), Vec2::new(8.0, -5.0), Vec2::new(12.0, 10.0), Vec2::new(-12.0, 10.0)];
+        let trap_wall = patch_region(&xz, &Region2 { outer: Loop2::polygon(&trap_pts), holes: vec![] }).unwrap();
+        let (_, tw_trap, _) = mutual_trim_noted(
+            &wide_floor,
+            &trap_wall,
+            TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)),
+            TrimKeep::Side(Vec3::new(0.0, 0.0, 5.0)),
+            true,
+            ShortSides::Every,
+        )
+        .unwrap();
+        let want_trap = 640.0 / 3.0;
+        assert!(rel(area(&tw_trap), want_trap) < 1e-5, "slanted narrow wall must not widen: {} vs {want_trap}", area(&tw_trap));
+
+        // Both surfaces crossing with bounded middle slots (a flat floor short of a half-cylinder
+        // wall, and that wall short at its bottom of an arched floor): both extensions survive in
+        // the final pair. Here a half-cylinder wall along Z with a rectangular cutout in its lower
+        // half (stopping short of z = 0 in the middle? Even simpler: two perpendicular half-cylinders
+        // or a notched floor + notched wall). Use a flat floor [-20, 20] x [0, 10] and a curved
+        // wall extruded from z = -10..20 whose bottom is trimmed at z = 0 on the sides while
+        // keeping its top — already tested above; test both planar triangles with bounded slots via
+        // two curved sheets: cylinder 1 (x^2 + y^2 = 20^2, y >= 0, z in [-20, 10]) and cylinder 2
+        // (x^2 + z^2 = 20^2, z >= 0, y in [-20, 10]). Each crosses the other at its two sides and
+        // stops short in the middle (y = 10 vs y = 20, and z = 10 vs z = 20).
+        let cyl_y =
+            extrude_sheet(&Plane::XY, &[vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: std::f64::consts::PI }]], -20.0, 10.0)
+                .unwrap();
+        let cyl_z = extrude_sheet(&xz, &[vec![Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: std::f64::consts::PI }]], -10.0, 20.0)
+            .unwrap();
+        let (tc1, tc2, notes_both) = mutual_trim_noted(
+            &cyl_y,
+            &cyl_z,
+            TrimKeep::Side(Vec3::new(0.0, 20.0, -5.0)),
+            TrimKeep::Side(Vec3::new(0.0, -5.0, 20.0)),
+            true,
+            ShortSides::Every,
+        )
+        .unwrap();
+        assert!(notes_both.iter().all(|n| n.note().is_none()), "both-short notes: {notes_both:?}");
+        let sewn_both = stitch(&[&tc1, &tc2], 0.0).unwrap();
+        // Both cylinders meet all along their intersection curve (z = y for x in [-20, 20]):
+        // only the 6 outer perimeter edges (3 on each cylinder: two straight ends + one back arc) stay open.
+        assert_eq!(boundary(&sewn_both).unwrap().ids.len(), 6, "both extensions must stay closed along the seam");
     }
 }
