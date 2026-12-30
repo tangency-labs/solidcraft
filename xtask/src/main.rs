@@ -233,7 +233,7 @@ commands:
   app-geometry [--print] [--base REF]
                   check that apps compute no geometry: in every workspace crate outside solidcore/
                   and xtask (from cargo metadata), fails on a function that does vector maths,
-                  component arithmetic on x/y/z, transcendentals or roots on coordinates, solves or
+                  arithmetic on x/y/z or array elements, transcendentals or roots on coordinates, solves or
                   mesh queries, is new since the base (git merge-base HEAD REF with --base, which ci
                   --base passes on, else git merge-base HEAD origin/main, else HEAD~1) and
                   xtask/app-geometry.txt does not list; on a listed one that uses an operation more

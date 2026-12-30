@@ -1,0 +1,97 @@
+//! Which names in an iterator closure stand for elements of a collection.
+
+use syn::visit::{self, Visit};
+use syn::{Expr, ExprMethodCall, Ident, Pat};
+
+/// All names a pattern introduces, including ones that hide outer element bindings.
+pub(super) fn bindings(pat: &Pat) -> Vec<Ident> {
+    #[derive(Default)]
+    struct Names(Vec<Ident>);
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_pat_ident(&mut self, p: &'ast syn::PatIdent) {
+            self.0.push(p.ident.clone());
+            visit::visit_pat_ident(self, p);
+        }
+    }
+    let mut names = Names::default();
+    names.visit_pat(pat);
+    names.0
+}
+
+/// Keep the shape of nested zips so `((i, x), y)` does not turn an index into array data.
+enum Item {
+    Element,
+    Index,
+    Pair(Box<(Item, Item)>),
+}
+
+impl Item {
+    fn has_index(&self) -> bool {
+        match self {
+            Self::Element => false,
+            Self::Index => true,
+            Self::Pair(pair) => pair.0.has_index() || pair.1.has_index(),
+        }
+    }
+
+    fn bind(&self, pat: &Pat, out: &mut Vec<Ident>) {
+        match (self, pat) {
+            (Self::Pair(pair), Pat::Tuple(t)) => {
+                if let (Some(a), Some(b)) = (t.elems.first(), t.elems.get(1)) {
+                    pair.0.bind(a, out);
+                    pair.1.bind(b, out);
+                }
+            }
+            (_, Pat::Reference(p)) => self.bind(&p.pat, out),
+            (_, Pat::Paren(p)) => self.bind(&p.pat, out),
+            (_, Pat::Type(p)) => self.bind(&p.pat, out),
+            // One name for an entire enumerated pair could read either field.
+            _ if self.has_index() => {}
+            _ => out.extend(bindings(pat)),
+        }
+    }
+}
+
+/// Require an iterator source. In particular, `zip` and `map` alone also work on Option.
+/// A terminal call such as `find` or `collect` ends the chain.
+fn item(expr: &Expr) -> Option<Item> {
+    match expr {
+        Expr::Paren(p) => item(&p.expr),
+        Expr::Range(_) => Some(Item::Index),
+        Expr::MethodCall(m) => match m.method.to_string().as_str() {
+            "iter" | "iter_mut" | "into_iter" | "windows" | "array_windows" | "chunks" | "chunks_mut" | "chunks_exact" | "chunks_exact_mut"
+            | "rchunks" | "rchunks_mut" | "rchunks_exact" | "rchunks_exact_mut" => Some(Item::Element),
+            "enumerate" => Some(Item::Pair(Box::new((Item::Index, item(&m.receiver)?)))),
+            "zip" => Some(Item::Pair(Box::new((item(&m.receiver)?, item(m.args.first()?).unwrap_or(Item::Element))))),
+            "copied" | "cloned" | "rev" | "take" | "skip" | "take_while" | "skip_while" | "step_by" | "cycle" | "chain" | "filter" | "inspect"
+            | "peekable" | "fuse" | "by_ref" => item(&m.receiver),
+            "map" | "filter_map" | "flat_map" | "flatten" | "map_while" | "scan" => {
+                item(&m.receiver).map(|source| if source.has_index() { Item::Index } else { Item::Element })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The element names bound by the closure in the final argument of `call`.
+pub(super) fn elements(call: &ExprMethodCall) -> Vec<Ident> {
+    let mut names = Vec::new();
+    let Some(Expr::Closure(closure)) = call.args.last() else {
+        return names;
+    };
+    let skip = match call.method.to_string().as_str() {
+        // The first parameter is an accumulator or state supplied by the caller.
+        "fold" | "rfold" | "try_fold" | "try_rfold" | "scan" => 1,
+        "map" | "filter_map" | "flat_map" | "map_while" | "filter" | "inspect" | "take_while" | "skip_while" | "for_each" | "try_for_each"
+        | "find" | "rfind" | "find_map" | "any" | "all" | "position" | "rposition" | "partition" | "reduce" | "min_by" | "max_by" | "min_by_key"
+        | "max_by_key" => 0,
+        _ => return names,
+    };
+    if let Some(item) = item(&call.receiver) {
+        for pat in closure.inputs.iter().skip(skip) {
+            item.bind(pat, &mut names);
+        }
+    }
+    names
+}

@@ -16,6 +16,8 @@
 //!   `.angle(v)`;
 //! - component arithmetic, `components`: a `+`, `-`, `*` or `/` (or its assignment form) whose two
 //!   sides both read a coordinate, a field named `x`, `y` or `z` (`a.x - b.x`, `u.y * v.z`);
+//! - array arithmetic, `arrays`: the same operators when both sides read indexed values or
+//!   iterator elements (`p[i] * a + p[i - 1] * (1.0 - a)`, `xs.iter().zip(ys).map(|(x, y)| x - y)`);
 //! - a transcendental or root on coordinates, by its name: `sqrt`, `cbrt`, `sin`, `cos`, `tan`,
 //!   `sin_cos`, `asin`, `acos`, `atan`, `exp`, `ln`, `powi`, `powf`, as a method or a path call
 //!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`), when its receiver or an argument reads a coordinate or a vector op;
@@ -27,8 +29,8 @@
 //!   A clone put anywhere else can be walked, and counts.
 //!
 //! It is by name, not by type: a method with one of those names counts whoever defines it, and a
-//! coordinate is any field named `x`, `y` or `z`. Index and tuple components (`p[0]`, `p.0`) are
-//! not graded, so the ledger is a floor of the sites, not a complete count. A function is
+//! coordinate is any field named `x`, `y` or `z`. It does not follow aliases or infer the type of
+//! an indexed value. Tuple fields alone (`p.0`) do not count. A function is
 //! `<path>:<scope>`, the enclosing inline modules, impl type and function joined by `::`. Nested
 //! functions and closures count toward the function they sit in; two functions with one name in
 //! one impl type (trait impls) are one site.
@@ -66,6 +68,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use syn::visit::{self, Visit};
 
 use crate::mesh_decisions::{modules_of, relative, test_only, type_name};
+
+mod iterators;
 
 pub const LIST: &str = "xtask/app-geometry.txt";
 
@@ -307,7 +311,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 struct BaseTree {
     /// The revision and how it was picked, for the report.
     rev: String,
-    sites: BTreeSet<String>,
+    sites: Sites,
     /// The ledger at the base, when it has one.
     list: Option<String>,
 }
@@ -315,7 +319,7 @@ struct BaseTree {
 /// What [`grade`] compares with: the base's sites and its ledger, each when known.
 #[derive(Clone, Copy, Default)]
 struct Base<'a> {
-    sites: Option<&'a BTreeSet<String>>,
+    sites: Option<&'a Sites>,
     list: Option<&'a str>,
 }
 
@@ -328,7 +332,7 @@ struct ExtractedBase {
 
 impl ExtractedBase {
     fn scan(self, crates: &[AppCrate], parsed: &Parsed) -> Result<BaseTree, String> {
-        let sites = scan(&self.dir.0, crates, true, parsed)?.into_keys().collect();
+        let sites = scan(&self.dir.0, crates, true, parsed)?;
         Ok(BaseTree { rev: self.rev, sites, list: self.list })
     }
 }
@@ -527,17 +531,22 @@ fn scan(root: &Path, crates: &[AppCrate], missing_ok: bool, parsed: &Parsed) -> 
 
 /// The functions of a file that compute geometry, with the operations each uses (outside test code).
 fn sites_in(ast: &syn::File) -> Sites {
-    let mut finder = Finder { scope: Vec::new(), fns: 0, found: BTreeMap::new() };
+    let mut finder = Finder::default();
     finder.visit_file(ast);
     finder.found
 }
 
+#[derive(Default)]
 struct Finder {
     /// The enclosing inline modules, impl type and function, outermost first.
     scope: Vec<String>,
     /// How many functions enclose the code being visited: a use belongs to the outermost one.
     fns: usize,
-    found: BTreeMap<String, Ops>,
+    found: Sites,
+    /// Iterator elements visible here. Locals and nested patterns can hide them.
+    elements: Vec<syn::Ident>,
+    /// Snapshot this count on each side of an operator to include reads in subexpressions.
+    array_reads: usize,
 }
 
 impl Finder {
@@ -565,6 +574,29 @@ impl Finder {
         }
     }
 
+    fn with_scope(&mut self, visit: impl FnOnce(&mut Self)) {
+        let outer = self.elements.clone();
+        visit(self);
+        self.elements = outer;
+    }
+
+    fn shadow(&mut self, pat: &syn::Pat) {
+        if !self.elements.is_empty() {
+            let names = iterators::bindings(pat);
+            self.elements.retain(|name| !names.contains(name));
+        }
+    }
+
+    fn closure(&mut self, c: &syn::ExprClosure, elements: Vec<syn::Ident>) {
+        self.with_scope(|f| {
+            for pat in &c.inputs {
+                f.shadow(pat);
+            }
+            f.elements.extend(elements);
+            visit::visit_expr_closure(f, c);
+        });
+    }
+
     /// A macro's arguments, when they are expressions (`format!`, `vec!`, `assert!`).
     fn macro_args(&mut self, mac: &syn::Macro) {
         let parser = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated;
@@ -581,6 +613,13 @@ impl Finder {
 }
 
 impl<'ast> Visit<'ast> for Finder {
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        // A nested item cannot capture the enclosing closure's parameters.
+        let outer = std::mem::take(&mut self.elements);
+        visit::visit_item(self, item);
+        self.elements = outer;
+    }
+
     fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
         if !test_only(&m.attrs) && m.content.is_some() {
             self.scoped(m.ident.to_string(), |f| visit::visit_item_mod(f, m));
@@ -638,6 +677,53 @@ impl<'ast> Visit<'ast> for Finder {
         visit::visit_stmt(self, s);
     }
 
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        self.with_scope(|f| visit::visit_block(f, block));
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        visit::visit_local(self, local);
+        self.shadow(&local.pat);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        self.with_scope(|f| {
+            f.shadow(&arm.pat);
+            visit::visit_arm(f, arm);
+        });
+    }
+
+    fn visit_expr_for_loop(&mut self, e: &'ast syn::ExprForLoop) {
+        self.visit_expr(&e.expr);
+        self.with_scope(|f| {
+            f.shadow(&e.pat);
+            f.visit_block(&e.body);
+        });
+    }
+
+    fn visit_expr_let(&mut self, e: &'ast syn::ExprLet) {
+        visit::visit_expr_let(self, e);
+        self.shadow(&e.pat);
+    }
+
+    fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
+        self.with_scope(|f| {
+            f.visit_expr(&e.cond);
+            f.visit_block(&e.then_branch);
+        });
+        if let Some((_, other)) = &e.else_branch {
+            self.visit_expr(other);
+        }
+    }
+
+    fn visit_expr_while(&mut self, e: &'ast syn::ExprWhile) {
+        self.with_scope(|f| visit::visit_expr_while(f, e));
+    }
+
+    fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+        self.closure(c, Vec::new());
+    }
+
     fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
         let name = e.method.to_string();
         // `a.det_sin()` (the kernel's `DetMath`) is `a.sin()` with the same bits everywhere.
@@ -656,7 +742,19 @@ impl<'ast> Visit<'ast> for Finder {
                 _ => {}
             }
         }
-        visit::visit_expr_method_call(self, e);
+        let elements = iterators::elements(e);
+        if elements.is_empty() {
+            visit::visit_expr_method_call(self, e);
+        } else if let Some(syn::Expr::Closure(c)) = e.args.last() {
+            self.visit_expr(&e.receiver);
+            if let Some(args) = &e.turbofish {
+                self.visit_angle_bracketed_generic_arguments(args);
+            }
+            for arg in e.args.iter().take(e.args.len() - 1) {
+                self.visit_expr(arg);
+            }
+            self.closure(c, elements);
+        }
     }
 
     fn visit_expr_assign(&mut self, e: &'ast syn::ExprAssign) {
@@ -700,15 +798,34 @@ impl<'ast> Visit<'ast> for Finder {
         visit::visit_expr_field(self, e);
     }
 
+    fn visit_expr_index(&mut self, e: &'ast syn::ExprIndex) {
+        self.array_reads += 1;
+        visit::visit_expr_index(self, e);
+    }
+
+    fn visit_expr_path(&mut self, e: &'ast syn::ExprPath) {
+        if e.path.get_ident().is_some_and(|name| self.elements.contains(name)) {
+            self.array_reads += 1;
+        }
+        visit::visit_expr_path(self, e);
+    }
+
     fn visit_expr_binary(&mut self, e: &'ast syn::ExprBinary) {
         use syn::BinOp::*;
-        if matches!(e.op, Add(_) | Sub(_) | Mul(_) | Div(_) | AddAssign(_) | SubAssign(_) | MulAssign(_) | DivAssign(_))
-            && reads_coordinates(&e.left)
-            && reads_coordinates(&e.right)
-        {
-            self.note("components");
+        if matches!(e.op, Add(_) | Sub(_) | Mul(_) | Div(_) | AddAssign(_) | SubAssign(_) | MulAssign(_) | DivAssign(_)) {
+            if reads_coordinates(&e.left) && reads_coordinates(&e.right) {
+                self.note("components");
+            }
+            let before = self.array_reads;
+            self.visit_expr(&e.left);
+            let middle = self.array_reads;
+            self.visit_expr(&e.right);
+            if before < middle && middle < self.array_reads {
+                self.note("arrays");
+            }
+        } else {
+            visit::visit_expr_binary(self, e);
         }
-        visit::visit_expr_binary(self, e);
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -805,7 +922,7 @@ fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> (BTreeMa
 /// less than its line says is a warning; neither fails. Without a base, the list is the base. A
 /// crate in `ceilings` ([`EXCEPTIONS`]) may hold up to its ceiling, and the total grows by as much.
 fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str], ceilings: &Ceilings) -> Result<String, String> {
-    let listed = parse_list(list)?;
+    let mut listed = parse_list(list)?;
     let by_site: BTreeMap<&str, &BTreeMap<String, usize>> = listed.iter().map(|(s, o)| (*s, o)).collect();
     let (mut failures, mut from_main, mut notes) = (Vec::new(), Vec::new(), Vec::new());
     for (site, ops) in found {
@@ -827,7 +944,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
             }
             continue;
         }
-        if base.sites.is_some_and(|b| b.contains(site)) {
+        if base.sites.is_some_and(|b| b.contains_key(site)) {
             from_main.push(format!(
                 "UNLISTED: {site} ({}) was already at the base; `cargo xtask app-geometry --print` regenerates the list",
                 format_ops(ops)
@@ -844,9 +961,28 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
             notes.push(format!("warning: STALE: {site} no longer computes geometry (or is gone): remove its line"));
         }
     }
+    let count = listed.len();
     let now = per_crate(&listed, dirs);
     // A base ledger in the format before counts (`dot,cross`) gives no crate totals to hold to.
     if let Some(before) = base.list.and_then(|b| parse_list(b).ok()) {
+        // When introducing arrays, discount only reads already measured at the same base
+        // site. An operation absent from the ledger (e.g. tan) is still subject to growth.
+        let mut growth = now.clone();
+        if !before.iter().any(|(_, ops)| ops.contains_key("arrays"))
+            && let Some(sites) = base.sites
+        {
+            listed.retain_mut(|(site, ops)| {
+                if let Some(n) = ops.get_mut("arrays") {
+                    let old = sites.get(*site).and_then(|o| o.get("arrays")).copied().unwrap_or(0);
+                    *n = n.saturating_sub(old);
+                    if *n == 0 {
+                        ops.remove("arrays");
+                    }
+                }
+                !ops.is_empty()
+            });
+            growth = per_crate(&listed, dirs);
+        }
         let (moved, raised) = moved_in(&listed, &before, dirs);
         failures.extend(raised);
         let before = per_crate(&before, dirs);
@@ -856,7 +992,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
             extra_lines += max_lines.saturating_sub(was_lines);
             extra_ops += max_ops.saturating_sub(was_ops);
         }
-        for (krate, (lines, ops)) in &now {
+        for (krate, (lines, ops)) in &growth {
             let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
             let (in_lines, in_ops) = moved.get(krate).copied().unwrap_or_default();
             let (max_lines, max_ops) = ceilings.get(krate).copied().unwrap_or_default();
@@ -867,7 +1003,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
             }
         }
         let total = |n: &BTreeMap<String, (usize, usize)>| n.values().fold((0, 0), |(l, o), (a, b)| (l + a, o + b));
-        let ((lines, ops), (was_lines, was_ops)) = (total(&now), total(&before));
+        let ((lines, ops), (was_lines, was_ops)) = (total(&growth), total(&before));
         if lines > was_lines + extra_lines || ops > was_ops + extra_ops {
             failures.push(format!(
                 "GREW: all crates' lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line that moves with its file leaves its old crate"
@@ -878,7 +1014,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
     let notes: Vec<String> = from_main.into_iter().chain(notes).collect();
     let notes = if notes.is_empty() { String::new() } else { format!("\n  {}", notes.join("\n  ")) };
     if failures.is_empty() {
-        Ok(format!("app-geometry: {} sites compute geometry ({by_crate}); no new ones{notes}", listed.len()))
+        Ok(format!("app-geometry: {count} sites compute geometry ({by_crate}); no new ones{notes}"))
     } else {
         Err(format!("{} problem(s) (listed: {by_crate}):\n  {}{notes}", failures.len(), failures.join("\n  ")))
     }
@@ -1044,6 +1180,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn array_arithmetic_needs_data_on_both_sides() {
+        let s = sites(
+            r#"
+            fn insert(t: f64, u: &[f64], p: &[f64], i: usize, degree: usize) -> f64 {
+                let a = (t - u[i]) / (u[i + degree] - u[i]);
+                p[i] * a + p[i - 1] * (1.0 - a)
+            }
+            fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() }
+            fn add(a: &mut [f64], b: &[f64]) { a.iter_mut().enumerate().for_each(|(i, x)| *x += b[i]); }
+            fn sum(a: &[f64]) -> f64 { a.iter().fold(0.0, |acc, x| acc + x * x) }
+            fn scalar(a: &[f64], i: usize) -> f64 { a[i + 1] * 0.5 }
+            fn indices(a: &[f64]) { a.iter().enumerate().map(|(i, _)| i * i); a.iter().fold(1, |n, _| n + n); }
+            fn options(a: Option<f64>, b: Option<f64>) { a.zip(b).map(|(x, y)| x - y); }
+            fn terminal(a: &[f64]) { a.iter().count().checked_sub(1).map(|n| n * n); }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(s["insert"], ops(&[("arrays", 3)]), "the division, the knot difference and the weighted sum");
+        for name in ["dot", "add", "sum"] {
+            assert_eq!(s[name], ops(&[("arrays", 1)]), "{name}");
+        }
+        assert_eq!(s.len(), 4, "{s:?}");
+    }
+
+    #[test]
+    fn iterator_elements_respect_nested_bindings() {
+        let s = sites(
+            r#"
+            fn f(a: &[f64]) {
+                a.iter().for_each(|&x| {
+                    Some(2.0).map(|x| x * x);
+                    if let Some(x) = Some(2.0) { let _ = x * x; }
+                    let x = x * x;
+                    let _ = x * x;
+                });
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(s["f"], ops(&[("arrays", 1)]), "only the local initializer reads the iterator element");
+    }
+
     const DIRS: [&str; 4] = ["crates/doc", "crates/kernel", "crates/kernel/services", "crates/ui-egui"];
     const LISTED: &str = "# comment\ncrates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
 
@@ -1051,11 +1230,11 @@ mod tests {
         names.iter().map(|n| (n.to_string(), ops(&[("dot", 1)]))).collect()
     }
 
-    fn base(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|n| n.to_string()).collect()
+    fn base(names: &[&str]) -> Sites {
+        found(names)
     }
 
-    fn at<'a>(sites: &'a BTreeSet<String>, list: Option<&'a str>) -> Base<'a> {
+    fn at<'a>(sites: &'a Sites, list: Option<&'a str>) -> Base<'a> {
         Base { sites: Some(sites), list }
     }
 
@@ -1091,6 +1270,21 @@ mod tests {
         let listed = "crates/doc/src/a.rs:tilt dot=3\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let ok = grade(listed, &found(&BOTH), at(&base(&BOTH), Some(listed)), &DIRS, &Ceilings::new()).unwrap();
         assert!(ok.contains("warning: LOWER: crates/doc/src/a.rs:tilt"), "{ok}");
+    }
+
+    #[test]
+    fn only_array_operations_present_at_the_base_join_the_ledger() {
+        let mut old = found(&BOTH);
+        old.get_mut(BOTH[0]).unwrap().insert("arrays", 2);
+        old.insert("crates/doc/src/a.rs:blend".into(), ops(&[("arrays", 1)]));
+        let list = "crates/doc/src/a.rs:blend arrays=1\ncrates/doc/src/a.rs:tilt arrays=2,dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let check = |text: &str, before| grade(text, &old, at(&old, Some(before)), &DIRS, &Ceilings::new());
+        assert!(check(list, LISTED).unwrap().contains("3 sites"));
+        for raised in [list.replace("arrays=2", "arrays=3"), list.replace("arrays=2", "arrays=2,tan=1")] {
+            assert!(check(&raised, LISTED).unwrap_err().contains("GREW: crates/doc"));
+        }
+        let previous = list.replace("arrays=2", "arrays=1");
+        assert!(check(list, &previous).unwrap_err().contains("GREW: crates/doc"));
     }
 
     #[test]
