@@ -3620,6 +3620,66 @@ fn a_key_index_that_is_no_whole_number_is_refused_not_read_as_the_first_value() 
 }
 
 #[test]
+fn motion_removing_one_joint_track_preserves_other_tracks_and_is_undoable() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "dist0", "expression": "5 mm"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "cylindrical", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": [0, "dist0"], "name": "Cyl"}),
+    );
+    let id = run(
+        &mut s,
+        "motion.study",
+        json!({"name":"Two moving axes","steps":24,"keys":[
+            {"joint":"Cyl","index":0,"points":[[0,0],[24,12]]},
+            {"joint":"Cyl","index":1,"points":[[0,"dist0"],[12.25,8],[24,11]],"easings":["ease_in_out","step"]}
+        ]}),
+    )["study"]
+        .as_u64()
+        .unwrap();
+    let before = s.doc.assembly.studies[0].clone();
+    assert_eq!(before.keys[1].points[1].0, 12.25);
+    let joint = before.keys[0].joint;
+    let undo = s.undo.len();
+    let remove = json!({"study":id,"remove_joint_track":{"joint":joint,"index":0}});
+    for invalid in [
+        json!({"remove_joint_track":{"joint":joint,"index":0}}),
+        json!({"study":id,"keys":[],"remove_joint_track":{"joint":joint,"index":0}}),
+        json!({"study":id,"remove_joint_track":{"joint":joint}}),
+        json!({"study":id,"remove_joint_track":{"joint":joint,"index":-1}}),
+        json!({"study":id,"remove_joint_track":{"joint":joint,"index":2}}),
+        json!({"study":id,"remove_joint_track":{"joint":joint,"index":0,"extra":true}}),
+    ] {
+        assert!(s.execute("motion.study", &invalid).is_err(), "{invalid}");
+        assert_eq!(s.doc.assembly.studies.len(), 1);
+        assert_eq!(s.doc.assembly.studies[0], before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    run(&mut s, "motion.study", remove.clone());
+    let after = s.doc.assembly.studies[0].clone();
+    assert_eq!(after.id, id);
+    assert_eq!(after.keys, [before.keys[1].clone()]);
+    assert_eq!(s.doc.assembly.joints[0].id, joint);
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!(s.execute("motion.study", &remove).is_err());
+    assert_eq!(s.doc.assembly.studies[0], after);
+    assert_eq!(s.undo.len(), undo + 1);
+    let loaded = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(loaded.assembly.studies[0], after);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.assembly.studies[0], before);
+}
+
+#[test]
 fn motion_play_cylindrical_keying_one_dof_preserves_other_dof_expr() {
     let mut s = Session::default();
     for (name, x) in [("A", 0), ("B", 20)] {
@@ -4057,13 +4117,100 @@ fn motion_study_exprs_survive_save_open_and_reject_mismatched_lengths() {
 }
 
 #[test]
-fn joint_edit_type_change_across_units_drops_study_exprs() {
+fn joint_edit_type_change_across_units_drops_study_keys() {
     let mut s = slider_and_hinge_with_params();
     run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, "stroke"]]}]}));
     assert!(s.doc.assembly.studies[0].keys[0].has_exprs());
     run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "revolute"}));
-    assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
+    assert!(s.doc.assembly.studies[0].keys.is_empty(), "a turn has no distance for the key to go to");
     run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+}
+
+/// The first study's keys as `motion.list` gives them: index, unit and the second point's value.
+fn listed_keys(s: &mut Session) -> Vec<(u64, String, f64)> {
+    let listed = run(s, "motion.list", json!({}));
+    let keys = listed["studies"][0]["keys"].as_array().unwrap().iter();
+    keys.map(|k| {
+        let value = k["points"][1][1].as_f64().unwrap();
+        (k["index"].as_u64().unwrap(), k["unit"].as_str().unwrap().to_string(), (value * 1e6).round() / 1e6)
+    })
+    .collect()
+}
+
+/// A slider, a revolute and a cylindrical joint share an axis: a study's distance stays a distance
+/// and its angle an angle, whichever value of the new type it is, and a key the new type has no
+/// value for goes. The plain numbers stayed on the first value: 20 mm became 20 rad, 90 degrees
+/// 1.57 mm (#43991). The reply says which study's key moved or went, and Undo brings them back.
+#[test]
+fn a_study_key_keeps_its_meaning_when_the_joint_changes_type() {
+    let turn = |index: u64| (index, "deg".to_string(), 90.0);
+    let slide = |index: u64| (index, "mm".to_string(), 20.0);
+    let dropped = |value: &str, kind: &str| format!("motion study Open: the {value} key of Rail is dropped, as the joint is now {kind}");
+    let moved = |i: u64, kind: &str| format!("motion study Open: the distance key of Rail now has index {i}, as the joint is now {kind}");
+    let cases = [
+        ("slider", vec![slide(0)], "cylindrical", vec![slide(1)], vec![moved(1, "cylindrical")]),
+        ("slider", vec![slide(0)], "revolute", vec![], vec![dropped("distance", "revolute")]),
+        ("revolute", vec![turn(0)], "cylindrical", vec![turn(0)], vec![]),
+        ("revolute", vec![turn(0)], "slider", vec![], vec![dropped("angle", "slider")]),
+        ("cylindrical", vec![turn(0), slide(1)], "slider", vec![slide(0)], vec![dropped("angle", "slider"), moved(0, "slider")]),
+        ("cylindrical", vec![turn(0), slide(1)], "revolute", vec![turn(0)], vec![dropped("distance", "revolute")]),
+        ("cylindrical", vec![turn(0), slide(1)], "planar", vec![slide(1)], vec![dropped("angle", "planar")]),
+        ("cylindrical", vec![turn(0), slide(1)], "rigid", vec![], vec![dropped("angle", "rigid"), dropped("distance", "rigid")]),
+    ];
+    for in_place in [false, true] {
+        for (was, before, kind, after, said) in &cases {
+            let at = format!("{was} to {kind}, keep_in_place {in_place}");
+            let mut s = rail();
+            run(&mut s, "joint.edit", json!({"joint": "Rail", "type": was}));
+            let keys: Vec<Value> =
+                before.iter().map(|(index, _, value)| json!({"joint": "Rail", "index": index, "points": [[0, 0], [10, value]]})).collect();
+            run(&mut s, "motion.study", json!({"name": "Open", "steps": 10, "keys": keys}));
+            assert_eq!(&listed_keys(&mut s), before, "{at}: the keys as typed");
+            let reply = run(&mut s, "joint.edit", json!({"joint": "Rail", "type": kind, "keep_in_place": in_place}));
+            assert_eq!(&listed_keys(&mut s), after, "{at}");
+            assert_eq!(reply.get("warnings").cloned().unwrap_or_else(|| json!([])), json!(said), "{at}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(&listed_keys(&mut s), before, "{at}, undone");
+        }
+    }
+}
+
+/// The key that moves takes its expressions, formulas and easing along, and plays: B slides its
+/// 20 mm on the cylindrical joint and does not turn. Another joint's key is left alone.
+#[test]
+fn a_study_key_moves_to_the_new_type_with_its_expressions() {
+    let mut s = slider_and_hinge_with_params();
+    let rail_key = json!({
+        "joint": "Rail",
+        "points": [[0, 0], [5, "stroke / 2"], [10, "stroke"]],
+        "easings": ["ease_in", "linear"],
+        "curves": [null, "stroke * (1 + t) / 2"]
+    });
+    let hinge_key = json!({"joint": "Hinge", "points": [[0, 0], [10, "sweep"]]});
+    run(&mut s, "motion.study", json!({"name": "Travel", "steps": 10, "keys": [rail_key, hinge_key]}));
+    let before = s.doc.assembly.studies[0].keys.clone();
+    assert!(before[0].has_exprs() && before[0].has_curves() && before[0].has_non_linear_easings());
+    run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+    let slid = b_x(&s);
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "cylindrical"}));
+    let mut wanted = before.clone();
+    wanted[0].index = 1;
+    assert_eq!(s.doc.assembly.studies[0].keys, wanted);
+    let at_the_end = |s: &mut Session, values: &[f64]| {
+        run(s, "motion.play", json!({"study": "Travel", "step": 10}));
+        let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap();
+        assert_eq!(rail.values.len(), values.len());
+        assert!(rail.values.iter().zip(values).all(|(is, should)| (is - should).abs() < 1e-9), "{:?} for {values:?}", rail.values);
+    };
+    at_the_end(&mut s, &[0.0, 20.0]);
+    assert!((b_x(&s) - slid).abs() < 1e-6, "{} for {slid}", b_x(&s));
+    // The parameter still drives it, and back on a slider it is the key it was.
+    run(&mut s, "parameters.change", json!({"name": "stroke", "expression": "28 mm"}));
+    at_the_end(&mut s, &[0.0, 28.0]);
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "slider"}));
+    let back = &s.doc.assembly.studies[0].keys[0];
+    assert_eq!((back.index, &back.exprs, &back.curves), (0, &before[0].exprs, &before[0].curves));
+    at_the_end(&mut s, &[28.0]);
 }
 
 /// A study key on a value the joint's new type no longer has goes with the change, as a deleted

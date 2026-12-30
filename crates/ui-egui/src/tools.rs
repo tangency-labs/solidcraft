@@ -18,8 +18,20 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 pub const REGISTRATIONS: &[Definition] = &[
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.graphics.read",
+            reason: "searches the text of an imported STEP file and returns the evidence",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.check",
             reason: "reads measured points a program gives it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.save_check",
+            reason: "takes measured points from a program and saves their flatness check",
         })
     },
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
@@ -37,17 +49,40 @@ pub const REGISTRATIONS: &[Definition] = &[
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "canvas.check_dimensions",
+            reason: "adds up the lengths a program gives it and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.undercuts",
             reason: "it only reads a body and returns a report, called with its parameters",
         })
     },
     register_cable_route,
-    || Ok(Registration::NonInteractive { command: "route.guide", reason: "Attaches a supplied edge to a route; picking belongs to the route tool." }),
     || Ok(Registration::NonInteractive { command: "route.preview", reason: "Solves a supplied route and optional grip without opening a tool." }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "file.export_parts",
+            reason: "takes the folder and the file names as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "route.guide",
+            reason: "takes the cable, the edge and the radius as parameters",
+        })
+    },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",
             reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "occurrence.rename",
+            reason: "takes the placement and its new name as parameters",
         })
     },
 ];
@@ -1595,7 +1630,7 @@ pub(crate) fn seed_dimension_preselection(app: &SolveApp, tool: &mut Tool) -> bo
     true
 }
 
-pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> Option<Vec<Value>> {
+pub(crate) fn projection_preselection(doc: &solidcraft_engine::doc::Document, selection: &[solidcraft_engine::Sel]) -> Option<Vec<Value>> {
     use solidcraft_engine::Sel;
     // The projection command processes at most 1000 references; never consume a subset.
     if selection.is_empty() || selection.len() > 1000 {
@@ -1606,6 +1641,7 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
         .map(|item| {
             Some(match item {
                 Sel::Body { name } => json!({"body":name}),
+                Sel::Feature { id } if doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()) => json!({"feature":id}),
                 Sel::ExternalSketchCurve { sketch, id } => json!({"sketch":sketch,"curve":id}),
                 // A straight line of another sketch, picked into the dialog, names its sketch
                 // (#3726): the same reference the external pick stands for (#10291).

@@ -127,13 +127,10 @@ pub(super) fn eval(
                             solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed, &|off| {
                                 profiles_named(ss, &drawn, &regions, off)
                             })?;
-                        // Each piece is what the slab between the face's offsets kept of a
-                        // prism: its faces from the slab (operand 1) are its floor.
-                        let floors: Option<Vec<Vec<bool>>> = if *deboss {
-                            pieces.iter().map(|p| tool_faces(p, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }))).collect()
-                        } else {
-                            None
-                        };
+                        // A piece's faces from the slab between the face's offsets are its floor, and
+                        // the one that lies just outside the picked face.
+                        let (pieces, floors): (Vec<Body>, Vec<_>) = pieces.into_iter().map(|p| (p.body, p.from_slab)).unzip();
+                        let floors: Option<Vec<Vec<bool>>> = if *deboss { floors.into_iter().collect() } else { None };
                         let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
                         if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
                             append_warning(warning, deboss_through_note(&mb.name, d));
@@ -157,6 +154,7 @@ pub(super) fn eval(
             // nothing. Join and Cut are monotone: the material added (or removed) is
             // their exact boolean difference, even when the result rebuilds the old faces.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+            let (names, plane): (Vec<String>, _) = (st.bodies.iter().map(|b| b.name.clone()).collect(), ss.plane);
             let named: Vec<(String, Body)> = if *deboss { st.bodies.iter().map(|b| (b.name.clone(), b.body.clone())).collect() } else { Vec::new() };
             // Each tool's caps: the floor at its far end, and the near one, which stays only where the
             // sketch lies inside the material (a ceiling: the cut is closed there, not through).
@@ -188,6 +186,20 @@ pub(super) fn eval(
                     warning,
                     format!("the {what} changed nothing; check where its profile lies, which side of the face the sketch is on, and the depth"),
                 );
+            } else if !*deboss {
+                // Raised flat where it runs off the flat face over a round beside it (#21420).
+                for (old, name) in before.iter().zip(&names) {
+                    let untouched = st.body(name).is_some_and(|b| old.same(&b.body));
+                    // Only a note: a body it cannot be read from gets none.
+                    if !untouched && solidcraft_feature_plastic::emboss::stands_off_round(old, &plane, &regions).unwrap_or(false) {
+                        append_warning(
+                            warning,
+                            format!(
+                                "part of the emboss stands off `{name}`: its profile runs past the edge of the flat face, over the round beside it"
+                            ),
+                        );
+                    }
+                }
             } else if let Some(floors) = floors {
                 for (name, old) in &named {
                     if st.body(name).is_some_and(|b| old.same(&b.body)) {
@@ -1576,7 +1588,12 @@ fn rib_tool(
                     // body's face that makes it, too near for the join to tell the two apart. It
                     // goes a little into the material instead, on the side of the shorter run, where
                     // that is solid across the whole thickness for as far as the longer run goes.
-                    let (short, long, end) = if h_lo < h_hi { (h_lo, h_hi, q0) } else { (h_hi, h_lo, *q) };
+                    // Where it is not (the longer run goes down a hole in that face), the step stays,
+                    // unless the rib was refused with it there: then it goes the other way, off the
+                    // hole's edge, and the shorter run a little deeper, so that it still ends in the
+                    // face and not in a notch before it (#43908).
+                    let (short, long, end, other) = if h_lo < h_hi { (h_lo, h_hi, q0, *q) } else { (h_hi, h_lo, *q, q0) };
+                    let mut deeper = 0.0;
                     let room = at.dist(end);
                     if room > tol {
                         let into = at.lerp(end, (t * 0.05 / room).min(0.5));
@@ -1586,10 +1603,14 @@ fn rib_tool(
                         }
                         if solid {
                             at = into;
+                        } else if rib_step_off_the_edge() && at.dist(other) > tol {
+                            at = at.lerp(other, (t * 0.003 / at.dist(other)).min(0.5));
+                            deeper = (t * 0.01).min(0.5 * (long - short));
                         }
                     }
-                    wall.push((at, h_lo));
-                    wall.push((at, h_hi));
+                    let (d_lo, d_hi) = if h_lo < h_hi { (deeper, 0.0) } else { (0.0, deeper) };
+                    wall.push((at, h_lo + d_lo));
+                    wall.push((at, h_hi + d_hi));
                 }
             }
             wall.push((*q, h));
