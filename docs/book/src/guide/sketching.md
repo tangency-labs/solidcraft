@@ -654,6 +654,10 @@ to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default supp
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
 
+A **Line** can start and end anywhere on another line, and its end stays on that line. Where it
+meets the line at a right angle, the snap hint shows **⊥** beside the point-on-curve sign, and the
+click adds a Perpendicular constraint. A horizontal or vertical line gets that constraint instead.
+
 To trace between existing points, start **Line** and clear **Infer constraints** in the Sketch
 Palette under **Feature Options**. The endpoints still snap to the points you pick. Guides still
 show where the line will land, but the line stays free to change direction when the points move.
@@ -993,7 +997,10 @@ A feature remembers a picked profile by the curves around it, not by where it wa
 `"profiles": [{"curves": ["l1", "l2", "a1", "l3"]}]` (or `[{"curves": ["c1"]}]` for a circle)
 picks the region whose outer loop is made of exactly those curves, or the pieces of them that
 other curves cut off. It is found again on every recompute, so the feature keeps the same region
-when a parameter moves the geometry. Islands inside the region are its holes. When no region, or
+when a parameter moves the geometry. Islands inside the region are its holes. When a sketch pattern
+gets more or fewer copies, the region has the new number of them along its outline and in its holes:
+a gear picked with 10 teeth is still the gear with 13 or 3. With fewer copies the feature gives a
+warning that names the curves that are gone, because a curve you deleted looks the same. When no region, or
 more than one (both halves of a circle cut by a line), is bounded by exactly those curves, the
 feature reports an error rather than taking another region. Profiles picked by index or by point
 (`[{"point": [x, y]}]`) are stored the same way when the feature is made.

@@ -366,7 +366,7 @@ pub(super) fn eval(
             // into the result as the others' are.
             let transferred = mb.transferred || mb.component != f.component;
             let baked = transferred && doc.model_body_offset(&mb).is_some();
-            let (sewn, distance) = {
+            let (sewn, sources, distance) = {
                 let placed: Vec<Option<kernel::Body>> = idx
                     .iter()
                     .map(|&i| match st.bodies.get(i).filter(|_| baked || i != first) {
@@ -385,19 +385,22 @@ pub(super) fn eval(
                     })?;
                 let distance = kernel::stitch_distance(&refs, tol);
                 // The kernel's history is over the bodies in this order, each as it was sewn, so a
-                // face keeps the name it had on its own body (#20633).
-                let sources: Vec<Traced> = idx
-                    .iter()
-                    .zip(placed)
-                    .filter_map(|(&i, p)| {
-                        let kept = st.bodies.get(i)?.traced();
-                        Some(match p {
-                            Some(moved) => Traced::step(moved, &[&kept]),
-                            None => kept,
+                // face keeps the name it had on its own body (#20633). A Stitch saved before #40540
+                // (`Feature::geometry_face_names`, #44858) is named from geometry, as its stored
+                // names mean.
+                let sources = (!f.geometry_face_names).then(|| {
+                    idx.iter()
+                        .zip(placed)
+                        .filter_map(|(&i, p)| {
+                            let kept = st.bodies.get(i)?.traced();
+                            Some(match p {
+                                Some(moved) => Traced::step(moved, &[&kept]),
+                                None => kept,
+                            })
                         })
-                    })
-                    .collect();
-                (Traced::step(sewn, &sources.iter().collect::<Vec<_>>()), distance)
+                        .collect::<Vec<Traced>>()
+                });
+                (sewn, sources, distance)
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -426,12 +429,15 @@ pub(super) fn eval(
                 }
                 None => (mb.name, mb.feature),
             };
-            let open = sewn.body.open_edge_count()?;
+            let open = sewn.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
-                note_shared_edges(&sewn.body, distance, warning)?;
+                note_shared_edges(&sewn, distance, warning)?;
             }
-            let mut out = ModelBody::traced_new(name, sewn, creator);
+            let mut out = match sources {
+                Some(sources) => ModelBody::traced_new(name, Traced::step(sewn, &sources.iter().collect::<Vec<_>>()), creator),
+                None => ModelBody::new(name, sewn, creator),
+            };
             // Sewn closed, the result is a solid unless the Stitch keeps it a surface body.
             out.sheet = *stays_surface;
             out.component = mb.component;

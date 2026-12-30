@@ -1081,6 +1081,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    super::section_box::mode_row(app, d, host);
     split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
@@ -1402,6 +1403,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::warning("targets_hidden_joined", &note)]);
             }
             enter |= crate::dialogs_new_component::name_row(d, host);
+            follow_sketch_row(app, d, host);
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
@@ -1832,6 +1834,20 @@ fn trailing_cut_options(kind: &Kind) -> Option<usize> {
     }
 }
 
+/// Extrude's and Revolve's Follow Sketch, while the picks are profiles of one sketch (#8200).
+fn follow_sketch_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    use crate::follow_sketch as follow;
+    if !follow::offered(d) {
+        return;
+    }
+    let was = follow::on(&app.session, d);
+    let mut now = was;
+    render(host, [Field::toggle(follow::KEY, "ui.follow_sketch", &mut now).with_help(tr!("ui.follow_sketch_tip"))]);
+    if now != was {
+        follow::set(&app.session, d, now);
+    }
+}
+
 /// Keep Removed Material (#29393), offered while the operation is Cut: the cut keeps the material
 /// it removes as a new body, which the Body Name row names where the window has one.
 fn keep_removed_field(keep: &mut bool) -> Field<'_> {
@@ -1987,7 +2003,7 @@ pub(crate) fn primitive_label(key: &str) -> &str {
     match key {
         "length" => "ui.length",
         "width" => "ui.width",
-        "height" => "ui.height",
+        "height" | "coil_height" => "ui.height",
         "top_x_min" => "ui.wedge_top_x_min",
         "top_x_max" => "ui.wedge_top_x_max",
         "top_z_min" => "ui.wedge_top_z_min",
@@ -2436,6 +2452,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
             enter |= crate::dialogs_new_component::name_row(d, host);
+            follow_sketch_row(app, d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -2989,26 +3006,28 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             crate::kept_measurements::rows(app, d, host);
         }
         Kind::Section { .. } => {
-            enter |= section::rows(app, d, host);
+            let boxed = super::section_box::on(&d.kind);
+            enter |= if boxed { super::section_box::rows(app, d, host) } else { section::rows(app, d, host) };
             let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
             let mut keep = if *slice { 2 } else { usize::from(*flip) };
             let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
-            let mut fields = vec![Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP)];
-            if *slice {
+            let mut fields = Vec::new();
+            if !boxed {
+                fields.push(Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP));
+            }
+            if *slice && !boxed {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
-            fields.push(Field::section(
-                "feature_options",
-                "Options",
-                true,
-                vec![
-                    Field::toggle("hatch", "section.hatch_lines", hatch),
-                    Field::toggle("show_planes", "ui.showPlanes", &mut planes),
+            let mut options = vec![Field::toggle("hatch", "section.hatch_lines", hatch), Field::toggle("show_planes", "ui.showPlanes", &mut planes)];
+            // A box has no side to turn to the view.
+            if !boxed {
+                options.push(
                     Field::toggle("section_faces_view", "section.face_view", &mut app.preferences.section_faces_view)
                         .with_help(tr!("section.face_view_tip")),
-                ],
-            ));
+                );
+            }
+            fields.push(Field::section("feature_options", "Options", true, options));
             enter |= render(host, fields);
             (*flip, *slice) = (keep == 1, keep == 2);
             if planes {
@@ -3016,13 +3035,17 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             } else {
                 d.extra.insert("planes_hidden".into(), json!(true));
             }
-            if edit.is_some() {
+            if boxed {
+                // The box is the whole section: what is in its way is said with its sides.
+            } else if edit.is_some() {
                 render(host, [crate::tool_form::Field::hint("section_edit", tr!("section.edit_hint"))]);
             } else if *add && !app.session.section.is_empty() {
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
             saved_section_rows(app, d, host);
-            enter |= section::pivot_rows(app, d, host);
+            if super::section_box::by_plane(&d.kind) {
+                enter |= section::pivot_rows(app, d, host);
+            }
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=
@@ -3312,8 +3335,9 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
-/// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
-/// closed flat loop, the area inside and the perimeter. `picks`: what `r` measured.
+/// for three or more round items, their spacing ([`measure_spacing_rows`]); for a circle alone,
+/// its size ([`measure_circle_rows`]); for the edges of a closed flat loop, the area inside and the
+/// perimeter. `picks`: what `r` measured.
 /// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
     app: &SolveApp,
@@ -3365,6 +3389,9 @@ fn measure_rows(
         let kept = measured_item_rows(app, host, &keep, items, *dual, true);
         measure_spacing_rows(app, host, sp, *dual);
         return kept;
+    }
+    if crate::dialogs::measured_circle(r).is_some() {
+        return measure_circle_rows(app, host, &keep, r, show, *dual);
     }
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
@@ -3499,6 +3526,45 @@ fn measure_rows(
     kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
 }
 
+/// A single circle's size: the lines any item has, its diameter and radius to choose, each with the
+/// Keep button of its value. The chosen one is drawn on the circle in the view; clicked again, it is put
+/// away. `measurement.add`'s parameters for the button pressed.
+fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>, r: &Value, show: &mut Option<Shown>, dual: bool) -> Option<Value> {
+    let current = crate::dialogs::shown_circle(r, *show).map(|(which, ..)| which);
+    let choices = [("diameter", Shown::Diameter), ("radius", Shown::Radius)];
+    let (lines, of): (Vec<_>, Vec<_>) = crate::quick_measure::item_values(app, &r["items"][0], dual).into_iter().unzip();
+    let rows = lines
+        .into_iter()
+        .zip(&of)
+        .enumerate()
+        .map(|(k, (line, value))| {
+            let choice = choices.get(k);
+            solidcraft_ui_intent::form::Readout {
+                key: choice.map_or_else(|| format!("measure_item_0_{k}"), |(key, _)| (*key).to_owned()),
+                name: if k == 0 { format!("{}  {line}", tr!("measure.item", number = "1")) } else { line },
+                selected: choice.map(|(_, which)| Some(*which) == current),
+                action: value.and_then(|_| keep.action(Some(0))),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let (mut chosen, mut hovered, mut acted) = (None, None, None);
+    let lines = crate::tool_form::Accessory::Readouts {
+        namespace: "measure",
+        secondary_label: None,
+        wrapped: true,
+        rows,
+        chosen: &mut chosen,
+        hovered: &mut hovered,
+        acted: &mut acted,
+    };
+    render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
+    if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
+        *show = (current != Some(*which)).then_some(*which);
+    }
+    keep.params((*of.get(acted?)?)?, Some(0))
+}
+
 /// Follow the distance actually shown, even when the previous choice is unavailable.
 fn shown_part_offsets(r: &Value, which: Shown) -> Option<(&str, [f64; 3])> {
     let part = r.get("part_offsets")?;
@@ -3506,6 +3572,7 @@ fn shown_part_offsets(r: &Value, which: Shown) -> Option<(&str, [f64; 3])> {
         Shown::Min => "delta",
         Shown::Max => "max_delta",
         Shown::Centre => "center_delta",
+        Shown::Diameter | Shown::Radius => return None,
     };
     Some((part.get("name")?.as_str()?, vec3_of(part.get(key)?)?.into()))
 }

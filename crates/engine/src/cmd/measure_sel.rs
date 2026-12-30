@@ -22,6 +22,7 @@ use crate::{Result, Sel, Session};
 use cad_geom::round_reach::{Reach, on_arc};
 use solidcraft_kernel::PathSeg;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::curves::{EllipseClosest, EllipseTarget};
 
 /// Geometry of a picked item, as points or triangles.
@@ -453,21 +454,24 @@ fn profile(ss: &solidcraft_doc::SolvedSketch, index: usize) -> Option<Item> {
     Some(Item { geo, dir: planar, json, shape, slot, exact: None, on_mesh: OnMesh::default() })
 }
 
-/// A slot this cylindrical face is one end of, from the body's other faces.
-fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3]) -> Option<Slot> {
-    let faces = m.tri_face.iter().map(|f| *f as usize + 1).max().unwrap_or(0);
+/// A slot this cylindrical face is one end of, from the surfaces of the body's other faces and the
+/// exact edges around them. `pts` are points of the picked face.
+pub(crate) fn face_slot(b: &solidcraft_doc::ModelBody, shape: &Shape, pts: &[Vec3]) -> Option<Slot> {
+    let Shape::Round { radius, .. } = *shape else { return None };
+    let faces = b.body.face_count();
     if faces > 4000 {
         return None;
     }
-    let mut verts: Vec<Vec<Vec3>> = vec![Vec::new(); faces];
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        if let (Some(v), Some(tri)) = (verts.get_mut(*f as usize), m.tri(t)) {
-            v.extend(tri);
-        }
-    }
-    let surfaces: Vec<(solidcraft_kernel::FaceSurface, Vec<Vec3>)> =
-        verts.into_iter().enumerate().filter_map(|(i, v)| Some((face_surface_of(b, i)?, v))).collect();
-    super::measure_shape::slot_from_faces(shape, pts, &surfaces)
+    let surfaces: Vec<(usize, solidcraft_kernel::FaceSurface)> = (0..faces).filter_map(|i| Some((i, face_surface_of(b, i)?))).collect();
+    let query = std::cell::LazyCell::new(|| solidcraft_kernel::query::Query::of(&b.body));
+    // Within a thousandth of the radius, points along an arc are at most 0.09 rad apart: close enough
+    // for a whole turn to count as one.
+    let border = |face: usize| {
+        let loops = query.face_loops(face).unwrap_or_default();
+        let edges = loops.iter().filter_map(|l| if let TopoLoop::Edges(edges) = l { Some(edges) } else { None }).flatten();
+        edges.filter_map(|(edge, _)| query.edge_points(*edge as usize, radius * 1e-3)).flatten().map(|(_, p)| p).collect()
+    };
+    super::measure_shape::slot_from_faces(shape, pts, &surfaces, border)
 }
 
 /// The surface face `index` of `b` lies on.
@@ -630,7 +634,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             };
             add_round(&mut json, &shape);
             super::measure_shape::add_curved(&mut json, surface);
-            let slot = if measure && matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &m, &shape, &verts) } else { None };
+            let slot = if measure && matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &shape, &verts) } else { None };
             if let Some(sl) = &slot {
                 json["slot"] = sl.json();
             }
