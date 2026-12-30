@@ -2259,8 +2259,7 @@ fn distribute_faceuses(
         // piece lies strictly outside the inner shell's certified bounding box, the piece
         // cannot lie inside `rays.inner` and goes directly to `rays.other` without risking
         // `HitAtRayStart` on a coplanar face.
-        let mut piece = vec![fu];
-        eu::faceuse_collect_adjacent(k, brep, fu, &mut piece, None)?;
+        let piece = collect_edge_connected_faceuses(brep, fu)?;
         let brep_zone_tol = brep.tolerance();
         let samples = faceuse_containment_samples(k, brep, &piece, brep_zone_tol)?;
         let inside_bbox = samples.within_bbox(&target);
@@ -2353,7 +2352,9 @@ fn distribute_faceuses(
             // its bounding box (non-convex inner shell) can have its first sampled point
             // inside while another face lies outside; verify all interior samples.
             let mut chosen = split.move_shell(rays, state.region);
-            if chosen == rays.inner && !samples.interior.is_empty() {
+            if chosen == rays.inner
+                && (!samples.boundary.is_empty() || !samples.interior.is_empty())
+            {
                 let inner_region = split_link(brep.shell(rays.inner)?.region)?;
                 let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
                 if !samples_stay_inside_inner(
@@ -2361,7 +2362,7 @@ fn distribute_faceuses(
                     brep,
                     &mut target,
                     inner_region,
-                    &[],
+                    &samples.boundary,
                     &samples.interior,
                     ray,
                     |k, brep, target, pt, dir, tol| {
@@ -2606,13 +2607,15 @@ fn nest_shells(
                 // the point is outside it, in the other half.
                 if hit == Some(inner_region) {
                     let stays = match shell_samples {
-                        Some(ref samples) if !samples.interior.is_empty() => {
+                        Some(ref samples)
+                            if !samples.boundary.is_empty() || !samples.interior.is_empty() =>
+                        {
                             samples_stay_inside_inner(
                                 k,
                                 brep,
                                 target,
                                 inner_region,
-                                &[],
+                                &samples.boundary,
                                 &samples.interior,
                                 ray,
                                 |k, brep, target, pt, dir, tol| {
@@ -2742,6 +2745,7 @@ fn faceuse_containment_samples(
     for (face, fu) in face_fus {
         k.check_cancelled(OP)?;
         let edgeuses = eu::faceuse_edgeuses(brep, fu, false, None)?;
+        let mut got_interior = false;
         for &edgeuse in &edgeuses {
             let Some(edge) = brep.edgeuse(edgeuse)?.edge else {
                 continue;
@@ -2757,8 +2761,24 @@ fn faceuse_containment_samples(
                 step_dist,
                 &StepOffOptions::default(),
             ))? {
-                interior.push((stepped.point, brep_zone_tol.max(edge_tol)));
-                break;
+                // Only keep a step-off sample that lies strictly inside the face's trim: on a
+                // strip narrower than 20 * edge_tol, the binormal step can overshoot the trim.
+                if native(crate::query::api_queries::face_classify_uv(
+                    k, brep, face, stepped.uv,
+                ))? == Some(crate::intersect::point_class::PointClassType::Face)
+                {
+                    interior.push((stepped.point, brep_zone_tol.max(edge_tol)));
+                    got_interior = true;
+                    break;
+                }
+            }
+        }
+        if !got_interior {
+            if let Some(pt) = native(crate::query::api_queries::face_internal_point(
+                k, brep, face,
+            ))? {
+                let tol = brep_zone_tol.max(brep.face(face)?.tolerance);
+                interior.push((pt, tol));
             }
         }
         // Whole sphere or torus: a single loop whose edges are only seams or poles leaves the
@@ -2807,9 +2827,40 @@ fn faceuse_containment_samples(
     Ok(ContainmentSamples { boundary, interior })
 }
 
+/// Collects `start` and all face uses reachable from it across non-lamina radial partners in
+/// visit order using a visited set (avoiding `faceuse_collect_adjacent`'s quadratic `Vec::contains`).
+fn collect_edge_connected_faceuses(brep: &Brep, start: FaceuseId) -> Result<Vec<FaceuseId>> {
+    let mut faceuses = vec![start];
+    let mut seen = BTreeSet::from([start]);
+    let mut stack = vec![start];
+    while let Some(top) = stack.pop() {
+        for edgeuse in eu::faceuse_edgeuses(brep, top, false, None)? {
+            let Some(edge) = eu::edge(brep, edgeuse)? else {
+                continue;
+            };
+            if eu::edge_is_lamina(brep, edge)? {
+                continue;
+            }
+            let Some(rad) = eu::radial(brep, edgeuse)? else {
+                continue;
+            };
+            let Some(fu_rad) = eu::faceuse(brep, rad)? else {
+                continue;
+            };
+            if seen.insert(fu_rad) {
+                stack.push(fu_rad);
+                faceuses.push(fu_rad);
+            }
+        }
+    }
+    Ok(faceuses)
+}
+
 /// Whether `boundary` and `interior` points all remain within `target` (`inner_region`): any
-/// point strictly outside `target`'s certified bounding box or definitively classified outside
-/// `inner_region` by a nesting ray refutes containment.
+/// point strictly outside `target`'s certified bounding box or classified outside `inner_region`
+/// by a nesting ray refutes containment. Boundary points lying on `target` (`HitAtRayStart`) are
+/// allowed; interior points must classify inside `inner_region` along `ray` or a fallback tilted
+/// ray.
 #[allow(clippy::too_many_arguments)]
 fn samples_stay_inside_inner(
     k: &mut Kernel,
@@ -2833,12 +2884,31 @@ fn samples_stay_inside_inner(
             return Ok(false);
         }
     }
-    for &(pt, tol) in interior {
+    let alt_raw = Vec3::new(0.23, 0.71, 0.67);
+    let alt_ray = alt_raw.unitize().unwrap_or(alt_raw);
+    for &(pt, tol) in boundary {
         k.check_cancelled(OP)?;
         match fire(k, brep, target, pt, ray, tol) {
             Ok(region) if region != Some(inner_region) => return Ok(false),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // A vertex or edge midpoint on a touching boundary hits at t = 0; only a definitive
+            // outside classification refutes containment on boundary samples.
             Ok(_) | Err(_) => {}
+        }
+    }
+    for &(pt, tol) in interior {
+        k.check_cancelled(OP)?;
+        let decided = match fire(k, brep, target, pt, ray, tol) {
+            Ok(region) => Some(region),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => match fire(k, brep, target, pt, alt_ray, tol) {
+                Ok(region) => Some(region),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            },
+        };
+        if decided != Some(Some(inner_region)) {
+            return Ok(false);
         }
     }
     Ok(true)
