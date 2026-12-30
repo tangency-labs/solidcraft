@@ -3872,7 +3872,7 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize], alone: &BTreeMap<usize, Bod
             pieces.push(kept_piece(r, &part.iter().map(|f| (*f, false)).collect::<Vec<_>>())?);
         }
         if pieces.len() > 1 {
-            joined.push(whole_seams(crate::surfaces::sewn_split(pieces)?.0, faces, &split_before, on_tolerance(body, body))?);
+            joined.push(whole_seams(crate::surfaces::sewn_split(pieces, &[], 0.0)?.0, faces, &split_before, on_tolerance(body, body))?);
         } else {
             joined.extend(pieces);
         }
