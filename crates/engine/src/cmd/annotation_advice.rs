@@ -1,6 +1,5 @@
-//! What a design's tolerances say twice or for nothing (#36558): two frames of which one decides, a
-//! dimension with a tolerance of its own where a position already holds the place, and a datum no frame
-//! names. `annotation.check` and `drawing.check` list it as `advisories`, apart from their findings:
+//! What a design's tolerances say twice or for nothing (#36558): two frames of which one decides, and
+//! a datum no frame names. `annotation.check` and `drawing.check` list it as `advisories`, apart from their findings:
 //! nothing here is wrong, no standard refuses it, and a person may well mean it.
 //!
 //! Each is told by the exact face or edge and never by a number: a rule is silent where the model
@@ -9,11 +8,11 @@
 use std::collections::BTreeMap;
 
 use solidcraft_doc::annotations::FlatnessFilter;
-use solidcraft_doc::drawing::dimension::{ReferencePart, ReferenceShape, Status};
+use solidcraft_doc::drawing::dimension::{ReferenceShape, Status};
 use solidcraft_geom::gdt::{Characteristic, DatumReference, Zone, ZoneShape};
 
 use super::annotation::{plane_now, reference_status, standard_of};
-use super::annotation_rules::{Datum, Element, Shape, datums_of, element, ends_of, named};
+use super::annotation_rules::{Element, Shape, element};
 use crate::Session;
 use crate::schema::annotation::{AdvisoryKind, AdvisoryResult, CheckedRecord};
 
@@ -28,8 +27,6 @@ pub(super) struct Requirement<'a> {
     pub references: &'a [DatumReference],
     pub filters: &'a [FlatnessFilter],
     pub on: Element,
-    /// The datum features it names.
-    pub datums: Vec<Datum>,
     /// Its id and its text, for a message.
     pub name: String,
 }
@@ -95,50 +92,18 @@ pub(super) fn repeated(frames: &[Requirement]) -> BTreeMap<u64, String> {
     frames.iter().enumerate().filter_map(|(at, frame)| Some((frame.frame, why(frame, decides(at, frame)?)))).collect()
 }
 
-/// What one end of a distance is measured to.
-#[derive(Debug, Default)]
-pub(super) struct DimensionEnd {
-    /// The wall or round edge it is the centre of.
-    pub centre: Option<ReferencePart>,
-    /// The flat faces there that are square to the distance.
-    pub faces: Vec<ReferencePart>,
-}
-
-/// Why a distance between `ends` needs no tolerance of its own: one of `frames` holds the hole or boss at
-/// one end in position from the datum at the other.
-pub(super) fn located(frames: &[Requirement], ends: &[DimensionEnd; 2]) -> Option<String> {
-    let [a, b] = ends;
-    let datum_at = |frame: &Requirement, centre: &DimensionEnd, from: &DimensionEnd| {
-        let of_frame = centre.centre.as_ref().is_some_and(|part| frame.on.parts() == std::slice::from_ref(part));
-        let at = |datum: &&Datum| match datum.element.parts() {
-            [part] => from.centre.as_ref() == Some(part) || from.faces.contains(part),
-            _ => false,
-        };
-        frame.datums.iter().find(at).filter(|_| of_frame).map(|datum| datum.letters.clone())
-    };
-    frames.iter().filter(|frame| frame.characteristic == Characteristic::Position).find_map(|frame| {
-        let letters = datum_at(frame, a, b).or_else(|| datum_at(frame, b, a))?;
-        Some(format!(
-            "{} already says how far this centre may lie from its exact place, measured from datum {letters}: a tolerance on the distance says it a second time",
-            frame.name
-        ))
-    })
-}
-
 /// What the annotations of `component` (none: of each) say twice or for nothing, in plane order, and on
-/// each plane its dimensions, its datum features, then its frames.
+/// each plane its datum features, then its frames.
 pub(super) fn of_model(s: &Session, component: Option<u64>) -> Vec<AdvisoryResult> {
     let annotations = &s.doc.annotations;
     let planes = || annotations.planes.iter().filter(|p| component.is_none_or(|c| c == p.component));
     // Each component's frames, on whichever of its planes they are.
     let mut frames: BTreeMap<u64, Vec<Requirement>> = BTreeMap::new();
-    let mut known = BTreeMap::new();
     for plane in planes().filter(|p| !p.frames.is_empty()) {
         if s.doc.annotation_plane_status(&s.model, plane) != Status::Ok {
             continue;
         }
         let (now, standard) = (plane_now(s, plane), standard_of(s, plane.component));
-        let known = known.entry(plane.component).or_insert_with(|| datums_of(s, plane.component));
         for frame in &plane.frames {
             let Ok(text) = frame.frame(standard).text() else { continue };
             if reference_status(s, plane, || &now, &frame.controls) != Status::Ok {
@@ -152,7 +117,6 @@ pub(super) fn of_model(s: &Session, component: Option<u64>) -> Vec<AdvisoryResul
                 references: &frame.datums,
                 filters: &frame.filters,
                 on: element(s, plane, &now, &frame.controls),
-                datums: named(known, frame.datums.iter().map(|d| d.identifier.as_str())),
                 name: format!("frame {} ({text})", frame.id),
             });
         }
@@ -164,16 +128,6 @@ pub(super) fn of_model(s: &Session, component: Option<u64>) -> Vec<AdvisoryResul
             let object = CheckedRecord { kind: record.into(), id };
             out.push(AdvisoryResult { kind, object, plane: plane.id, component: plane.component, why, fix: fix.into() });
         };
-        let toleranced = || plane.sketch.constraints.iter().filter(|c| c.tolerance.is_some());
-        if let Some(frames) = frames.get(&plane.component).filter(|_| toleranced().next().is_some()) {
-            let now = plane_now(s, plane);
-            for dimension in toleranced() {
-                if let Some(why) = ends_of(s, plane, &now, &dimension.id).and_then(|ends| located(frames, &ends)) {
-                    let fix = "make it exact with sketch.dimension_tolerance {sketch: the plane, dimension, tolerance: null, role: exact}, or delete the position with annotation.frame.delete";
-                    add(AdvisoryKind::TolerancedLocation, "dimension", dimension.id.clone().into(), why, fix);
-                }
-            }
-        }
         for datum in plane.datums.iter().filter(|d| annotations.frames_naming(plane.component, &d.letters).is_empty()) {
             let why = format!("no frame of component {} names datum {}", plane.component, datum.letters);
             let fix = "name it in a frame with annotation.frame.edit {frame, set: {datums}}, or delete it with annotation.datum.delete";

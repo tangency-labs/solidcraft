@@ -27,7 +27,6 @@ use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, Link, LinkKind, LinkSource, Sketch};
 
 use super::annotation::{PlaneNow, plane_now};
-use super::annotation_advice::DimensionEnd;
 use super::annotation_check::{not_a_size, other_component};
 use crate::Session;
 use crate::schema::annotation::{CheckKind, ModelChoiceResult, ShapeWord};
@@ -211,7 +210,7 @@ impl Element {
     }
 
     /// The faces or edges of the model it is on; none where it isn't told.
-    pub(super) fn parts(&self) -> &[ReferencePart] {
+    fn parts(&self) -> &[ReferencePart] {
         match &self.place {
             Some(Place::Model(part)) => std::slice::from_ref(part),
             Some(Place::Dimension { measured, .. }) => measured,
@@ -573,7 +572,8 @@ fn faces_apart(s: &Session, (along, ends): (Vec3, [(End<'_>, Vec<usize>); 2]), a
     let state = s.model.state();
     let [one, other] = ends.map(|(end, faces)| {
         let [index] = *faces.as_slice() else { return None };
-        let part = face_part(s, &end, index)?;
+        let face = s.doc.face_reference(&s.model, &EdgePick::Index { body: end.body.to_owned(), index }, link_path(end.link)).ok()?;
+        let (part, _) = s.doc.reference_shape(&s.model, Reference::Face(&face))?;
         let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_inverse(&end.own)?, end.at);
         Some((part, at, on_body_tolerance(state.body(end.body)?.body.size())))
     });
@@ -582,48 +582,6 @@ fn faces_apart(s: &Session, (along, ends): (Vec3, [(End<'_>, Vec<usize>); 2]), a
     faces.sort_unstable();
     let found = distance_along(from.into(), along.into(), to.into()).abs();
     ((found - apart).abs() <= reach.max(other_reach)).then_some(faces)
-}
-
-/// Face `index` of the body `end` is on, on the placement its link reads.
-fn face_part(s: &Session, end: &End<'_>, index: usize) -> Option<ReferencePart> {
-    let face = s.doc.face_reference(&s.model, &EdgePick::Index { body: end.body.to_owned(), index }, link_path(end.link)).ok()?;
-    s.doc.reference_shape(&s.model, Reference::Face(&face)).map(|(part, _)| part)
-}
-
-/// What the two ends of the distance `constraint` of `plane` are measured to on the model: the centre of
-/// a wall or a round edge, else the flat faces there that are square to it. `None` for another
-/// dimension, and where neither end is a centre.
-pub(super) fn ends_of(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<[DimensionEnd; 2]> {
-    if now.is_lost(constraint) {
-        return None;
-    }
-    let sketch = &now.sketch;
-    let kind = &sketch.constraints.iter().find(|c| c.id == constraint)?.kind;
-    let taken = taken(sketch, kind)?;
-    let centres = taken.map(|taken| match taken {
-        Taken::Point(p) => {
-            let about_p = |curve: &CurveKind| matches!(curve, CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } if *c == p);
-            let round = |at: usize| s.doc.round_part_of(&s.model, round_curve(s, sketch, at)?.reference());
-            sketch.curves.iter().enumerate().filter(|(_, curve)| about_p(&curve.kind)).find_map(|(at, _)| round(at))
-        }
-        Taken::Line(_) => None,
-    });
-    if centres.iter().all(Option::is_none) {
-        return None;
-    }
-    let (shown, frame) = shown_on(s, plane)?;
-    let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
-    let faces = |taken: Taken| {
-        let end = end(s, &shown, plane, sketch, &frame, dir, taken)?;
-        Some(flat_faces_at(s, &end, frame.dir_to_world(dir)).into_iter().filter_map(|index| face_part(s, &end, index)).collect())
-    };
-    let [a, b] = centres;
-    let [first, second] = taken;
-    let of = |centre: Option<ReferencePart>, taken: Taken| {
-        let faces = if centre.is_none() { faces(taken).unwrap_or_default() } else { Vec::new() };
-        DimensionEnd { centre, faces }
-    };
-    Some([of(a, first), of(b, second)])
 }
 
 /// The design with each part where it is shown, also after a move that isn't captured yet, and
@@ -759,21 +717,6 @@ enum Taken {
     Line(usize),
 }
 
-/// What the two ends of the distance `kind` are measured to; `None` for another dimension.
-fn taken(sketch: &Sketch, kind: &ConstraintKind) -> Option<[Taken; 2]> {
-    Some(match *kind {
-        ConstraintKind::Distance { p, q, .. } | ConstraintKind::DistanceX { p, q, .. } | ConstraintKind::DistanceY { p, q, .. } => {
-            [Taken::Point(p), Taken::Point(q)]
-        }
-        ConstraintKind::PointLineDistance { p, l, .. } => [Taken::Point(p), Taken::Line(l)],
-        ConstraintKind::Length { l, .. } => {
-            let (a, b) = sketch.curves.get(l)?.kind.ends()?;
-            [Taken::Point(a), Taken::Point(b)]
-        }
-        _ => return None,
-    })
-}
-
 /// The way the distance `kind` runs, in the frame [`Span`] gives it in, and each of its two ends with
 /// the flat faces square to that way there. `None` when an end is on no such face.
 fn width<'a>(
@@ -836,7 +779,17 @@ pub(super) fn span<'a>(
     kind: &ConstraintKind,
     frame: &Plane,
 ) -> Option<Span<'a>> {
-    let taken = taken(sketch, kind)?;
+    let taken = match *kind {
+        ConstraintKind::Distance { p, q, .. } | ConstraintKind::DistanceX { p, q, .. } | ConstraintKind::DistanceY { p, q, .. } => {
+            [Taken::Point(p), Taken::Point(q)]
+        }
+        ConstraintKind::PointLineDistance { p, l, .. } => [Taken::Point(p), Taken::Line(l)],
+        ConstraintKind::Length { l, .. } => {
+            let (a, b) = sketch.curves.get(l)?.kind.ends()?;
+            [Taken::Point(a), Taken::Point(b)]
+        }
+        _ => return None,
+    };
     let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
     // A line drawn between two corners, a section or another sketch's curve is no edge of the model.
     let projected = |link: &str| {

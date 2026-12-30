@@ -110,14 +110,13 @@ dimension are told apart by what was picked, so `self_datum` doesn't list that p
 
 ### Said twice or for nothing
 
-`annotation.check` and `drawing.check` list three more things under `advisories`, apart
+`annotation.check` and `drawing.check` list two more things under `advisories`, apart
 from `findings`: nothing in them is wrong, and a script that stops at a finding doesn't
 stop at one of these. Each has its `kind` and `why`, on the model a `fix` too. The check
 changes nothing.
 
 | Kind | What is listed |
 |---|---|
-| `toleranced_location` | a distance with a tolerance of its own, from a datum to the centre of a hole or boss that a position frame holds from that datum. The position says how far the centre may be off, so the distance is meant to be exact. A distance from anything the frame doesn't name keeps its tolerance unlisted |
 | `unused_datum` | a datum feature no frame names: on the model none of its component, on a drawing none of the drawing |
 | `repeated_control` | a frame that has no effect, as another one asks the same of its feature with a smaller zone, or the same twice. The two have the same type, datums in the same order, modifiers and filters |
 

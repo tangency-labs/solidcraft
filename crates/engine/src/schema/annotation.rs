@@ -628,9 +628,6 @@ pub struct CheckResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AdvisoryKind {
-    /// A distance with a tolerance of its own, from a datum to the centre of a hole or boss that a
-    /// position holds from that datum.
-    TolerancedLocation,
     /// A datum feature whose letters no frame names.
     UnusedDatum,
     /// A frame that has no effect: another one asks the same of its feature, as tightly or tighter.

@@ -1176,75 +1176,6 @@ fn advised(reply: &Value) -> Vec<(String, Value)> {
     all.iter().map(|a| (a["kind"].as_str().unwrap().to_owned(), a["object"]["id"].clone())).collect()
 }
 
-/// `annotation.check` advises of a tolerance on a distance that a position holds already (#36558): from the
-/// datum it names to the hole's centre, and of no other distance. It is no finding, and nothing changes.
-#[test]
-fn a_tolerance_on_a_distance_that_a_position_holds_is_advised() {
-    let mut s = model_fixture();
-    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
-    // A is the bottom, B the left side, C the back.
-    let datums: Vec<Value> = [[40, 20, 0], [0, 20, 15], [40, 40, 25]]
-        .iter()
-        .map(|at| run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}))["id"].clone())
-        .collect();
-    let size = json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30]});
-    run(&mut s, "sketch.dimension", size);
-    let last = |s: &Session| s.doc.annotations.planes[0].sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id.clone();
-    let diameter = last(&s);
-    let sketch = &s.doc.annotations.planes[0].sketch;
-    let centre = sketch.curves.iter().find_map(|c| match c.kind {
-        solidcraft_sketch::CurveKind::Circle { c, .. } => sketch.points.get(c).map(|p| p.id.clone()),
-        _ => None,
-    });
-    let centre = centre.unwrap();
-    let mut from = |entities: Value, kind: &str| {
-        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": [-20, 15]}));
-        last(&s)
-    };
-    let corner = |z: i32| json!({"vertex": [0, 0, z], "body": "Box"});
-    let up = from(json!([centre, corner(0)]), "vertical");
-    let across = from(json!([corner(0), centre]), "horizontal");
-    // From the top, which is no datum, and the box's own height.
-    let down = from(json!([centre, corner(30)]), "vertical");
-    let height = from(json!([corner(0), corner(30)]), "vertical");
-    let tolerance = |s: &mut Session, dimension: &str, tolerance: Value, role: &str| {
-        run(s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": dimension, "tolerance": tolerance, "role": role}));
-    };
-    for dimension in [&up, &across, &down, &height, &diameter] {
-        tolerance(&mut s, dimension, json!({"plus": 0.1, "minus": 0.1}), "normal");
-    }
-    let unused = |at: &[usize]| at.iter().map(|at| ("unused_datum".to_owned(), datums[*at].clone())).collect::<Vec<_>>();
-    let located = |dimensions: &[&String]| dimensions.iter().map(|d| ("toleranced_location".to_owned(), json!(d))).collect::<Vec<_>>();
-    // No position, and none of the datums named: the tolerances hold the hole.
-    assert_eq!(advised(&run(&mut s, "annotation.check", json!({}))), unused(&[0, 1, 2]));
-
-    let zone = json!({"plane": plane, "controls": {"dimension": diameter}, "at": [90, 10], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true});
-    let frame = run(&mut s, "annotation.frame.add", zone)["id"].clone();
-    let rows: [(&[&str], Vec<(String, Value)>); 4] = [
-        (&[], unused(&[0, 1, 2])),
-        (&["C", "A"], [located(&[&up]), unused(&[1])].concat()),
-        (&["C", "B"], [located(&[&across]), unused(&[0])].concat()),
-        (&["C", "A", "B"], located(&[&up, &across])),
-    ];
-    for (letters, wanted) in rows {
-        let named: Vec<Value> = letters.iter().map(|letters| json!({"letters": letters})).collect();
-        run(&mut s, "annotation.frame.edit", json!({"frame": frame, "set": {"datums": named}}));
-        let before = (s.doc.annotations.clone(), s.undo.len(), s.revision);
-        let checked = run(&mut s, "annotation.check", json!({}));
-        assert_eq!(advised(&checked), wanted, "{letters:?}: {checked}");
-        assert_eq!((&checked["findings"], &checked["counts"]), (&json!([]), &json!([])), "{letters:?}: advice is no finding");
-        assert!((s.doc.annotations.clone(), s.undo.len(), s.revision) == before, "{letters:?}: the check changes nothing");
-    }
-    let checked = run(&mut s, "annotation.check", json!({}));
-    let of = |at: usize, key: &str| checked["advisories"][at][key].as_str().unwrap().to_owned();
-    assert!(of(0, "why").contains(&format!("frame {frame} (⌖ | ⌀0.1 | C | A | B)")) && of(0, "why").contains("datum A"), "{checked}");
-    assert!(of(1, "why").contains("datum B") && of(1, "fix").contains("sketch.dimension_tolerance"), "{checked}");
-    // What the fix names clears it, and so does a distance with no tolerance.
-    tolerance(&mut s, &up, Value::Null, "exact");
-    tolerance(&mut s, &across, Value::Null, "normal");
-    assert_eq!(advised(&run(&mut s, "annotation.check", json!({}))), vec![]);
-}
-
 /// A frame that another one leaves nothing to say is advised of (#36558): of two that ask the same the wider
 /// one, of two alike the later. Two with other datums, additions or features, or whose zones may lie
 /// another way, are two requirements.
@@ -1312,60 +1243,53 @@ fn a_frame_that_another_one_makes_useless_is_advised() {
     }
 }
 
-/// `drawing.check` advises of the same three on a drawing (#36558), by what each is on in its own view: a
-/// distance from a corner, from an edge's line or from a centre mark is one from the datum's face.
-#[test]
-fn drawing_check_advises_of_what_the_tolerances_say_twice_or_for_nothing() {
+/// What `drawing.check` advises of, by kind and id, when nothing is wrong with the drawing's dimensions,
+/// frames and datum features, and the check changes nothing.
+fn drawing_advised(s: &mut Session) -> Vec<(String, Value)> {
+    let before = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
+    let checked = run(s, "drawing.check", json!({}));
+    assert!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()) == before, "the check changes nothing");
+    let of_tolerances = |f: &Value| ["dimension", "feature_frame", "datum_feature"].iter().any(|kind| f["object"]["kind"] == *kind);
+    assert!(!checked["findings"].as_array().unwrap().iter().any(of_tolerances), "advice is no finding: {checked}");
+    let mut found = advised(&checked);
+    found.sort_by_key(|(kind, id)| (kind.clone(), id.to_string()));
+    found
+}
+
+/// `ids` as [`drawing_advised`] gives them for `kind`.
+fn advice_of(kind: &str, ids: &[&Value]) -> Vec<(String, Value)> {
+    let mut all: Vec<(String, Value)> = ids.iter().map(|id| (kind.to_owned(), (*id).clone())).collect();
+    all.sort_by_key(|(_, id)| id.to_string());
+    all
+}
+
+/// [`model_and_views`]' drawing in ISO with datum B, the box's left side, beside A, its bottom: the
+/// session, the front and the top view, and the two datums.
+fn views_with_two_datums() -> (Session, [Value; 2], [Value; 2]) {
     let (mut s, _, front, top) = model_and_views();
     run(&mut s, STANDARD, json!({"standard": "iso"}));
     let b = run(&mut s, DATUM_ADD, json!({"view": front, "controls": {"edge": [0, 0, 20]}, "at": [-20, 0]}))["datum"].clone();
-    let advice = |s: &mut Session| {
-        let before = (s.drawing("test").unwrap().to_json().unwrap(), s.undo.len());
-        let checked = run(s, "drawing.check", json!({}));
-        assert!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()) == before, "the check changes nothing");
-        assert!(!checked["findings"].as_array().unwrap().iter().any(|f| f["kind"] != "out_of_date" && f["object"]["kind"] != "view"), "{checked}");
-        let mut found = advised(&checked);
-        found.sort_by_key(|(kind, id)| (kind.clone(), id.to_string()));
-        found
-    };
-    let sorted = |kind: &str, ids: &[&Value]| {
-        let mut all: Vec<(String, Value)> = ids.iter().map(|id| (kind.to_owned(), (*id).clone())).collect();
-        all.sort_by_key(|(_, id)| id.to_string());
-        all
-    };
-    let mark = run(&mut s, "drawing.center_mark.add", json!({"view": front, "edge": [46, 0, 15], "overshoot_mm": 2}));
-    let mark = mark["mark"].clone();
-    let rim = json!({"centre": [46, 0, 15]});
-    let mut dimension = |kind: Value, tolerance: Option<Value>| {
-        let mut params = json!({"view": front, "kind": kind, "offset_mm": 20});
-        if let Some(tolerance) = tolerance {
-            params["tolerance"] = tolerance;
-        }
-        run(&mut s, "drawing.dimension.add", params)["dimension"].clone()
-    };
-    let wide = Some(json!({"plus": 0.1, "minus": 0.1}));
-    let linear = |to: Value, direction: &str| json!({"linear": {"a": rim, "b": to, "direction": direction}});
-    let corner = json!({"point": [0, 0, 0]});
-    let up = dimension(linear(corner.clone(), "vertical"), wide.clone());
-    let across = dimension(linear(corner.clone(), "horizontal"), wide.clone());
-    let to_line = dimension(json!({"centres": {"a": {"mark": mark}, "b": {"edge": [20, 0, 0]}}}), wide.clone());
-    // From the top, which is no datum; at a slant to both datums; and with no tolerance.
-    dimension(linear(json!({"point": [0, 0, 30]}), "vertical"), wide.clone());
-    dimension(linear(corner.clone(), "aligned"), wide);
-    dimension(linear(corner, "vertical"), None);
     let a = s.drawing("test").unwrap().datum_features.iter().find(|datum| datum.letters == "A").map(|datum| json!(ids::encode(datum.id))).unwrap();
-    assert_eq!(advice(&mut s), sorted("unused_datum", &[&a, &b]), "no position holds the hole");
+    (s, [front, top], [a, b])
+}
 
-    let position = json!({"view": front, "controls": {"edge": [46, 0, 15]}, "at": [60, 40], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "A"}, {"letters": "B"}]});
-    let position = run(&mut s, FRAME_ADD, position)["frame"].clone();
-    assert_eq!(advice(&mut s), sorted("toleranced_location", &[&up, &across, &to_line]));
-    run(&mut s, FRAME_EDIT, json!({"frame": position, "set": {"datums": [{"letters": "A"}]}}));
-    assert_eq!(advice(&mut s), [sorted("toleranced_location", &[&up, &to_line]), sorted("unused_datum", &[&b])].concat());
+/// `drawing.check` advises of a datum no frame names and of a frame another one makes useless (#36558), by
+/// what each is on in its own view: the box's top is a line on the front and a face on the plan.
+#[test]
+fn drawing_check_advises_of_an_unused_datum_and_a_useless_frame() {
+    let (mut s, [front, top], [a, b]) = views_with_two_datums();
+    assert_eq!(drawing_advised(&mut s), advice_of("unused_datum", &[&a, &b]));
+    let line = json!({"edge": [20, 0, 30]});
+    let parallel =
+        json!({"view": front, "controls": line, "at": [20, 60], "characteristic": "parallelism", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    run(&mut s, FRAME_ADD, parallel);
+    assert_eq!(drawing_advised(&mut s), advice_of("unused_datum", &[&b]));
 
-    // The box's top as the line it is seen as on the front, and as the face it is on the plan.
     let flat = |view: &Value, controls: Value, mm: f64| json!({"view": view, "controls": controls, "at": [20, 45], "characteristic": "flatness", "tolerance_mm": mm});
-    let wider = run(&mut s, FRAME_ADD, flat(&front, json!({"edge": [20, 0, 30]}), 0.1))["frame"].clone();
+    let wider = run(&mut s, FRAME_ADD, flat(&front, line, 0.1))["frame"].clone();
+    assert_eq!(drawing_advised(&mut s), advice_of("unused_datum", &[&b]), "one frame alone says it once");
     let decides = run(&mut s, FRAME_ADD, flat(&top, json!({"face": {"face": [60, 20, 30], "end": [6, 0]}}), 0.02))["frame"].clone();
+    assert_eq!(drawing_advised(&mut s), [advice_of("repeated_control", &[&wider]), advice_of("unused_datum", &[&b])].concat());
     let checked = run(&mut s, "drawing.check", json!({}));
     let repeated = checked["advisories"].as_array().unwrap().iter().find(|a| a["kind"] == "repeated_control").unwrap();
     assert_eq!(
