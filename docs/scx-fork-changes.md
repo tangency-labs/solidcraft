@@ -470,4 +470,5 @@ The groups are those of section 1. The figures above don't count these rows.
 | Fillet | A round at a wall's foot that a hole in the wall's top round reaches is built, with the hole open (scx 0.5.0). | C | 266 |
 | Fillet | Both edges of a low step in one fillet: the foot's round keeps its place on a floor narrower than the round, and it is said (scx 0.5.0). | C | 267 |
 | Design files | Shapes a newer version saved in a form this one can't read are said once and stay in the file until the design's steps are changed. | C | 268 |
+| Forms | A Form Surface says how near its rim it is known to be, and is refused where that is really looser than the tolerance asked. | C | 269 |
 | Forms | Pull moves Form points onto a body on scx: where they land, the proof that the Form keeps its offset and the raises are scx's (`scx-forms`, `scx-forms-clearance`). Main's command and its answers are unchanged. By bherbruck. | B | – |
