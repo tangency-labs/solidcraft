@@ -402,6 +402,22 @@ impl Body {
         })
     }
 
+    /// [`Body::crosses_between`] over the whole body, also before the first of `planes` and past
+    /// the last, at a bounded number of planes
+    /// ([`solidcore::topology::brep::validation::slices::crosses_anywhere`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::crosses_between`]; a body whose extent is not told.
+    pub fn crosses_anywhere(&self, planes: &[([f64; 3], [f64; 3])], count: u32) -> Result<bool> {
+        let planes: Vec<_> = planes
+            .iter()
+            .map(|(p, n)| ((*p).into(), (*n).into()))
+            .collect();
+        read_body("crossing slices", self, |k, b| {
+            solidcore::topology::brep::validation::slices::crosses_anywhere(k, b, &planes, count)
+        })
+    }
+
     /// The faces that the record faces `faces` (`order`, the [`Order`] of this body's record) run
     /// into, faces sharing no edge with them that they cross or lie on
     /// ([`solidcore::topology::brep::validation::crossing::faces_run_into`]): for an edit that

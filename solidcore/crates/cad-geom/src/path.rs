@@ -914,6 +914,37 @@ impl PathSpan {
         }
     }
 
+    /// As [`PathSpan::points_after_start`], for a `tol` finer than its most points keep: it gives an
+    /// arc or a Bézier span 512, whose chords lie 0.0019 off a whole circle of radius 100. Here they
+    /// are doubled until each chord's middle is within `tol` of the curve, or they are 16384.
+    ///
+    /// The second value is the farthest a chord's middle is off the curve: more than `tol` where even
+    /// that many points are too few (0.0046 for a half circle of radius 1e6).
+    #[must_use]
+    pub fn points_within(&self, tol: f64) -> (Vec<Vec3>, f64) {
+        /// From how many points on they are not doubled.
+        const MOST: usize = 1 << 14;
+        let mut points = self.points_after_start(tol);
+        let mut steps = points.len();
+        loop {
+            let mut from = self.start();
+            let mut off = 0.0_f64;
+            for (i, to) in points.iter().enumerate() {
+                let middle = (from + *to) * 0.5;
+                from = *to;
+                if let Some(p) = self.point_on((i as f64 + 0.5) / steps as f64) {
+                    off = off.max(len3(p - middle));
+                }
+            }
+            // (the chords of an arc given as few points as `tol` allows are `tol` off it)
+            if off <= tol * (1.0 + 1e-6) || steps >= MOST {
+                return (points, off);
+            }
+            steps *= 2;
+            points = self.points_after_start_with_steps_at_planes(steps, tol, &[]);
+        }
+    }
+
     /// As [`PathSpan::points_after_start`], also including exact interior crossing points with
     /// each plane `(origin, normal)` in `planes` in parameter order.
     ///
@@ -1361,6 +1392,84 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// Points a quarter of 0.001 off a half circle of radius 10 are as many as an arc is given; a
+    /// whole circle of radius 100 is given 512, 100(1 − cos(π/512)) = 0.0019 off, and here enough;
+    /// so is the same circle as an arc of a sketch, and a Bézier span 400 long that turns back. A
+    /// line keeps its one point.
+    #[test]
+    fn points_within_a_fine_tolerance_are_as_close_as_asked() {
+        let tol = 0.25e-3;
+        let arc = |r: f64, angle: f64| PathSpan::Arc {
+            a: Vec3::new(r, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle,
+        };
+        let off = |span: &PathSpan, points: &[Vec3]| {
+            let n = points.len() as f64;
+            let from = std::iter::once(span.start()).chain(points.iter().copied());
+            from.zip(points)
+                .enumerate()
+                .map(|(i, (a, b))| {
+                    let on = span.point_on((i as f64 + 0.5) / n).unwrap();
+                    len3(on - (a + *b) * 0.5)
+                })
+                .fold(0.0, f64::max)
+        };
+        let half = arc(10.0, std::f64::consts::PI);
+        assert_eq!(half.points_within(tol).0, half.points_after_start(tol));
+        let whole = arc(100.0, std::f64::consts::TAU);
+        let few = whole.points_after_start(tol);
+        assert_eq!(few.len(), 512);
+        assert!(off(&whole, &few) > 1.8e-3);
+        let turning = SpaceBezier::cubic([
+            Vec3::ZERO,
+            Vec3::new(400.0, 0.0, 0.0),
+            Vec3::new(-200.0, 300.0, 50.0),
+            Vec3::new(200.0, 300.0, 0.0),
+        ]);
+        let sketched = PathSpan::Curve {
+            plane: plane_new(
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap(),
+            seg: Seg2::Arc {
+                center: Vec2::new(0.0, 0.0),
+                radius: 1000.0,
+                start: 0.0,
+                sweep: std::f64::consts::TAU,
+            },
+        };
+        for span in [half, whole, PathSpan::Bezier(turning.unwrap()), sketched] {
+            let (points, most) = span.points_within(tol);
+            assert!(most <= tol * (1.0 + 1e-6), "{span:?}");
+            assert_eq!(off(&span, &points), most, "{span:?}");
+            assert!(len3(points.last().copied().unwrap() - span.end()) < 1e-9);
+        }
+        let line = PathSpan::Line {
+            a: Vec3::ZERO,
+            b: Vec3::new(1e3, 0.0, 0.0),
+        };
+        assert_eq!(line.points_within(tol), (vec![line.end()], 0.0));
+    }
+
+    /// 16384 points, the most there are, leave the chords of a half circle of radius 1e6
+    /// 1e6 (1 − cos(π / 32768)) = 0.004596 off it: that is said, not passed off as the 0.00025 asked for.
+    #[test]
+    fn points_too_few_for_a_tolerance_say_how_far_off_they_are() {
+        let half = PathSpan::Arc {
+            a: Vec3::new(1e6, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: std::f64::consts::PI,
+        };
+        let (points, off) = half.points_within(0.25e-3);
+        assert_eq!(points.len(), 16384);
+        assert!((off - 0.004_596).abs() < 1e-6, "{off}");
+    }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
     /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond

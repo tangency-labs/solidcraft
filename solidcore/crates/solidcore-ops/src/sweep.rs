@@ -76,6 +76,10 @@ use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, Rou
 /// with.
 pub use solidcore::sweep::skin_through_stack::{LoftWalls, WALLS_CROSS};
 
+/// The words of the refusal of a loft with a wall proved to fold or to cross itself, as where the two
+/// sections it lies between cross.
+pub const WALLS_FOLD: &str = "the loft's walls fold";
+
 /// Whether `e` refuses a loft because its walls run through each other ([`WALLS_CROSS`]).
 #[must_use]
 pub fn is_walls_cross(e: &Error) -> bool {
@@ -2892,7 +2896,7 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }
-        SweepFailure::LoftWallsFold { .. } => "the loft's walls fold",
+        SweepFailure::LoftWallsFold { .. } => WALLS_FOLD,
         _ => return None,
     };
     Some(Error::Refused {

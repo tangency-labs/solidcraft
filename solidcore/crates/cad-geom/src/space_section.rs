@@ -5,12 +5,19 @@
 //! span under a part of its projection the matching cut ([`span_part`]). The pairing is decided
 //! on the projection; the loft's geometry is the spans' own, split where the pairing cut them.
 
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier, split};
+use crate::close_points::groups_within_or_stop;
+use crate::ellipse_distance::Cancelled;
 use crate::path::{PathSpan, rotate_about};
 use crate::profile::{Seg2Geom as _, bezier};
+use crate::ring::Ring;
 use crate::sketch::{plane_new, plane_normal, plane_to_world};
+use crate::values::Aabb3;
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
 /// How far from square to the frame's normal an arc's axis may lean, as the sine of the angle,
@@ -23,6 +30,10 @@ const END: f64 = 1e-12;
 /// The least length (mm) a span's projection has, and how far off its span a part may lie: the
 /// join tolerance of a sketch chain, below which the matcher takes a piece for none.
 const JOIN: f64 = 1e-6;
+
+/// The cosine of the angle (60°) from which on an outline leans too far to a ring's plane for the
+/// ring to be looked for square to that plane ([`loops_inside`]).
+const LEAST_FACING: f64 = 0.5;
 
 /// The largest angle (radians) of one rational quadratic piece of an arc that leans to the frame.
 const CONIC_ANGLE: f64 = std::f64::consts::FRAC_PI_2;
@@ -615,6 +626,498 @@ pub fn points_on_one_line(points: &[Vec3]) -> bool {
     points
         .iter()
         .all(|p| p.dist(a + along * (*p - a).dot(along)) <= 1e-9 * len)
+}
+
+/// Which of `curves` close round something inside the closed loop `outline`, as holes in it would:
+/// their places in `curves`, in order. Every curve and the outline are given by points along them.
+/// Two ends within `join` meet. A curve with an end that meets no other, a tail on a loop or a line
+/// across the outline, closes nothing and is left out, whatever order the curves come in. So do
+/// curves that only lead to and fro on one another, as a line drawn twice does ([`encloses`]).
+///
+/// `outline` need not be flat, nor near the curves: only where they lie as seen in a direction
+/// counts, however far over or under it they are. A hole of a flat loop stays where it is when an
+/// edit moves or bends the loop alone. Two directions are looked in: square to the outline's vector
+/// area, and square to each plane that two of the curves that meet lie in, where the outline leans
+/// less than 60° to it ([`LEAST_FACING`]). In the second a flat ring left behind by an outline
+/// moved square to it is inside for as long as it was a hole, also where the outline leans so far
+/// that the ring sticks out of it in the first. Farther round, the outline is seen from its side: a
+/// ring that stands upright beside it would lie within what is seen of it, and is no hole.
+///
+/// Curves that lie wholly on the outline, as seen, are another such outline and no hole. Only the
+/// curves wholly inside are followed round, so what joins a loop inside to one outside does not
+/// hide it. A curve is the lines between its points, and inside where all of them are: a line
+/// between two points inside a U that crosses its notch is not. `near` is how near a curve is to the
+/// outline, or to another curve, to count as on it. Give the points of a curve, and of the outline,
+/// closer to it than that: what lies between a curved side and its chords is outside.
+///
+/// `cancelled` is asked before each curve is looked at, and before each end whose neighbours are
+/// looked for.
+///
+/// # Errors
+/// [`Cancelled`] once `cancelled` says so.
+pub fn loops_inside(
+    outline: &[Vec3],
+    curves: &[Vec<Vec3>],
+    join: f64,
+    near: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<usize>, Cancelled> {
+    let ring: Ring<Vec3> = outline.iter().copied().collect();
+    let Some(normal) = ring.area_vector().normalized() else {
+        return Ok(Vec::new());
+    };
+    let all: Vec<usize> = (0..curves.len()).collect();
+    let mut out: BTreeSet<usize> =
+        seen_inside(outline, normal, curves, &all, [join, near], cancelled)?
+            .into_iter()
+            .collect();
+    for group in closed_groups(curves, &all, join, cancelled)? {
+        // Another direction only adds curves of the group: none where all are found.
+        if group.iter().all(|k| out.contains(k)) {
+            continue;
+        }
+        for plane in planes_of(curves, &group, normal, join, cancelled)? {
+            out.extend(seen_inside(
+                outline,
+                plane,
+                curves,
+                &group,
+                [join, near],
+                cancelled,
+            )?);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Those of the curves `of` that close round something inside `outline`, all seen along `normal`
+/// ([`loops_inside`], whose `join` and `near` are given together).
+fn seen_inside(
+    outline: &[Vec3],
+    normal: Vec3,
+    curves: &[Vec<Vec3>],
+    of: &[usize],
+    [join, near]: [f64; 2],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<usize>, Cancelled> {
+    let origin = outline.first().copied().unwrap_or(Vec3::ZERO);
+    let x = normal.any_perp();
+    let y = normal.cross(x);
+    let flat = |p: &Vec3| Vec2::new((*p - origin).dot(x), (*p - origin).dot(y));
+    let around: Ring<Vec2> = outline.iter().map(flat).collect();
+    let mut inside = Vec::new();
+    let mut off = BTreeSet::new();
+    for &k in of {
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let line: Vec<Vec2> = curves.get(k).into_iter().flatten().map(flat).collect();
+        if let Some(leaves) = kept_inside(&line, &around, near) {
+            inside.push(k);
+            if leaves {
+                off.insert(k);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for group in closed_groups(curves, &inside, join, cancelled)? {
+        if group.iter().any(|k| off.contains(k))
+            && encloses(curves, &group, [join, near], cancelled)?
+        {
+            out.extend(group);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the curves `of`, which meet one another and have no loose end ([`closed_groups`]), go round
+/// something: not where every way round them leads back along itself, as over a line drawn twice.
+///
+/// Every way round is made of the ones that a tree of the curves and one curve more close, so
+/// those are looked at. One goes round something where it has an area of its own in space, wider
+/// than `near` along its length. One without (a figure of eight has none either) does where the rest of it
+/// never leads back along some part of it in space: some line through that part misses all the rest, or
+/// meets only what runs the same way, as where the figure is run through twice, and seen along that line
+/// the loop goes round whatever is on one side of the part. In space, and not as the outline is looked
+/// at, since a figure of eight that stands upright to it is seen as a line there and back.
+fn encloses(
+    curves: &[Vec<Vec3>],
+    of: &[usize],
+    [join, near]: [f64; 2],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, Cancelled> {
+    let joints = joints(curves, of, join, cancelled)?;
+    let mut beside: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, [a, b]) in joints.iter().enumerate() {
+        beside.entry(*a).or_default().push(i);
+        beside.entry(*b).or_default().push(i);
+    }
+    // The tree: how each joint is reached from the first, by which curve and from which joint.
+    let mut from: BTreeMap<usize, Option<(usize, usize)>> = BTreeMap::new();
+    let mut in_tree = vec![false; joints.len()];
+    let mut next: Vec<usize> = joints.first().map(|[a, _]| *a).into_iter().collect();
+    from.extend(next.iter().map(|a| (*a, None)));
+    while let Some(at) = next.pop() {
+        for &i in beside.get(&at).into_iter().flatten() {
+            let Some(&[a, b]) = joints.get(i) else {
+                continue;
+            };
+            let to = if a == at { b } else { a };
+            if let Entry::Vacant(new) = from.entry(to) {
+                new.insert(Some((i, at)));
+                next.push(to);
+                if let Some(used) = in_tree.get_mut(i) {
+                    *used = true;
+                }
+            }
+        }
+    }
+    // The curves from a joint back to the first one, each with whether it is run from its start.
+    let back = |mut at: usize| {
+        let mut way = Vec::new();
+        while let Some(Some((i, to))) = from.get(&at).copied() {
+            way.push((i, joints.get(i).is_some_and(|[a, _]| *a == at)));
+            at = to;
+        }
+        way
+    };
+    for (i, [a, b]) in joints.iter().enumerate() {
+        if in_tree.get(i) == Some(&true) {
+            continue;
+        }
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let (mut home, mut out) = (back(*b), back(*a));
+        while home.last().is_some() && home.last() == out.last() {
+            home.pop();
+            out.pop();
+        }
+        let out = out.into_iter().rev().map(|(k, on)| (k, !on));
+        let mut round: Vec<Vec3> = Vec::new();
+        for (k, on) in std::iter::once((i, true)).chain(home).chain(out) {
+            let points = of.get(k).and_then(|k| curves.get(*k)).into_iter().flatten();
+            if on {
+                round.extend(points);
+            } else {
+                round.extend(points.rev());
+            }
+        }
+        let round: Ring<Vec3> = round.into_iter().collect();
+        let length: f64 = round.edges().map(|(p, q)| p.dist(*q)).sum();
+        if round.area_vector().len() > near * length || partly_one_way(&round, near, cancelled)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether part of a side of `round` is farther than `near` from all its other sides that do not run the
+/// same way. Those within 60° of its own way do; a side across it, as the short one that closes the gap
+/// between two curves that meet, does not. A part run over twice one way and once back is not told
+/// from one run over there and back.
+fn partly_one_way(
+    round: &Ring<Vec3>,
+    near: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, Cancelled> {
+    let sides: Vec<Side> = round.edges().map(|(a, b)| Side::new(*a, *b)).collect();
+    for (i, side) in sides.iter().enumerate() {
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        let others = sides.iter().enumerate();
+        let others = others.filter(|(k, other)| *k != i && !side.runs_with(other));
+        let mut at = 0.0_f64;
+        for (from, to) in parts_near(side, others.map(|(_, s)| s), near) {
+            if from > at {
+                return Ok(true);
+            }
+            at = at.max(to);
+        }
+        if at < 1.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The line between two points, and the box round it.
+struct Side {
+    ends: [Vec3; 2],
+    bounds: Aabb3,
+}
+
+impl Side {
+    fn new(a: Vec3, b: Vec3) -> Side {
+        Side {
+            ends: [a, b],
+            bounds: [a, b].into_iter().collect(),
+        }
+    }
+
+    /// Whether `other` runs within 60° of the way this one does. A side of no length runs no way.
+    fn runs_with(&self, other: &Side) -> bool {
+        let way = |side: &Side| {
+            let [a, b] = side.ends;
+            b - a
+        };
+        let (own, its) = (way(self), way(other));
+        own.dot(its) > 0.5 * own.len() * its.len()
+    }
+}
+
+/// The parts of `line` within `near` of one of `sides`, as shares of it, by where they start.
+fn parts_near<'a>(
+    line: &Side,
+    sides: impl Iterator<Item = &'a Side>,
+    near: f64,
+) -> Vec<(f64, f64)> {
+    let here = line.bounds.inflated(near);
+    let mut parts: Vec<(f64, f64)> = sides
+        .filter(|side| side.bounds.meets(&here))
+        .filter_map(|side| part_near(line.ends, side.ends, near))
+        .collect();
+    parts.sort_by(|(s, _), (t, _)| s.total_cmp(t));
+    parts
+}
+
+/// Whether the lines between the points `line` are anywhere off the sides of the ring `around`, by
+/// more than `near`: `None` where they are outside it there, `Some(false)` where they never are off.
+///
+/// The part of a line within `near` of a side of the ring is one stretch of it ([`part_near`]). What
+/// no side is near is crossed by none, so all of such a gap is inside the ring or outside with its
+/// middle, and so is the next line's start where the gap runs on over the point between them.
+fn kept_inside(line: &[Vec2], around: &Ring<Vec2>, near: f64) -> Option<bool> {
+    let side = |a: Vec2, b: Vec2| Side::new(a.extend(0.0), b.extend(0.0));
+    let whole: Aabb3 = line.iter().map(|p| p.extend(0.0)).collect();
+    let whole = whole.inflated(near);
+    let sides: Vec<Side> = around
+        .edges()
+        .map(|(a, b)| side(*a, *b))
+        .filter(|side| side.bounds.meets(&whole))
+        .collect();
+    let mut leaves = false;
+    let mut runs_on = false;
+    for (&p, &q) in line.iter().zip(line.iter().skip(1)) {
+        let parts = parts_near(&side(p, q), sides.iter(), near);
+        let mut at = 0.0_f64;
+        for (from, to) in parts.into_iter().chain([(1.0, 1.0)]) {
+            let gap = from > at;
+            if gap {
+                let known = runs_on && at == 0.0;
+                if !known && !around.contains_nonzero(p + (q - p) * (0.5 * (at + from))) {
+                    return None;
+                }
+                leaves = true;
+            }
+            runs_on = gap;
+            at = at.max(to);
+        }
+    }
+    Some(leaves)
+}
+
+/// The part of the line from `p` to `q`, as shares of it from 0 to 1, within `r` of the line from
+/// `a` to `b`: one stretch, as what is within `r` of a line is convex (a ball about each end and the
+/// cylinder between them). `None` where no part is.
+fn part_near([p, q]: [Vec3; 2], [a, b]: [Vec3; 2], r: f64) -> Option<(f64, f64)> {
+    let all = (f64::NEG_INFINITY, f64::INFINITY);
+    let (d, side) = (q - p, b - a);
+    // Where m + t · d is no longer than `r`.
+    let short = |m: Vec3, d: Vec3| {
+        let l2 = d.len2();
+        if l2 <= 0.0 {
+            return (m.len() <= r).then_some(all);
+        }
+        let t = -m.dot(d) / l2;
+        let left = r * r - (m + d * t).len2();
+        (left >= 0.0).then(|| (t - (left / l2).sqrt(), t + (left / l2).sqrt()))
+    };
+    // Where at + t · by is from 0 to `high`.
+    let between = |at: f64, by: f64, high: f64| {
+        if by == 0.0 {
+            return (0.0..=high).contains(&at).then_some(all);
+        }
+        let (s, t) = (-at / by, (high - at) / by);
+        Some((s.min(t), s.max(t)))
+    };
+    let cylinder = || {
+        let l = side.len();
+        if l <= 0.0 {
+            return None;
+        }
+        let (along, m) = (side * (1.0 / l), p - a);
+        let beside = between(m.dot(along), d.dot(along), l)?;
+        let close = short(along.cross(m), along.cross(d))?;
+        let (from, to) = (beside.0.max(close.0), beside.1.min(close.1));
+        (from <= to).then_some((from, to))
+    };
+    let (from, to) = [short(p - a, d), short(p - b, d), cylinder()]
+        .into_iter()
+        .flatten()
+        .reduce(|(s, t), (u, v)| (s.min(u), t.max(v)))?;
+    let (from, to) = (from.max(0.0), to.min(1.0));
+    (from <= to).then_some((from, to))
+}
+
+/// The unit normals of the planes in which two of the curves `of` that meet lie, or one that
+/// closes, each once: every flat loop of them has two neighbours not on one line, or is one curve.
+/// Only those within 60° of the unit vector `facing` or its opposite ([`LEAST_FACING`]).
+fn planes_of(
+    curves: &[Vec<Vec3>],
+    of: &[usize],
+    facing: Vec3,
+    join: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Vec3>, Cancelled> {
+    let ends = |k: usize| {
+        let c = curves.get(k).map_or(&[][..], Vec::as_slice);
+        [c.first().copied(), c.last().copied()]
+    };
+    let meet = |a: Option<Vec3>, b: Option<Vec3>| a.zip(b).is_some_and(|(a, b)| a.dist(b) <= join);
+    let mut out: Vec<Vec3> = Vec::new();
+    for (i, &k) in of.iter().enumerate() {
+        if cancelled() {
+            return Err(Cancelled);
+        }
+        for &l in of.get(i..).unwrap_or_default() {
+            let ([a, b], [c, d]) = (ends(k), ends(l));
+            let joined = if k == l {
+                meet(a, b)
+            } else {
+                meet(a, c) || meet(a, d) || meet(b, c) || meet(b, d)
+            };
+            if !joined {
+                continue;
+            }
+            let points = move || {
+                [k, l]
+                    .into_iter()
+                    .filter_map(move |k| curves.get(k))
+                    .flatten()
+            };
+            if let Some(n) = plane_through(points, join)
+                && n.dot(facing).abs() > LEAST_FACING
+                && out.iter().all(|m| m.cross(n).len() > PARALLEL)
+            {
+                out.push(n);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The unit normal of the plane through the first of `points`, the one farthest from it and the
+/// one farthest from the line through those two: theirs, where they lie in one. `None` where they
+/// all lie within `join` of a line.
+fn plane_through<'a, I: Iterator<Item = &'a Vec3>>(
+    points: impl Fn() -> I,
+    join: f64,
+) -> Option<Vec3> {
+    let a = *points().next()?;
+    let far = |of: &dyn Fn(Vec3) -> f64| {
+        points()
+            .copied()
+            .map(|p| (of(p), p))
+            .max_by(|(d, _), (e, _)| d.total_cmp(e))
+    };
+    let (_, b) = far(&|p| p.dist(a))?;
+    let along = (b - a).normalized()?;
+    let (off, c) = far(&|p| along.cross(p - a).len())?;
+    if off <= join {
+        return None;
+    }
+    along.cross(c - a).normalized()
+}
+
+/// The joint each end of the curves `of` is at, its start's and its end's, each joint by a number of its
+/// own: ends within `join` of each other are at one joint, and so are ends that others between them
+/// lead to. A curve of one point, or with a point that is not finite, has two joints to itself.
+fn joints(
+    curves: &[Vec<Vec3>],
+    of: &[usize],
+    join: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<[usize; 2]>, Cancelled> {
+    let ends: Vec<[f64; 3]> = of
+        .iter()
+        .map(|k| curves.get(*k).map_or(&[][..], Vec::as_slice))
+        .flat_map(|c| {
+            let whole = c.len() > 1 && c.iter().all(|p| p.is_finite());
+            [c.first(), c.last()].map(|p| match p {
+                Some(p) if whole => (*p).into(),
+                _ => [f64::NAN; 3],
+            })
+        })
+        .collect();
+    // Asked before each end, and the look for ends that meet is over once it says so.
+    let go_on = || if cancelled() { Err(Cancelled) } else { Ok(()) };
+    let at = groups_within_or_stop(&ends, join, |_, _| true, go_on)?;
+    Ok(at.as_chunks::<2>().0.to_vec())
+}
+
+/// The curves `of` among `curves` that have no loose end and lead to none ([`loops_inside`]), those that
+/// meet one another together, each group and the groups in the order of `of`.
+fn closed_groups(
+    curves: &[Vec<Vec3>],
+    of: &[usize],
+    join: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Vec<usize>>, Cancelled> {
+    let joints = joints(curves, of, join, cancelled)?;
+    // The curves at each joint: one that starts and ends there twice.
+    let mut at: Vec<Vec<usize>> = vec![Vec::new(); joints.len().saturating_mul(2)];
+    for (i, ends) in joints.iter().enumerate() {
+        for joint in ends {
+            if let Some(there) = at.get_mut(*joint) {
+                there.push(i);
+            }
+        }
+    }
+    // A curve with a loose end closes nothing, nor does what only it held: taken off until every
+    // end left is at a joint with another one (its curve's own other end, for a closed curve).
+    let mut held: Vec<usize> = at.iter().map(Vec::len).collect();
+    let mut left = vec![true; of.len()];
+    let one = held.iter().enumerate().filter(|(_, n)| **n == 1);
+    let mut loose: Vec<usize> = one.map(|(joint, _)| joint).collect();
+    while let Some(joint) = loose.pop() {
+        for &i in at.get(joint).into_iter().flatten() {
+            match left.get_mut(i) {
+                Some(here) if *here => *here = false,
+                _ => continue,
+            }
+            for end in joints.get(i).into_iter().flatten() {
+                if let Some(n) = held.get_mut(*end) {
+                    *n = n.saturating_sub(1);
+                    if *n == 1 {
+                        loose.push(*end);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for first in 0..of.len() {
+        let mut group = Vec::new();
+        let mut next = vec![first];
+        while let Some(i) = next.pop() {
+            match left.get_mut(i) {
+                Some(here) if *here => *here = false,
+                _ => continue,
+            }
+            group.push(i);
+            for joint in joints.get(i).into_iter().flatten() {
+                // Each joint's curves are looked at once.
+                next.extend(at.get_mut(*joint).map(std::mem::take).unwrap_or_default());
+            }
+        }
+        if !group.is_empty() {
+            group.sort_unstable();
+            out.push(group.iter().filter_map(|i| of.get(*i)).copied().collect());
+        }
+    }
+    Ok(out)
 }
 
 /// Closes each joint of the closed loop `segs` (the last segment's end to the first's start

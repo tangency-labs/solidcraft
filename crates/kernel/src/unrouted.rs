@@ -206,6 +206,16 @@ pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [u
     crate::held_kernel::reran(OpKind::Loft.name(), || solidcraft_kernel_solidcore::loft_sheet_relimited(body, sections, keep))
 }
 
+/// [`solidcraft_kernel_solidcore::loft_space_solid`], marking the Loft operation's family used.
+pub fn loft_space_solid(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    homogeneous_spacing: bool,
+) -> Result<solidcraft_kernel_solidcore::LoftedSolid> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_space_solid(sections, joins, homogeneous_spacing)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_sheet_square_ends(

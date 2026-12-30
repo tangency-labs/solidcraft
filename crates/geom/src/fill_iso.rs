@@ -249,7 +249,7 @@ impl IsoEdge {
     /// (solidcore's `level_ends`), its end points kept to the bit. `None` where that does not
     /// exist (the degree is the highest already).
     fn levelled(&self) -> Option<IsoEdge> {
-        let h: Vec<[f64; 4]> = self.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect();
+        let h = self.ring_points();
         let (knots, h) = level_ends(self.degree, &self.knots, &h).ok()?;
         let mut points = h.iter().map(|&[x, y, z, w]| HPoint { x, y, z, w }.project()).collect::<Option<Vec<Vec3>>>()?;
         *points.first_mut()? = *self.points.first()?;
@@ -257,8 +257,8 @@ impl IsoEdge {
         Some(IsoEdge { degree: self.degree + 1, knots, points, weights: Some(h.iter().map(|&[.., w]| w).collect()) })
     }
 
-    /// The homogeneous control points as solidcore's [`RingEdge`] takes them.
-    fn ring_points(&self) -> Vec<[f64; 4]> {
+    /// The homogeneous control points `(w·x, w·y, w·z, w)` as solidcore's [`RingEdge`] takes them.
+    pub fn ring_points(&self) -> Vec<[f64; 4]> {
         self.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect()
     }
 }

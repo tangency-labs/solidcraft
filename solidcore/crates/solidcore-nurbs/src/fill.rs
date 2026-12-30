@@ -112,11 +112,36 @@ pub struct LoopFill {
 ///   point; it is then refined by knot insertion, which leaves the surface itself as it is. A
 ///   loop whose fill leaves no room inside it even so is refused.
 pub fn fill_loop(sides: usize, point: &mut dyn FnMut(usize, f64) -> Option<Vec3>, tol: f64, crown: f64) -> SplineResult<LoopFill> {
+    fill_loop_by(sides, point, FillRule { tol, loosest: tol, alike: 0.0 }, crown)
+}
+
+/// What [`fill_loop_by`] takes for a fill.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillRule {
+    /// The first grid within this of the loop is the fill.
+    pub tol: f64,
+    /// Where none is, the closest of the grids within this is, of all that were tried with points
+    /// enough for them. As `tol`: none is.
+    pub loosest: f64,
+    /// Two measures of the loop this near each other, as a share of what they measure, are the same
+    /// where one of them decides: how many spans go across the box, which way the normal points,
+    /// which of two points as far from the middle the first axis goes to. A loop of a simple shape
+    /// sits exactly on such an edge (a box twice as long as wide, a plane at 45 degrees), and one
+    /// description of it falls to one side by rounding and another to the other. 0: as they come.
+    pub alike: f64,
+}
+
+/// [`fill_loop`] by the rule `rule`.
+pub fn fill_loop_by(sides: usize, point: &mut dyn FnMut(usize, f64) -> Option<Vec3>, rule: FillRule, crown: f64) -> SplineResult<LoopFill> {
+    let FillRule { tol, loosest, alike } = rule;
     if sides == 0 || sides.saturating_mul(16) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides (at most {})", MAX_LOOP_POINTS / 32)));
     }
-    if !(tol.is_finite() && tol > 0.0) {
+    if !(tol.is_finite() && tol > 0.0 && loosest.is_finite() && loosest >= tol) {
         return invalid("the fill tolerance must be positive");
+    }
+    if !(0.0..=1e-6).contains(&alike) {
+        return invalid("two measures alike differ by rounding only");
     }
     // A range test also throws out NaN.
     if !(MIN_CROWN..=MAX_CROWN).contains(&crown) {
@@ -136,6 +161,7 @@ pub fn fill_loop(sides: usize, point: &mut dyn FnMut(usize, f64) -> Option<Vec3>
         }
     }
     let mut deviation = f64::INFINITY;
+    let mut closest: Option<Box<LoopFill>> = None;
     loop {
         let mut check = Vec::with_capacity(fit.len());
         for k in 0..sides {
@@ -145,7 +171,7 @@ pub fn fill_loop(sides: usize, point: &mut dyn FnMut(usize, f64) -> Option<Vec3>
         }
         // The loop in order: fitted and checked points alternating.
         let all: Vec<Vec3> = fit.iter().zip(&check).flat_map(|(a, b)| [*a, *b]).collect();
-        match fit_once(&fit, &all, tol, crown)? {
+        match fit_once(&fit, &all, rule, crown, &mut closest)? {
             Fit::Done(mut fill) => {
                 fill.evaluations = evaluations;
                 return Ok(*fill);
@@ -162,7 +188,11 @@ pub fn fill_loop(sides: usize, point: &mut dyn FnMut(usize, f64) -> Option<Vec3>
         fit = all;
         per *= 2;
     }
-    Err(SplineError::Unsupported(format!("filling a loop this wavy with one surface (it stays {deviation:e} off the loop, tolerance {tol:e})")))
+    if let Some(mut fill) = closest {
+        fill.evaluations = evaluations;
+        return Ok(*fill);
+    }
+    Err(SplineError::Unsupported(format!("filling a loop this wavy with one surface (it stays {deviation:e} off the loop, tolerance {loosest:e})")))
 }
 
 /// What one round of [`fill_loop`] gave.
@@ -187,8 +217,20 @@ pub struct LoopFrame {
     pub counter_clockwise: bool,
 }
 
+/// The component of `n` that gives it its sign: the first as large as any, to `alike`.
+pub(crate) fn leading(n: Vec3, alike: f64) -> f64 {
+    let components = [n.x, n.y, n.z];
+    let largest = components.into_iter().fold(0.0f64, |a, c| a.max(c.abs()));
+    components.into_iter().find(|c| c.abs() >= largest - alike).unwrap_or(0.0)
+}
+
 /// The [`LoopFrame`] of the loop of points `fit`.
 pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
+    frame_by(fit, 0.0)
+}
+
+/// [`loop_frame`], measures `alike` as near as [`FillRule::alike`] says being the same.
+fn frame_by(fit: &[Vec3], alike: f64) -> SplineResult<LoopFrame> {
     let m = fit.len();
     if m < 3 {
         return invalid("a loop needs three points");
@@ -197,8 +239,7 @@ pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
     let at = |k: usize| fit.get(k % m).copied().unwrap_or(Vec3::ZERO);
     let area = (0..m).fold(Vec3::ZERO, |a, k| a + (at(k) - o).cross(at(k + 1) - o));
     let Some(normal) = area.normalized() else { return invalid("the loop encloses no area") };
-    let largest = [normal.x, normal.y, normal.z].into_iter().fold(0.0f64, |a, c| if c.abs() > a.abs() { c } else { a });
-    let counter_clockwise = largest > 0.0;
+    let counter_clockwise = leading(normal, alike) > 0.0;
     let n = if counter_clockwise { normal } else { normal * -1.0 };
     // The first axis towards the fitted point farthest from the centroid in the plane: the axes,
     // the grid and so the fill move with the loop.
@@ -216,12 +257,17 @@ pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
         None => Some(p),
         Some(b) => {
             let ((db, hb), (dp, hp)) = (key(b), key(p));
+            let same = alike * reach;
             let better = if (dp - db).abs() > near {
                 dp > db
             } else if (hp - hb).abs() > near {
                 hp > hb
+            } else if (p.x - b.x).abs() > same {
+                p.x > b.x
+            } else if (p.y - b.y).abs() > same {
+                p.y > b.y
             } else {
-                (p.x, p.y, p.z) > (b.x, b.y, b.z)
+                p.z > b.z
             };
             Some(if better { p } else { b })
         }
@@ -233,10 +279,12 @@ pub fn loop_frame(fit: &[Vec3]) -> SplineResult<LoopFrame> {
 }
 
 /// One round of [`fill_loop`]: fit the points `fit`, check every point of `all` (the loop in
-/// order, `fit` among them).
-fn fit_once(fit: &[Vec3], all: &[Vec3], tol: f64, crown: f64) -> SplineResult<Fit> {
+/// order, `fit` among them). A grid between the rule's two tolerances takes the place of
+/// `closest` where it is closer.
+fn fit_once(fit: &[Vec3], all: &[Vec3], rule: FillRule, crown: f64, closest: &mut Option<Box<LoopFill>>) -> SplineResult<Fit> {
+    let FillRule { tol, loosest, alike } = rule;
     let m = fit.len();
-    let LoopFrame { o, x, y, n, counter_clockwise } = loop_frame(fit)?;
+    let LoopFrame { o, x, y, n, counter_clockwise } = frame_by(fit, alike)?;
     let project = |pts: &[Vec3]| -> (Vec<[f64; 2]>, Vec<f64>) {
         (pts.iter().map(|p| [(*p - o).dot(x), (*p - o).dot(y)]).collect(), pts.iter().map(|p| (*p - o).dot(n)).collect())
     };
@@ -274,8 +322,8 @@ fn fit_once(fit: &[Vec3], all: &[Vec3], tol: f64, crown: f64) -> SplineResult<Fi
     let mut deviation = f64::INFINITY;
     let mut level = MIN_FILL_SPANS;
     while level <= MAX_FILL_SPANS {
-        let spans = [0, 1].map(|d| ((extent[d] / longer * level as f64).ceil() as usize).clamp(1, level));
-        let holds = (0..2).all(|d| extent[d] / spans[d] as f64 >= 2.0 * step[d]);
+        let spans = [0, 1].map(|d| ((extent[d] / longer * level as f64 - alike * level as f64).ceil() as usize).clamp(1, level));
+        let holds = (0..2).all(|d| extent[d] / spans[d] as f64 >= 2.0 * step[d] * (1.0 - alike));
         if !holds && level > MIN_FILL_SPANS {
             return Ok(Fit::Denser(deviation));
         }
@@ -286,7 +334,8 @@ fn fit_once(fit: &[Vec3], all: &[Vec3], tol: f64, crown: f64) -> SplineResult<Fi
             return invalid("the fit is not finite");
         }
         deviation = deviation.min(dev);
-        if dev <= tol && holds {
+        let closer = dev <= loosest && closest.as_ref().is_none_or(|c| dev < c.deviation);
+        if holds && (dev <= tol || closer) {
             let surface = grid.surface(&heights, o, x, y, n)?;
             let (surface, crowned, crown_drift) = crown_fill(surface, &uv, crown, n)?;
             let fill = LoopFill {
@@ -301,7 +350,10 @@ fn fit_once(fit: &[Vec3], all: &[Vec3], tol: f64, crown: f64) -> SplineResult<Fi
                 crowned,
                 crown_drift,
             };
-            return Ok(Fit::Done(Box::new(fill)));
+            if dev <= tol {
+                return Ok(Fit::Done(Box::new(fill)));
+            }
+            *closest = Some(Box::new(fill));
         }
         if !holds {
             return Ok(Fit::Denser(deviation));
