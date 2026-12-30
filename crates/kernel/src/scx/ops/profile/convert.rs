@@ -73,13 +73,3 @@ pub(crate) fn segment(s: &Seg2, map: &Map2) -> Result<Segment, BackendError> {
         Seg2::Bezier { n, p } => crate::scx::ops::bezier(n, &p, |q| map.point(q))?,
     })
 }
-
-/// Whether `s` and `t` are free-form pieces (conics or Béziers) of one degree.
-pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
-    match *s {
-        Seg2::Conic { .. } => Some(2),
-        Seg2::Cubic { .. } => Some(3),
-        Seg2::Bezier { n, .. } => Some(n),
-        Seg2::Line { .. } | Seg2::Arc { .. } => None,
-    }
-}

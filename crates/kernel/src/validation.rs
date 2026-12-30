@@ -908,10 +908,60 @@ fn verdict(what: &str, check: Result<Verdict>) -> Result<()> {
     match check? {
         Verdict::Valid => Ok(()),
         // Where the check failed the body, as the refusal's place (decision 86).
-        Verdict::Refused(detail, site) => Err(match site {
-            Some(site) => KernelError::Failed(format!("{what}: {REFUSES_RESULT} {detail}")).at(*site),
-            None => KernelError::Failed(format!("{what}: {REFUSES_RESULT} {detail}")),
-        }),
+        Verdict::Refused(detail, site) => {
+            log::warn!("{what}: {REFUSES_RESULT} {detail}");
+            let place = site.as_ref().and_then(|s| s.point).map(|p| format!(", the first near {}", crate::text::point_text(p))).unwrap_or_default();
+            let refusal = KernelError::Failed(format!("{what}: {REFUSES_RESULT} {}{place}", in_words(&detail)));
+            Err(match site {
+                Some(site) => refusal.at(*site),
+                None => refusal,
+            })
+        }
+    }
+}
+
+/// The findings of a check, one `Kind: detail` each a line, in a user's words: each sort of fault once,
+/// in the order found. The kernel's own names and numbers go to the log.
+fn in_words(findings: &str) -> String {
+    let mut said: Vec<&str> = Vec::new();
+    for line in findings.lines() {
+        let words = match line.split([':', ' ', '{']).next().unwrap_or_default() {
+            "FacesCross" => "two faces cross",
+            "ShellsTouch" => "two parts of the boundary touch where no edge joins them",
+            "LoopsCross" => "the edges round a face cross",
+            "EdgesOverlap" | "EdgesWithinCoincidence" | "EdgeAlongChain" => "two edges lie on each other",
+            "VerticesWithinCoincidence" => "two corners lie on each other",
+            "FaceFolds" => "a face folds over itself",
+            "FacePinched" => "a face is pinched to a point",
+            "Slit" => "a face is cut open along an edge",
+            "SurfaceFlaw" => "a face has a crease, a point or a cusp in it",
+            "CurveShape" | "TrimShape" => "an edge has a kink in it",
+            "EdgeOffFace" | "PcurveOffEdge" => "an edge doesn't lie on its face",
+            "VertexOffEdge" => "an edge doesn't end at its corner",
+            "DegenerateEdge" => "an edge is too short",
+            "WideVertex" | "WideEdge" | "LooseEdge" | "TubeNotClear" => "an edge or corner doesn't fit closely enough",
+            "NotSolid" | "InsideOut" | "ShellMisplaced" | "LoopNotNested" | "OddEuler" | "RadialOrder" => "its faces don't close into a solid",
+            _ => "it isn't sound",
+        };
+        if !said.contains(&words) {
+            said.push(words);
+        }
+    }
+    said.join("; ")
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::in_words;
+
+    /// A check's findings are said once each, without the kernel's names for them.
+    #[test]
+    fn findings_are_said_in_words_once_each() {
+        let found = "SurfaceFlaw: SurfaceFlaw { face: FaceId(0), flaw: Crease { axis: U, knot: 1.0 } }\n\
+                     CurveShape: CurveShape { edge: EdgeId(0), test: Kink, at: 1.0 }\n\
+                     CurveShape: CurveShape { edge: EdgeId(1), test: Kink, at: 1.0 }";
+        assert_eq!(in_words(found), "a face has a crease, a point or a cusp in it; an edge has a kink in it");
+        assert_eq!(in_words("SomethingNew: SomethingNew { x: 1 }"), "it isn't sound");
     }
 }
 

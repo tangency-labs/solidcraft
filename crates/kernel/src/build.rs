@@ -104,6 +104,19 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
     }
 }
 
+/// Whether the free-form segment `t` goes on in one wall with `s` before it: both of one degree, pieces
+/// of one curve as `one_curve` says, and `t` leaves the way `s` arrives within half a degree
+/// ([`crate::smooth_edges::ANGLE`], what the check asks of a wall). A profile that follows a curve
+/// which crosses itself turns from one piece of it to another at the crossing: a corner, so an edge.
+pub(crate) fn makes_one_wall(s: &Seg2, t: &Seg2, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> bool {
+    free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t) && !turns_a_corner(s, t)
+}
+
+/// Whether the segments `s` and `t`, one after the other, meet at more than half a degree.
+fn turns_a_corner(s: &Seg2, t: &Seg2) -> bool {
+    s.end_tangent().angle_between(t.start_tangent()) > crate::smooth_edges::ANGLE
+}
+
 fn extrude_with(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<Vec<Body>> {
     extrusion_plans(plane, regions, start, end, one_curve, |x| {
         crate::sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
@@ -169,7 +182,7 @@ pub(crate) fn extrusion_plans<'a, T>(
 /// `one_curve` says are pieces of one curve marked [`crate::sweeps::Piece::joins_previous`].
 /// Each loop starts where such a run starts, so no run wraps round its end.
 fn whole_side_pieces(drawn: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::sweeps::Piece> {
-    let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
+    let joins = |s: &Seg2, t: &Seg2| makes_one_wall(s, t, one_curve);
     let numbered = drawn.map_loops(|l| l.merged_lines(continues_straight).starting_a_run(joins));
     let mut swept = crate::sweeps::region_pieces(&numbered, drawn);
     let mut k = 0;
@@ -451,7 +464,7 @@ fn revolved<T>(
         // Pieces of one curve: free-form segments of one degree that the caller says are one curve,
         // asked of each segment as drawn (run the way the loop now runs). Each loop starts where
         // such a run starts, so no run wraps round its end.
-        let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
+        let joins = |s: &Seg2, t: &Seg2| makes_one_wall(s, t, one_curve);
         let as_drawn = |l: &NumberedLoop, reversed: bool| NumberedLoop {
             lp: Loop2 {
                 segs: (l.lp.segs.iter().enumerate())

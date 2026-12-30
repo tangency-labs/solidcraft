@@ -998,6 +998,32 @@ fn a_sweep_of_a_curve_that_crosses_itself_is_refused() {
     assert!(refused.contains("the profile curve crosses itself"), "{refused}");
 }
 
+/// The region below the crossing of the same cubic, x = 4(14t³ - 21t² + 9t), y = 36t(1 - t): two pieces
+/// of the one curve that meet at a corner at t = (1 ± √(3/7)) / 2. Swept with whole sides the corner is
+/// an edge between two walls, not a kink in one. Its area is 16(0.9 + 27/35 √(3/28)): the whole curve's
+/// 16 · 0.9 and the loop above the crossing, which turns the other way.
+#[test]
+fn a_profile_that_turns_at_a_curves_own_crossing_gets_an_edge_there() {
+    let p = [Vec2::ZERO, Vec2::new(12.0, 12.0), Vec2::new(-4.0, 12.0), Vec2::new(8.0, 0.0)];
+    // The control points up to t, by de Casteljau's halving at t.
+    let up_to = |p: [Vec2; 4], t: f64| {
+        let mid = |a: Vec2, b: Vec2| a + (b - a) * t;
+        let (a, b, c) = (mid(p[0], p[1]), mid(p[1], p[2]), mid(p[2], p[3]));
+        let (d, e) = (mid(a, b), mid(b, c));
+        Seg2::Cubic { p0: p[0], p1: a, p2: d, p3: mid(d, e) }
+    };
+    let t = (1.0 - (3.0_f64 / 7.0).sqrt()) / 2.0;
+    let first = up_to(p, t);
+    let last = up_to([p[3], p[2], p[1], p[0]], t).reversed();
+    let below = region(Loop2 { segs: vec![first, last, Seg2::Line { a: p[3], b: p[0] }] });
+    let path = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 30.0) }];
+    let one_curve = |_: &Seg2, _: &Seg2| true;
+    let swept = crate::sweep_whole_sides(&Plane::XY, &below, &path, &crate::SweepControl::default(), &one_curve).unwrap();
+    crate::check_kept(&swept).unwrap();
+    assert_eq!(swept.face_count(), 5, "two caps, the line's wall and one for each piece");
+    close(volume(&swept), 480.0 * (0.9 + (3.0_f64 / 28.0).sqrt() * 27.0 / 35.0), 1e-6, "below the crossing");
+}
+
 #[test]
 fn a_controlled_sweep_takes_a_profile_drawn_part_way_along_its_path_as_its_start() {
     // Twisted, and scaled, along a line and an arc (smooth), and scaled along two lines meeting

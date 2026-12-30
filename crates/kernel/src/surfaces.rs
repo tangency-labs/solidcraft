@@ -2921,8 +2921,7 @@ pub fn sweep_sheet_whole_curves(
     ctl: &crate::SweepControl,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
-    let joining =
-        |s: &Seg2, t: &Seg2| crate::build::free_form_degree(s).is_some_and(|d| crate::build::free_form_degree(t) == Some(d)) && one_curve(s, t);
+    let joining = |s: &Seg2, t: &Seg2| crate::build::makes_one_wall(s, t, one_curve);
     swept_sheet(plane, chains, path, ctl, Some(&joining))
 }
 
