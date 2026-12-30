@@ -2378,7 +2378,7 @@ impl Dialog {
                 }
                 continue;
             }
-            if matches!(d.kind, Kind::Revolve { .. })
+            if matches!(d.kind, Kind::Revolve { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::Bead { .. }))
                 && let Sel::Feature { id } = sel
             {
                 d.active = 0;
@@ -3383,6 +3383,11 @@ impl Dialog {
             .filter(|(n, i)| i.label != targets::TARGETS || *n == self.active)
             .flat_map(|(_, i)| i.items.iter().cloned())
             .collect();
+        if matches!(self.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Bead { .. }))
+            && let Some(panel) = crate::dialogs_sheet::bead::panel(s, self)
+        {
+            items.push(panel);
+        }
         if let Some(edges) = self.path_chain_edges(s) {
             items.extend(edges.iter().cloned());
         }
@@ -3446,7 +3451,7 @@ impl Dialog {
         self.active_input().is_some_and(|input| input.accept & CURVES != 0)
             && match self.kind {
                 Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)) => self.active != 0,
-                Kind::Pipe { .. } | Kind::Loft { .. } | Kind::Surface(Surf::Loft { .. }) => true,
+                Kind::Sheet(crate::dialogs_sheet::Sm::Bead { .. }) | Kind::Pipe { .. } | Kind::Loft { .. } | Kind::Surface(Surf::Loft { .. }) => true,
                 _ => false,
             }
     }
@@ -3785,7 +3790,11 @@ impl Dialog {
             // Surface Loft keeps taking closed profiles first. An open sketch adds its chains
             // as further sections. A path or one rail replaces that row's previous picks.
             if self.accepts_sketch_path() && self.sweep_path_profile_sketch(s) != Some(id) {
-                let curves = sketch_path_curves(s, id);
+                let curves = if matches!(self.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Bead { .. })) {
+                    crate::dialogs_sheet::bead::lines(s, id)
+                } else {
+                    sketch_path_curves(s, id)
+                };
                 if curves.is_empty() {
                     return false;
                 }
@@ -7803,6 +7812,12 @@ fn sealed_cavity_row(app: &SolveApp, d: &Dialog, ui: &mut egui::Ui) {
 
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
     use crate::tool_form::{Accessory, Content, Field, render, render_region};
+    if matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Bead { .. }))
+        && !sels(d, 0).is_empty()
+        && let Err(error) = apply_commands(app, d)
+    {
+        d.refuse(app, error);
+    }
     if matches!(d.kind, Kind::SketchModify(_))
         && d.previews()
         && let Err(error) = apply_commands(app, d)
@@ -9121,6 +9136,7 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         | FeatureKind::Revolve { sketch, .. }
         | FeatureKind::SheetBase { sketch, .. }
         | FeatureKind::SheetContour { sketch, .. }
+        | FeatureKind::SheetBead { sketch, .. }
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::Hole { points: Some(solidcraft_engine::doc::SketchPoints { sketch, single: false, .. }), .. } => Some(**sketch),
         _ => None,

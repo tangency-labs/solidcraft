@@ -128,7 +128,7 @@ fn beads_that_cannot_be_pressed_are_refused() {
     let mut s = plate();
     line(&mut s, "Edge", T, [3.0, 40.0], [3.0, 360.0]);
     let e = s.execute("sheet.bead", &json!({"sketch": "Edge", "curves": ["c1"], "depth": 2, "width": 10})).unwrap_err().to_string();
-    assert!(e.contains("meets the sheet's edge"), "{e}");
+    assert!(e.contains("c1") && e.contains("meets the sheet's edge"), "{e}");
     line(&mut s, "Off", T + 5.0, [50.0, 40.0], [50.0, 360.0]);
     let e = s.execute("sheet.bead", &json!({"sketch": "Off", "curves": ["c1"], "depth": 2, "width": 10})).unwrap_err().to_string();
     assert!(e.contains("planar panel of a sheet"), "{e}");
@@ -136,7 +136,7 @@ fn beads_that_cannot_be_pressed_are_refused() {
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
     line(&mut s, "Bend", T, [50.0, 1.0], [50.0, 200.0]);
     let e = s.execute("sheet.bead", &json!({"sketch": "Bend", "curves": ["c1"], "depth": 2, "width": 10})).unwrap_err().to_string();
-    assert!(e.contains("meets a bend") || e.contains("meets the sheet's edge"), "{e}");
+    assert!(e.contains("c1") && (e.contains("meets a bend") || e.contains("meets the sheet's edge")), "{e}");
     // A sheet drawn from a sketch.
     let mut f = Session::default();
     rule(&mut f, "Test", T, 0.44, 1.0, 0.5);

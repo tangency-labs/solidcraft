@@ -4455,3 +4455,195 @@ fn the_last_stretch_cannot_save_a_junction_relief() {
     assert!(edge.list[0].relief.is_some());
     assert!(edge.list.last().unwrap().relief.is_none());
 }
+
+fn bead_setup() -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.app
+        .run("sheet.manage_rules", json!({"name":"Thin","thickness":"1 mm","bend_radius":"1 mm","k_factor":"0.44","gap":"0.5 mm","active":true}))
+        .unwrap();
+    h
+}
+
+fn bead_plate() -> (crate::scenario::Harness, u64) {
+    bead_plate_on(bead_setup(), 1)
+}
+
+fn bead_plate_on(mut h: crate::scenario::Harness, offset: i32) -> (crate::scenario::Harness, u64) {
+    for (command, params) in [
+        ("solid.box", json!({"length":60,"width":40,"height":1,"body_name":"Plate","operation":"new"})),
+        ("sheet.convert", json!({"mode":"thicken","body":"Plate","face":[30,20,1]})),
+        ("sketch.create", json!({"plane":"XY","offset":offset,"name":"Ridges"})),
+        ("sketch.line", json!({"points":[[15,20],[45,20]],"ids":["ridge"],"infer":false})),
+        ("sketch.finish", json!({})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.app.run("view.isometric", json!({})).unwrap();
+    h.app.run("view.fit", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Ridges").unwrap().id;
+    h.app.session.selection.clear();
+    (h, sketch)
+}
+
+// The support comes first. Its top and the plate's underside share the sketch plane,
+// but their outward normals point in opposite directions.
+fn bead_on_underside(sheet_support: bool) -> (crate::scenario::Harness, Dialog) {
+    let mut h = bead_setup();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":1,"corner":[0,0,-1],"body_name":"Support"})).unwrap();
+    if sheet_support {
+        h.app.run("sheet.convert", json!({"mode":"thicken","body":"Support","face":[30,20,0]})).unwrap();
+    }
+    let (mut h, sketch) = bead_plate_on(h, 0);
+    h.app.session.selection = vec![Sel::SketchCurve { id: "ridge".into(), sketch: Some(sketch) }];
+    h.app.start("sheet.bead");
+    let d = h.app.dialog.take().unwrap();
+    (h, d)
+}
+
+#[test]
+fn bead_arrow_and_highlight_follow_the_sheet_even_against_a_solid() {
+    let (h, mut d) = bead_on_underside(false);
+    for flip in [false, true] {
+        let Kind::Sheet(Sm::Bead { form }) = &mut d.kind else { panic!("bead editor") };
+        form.flip = flip;
+        let shown = d.highlighted(&h.app.session);
+        let mut faces = shown.iter().filter(|p| matches!(p, Sel::Face { .. }));
+        assert!(matches!(faces.next(), Some(Sel::Face { body, .. }) if body == "Plate"));
+        assert!(faces.next().is_none());
+        let direction = if flip { Vec3::Z } else { -Vec3::Z };
+        assert_eq!(crate::canvas::anchor(&h.app, &d), Some((Vec3::new(30.0, 20.0, 0.0), Some(direction))));
+
+        let mut copy = h.app.session.scratch();
+        let commands = apply_commands(&h.app, &d).unwrap();
+        let made = copy.execute(&commands[0].0, &commands[0].1).unwrap();
+        assert!(made["changed_bodies"].as_array().is_some_and(|b| b.iter().any(|n| n == "Plate") && !b.iter().any(|n| n == "Support")), "{made}");
+        let flat = copy.execute("sheet.flat_pattern", &json!({"body":"Plate"})).unwrap();
+        assert_eq!(flat["beads"][0]["direction"], if flip { "up" } else { "down" });
+    }
+}
+
+#[test]
+fn bead_shows_no_face_or_arrow_until_the_target_sheet_is_unambiguous() {
+    let (h, mut d) = bead_on_underside(true);
+    assert!(!d.highlighted(&h.app.session).iter().any(|p| matches!(p, Sel::Face { .. })));
+    assert_eq!(crate::canvas::anchor(&h.app, &d), None);
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let err = h.app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap_err();
+    assert!(err.to_string().contains("more than one sheet"), "{err}");
+
+    d.extra.insert("body".into(), json!("Support"));
+    assert!(d.highlighted(&h.app.session).iter().any(|p| matches!(p, Sel::Face { body, .. } if body == "Support")));
+    assert_eq!(crate::canvas::anchor(&h.app, &d), Some((Vec3::new(30.0, 20.0, 0.0), Some(Vec3::Z))));
+}
+
+#[test]
+fn bead_preview_flip_cancel_and_timeline_edit_keep_the_sketch_and_flat_blank() {
+    let (mut h, sketch) = bead_plate();
+    let (tools, _) = crate::workspace::layout("SHEET METAL", "CREATE", &solidcraft_engine_app::command_specs()).unwrap();
+    assert!(tools.iter().any(|c| c.id == "sheet.bead"));
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    let flat = |app: &mut SolveApp| app.session.execute("sheet.flat_pattern", &json!({})).unwrap();
+    let blank = flat(&mut h.app);
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    h.app.start("sheet.bead");
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(apply_commands(&h.app, &d).is_err());
+    let hit = crate::viewport::Hit::SketchCurve { sketch, id: "ridge".into(), straight: true, point: Vec3::new(30.0, 20.0, 1.0), ink_frame: None };
+    let pick = d.candidate(&h.app.session, &hit).unwrap();
+    d.pick(&h.app.session, pick);
+    let shown = d.highlighted(&h.app.session);
+    assert!(shown.iter().any(|p| matches!(p, Sel::Face { body, .. } if body == "Plate")));
+    assert!(shown.iter().any(|p| matches!(p, Sel::SketchCurve { id, .. } if id == "ridge")));
+    let params = &apply_commands(&h.app, &d).unwrap()[0].1;
+    assert_eq!(params, &json!({"sketch":sketch,"curves":["ridge"],"width":"10 mm","depth":"2 mm","flip":false}));
+    let (at, up) = crate::canvas::anchor(&h.app, &d).unwrap();
+    h.app.dialog = Some(d);
+    h.frames_after_preview(5);
+    assert_eq!(h.app.preview.answer(), Some(Ok(())));
+    h.step(&json!({"click":{"handle":"dialog:Flip"}})).unwrap();
+    h.frames_after_preview(5);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(crate::canvas::anchor(&h.app, d), Some((at, Some(-up.unwrap()))));
+    assert_eq!(crate::dialogs::preview_commands(&h.app, d).unwrap()[0].1["flip"], true);
+    h.step(&json!({"click":{"handle":"arrow"},"double":true})).unwrap();
+    h.frames_after_preview(5);
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1, *params);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.undo.len(), undo);
+    assert_eq!(flat(&mut h.app), blank);
+
+    h.call("ui.resize", json!({"width":800,"height":540}));
+    h.app.session.selection = vec![Sel::Feature { id: sketch }];
+    h.app.start("sheet.bead");
+    h.frames_after_preview(5);
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1, *params);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let formed = flat(&mut h.app);
+    assert_eq!(formed["cutouts"], blank["cutouts"]);
+    let b = &formed["beads"][0];
+    assert_eq!(b["direction"], "up");
+    assert_eq!(b["curve"], "ridge");
+    for (key, value) in [("width", 10.0), ("depth", 2.0), ("angle_deg", 45.0), ("base_radius", 1.0), ("crown_radius", 1.0), ("end_length", 6.0)] {
+        assert!((b[key].as_f64().unwrap() - value).abs() < 1e-8, "{key}: {b}");
+    }
+    let feature = b["feature"].as_u64().unwrap();
+    let mut edit = edit_dialog(&h.app, feature, None).unwrap();
+    let Kind::Sheet(Sm::Bead { form }) = &mut edit.kind else { panic!("bead editor") };
+    form.flip = true;
+    form.angle = "45 deg".into();
+    form.base_radius = "1 mm".into();
+    form.end_length = "6 mm".into();
+    let commands = apply_commands(&h.app, &edit).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    assert_eq!(commands[0].1["params"]["curves"], json!(["ridge"]));
+    assert_eq!(commands[0].1["params"]["sketch"], sketch);
+    run_all(&mut h.app, commands);
+    let down = flat(&mut h.app);
+    assert_eq!(down["beads"][0]["direction"], "down");
+    for key in ["start", "end", "feature"] {
+        assert_eq!(down["beads"][0][key], b[key]);
+    }
+    let again = edit_dialog(&h.app, feature, None).unwrap();
+    let Kind::Sheet(Sm::Bead { form }) = again.kind else { panic!("bead editor") };
+    assert!(form.flip && form.angle == "45 deg" && form.base_radius == "1 mm" && form.end_length == "6 mm");
+}
+
+#[test]
+fn bead_checks_the_selection_limits_and_preserves_the_chosen_shape_expressions() {
+    let (mut h, sketch) = bead_plate();
+    h.app.session.selection = vec![Sel::SketchCurve { id: "ridge".into(), sketch: Some(sketch) }];
+    h.app.start("sheet.bead");
+    let mut d = h.app.dialog.take().unwrap();
+    let draft = |d: &mut Dialog, field: fn(&mut bead::Form)| {
+        let Kind::Sheet(Sm::Bead { form }) = &mut d.kind else { panic!("bead editor") };
+        field(form);
+    };
+    draft(&mut d, |f| f.angle = "90 deg".into());
+    assert!(apply_commands(&h.app, &d).is_err());
+    draft(&mut d, |f| {
+        f.by_width = true;
+        f.crown_width = "2 * 3 mm".into();
+        f.crown_radius = "1 mm".into();
+        f.margin = "0 mm".into();
+    });
+    let p = &apply_commands(&h.app, &d).unwrap()[0].1;
+    assert_eq!(p["crown_width"], "2 * 3 mm");
+    assert!(p.get("angle").is_none());
+    assert_eq!(p["margin"], "0 mm");
+    draft(&mut d, |f| f.end_length = "-1 mm".into());
+    assert!(apply_commands(&h.app, &d).is_err());
+    draft(&mut d, |f| f.end_length.clear());
+    let line = d.inputs[0].items[0].clone();
+    d.inputs[0].items = vec![line.clone(); 201];
+    assert!(apply_commands(&h.app, &d).is_err());
+    d.inputs[0].items = vec![line, Sel::SketchCurve { id: "ridge".into(), sketch: Some(sketch + 1) }];
+    assert!(apply_commands(&h.app, &d).is_err());
+}

@@ -389,6 +389,15 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 }
                 values
             }
+            Sm::Bead { form } => vec![
+                &mut form.width,
+                &mut form.depth,
+                &mut form.crown_width,
+                &mut form.base_radius,
+                &mut form.crown_radius,
+                &mut form.end_length,
+                &mut form.margin,
+            ],
             Sm::Hem { length, gap, .. } => vec![length, gap],
             Sm::Fold { radius, .. } => vec![radius],
             Sm::Jog { offset, radius, .. } => vec![offset, radius],

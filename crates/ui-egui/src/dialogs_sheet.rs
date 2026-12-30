@@ -3,6 +3,8 @@
 //! Sheet Metal Rules (the rule manager) and Create Flat Pattern (a flat view of the part with
 //! its bend lines, the bend table and DXF export).
 
+pub(crate) mod bead;
+
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Accessory, Content, Control, Field, Report};
@@ -407,6 +409,19 @@ pub(crate) fn flange_corner_sources(before: &ModelState, after: &ModelState, edi
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
+        Bead("sheet.bead", "cmd.sheet_bead", [("ui.bead.lines", CURVES, true)],
+            FeatureKind::SheetBead { width, depth, angle, crown_width, base_radius, crown_radius, end_length, margin, flip, .. }) {
+            form: Box<bead::Form> = Box::new(bead::Form::new()) => Box::new(bead::Form {
+                width: width.to_string(), depth: depth.to_string(), flip: *flip,
+                angle: angle.as_deref().unwrap_or_default().into(),
+                crown_width: crown_width.as_deref().unwrap_or_default().into(),
+                by_width: crown_width.is_some(),
+                base_radius: base_radius.as_deref().unwrap_or_default().into(),
+                crown_radius: crown_radius.as_deref().unwrap_or_default().into(),
+                end_length: end_length.as_deref().unwrap_or_default().into(),
+                margin: margin.as_deref().unwrap_or_default().into(),
+            }),
+        } => json!({});
         Perforate("sheet.perforate", "ui.perforate_title", [("Body", BODIES | FACES, false)],
             FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, cut, .. }) {
             diameter: String = "3 mm".into() => diameter.to_string(),
@@ -635,6 +650,7 @@ impl Sm {
         Some(match self {
             Sm::Flange { ty: 1, height, .. } => ("Height", ValueKind::Length, height),
             Sm::Flange { ty: 2, distance, .. } => ("Distance", ValueKind::Length, distance),
+            Sm::Bead { form } => ("ui.depth", ValueKind::Length, &mut form.depth),
             Sm::Hem { length, .. } => ("Length", ValueKind::Length, length),
             Sm::Fold { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Sm::Jog { offset, .. } => ("Offset", ValueKind::Length, offset),
@@ -1563,6 +1579,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
             }
         }
         Sm::Flange { .. } => {} // The shared tool body emits the complete Flange declaration.
+        Sm::Bead { form } => enter |= form.rows(app, host),
         Sm::Perforate { diameter, pitch, margin, pattern, cut } => {
             enter |= render(
                 host,
@@ -2677,6 +2694,7 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
             }
             ("sheet.flange", p)
         }
+        Sm::Bead { form } => ("sheet.bead", form.params(app, items(inputs, 0))?),
         Sm::Hem { gap, .. } => {
             let edges = edge_points(inputs);
             if edges.is_empty() {
@@ -3154,6 +3172,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             }
             return Some((Kind::Sheet(k), ins, extra));
         }
+        FeatureKind::SheetBead { sketch, curves, shape, body, .. } => {
+            if let Some(name) = body {
+                extra.insert("body".into(), json!(name));
+            }
+            if let Some(shape) = shape {
+                extra.insert("shape".into(), json!(shape));
+            }
+            let form = Sm::simple_restore(kind)?;
+            let mut inputs = form.simple_inputs();
+            inputs.first_mut()?.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+            return Some((Kind::Sheet(form), inputs, extra));
+        }
         FeatureKind::SheetTab { sketch, profiles, body } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -3426,6 +3456,25 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
         if pts.len() >= 2 {
             painter.add(egui::Shape::closed_line(pts, Stroke::new(1.4, t.text)));
         }
+    }
+    // Forming marks come from the same flat result as the DXF. They are not cuts in the blank.
+    for bead in v["beads"].as_array().into_iter().flatten() {
+        let (Some(a), Some(b)) = (read(&bead["start"]), read(&bead["end"])) else { continue };
+        let (a, b) = (to(a), to(b));
+        let (color, direction) = if bead["direction"] == "down" { (down_col, "↓") } else { (up_col, "↑") };
+        let mut outline: Vec<_> = bead["footprint"].as_array().into_iter().flatten().filter_map(read).map(to).collect();
+        if let Some(first) = outline.first().copied() {
+            outline.push(first);
+            painter.extend(egui::Shape::dashed_line(&outline, Stroke::new(1.4, color), 5.0, 3.0));
+        }
+        painter.line_segment([a, b], Stroke::new(1.0, color));
+        painter.text(
+            a.lerp(b, 0.5),
+            Align2::CENTER_BOTTOM,
+            format!("{} {direction}", tr!(app, "cmd.sheet_bead")),
+            FontId::proportional(t.font_body),
+            color,
+        );
     }
     // A cut of no width (a tear bend relief, or where a split edge's stretches part) is cut
     // along beside the outline: drawn as the outline is.

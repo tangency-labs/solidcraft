@@ -66,6 +66,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
     if crate::dialogs::one_axis_angle_plane(&app.session, d).is_some() {
         return crate::dialogs::angle_axis(app, d).map(|(origin, _)| (origin, None));
     }
+    if let Kind::Sheet(crate::dialogs_sheet::Sm::Bead { form }) = &d.kind {
+        let Sel::Face { body, index, point } = crate::dialogs_sheet::bead::panel(&app.session, d)? else { return None };
+        let (_, outward) = crate::dialogs::planar_face(&app.session, &body, index)?;
+        return Some((point, Some(if form.flip { -outward } else { outward })));
+    }
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
@@ -2153,6 +2158,9 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         *direction = reversed;
         smart.manual_dir = true;
         *auto_op = false;
+    }
+    if reverse && let Kind::Sheet(crate::dialogs_sheet::Sm::Bead { form }) = &mut d.kind {
+        form.flip = !form.flip;
     }
     // A double-click that just reversed the direction leaves Distance 2's side to the next frame.
     if dot_drawn
