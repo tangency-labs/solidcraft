@@ -617,16 +617,18 @@ fn a_shallow_dome_comes_free() {
 }
 
 /// The dome is too small for the pieces of the coarser pass, so nothing is known of how far off what lies
-/// under it is. That is told, and not taken for no error at all.
+/// under it is. That is told, and not taken for no error at all. Nor does it take away what the finer
+/// pass found free beside the dome, though the dome's stand-in, a box round all of the ball, lies over it.
 #[test]
 fn an_error_that_was_not_measured_is_not_told() {
     let ball = sphere(v(0.0, 0.0, 20.0), 10.0).unwrap();
     // The lowest part of a ball of radius 10, with a rim of radius 3, over a plate.
     let rim = 20.0 - 91f64.sqrt();
     let cap = cut(&ball, &block([-20.0, -20.0, rim], [40.0; 3]));
-    let plate = block([-10.0, -10.0, 0.0], [20.0, 20.0, 5.0]);
+    let plate = block([-14.0, -10.0, 0.0], [20.0, 20.0, 5.0]);
+    let beside = cylinder(v(8.0, -3.0, 2.0), Vec3::Y, 1.0, 6.0).unwrap();
     let apart = transform(&slanted(), v(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
-    let body = join_apart(&[plate, cap, apart]).unwrap().unwrap();
+    let body = join_apart(&[plate, cap, beside, apart]).unwrap().unwrap();
     let report = check(&body, Z);
     let of = |area: f64| {
         let found = faces(&report, |f| f.undercut > 0.0 && (f.area.unwrap() - area).abs() < 0.01);
@@ -640,6 +642,13 @@ fn an_error_that_was_not_measured_is_not_told() {
     // The hole at 45° is nowhere near: 2π × 4 × 20√2.
     let hole = of(160.0 * 2f64.sqrt() * PI);
     assert!(hole.error.is_some_and(|e| e > 0.0), "{hole:?}");
+    // The rod beside the plate, 2π × 6: one half comes free each way.
+    let rod = faces(&report, |f| (f.area.unwrap() - 12.0 * PI).abs() < 0.01);
+    let [rod] = rod[..] else { panic!("{rod:?} {report:#?}") };
+    let rod = &report.faces[rod];
+    near(rod.side_a, 6.0 * PI, 0.01 * 6.0 * PI);
+    near(rod.side_b, 6.0 * PI, 0.01 * 6.0 * PI);
+    assert_eq!((rod.approximate, rod.error, rod.unchecked), (true, None, 0.0));
     assert_eq!(totals(&report)[4..], [0.0; 3]);
 }
 
@@ -949,17 +958,65 @@ fn samples(body: &Body, f: usize) -> Option<Vec<Sample>> {
     found.unwrap().flatten()
 }
 
-/// Whether the ray may meet face `f`, a plane or a round one. `false` is a proof: nothing of the
-/// ray lies on the face's surface inside its box and, on a round face, between its two ends.
+/// How far a point lies outside a cone, a ball or a ring that is not trimmed, below 0 inside. On the
+/// way between two points it changes by no more than their distance.
+fn outside(surface: FaceSurface, p: Vec3) -> Option<f64> {
+    let from_axis = |on: Vec3, axis: Vec3| {
+        let h = (p - on).dot(axis);
+        [(p - on - axis * h).length(), h]
+    };
+    match surface {
+        FaceSurface::Sphere { center, radius } => Some((p - center).length() - radius),
+        FaceSurface::Cone { apex, axis, half_angle } => {
+            let [r, h] = from_axis(apex, axis.vec());
+            Some(r * half_angle.det_cos() - h * half_angle.det_sin())
+        }
+        FaceSurface::Torus { center, axis, major, minor } if major > minor => {
+            let [r, h] = from_axis(center, axis.vec());
+            Some((r - major).det_hypot(h) - minor)
+        }
+        _ => None,
+    }
+}
+
+/// Where the ray meets such a surface within `reach`, each place to 1e-7. `None` if it can't be told.
+fn curved_meetings(surface: FaceSurface, from: Vec3, d: Vec3, reach: f64) -> Option<Vec<f64>> {
+    let off = |t: f64| outside(surface, from + d * t);
+    let mut stretches = vec![(0.0, off(0.0)?, reach, off(reach)?)];
+    let (mut met, mut looked) = (Vec::new(), 0);
+    while let Some((a, at_a, b, at_b)) = stretches.pop() {
+        // Too far off at both ends for the way between them to get there and back.
+        if at_a * at_b > 0.0 && at_a.abs() + at_b.abs() > b - a {
+            continue;
+        }
+        let t = a.midpoint(b);
+        if b - a < 1e-7 {
+            met.push(t);
+            continue;
+        }
+        looked += 1;
+        if looked > 10_000 {
+            return None;
+        }
+        let at_t = off(t)?;
+        stretches.extend([(a, at_a, t, at_t), (t, at_t, b, at_b)]);
+    }
+    Some(met)
+}
+
+/// Whether the ray may meet face `f`. `false` is a proof: nothing of the ray lies on the face's surface
+/// inside its box and, on a round cylinder, between its two ends or, on a cone, a ball or a ring, on the
+/// face itself.
 fn may_meet(body: &Body, query: &Query<'_>, f: usize, from: Vec3, d: Vec3) -> bool {
-    let (met, axial) = match face_surface(body, f) {
+    let surface = face_surface(body, f);
+    let (met, axial, curved) = match surface {
         Some(FaceSurface::Plane { normal, point }) => {
             let n = normal.vec();
             let across = n.dot(d);
             if across.abs() < 1e-12 {
                 return true;
             }
-            (vec![n.dot(point - from) / across], None)
+            (vec![n.dot(point - from) / across], None, false)
         }
         Some(FaceSurface::Cylinder { origin, axis, radius }) => {
             let axis = axis.vec();
@@ -973,9 +1030,13 @@ fn may_meet(body: &Body, query: &Query<'_>, f: usize, from: Vec3, d: Vec3) -> bo
             let Some(ends) = query.cylinder_axial_extent(f, 1e-6).filter(|ends| ends.within_tolerance) else { return true };
             let square = b * b - a * c;
             let met = if square < 0.0 { Vec::new() } else { [-1.0, 1.0].map(|side| (-b + side * square.sqrt()) / a).to_vec() };
-            (met, Some((origin, axis, ends.range)))
+            (met, Some((origin, axis, ends.range)), false)
         }
-        _ => return true,
+        Some(surface) => match curved_meetings(surface, from, d, REACH) {
+            Some(met) => (met, None, true),
+            None => return true,
+        },
+        None => return true,
     };
     let around = body.face_boxes().unwrap()[f];
     met.into_iter().any(|t| {
@@ -987,6 +1048,21 @@ fn may_meet(body: &Body, query: &Query<'_>, f: usize, from: Vec3, d: Vec3) -> bo
                 let h = (p - origin).dot(axis);
                 lo - 1e-4 <= h && h <= hi + 1e-4
             })
+            && (!curved || query.face_contains(f, p, 1e-4))
+    })
+}
+
+/// Longer than any ray inside the box round one of the parts.
+const REACH: f64 = 200.0;
+
+/// Whether the ray surely passes through face `f`, a cone, a ball or a ring: the kernel meets no ring
+/// with a ray.
+fn passes_through(body: &Body, query: &Query<'_>, f: usize, from: Vec3, d: Vec3) -> bool {
+    let met = face_surface(body, f).and_then(|surface| curved_meetings(surface, from, d, REACH));
+    met.into_iter().flatten().any(|t| {
+        let p = from + d * t;
+        let normal = query.face_uv(f, p, 1e-6).filter(|_| query.face_contains(f, p, 1e-6)).and_then(|uv| query.face_normal(f, uv));
+        normal.is_some_and(|n| n.dot(d).abs() > 1e-3)
     })
 }
 
@@ -994,14 +1070,22 @@ fn may_meet(body: &Body, query: &Query<'_>, f: usize, from: Vec3, d: Vec3) -> bo
 /// not only touching it. `None` if there is no clear answer.
 fn meets(body: &Body, query: &Query<'_>, from: Vec3, d: Vec3) -> Option<bool> {
     let (hits, untested) = query.ray_known(from, d, 1e-6, f64::INFINITY);
-    // Only the first face the kernel couldn't answer for is named, so it and all after it are
-    // looked at. The kernel gives no answer for some rays that pass well clear of a slanted hole.
-    let mut unclear = untested.is_some_and(|first| (first..body.face_count()).any(|f| may_meet(body, query, f, from, d)));
+    let mut unclear = false;
     for (_, face, point) in hits {
         match query.face_uv(face, point, 1e-6).and_then(|uv| query.face_normal(face, uv)) {
             Some(n) if n.dot(d).abs() > 1e-6 => return Some(true),
             Some(_) => {}
             None => unclear = true,
+        }
+    }
+    // Only the first face the kernel couldn't answer for is named, so it and all after it are
+    // looked at. The kernel gives no answer for some rays that pass well clear of a slanted hole.
+    for f in untested.map_or(0..0, |first| first..body.face_count()) {
+        if may_meet(body, query, f, from, d) {
+            if passes_through(body, query, f, from, d) {
+                return Some(true);
+            }
+            unclear = true;
         }
     }
     (!unclear).then_some(false)
@@ -1054,13 +1138,33 @@ fn drilled() -> Body {
     join(&cut(&cut(&block([0.0; 3], [60.0, 50.0, 40.0]), &first), &second), &pin)
 }
 
+/// The same block with a cone, a ball and a ring half sunk into it: the cone and the ring slanted in its
+/// top, the ball in its side x = 60. Standing out of it, or cut into it.
+fn with_curves(op: BoolOp) -> Body {
+    let tilted = |tool: &Body, axis: Vec3, at: Vec3| transform(tool, at, Vec3::ZERO, axis, 0.5).unwrap();
+    // 24 long, its radius 8 at the lower end and 4 at the upper one.
+    let cone = tilted(&turned(&[[0.0, -12.0], [8.0, -12.0], [4.0, 12.0], [0.0, 12.0]]), Vec3::X, v(15.0, 20.0, 40.0));
+    let ring = tilted(&torus(Vec3::ZERO, 10.0, 3.0).unwrap(), Vec3::Y, v(40.0, 30.0, 40.0));
+    let ball = sphere(v(60.0, 25.0, 20.0), 9.0).unwrap();
+    let block = block([0.0; 3], [60.0, 50.0, 40.0]);
+    [cone, ball, ring].iter().fold(block, |body, tool| boolean(&body, tool, op).unwrap().unwrap())
+}
+
 /// The report against rays sent from a grid on every face, which share nothing with its method.
 #[test]
 fn undercuts_agree_with_rays() {
     assert_normals_point_out();
     let (mut compared, mut with_undercut, mut unchecked) = (0, 0, 0);
     let (mut skipped, mut wrong, mut table) = (Vec::new(), Vec::new(), Vec::new());
-    for (name, body) in [("arm", arm()), ("jar", jar()), ("drilled", drilled())] {
+    let parts = [
+        ("arm", arm()),
+        ("jar", jar()),
+        ("drilled", drilled()),
+        ("ball on a post", ball_on_a_post()),
+        ("curves joined", with_curves(BoolOp::Union)),
+        ("curves cut", with_curves(BoolOp::Cut)),
+    ];
+    for (name, body) in parts {
         let query = Query::of(&body);
         for pull in [Z, [0.3, 0.2, 1.0], [0.01, 0.005, 1.0]] {
             let report = check(&body, pull);
@@ -1072,6 +1176,8 @@ fn undercuts_agree_with_rays() {
                     skipped.push(format!("{at}: its points can't be read"));
                     continue;
                 };
+                // So that "not on the face" is an answer, and not one the kernel fails to give.
+                assert!(points.iter().all(|s| query.face_contains(f, s.point, 1e-4)), "{at}");
                 let area = body.face_area(f).unwrap().unwrap();
                 let (mut sampled, mut stuck, mut unclear) = (0.0, 0.0, 0.0);
                 for s in &points {
@@ -1115,11 +1221,13 @@ fn undercuts_agree_with_rays() {
     }
     println!("{}\nunchecked: {unchecked}; skipped: {skipped:#?}", table.join("\n"));
     assert!(wrong.is_empty(), "{wrong:#?}\nskipped: {skipped:#?}");
-    // By hand the parts have 10, 7 and 10 faces, 81 over the three pulls, of which 2 may be skipped. Each
-    // part and pull traps at least 3 faces (the arm: under its roof, the top below it and the post's
-    // side; the jar: the cavity's wall, floor and roof; the third: both holes and the rod), 27 in all.
+    // By hand the parts have 10, 7, 10, 8, 10 and 10 faces, more where the kernel parts a round one at its
+    // seam: 165 over the three pulls, of which 2 may be skipped. Each part and pull traps at least 3 faces,
+    // 54 in all. The arm: under its roof, the top below it and the post's side. The jar: the cavity's
+    // wall, floor and roof. The third: both holes and the rod. The ball, its post and the plate. The cone
+    // and the ring that lean, and the top below them. The cavities of the cone, the ball and the ring.
     assert!(
-        compared >= 79 && with_undercut >= 27,
+        compared >= 163 && with_undercut >= 54,
         "{compared} compared, {with_undercut} undercut, {unchecked} unchecked: {table:#?}\nskipped: {skipped:#?}"
     );
 }

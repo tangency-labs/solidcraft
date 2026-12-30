@@ -1131,6 +1131,8 @@ mod tests {
         for mut cutter in [Cutter::fine(Vec3::Z), Cutter::coarse(Vec3::Z)] {
             let off = cutter.read(&ball, 0, 0, 1.05 * area, &mut Poll::new(&stopped, None));
             assert!(matches!(off, Ok(Err(Reason::NotCovered))));
+            // They leave as much room for the others as before.
+            assert_eq!(cutter.left, MOST_PIECES_BODY);
         }
         Ok(())
     }
