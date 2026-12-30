@@ -7864,12 +7864,14 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
-    /// The feature ids a pasted copy of a feature with `least_face_piece_order` reads as its
-    /// original's when it orders its pieces by their least face name, saved as `[[copy, original]]`.
-    /// Names compare as text, where `F10:` comes before `F8:`: read with the copy's own numbers, its
-    /// pieces could sort in another order than the original's, which the copied body names mean.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub least_face_ids: Vec<(u64, u64)>,
+    /// The number of the feature this one is a pasted copy of, as that feature reads it, on each
+    /// feature of a paste that copies a feature with `least_face_piece_order`. Such a copy orders
+    /// its pieces by their least face name read with these numbers instead of the copies' own
+    /// (`lineage::pasted_numbers`). Names compare as text, where `F10:` comes before `F8:`: read
+    /// with the copies' numbers, its pieces could sort in another order than the original's, which
+    /// the copied body names mean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub least_face_id: Option<u64>,
     /// A side made from sketch lines that meet a hair off straight is named from geometry, as
     /// 0.72.0 and before named it, instead of by those lines (#35622). Set on the sketches of
     /// designs saved before then, whose stored names mean that.
@@ -11638,7 +11640,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
-            least_face_ids: Vec::new(),
+            least_face_id: None,
             guessed_side_names: false,
             numbered_piece_order: false,
             name_kept_by: None,

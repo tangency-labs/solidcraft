@@ -2076,8 +2076,8 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// (#21552); the faces the feature made are named after the feature itself, so they stay where
 /// they are. A feature saved before then (`Feature::least_face_piece_order`), or one that split
 /// a body it made itself, orders its pieces by their least face name alone, as builds before
-/// then did; a pasted copy of one reads the names with its original's feature numbers
-/// (`Feature::least_face_ids`), and so orders its pieces as the original does. One saved while
+/// then did; a pasted copy of one reads the names with its original's feature numbers,
+/// `as_original` ([`pasted_numbers`]), and so orders its pieces as the original does. One saved while
 /// bodies past [`crate::naming::MAX_DEPTH`] features had their faces numbered
 /// (`Feature::numbered_piece_order`) reads those numbers here.
 ///
@@ -2102,6 +2102,7 @@ pub(crate) fn order_lumps(
     bodies: &mut [crate::ModelBody],
     origin: &Arc<crate::naming::NamingOrigin>,
     split_chose: bool,
+    as_original: &std::collections::BTreeMap<u64, u64>,
 ) -> Option<Vec<(u64, String)>> {
     let mut kept_by = Vec::new();
     let splits = matches!(origin.feature.kind, crate::FeatureKind::Split { .. });
@@ -2129,7 +2130,6 @@ pub(crate) fn order_lumps(
     if record.is_some() {
         gather_separated(bodies, origin.feature.id, &mut families);
     }
-    let as_original: std::collections::BTreeMap<u64, u64> = origin.feature.least_face_ids.iter().copied().collect();
     let mut prepared: Vec<Prepared> = Vec::new();
     for members in families.into_iter().filter(|m| m.len() > 1) {
         let feature = members.first().and_then(|i| bodies.get(*i)).map(|b| b.feature);
@@ -2144,7 +2144,7 @@ pub(crate) fn order_lumps(
         // The faces the body had before the feature, by stem (`None`: order by the least face
         // name alone).
         let had = if origin.feature.least_face_piece_order { None } else { faces_before(bodies, &members, origin) };
-        let key = |b: &crate::ModelBody| piece_key(b, origin, had.as_ref(), &as_original);
+        let key = |b: &crate::ModelBody| piece_key(b, origin, had.as_ref(), as_original);
         let keys: Option<Vec<(PieceKey, usize)>> = members.iter().map(|i| bodies.get(*i).and_then(key).map(|k| (k, *i))).collect();
         let Some(mut keys) = keys else { continue };
         keys.sort();
@@ -2645,6 +2645,18 @@ fn named_faces(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>) 
     names_as_saved(&named, &origin.feature)
 }
 
+/// The numbers [`order_lumps`] reads the face names of `f`'s pieces with, where `f` is a pasted
+/// copy that orders them by their least face name alone: the number of each feature of `doc` that a
+/// paste of an older design's features made, with the number of the feature it is a copy of
+/// (`Feature::least_face_id`). The names of a copy's pieces name the features pasted with it, so
+/// read with these they are its original's names. None for any other feature.
+pub(crate) fn pasted_numbers(doc: &crate::Document, f: &crate::Feature) -> std::collections::BTreeMap<u64, u64> {
+    if !f.least_face_piece_order || f.least_face_id.is_none() {
+        return std::collections::BTreeMap::new();
+    }
+    doc.features.iter().filter_map(|g| Some((g.id, g.least_face_id?))).collect()
+}
+
 /// What [`order_lumps`] sorts a piece by: whether it holds none of the faces of the body it was
 /// split from (a mirrored copy, a tool's material a join split off: it comes after those that
 /// do), the least name of the faces the feature made on it (`None`, which sorts first, for a
@@ -2656,7 +2668,7 @@ type PieceKey = (bool, Option<String>, String);
 /// of the face names of the body it was split from, as it was before the feature
 /// ([`faces_before`]). `None` for a piece without faces. Without `had`, a feature number of
 /// `as_original` is read as the one it is paired with: a copy's names are read as its
-/// original's (`Feature::least_face_ids`).
+/// original's ([`pasted_numbers`]).
 fn piece_key(
     b: &crate::ModelBody,
     origin: &Arc<crate::naming::NamingOrigin>,

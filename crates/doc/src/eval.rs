@@ -3281,7 +3281,7 @@ impl ModelState {
         let mut kept_by = None;
         if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
             if !f.shell_piece_order {
-                kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin, split_chose);
+                kept_by = crate::lineage::order_lumps(&mut self.bodies, &origin, split_chose, &crate::lineage::pasted_numbers(doc, f));
             } else {
                 crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
             }
@@ -7424,7 +7424,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
-        least_face_ids,
+        least_face_id,
         guessed_side_names,
         numbered_piece_order,
         name_kept_by,
@@ -7479,7 +7479,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
-        && *least_face_ids == b.least_face_ids
+        && *least_face_id == b.least_face_id
         && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
         && *name_kept_by == b.name_kept_by

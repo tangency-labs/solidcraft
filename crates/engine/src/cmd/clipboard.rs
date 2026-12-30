@@ -601,6 +601,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
     let renames = s.clipboard_doc.as_ref().map(|copied| copied.body_renames_to(&s.doc)).unwrap_or_default();
     let mut turned: Vec<Turned> = Vec::new();
+    // The number each copied feature's names read as (below).
+    let read_as: BTreeMap<u64, u64> = feats.iter().map(|f| (f.id, f.least_face_id.unwrap_or(f.id))).collect();
     for f in feats {
         // A Form that follows its source: whether this paste copies everything it is rebuilt
         // from too (its source, and what a revolve's axis is on), the Form's placement, and its
@@ -1000,13 +1002,6 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.kernel_piece_order = f.kernel_piece_order;
             nf.shell_piece_order = f.shell_piece_order && !anew && splits_own;
             nf.least_face_piece_order = f.least_face_piece_order && !anew && splits_own;
-            // An older design orders a body's pieces by their least face name, and names compare as
-            // text, where `F10:` comes before `F8:`. The copy reads each copied feature's new number
-            // as its original reads the old one, so its pieces take its body names in the same order.
-            if nf.least_face_piece_order {
-                let read: BTreeMap<u64, u64> = f.least_face_ids.iter().copied().collect();
-                nf.least_face_ids = sketches.iter().map(|(from, to)| (*to, read.get(from).copied().unwrap_or(*from))).collect();
-            }
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -1033,6 +1028,18 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         names.insert(f.name.clone(), new_name.clone());
         made.push(Pasted { id, name: new_name, from: f.name.clone() });
+    }
+    // An older design orders a body's pieces by their least face name, and names compare as text,
+    // where `F10:` comes before `F8:`. A copy that keeps that order reads the number of each feature
+    // pasted with it as its original's (as the original reads it), so its pieces take its body names
+    // in the same order. Each pasted feature stores its one number.
+    if made.iter().any(|pasted| s.doc.feature(pasted.id).is_some_and(|f| f.least_face_piece_order)) {
+        let doc = s.doc_mut();
+        for (from, to) in &sketches {
+            if let Some(nf) = doc.feature_mut(*to) {
+                nf.least_face_id = Some(read_as.get(from).copied().unwrap_or(*from));
+            }
+        }
     }
     // A copy's dimension or input that names an original's dimension or input names the copy's
     // instead, as a copy into a new component does: changing or deleting the original leaves the
@@ -2406,6 +2413,44 @@ mod tests {
                     assert!((a - b).abs() < 1e-6, "{name} moved, {when}: {original} at x = {a}, {copy} at x = {b}");
                 }
             }
+        }
+    }
+
+    /// A paste that keeps an older design's order of pieces stores one number on each feature it
+    /// makes: the number of the feature it is a copy of (`least_face_id`). Each copy that kept the
+    /// order stored a pair for every feature pasted before it, which grows with the square of the
+    /// paste: four pastes of 1,000 such features stored 2,002,000 pairs, more than the 2,000,000
+    /// arrays a design may hold where face anchors are looked for, and the saved design did not open.
+    /// Here the 0.50.0 bar of the test above, `Body2` moved up 50, its 6 features pasted 4 times
+    /// (copies numbered 7 to 30) and 5 of the first copies pasted again (31 to 35): 4 · 6 + 5 = 29
+    /// numbers, the copy of the first copy's cut reading as the original cut, 5. Saved and opened
+    /// again, each copy lifts its piece at x = 85 by 50, as the original does.
+    #[test]
+    fn repeated_pastes_of_an_older_design_store_one_number_a_feature() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slotted-bar-behind-a-box-0.50.0.sc");
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        run(&mut s, "solid.move", json!({"bodies": ["Body2"], "translate": [0, 0, 50], "name": "Up"}));
+        run(&mut s, "timeline.copy", json!({"features": ["Box1", "Sketch1", "Extrude1", "Sketch2", "Extrude2", "Up"]}));
+        for k in 1..=4 {
+            let r = run(&mut s, "timeline.paste", json!({"translate": [0, 200 * k, 0]}));
+            assert_eq!(r["errors"], json!([]), "{r}");
+        }
+        run(&mut s, "timeline.copy", json!({"features": ["Sketch1 (2)", "Extrude1 (2)", "Sketch2 (2)", "Extrude2 (2)", "Up (2)"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 1000, 0]}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        let cut = r["pasted"].as_array().unwrap().iter().find(|p| p["from"] == "Extrude2 (2)").unwrap()["id"].clone();
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let features = saved["features"].as_array().unwrap();
+        let stored: Vec<&Value> = features.iter().filter_map(|f| f.get("least_face_id")).collect();
+        assert!(stored.len() == 29 && stored.iter().all(|n| n.is_u64()), "{stored:?}");
+        assert!(features.iter().all(|f| f.get("least_face_ids").is_none()));
+        assert_eq!(features.iter().find(|f| f["id"] == cut).unwrap()["least_face_id"], json!(5));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let want = [[2000.0, 10.0, 5.0, 5.0], [3000.0, 85.0, 5.0, 55.0], [3500.0, 42.5, 5.0, 5.0]];
+        for from in [0.0, 200.0, 400.0, 600.0, 800.0, 1200.0] {
+            let got: Vec<_> = bodies_past(&mut reopened, from).into_iter().filter(|b| b[1] < 200.0).collect();
+            assert!(alike(&got, &want), "from y = {from}: {got:?}, not {want:?}");
         }
     }
 

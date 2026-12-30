@@ -216,9 +216,9 @@ order. Features added later name their pieces after their faces.
 
 Features saved before the pieces of a cut body were ordered first by the faces the cut made order
 them by their least face name alone (`Feature::least_face_piece_order`). Names compare as text,
-where `F10:` comes before `F8:`, so a pasted copy of such a feature reads its pasted features'
-numbers as its original's (`Feature::least_face_ids`): its pieces take its body names in the
-original's order.
+where `F10:` comes before `F8:`, so a pasted copy of such a feature reads the numbers of the
+features pasted with it as their originals' (each stores its original's, `Feature::least_face_id`):
+its pieces take its body names in the original's order.
 
 ## Not done yet
 
