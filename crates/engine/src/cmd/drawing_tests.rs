@@ -371,7 +371,7 @@ fn a_new_drawing_takes_its_designs_standard() {
 
     // The plate is 40 mm long: no trailing zeros in millimetres, kept in inches (40 / 25.4 = 1.5748).
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(inch.id)}));
-    let front = ids::encode(inch.views[0].id);
+    let front = inch.views.iter().find(|view| matches!(view.kind, ViewKind::Base { .. })).map(|view| ids::encode(view.id)).unwrap();
     let length = json!({"view": front, "kind": {"linear": {"a": [0, 0, 0], "b": [40, 0, 0], "direction": "horizontal"}}});
     let id = run(&mut s, "drawing.dimension.add", length)["dimension"].clone();
     for (units, decimals, text) in [("mm", 2, "40"), ("in", 2, "1.57"), ("in", 1, "1.6")] {
