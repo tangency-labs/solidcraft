@@ -468,6 +468,7 @@ pub mod semantic_content;
 pub mod settings_profiles;
 #[cfg(test)]
 mod settings_profiles_tests;
+mod sharp_text;
 pub mod sheet_rule_library;
 pub(crate) mod sheet_views;
 pub mod shell;
@@ -7382,6 +7383,7 @@ impl SolveApp {
             solidcraft_theme::apply(ctx);
             self.styled = true;
         }
+        crate::sharp_text::apply(ctx, !self.preferences.text_smoothing);
     }
 
     /// The preferences that set how the window looks (zoom, theme, colour vision), for the

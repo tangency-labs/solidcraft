@@ -150,6 +150,7 @@ const PROFILE_KEYS: &[&str] = &[
     "smooth_wheel_zoom",
     "status_bar",
     "suppress_sketch_snap",
+    "text_smoothing",
     "theme",
     "theme_day",
     "theme_follow",

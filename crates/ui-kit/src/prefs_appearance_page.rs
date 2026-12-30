@@ -122,6 +122,8 @@ pub trait AppearanceHost {
     fn font_family_row(&mut self, _ui: &mut Ui) {}
     /// The buttons beside the font chooser: choose a font file, go back to the built-in font.
     fn font_file_row(&mut self, _ui: &mut Ui) {}
+    /// The host's own text settings, right under the font and its sample: by default none.
+    fn text_rows(&mut self, _ui: &mut Ui) {}
     /// Figures under the colour vision mode, drawn in `mode`, the mode being chosen: by default the
     /// status colours and what the modes recolour ([`crate::prefs_appearance_figures`]).
     fn colour_vision_samples(&mut self, ui: &mut Ui, mode: ColorVision) {
@@ -216,6 +218,7 @@ fn scale(s: &mut AppearanceSettings, host: &mut impl AppearanceHost, ui: &mut Ui
                 font_rows(host, ui);
             }
         }
+        host.text_rows(ui);
     });
 }
 

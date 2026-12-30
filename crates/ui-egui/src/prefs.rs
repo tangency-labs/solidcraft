@@ -8781,6 +8781,7 @@ mod tests {
             ("insert_lists_open_designs", json!(false), PAGE_DESIGN),
             ("theme", json!("light"), PAGE_APPEARANCE),
             ("ui_scale", json!(1.25), PAGE_APPEARANCE),
+            ("text_smoothing", json!(false), PAGE_APPEARANCE),
             ("ui_font", json!("test font"), PAGE_APPEARANCE),
             ("layout", json!("compact"), PAGE_LAYOUT),
             ("live_panel_drag_preview", json!(false), PAGE_LAYOUT),
@@ -16470,6 +16471,35 @@ mod ui_scale_regression_tests {
         h.call("ui.prefs", json!({"button":"cancel"}));
         assert_eq!(h.app.preferences.ui_scale, 1.0, "Cancel restores the original scale");
         assert_eq!(h.ctx.zoom_factor(), 1.0);
+    }
+
+    /// #2648: sharp text reaches the window's letters at once, stays through a change of theme, is
+    /// saved, and leaves smooth text as it was when it is switched back.
+    #[test]
+    fn sharp_text_reaches_the_window_and_stays_through_a_theme_change() {
+        let mut h = crate::scenario::Harness::new();
+        let options = |h: &crate::scenario::Harness| {
+            let options = h.ctx.global_style().visuals.text_options;
+            (options.subpixel_binning, options.font_hinting)
+        };
+        h.frames(2);
+        assert_eq!(options(&h), (true, true), "smooth to start with, as egui draws text");
+        h.call("ui.prefs", json!({"text_smoothing": false}));
+        h.frames(2);
+        assert_eq!(options(&h), (false, true));
+        h.call("ui.prefs", json!({"theme": "light"}));
+        h.frames(2);
+        assert_eq!(options(&h), (false, true), "a new theme keeps it");
+
+        let saved = h.app.prefs();
+        h.app.load_prefs(&saved);
+        assert!(!h.app.preferences.text_smoothing);
+
+        h.call("ui.prefs", json!({"open": "Interface"}));
+        super::reveal_preference(&mut h, "prefs:text_smoothing");
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        h.frames(2);
+        assert_eq!(options(&h), (true, true));
     }
 }
 
