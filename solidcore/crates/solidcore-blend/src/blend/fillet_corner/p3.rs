@@ -1214,22 +1214,22 @@ impl FilletCorner {
                             BlendCornerEvent::End,
                             BlendEnd::Open,
                         ))
-                    } else if crate::blend::blend_corner::end::end_at_smooth_vertex_or_steep_end(
-                        k,
-                        b,
-                        vertex,
-                        eu0,
-                        &all_eus,
-                        tan_tol_deg,
-                        earlier_pass_faces,
-                        crate::blend::blend_corner::end::SteepEnds {
-                            size,
-                            taken: Some(&runs_up),
-                            ..steep
-                        },
-                    )? {
-                        let past = if constant_offsets(eu0) {
-                            crate::blend::blend_corner::end::bend::ends_on_the_face_past_a_bend(
+                    } else {
+                        use crate::blend::blend_corner::end::{
+                            bend, end_at_smooth_vertex, end_at_smooth_vertex_or_steep_end,
+                            SteepEnds,
+                        };
+                        let smooth = end_at_smooth_vertex(
+                            k,
+                            b,
+                            vertex,
+                            eu0,
+                            &all_eus,
+                            tan_tol_deg,
+                            earlier_pass_faces,
+                        )?;
+                        let past = if smooth && constant_offsets(eu0) {
+                            bend::ends_on_the_face_past_a_bend(
                                 k,
                                 b,
                                 vertex,
@@ -1240,6 +1240,24 @@ impl FilletCorner {
                         } else {
                             None
                         };
+                        // where that End has no room on the edges past the bend, the blend may
+                        // run up a steep end face, over their far ends (#41815)
+                        let stops = smooth
+                            && (past.is_some()
+                                || end_at_smooth_vertex_or_steep_end(
+                                    k,
+                                    b,
+                                    vertex,
+                                    eu0,
+                                    &all_eus,
+                                    tan_tol_deg,
+                                    earlier_pass_faces,
+                                    SteepEnds {
+                                        size,
+                                        taken: Some(&runs_up),
+                                        ..steep
+                                    },
+                                )?);
                         if let Some(reach) = past {
                             // Not the fork's (tangency-labs/solidcraft#43530): the edge bends at
                             // the vertex, a corner of the part: the End is on the face past it,
@@ -1253,7 +1271,7 @@ impl FilletCorner {
                                 .min(crate::blend::blend_corner::end::bend::SMOOTH_BEND);
                             corner.bend_reach = reach;
                             Some(corner)
-                        } else {
+                        } else if stops {
                             // The fork's (41a39ec): a blended edge running on tangentially into
                             // an edge of its convexity not blended ends at the smooth vertex,
                             // cut square to its edge there (MakeEndAtSmoothVertex: its own
@@ -1263,38 +1281,38 @@ impl FilletCorner {
                                 BlendCornerEvent::End,
                                 BlendEnd::AtSmooth,
                             ))
-                        }
-                    } else {
-                        // Not the fork's (#29842): a blended edge continuing tangentially into
-                        // an edge of the opposite convexity where its other side meets a knife
-                        // edge folded away from the blend (e.g. a tab overhanging a rounded
-                        // edge) has no transverse end face; cap it on the plane through the
-                        // vertex (`MakeEndAtSmoothVertex`). If the curvature probe is
-                        // `Unmeasurable`, keep the existing `NByOne` path rather than turning
-                        // an existing corner into a failure.
-                        match crate::blend::blend_corner::end::end_at_knife_overhang(
-                            k,
-                            b,
-                            vertex,
-                            eu0,
-                            &all_eus,
-                            tan_tol_deg,
-                            earlier_pass_faces,
-                        )? {
-                            crate::blend::blend_corner::end::KnifeOverhang::Capped => {
-                                Some(blend_corner(
-                                    FilletCornerKind::NByTwo,
-                                    BlendCornerEvent::End,
-                                    BlendEnd::Capped,
-                                ))
-                            }
-                            crate::blend::blend_corner::end::KnifeOverhang::NotApplicable
-                            | crate::blend::blend_corner::end::KnifeOverhang::Unmeasurable => {
-                                Some(blend_corner(
-                                    FilletCornerKind::NByOne,
-                                    BlendCornerEvent::End,
-                                    BlendEnd::OnEndFace,
-                                ))
+                        } else {
+                            // Not the fork's (#29842): a blended edge continuing tangentially into
+                            // an edge of the opposite convexity where its other side meets a knife
+                            // edge folded away from the blend (e.g. a tab overhanging a rounded
+                            // edge) has no transverse end face; cap it on the plane through the
+                            // vertex (`MakeEndAtSmoothVertex`). If the curvature probe is
+                            // `Unmeasurable`, keep the existing `NByOne` path rather than turning
+                            // an existing corner into a failure.
+                            match crate::blend::blend_corner::end::end_at_knife_overhang(
+                                k,
+                                b,
+                                vertex,
+                                eu0,
+                                &all_eus,
+                                tan_tol_deg,
+                                earlier_pass_faces,
+                            )? {
+                                crate::blend::blend_corner::end::KnifeOverhang::Capped => {
+                                    Some(blend_corner(
+                                        FilletCornerKind::NByTwo,
+                                        BlendCornerEvent::End,
+                                        BlendEnd::Capped,
+                                    ))
+                                }
+                                crate::blend::blend_corner::end::KnifeOverhang::NotApplicable
+                                | crate::blend::blend_corner::end::KnifeOverhang::Unmeasurable => {
+                                    Some(blend_corner(
+                                        FilletCornerKind::NByOne,
+                                        BlendCornerEvent::End,
+                                        BlendEnd::OnEndFace,
+                                    ))
+                                }
                             }
                         }
                     }
