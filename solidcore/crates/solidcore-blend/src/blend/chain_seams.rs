@@ -41,6 +41,8 @@
 //! |---------------------------|------------------------------------------------------------|
 //! | [`TurnedSeam`]            | a face's surface before and after its seam was turned     |
 //! | [`seam_turns_off_chain`]  | the turns the faces beside a chain take: which faces, to which surfaces |
+//! | [`seam_turns_off_chain_knots`] | the same turns, the surface's quarter lines kept off the chain's own knots too |
+//! | [`seam_turns_opposite_chain`] | those turns, the ruling opposite the seam kept between the chain's ends |
 //! | [`sphere_seam_turns_off_corners`] | a sphere whose seam ends at a corner of the chain, turned about its axis so the seam leaves it (T-7759) |
 //! | [`sphere_seam_turns_onto_pole_edges`] | a sphere with a seam at a pole the chain reaches, turned so its seam runs along an edge of the chain there |
 //! | [`seam_turns_off_contacts`] | a face beyond the chain's own whose seam the ball's contacts cross, turned about its axis so the seam leaves them (solidcraft#41240) |
@@ -81,6 +83,22 @@
 //! The turned seam may pass close to another loop of the face (a hole's opening off the chain):
 //! the gap is the chain's alone, and the seam may cross or graze other loops as it may anywhere.
 //!
+//! **The gap's middle and the chain's knots.** (solidcraft#40918) A cylinder's net has a knot line
+//! at each quarter turn from its seam, and the blend puts a station where a rail crosses one, as
+//! it does at each knot of the other face. Opposite the middle of a symmetric chain (an oval
+//! blade's foot on a round hub) lies such a knot, the point its outline is drawn through there,
+//! so a seam in the middle of the gap puts a quarter line within its rounding of it: 4e-7 apart
+//! on a hub of radius 16. The rail then has a span of that length, and its trim coincident control
+//! points, which the body check refuses. [`seam_turns_off_chain_knots`] turns the seam on from
+//! the gap's middle, by an eighth of a turn at most, to where the quarter lines are as far from
+//! the chain's knots as they can be. It is for a blend refused without it: where the middle
+//! serves, the seam goes there as before.
+//!
+//! An eighth of a turn puts the ruling opposite the seam beside a narrow chain, where a wide
+//! round's rail crosses it: the session then finds that rail off its face, at a size at which it
+//! is well on it. [`seam_turns_opposite_chain`] keeps that ruling between the chain's ends, and
+//! the quarter lines as far from the knots as that leaves room for.
+//!
 //! Deviations: none (not a port). No recursion.
 
 use crate::blend::contact_crossings::RolledFace;
@@ -95,7 +113,7 @@ use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by, widest_gap};
+use crate::topology::brep::seam_turn::{angle_about, edges_arc, turn_seam, turned_by, widest_gap};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -131,6 +149,158 @@ pub fn seam_turns_off_chain(
     chain: &[EdgeId],
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
     chain_seam_turns(k, b, chain, false, false)
+}
+
+/// (solidcraft#40918) [`seam_turns_off_chain`] with each seam turned on from the middle of its gap
+/// to where the knot lines of the cylinder's net, a quarter turn apart from the seam on, are as
+/// far round the axis as they can be from the chain's knots and vertices on the face (module docs). The
+/// seam stays in the middle half of the gap: where it would leave it, or where the chain's arc is
+/// not enclosed or has no knot off the axis, it is left in the middle, and so where another face
+/// already lies on the cylinder as it would be turned.
+///
+/// # Errors
+/// As [`seam_turns_off_chain`], and those of the chain's curves.
+pub fn seam_turns_off_chain_knots(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    seam_turns_off_knots(k, b, chain, off_knots)
+}
+
+/// (solidcraft#40918) [`seam_turns_off_chain_knots`] with each seam no further from the middle of
+/// its gap than keeps the ruling opposite it between the chain's ends (module docs): the quarter
+/// lines are as far from the chain's knots as they can be there. For a round refused with the
+/// seam further on, because its rail leaves the face.
+///
+/// # Errors
+/// As [`seam_turns_off_chain_knots`].
+pub fn seam_turns_opposite_chain(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    seam_turns_off_knots(k, b, chain, off_knots_opposite)
+}
+
+/// How far, in radians, a seam in the middle of its gap is turned on, from the angles of the
+/// chain's knots from it (four times over, in `[0, 2π)`) and the width of the chain's arc; `None`
+/// where it stays in the middle.
+type TurnOn = fn(&mut [(f64, f64)], f64) -> Option<f64>;
+
+/// The [`TurnOn`] to the middle of the widest gap the knots leave, where the seam stays in the
+/// middle half of the chain's gap.
+fn off_knots(knots: &mut [(f64, f64)], covered: f64) -> Option<f64> {
+    let (gap, width) = widest_gap(knots)?;
+    let by = 0.25 * signed_turn(gap + 0.5 * width);
+    (by.abs() <= 0.25 * (2.0 * PI - covered)).then_some(by)
+}
+
+/// The [`TurnOn`] of at most two fifths of the chain's arc (and an eighth of a turn, and the
+/// middle half of its gap) that leaves the knots the furthest off, the shortest of equal ones.
+fn off_knots_opposite(knots: &mut [(f64, f64)], covered: f64) -> Option<f64> {
+    let most = (0.4 * covered)
+        .min(0.25 * PI)
+        .min(0.25 * (2.0 * PI - covered));
+    knots.sort_by(|a, z| a.0.total_cmp(&z.0));
+    // the knots' distance is greatest midway between two of them, or as far as the turn goes
+    let mut turns = vec![most, -most];
+    let next = knots.iter().skip(1).chain(knots.first());
+    for (&(a, _), &(z, _)) in knots.iter().zip(next) {
+        turns.push(0.25 * signed_turn(a + 0.5 * (z - a).rem_euclid(2.0 * PI)));
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for by in turns.into_iter().filter(|by| by.abs() <= most) {
+        let off = knots
+            .iter()
+            .map(|&(a, _)| 0.25 * signed_turn(a - 4.0 * by).abs())
+            .fold(f64::INFINITY, f64::min);
+        let better = best.is_none_or(|(on, was)| {
+            off > was + 1.0e-9 || (off > was - 1.0e-9 && by.abs() < on.abs())
+        });
+        if better && off.is_finite() {
+            best = Some((by, off));
+        }
+    }
+    best.map(|(by, _)| by)
+}
+
+/// The angle `a` as a turn of at most half a turn either way.
+fn signed_turn(a: f64) -> f64 {
+    let a = a.rem_euclid(2.0 * PI);
+    if a > PI {
+        a - 2.0 * PI
+    } else {
+        a
+    }
+}
+
+/// The turns of [`seam_turns_off_chain`], each seam turned on from its gap's middle by `turn_on`.
+fn seam_turns_off_knots(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+    turn_on: TurnOn,
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut turns = seam_turns_off_chain(k, b, chain)?;
+    for i in 0..turns.len() {
+        let Some((f, t)) = turns.get(i) else {
+            continue;
+        };
+        let f = *f;
+        let SurfaceKind::Cone(cylinder) = t.turned.kind() else {
+            continue;
+        };
+        // a face on a tapering cone keeps its seam in the gap's middle: [`placement_taken`] can't tell
+        // it from another face
+        if !cylinder.is_cylinder() {
+            continue;
+        }
+        let position = *cylinder.rev().position();
+        let mut on: Vec<EdgeId> = Vec::new();
+        for &e in chain {
+            if edge::faces(b, e, None)?.contains(&f) {
+                on.push(e);
+            }
+        }
+        let Some((_, covered)) = edges_arc(k, b, &position, &on)? else {
+            continue;
+        };
+        // the knots' angles from the turned seam, four times over: the quarter lines are one
+        // direction there, and the widest gap the knots leave is the quarter lines' own
+        let mut knots: Vec<(f64, f64)> = Vec::new();
+        for &e in &on {
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let within = b.edge(e)?.interval;
+            let mut at = vec![within.min(), within.max()];
+            at.extend(
+                curve
+                    .knots(k, None)?
+                    .0
+                    .into_iter()
+                    .filter(|&t| t > within.min() && t < within.max()),
+            );
+            for t in at {
+                if let Some(a) = angle_about(&position, curve.evaluate_point(k, t)?) {
+                    knots.push(((4.0 * a).rem_euclid(2.0 * PI), 0.0));
+                }
+            }
+        }
+        let Some(by) = turn_on(&mut knots, covered) else {
+            continue;
+        };
+        // the place the seam is turned on to has not been looked at for another face yet
+        let turned = turned_by(k, &t.turned, &position, by)?;
+        if placement_taken(b, f, &turned, &turns)? {
+            continue;
+        }
+        if let Some((_, t)) = turns.get_mut(i) {
+            t.turned = turned;
+        }
+    }
+    Ok(turns)
 }
 
 /// (solidcraft#25576) The turns the spheres beside the chain `edges` take for a round that ends
