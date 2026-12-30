@@ -57,6 +57,7 @@
 //! turns the line by up to an ulp of it over its length, which grows with the parameter.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::TAU;
 
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::geometry::analytic::EllipseCurve;
@@ -785,8 +786,21 @@ fn stretched(
     Ok(Some((carrier, bound)))
 }
 
+/// The interval `[start, end]` less `ahead`, moved by whole turns to start in [0, 2π), as CADIR
+/// has an edge of less than a turn on a plain circle or ellipse. A start that is a whole number of
+/// turns but for the rounding of these sums is 0, whichever side of it the rounding puts it.
+pub(crate) fn first_turn([start, end]: [f64; 2], ahead: f64) -> [f64; 2] {
+    let rounding = 4.0 * f64::EPSILON * (start.abs() + ahead.abs() + TAU);
+    let from = start - ahead;
+    let turns = ((from + rounding) / TAU).floor() * TAU;
+    let first = from - turns;
+    let first = if first <= rounding { 0.0 } else { first };
+    [first, end - ahead - turns]
+}
+
 /// The edges of `ir` on a circle or ellipse that a placement stretches, moved onto the exact
-/// ellipse it is ([`stretched`]), each edge's interval on that ellipse's angle: for a writer that
+/// ellipse it is ([`stretched`]), each edge's interval on that ellipse's angle ([`first_turn`]):
+/// for a writer that
 /// has no form for the placed carrier. The ellipse is a curve of its own, named after the one it
 /// restates, which whatever else refers to it still finds with its own parameter. A carrier with a
 /// construction is left as it is, and so is one that is not read.
@@ -850,7 +864,7 @@ pub fn restate_stretched_ellipses(ir: &mut CadIr) {
         let Some((id, ahead)) = edge.curve().and_then(|c| restated.get(c)) else {
             continue;
         };
-        let interval = edge.param_range().map(|r| r.get().map(|t| t - ahead));
+        let interval = edge.param_range().map(|r| first_turn(r.get(), *ahead));
         if let Ok(carrier) = EdgeCarrier::new(Some(id.clone()), interval) {
             edge.carrier = carrier;
         }

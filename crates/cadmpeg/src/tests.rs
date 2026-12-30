@@ -898,11 +898,17 @@ fn slanted_cylinder(start: f64, up: f64) -> Vec<u8> {
         "So\n\n0100000\n+3 0 *".to_string(),
         "Co\n\n1100000\n+2 1 *".to_string(),
     ];
+    let curves = [round.clone(), format!("8 {start:?} {turned:?}\n3 0 0 10 {slant} {:?} 5", 5.0 * SQRT_2), format!("1 {x:?} {y:?} 0 0 0 1")];
+    let surfaces = ["1 0 0 0 0 0 1 1 0 0 0 1 0".to_string(), format!("1 0 0 10 {slant}"), round];
+    freecad_part(&format!("Locations 1\n1\n1 0 0 0\n0 1 0 0\n0 0 1 {up:?}"), &curves, &surfaces, &shapes)
+}
+
+/// A FreeCAD part of one stored shape, the last of `shapes`, on `curves` and `surfaces`.
+fn freecad_part(locations: &str, curves: &[String], surfaces: &[String], shapes: &[String]) -> Vec<u8> {
     let brep = [
-        format!("\nCASCADE Topology V1, (c) Matra-Datavision\nLocations 1\n1\n1 0 0 0\n0 1 0 0\n0 0 1 {up:?}"),
-        format!("Curve2ds 0\nCurves 3\n{round}\n8 {start:?} {turned:?}\n3 0 0 10 {slant} {:?} 5\n1 {x:?} {y:?} 0 0 0 1", 5.0 * SQRT_2),
-        "Polygon3D 0\nPolygonOnTriangulations 0\nSurfaces 3\n1 0 0 0 0 0 1 1 0 0 0 1 0".to_string(),
-        format!("1 0 0 10 {slant}\n{round}\nTriangulations 0\n\nTShapes {}\n{}\n\n+1 0 \n", shapes.len(), shapes.join("\n")),
+        format!("\nCASCADE Topology V1, (c) Matra-Datavision\n{locations}\nCurve2ds 0\nCurves {}\n{}", curves.len(), curves.join("\n")),
+        format!("Polygon3D 0\nPolygonOnTriangulations 0\nSurfaces {}\n{}", surfaces.len(), surfaces.join("\n")),
+        format!("Triangulations 0\n\nTShapes {}\n{}\n\n+1 0 \n", shapes.len(), shapes.join("\n")),
     ]
     .join("\n");
     let document = r#"<?xml version='1.0' encoding='utf-8'?>
@@ -917,6 +923,62 @@ fn slanted_cylinder(start: f64, up: f64) -> Vec<u8> {
     stored_zip(&[("Document.xml", document), ("PartShape.brp", &brep)])
 }
 
+/// The part of [`slanted_cylinder`] with its side in two faces that meet at the angles `from` and
+/// `to`, so the ellipse at its top is in two edges, each on a part of it trimmed to run from one
+/// angle to the other. `up` places the solid that far up; `None` gives it no placement.
+fn split_slanted_cylinder(from: f64, to: f64, up: Option<f64>) -> Vec<u8> {
+    use std::f64::consts::{FRAC_1_SQRT_2 as S, SQRT_2, TAU};
+    let slant = format!("{:?} 0 {S:?} {S:?} 0 {S:?} 0 1 0", -S);
+    let round = "2 0 0 0 0 0 1 1 0 0 0 1 0 5".to_string();
+    let arcs = [[from, to], [to, from + TAU]];
+    let at = [from, to].map(|t| {
+        let (n, c) = cad_geom::det::sin_cos(t);
+        [5.0 * c, 5.0 * n, 10.0 + 5.0 * c]
+    });
+    let arc = |[a, b]: [f64; 2]| format!("8 {a:?} {b:?}\n3 0 0 10 {slant} {:?} 5", 5.0 * SQRT_2);
+    let rise = |[x, y, _]: [f64; 3]| format!("1 {x:?} {y:?} 0 0 0 1");
+    let curves = [round.clone(), arc(arcs[0]), arc(arcs[1]), rise(at[0]), rise(at[1])];
+    let surfaces = ["1 0 0 0 0 0 1 1 0 0 0 1 0".to_string(), format!("1 0 0 10 {slant}"), round];
+    let count = if up.is_some() { 21 } else { 20 };
+    // The shapes used, each with its side, by their places in the list from 0: a shape names
+    // another by its place from the end.
+    let uses = |of: &[(char, usize)]| of.iter().map(|(side, i)| format!("{side}{} 0 ", count - i)).collect::<String>() + "*";
+    let vertex = |[x, y, _]: [f64; 3], z: f64| format!("Ve\n1e-07\n{x:?} {y:?} {z:?}\n0 0\n\n0101101\n*");
+    let edge = |curve: u8, [a, b]: [f64; 2], start, end| {
+        format!("Ed\n 1e-07 1 1 0\n1  {curve} 0 {a:?} {b:?}\n0\n\n0101000\n{}", uses(&[('+', start), ('-', end)]))
+    };
+    let wire = |of: &[(char, usize)]| format!("Wi\n\n0101100\n{}", uses(of));
+    let face = |surface: u8, wire| format!("Fa\n0  1e-07 {surface} 0\n\n0101000\n{}", uses(&[('+', wire)]));
+    let mut shapes = vec![
+        // 0 to 3: the vertices at `from` and `to`, below and above.
+        vertex(at[0], 0.0),
+        vertex(at[1], 0.0),
+        vertex(at[0], at[0][2]),
+        vertex(at[1], at[1][2]),
+        // 4 to 9: the two arcs below, the two above, the rises at `from` and `to`.
+        edge(1, arcs[0], 0, 1),
+        edge(1, arcs[1], 1, 0),
+        edge(2, arcs[0], 2, 3),
+        edge(3, arcs[1], 3, 2),
+        edge(4, [0.0, at[0][2]], 0, 2),
+        edge(5, [0.0, at[1][2]], 1, 3),
+        // 10 to 17: the wires of the bottom, the top and the two sides, then their faces.
+        wire(&[('+', 4), ('+', 5)]),
+        wire(&[('+', 6), ('+', 7)]),
+        wire(&[('+', 4), ('+', 9), ('-', 6), ('-', 8)]),
+        wire(&[('+', 5), ('+', 8), ('-', 7), ('-', 9)]),
+        face(1, 10),
+        face(2, 11),
+        face(3, 12),
+        face(3, 13),
+        format!("Sh\n\n0101100\n{}", uses(&[('-', 14), ('+', 15), ('+', 16), ('+', 17)])),
+        format!("So\n\n0100000\n{}", uses(&[('+', 18)])),
+    ];
+    let Some(up) = up else { return freecad_part("Locations 0", &curves, &surfaces, &shapes) };
+    shapes.push("Co\n\n1100000\n+2 1 *".to_string());
+    freecad_part(&format!("Locations 1\n1\n1 0 0 0\n0 1 0 0\n0 0 1 {up:?}"), &curves, &surfaces, &shapes)
+}
+
 /// A solid with an edge on an ellipse trimmed to start anywhere comes in whole by both routes
 /// (#43878): three faces and 250π mm³ (the plane at its top is 10 mm up on average), from z = 0 to
 /// 15, moved up with the solid's own placement. The trims start on the ellipse's axes, one ulp
@@ -928,16 +990,39 @@ fn a_freecad_solid_with_a_trimmed_ellipse_edge_is_whole() {
         for up in [0.0, 20.0] {
             let what = format!("trimmed from {start:?}, {up} mm up");
             let file = slanted_cylinder(start, up);
-            let (step, losses) = staged::restate_as_step("cut.FCStd", &file, DEFAULT_MAX_BYTES).unwrap();
-            let (records, warnings) = by_records(&neutral(&file, "cut.FCStd"));
-            let routes = [("STEP", solidcraft_kernel::step_import(&step).map_err(|e| e.to_string()), losses), ("records", records, warnings)];
-            for (route, imported, notes) in routes {
-                let bodies = built(&imported.unwrap_or_else(|e| panic!("{what}, {route}: {e} {notes:?}")));
-                let [(true, 3, volume, bbox)] = bodies.as_slice() else { panic!("{what}, {route}: {bodies:?} {notes:?}") };
-                assert!((volume - 250.0 * PI).abs() < 1e-6 * 250.0 * PI, "{what}, {route}: {volume}");
-                assert!((bbox[2] - up).abs() < 1e-6 && (bbox[5] - up - 15.0).abs() < 1e-3, "{what}, {route}: {bbox:?}");
-                assert!(!notes.iter().any(|n| n.contains("unsupported") || n.contains("ellipse")), "{what}, {route}: {notes:?}");
-            }
+            assert_slanted_cylinder(&file, 3, up, &what);
+        }
+    }
+}
+
+/// `file`, the slanted cylinder `up` mm up, comes in as one closed solid by both routes: `faces`
+/// faces and 250π mm³ (the plane at its top is 10 mm up on average), from z = `up` to 15 above it.
+fn assert_slanted_cylinder(file: &[u8], faces: usize, up: f64, what: &str) {
+    use std::f64::consts::PI;
+    let (step, losses) = staged::restate_as_step("cut.FCStd", file, DEFAULT_MAX_BYTES).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let (records, warnings) = by_records(&neutral(file, "cut.FCStd"));
+    let routes = [("STEP", solidcraft_kernel::step_import(&step).map_err(|e| e.to_string()), losses), ("records", records, warnings)];
+    for (route, imported, notes) in routes {
+        let bodies = built(&imported.unwrap_or_else(|e| panic!("{what}, {route}: {e} {notes:?}")));
+        let [(true, count, volume, bbox)] = bodies.as_slice() else { panic!("{what}, {route}: {bodies:?} {notes:?}") };
+        assert_eq!(*count, faces, "{what}, {route}: {notes:?}");
+        assert!((volume - 250.0 * PI).abs() < 1e-6 * 250.0 * PI, "{what}, {route}: {volume}");
+        assert!((bbox[2] - up).abs() < 1e-6 && (bbox[5] - up - 15.0).abs() < 1e-3, "{what}, {route}: {bbox:?}");
+        assert!(!notes.iter().any(|n| n.contains("unsupported") || n.contains("ellipse")), "{what}, {route}: {notes:?}");
+    }
+}
+
+/// So does one whose ellipse is in two edges, each a part of a turn, placed or not. cadmpeg takes
+/// an edge of less than a turn on an ellipse only when it starts within the first turn from the
+/// major axis, and refuses the file otherwise. The first arcs start in each quarter turn, and on
+/// each axis, where rounding may put the start a little before it.
+#[test]
+fn a_freecad_solid_with_part_of_an_ellipse_for_an_edge_is_whole() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    for [from, to] in [[0.5, 2.0], [2.0, 3.5], [4.0, 5.0], [5.0, 6.5], [0.0, 1.0], [FRAC_PI_2, PI], [PI.next_up(), 4.0], [3.0 * FRAC_PI_2, 6.0]] {
+        for up in [None, Some(0.0), Some(20.0)] {
+            let file = split_slanted_cylinder(from, to, up);
+            assert_slanted_cylinder(&file, 4, up.unwrap_or(0.0), &format!("in two at {from:?} and {to:?}, placed {up:?}"));
         }
     }
 }

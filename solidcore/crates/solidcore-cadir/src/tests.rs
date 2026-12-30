@@ -1822,6 +1822,10 @@ fn a_prism_with_a_trimmed_ellipse_edge_is_closed() {
     let mut restated = ir.clone();
     restate_stretched_ellipses(&mut restated);
     let arc = restated.geometry.edges.iter().find(|e| e.id == edge);
+    // From −60° to 60° of the ellipse, which CADIR has from 300° to 420°.
+    let [from, to] = arc.unwrap().param_range().unwrap().get();
+    assert!((from - 5.0 * third).abs() < 1e-14 * 10.0, "{from}");
+    assert!((to - 7.0 * third).abs() < 1e-14 * 10.0, "{to}");
     let on = arc.unwrap().curve().unwrap();
     let on = restated.geometry.curves.iter().find(|c| c.id == *on);
     assert!(matches!(
@@ -1838,6 +1842,30 @@ fn a_prism_with_a_trimmed_ellipse_edge_is_closed() {
             (v - expected).abs() < 1e-6 * expected,
             "{name}: {v} vs {expected}"
         );
+    }
+}
+
+/// An interval moved onto a restated ellipse starts within the first turn, its length kept: 2.0 to
+/// 3.5 less π wraps to the end of the turn, a start a rounding either side of a whole turn is 0,
+/// and one within the turn stays.
+#[test]
+fn an_interval_on_a_restated_ellipse_starts_in_the_first_turn() {
+    let tau = 2.0 * PI;
+    for (interval, ahead, want) in [
+        ([2.0, 3.5], PI, [2.0 + PI, 3.5 + PI]),
+        ([0.0, 1.5], 2.0, [tau - 2.0, tau - 0.5]),
+        ([3.0, 4.0], 1.0, [2.0, 3.0]),
+        ([20.0, 21.0], 1.0, [19.0 - 3.0 * tau, 20.0 - 3.0 * tau]),
+        ([1.0, 2.0], 1f64.next_up(), [0.0, 1.0]),
+        ([1f64.next_up(), 2.0], 1.0, [0.0, 1.0]),
+        ([tau.next_down(), 7.0], 0.0, [0.0, 7.0 - tau]),
+    ] {
+        let got = geometry::first_turn(interval, ahead);
+        assert!((0.0..tau).contains(&got[0]), "{interval:?}: {got:?}");
+        assert!(want[0] != 0.0 || got[0] == 0.0, "{interval:?}: {got:?}");
+        for (got, want) in got.iter().zip(want) {
+            assert!((got - want).abs() < 1e-14, "{interval:?}: {got} vs {want}");
+        }
     }
 }
 
