@@ -16545,10 +16545,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     let point = |key: &u64| {
                         st.sketch(sketch.0)?
                             .sketch
-                            .points
-                            .iter()
-                            .find(|p| p.placement == Some(*key))
-                            .map(|p| Sel::ExternalSketchPoint { sketch: sketch.0, id: p.id.clone() })
+                            .placement_points()
+                            .find(|(serial, _)| serial == key)
+                            .map(|(_, p)| Sel::ExternalSketchPoint { sketch: sketch.0, id: p.id.clone() })
                     };
                     if let Some(input) = d.inputs.get_mut(1) {
                         input.items = vec![Sel::Feature { id: sketch.0 }];

@@ -6984,6 +6984,7 @@ fn pattern_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         sketch: solidcraft_doc::SketchId(sketch),
         reference,
         excluded,
+        needs_repair: false,
         placed: Vec::new(),
         skip: Vec::new(),
         skip_members: Vec::new(),

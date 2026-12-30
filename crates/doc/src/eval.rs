@@ -28418,7 +28418,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     let vals = doc.evaluation_values();
     enum ComponentPatternPlan {
         Direct { components: Vec<u64>, seeds: Vec<u64> },
-        Chained { features: Vec<FeatureId> },
+        Chained { features: Vec<FeatureId>, sources: Vec<u64>, keyed: bool },
     }
     struct PlanEntry {
         feature_id: u64,
@@ -28427,6 +28427,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         pattern: crate::PatternKind,
         feature_component: u64,
     }
+    let mut site_patterns = std::collections::HashSet::new();
     // Snapshot each component Pattern (direct and chained) in timeline order before mutating
     // the document. The placement tree excludes the stored copies of suppressed and rolled-back
     // patterns.
@@ -28441,9 +28442,16 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             continue;
         }
         let kind = if !components.is_empty() {
+            if matches!(pattern, PatternKind::SketchDriven { .. }) {
+                site_patterns.insert(f.id);
+            }
             ComponentPatternPlan::Direct { components: components.clone(), seeds: seeds.clone() }
         } else {
-            ComponentPatternPlan::Chained { features: features.clone() }
+            let keyed = features.iter().any(|src| site_patterns.contains(&src.0));
+            if keyed {
+                site_patterns.insert(f.id);
+            }
+            ComponentPatternPlan::Chained { features: features.clone(), sources: seeds.clone(), keyed }
         };
         plans.push(PlanEntry {
             feature_id: f.id,
@@ -28464,7 +28472,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         }
         // What it copies is not known while a pattern it copies fails: placing it from nothing
         // would remove its copies.
-        if matches!(&kind, ComponentPatternPlan::Chained { features } if features.iter().any(|f| kept.contains(&f.0))) {
+        if matches!(&kind, ComponentPatternPlan::Chained { features, .. } if features.iter().any(|f| kept.contains(&f.0))) {
             kept.insert(feature_id);
             continue;
         }
@@ -28473,9 +28481,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             ComponentPatternPlan::Direct { components, seeds } => (0..components.len())
                 .find(|l| doc.pattern_seed_at(components, seeds, *l).is_some())
                 .and_then(|l| occurrence_origin(doc, feature_component, components, seeds, l)),
-            ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
+            ComponentPatternPlan::Chained { features, .. } => chained_pattern_seed_origin(doc, feature_component, features),
         };
         let placements = match &pattern {
+            PatternKind::SketchDriven { needs_repair: true, .. } => Err(DocError::Invalid(REPAIR_LAYOUT.into())),
             PatternKind::SketchDriven { sketch, reference, excluded, .. } => sketch_placements(doc, st, sketch.0, *reference, excluded, seed),
             _ => pattern_transforms(doc, &vals, st, feature_component, &pattern, seed).map(|mats| (Vec::new(), mats)),
         };
@@ -28502,6 +28511,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let mut seen_full = std::collections::HashSet::new();
         // The pattern's components once those no longer placed are dropped, when some are.
         let mut still_placed = None;
+        let mut chain_sources = None;
         // A point can be replaced without changing the number of sites. Release its
         // copies before allocating new ones, even in a design at the occurrence limit.
         // Keep the original block indices for the surviving points in every seed.
@@ -28519,9 +28529,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 })
                 .collect::<std::collections::BTreeSet<_>>();
             let added = components.len().saturating_mul(columns.iter().filter(|c| c.is_none()).count());
-            if doc.occurrences.len().saturating_sub(retired.len()).saturating_add(added) > crate::assembly::MAX_OCCURRENCES {
+            if let Err(error) = check_pattern_capacity(doc, retired.len(), added) {
                 kept.insert(feature_id);
-                failed.push((FeatureId(feature_id), DocError::Invalid("too many occurrences".into())));
+                failed.push((FeatureId(feature_id), error));
                 continue;
             }
             if !retired.is_empty() {
@@ -28537,7 +28547,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         // refresh of a design with patterns of many placements. A pattern with nothing to look up
         // (no placements from before, nothing patterned again) does not gather them.
         let looks_up = !previous.is_empty()
-            || matches!(&kind, ComponentPatternPlan::Chained { features } if features.iter().any(|f| pattern_all_occurrences.get(&f.0).is_some_and(|o| !o.is_empty())));
+            || matches!(&kind, ComponentPatternPlan::Chained { features, .. } if features.iter().any(|f| pattern_all_occurrences.get(&f.0).is_some_and(|o| !o.is_empty())));
         let mut at = std::collections::HashMap::new();
         if looks_up {
             at.reserve(doc.occurrences.len());
@@ -28622,7 +28632,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     still_placed = Some(placed);
                 }
             }
-            ComponentPatternPlan::Chained { features } => {
+            ComponentPatternPlan::Chained { features, sources, keyed } => {
                 let mut source_occs = Vec::new();
                 let mut seen_sources = std::collections::HashSet::new();
                 for src_id in features {
@@ -28635,17 +28645,59 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     }
                 }
                 if source_occs.len().saturating_mul(mats.len()) > MAX_INSTANCES {
-                    return Err(DocError::Invalid("too many pattern instances".into()));
+                    let error = DocError::Invalid("too many pattern instances".into());
+                    if !keyed {
+                        return Err(error);
+                    }
+                    kept.insert(feature_id);
+                    failed.push((FeatureId(feature_id), error));
+                    continue;
                 }
                 made.reserve(source_occs.len().saturating_mul(mats.len()));
                 let src_snapshots: Vec<crate::Occurrence> =
                     source_occs.iter().filter_map(|id| at.get(id).and_then(|i| doc.occurrences.get(*i)).cloned()).collect();
-                let mut per_comp_old: std::collections::HashMap<u64, std::collections::VecDeque<u64>> = std::collections::HashMap::new();
-                for id in previous {
-                    if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get(*i)) {
-                        per_comp_old.entry(o.component).or_default().push_back(id);
+                // A site can disappear from the middle of a block of identical components.
+                // Keep each immediate source's copies in matrix order, even across suppression.
+                let mut old: std::collections::HashMap<u64, std::collections::VecDeque<u64>> = std::collections::HashMap::new();
+                let width = previous.len().checked_div(sources.len()).unwrap_or(0);
+                for (index, id) in previous.into_iter().enumerate() {
+                    let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get(*i)) else { continue };
+                    let key = if keyed && !sources.is_empty() {
+                        index.checked_div(width).and_then(|i| sources.get(i)).copied().filter(|src| {
+                            seen_sources.contains(src)
+                                && at.get(src).and_then(|i| doc.occurrences.get(*i)).is_some_and(|s| s.component == o.component)
+                        })
+                    } else {
+                        // Older chains have no saved source blocks. Adopt their original order once.
+                        Some(o.component)
+                    };
+                    if let Some(k) = key {
+                        old.entry(k).or_default().push_back(id);
                     } else {
                         leftover.insert(id);
+                    }
+                }
+                let by_source = keyed && !sources.is_empty();
+                if keyed {
+                    chain_sources = Some(source_occs);
+                }
+                if by_source {
+                    for block in old.values_mut() {
+                        if block.len() > mats.len() {
+                            leftover.extend(block.drain(mats.len()..));
+                        }
+                    }
+                    let needed = src_snapshots.len().saturating_mul(mats.len()).saturating_sub(old.values().map(|q| q.len()).sum());
+                    if let Err(error) = check_pattern_capacity(doc, leftover.len(), needed) {
+                        kept.insert(feature_id);
+                        failed.push((FeatureId(feature_id), error));
+                        continue;
+                    }
+                    if !leftover.is_empty() {
+                        doc.remove_occurrences(&leftover);
+                        leftover.clear();
+                        at.clear();
+                        at.extend(doc.occurrences.iter().enumerate().map(|(i, o)| (o.id, i)));
                     }
                 }
                 for src in &src_snapshots {
@@ -28655,7 +28707,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     let mats_in_parent = pattern_mats_in_parent(doc, feature_component, src.parent, &mats)?;
                     for m in mats_in_parent.iter() {
                         let transform = crate::mat_mul(m, &src.transform);
-                        let id = if let Some(id) = per_comp_old.get_mut(&src.component).and_then(|q| q.pop_front()) {
+                        let id = if let Some(id) = old.get_mut(if by_source { &src.id } else { &src.component }).and_then(|q| q.pop_front()) {
                             if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get_mut(*i)) {
                                 o.parent = src.parent;
                                 o.transform = transform;
@@ -28671,13 +28723,16 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                         }
                     }
                 }
-                leftover.extend(per_comp_old.into_values().flatten());
+                leftover.extend(old.into_values().flatten());
             }
         }
         if !leftover.is_empty() {
             doc.remove_occurrences(&leftover);
         }
-        if let Some(FeatureKind::Pattern { occurrences, components, pattern, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
+        if let Some(FeatureKind::Pattern { occurrences, components, pattern, seeds, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
+            if let Some(sources) = chain_sources {
+                *seeds = sources;
+            }
             if let PatternKind::SketchDriven { placed, .. } = pattern {
                 *placed = keys;
             }
@@ -28689,6 +28744,13 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         pattern_all_occurrences.insert(feature_id, full);
     }
     Ok(failed)
+}
+
+fn check_pattern_capacity(doc: &Document, released: usize, needed: usize) -> Result<()> {
+    if doc.occurrences.len().saturating_sub(released).saturating_add(needed) > crate::assembly::MAX_OCCURRENCES {
+        return Err(DocError::Invalid("too many occurrences".into()));
+    }
+    Ok(())
 }
 
 /// [`Document::add_occurrence`] for a component pattern's new copy, through `batch`, gathered
@@ -28775,6 +28837,8 @@ fn pattern_transforms(
     source_pattern_transforms(doc, vals, st, component, p, PatternSources { seed, ..Default::default() })
 }
 
+const REPAIR_LAYOUT: &str = "sketch points changed in an older build. Check the layout and edit the pattern";
+
 /// A layout produces keyed translations, independently of what the pattern copies.
 /// Keep the point key even when two targets occupy the same position.
 fn sketch_placements(
@@ -28807,12 +28871,10 @@ fn sketch_placements(
         if keys.len() >= MAX_INSTANCES {
             return Err(DocError::Invalid(format!("at most {MAX_INSTANCES} sketch placements")));
         }
-        let delta = at - from;
-        if ![delta.x, delta.y, delta.z].into_iter().all(f64::is_finite) {
-            return Err(DocError::Invalid(PATTERN_SPACING_COORDINATE_RANGE.into()));
-        }
+        let matrix =
+            kernel::affine::translation_between(from.into(), at.into()).map_err(|_| DocError::Invalid(PATTERN_SPACING_COORDINATE_RANGE.into()))?;
         keys.push(key);
-        mats.push(translation(delta));
+        mats.push(matrix);
     }
     Ok((keys, mats))
 }
@@ -28831,6 +28893,7 @@ fn source_pattern_transforms(
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
+        crate::PatternKind::SketchDriven { needs_repair: true, .. } => return Err(DocError::Invalid(REPAIR_LAYOUT.into())),
         crate::PatternKind::SketchDriven { sketch, reference, excluded, .. } => {
             return sketch_placements(doc, st, sketch.0, *reference, excluded, seed).map(|(_, mats)| mats);
         }
@@ -38227,6 +38290,8 @@ fn eval_feature_kind(
                 if *join {
                     return Err(DocError::Invalid("`join` joins bodies: a pattern of components places occurrences, which are not joined".into()));
                 }
+                // Only reconciliation knows the space left after earlier patterns place
+                // their copies. Do not cache an assembly capacity refusal as a layout error.
                 let _ = own_copies(doc, vals, st, f)?;
                 return Ok(());
             }

@@ -14471,3 +14471,135 @@ fn sketch_driven_replacement_reuses_capacity_but_not_the_retired_points_id() {
     assert!(!doc.occurrences.iter().any(|o| o.id == first));
     assert!(doc.occurrences.iter().any(|o| o.id == last));
 }
+
+#[test]
+fn sketch_driven_pattern_keeps_a_downstream_joint_through_suppression() {
+    let mut s = Session::default();
+    let base = run(&mut s, "component.create", json!({"name":"Base","grounded":true}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":60,"width":10,"height":2}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    placed_box_component(&mut s, "Pin");
+    run(&mut s, "sketch.create", json!({"name":"Layout","plane":"XY"}));
+    for (id, x) in [("a", 12), ("b", 24), ("c", 36)] {
+        run(&mut s, "sketch.point", json!({"id":id,"point":[x,2]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pattern.sketch", json!({"components":["Pin"],"sketch":"Layout","name":"Pins"}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features":["Pins"],"dir1":[0,1,0],"count1":2,"spacing1":10}));
+    let chain = r["feature"].as_u64().unwrap();
+    let held = r["occurrences"][3].as_u64().unwrap();
+    let joint = run(&mut s, "joint.as_built", json!({"type":"rigid","a":base,"b":held}))["joint"].as_u64().unwrap();
+    let mut active = Session::new((*s.doc).clone());
+    run(&mut active, "sketch.edit", json!({"sketch":"Layout"}));
+    run(&mut active, "sketch.delete", json!({"entities":["b"]}));
+    run(&mut active, "sketch.finish", json!({}));
+    assert_eq!(pattern_copies(&active.doc, chain)[2], held);
+    assert!(active.doc.assembly.joints.iter().any(|j| j.id == joint));
+
+    // Three sources times 4,000 copies exceeds the per-pattern limit. A retry must
+    // clear the placement error and use the last successful source mapping.
+    for (count, failed) in [("4001", true), ("2", false)] {
+        let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { count1, .. }, .. } =
+            &mut active.doc_mut().feature_mut(chain).unwrap().kind
+        else {
+            panic!()
+        };
+        *count1 = count.into();
+        active.refresh();
+        assert_eq!(active.model.result(chain).unwrap().error.is_some(), failed);
+        assert_eq!(pattern_copies(&active.doc, chain)[2], held);
+    }
+
+    s.doc_mut().feature_mut(chain).unwrap().suppressed = true;
+    s.refresh();
+    run(&mut s, "sketch.edit", json!({"sketch":"Layout"}));
+    run(&mut s, "sketch.delete", json!({"entities":["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch":"Layout"}));
+    run(&mut s, "sketch.point", json!({"id":"d","point":[48,2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.doc_mut().feature_mut(chain).unwrap().suppressed = false;
+    reopened.refresh();
+    let solidcraft_doc::FeatureKind::Pattern { occurrences, .. } = &reopened.doc.feature(chain).unwrap().kind else { panic!() };
+    assert_eq!(occurrences[2], held);
+    assert!(!occurrences.contains(&r["occurrences"][2].as_u64().unwrap()));
+    run(&mut reopened, "joint.edit", json!({"joint":joint,"offset":8}));
+    let pos = solidcraft_doc::joints::occurrence_world(&reopened.doc, held);
+    assert!((pos[3][0] - 36.).abs() < 1e-6);
+    assert!((pos[3][2] - 8.).abs() < 1e-6);
+}
+
+#[test]
+fn sketch_driven_growth_reports_capacity_and_recovers() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Pin");
+    run(&mut s, "sketch.create", json!({"name":"Sites","plane":"XY"}));
+    run(&mut s, "sketch.point", json!({"id":"a","point":[10,1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.pattern.sketch", json!({"components":["Pin"],"sketch":"Sites"}));
+    let feature = r["feature"].as_u64().unwrap();
+    let sites = s.doc.find_feature("Sites").unwrap().id;
+    let doc = s.doc_mut();
+    let sk = doc.sketch_mut(sites).unwrap();
+    let added = sk.add_point(cad_values::Vec2::new(20., 1.), None).unwrap();
+    sk.mark_placement(added).unwrap();
+    let mut filler = doc.occurrences[0].clone();
+    for i in doc.occurrences.len()..solidcraft_doc::MAX_OCCURRENCES {
+        filler.id = 1_000_000 + i as u64;
+        filler.name = format!("Pin:{}", i + 1);
+        doc.occurrences.push(filler.clone());
+    }
+    s.refresh();
+    assert!(s.model.result(feature).unwrap().error.as_deref().is_some_and(|why| why.contains("too many occurrences")));
+    assert_eq!(s.doc.occurrences[1].id, r["occurrences"][0].as_u64().unwrap());
+    s.doc_mut().occurrences.pop();
+    s.refresh();
+    assert_eq!(s.model.result(feature).unwrap().error, None);
+    assert_eq!(s.doc.occurrences.len(), solidcraft_doc::MAX_OCCURRENCES);
+}
+
+#[test]
+fn sketch_driven_older_save_cannot_transfer_a_site() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Pin");
+    run(&mut s, "sketch.create", json!({"name":"Sites","plane":"XY"}));
+    for (id, x) in [("a", 10), ("b", 20)] {
+        run(&mut s, "sketch.point", json!({"id":id,"point":[x,1]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.pattern.sketch", json!({"components":["Pin"],"sketch":"Sites"}));
+    let feature = r["feature"].as_u64().unwrap();
+    let sites = s.doc.find_feature("Sites").unwrap().id;
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for edit in ["replace", "reuse name", "delete"] {
+        let mut file = saved.clone();
+        let layout = file["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == sites).unwrap();
+        let points = layout["sketch"]["points"].as_array_mut().unwrap();
+        // An older reader restores unknown point fields by index only for equal-length lists.
+        if edit == "replace" {
+            points[1]["id"] = json!("replacement");
+        } else if edit == "reuse name" {
+            points[1]["pos"] = points[2]["pos"].clone();
+        } else {
+            points.remove(1);
+            for point in points {
+                point.as_object_mut().unwrap().remove("placement");
+            }
+        }
+        let back = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+        assert!(back.model.result(feature).unwrap().error.is_some());
+        assert_eq!(back.doc.occurrences, s.doc.occurrences);
+        let layout = back.doc.sketch(sites).unwrap();
+        assert_eq!(layout.placement_points().map(|(_, p)| p.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        let mut saved_again = Session::new(solidcraft_doc::Document::from_json(&back.doc.to_json()).unwrap());
+        assert!(saved_again.model.result(feature).unwrap().error.is_some());
+        run(
+            &mut saved_again,
+            "timeline.redefine",
+            json!({"feature":feature,"command":"solid.pattern.sketch","params":{"components":["Pin"],"sketch":"Sites"}}),
+        );
+        assert_eq!(saved_again.model.result(feature).unwrap().error, None);
+        assert_eq!(pattern_copies(&saved_again.doc, feature), [r["occurrences"][1].as_u64().unwrap()]);
+    }
+}

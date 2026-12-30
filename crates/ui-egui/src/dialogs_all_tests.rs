@@ -7557,6 +7557,13 @@ fn sketch_driven_pattern_uses_browser_sketch_and_edits_the_same_seed() {
     h.app.run(&redefine[0].0, redefine[0].1.clone()).unwrap();
     assert_eq!(h.app.session.doc.occurrences, before);
 
+    h.app.run("sketch.edit", json!({"sketch":"Sites"})).unwrap();
+    h.app.run("sketch.construction", json!({"points":["b"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let edit = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+    assert!(edit.inputs[3].items.is_empty());
+    assert_eq!(apply_commands(&h.app, &edit).unwrap()[0].1["params"]["reference"], json!("a"));
+
     let FeatureKind::Pattern { pattern: PatternKind::SketchDriven { reference, .. }, .. } =
         &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind
     else {

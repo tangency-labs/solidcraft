@@ -1189,6 +1189,9 @@ impl<'a, T: Clone> IntoIterator for &'a mut SharedVec<T> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sketch {
     pub points: SharedVec<SPoint>,
+    /// Read once by the design loader. An older writer can restore point fields by index.
+    #[serde(default, skip_serializing)]
+    pub placement_owners: Vec<(u64, String, Vec2)>,
     #[serde(deserialize_with = "deserialize_sketch_curves")]
     pub curves: SharedVec<Curve>,
     pub constraints: Vec<Constraint>,
@@ -1245,6 +1248,7 @@ impl Sketch {
     pub(crate) fn solve_fingerprint(&self) -> String {
         let Sketch {
             points,
+            placement_owners: _,
             curves,
             constraints: _,
             patterns,
@@ -1299,6 +1303,7 @@ impl Sketch {
 
     pub fn new() -> Self {
         Sketch {
+            placement_owners: Vec::new(),
             points: vec![SPoint { placement: None, id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None, construction: false }]
                 .into(),
             curves: SharedVec::default(),

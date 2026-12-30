@@ -6241,6 +6241,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // placements (#34451) is named once, and stays listed once for each of them.
     if let (FeatureKind::Pattern { seeds, components: before, .. }, FeatureKind::Pattern { components: after, seeds: copied_from, .. }) =
         (&old.kind, &mut new.kind)
+        && !before.is_empty()
         && copied_from.is_empty()
         && !seeds.is_empty()
         && trial.doc.is_component_pattern(made)
@@ -6293,6 +6294,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                     {
                         placed.clone_from(keys);
                     }
+                }
+                if components.is_empty() {
+                    seeds.clone_from(old_seeds);
                 }
                 // The constructor built a temporary pattern. Rebuild the edited feature with
                 // its original placements so a spacing or count edit keeps its surviving ids.

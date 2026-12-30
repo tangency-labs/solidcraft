@@ -2407,6 +2407,9 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         // Occurrence ids are of the source design; the copy's reconcile makes its own copies, from
         // the copies of the placements it copied from.
         copies.clear();
+        if patterned.is_empty() {
+            seeds.clear();
+        }
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }

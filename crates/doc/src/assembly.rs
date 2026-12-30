@@ -1344,7 +1344,7 @@ impl Document {
             let mut chained = std::collections::HashMap::new();
             for &copy_id in occurrences {
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
-                let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
+                let named = if components.is_empty() { None } else { seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp)) };
                 // A chained pattern's copies follow the placement its source pattern copies.
                 let named = named.or_else(|| {
                     if components.is_empty() {

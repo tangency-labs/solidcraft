@@ -1174,7 +1174,9 @@ fn can_merge_points(sk: &Sketch, survive: usize, remove: usize) -> bool {
     if survive == remove || survive >= sk.points.len() || remove >= sk.points.len() {
         return false;
     }
-    if point_is_protected(sk, survive) || point_is_protected(sk, remove) {
+    // A Point used as a curve endpoint still owns a pattern site. Keep the
+    // Coincident constraint instead of erasing it. An ordinary point can snap to it.
+    if sk.points[remove].placement.is_some() || point_is_protected(sk, survive) || point_is_protected(sk, remove) {
         return false;
     }
     if sk.curves.iter().any(|c| c.kind.uses(survive) && c.kind.uses(remove)) {

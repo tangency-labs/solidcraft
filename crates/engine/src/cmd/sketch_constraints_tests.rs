@@ -4779,3 +4779,21 @@ fn constraints_project_preselected_external_edges_and_vertices() {
         panic!("expected spline");
     }
 }
+
+#[test]
+fn sketch_driven_site_survives_coincident_endpoints() {
+    let mut s = new_sketch();
+    for x in [10, 30] {
+        run(&mut s, "sketch.line", json!({"points":[[x,1],[x,10]],"infer":false}));
+    }
+    let id = s.active_sketch.unwrap();
+    let sk = s.doc_mut().sketch_mut(id).unwrap();
+    let site = sk.resolve_point("l2.start").unwrap();
+    sk.mark_placement(site).unwrap();
+    let serial = sk.points[site].placement;
+    s.refresh();
+    let tied = run(&mut s, "sketch.constraint.coincident", json!({"a":"l1.end","b":"l2.start"}));
+    assert!(tied["constraint"].is_string(), "{tied}");
+    let sk = sketch(&s);
+    assert_eq!(sk.points[sk.resolve_point("l2.start").unwrap()].placement, serial);
+}

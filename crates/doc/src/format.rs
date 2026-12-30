@@ -1076,6 +1076,40 @@ pub(crate) fn decode(
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
+// An older build may move an unknown placement field onto a replacement point,
+// or drop every serial when the point count changes. Restore only exact owners.
+// A changed position with a reused name is indistinguishable from a replacement.
+fn restore_layout_sites(doc: &mut Document) {
+    let mut changed = std::collections::HashSet::new();
+    for feature in &mut doc.features {
+        let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind else { continue };
+        if sketch.placement_owners.is_empty() {
+            continue;
+        }
+        let mut owners: std::collections::HashMap<_, _> =
+            std::mem::take(&mut sketch.placement_owners).into_iter().map(|(serial, id, pos)| (id, (serial, pos))).collect();
+        for point in sketch.points.iter_mut() {
+            point.placement = owners.get(&point.id).filter(|(_, pos)| *pos == point.pos).map(|(serial, _)| *serial);
+            if point.placement.is_some() {
+                owners.remove(&point.id);
+            }
+        }
+        if !owners.is_empty() {
+            changed.insert(feature.id);
+            doc.load_warnings.push(format!("{}: sketch points changed in an older build. Check the layout and edit its patterns.", feature.name));
+        }
+    }
+    if !changed.is_empty() {
+        for feature in &mut doc.features {
+            if let crate::FeatureKind::Pattern { pattern: crate::PatternKind::SketchDriven { sketch, needs_repair, .. }, .. } = &mut feature.kind
+                && changed.contains(&sketch.0)
+            {
+                *needs_repair = true;
+            }
+        }
+    }
+}
+
 fn finish_decode(
     mut d: Document,
     drawings: Vec<crate::drawing::Drawing>,
@@ -1084,6 +1118,7 @@ fn finish_decode(
     recovered: &[String],
 ) -> Result<Document> {
     check_typed_numbers(&d)?;
+    restore_layout_sites(&mut d);
     settle_links(&mut d);
     let mut legacy_by_feature = std::collections::BTreeMap::<usize, Vec<usize>>::new();
     for (feature, wire) in legacy_wires {

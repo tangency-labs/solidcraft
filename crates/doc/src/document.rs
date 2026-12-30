@@ -12,6 +12,22 @@ use crate::names::{BodyName, FeatureId, SketchId, copy_name};
 use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
 
+// Older readers preserve unknown sketch fields as a whole, but unknown fields on
+// individual points follow the array index. Save their owners independently.
+fn save_layout_sketch<S: serde::Serializer>(sketch: &Sketch, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Layout<'a> {
+        #[serde(flatten)]
+        sketch: &'a Sketch,
+        placement_owners: Vec<(u64, &'a str, Vec2)>,
+    }
+    let placement_owners: Vec<_> = sketch.points.iter().filter_map(|p| Some((p.placement?, p.id.as_str(), p.pos))).collect();
+    if placement_owners.is_empty() {
+        return sketch.serialize(serializer);
+    }
+    Layout { sketch, placement_owners }.serialize(serializer)
+}
+
 pub const MAX_FEATURES: usize = 10_000;
 pub const MAX_PARAMS: usize = 100_000;
 /// Limit the quadratic number of pair checks in a finger-joint feature.
@@ -1458,9 +1474,7 @@ pub enum FeatureKind {
     /// A feature a newer SolidCraft saved that this build can't read ([`crate::newer_file`]): it
     /// holds its place on the timeline, reports an error when evaluated, and goes back into the
     /// file as it came.
-    NewerFileFeature {
-        raw: crate::newer_file::RawFeature,
-    },
+    NewerFileFeature { raw: crate::newer_file::RawFeature },
     /// Editable subdivision source and its fitted CAD result.
     Form {
         definition: Box<crate::forms::Definition>,
@@ -1473,14 +1487,10 @@ pub enum FeatureKind {
     },
     /// A recorded timeline ownership boundary. Geometry is converted from its
     /// current local frame into the destination component frame exactly once.
-    BodyTransfer {
-        bodies: Vec<BodyName>,
-        from: u64,
-        to: u64,
-        transform: crate::Mat,
-    },
+    BodyTransfer { bodies: Vec<BodyName>, from: u64, to: u64, transform: crate::Mat },
     Sketch {
         plane: PlaneRef,
+        #[serde(serialize_with = "save_layout_sketch")]
         sketch: Sketch,
     },
     Extrude {
@@ -1908,6 +1918,8 @@ pub enum FeatureKind {
         /// copy from their first placement: at most one occurrence id per component, a root-level
         /// placement picked by its path. A component none of them places is copied from its first
         /// placement, as every component was before; so is every component of an older design.
+        /// With no components, a chain driven by sketch sites records one immediate source
+        /// occurrence per generated block, in the order used for the last successful placement.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         seeds: Vec<u64>,
         /// Join the bodies it copies from and their copies where they touch or overlap (#21625):
@@ -2362,9 +2374,7 @@ pub enum FeatureKind {
         exclude: Vec<FacePick>,
     },
     /// A construction plane (sketch placement, split tool).
-    ConstructionPlane {
-        plane: PlaneRef,
-    },
+    ConstructionPlane { plane: PlaneRef },
     /// Split a body into the parts on either side of a plane, or of a face of a body (the face
     /// through `point`, its surface extended) when `tool` is set.
     Split {
@@ -2434,9 +2444,7 @@ pub enum FeatureKind {
         reverse: bool,
     },
     /// A construction point (CONSTRUCT points).
-    ConstructionPoint {
-        def: PointDef,
-    },
+    ConstructionPoint { def: PointDef },
     /// Split faces (at the given points) where a tool meets them, the solid unchanged: a plane,
     /// a face of a body (`tool`, its surface extended), a sketch's curves (`sketch`, swept
     /// along its normal) or a sketch's 3D curves (`wires`, swept along `direction` or the
@@ -2851,11 +2859,7 @@ pub enum FeatureKind {
         gap: Option<Expr>,
     },
     /// Cope a round tube against the outside envelopes of straight mating round members.
-    FrameCope {
-        member: BodyName,
-        tools: Vec<BodyName>,
-        end: crate::frame_cope::End,
-    },
+    FrameCope { member: BodyName, tools: Vec<BodyName>, end: crate::frame_cope::End },
     /// A separate mounting or end plate, centred on a persistently identified planar face.
     FramePlate {
         plane: PlaneRef,
@@ -4561,9 +4565,7 @@ pub enum FeatureKind {
     /// the products `x·w` (one rounding each); unclamped knots are clamped first by knot insertion
     /// (no refit). The net is data, not
     /// expressions: it does not follow the design's parameters.
-    SurfaceFromNet {
-        net: SharedNet,
-    },
+    SurfaceFromNet { net: SharedNet },
     /// The B-spline face at `face` of `body` edited in place (Edit Face, `surface.edit_face`): its
     /// surface displaced by `field`, an offset field over the face's normalised parameter box,
     /// added again every time the design is evaluated, so an upstream change to the face carries
@@ -6129,6 +6131,9 @@ pub enum PatternKind {
         reference: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         excluded: Vec<u64>,
+        /// An older build changed the driving points without tracking their identities.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_repair: bool,
         /// Keys for the columns of the last successfully built occurrence blocks.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         placed: Vec<u64>,
