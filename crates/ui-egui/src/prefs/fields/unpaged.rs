@@ -78,6 +78,11 @@ macro_rules! unpaged_preferences {
             /// The grid turns to the upright origin plane facing a side view (#1470). Off by default: the
             /// grid stays on the ground plane (XY) whatever the view.
             grid_follows_view: bool = false => check_id("ui.grid_follows_view");
+            /// A Single hole picked inside a circle drawn on the face goes to the circle's centre
+            /// (`hole_place`, #17222). A mode of the Hole tool, set in the Options of its dialog and kept
+            /// for the next time; no Preferences page shows or resets it. On by default; off, the hole
+            /// goes where it is clicked unless the click is near the centre itself.
+            hole_in_circle: bool = true;
             /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
             /// references, for the next new Hole. Set by the app; no page reset discards it.
             hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();

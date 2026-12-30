@@ -547,20 +547,25 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
     }
 }
 
-/// A new Hole dialog's Options: Remember the last hole's settings (`hole_remember`), a mode of
-/// the Hole tool kept for the next time. An edit, or Edit Holes on a folder, changes holes already
-/// made, so its dialog has no such option.
+/// The Hole dialog's Options, modes of the tool kept for the next time. A new Hole's: Remember the
+/// last hole's settings (`hole_remember`; an edit, or Edit Holes on a folder, changes holes already
+/// made, so its dialog has no such option). A Single hole's: Snap to drawn circles
+/// (`hole_in_circle`), where a pick inside a drawn circle goes.
 pub(crate) fn options(app: &mut crate::SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, d: &Dialog) {
-    if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
-        return;
-    }
+    let Kind::Hole { opts, .. } = &d.kind else { return };
     use crate::tool_form::Field;
-    host.show([Field::section(
-        "hole_options",
-        "Options",
-        true,
-        vec![Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip"))],
-    )]);
+    let mut fields = Vec::new();
+    if d.editing.is_none() {
+        fields.push(
+            Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip")),
+        );
+    }
+    if !opts.multiple && !crate::hole_folder::active(d) {
+        fields.push(Field::toggle("hole_in_circle", tr!("hole.in_circle"), &mut app.preferences.hole_in_circle).with_help(tr!("hole.in_circle_tip")));
+    }
+    if !fields.is_empty() {
+        host.show([Field::section("hole_options", "Options", true, fields)]);
+    }
 }
 
 /// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks

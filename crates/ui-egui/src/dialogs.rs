@@ -5098,7 +5098,7 @@ pub(crate) struct FaceSnap {
 
 impl FaceSnap {
     /// Face `face` of `body`, for sketch points at `near` (in the world).
-    fn new(s: &Session, body: &str, face: usize, near: &[Vec3]) -> FaceSnap {
+    pub(crate) fn new(s: &Session, body: &str, face: usize, near: &[Vec3]) -> FaceSnap {
         let mut snap = FaceSnap { body: body.to_string(), face, plane: None, tris: Vec::new(), budget: std::cell::Cell::new(snap_budget()) };
         let st = crate::open_meshing::session_world(s);
         let (Some((origin, normal)), Some(b)) = (planar_face(s, body, face), st.body(body)) else { return snap };
@@ -5131,8 +5131,13 @@ impl FaceSnap {
         (self.face == face && self.body == body).then_some(self.plane.is_some())
     }
 
+    /// Does the face lie along a plane of unit normal `normal` (whichever way each looks)?
+    pub(crate) fn parallel(&self, normal: Vec3) -> bool {
+        self.plane.is_some_and(|(_, n, _)| n.dot(normal).abs() >= 1.0 - 1e-6)
+    }
+
     /// The face place at `p` (one of the points the snap was made for), when `p` lies on the face.
-    fn place_at(&self, p: Vec3) -> Option<Sel> {
+    pub(crate) fn place_at(&self, p: Vec3) -> Option<Sel> {
         let plane = self.plane?;
         if !(p.is_finite() && near_plane(plane, p)) {
             return None;

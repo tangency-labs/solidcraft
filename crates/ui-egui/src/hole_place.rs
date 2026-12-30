@@ -1,6 +1,9 @@
-//! Placing a Single hole on the canvas (#2171, #1047). Both behaviours are Preferences › Design
-//! settings, off by default, so a hole goes where it is clicked and a second pick on its face
-//! takes it out, as it always did.
+//! Placing a Single hole on the canvas (#2171, #1047). A hole goes where it is clicked, and a second
+//! pick on its face takes it out, unless one of the settings below says otherwise.
+//!
+//! The Hole's Options › Snap to drawn circles (`hole_in_circle`, on by default, #17222): a pick inside
+//! a circle drawn on the face, or on its line, is taken at the circle's centre, and the hole follows
+//! that centre as it does when the centre itself is picked. Ctrl or Alt held: no snap.
 //!
 //! Create Hole › Snap to face and edge centres (`hole_snaps`): the planar face under the cursor offers snap points, the
 //! middle of the face and the centres of its round edges (a boss standing on it, a rounded
@@ -29,6 +32,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::{Aabb3, Mesh};
+use solidcraft_engine::sketch::CurveKind;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -121,9 +125,9 @@ pub(crate) fn placing(app: &SolveApp) -> bool {
     })
 }
 
-/// Do picks snap while a Single hole is placed (the preference is on)?
+/// Do picks snap while a Single hole is placed (either setting is on)?
 pub(crate) fn snapping(app: &SolveApp) -> bool {
-    app.preferences.hole_snaps && placing(app)
+    (app.preferences.hole_snaps || app.preferences.hole_in_circle) && placing(app)
 }
 
 /// The distance on screen from `p` to the segment from `a` to `b`.
@@ -159,13 +163,59 @@ fn nearest(proj: &Proj, pos: Pos2, snaps: &[Snap]) -> Option<Snap> {
         .map(|(_, s)| s.clone())
 }
 
-/// A pick for a Single hole's face place: the nearest face under the cursor is taken at the snap
-/// within reach on it, or at the centre of a round edge the cursor is on (the edge lies between
-/// the face and a hole's or a boss's wall, so the face under the cursor may be the wall).
+/// A pick for a Single hole's face place: taken at a snap of the face under the cursor
+/// ([`snap_to_face`]), else at the centre of the drawn circle it is in ([`snap_to_circle`]).
 pub(crate) fn snap_hits(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut Vec<Hit>) {
     if !snapping(app) || crate::drag_snap::suppressed() {
         return;
     }
+    if !(app.preferences.hole_snaps && snap_to_face(app, proj, pos, hits)) && app.preferences.hole_in_circle {
+        snap_to_circle(app, proj, pos, hits);
+    }
+}
+
+/// Take a pick on a planar face, inside a circle drawn on it or on the circle's line, at the
+/// circle's centre: the smallest such circle whose centre is on the face. Construction and
+/// projected circles don't count (a bolt circle, or the outline of the face itself, says nothing
+/// about a hole in its middle), nor do circles whose centre their sketch doesn't show.
+fn snap_to_circle(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut [Hit]) {
+    let Some(Hit::Face { body, index, point }) = hits.iter_mut().find(|h| matches!(h, Hit::Face { .. })) else { return };
+    let at = *point;
+    let st = crate::open_meshing::session_world(&app.session);
+    // (radius, centre, the sketch's normal) of every circle the pick is in.
+    let mut around: Vec<(f64, Vec3, Vec3)> = Vec::new();
+    for ss in crate::viewport::visible_sketches(app).into_iter().filter_map(|id| st.sketch(id)) {
+        let normal = ss.plane.normal();
+        let shown = crate::dialogs::SnapPoints::of(&ss.sketch);
+        for curve in ss.sketch.curves.iter().filter(|c| !c.construction && !c.centerline && c.link.is_none()) {
+            let CurveKind::Circle { c, r } = curve.kind else { continue };
+            let Some(p) = ss.sketch.points.get(c).filter(|p| shown.takes(p)) else { continue };
+            let centre = ss.plane.to_world(p.pos);
+            let out = at - centre;
+            let on_line = || {
+                let rim = out.normalized().and_then(|u| proj.to_screen(centre + u * r));
+                rim.is_some_and(|s| s.distance(pos) <= RIM_REACH)
+            };
+            if out.len() <= r || on_line() {
+                around.push((r, centre, normal));
+            }
+        }
+    }
+    if around.is_empty() {
+        return;
+    }
+    around.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let centres: Vec<Vec3> = around.iter().map(|(_, c, _)| *c).collect();
+    let face = crate::dialogs::FaceSnap::new(&app.session, body, *index, &centres);
+    if let Some((_, centre, _)) = around.iter().find(|(_, c, n)| face.parallel(*n) && face.place_at(*c).is_some()) {
+        *point = *centre;
+    }
+}
+
+/// Take the nearest face under the cursor at the snap within reach on it, or at the centre of a
+/// round edge the cursor is on (the edge lies between the face and a hole's or a boss's wall, so
+/// the face under the cursor may be the wall). Whether there was one.
+fn snap_to_face(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut Vec<Hit>) -> bool {
     let st = crate::open_meshing::session_world(&app.session);
     let face = hits.iter().position(|h| matches!(h, Hit::Face { .. }));
     let at_face = face.and_then(|i| match hits.get(i) {
@@ -186,7 +236,7 @@ pub(crate) fn snap_hits(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut Vec<H
             })
         })
     };
-    let Some((body, index, point)) = at_face.or_else(on_rim) else { return };
+    let Some((body, index, point)) = at_face.or_else(on_rim) else { return false };
     let hit = Hit::Face { body, index, point };
     match face {
         Some(i) => {
@@ -196,6 +246,7 @@ pub(crate) fn snap_hits(app: &SolveApp, proj: &Proj, pos: Pos2, hits: &mut Vec<H
         }
         None => hits.push(hit),
     }
+    true
 }
 
 /// The snap a face place sits on, if any.
@@ -440,6 +491,18 @@ pub(crate) fn marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     let Some(Hit::Face { body, index, point }) = &app.viewport.hover else { return };
     let t = Tokens::get();
+    // A pick inside a drawn circle: the centre it takes. (A face is hovered exactly at a sketch's
+    // point only when the pick was taken there.)
+    if app.preferences.hole_in_circle
+        && crate::dialogs::single_point_at(app, &serde_json::Map::new(), *point).is_some()
+        && let Some(c) = proj.to_screen(*point)
+    {
+        let name = solidcraft_ui_text::tr_label(crate::dialogs_assembly::snap_name(SnapKind::CircleCenter));
+        crate::icons::markers::snap(painter, c, None, SnapKind::CircleCenter, t.hover_profile_edge, Some(name));
+    }
+    if !app.preferences.hole_snaps {
+        return;
+    }
     let (snaps, on) = snap_under(app, body, *index, *point);
     for s in snaps.iter() {
         let Some(c) = proj.to_screen(s.at) else { continue };

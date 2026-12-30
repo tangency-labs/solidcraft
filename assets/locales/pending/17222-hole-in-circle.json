@@ -1,0 +1,37 @@
+{
+  "en": {
+    "hole.in_circle": "Snap to drawn circles",
+    "hole.in_circle_tip": "A click inside a circle drawn on the face puts the hole at the circle's center, and the hole follows it. Hold Ctrl or Alt to drill where you click."
+  },
+  "en-GB": {
+    "hole.in_circle_tip": "A click inside a circle drawn on the face puts the hole at the circle's centre, and the hole follows it. Hold Ctrl or Alt to drill where you click."
+  },
+  "de": {
+    "hole.in_circle": "An gezeichneten Kreisen fangen",
+    "hole.in_circle_tip": "Ein Klick in einen auf der Fläche gezeichneten Kreis setzt die Bohrung in den Kreismittelpunkt, und die Bohrung folgt ihm. Strg oder Alt halten, um dort zu bohren, wo geklickt wird."
+  },
+  "ar": {
+    "hole.in_circle": "الالتقاط على الدوائر المرسومة",
+    "hole.in_circle_tip": "النقر داخل دائرة مرسومة على الوجه يضع الثقب في مركز الدائرة، ويتبعها الثقب. اضغط باستمرار على Ctrl أو Alt للثقب في موضع النقر."
+  },
+  "he": {
+    "hole.in_circle": "הצמדה למעגלים משורטטים",
+    "hole.in_circle_tip": "לחיצה בתוך מעגל ששורטט על הפאה ממקמת את הקדח במרכז המעגל, והקדח עוקב אחריו. החזיקו Ctrl או Alt כדי לקדוח במקום הלחיצה."
+  },
+  "ja": {
+    "hole.in_circle": "描いた円にスナップ",
+    "hole.in_circle_tip": "面に描いた円の内側をクリックすると、穴は円の中心に配置され、円に追従します。Ctrl または Alt を押している間は、クリックした位置に穴をあけます。"
+  },
+  "ko": {
+    "hole.in_circle": "그린 원에 스냅",
+    "hole.in_circle_tip": "면에 그린 원의 안쪽을 클릭하면 구멍이 원의 중심에 놓이고 원을 따라갑니다. 클릭한 위치에 뚫으려면 Ctrl 또는 Alt를 누르고 있으세요."
+  },
+  "vi": {
+    "hole.in_circle": "Bắt vào đường tròn đã vẽ",
+    "hole.in_circle_tip": "Nhấp bên trong một đường tròn vẽ trên mặt sẽ đặt lỗ tại tâm đường tròn, và lỗ đi theo đường tròn đó. Giữ Ctrl hoặc Alt để khoan tại chỗ nhấp."
+  },
+  "zh": {
+    "hole.in_circle": "捕捉到已绘制的圆",
+    "hole.in_circle_tip": "在面上绘制的圆内单击时，孔会放在圆心并跟随该圆。按住 Ctrl 或 Alt 可在单击处打孔。"
+  }
+}
