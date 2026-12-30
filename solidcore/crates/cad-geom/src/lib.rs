@@ -99,6 +99,7 @@ pub mod normal_tail;
 pub mod numbered;
 pub mod offset_ends;
 pub mod opposite_rounds;
+pub mod outline_shapes;
 pub mod panel_drill;
 pub mod parted;
 pub mod passing;

@@ -1116,6 +1116,14 @@ Programmatic callers can supply separate tolerances through the additive `region
 input to `canvas.to_sketch`. Independent adjustment in the interactive card is
 reserved for a future optional extension; it is not available in this version.
 
+### Lines, arcs and circles
+
+With **Lines, arcs and circles** on, the trace is a light sketch of the shapes the picture
+was drawn with: straight sides that meet in sharp corners, arcs that run smoothly into them,
+and a circle for a round hole. A free curve still becomes splines, as few as it takes to
+stay within about a pixel. The switch is off at first; then every curve and rounded corner
+is a chain of splines. The sizes are read from the picture, so check the ones that matter.
+
 ### Resolution and preview load
 
 **Resolution** controls both preview sampling and the final trace. Choose **512 px**,

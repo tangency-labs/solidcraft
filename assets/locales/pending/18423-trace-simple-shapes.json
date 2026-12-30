@@ -1,0 +1,26 @@
+{
+  "en": {
+    "browser.trace_simple": "Lines, arcs and circles"
+  },
+  "ar": {
+    "browser.trace_simple": "خطوط وأقواس ودوائر"
+  },
+  "de": {
+    "browser.trace_simple": "Linien, Bögen und Kreise"
+  },
+  "he": {
+    "browser.trace_simple": "קווים, קשתות ומעגלים"
+  },
+  "ja": {
+    "browser.trace_simple": "直線・円弧・円で描く"
+  },
+  "ko": {
+    "browser.trace_simple": "선, 호, 원으로 그리기"
+  },
+  "vi": {
+    "browser.trace_simple": "Đường thẳng, cung và đường tròn"
+  },
+  "zh": {
+    "browser.trace_simple": "直线、圆弧和圆"
+  }
+}

@@ -1541,6 +1541,9 @@ resolution is used for tracing; this parameter is independent of SVG insertion's
 resolution option. Programmatic calls do not open the Trace Region card.
 For explicit regions, set `"keep_small_contours": true` to retain small
 contours. Omitting it or setting it to false preserves existing filtering.
+With `"shapes": "simple"` the sketch gets the shapes the picture was drawn with: sharp
+corners, lines, arcs and circles where the outline follows them within about a pixel, and
+few splines for the rest. Omitted, curves and corners are splines, as before.
 
 The interactive Trace Region card shares one tolerance by default. With
 **Set tolerance per region** on, the slider edits the active region and each
