@@ -3643,6 +3643,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plain_face_names = false;
             nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
         }
+    } else {
+        name_morph_references_on_their_new_bodies(s, &f, &mut nf, unbuilt_before)?;
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
     // saved designs untouched when evaluated directly.
@@ -5896,6 +5898,37 @@ fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after:
     }
 }
 
+/// A Morph edited to another base or target body, with its face points as they were: the saved name
+/// is of a face of the body it had, so the face at the point on the new body is named instead. It is
+/// left to its point where the model before the Morph isn't built, and where it had no name.
+fn name_morph_references_on_their_new_bodies(s: &mut Session, before: &Feature, after: &mut Feature, unbuilt: bool) -> Result<()> {
+    if !matches!(after.kind, FeatureKind::SurfaceMorph { .. }) {
+        return Ok(());
+    }
+    let moved: Vec<usize> = (0..after.face_names.len())
+        .filter(|&slot| {
+            let named = after.face_names.get(slot).is_some_and(|name| !name.is_empty());
+            named && after.kind.face_slot_body(slot) != before.kind.face_slot_body(slot)
+        })
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let names = if unbuilt {
+        Vec::new()
+    } else {
+        s.flush_deferred_edits();
+        let state = s.model.state_before(after.id);
+        solidcraft_doc::face_point_names(&s.doc, &state, &after.kind, after.component)?
+    };
+    for slot in moved {
+        if let Some(name) = after.face_names.get_mut(slot) {
+            *name = names.get(slot).cloned().unwrap_or_default();
+        }
+    }
+    Ok(())
+}
+
 /// A Scale keeps its thread-record marker through an edit or a redefine, in both directions: the
 /// format step sets it on a Scale saved before scaled bodies dropped their thread records, and no
 /// command sets or clears it.
@@ -6509,6 +6542,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
         parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
+    // A midsurface keeps how it treats its root fillets: the steps made from its sheets rely on it.
+    if let FeatureKind::SurfaceMidsurface { bridge_root_fillets, .. } = &old.kind
+        && cid == "surface.midsurface"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("bridge_root_fillets").or_insert_with(|| json!(bridge_root_fillets));
+    }
     if let FeatureKind::SurfaceSweep { whole_curves, omit_construction, .. } = &old.kind
         && cid == "surface.sweep"
         && let Some(parameters) = params.as_object_mut()
@@ -7058,7 +7098,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     };
     trial.construct_only = false;
     trial.redefining = None;
-    let r = r?;
+    // The plane being edited is not built in the trial: asking for it as its own base fails there
+    // before the check below is reached (#3567).
+    let r = r.map_err(|e| {
+        if matches!(old.kind, FeatureKind::ConstructionPlane { .. })
+            && e.to_string().contains(&format!("construction plane `{}` is on a face", old.name))
+        {
+            return bad(cmd, format!("{} can't be built on itself: pick another plane or face", old.name));
+        }
+        e
+    })?;
     let made = r.get("feature").and_then(Value::as_u64).ok_or_else(|| match r.get("occurrences") {
         // A pattern of picked placements adds them again once and keeps no feature (#22942).
         Some(_) => bad(

@@ -336,9 +336,9 @@ impl JsonSchema for StepEditionParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "1 (ISO 10303-242:2014, the default), 3 (2022) or 4 (2025)",
+            "description": "1 (ISO 10303-242:2014, the default), 2 (2020), 3 (2022) or 4 (2025)",
             "type": "integer",
-            "enum": [1, 3, 4]
+            "enum": [1, 2, 3, 4]
         })
     }
 }
@@ -349,9 +349,10 @@ pub(crate) fn step_edition(value: Option<&Value>) -> Result<Option<Ap242Edition>
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_u64() {
             Some(1) => Ok(Some(Ap242Edition::First)),
+            Some(2) => Ok(Some(Ap242Edition::Second)),
             Some(3) => Ok(Some(Ap242Edition::Third)),
             Some(4) => Ok(Some(Ap242Edition::Fourth)),
-            _ => Err(format!("`ap242_edition` must be 1, 3 or 4, not {v}")),
+            _ => Err(format!("`ap242_edition` must be 1, 2, 3 or 4, not {v}")),
         },
     }
 }
@@ -1466,6 +1467,7 @@ pub struct ExportResult {
     pub stamp: Option<super::export_stamp::StampReport>,
     /// STEP with `ap242_edition`: the edition the file declares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<StepEditionParam>")]
     pub ap242_edition: Option<u8>,
     /// STEP with `pcurves`: which edges carry parameter-space curves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2018,6 +2020,10 @@ pub struct SvgPlacement {
     pub dpi: Option<f64>,
     /// How far in millimetres simplification may deviate from the outline. Default: 0.
     pub simplify: Option<f64>,
+    /// Mirror left to right about the anchor before turning. Default: false.
+    pub flip_x: Option<bool>,
+    /// Mirror top to bottom about the anchor before turning. Default: false.
+    pub flip_y: Option<bool>,
 }
 
 /// Another SolidCraft that has the design open, from its lock file.
@@ -2228,6 +2234,9 @@ pub struct OpenedDrawing {
     pub features: usize,
     /// How many of them failed to evaluate.
     pub errors: usize,
+    /// Warnings from the drawing importer (for example, unmirrored text letters on a single flip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2312,6 +2321,9 @@ pub struct OpenedFile {
     /// shape of each such part, and which one its bodies come from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub representations: Vec<super::insert_step::StepRepresentation>,
+    /// Source work instructions from an AP242 Edition 4 text file. See `file.insert_step`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tasks: Vec<super::insert_step::StepTask>,
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
