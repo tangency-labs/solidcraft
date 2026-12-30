@@ -836,6 +836,11 @@ the unit it is written in. The check (or Enter) applies the value as one undo st
 stays on for the next dimension; the cross (or Esc) drops this dimension only, and Esc with no
 window open puts the tool down.
 
+With **In a window** the values of the drawing tools (a line's length and angle, a circle's
+diameter, a rectangle's width and height) no longer follow the pointer either. They stand under
+each other at the top left of the free view, each with its name, and take numbers, Tab and Enter
+as they do beside the shape.
+
 To have shapes dimensioned as you draw them, turn on **Dimension new shapes** in Preferences ›
 Sketch (it is off by default). Each line, rectangle, circle, arc, slot, polygon or ellipse you draw
 then gets all its dimensions at the sizes you drew: a line its length and angle, a rectangle its

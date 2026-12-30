@@ -2037,3 +2037,64 @@ fn clearing_sketch_draw_dim_box_does_not_error_and_draws_freely() {
     let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     assert_eq!(sketch.sketch.curves.len(), 4, "Two-Point Rectangle should place all 4 edges");
 }
+
+/// With Dimension values on In a window the boxes of a tool stay in one place under each other,
+/// named, wherever the pointer and the shape go, and take values as they do beside the shape
+/// (#20014).
+#[test]
+fn values_in_a_window_keep_their_place_while_a_shape_is_drawn() {
+    let area = |h: &Harness, i: usize| h.ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))).unwrap();
+    let to = |h: &mut Harness, x: i32, y: i32| {
+        for _ in 0..2 {
+            h.step(&json!({"move": {"world": [x, y, 0]}})).unwrap();
+        }
+    };
+    for (command, count) in [
+        ("sketch.line", 2),
+        ("sketch.circle.center", 1),
+        ("sketch.rectangle.two_point", 2),
+        ("sketch.rectangle.rounded", 3),
+        ("sketch.polygon.inscribed", 2),
+        ("sketch.arc.center_point", 1),
+    ] {
+        for window in [false, true] {
+            let mut h = Harness::new();
+            if window {
+                h.app.preferences.dimension_input = crate::prefs::DimensionInput::Window;
+            }
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.step(&json!({"start": command})).unwrap();
+            h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+            to(&mut h, 20, 10);
+            assert_eq!(h.app.tool.as_ref().unwrap().dims.len(), count, "{command}");
+            assert_focus(&h, 0);
+            let before: Vec<_> = (0..count).map(|i| area(&h, i)).collect();
+            to(&mut h, 30, -15);
+            let after: Vec<_> = (0..count).map(|i| area(&h, i)).collect();
+            let moved = before.iter().zip(&after).any(|(a, b)| a.min.distance(b.min) > 1.0);
+            assert_eq!(moved, !window, "{command}: {before:?} {after:?}");
+            if window {
+                let left = after[0].left();
+                assert!(after.iter().all(|r| (r.left() - left).abs() < 0.6), "{command}: one column {after:?}");
+                assert!(after.windows(2).all(|two| two[1].top() >= two[0].bottom()), "{command}: under each other {after:?}");
+            }
+        }
+    }
+
+    let mut h = Harness::new();
+    h.app.preferences.dimension_input = crate::prefs::DimensionInput::Window;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.step(&json!({"start": "sketch.rectangle.two_point"})).unwrap();
+    h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+    to(&mut h, 20, 10);
+    let switch = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_rectangle_switch"))).unwrap();
+    assert!(switch.top() >= area(&h, 1).bottom(), "the Fixed/Can turn switch is under both boxes");
+    type_value(&mut h, "30");
+    tab(&mut h, false);
+    assert_focus(&h, 1);
+    type_value(&mut h, "12");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    let state = h.app.session.world_state().unwrap();
+    let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!((sketch.profiles[0].area - 360.0).abs() < 1e-6, "{}", sketch.profiles[0].area);
+}

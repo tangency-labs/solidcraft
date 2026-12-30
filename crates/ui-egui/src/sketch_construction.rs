@@ -74,12 +74,11 @@ pub(crate) fn segment(t: &Tool) -> bool {
 /// without converting it afterwards. It only works with a length: an infinite line stays
 /// construction, so the switch is greyed out and says why until a length is typed. It belongs to
 /// the tool alone and leaves the Sketch Palette's drawing line type (X) as it is.
-pub fn line_type_switch(ui: &mut egui::Ui, t: &mut Tool) {
+pub fn line_type_switch(ui: &mut egui::Ui, t: &mut Tool, fixed: bool) {
     if construction_line_mode(t.cmd).is_none() {
         return;
     }
-    let Some(i) = t.dims.iter().position(|b| b.label == "Length") else { return };
-    let Some(length_box) = ui.ctx().memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))) else { return };
+    let Some(length_box) = crate::sketch_dims::switch_box(ui.ctx(), t, "Length", fixed) else { return };
     let tokens = solidcraft_theme::Tokens::get();
     let has_length = typed_length(t).is_some();
     let reason = tr!("ui.construction.normal_needs_length");

@@ -959,10 +959,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj) {
     t.arc_modes = app.preferences.sketch_arc_tangent_snap;
     sync(&mut t);
     let place = if t.dims.is_empty() { None } else { boxes(app, ui, proj, &mut t) };
+    let fixed = fixed(app);
     if t.classic {
-        crate::sketch_construction::line_type_switch(ui, &mut t);
+        crate::sketch_construction::line_type_switch(ui, &mut t, fixed);
     }
-    rectangle_switch(ui, &mut t);
+    rectangle_switch(ui, &mut t, fixed);
     app.tool = Some(t);
     if let Some(p) = place {
         crate::tools::place(app, (p, None));
@@ -980,16 +981,29 @@ pub(crate) fn last_rectangle_rotatable() -> bool {
     LAST_RECTANGLE_ROTATABLE.with(std::cell::Cell::get)
 }
 
+/// The value boxes stand in one fixed place instead of beside the shape (Preferences › Sketch ›
+/// Dimension values: In a window, #20014).
+fn fixed(app: &SolveApp) -> bool {
+    app.preferences.dimension_input == crate::prefs::DimensionInput::Window
+}
+
+/// The value box a tool's switch goes under: the one labelled `label`, or the last one while the
+/// boxes stand under each other in their fixed place (`fixed`).
+pub(crate) fn switch_box(ctx: &egui::Context, t: &Tool, label: &str, fixed: bool) -> Option<egui::Rect> {
+    let own = t.dims.iter().position(|b| b.label == label)?;
+    let i = if fixed { t.dims.len().saturating_sub(1) } else { own };
+    ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i))))
+}
+
 /// The 2-Point and Center Rectangle tools' Fixed/Can turn switch under the Width box (#21467). Can
 /// turn holds the sides parallel and perpendicular with only the bottom one horizontal, so
 /// deleting that constraint turns the rectangle; Fixed keeps each side horizontal or vertical. It
 /// belongs to the tool alone, as the construction line tools' Construction/Normal switch does.
-fn rectangle_switch(ui: &mut egui::Ui, t: &mut Tool) {
+fn rectangle_switch(ui: &mut egui::Ui, t: &mut Tool, fixed: bool) {
     if !matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center") {
         return;
     }
-    let Some(i) = t.dims.iter().position(|b| b.label == "Width") else { return };
-    let Some(width_box) = ui.ctx().memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))) else { return };
+    let Some(width_box) = switch_box(ui.ctx(), t, "Width", fixed) else { return };
     let tokens = Tokens::get();
     let options = [tr!("sketch.rectangle.fixed"), tr!("sketch.rectangle.can_turn")];
     let mut selected = usize::from(t.rotatable);
@@ -1107,6 +1121,14 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         .iter()
         .map(|b| crate::ui_kit::placement_field_content_size(ui, &b.value) + vec2(2.0 * tk.form_inset, 0.0) + field_frame.total_margin().sum())
         .collect();
+    // In their fixed place the boxes stand under each other, each with its name before it: away
+    // from the shape nothing else says which value is which (#20014).
+    let names: Option<Vec<_>> = fixed(app).then(|| {
+        let font = egui::FontId::proportional(tk.font_small);
+        t.dims.iter().map(|b| ui.painter().layout_no_wrap(solidcraft_ui_text::tr_label(b.label).to_string(), font.clone(), tk.dialog_label)).collect()
+    });
+    let name_width = names.iter().flatten().map(|name| name.size().x).fold(0.0, f32::max);
+    let fixed_positions = names.as_ref().map(|_| fixed_input_positions(&sizes, name_width + tk.space_4, view, proj.rect, tk.space_12));
     // Rectangle dimensions belong to their edges, not to the pointer. Keep them near
     // those anchors when a border or panel leaves no room at the preferred position.
     let rectangle_positions = if matches!(t.cmd, "sketch.rectangle.two_point" | "sketch.rectangle.center" | "sketch.rectangle.rounded") {
@@ -1162,7 +1184,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         && matches!(t.cmd, "sketch.construction_line.horizontal" | "sketch.construction_line.vertical");
     let mut coord_pos: Vec<Option<egui::Pos2>> = vec![None; t.dims.len()];
     let mut quiet = false;
+    let active = (0..t.dims.len()).any(|i| t.dims[i].locked || ui.ctx().memory(|m| m.has_focus(box_id(i))));
     if coords
+        && !(active && fixed_positions.is_some())
         && let Some(h) = hover.as_ref()
         && let Some(sp) = proj.to_screen(plane.to_world(h.0))
     {
@@ -1170,7 +1194,6 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
         let point = effective(app, t, h.0);
         let font = egui::FontId::proportional(tk.font_small);
         let grey = Tokens::view().text_dim;
-        let active = (0..t.dims.len()).any(|i| t.dims[i].locked || ui.ctx().memory(|m| m.has_focus(box_id(i))));
         if active {
             let roles = if t.cmd == "sketch.construction_line.vertical" {
                 [("X", "Offset", point.x), ("Y", "Along", point.y)]
@@ -1264,8 +1287,9 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             s.store(ui.ctx(), id);
         }
         let pos = coord_pos[i].unwrap_or_else(|| {
-            line_positions
+            fixed_positions
                 .as_ref()
+                .or(line_positions.as_ref())
                 .or(polygon_positions.as_ref())
                 .or(rectangle_positions.as_ref())
                 .and_then(|positions| positions.get(i).copied())
@@ -1278,7 +1302,20 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
             |ui| {
                 let fill = if is_typed(b) { tk.accent_soft } else { tk.panel };
                 Container::show_backing(ui, field_frame.fill(fill), |ui| {
-                    let r = crate::ui_kit::placement_field(ui, id, &mut text, b.label);
+                    let r = match names.as_ref().and_then(|names| names.get(i)) {
+                        Some(name) => {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = tk.space_4;
+                                let height = crate::ui_kit::placement_field_content_size(ui, &text).y;
+                                let (at, _) = ui.allocate_exact_size(vec2(name_width, height), egui::Sense::hover());
+                                let at = egui::Align2::LEFT_CENTER.anchor_size(at.left_center(), name.size());
+                                ui.painter().galley(at.min, name.clone(), tk.dialog_label);
+                                crate::ui_kit::placement_field(ui, id, &mut text, b.label)
+                            })
+                            .inner
+                        }
+                        None => crate::ui_kit::placement_field(ui, id, &mut text, b.label),
+                    };
                     // A completion gets first use of forward Tab. Shift+Tab always moves back;
                     // the box reached by egui's generic traversal must not complete its text.
                     let changed = (source.is_none() || (source == Some(i) && tab != Some(true))) && crate::params_dialog::complete(ui, &r, &mut text);
@@ -1338,6 +1375,27 @@ fn boxes(app: &SolveApp, ui: &mut egui::Ui, proj: &Proj, t: &mut Tool) -> Option
     } else {
         None
     }
+}
+
+/// The boxes under each other at the top left of the room (`canvas` without one), `gap` off
+/// its edges, each `sizes` with `name` more width for the name before its field. They keep this
+/// place while the shape is drawn, wherever the pointer goes (#20014).
+fn fixed_input_positions(sizes: &[egui::Vec2], name: f32, view: Option<Room>, canvas: egui::Rect, gap: f32) -> Vec<Pos2> {
+    const APART: f32 = 2.0;
+    let corner = view.map_or(canvas, |room| room.view).min + vec2(gap, gap);
+    let width = sizes.iter().map(|size| size.x).fold(0.0, f32::max) + name;
+    let height = sizes.iter().map(|size| size.y + APART).sum::<f32>();
+    let column = egui::Rect::from_min_size(corner, vec2(width, height));
+    let top = view.map_or(column, |room| room.inset(gap).clamp(column)).min;
+    let mut down = 0.0;
+    sizes
+        .iter()
+        .map(|size| {
+            let pos = top + vec2(0.0, down);
+            down += size.y + APART;
+            pos
+        })
+        .collect()
 }
 
 /// Place measured rectangle fields nearest their edge anchors, keeping the pointer and
@@ -1551,7 +1609,8 @@ pub(crate) const BOX: egui::Vec2 = egui::vec2(76.0, 24.0);
 /// take the click.
 pub(crate) fn over_tool_boxes(app: &SolveApp, ctx: &egui::Context, p: egui::Pos2) -> bool {
     let Some(t) = app.tool.as_ref() else { return false };
-    (0..t.dims.len()).any(|i| ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))).is_some_and(|r| r.contains(p)))
+    // Boxes in their fixed place don't come to the pointer: a click there is meant for them.
+    (!fixed(app) && (0..t.dims.len()).any(|i| ctx.memory(|m| m.area_rect(egui::Id::unique(("sc_dim_area", i)))).is_some_and(|r| r.contains(p))))
         || (t.classic && ctx.memory(|m| m.area_rect(egui::Id::unique("sc_construction_switch"))).is_some_and(|r| r.contains(p)))
 }
 
