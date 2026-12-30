@@ -4198,7 +4198,7 @@ fn edit_face_features_in_a_moved_component_refill_on_their_own_body() {
 
 /// Edit Feature on a Delete Face, and OK with nothing changed, leaves every body as it was after an
 /// earlier feature changed the face: split in two while a tool kept beside the body has a face of
-/// the saved name, or no longer reaching up to the saved point (#44854).
+/// the saved name, no longer reaching up to the saved point, or on a piece cut off its body (#44854).
 #[test]
 fn edit_delete_face_keeps_a_face_that_was_split_or_moved() {
     let block = json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"});
@@ -4218,9 +4218,21 @@ fn edit_delete_face_keeps_a_face_that_was_split_or_moved() {
         ("solid.chamfer", json!({"edges": [[0, 0, 10]], "distance": 5, "body": "Block"})),
         ("face.delete", json!({"faces": [[2.5, 2.5, 16]], "body": "Block"})),
     ];
-    // The slot grows across the pocket's chamfer; the box gets lower than the pick on its chamfer.
-    let cases = [(split.as_slice(), "Slot", json!({"length": 25, "width": 25})), (lower.as_slice(), "Base", json!({"height": 10}))];
-    for (design, feature, change) in cases {
+    let apart = [
+        ("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"})),
+        ("solid.chamfer", json!({"edges": [[40, 40, 10]], "distance": 5, "body": "Block"})),
+        ("solid.box", json!({"corner": [18, -5, -5], "length": 4, "width": 25, "height": 30, "operation": "new", "body_name": "Saw", "name": "Saw"})),
+        ("solid.combine", json!({"target": "Block", "tools": ["Saw"], "operation": "cut"})),
+        ("face.delete", json!({"faces": [[37.5, 37.5, 10]], "body": "Block"})),
+    ];
+    // The slot grows across the pocket's chamfer; the box gets lower than the pick on its chamfer;
+    // the saw cuts the block in two.
+    let cases = [
+        (split.as_slice(), "Slot", json!({"length": 25, "width": 25}), "Block"),
+        (lower.as_slice(), "Base", json!({"height": 10}), "Block"),
+        (apart.as_slice(), "Saw", json!({"width": 60}), "Block (1)"),
+    ];
+    for (design, feature, change, on) in cases {
         let mut h = crate::scenario::Harness::new();
         let mut last = Value::Null;
         for (command, params) in design {
@@ -4236,7 +4248,7 @@ fn edit_delete_face_keeps_a_face_that_was_split_or_moved() {
         h.app.edit_feature(id);
         h.frames(1);
         let items: Vec<Sel> = h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items.clone();
-        assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "Block"), "{feature}: {items:?}");
+        assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == on), "{feature}: {items:?}");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.frames(2);
         assert!(h.app.dialog.is_none(), "{feature}: OK rebuilds the unchanged feature: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
@@ -4246,6 +4258,24 @@ fn edit_delete_face_keeps_a_face_that_was_split_or_moved() {
             assert!((was - now).abs() < 1e-6, "{feature}: {name} was {was} mm³ and is {now} mm³");
         }
     }
+}
+
+/// A Delete Face whose body is gone opens with no face picked, not with a face of that name on
+/// another body, which OK then deleted (#44854).
+#[test]
+fn edit_delete_face_without_its_body_picks_no_other_bodys_face() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block", "name": "Base"})).unwrap();
+    let tool = json!({"corner": [10, 10, -5], "length": 20, "width": 20, "height": 30, "operation": "new", "body_name": "Tool"});
+    h.app.run("solid.box", tool).unwrap();
+    h.app.run("solid.chamfer", json!({"edges": [[10, 10, 10]], "distance": 5, "body": "Tool"})).unwrap();
+    h.app.run("solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true})).unwrap();
+    let id = h.app.run("face.delete", json!({"faces": [[12.5, 12.5, 16]], "body": "Block"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("timeline.suppress", json!({"feature": "Base"})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(1);
+    let items = &h.app.dialog.as_ref().unwrap().inputs.first().unwrap().items;
+    assert!(items.is_empty(), "{items:?}");
 }
 
 /// Edit Feature of a circular pattern about an edge, in a moved or turned component, finds the
