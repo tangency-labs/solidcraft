@@ -224,7 +224,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LINKS_CONTRACT)
         .output(output_schema_for::<LinksResult>)
         .params(
-        "→ linked components: component, name, path, importer? ({format, plugin?, version?}: `step`, `kicad` (a board SolidCraft read, with no plugin) or the importer plugin that read the file; for a plugin also available (it is installed and on), installed_version (when it differs or it can't be used) and needs (which plugin and version the link needs and why it can't be used)), configuration (selected row id, omitted when following the saved source state), file (resolved), found (null when the file is on a network location not allowed, \
+        "component?: id or name (default: every linked component): only the design file this one is made in; for a component a linked design \
+         keeps, that is the file it is linked to there, at any depth, or else the design that holds it \
+         → linked components: component, name, path, importer? ({format, plugin?, version?}: `step`, `kicad` (a board SolidCraft read, with no plugin) or the importer plugin that read the file; for a plugin also available (it is installed and on), installed_version (when it differs or it can't be used) and needs (which plugin and version the link needs and why it can't be used)), configuration (selected row id, omitted when following the saved source state), file (resolved), found (null when the file is on a network location not allowed, \
          or names a device: it is not looked for), changed (whether the file is no longer what this design last read: Update Links \
          reads it again; null when not found or the link is older than this record), structure (whether the link keeps the linked \
          design's components as components inside the linked one), flexible (its flexible occurrences, by id), then host (the \
@@ -9545,16 +9547,125 @@ enum ListEntry {
     },
 }
 
+/// How many linked designs one inside the other `component.links` follows to a component's file.
+const MAX_NESTED_LINKS: usize = 64;
+
+/// The design file that `component`, which the link of `keeper` keeps for one of its design's own
+/// components, is made in: the file it is linked to in that design or in one further down, or
+/// else the design that holds it. The designs on the way are read for their links alone. A file
+/// on the way that may not or can't be read is an error; the last one is only looked for.
+fn nested_link(s: &Session, component: u64, keeper: u64) -> Result<LinkInfo> {
+    let kept_for = |components: &std::collections::BTreeMap<u64, u64>, here: u64| components.iter().find(|(_, c)| **c == here).map(|(id, _)| *id);
+    let own = s.path.as_deref();
+    let name = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone());
+    let link = s.doc.links.get(&keeper).ok_or_else(|| bad("component.links", format!("component {keeper} is no longer linked")))?;
+    // The component's id in the design at `path`, a link of the design at `from`.
+    let mut there = link.tree.as_ref().filter(|_| link.is_design()).and_then(|tree| kept_for(&tree.components, component));
+    let mut from = own.map(str::to_string);
+    let mut path = link.path.clone();
+    let mut structure = true;
+    let mut configuration = link.configuration;
+    let importer = link_source(s, link);
+    let mut depth = 0;
+    while let Some(id) = there
+        && !path.is_empty()
+    {
+        depth += 1;
+        if depth > MAX_NESTED_LINKS {
+            return Err(EngineError::Other(format!(
+                "more than {MAX_NESTED_LINKS} linked designs, one inside the other: the last one read is {path}"
+            )));
+        }
+        let file = resolve(from.as_deref(), &path);
+        let shown = file.to_string_lossy().into_owned();
+        if let (_, Some(why), _) = link_stat(&file, from.as_deref()) {
+            return Err(EngineError::Other(why.reason));
+        }
+        let mut links =
+            solidcraft_io::read_design_linked_components_file(&shown, from.as_deref()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+        links.retain(|_, link| link.design && !link.path.is_empty());
+        if let Some(linked) = links.remove(&id) {
+            (path, structure, configuration, there) = (linked.path, linked.components.is_some(), linked.configuration, None);
+        } else if let Some((linked, inside)) =
+            links.into_values().find_map(|link| link.components.as_ref().and_then(|c| kept_for(c, id)).map(|inside| (link, inside)))
+        {
+            (path, configuration, there) = (linked.path, linked.configuration, Some(inside));
+        } else {
+            break;
+        }
+        from = Some(shown);
+    }
+    let from = from.as_deref();
+    let file = resolve(from, &path);
+    let shown = file.to_string_lossy().into_owned();
+    if path.is_empty() {
+        return Err(EngineError::Other("the linked design that holds this component has no file".into()));
+    }
+    let kept = stored(own, &file);
+    Ok(match link_refusal(from, &path) {
+        Some(solidcraft_io::vfs::Remote::Network(host)) => LinkInfo::Network {
+            component,
+            configuration,
+            importer,
+            name,
+            path: kept,
+            file: shown,
+            found: None,
+            state: LinkState::NotAllowed,
+            reason: format!("on the network location \\\\{host}, which is not allowed"),
+            host,
+        },
+        Some(solidcraft_io::vfs::Remote::Device) => LinkInfo::Device {
+            component,
+            configuration,
+            importer,
+            name,
+            path: kept,
+            file: shown,
+            found: None,
+            state: LinkState::Unreadable,
+            reason: "names a device, not a file".into(),
+        },
+        None => {
+            let (found, why, _) = link_stat(&file, from);
+            let (state, reason) = why.map(|why| (why.state, why.reason)).unzip();
+            LinkInfo::Looked {
+                component,
+                configuration,
+                importer,
+                name,
+                path: kept,
+                file: shown,
+                found,
+                changed: None,
+                structure,
+                flexible: Vec::new(),
+                state,
+                reason,
+            }
+        }
+    })
+}
+
 /// `component.links`: every linked component with its design file, whether the file is there and
-/// still what this design last read, and how the link keeps the design.
-fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
+/// still what this design last read, and how the link keeps the design. With `component`, the
+/// design file of that one alone ([`nested_link`] for one a linked design keeps).
+fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
+    let only = p.get("component").map(|_| component_key(s, p, "component", "component.links")).transpose()?;
+    if let Some(component) = only
+        && !s.doc.links.contains_key(&component)
+        && let Some(keeper) = s.doc.link_keeping_component(component)
+    {
+        let links = vec![nested_link(s, component, keeper)?];
+        return reply("component.links", LinksResult { links, param_warnings: Vec::new() });
+    }
     let own = s.path.as_deref();
     let comp_names: std::collections::HashMap<u64, String> = s.doc.components.iter().map(|c| (c.id, c.name.clone())).collect();
     let mut entries: Vec<ListEntry> = Vec::with_capacity(s.doc.links.len());
     let mut unique_shown: Vec<String> = Vec::new();
     let mut seen_shown = std::collections::HashSet::new();
 
-    for (&c, l) in &s.doc.links {
+    for (&c, l) in s.doc.links.iter().filter(|(c, _)| only.is_none_or(|only| only == **c)) {
         let name = comp_names.get(&c).cloned();
         // A design that came from this session has no file: it is not looked for.
         if l.path.is_empty() {
@@ -9834,7 +9945,11 @@ fn list_links(s: &mut Session, _p: &Value) -> Result<Value> {
             }
         })
         .collect();
-    s.last_link_stamps = recorded_stamps;
+    if only.is_some() {
+        s.last_link_stamps.append(&mut recorded_stamps);
+    } else {
+        s.last_link_stamps = recorded_stamps;
+    }
     for (component, path, digest, read) in observations {
         crate::plugin::record_link_change(s, component, path, digest, read);
     }
