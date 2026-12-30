@@ -598,3 +598,49 @@ fn a_solid_and_a_closed_surface_from_another_design_keep_their_names() {
     let volume = solidcraft_kernel::measure(&block.body).unwrap().volume;
     assert!((volume - 8000.0).abs() < 1e-6, "{volume}: {kinds:?}");
 }
+
+/// A member made from a library profile pasted into another design keeps its section: its profile
+/// comes along with the parameter it reads, though this design's own `lp1` is another section.
+#[test]
+fn a_frame_member_brings_its_library_profile_from_another_design() {
+    let mut source = design("Rack");
+    let (part, at) = created(&mut source, "Post");
+    run(&mut source, "parameters.add", json!({"name": "wide", "expression": "15 mm"}));
+    run(&mut source, "frame.library.add", json!({"name": "Flat", "profile": {"kind": "bar", "width": "wide + 5", "height": 10}}));
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut source, "sketch.line", json!({"points": [[0, 0], [100, 0]]}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "frame.member", json!({"sketch": "Path", "library": "Flat"}));
+    // (15 + 5) x 10 x 100.
+    assert!((volume(&mut source, part) - 20000.0).abs() < 1e-6);
+    run(&mut source, "component.activate", json!({"component": 0}));
+
+    for units in ["mm", "in"] {
+        let mut s = design("Frame");
+        s.doc_mut().units = units.into();
+        run(&mut s, "parameters.add", json!({"name": "wide", "expression": "1 mm"}));
+        run(&mut s, "frame.library.add", json!({"name": "flat", "profile": {"kind": "bar", "width": "5 mm", "height": "5 mm"}}));
+        s.foreign_copy = copied(&source, vec![at]);
+        // Pasted again, the profile that came the first time serves.
+        for _ in 0..2 {
+            run(&mut s, "component.paste_from_design", json!({}));
+            let id = s.doc.components.iter().rfind(|c| c.name.starts_with("Post")).unwrap().id;
+            assert!((volume(&mut s, id) - 20000.0).abs() < 1e-6, "{units}: {}", volume(&mut s, id));
+        }
+        // Each paste brings its own copy of the parameter, so a profile that reads one is its own.
+        let names: Vec<&str> = s.doc.frame_profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["flat", "Flat (2)", "Flat (3)"], "{units}");
+        assert_eq!(s.doc.frame_profiles[1].references(), ["wide_2"], "{units}");
+        run(&mut s, "parameters.change", json!({"name": "wide_2", "expression": "25 mm"}));
+        let id = s.doc.components.iter().find(|c| c.name.starts_with("Post")).unwrap().id;
+        assert!((volume(&mut s, id) - 30000.0).abs() < 1e-6, "{units}: it still follows its parameter");
+    }
+
+    // One of the same values here serves, and a profile of plain sizes comes once.
+    run(&mut source, "frame.library.edit", json!({"id": "Flat", "profile": {"kind": "bar", "width": "20 mm", "height": "10 mm"}}));
+    let mut s = design("Again");
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.frame_profiles.len(), 1);
+}

@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (solidcraft-cli eval/run), \
          steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments, cable routes). \
          Components, their placements and joints are exported. Refused as not supported yet: nested components or a nested \
-         occurrence path; bodies moved between components; a Cable body; a model parameter outside a sketch dimension; a timeline reordered \
+         occurrence path; bodies moved between components; a Cable body; a frame member made from a library profile; a model parameter outside a sketch dimension; a timeline reordered \
          relative to creation order in a design with components or placements; an occurrence the replay would name differently; \
          a component whose first placement is missing or another's; a joint made as an assembly constraint; a joint whose snap \
          the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
@@ -56,7 +56,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          weld standard and symbol appearance, bodies excluded from mass, masses given to bodies, component mass overrides, joint dynamics, \
          BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
          named selections, spur gear settings, collision shapes, material contact properties, edge display of bodies, construction plane sizes, \
-         the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
+         the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies, frame profiles no member uses",
     ),
 ];
 
@@ -650,6 +650,10 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     {
         return Err(not_supported("bodies moved between components"));
     }
+    // A member names its library profile by an id the replayed design would not have.
+    if doc.features.iter().any(|f| f.kind.library_profile().is_some()) {
+        return Err(not_supported("frame members made from library profiles"));
+    }
     let mut required_ns: BTreeSet<u64> = BTreeSet::new();
     let numbers = doc.params.iter().filter(|p| !p.model).map(|p| &p.name);
     for name in numbers.chain(doc.text_params.iter().map(|p| &p.name)) {
@@ -692,12 +696,13 @@ script_fields! {
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials,
+        bend_notes, plugin_screens, file_materials, frame_profiles,
     ],
     other: [
         // File, load, naming and allocation state.
         load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
         param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        frame_profiles_issued,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,
@@ -786,6 +791,7 @@ fn timeline_steps(
         (doc.bend_notes.is_empty(), "bend notes (sheet.bend_notes.add)"),
         (doc.plugin_screens.is_empty(), "live-canvas plugin screens (plugin.screen)"),
         (doc.file_materials.is_empty(), "materials the imported files gave their bodies"),
+        (doc.frame_profiles.is_empty(), "frame profiles no member uses (frame.library.add)"),
     ] {
         if !empty {
             omitted.push(what.to_string());

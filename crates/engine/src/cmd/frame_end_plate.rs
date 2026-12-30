@@ -525,6 +525,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let profile = match &variant.profile {
         frame::MemberProfile::Library { profile } => profile.resolve(|_, e, kind| s.doc.eval(e, kind)).map_err(doc_err)?.description(),
         frame::MemberProfile::Sketch { .. } => "Sketch profile".into(),
+        frame::MemberProfile::LibraryProfile { id } => s.doc.library_profile(id).map_or_else(|| "Library profile".into(), |p| p.name.clone()),
         frame::MemberProfile::Custom { label, .. } => label.clone(),
     };
     let variant_fit = variant;

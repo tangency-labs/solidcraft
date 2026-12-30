@@ -426,7 +426,7 @@ pub(super) fn cope_records(
             None
         };
         let geometry: Vec<_> = path.iter().map(|p| p.geometry).collect();
-        if let Some(record) = super::round_record(vals, profile, at, turn, &geometry, straight_frame)? {
+        if let Some(record) = super::round_record(doc, vals, profile, at, turn, &geometry, straight_frame)? {
             records.insert(id, record);
         }
     }

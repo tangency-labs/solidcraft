@@ -503,6 +503,15 @@ fn sheet_rule_pick(kind: &FeatureKind) -> Option<&Option<String>> {
     }
 }
 
+/// Whether `name` is `base` numbered as [`solidcraft_doc::copy_name`] numbers it: `base (2)`, with
+/// no space after a name ending in `)`.
+fn is_numbered_copy(name: &str, base: &str) -> bool {
+    let gap = if base.ends_with(')') { "" } else { " " };
+    name.strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix(gap)?.strip_prefix('(')?.strip_suffix(')'))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Another design's sheet metal features keep their rule: where this design would give them a
 /// different one, the source's rule comes along and the copied feature names it. This design's
 /// rules and default stay as they are.
@@ -548,17 +557,10 @@ fn bring_sheet_rules(
         if scratch.doc.sheet_rule(pick.as_deref()) == rule {
             continue;
         }
-        // `name (2)` as `copy_name` spells it: no space after a name ending in `)`.
-        let numbered = format!("{}{}(", rule.name, if rule.name.ends_with(')') { "" } else { " " });
-        let is_numbered = |name: &str| {
-            name.strip_prefix(&numbered)
-                .and_then(|rest| rest.strip_suffix(')'))
-                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-        };
         let same = scratch.doc.sheet.rules.iter().find(|r| {
             let mut renamed = (*r).clone();
             renamed.name.clone_from(&rule.name);
-            (r.name == rule.name || is_numbered(&r.name)) && renamed == rule
+            (r.name == rule.name || is_numbered_copy(&r.name, &rule.name)) && renamed == rule
         });
         let name = match same {
             Some(same) => same.name.clone(),
@@ -590,6 +592,95 @@ fn bring_sheet_rules(
         }
     }
     Ok(())
+}
+
+/// Another design's frame members keep their library profile: the entry comes along and the copied
+/// members name it by its id here, where the source's id may be another profile. This design's entry
+/// of that name serves where its values are the same; else the copy is numbered. `units`: the
+/// source's length unit and parameter values, where this design's unit is another.
+fn bring_frame_profiles(
+    scratch: &mut Session,
+    source: &Document,
+    feats: &[Feature],
+    features: &BTreeMap<u64, u64>,
+    parameters: &BTreeMap<String, String>,
+    generated: &BTreeSet<&str>,
+    units: Option<(&str, &BTreeMap<String, solidcraft_doc::expr::Value>)>,
+) -> Result<()> {
+    let mut brought: BTreeMap<&str, String> = BTreeMap::new();
+    for old in feats {
+        let Some(id) = old.kind.library_profile() else { continue };
+        if !brought.contains_key(id) {
+            let here = match source.library_profile(id) {
+                Some(entry) => bring_frame_profile(scratch, entry, parameters, generated, units)?,
+                // Gone in the source already: an id no profile here has or gets, so the copy says
+                // the same and never takes one of this design's.
+                None => scratch.doc_mut().allocate_library_id().map_err(|e| bad(CMD, e.to_string()))?,
+            };
+            brought.insert(id, here);
+        }
+        let copied = features.get(&old.id).copied().ok_or_else(|| bad(CMD, "missing feature mapping"))?;
+        if let Some(here) = brought.get(id)
+            && let Some(FeatureKind::FrameMember { profile: solidcraft_doc::frame::MemberProfile::LibraryProfile { id }, .. }) =
+                scratch.doc_mut().feature_mut(copied).map(|f| &mut f.kind)
+        {
+            id.clone_from(here);
+        }
+    }
+    Ok(())
+}
+
+/// The id in `scratch` of another design's library profile `entry` ([`bring_frame_profiles`]).
+fn bring_frame_profile(
+    scratch: &mut Session,
+    entry: &solidcraft_doc::frame_library::LibraryProfile,
+    parameters: &BTreeMap<String, String>,
+    generated: &BTreeSet<&str>,
+    units: Option<(&str, &BTreeMap<String, solidcraft_doc::expr::Value>)>,
+) -> Result<String> {
+    use solidcraft_doc::expr::{Kind, unit_info};
+    use solidcraft_doc::frame_library::{LibraryProfile, MAX_LIBRARY_NAME, MAX_LIBRARY_PROFILES};
+    // The user parameters it reads have come along; another feature's parameter has not, and a
+    // parameter of that name here is a different one.
+    if let Some(name) = entry.references().into_iter().find(|n| !parameters.contains_key(n) && generated.contains(n.as_str())) {
+        return Err(bad(CMD, format!("the library profile {} reads {name}, a parameter of a feature that isn't copied", entry.name)));
+    }
+    let scale = units.and_then(|(unit, values)| match unit_info(unit.trim()) {
+        Some((Kind::Length, scale)) => Some((unit, scale, values)),
+        _ => None,
+    });
+    let mut copy = entry
+        .map_exprs(|e, kind| {
+            let kept = match scale {
+                Some((unit, scale, values)) if kind == Kind::Length => super::clipboard_foreign::length_with_unit(e, unit, scale, values),
+                _ => None,
+            };
+            Ok(solidcraft_doc::Expr::new(solidcraft_doc::clone_expression(kept.as_deref().unwrap_or(e), parameters)))
+        })
+        .map_err(|e| bad(CMD, e.to_string()))?;
+    let same = scratch.doc.frame_profiles.iter().find(|p| {
+        (p.name.eq_ignore_ascii_case(&copy.name) || is_numbered_copy(&p.name, &copy.name))
+            && LibraryProfile { name: copy.name.clone(), ..p.for_library() } == copy.for_library()
+    });
+    if let Some(same) = same {
+        return Ok(same.id.clone());
+    }
+    if scratch.doc.frame_profiles.len() >= MAX_LIBRARY_PROFILES {
+        return Err(bad(CMD, format!("the design holds at most {MAX_LIBRARY_PROFILES} profiles")));
+    }
+    let taken = |name: &str| scratch.doc.frame_profiles.iter().any(|p| p.name.eq_ignore_ascii_case(name));
+    if taken(&copy.name) {
+        let mut base = copy.name.clone();
+        copy.name = solidcraft_doc::copy_name(&base, taken);
+        // A name at its longest gives way to the number.
+        while copy.name.len() > MAX_LIBRARY_NAME && base.pop().is_some() {
+            copy.name = solidcraft_doc::copy_name(&base, taken);
+        }
+    }
+    copy.id = scratch.doc_mut().allocate_library_id().map_err(|e| bad(CMD, e.to_string()))?;
+    let id = copy.id.clone();
+    scratch.doc_mut().frame_profiles.push(copy);
+    Ok(id)
 }
 
 /// The physical materials the source design defines come with the copied bodies that use them:
@@ -1882,6 +1973,8 @@ fn build_to(
     }
     if origin.other_design {
         bring_sheet_rules(&mut scratch, source, &feats, &features, &parameters, &generated_parameters)?;
+        let units = other_units.as_ref().map(|(units, values)| (units.as_str(), values));
+        bring_frame_profiles(&mut scratch, source, &feats, &features, &parameters, &generated_parameters, units)?;
         let assigned: Vec<(String, String)> =
             bodies.iter().filter_map(|(old, new)| source.materials.get(old).map(|used| (new.clone(), used.clone()))).collect();
         bring_materials(&mut scratch, source, &assigned)?;
@@ -2916,6 +3009,9 @@ fn copy_user_parameters(
         let rule = source.sheet_rule(pick.as_deref());
         pending.extend(rule.fields().into_iter().flat_map(|(field, e, _)| solidcraft_doc::sheet::rule_references(field, e)));
     }
+    // And those read by the library profiles of copied frame members.
+    let profiles: BTreeSet<&str> = feats.iter().filter_map(|f| f.kind.library_profile()).collect();
+    pending.extend(profiles.into_iter().filter_map(|id| source.library_profile(id)).flat_map(|p| p.references()));
     pending.extend(others);
     let mut used: BTreeSet<&str> = BTreeSet::new();
     let mut work = 0usize;

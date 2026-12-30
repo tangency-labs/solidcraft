@@ -1321,6 +1321,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     crate::control_joint_drive::expire(app);
+    crate::dialogs_frame::save_requested(app);
     if let Some(opened) = app.dialog.as_ref().map(|d| d.opened) {
         crate::op_auto::forget_sealed_of_others(app, opened);
     }

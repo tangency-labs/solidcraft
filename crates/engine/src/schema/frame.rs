@@ -901,6 +901,52 @@ impl JsonSchema for MemberNames {
     }
 }
 
+/// A library profile's id or name as `frame.member` reads `library`: text that isn't blank. Whether
+/// the library has it is the handler's to check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryKey(pub String);
+
+impl<'de> Deserialize<'de> for LibraryKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(k) if !k.trim().is_empty() => Ok(LibraryKey(k)),
+            _ => Err(D::Error::custom(whole("`library` must be a library profile's id or name"))),
+        }
+    }
+}
+
+impl JsonSchema for LibraryKey {
+    fn schema_name() -> Cow<'static, str> {
+        "LibraryKey".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A library profile's id (`lp1`) or name.", "type": "string", "pattern": not_blank_pattern()})
+    }
+}
+
+/// A placement point's name as `frame.member` reads `point`: 1…96 bytes once trimmed. Whether the
+/// profile has it is checked when the member is built.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointName(pub String);
+
+impl<'de> Deserialize<'de> for PointName {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(n) if !n.trim().is_empty() && n.trim().len() <= solidcraft_doc::frame_library::MAX_LIBRARY_NAME => Ok(PointName(n)),
+            _ => Err(D::Error::custom(whole("`point` must be a placement point's name (frame.profile.points lists them)"))),
+        }
+    }
+}
+
+impl JsonSchema for PointName {
+    fn schema_name() -> Cow<'static, str> {
+        "PointName".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A placement point's name: `heel_inside`, `web_back`, a point a library profile names…", "type": "string", "pattern": not_blank_pattern()})
+    }
+}
+
 /// The largest own turn a member takes, in degrees either way (ten whole turns).
 pub const MAX_TURN_DEGREES: f64 = 3600.0;
 
@@ -1062,6 +1108,10 @@ pub struct MemberGroupParams {
     /// The profile's rotation about each line. Default: zero.
     #[serde(default)]
     pub angle: Option<MemberAngle>,
+    /// The placement point that sits on each of the group's lines, by name (as `frame.member`'s
+    /// `point`).
+    #[serde(default)]
+    pub point: Option<PointName>,
     /// Mirror the section before turning it. Default: false.
     #[serde(default)]
     pub mirror: Option<bool>,
@@ -1082,7 +1132,7 @@ impl<'de> Deserialize<'de> for MemberGroups {
             Some(groups) if !groups.is_empty() && groups.len() <= MAX_MEMBERS && groups.iter().all(Value::is_object) => groups,
             _ => {
                 return Err(D::Error::custom(whole(format!(
-                    "`groups` must list 1…{MAX_MEMBERS} groups, each {{lines, anchor?, locate?, offset?, angle?, mirror?, body_name?}}"
+                    "`groups` must list 1…{MAX_MEMBERS} groups, each {{lines, anchor?, locate?, offset?, point?, angle?, mirror?, body_name?}}"
                 ))));
             }
         };
@@ -1323,7 +1373,7 @@ pub struct ProfileFileInspectResult {
 /// `profile_custom`, not more than one, as the schema says; the type leaves them to the handler's
 /// messages.
 fn member_required(schema: &mut Schema) {
-    let sources = ["profile", "profile_sketch", "profile_file", "profile_custom"];
+    let sources = ["profile", "profile_sketch", "profile_file", "profile_custom", "library"];
     let only = |key: &str| {
         let others: Vec<Value> = sources.iter().filter(|&&o| o != key).map(|&o| json!({"required": [o]})).collect();
         json!({"required": [key], "not": {"anyOf": others}})
@@ -1337,7 +1387,7 @@ fn member_required(schema: &mut Schema) {
             {"anyOf": [
                 {"properties": {"groups": {"type": "null"}}},
                 {"required": ["sketch"], "properties": {
-                    "lines": {"type": "null"}, "anchor": {"type": "null"}, "locate": {"type": "null"}, "offset": {"type": "null"}, "angle": {"type": "null"},
+                    "lines": {"type": "null"}, "anchor": {"type": "null"}, "locate": {"type": "null"}, "offset": {"type": "null"}, "point": {"type": "null"}, "angle": {"type": "null"},
                     "mirror": {"type": "null"}, "body_name": {"type": "null"}, "continuous": {"type": "null"}
                 }}
             ]},
@@ -1393,17 +1443,23 @@ pub struct FrameMemberKeys {
     #[schemars(with = "ProfileParam")]
     pub profile: Option<ProfileParam>,
     /// The section as a sketch: its profiles, in the sketch's own x and y around its origin. It
-    /// can't be the frame sketch. Give one of `profile`, `profile_sketch`, `profile_file` or `profile_custom`.
+    /// can't be the frame sketch. Give one of `profile`, `profile_sketch`, `profile_file`, `profile_custom` or `library`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchRef")]
     pub profile_sketch: Option<SketchRef>,
+    /// The section as a profile of the design's profile library, by id or name: editing the
+    /// library profile changes the members. Give one of `profile`, `profile_sketch`, `profile_file`,
+    /// `profile_custom` or `library`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "LibraryKey")]
+    pub library: Option<LibraryKey>,
     /// The section from an external DXF or SolidCraft design/part file. Give one of `profile`,
-    /// `profile_sketch`, `profile_file` or `profile_custom`.
+    /// `profile_sketch`, `profile_file`, `profile_custom` or `library`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfileFileParam")]
     pub profile_file: Option<ProfileFileParam>,
     /// The section as embedded exact 2D regions (from the Section Picker or Edit Feature). Give
-    /// one of `profile`, `profile_sketch`, `profile_file` or `profile_custom`.
+    /// one of `profile`, `profile_sketch`, `profile_file`, `profile_custom` or `library`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfileCustomParam")]
     pub profile_custom: Option<ProfileCustomParam>,
@@ -1457,6 +1513,11 @@ pub struct FrameMemberKeys {
     /// where they overlap take none. A corner's own `gap` takes precedence. Default: 0.
     #[serde(default)]
     pub gap: Option<MemberGap>,
+    /// The placement point that sits on each line, by name, used instead of `locate` and `anchor`
+    /// (`frame.profile.points` lists a profile's). What sits on the line: `point`, else `locate`,
+    /// else an `anchor` other than origin, else a library profile's default point, else the origin.
+    #[serde(default)]
+    pub point: Option<PointName>,
     /// How far the profile turns about the line, a number of degrees or an expression. Default:
     /// 0, which puts its y as near world up as the line allows (a vertical member's x along
     /// world X).
@@ -1504,7 +1565,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
         let mut value = Value::deserialize(d)?;
         if let Some(keys) = value.as_object_mut() {
             if keys.get("groups").is_some_and(|groups| !groups.is_null())
-                && let Some(key) = ["lines", "anchor", "locate", "offset", "angle", "mirror", "body_name", "continuous"]
+                && let Some(key) = ["lines", "anchor", "locate", "offset", "point", "angle", "mirror", "body_name", "continuous"]
                     .iter()
                     .find(|key| keys.get(**key).is_some_and(|v| !v.is_null()))
             {
@@ -1512,7 +1573,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
             }
 
             // A key counts as given when it is there, `null` included, as the handler tests it.
-            let sources = ["profile", "profile_sketch", "profile_file", "profile_custom"];
+            let sources = ["profile", "profile_sketch", "profile_file", "profile_custom", "library"];
             let count = sources.iter().filter(|k| keys.contains_key(**k)).count();
             match (count, keys.contains_key("profile_sketch")) {
                 (1, true) => {}
@@ -1522,7 +1583,7 @@ impl<'de> Deserialize<'de> for FrameMemberParams {
                 }
                 // Zero or multiple profile sources: the handler refuses before reading any of them.
                 _ => {
-                    for key in ["profile", "profile_sketch", "profile_file", "profile_custom", "profiles", "exact_regions"] {
+                    for key in ["profile", "profile_sketch", "profile_file", "profile_custom", "library", "profiles", "exact_regions"] {
                         keys.remove(key);
                     }
                 }

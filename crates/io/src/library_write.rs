@@ -218,7 +218,7 @@ impl Libraries {
         let header = super::Header { format: super::FORMAT.into(), id: id.clone(), name: name.into(), provenance };
         let bytes = serde_json::to_vec_pretty(&header).map_err(|e| e.to_string())?;
         let manifest = join(&folder, &format!("{}{MANIFEST_SUFFIX}", stem(name)));
-        for kind in [Kind::Material, Kind::Appearance] {
+        for kind in Kind::ALL {
             real_folders(&row.place, &folder, &[kind.folder()])?;
             checked_write::make_dirs(&join(&folder, kind.folder())).map_err(|e| at(&folder, e))?;
         }
@@ -406,7 +406,7 @@ fn to_bin(place: &Place, path: &str, folder: &str, kind: Kind, label: &str) -> R
 /// Whether a new library may be made in `folder`: it isn't there, or holds nothing, or holds only
 /// the empty kind folders a create stopped before its manifest leaves, so trying again works.
 fn unused(folder: &str) -> Result<bool, String> {
-    let kinds = [Kind::Material, Kind::Appearance].map(|kind| join(folder, kind.folder()));
+    let kinds = Kind::ALL.map(|kind| join(folder, kind.folder()));
     let dirs = match checked::dirs_in(folder, kinds.len()) {
         Ok(dirs) => dirs,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),

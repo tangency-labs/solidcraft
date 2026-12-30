@@ -1,5 +1,5 @@
 //! A design's copies of library entries (#12982), in one place: copying an entry into the design
-//! (`material.assign` and `appearance.assign` with `entry`, with a receipt; `library.apply` from a
+//! (`material.assign` and `appearance.assign` with `entry`, `frame.member` with `library`, with a receipt; `library.apply` from a
 //! file, without one), saying whether each copy is up to date (`library.entry.status`) and bringing
 //! copies up to date (`library.entry.update`). The receipt is doc's `LibraryOrigin`; the values it
 //! keeps are hashed by io's one rule, `Definition::values_hash`, on both sides of a comparison.
@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use solidcraft_doc::UserMaterial;
 use solidcraft_doc::appearance::{Appearances, Look};
+use solidcraft_doc::frame_library::{self, LibraryProfile};
 use solidcraft_doc::library_origin::{LibraryOrigin, entry_parts};
 use solidcraft_io::catalog::{Definition, Entry, LibraryMaterial};
-use solidcraft_io::library::{self, Located};
+use solidcraft_io::library::{self, Kind, Located};
 
 use super::libraries::{parse, reply};
 use crate::params::bad;
@@ -55,7 +56,7 @@ pub(super) fn entry_param<'a>(cmd: &str, p: &'a Value) -> Result<Option<&'a str>
 }
 
 /// The usable entry `id` of the session's libraries, or why it can't be used.
-fn usable(s: &Session, cmd: &str, id: &str) -> Result<Entry> {
+pub(super) fn usable(s: &Session, cmd: &str, id: &str) -> Result<Entry> {
     entry_id(cmd, id)?;
     match s.libraries.locate(id) {
         Located::Usable(entry) => Ok(entry.clone()),
@@ -64,9 +65,19 @@ fn usable(s: &Session, cmd: &str, id: &str) -> Result<Entry> {
 }
 
 /// The receipt of a copy of `entry` as it is now.
-fn receipt(cmd: &str, entry: &Entry) -> Result<LibraryOrigin> {
+pub(super) fn receipt(cmd: &str, entry: &Entry) -> Result<LibraryOrigin> {
     let values = entry.definition.values_hash().map_err(|e| bad(cmd, e.to_string()))?;
     LibraryOrigin::new(&entry.id, &entry.revision, &values).ok_or_else(|| bad(cmd, format!("library entry {} has no receipt's shape", entry.id)))
+}
+
+/// The refusal of an entry of a kind `cmd` doesn't take: what it is and the command that takes it.
+pub(super) fn wrong_kind(cmd: &str, entry: &Entry) -> crate::EngineError {
+    let what = match Kind::of(&entry.definition) {
+        Kind::Material => "a material: material.assign takes it",
+        Kind::Appearance => "an appearance: appearance.assign takes it",
+        Kind::Profile => "a frame profile: frame.member takes it (`library`)",
+    };
+    bad(cmd, format!("library entry {} is {what}", entry.id))
 }
 
 /// Copies `material` into the design as `name` (default: its own name), with `origin` (none for a
@@ -108,7 +119,7 @@ pub(super) fn material(s: &mut Session, cmd: &str, id: &str) -> Result<(String, 
         return Ok((name, None));
     }
     let Definition::Material(material) = &entry.definition else {
-        return Err(bad(cmd, format!("library entry {id} is an appearance: appearance.assign takes it")));
+        return Err(wrong_kind(cmd, &entry));
     };
     let origin = receipt(cmd, &entry)?;
     // An unchanged copy of this entry is reused whatever it has been renamed to: the receipt and
@@ -133,7 +144,7 @@ pub(super) fn look(s: &Session, cmd: &str, id: &str, p: &Value) -> Result<Look> 
     }
     let entry = usable(s, cmd, id)?;
     let Definition::Appearance(look) = &entry.definition else {
-        return Err(bad(cmd, format!("library entry {id} is a material: material.assign takes it")));
+        return Err(wrong_kind(cmd, &entry));
     };
     Ok(Look { origin: Some(receipt(cmd, &entry)?), ..look.to_look() })
 }
@@ -147,9 +158,8 @@ struct Compared {
     entry: Option<Entry>,
 }
 
-/// Compares a copy whose values hash to `now` with its entry: a material's when `material`, else a
-/// look's. A copy whose values can't be hashed counts as changed here.
-fn compare(s: &Session, origin: &LibraryOrigin, now: std::result::Result<String, String>, material: bool) -> Compared {
+/// Compares a copy whose values hash to `now` with its entry, which must be of the copy's own `kind`. A copy whose values can't be hashed counts as changed here.
+fn compare(s: &Session, origin: &LibraryOrigin, now: std::result::Result<String, String>, kind: Kind) -> Compared {
     let refused = |state, why: String| Compared { state, changed_here_too: None, why: Some(why), entry: None };
     if origin.is_damaged() {
         return refused(
@@ -164,8 +174,9 @@ fn compare(s: &Session, origin: &LibraryOrigin, now: std::result::Result<String,
             return refused(state, why.unwrap_or_default());
         }
     };
-    if matches!(entry.definition, Definition::Material(_)) != material {
-        return refused("entry_missing", format!("{} is now a {} entry", entry.id, if material { "appearance" } else { "material" }));
+    let kind_now = Kind::of(&entry.definition);
+    if kind_now != kind {
+        return refused("entry_missing", format!("{} is now a {} entry", entry.id, kind_now.name()));
     }
     let changed_here = now.as_deref() != Ok(origin.values());
     let why = now.err();
@@ -183,6 +194,10 @@ fn material_now(material: &UserMaterial) -> std::result::Result<String, String> 
 
 fn look_now(look: &Look) -> std::result::Result<String, String> {
     Definition::look_values_hash(look).map_err(|e| e.to_string())
+}
+
+fn profile_now(profile: &LibraryProfile) -> std::result::Result<String, String> {
+    Definition::profile_values_hash(profile).map_err(|e| e.to_string())
 }
 
 fn listed(kind: &str, name: &str, targets: Option<usize>, origin: &LibraryOrigin, compared: Compared) -> LibraryCopy {
@@ -236,20 +251,48 @@ fn copied_materials<'a>(s: &'a Session, cmd: &str, names: Option<&[String]>) -> 
         .collect()
 }
 
+/// The design's frame profiles `names` gives (by id or name), each copied from a library; every one
+/// when `names` is `None`.
+fn copied_profiles<'a>(s: &'a Session, cmd: &str, names: Option<&[String]>) -> Result<Vec<&'a LibraryProfile>> {
+    let Some(names) = names else { return Ok(s.doc.frame_profiles.iter().filter(|p| p.origin.is_some()).collect()) };
+    if names.len() > MAX_NAMED {
+        return Err(bad(cmd, format!("at most {MAX_NAMED} profiles")));
+    }
+    names
+        .iter()
+        .map(|name| {
+            let profile =
+                frame_library::find(&s.doc.frame_profiles, name).ok_or_else(|| bad(cmd, format!("the design has no frame profile `{name}`")))?;
+            if profile.origin.is_none() {
+                return Err(bad(cmd, format!("`{}` was not copied from a library", profile.name)));
+            }
+            Ok(profile)
+        })
+        .collect()
+}
+
 pub(super) fn status(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.entry.status";
     let request: LibraryEntryStatusParams = parse(cmd, p)?;
     let mut copies = Vec::new();
-    for material in copied_materials(s, cmd, request.materials.as_deref())? {
+    let materials = if request.materials.is_none() && request.profiles.is_some() { Some(&[][..]) } else { request.materials.as_deref() };
+    for material in copied_materials(s, cmd, materials)? {
         if let Some(origin) = &material.origin {
-            copies.push(listed("material", &material.name, None, origin, compare(s, origin, material_now(material), true)));
+            copies.push(listed("material", &material.name, None, origin, compare(s, origin, material_now(material), Kind::Material)));
         }
     }
-    if request.looks.unwrap_or(request.materials.is_none()) {
+    if request.materials.is_none() || request.profiles.is_some() {
+        for profile in copied_profiles(s, cmd, request.profiles.as_deref())? {
+            if let Some(origin) = &profile.origin {
+                copies.push(listed("profile", &profile.name, None, origin, compare(s, origin, profile_now(profile), Kind::Profile)));
+            }
+        }
+    }
+    if request.looks.unwrap_or(request.materials.is_none() && request.profiles.is_none()) {
         s.doc.appearances.check_budget().map_err(|e| bad(cmd, e.to_string()))?;
         for (look, targets) in copied_looks(&s.doc.appearances) {
             if let Some(origin) = &look.origin {
-                copies.push(listed("appearance", &look.name, Some(targets), origin, compare(s, origin, look_now(&look), false)));
+                copies.push(listed("appearance", &look.name, Some(targets), origin, compare(s, origin, look_now(&look), Kind::Appearance)));
             }
         }
     }
@@ -277,8 +320,8 @@ pub(super) fn update(s: &mut Session, p: &Value) -> Result<Value> {
     if request.looks.len() > MAX_NAMED {
         return Err(bad(cmd, format!("at most {MAX_NAMED} looks")));
     }
-    if !request.all && request.materials.is_empty() && request.looks.is_empty() {
-        return Err(bad(cmd, "give `materials`, `looks` or `all: true`"));
+    if !request.all && request.materials.is_empty() && request.looks.is_empty() && request.profiles.is_empty() {
+        return Err(bad(cmd, "give `materials`, `looks`, `profiles` or `all: true`"));
     }
     s.doc.appearances.check_budget().map_err(|e| bad(cmd, e.to_string()))?;
     let names: Vec<String> =
@@ -301,7 +344,7 @@ pub(super) fn update(s: &mut Session, p: &Value) -> Result<Value> {
     for name in &names {
         let Some(old) = materials.iter_mut().find(|m| m.name == *name) else { continue };
         let Some(origin) = old.origin.clone() else { continue };
-        let entry = update_to(cmd, name, compare(s, &origin, material_now(old), true), request.discard_changes)?;
+        let entry = update_to(cmd, name, compare(s, &origin, material_now(old), Kind::Material), request.discard_changes)?;
         let (revision, updated) = match entry {
             Some(entry) => {
                 let Definition::Material(values) = &entry.definition else { continue };
@@ -315,10 +358,30 @@ pub(super) fn update(s: &mut Session, p: &Value) -> Result<Value> {
         };
         copies.push(UpdatedCopy { kind: "material".into(), name: name.clone(), targets: None, entry: origin.entry().into(), revision, updated });
     }
+    let ids: Vec<String> =
+        copied_profiles(s, cmd, (!request.all).then_some(request.profiles.as_slice()))?.into_iter().map(|p| p.id.clone()).collect();
+    let mut profiles = s.doc.frame_profiles.clone();
+    let mut rebuild = false;
+    for id in &ids {
+        let Some(old) = profiles.iter_mut().find(|p| p.id == *id) else { continue };
+        let Some(origin) = old.origin.clone() else { continue };
+        let entry = update_to(cmd, &old.name, compare(s, &origin, profile_now(old), Kind::Profile), request.discard_changes)?;
+        let (revision, updated) = match entry {
+            Some(entry) => {
+                let Definition::Profile(values) = &entry.definition else { continue };
+                // The design's own id and name stay, so its members and their names do too.
+                *old = LibraryProfile { id: old.id.clone(), name: old.name.clone(), origin: Some(receipt(cmd, &entry)?), ..(**values).clone() };
+                rebuild = true;
+                (entry.revision, true)
+            }
+            None => (origin.revision().to_string(), false),
+        };
+        copies.push(UpdatedCopy { kind: "profile".into(), name: old.name.clone(), targets: None, entry: origin.entry().into(), revision, updated });
+    }
     let mut appearances = s.doc.appearances.clone();
     for (look, targets) in looks.iter().filter(|(look, _)| look.origin.as_ref().is_some_and(|o| entries.contains(o.entry()))) {
         let Some(origin) = &look.origin else { continue };
-        let entry = update_to(cmd, &look.name, compare(s, origin, look_now(look), false), request.discard_changes)?;
+        let entry = update_to(cmd, &look.name, compare(s, origin, look_now(look), Kind::Appearance), request.discard_changes)?;
         let (revision, updated) = match entry {
             Some(entry) => {
                 let Definition::Appearance(values) = &entry.definition else { continue };
@@ -341,10 +404,15 @@ pub(super) fn update(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     // Nothing to change leaves the design, its history and its revision as they were.
-    if changed {
+    if changed || rebuild {
         let doc = s.doc_mut();
         doc.user_materials = materials;
         doc.appearances = appearances;
+        doc.frame_profiles = profiles;
+    }
+    // Members follow the design's copy of their profile.
+    if rebuild {
+        s.refresh();
     }
     reply(cmd, LibraryCopiesUpdated { copies, param_warnings: Vec::new() })
 }

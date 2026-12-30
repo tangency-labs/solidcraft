@@ -2012,6 +2012,22 @@ fn cable_routes_are_listed_as_left_out_and_a_cable_body_is_refused() {
     assert!(e.contains("not supported yet") && e.contains("a Cable body"), "{e}");
 }
 
+/// A script can't give a member its library profile, so a design with one is refused; profiles no
+/// member uses are listed as left out.
+#[test]
+fn library_profiles_are_listed_as_left_out_and_a_member_made_from_one_is_refused() {
+    let mut s = Session::default();
+    s.execute("frame.library.add", &json!({"name": "Flat", "profile": {"kind": "bar", "width": 20, "height": 10}})).unwrap();
+    let r = s.execute("timeline.export_script", &json!({})).unwrap();
+    assert!(r["omitted"].as_array().unwrap().iter().any(|o| o.as_str().unwrap().contains("frame profiles")), "{r}");
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Path"})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[0, 0], [100, 0]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("frame.member", &json!({"sketch": "Path", "library": "Flat"})).unwrap();
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet") && e.contains("library profiles"), "{e}");
+}
+
 /// A design in `units` with a parameter `w` of 10 mm.
 fn design_in(units: &str) -> Session {
     let mut s = Session::default();

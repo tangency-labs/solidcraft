@@ -86,6 +86,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("explode.list", "lists records"),
     ("file.apps", "asks the system, not the design"),
     ("file.slicers", "asks the system, not the design"),
+    ("frame.library.list", "lists the design's frame profiles"),
     ("frame.profile.list", "lists a catalog"),
     ("generator.list", "lists records"),
     ("library.entry.list", "lists a library"),

@@ -53,7 +53,7 @@ fn stock_record_reference(
 ) -> Option<crate::frame_cope::RoundMember> {
     let (plane, length, _, _) = member_section(doc, vals, f, st, id).ok()?;
     let piece = solidcraft_feature_frames::frames_route::stock_line(plane.origin, plane.offset(length).origin).ok()?;
-    round_record(vals, profile, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
+    round_record(doc, vals, profile, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
 }
 
 type Line = [[f64; 2]; 2];
