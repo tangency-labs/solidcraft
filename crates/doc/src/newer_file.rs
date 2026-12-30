@@ -89,6 +89,7 @@ pub(crate) fn read(
             (doc, raw)
         }
     };
+    doc.tangents_estimated = DESIGN.predates_change(version, applied_names, format::TANGENTS_EXACT);
     let mut upgraded = read_as;
     // Compared with what was read, the file's own shape after the same upgrade.
     format::upgrade(&mut upgraded, version, applied_names)?;
@@ -99,6 +100,9 @@ pub(crate) fn read(
         (upgraded.get_mut("features").and_then(Value::as_array_mut), known.get("features").and_then(Value::as_array))
     {
         for (raw, known) in raw_features.iter_mut().zip(known_features) {
+            if let (Some(raw), Some(known)) = (raw.as_object_mut(), known.as_object()) {
+                crate::pick_distances::leave_out_dropped(raw, known);
+            }
             let (Some(raw), Some(known)) = (raw.get_mut("sketch"), known.get("sketch")) else { continue };
             let Some(repaired) = known.get("curves").and_then(Value::as_array) else { continue };
             if let Some(curves) = raw.get_mut("curves").and_then(Value::as_array_mut) {
@@ -147,6 +151,8 @@ pub(crate) fn read(
     open_complexes(&mut upgraded);
     open_complexes(&mut known);
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
+    // A file with a change this build doesn't know can still be from before one it does.
+    format::keep_mesh_centres(&mut doc, version, applied_names);
     if newer.format > newer.reads_up_to {
         // The file's own number and list: it still holds what that build wrote.
         doc.format = DESIGN.format_string(newer.format);
