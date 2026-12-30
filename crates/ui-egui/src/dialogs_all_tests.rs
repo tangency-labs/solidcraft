@@ -3632,8 +3632,8 @@ fn fillet_editor_keeps_each_edges_radius() {
     assert!(sent.get("faces").is_some() && sent.get("edge_radii").is_none(), "{sent}");
 }
 
-/// Edit Feature of a bounding solid with a margin for each side keeps them on OK; a changed
-/// Margin field gives every side that margin.
+/// Edit Feature of a bounding solid with a margin for each side shows them and keeps them on OK;
+/// one margin for all of them is a choice (#17043).
 #[test]
 fn bounding_solid_editor_keeps_each_sides_margin() {
     let mut h = Harness::new();
@@ -3643,13 +3643,16 @@ fn bounding_solid_editor_keeps_each_sides_margin() {
     h.app.edit_feature(made["feature"].as_u64().unwrap());
     let params = |h: &Harness, typed: Option<&str>| {
         let mut d = h.app.dialog.clone().unwrap();
-        if let (Some(typed), Kind::Stock { margin }) = (typed, &mut d.kind) {
-            *margin = typed.into();
+        let Kind::Stock { margin, each_side, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+        assert!(*each_side);
+        if let Some(typed) = typed {
+            (*margin, *each_side) = (typed.into(), false);
         }
         apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
     };
-    assert_eq!(params(&h, None)["margins"], margins);
-    assert!(params(&h, Some("2 mm")).get("margins").is_none());
+    assert_eq!(params(&h, None)["margins"], json!(["1 mm", "2 mm", "3 mm", "4 mm", "5 mm", "6 mm"]));
+    let one = params(&h, Some("2 mm"));
+    assert!(one.get("margins").is_none() && one["margin"] == "2 mm", "{one}");
     // In an inch design OK rewords a field's bare sum; the field itself is unchanged.
     h.app.dialog = None;
     h.app.run("document.units", json!({"units": "in"})).unwrap();
@@ -3657,6 +3660,62 @@ fn bounding_solid_editor_keeps_each_sides_margin() {
     h.app.edit_feature(id["feature"].as_u64().unwrap());
     // The margins were saved with the design's unit.
     assert_eq!(params(&h, None)["margins"], json!(["1 in", "2 in", "3 in", "4 in", "5 in", "6 in"]));
+}
+
+/// Bounding Solid with a margin for each side (#17043): the six rows start from the one margin, an
+/// arrow stands on each side and drags that side alone, out or into the part, Edit Feature opens
+/// it again, and the window names a side that goes into the bodies.
+#[test]
+fn bounding_solid_takes_a_margin_for_each_side() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.dialog = Dialog::for_command(&h.app, "solid.bounding_solid");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+    if let Kind::Stock { margin, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *margin = "3 mm".into();
+    }
+    h.frames(4);
+    assert!(crate::scenario::handle_at("margin_z_max").is_none(), "one margin has no arrows on the sides");
+    for handle in ["dialog:ui.bounding_solid.margins", "dialog:ui.bounding_solid.margins:Each side"] {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(4);
+    }
+    let sides = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Stock { each_side, sides, .. } => (*each_side, sides.clone()),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sides(&h), (true, std::array::from_fn(|_| "3 mm".to_string())), "what was typed goes along");
+    for (id, ..) in crate::bounding_sides::SIDES {
+        assert!(crate::scenario::handle_at(id).is_some(), "no arrow {id}");
+    }
+    let bases = crate::bounding_sides::arrow_bases(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!((bases[5].0 - Vec3::new(20.0, 15.0, 20.0)).len() < 1e-6 && (bases[0].0 - Vec3::new(0.0, 15.0, 10.0)).len() < 1e-6, "{bases:?}");
+    // The arrow on the top alone moves, and only its own margin.
+    h.step(&json!({"drag": [{"handle": "margin_z_max"}, {"world": [20, 15, 32]}], "steps": 4})).unwrap();
+    let after = sides(&h).1;
+    let top = crate::length_input::eval(&h.app.session.doc, &after[5], solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!(top > 5.0, "{after:?}");
+    assert!(after[..5].iter().all(|side| side == "3 mm"), "{after:?}");
+    if let Kind::Stock { sides, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *sides = ["0", "0", "1", "2", "-4", "6"].map(|v| format!("{v} mm"));
+    }
+    h.frames(4);
+    let note = crate::bounding_sides::inward_note(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(note.contains("−Z") && !note.contains("X") && !note.contains("Y"), "{note}");
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let bounds = |h: &Harness| h.app.session.model.state().bodies.last().unwrap().mesh().bounds();
+    let made = bounds(&h);
+    assert!((made.min - Vec3::new(0.0, -1.0, 4.0)).len() < 1e-6 && (made.max - Vec3::new(40.0, 32.0, 26.0)).len() < 1e-6, "{made:?}");
+    // Edited, its own box isn't one of the bodies the arrows stand on.
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert_eq!(sides(&h).1, ["0 mm", "0 mm", "1 mm", "2 mm", "-4 mm", "6 mm"].map(String::from));
+    let again = crate::bounding_sides::arrow_bases(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(again.iter().zip(&bases).all(|(a, b)| (a.0 - b.0).len() < 1e-6), "{again:?}");
 }
 
 #[test]
@@ -6821,7 +6880,7 @@ fn stored_bare_numbers_edit_with_their_units() {
             Kind::Shell { thickness } => vec![thickness.clone()],
             Kind::Draft { angle, .. } => vec![angle.clone()],
             Kind::OffsetFaces { distance } => vec![distance.clone()],
-            Kind::Stock { margin } => vec![margin.clone()],
+            Kind::Stock { margin, .. } => vec![margin.clone()],
             Kind::OffsetPlane { offset } => vec![offset.clone()],
             Kind::Revolve { angle, .. } => vec![angle.clone()],
             other => panic!("{command}: {other:?}"),

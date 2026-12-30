@@ -1,0 +1,74 @@
+{
+  "en": {
+    "+X": "+X",
+    "+Y": "+Y",
+    "+Z": "+Z",
+    "ui.bounding_solid.each_side": "Each side",
+    "ui.bounding_solid.into_bodies": "Set into the bodies: {sides}",
+    "ui.bounding_solid.margins": "Margins",
+    "ui.bounding_solid.one_margin": "One for all"
+  },
+  "ar": {
+    "+X": "+X",
+    "+Y": "+Y",
+    "+Z": "+Z",
+    "ui.bounding_solid.each_side": "كل جانب",
+    "ui.bounding_solid.into_bodies": "داخل الأجسام: {sides}",
+    "ui.bounding_solid.margins": "الهوامش",
+    "ui.bounding_solid.one_margin": "واحد للكل"
+  },
+  "de": {
+    "+X": "+X",
+    "+Y": "+Y",
+    "+Z": "+Z",
+    "ui.bounding_solid.each_side": "Je Seite",
+    "ui.bounding_solid.into_bodies": "In die Körper hinein: {sides}",
+    "ui.bounding_solid.margins": "Ränder",
+    "ui.bounding_solid.one_margin": "Einer für alle"
+  },
+  "he": {
+    "+X": "+X",
+    "+Y": "+Y",
+    "+Z": "+Z",
+    "ui.bounding_solid.each_side": "כל צד",
+    "ui.bounding_solid.into_bodies": "נכנס לתוך הגופים: {sides}",
+    "ui.bounding_solid.margins": "שוליים",
+    "ui.bounding_solid.one_margin": "אחד לכולם"
+  },
+  "ja": {
+    "+X": "+X",
+    "+Y": "+Y",
+    "+Z": "+Z",
+    "ui.bounding_solid.each_side": "面ごと",
+    "ui.bounding_solid.into_bodies": "ボディの内側に入る側: {sides}",
+    "ui.bounding_solid.margins": "マージン",
+    "ui.bounding_solid.one_margin": "すべて同じ"
+  },
+  "ko": {
+    "+X": "+X",
+    "+Y": "+Y",
+    "+Z": "+Z",
+    "ui.bounding_solid.each_side": "면별",
+    "ui.bounding_solid.into_bodies": "바디 안으로 들어간 쪽: {sides}",
+    "ui.bounding_solid.margins": "여백",
+    "ui.bounding_solid.one_margin": "모두 동일"
+  },
+  "vi": {
+    "+X": "+X",
+    "+Y": "+Y",
+    "+Z": "+Z",
+    "ui.bounding_solid.each_side": "Từng phía",
+    "ui.bounding_solid.into_bodies": "Lấn vào thân khối: {sides}",
+    "ui.bounding_solid.margins": "Lề biên",
+    "ui.bounding_solid.one_margin": "Chung một giá trị"
+  },
+  "zh": {
+    "+X": "+X",
+    "+Y": "+Y",
+    "+Z": "+Z",
+    "ui.bounding_solid.each_side": "每侧",
+    "ui.bounding_solid.into_bodies": "伸入实体的侧面：{sides}",
+    "ui.bounding_solid.margins": "余量",
+    "ui.bounding_solid.one_margin": "全部相同"
+  }
+}

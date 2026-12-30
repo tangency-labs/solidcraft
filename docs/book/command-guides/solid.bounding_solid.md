@@ -12,6 +12,7 @@ Put a box around a part: the size of the raw stock it's cut from. Margin adds cl
 | --- | --- | --- |
 | Bodies (all if none) | The bodies to put the box around. A body selected when you start is picked for you. Clear it to use every body in the design. | Pick one part when the design has several. |
 | Margin | Stock added on every side of the box. The overall size grows by twice the Margin in each direction. It starts at 2 in the design's unit; set 0 for the part's exact size. | 0.0625 in on each side to leave room to face and square up a sawn blank. |
+| Margins | One margin for all sides, or Each side: six margins, −X to +Z, each with an arrow on that side in the view. A negative margin sets that side into the bodies, never past their opposite side, and a note names it. | More on top for facing, 0 where the vise holds the part. |
 
 #### Try it: size the stock for a plate
 

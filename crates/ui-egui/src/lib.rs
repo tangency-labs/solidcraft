@@ -33,6 +33,7 @@ pub mod bench_support;
 pub use solidcraft_ui_kit::blur;
 pub mod bom_panel;
 mod boundary_curves;
+mod bounding_sides;
 mod break_links;
 pub mod broken_view_preview;
 pub mod browser;

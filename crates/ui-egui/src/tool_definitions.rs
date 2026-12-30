@@ -170,7 +170,22 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::DeleteFaces { heal } => {
             vec![Field::section("delete_face_options", "Options", true, vec![Field::toggle("heal", "ui.delete_face_heal", heal)])]
         }
-        Kind::Stock { margin } => vec![Field::expr("margin", "Margin", margin, "")],
+        Kind::Stock { margin, each_side, sides } => {
+            let separate = *each_side;
+            let mut fields = vec![Field::binary(
+                "margin_type",
+                "ui.bounding_solid.margins",
+                each_side,
+                ["ui.bounding_solid.one_margin", "ui.bounding_solid.each_side"],
+            )];
+            if separate {
+                let rows = crate::bounding_sides::SIDES.iter().zip(sides);
+                fields.extend(rows.map(|((id, label, _), side)| Field::expr(id, label, side, "").with_quantity(Quantity::Length)));
+            } else {
+                fields.push(Field::expr("margin", "Margin", margin, ""));
+            }
+            fields
+        }
         Kind::OffsetFaces { distance } => vec![Field::expr("distance", "Distance", distance, "")],
         Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } => {
             let custom = *axis == 3;
