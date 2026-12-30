@@ -8370,6 +8370,32 @@ fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
     assert_eq!(why, None);
 }
 
+/// An other side with a weld of its own whose bead lies wholly inside a third part, a block that
+/// fills the corner behind the web: only the arrow side is laid, and the weld says that the other
+/// side is not. Legs 5 and 3, 100 long: 12.5 and 4.5 mm2, both where nothing fills the corner.
+#[test]
+fn an_other_side_wholly_inside_a_third_part_is_told() {
+    let (web, plate) = (block([0.0, 0.0, 0.0], [100.0, 8.0, 40.0]), block([0.0, -50.0, -10.0], [100.0, 50.0, 0.0]));
+    let filler = block([0.0, 8.0, 0.0], [100.0, 30.0, 20.0]);
+    let line = vec![face_pick_at(&web, "web", [50.0, 0.0, 20.0]), face_pick_at(&plate, "plate", [50.0, -20.0, 0.0])];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        (s.face, s.both_sides) = ("flat".into(), true);
+        s.other_side = Some(WeldOtherSide { size: [("z".to_owned(), 3.0)].into(), ..WeldOtherSide::of(s) });
+    });
+    let weld = |parts: &[(&str, &Body)]| {
+        let got = build_weld(&s, parts).unwrap_or_else(|e| panic!("{e}"));
+        let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        let why = got.notices.iter().find_map(|n| if let WeldNotice::OtherSideNotBuilt { why } = n { Some(why.clone()) } else { None });
+        (got.bodies.len(), volume, why)
+    };
+    let (beads, volume, why) = weld(&[("web", &web), ("plate", &plate)]);
+    assert!(beads == 2 && (volume - 1700.0).abs() < 1e-3, "{beads} beads, {volume}");
+    assert_eq!(why, None);
+    let (beads, volume, why) = weld(&[("web", &web), ("plate", &plate), ("filler", &filler)]);
+    assert!(beads == 1 && (volume - 1250.0).abs() < 1e-3, "{beads} beads, {volume}");
+    assert!(why.is_some_and(|why| why.contains("no weld metal is left here")), "the other side is told");
+}
+
 /// An other side's bead that lies wholly in the arrow side's leaves nothing once it is cut back:
 /// the weld says so, and keeps what the other side's builder told.
 #[test]
