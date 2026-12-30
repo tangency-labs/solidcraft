@@ -1293,6 +1293,9 @@ pub struct FitPointSplineParams {
     /// Make it construction geometry. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
+    /// Connect new points to existing ones at the same place. Default: false.
+    #[serde(default)]
+    pub connect: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
