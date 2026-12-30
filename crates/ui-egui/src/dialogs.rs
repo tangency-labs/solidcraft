@@ -15793,8 +15793,8 @@ pub(crate) fn hole_home(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec
     let world = crate::open_meshing::session_world(s);
     let mut own = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name()));
     let d = axis_now(s, &pt_expr(direction))?;
-    let into =
-        |b: &solidcraft_engine::doc::ModelBody| solidcraft_engine::doc::hole_direction_into(b, p).is_some_and(|n| cut.len() == 1 || n.dot(d) > 0.0);
+    // Across the hole's direction is a wall whose plane only passes through the place.
+    let into = |b: &solidcraft_engine::doc::ModelBody| solidcraft_engine::doc::hole_direction_into(b, p).is_some_and(|n| n.dot(d) > 1e-6);
     own.find(|b| st.body(b.definition_name()).is_some_and(into)).map(|b| b.name.clone())
 }
 

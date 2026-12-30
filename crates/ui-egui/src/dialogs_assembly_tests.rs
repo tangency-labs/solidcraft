@@ -4400,6 +4400,34 @@ fn a_hole_over_a_bore_stays_in_its_body_under_a_touching_one() {
     }
 }
 
+/// A hole on an insert that cuts only the block around it, where the plane of a wall of the block
+/// passes through its place: a new diameter leaves it going straight down (#44853).
+#[test]
+fn a_hole_on_an_insert_it_does_not_cut_keeps_its_direction() {
+    let mut h = crate::scenario::Harness::new();
+    let block = |name: &str, corner: [i32; 3], size: [i32; 3], operation: &str| json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": operation, "body_name": name});
+    h.app.run("solid.box", block("Block", [0, 0, 0], [40, 30, 20], "new")).unwrap();
+    // A pocket, and a slot in its floor with a wall at x = 20.
+    h.app.run("solid.box", block("Pocket", [10, 5, 5], [20, 20, 15], "cut")).unwrap();
+    h.app.run("solid.box", block("Slot", [20, 5, 2], [4, 20, 3], "cut")).unwrap();
+    h.app.run("solid.box", block("Insert", [10, 5, 5], [20, 20, 10], "new")).unwrap();
+    let hole = json!({"position": [20, 15, 15], "diameter": 4, "depth": 14, "participants": ["Block"], "name": "H"});
+    let id = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+    h.settle();
+    h.app.edit_feature(id);
+    h.frames(4);
+    let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().expect("the hole dialog").kind else { panic!("the hole dialog") };
+    *diameter = "5".into();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let made = h.app.session.execute("timeline.inspect", &json!({"feature": id})).unwrap();
+    let made = &made["definition"];
+    assert_eq!(made["diameter"], "5", "{made}");
+    let direction: Vec<f64> = made["direction"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect();
+    assert!(direction[0].abs() < 1e-9 && direction[1].abs() < 1e-9 && direction[2] < 0.0, "{made}");
+}
+
 /// Edit Feature of a circular pattern about an edge, in a moved or turned component, finds the
 /// edge again where it is shown: the saved axis was looked up at a point already in the world and
 /// placed a second time, so OK on an unchanged form picked another edge and turned the copies
