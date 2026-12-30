@@ -714,6 +714,24 @@ fn every_rail_and_a_centerline_take_a_bodys_edges() {
     run(&mut s, "surface.sweep", p);
     let sail = measure(&s, "Swept sail").area;
     assert!((sail - area).abs() < 2e-3 * area, "area {sail} vs {area}");
+    // Without a `sketch`, a sweep takes the last one drawn, not the one its rail's edges go into.
+    let mut circle = json!({"operation": "new", "body_name": "Unnamed"});
+    let mut line = json!({"curves": ["l"], "body_name": "Unnamed sail"});
+    for given in [&mut circle, &mut line] {
+        given.as_object_mut().unwrap().extend(path.as_object().unwrap().clone());
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Last circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", circle);
+    let unnamed = measure(&s, "Unnamed").volume;
+    assert!((unnamed - swept).abs() < 1e-6 * swept, "{unnamed} vs {swept}");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Last line"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.sweep", line);
+    let unnamed = measure(&s, "Unnamed sail").area;
+    assert!((unnamed - sail).abs() < 1e-6 * sail, "{unnamed} vs {sail}");
     // Along the plates' far edges, straight up from (25, 0, 0), the circles stay a cylinder.
     let far = json!({"curves": [{"edge": [25, 0, 10], "body": "Lower"}, {"edge": [25, 0, 30], "body": "Upper"}]});
     loft(&mut s, "Straight", json!({"centerline": far})).unwrap();

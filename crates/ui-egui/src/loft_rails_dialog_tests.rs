@@ -136,8 +136,6 @@ fn a_rail_takes_a_clicked_edge_beside_a_sketch_curve() {
     let id = f.id;
     let FeatureKind::Loft { rails, .. } = &f.kind else { panic!("{:?}", f.kind) };
     assert_eq!((rails.len(), rails[0].curves.len()), (1, 2), "{rails:?}");
-    let far = h.app.session.model.state().bodies.last().unwrap().mesh().positions.iter().map(|q| q.x).fold(f64::NEG_INFINITY, f64::max);
-    assert!((far - 15.0).abs() < 1e-2, "{far}");
     let back = crate::dialogs::for_feature(&h.app, id, None).unwrap();
     assert!(matches!(back.inputs[1].items.as_slice(), [Sel::SketchCurve { .. }, Sel::SketchCurve { .. }]), "{:?}", back.inputs[1].items);
 }

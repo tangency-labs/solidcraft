@@ -102,12 +102,18 @@ pub(super) fn included<'a>(s: &mut Session, p: &'a Value, cmd: &str) -> Result<C
     if let Some(line) = p.get("centerline") {
         centerline_of_edges(line).map_err(|e| bad(cmd, e))?;
     }
+    // A sweep that names no profile takes the sketch it would take without the edges, not theirs.
+    let unnamed = matches!(cmd, "solid.sweep" | "surface.sweep") && p.get("sketch").is_none() && p.get("face").is_none_or(Value::is_null);
+    let profile = if unnamed { Some(super::features::feature_sketch(s, p, cmd)?) } else { None };
     let (sketch, curves) = sketch_of_edges(s, &edges, cmd)?;
     let curves_of = |piece: &Value| -> Option<&Vec<String>> {
         let edge = edge_pick(piece).ok()??;
         curves.get(edges.iter().position(|e| *e == edge)?)
     };
     let mut out = p.clone();
+    if let Some((profile, given)) = profile.zip(out.as_object_mut()) {
+        given.insert("sketch".into(), json!(profile));
+    }
     if let Some(rails) = out.get_mut("rails").and_then(Value::as_array_mut) {
         for rail in rails.iter_mut().filter_map(Value::as_object_mut) {
             let Some(pieces) = rail.get("curves").and_then(Value::as_array).cloned() else { continue };
