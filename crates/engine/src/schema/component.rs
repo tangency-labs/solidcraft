@@ -682,6 +682,11 @@ fn bodies_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct FromBodiesParams {
+    /// Take each body's history along: the features that built it, and the sketches and
+    /// construction geometry only they use, move into its component. A body whose history
+    /// something else depends on moves without it, and `notices` says why. Default: `false`.
+    #[serde(default)]
+    pub history: Option<bool>,
     // Optional in the type and required in the schema (`bodies_required`).
     /// The bodies, by name.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -696,8 +701,12 @@ pub struct BodyComponent {
     pub component: u64,
     /// The body it holds, by name.
     pub body: String,
-    /// The Body Transfer feature that moved the body, by id.
-    pub feature: u64,
+    /// The Body Transfer feature that moved the body, by id. Left out when its history moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<u64>,
+    /// With `history`: the features and sketches that moved along, by name in timeline order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<String>,
 }
 
 /// What `component.from_bodies` returns.
@@ -705,6 +714,9 @@ pub struct BodyComponent {
 pub struct FromBodiesResult {
     /// The new components, in the order of `bodies`.
     pub components: Vec<BodyComponent>,
+    /// With `history`: each body that moved without its history, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -770,7 +782,7 @@ pub struct ActivateParams(pub ActivateKeys);
 impl<'de> Deserialize<'de> for ActivateParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let keys: ActivateKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        let keys: ActivateKeys = super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))?;
         if keys.path.is_some() && keys.occurrence.is_none() {
             return Err(D::Error::custom(whole("`occurrence` must be an id or name")));
         }
@@ -833,7 +845,7 @@ impl<'de> Deserialize<'de> for ListParams {
         {
             keys.remove("bodies");
         }
-        serde_path_to_error::deserialize(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1453,13 +1465,13 @@ fn only(value: &Value, keys: &[&str]) -> Value {
 /// handler reads them in, so the first refusal is the handler's), then from all of it.
 fn staged<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<K, E> {
     read_stages::<K, E>(value, stages)?;
-    serde_path_to_error::deserialize(value).map_err(|e| E::custom(located(&e)))
+    super::path_de::deserialize_value(value).map_err(|e| E::custom(located(&e)))
 }
 
 /// What [`staged`] reads first: just the keys of each of `stages` in turn, for the first refusal.
 fn read_stages<K: serde::de::DeserializeOwned, E: serde::de::Error>(value: &Value, stages: &[&[&str]]) -> Result<(), E> {
     for stage in stages {
-        serde_path_to_error::deserialize::<_, K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
+        super::path_de::deserialize_value::<K>(&only(value, stage)).map_err(|e| E::custom(located(&e)))?;
     }
     Ok(())
 }
@@ -1976,6 +1988,39 @@ pub struct GroundResult {
     pub param_warnings: Vec<String>,
 }
 
+fn occurrence_and_name_required(schema: &mut Schema) {
+    require(schema, "occurrence");
+    require(schema, "name");
+}
+
+/// Rename one placement of a component. The component and its other placements keep their names.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = occurrence_and_name_required)]
+pub struct RenameOccurrenceParams {
+    // Optional in the type and required in the schema (`occurrence_and_name_required`).
+    /// The occurrence, by id or name.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OccurrenceRef")]
+    pub occurrence: Option<OccurrenceRef>,
+    /// The new name. One another placement or component has takes the next free number:
+    /// `Left (2)`. A bare number or `root` is refused, as commands read those as ids.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentName")]
+    pub name: Option<ComponentName>,
+}
+
+/// What `occurrence.rename` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RenameOccurrenceResult {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its name now, trimmed, with the number it took when the name was another's.
+    pub name: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Place a component again (Paste as an instance): a new occurrence of the same component, which
 /// shares its contents, at the selected placement's transform (pending moves included) moved by
 /// `translate`. Give the `occurrence` to copy, or the `component`.
@@ -2048,9 +2093,32 @@ pub struct CopyResult {
     pub occurrence: u64,
     /// The component it places, by id.
     pub component: u64,
+    /// When a Combine had used up a body of the part, tools not kept: the new placement places a
+    /// copy of the part of its own instead (then `occurrence` and `component` are the copy's), and
+    /// why. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent: Vec<IndependentPlacement>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A part placed again after a Combine used up one of its bodies, tools not kept. Placed again,
+/// the part would lose that body at every placement, and the Combine refuses that. So the new
+/// placements place a copy of the part of its own, made as Paste New makes it: the part as it is
+/// shown, without that body, unlinked from it. The Combine keeps the placement it used.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IndependentPlacement {
+    /// The part placed again.
+    pub part: String,
+    /// The copy of its own that the new placements place, unlinked from `part`.
+    pub copy: String,
+    /// The copy, by component id.
+    pub component: u64,
+    /// The Combine that used up a body of `part`.
+    pub combine: String,
+    /// The body it used up.
+    pub body: String,
 }
 
 /// Paste New: an independent copy of a component, with its nested components, features, bodies,
@@ -2781,6 +2849,11 @@ pub struct MirrorComponentsResult {
     pub occurrences: Vec<u64>,
     /// Each one with what it mirrors and how.
     pub mirrored: Vec<MirroredOccurrence>,
+    /// Each part a Combine had used up a body of, tools not kept: its new placements place a copy
+    /// of it of its own instead, as `occurrence.copy` does (`mirrored` names that copy's). Left out
+    /// when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub independent: Vec<IndependentPlacement>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
