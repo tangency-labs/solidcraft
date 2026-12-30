@@ -84,6 +84,30 @@ impl Aabb2 {
             max: self.max + d,
         }
     }
+    /// The box with `low.x` taken off at its left, `low.y` at its bottom, `high.x` at its right and
+    /// `high.y` at its top. A direction the two insets use up, if only by a rounding, has no length
+    /// and lies midway between where they end, so the result is never inside out; an empty box
+    /// stays empty.
+    #[must_use]
+    pub fn inset(&self, low: Vec2, high: Vec2) -> Aabb2 {
+        if self.is_empty() {
+            return *self;
+        }
+        let side = |from: f64, to: f64| {
+            if from <= to {
+                (from, to)
+            } else {
+                let middle = (from + to) * 0.5;
+                (middle, middle)
+            }
+        };
+        let (left, right) = side(self.min.x + low.x, self.max.x - high.x);
+        let (bottom, top) = side(self.min.y + low.y, self.max.y - high.y);
+        Aabb2 {
+            min: Vec2::new(left, bottom),
+            max: Vec2::new(right, top),
+        }
+    }
     /// Whether `p` lies in the box, its sides included (never in an empty box, never for NaN).
     pub fn contains(&self, p: Vec2) -> bool {
         p.x >= self.min.x && p.y >= self.min.y && p.x <= self.max.x && p.y <= self.max.y
@@ -528,6 +552,42 @@ mod tests {
         );
         assert_eq!(b.union(&far).max, Vec2::new(3.0, 2.0));
         assert_eq!(b.relative(Vec2::new(0.0, 1.0)), Vec2::new(0.5, 0.5));
+    }
+
+    /// Each side has its own inset, and a direction they use up ends as a line midway between
+    /// them, also when only a rounding would turn it inside out.
+    #[test]
+    fn an_inset_box_is_never_inside_out() {
+        let b = Aabb2 {
+            min: Vec2::new(0.0, 10.0),
+            max: Vec2::new(8.0, 14.0),
+        };
+        let inset = b.inset(Vec2::new(3.0, 0.5), Vec2::new(1.0, 2.0));
+        assert_eq!(
+            (inset.min, inset.max),
+            (Vec2::new(3.0, 10.5), Vec2::new(7.0, 12.0))
+        );
+        let one = Vec2::new(1.0, 1.0);
+        assert_eq!(b.inset(one, one), b.inflated(-1.0));
+        let used_up = b.inset(Vec2::new(7.0, 1.0), Vec2::new(5.0, 1.0));
+        assert_eq!(
+            (used_up.min, used_up.max),
+            (Vec2::new(5.0, 11.0), Vec2::new(5.0, 13.0))
+        );
+        let tenth = Vec2::new(0.1, 0.1);
+        for tenths in 0..1000 {
+            let low = f64::from(tenths) * 0.1;
+            let narrow = Aabb2 {
+                min: Vec2::new(low, 0.0),
+                max: Vec2::new(low + 0.2, 1.0),
+            };
+            let inset = narrow.inset(tenth, tenth);
+            assert!(
+                !inset.is_empty() && narrow.contains(inset.center()),
+                "{low}"
+            );
+        }
+        assert!(Aabb2::EMPTY.inset(one, one).is_empty());
     }
 
     #[test]

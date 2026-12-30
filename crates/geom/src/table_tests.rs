@@ -32,6 +32,8 @@ fn table() -> Table {
         ],
         heading: Heading::Top,
         row_height_mm: 7.0,
+        padding_horizontal_mm: PADDING_MM,
+        padding_vertical_mm: PADDING_MM,
         cap_mm: 2.5,
         outline_line_mm: 0.7,
         cell_line_mm: 0.35,
@@ -205,6 +207,85 @@ fn a_long_built_in_heading_has_room_and_the_table_keeps_its_size() {
     narrow.columns[1].width_mm = Some(20.0);
     let narrow = laid(&narrow, &narrow, long);
     assert!(widths(&narrow)[2] > need - 1e-6 && widths(&narrow).iter().sum::<f64>() > 45.0, "{:?}", widths(&narrow));
+}
+
+/// A table's own paddings (#34899): each fitted column is wider by what its horizontal padding adds on
+/// both sides and its text starts that far in; a row grows once its height leaves less than the vertical
+/// padding, and at 0 the text may touch its lines. Saved only when they aren't the 1 mm of before.
+#[test]
+fn a_table_pads_its_cells_by_its_own_paddings() {
+    let laid = |across: f64, up: f64| {
+        let table = Table { padding_horizontal_mm: across, padding_vertical_mm: up, ..table() };
+        table.layout(&rows(), Vec2::ZERO, &fixed, &words).unwrap()
+    };
+    let size = |r: Aabb2| (r.max.x - r.min.x, r.max.y - r.min.y);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let made = laid(PADDING_MM, PADDING_MM);
+    for (across, up, height) in [(3.0, 1.0, 7.0), (0.0, 0.0, 7.0), (1.0, 4.0, 2.5 + 8.0 + 0.35)] {
+        let padded = laid(across, up);
+        let (was, is) = (&made.rows[1], &padded.rows[1]);
+        assert!(near(size(is.rect).1, height), "{across} {up}: {:?}", is.rect);
+        for (a, b) in was.cells.iter().zip(&is.cells) {
+            assert!(near(size(b.rect).0, size(a.rect).0 + 2.0 * (across - 1.0)), "{across}: {:?} {:?}", a.rect, b.rect);
+        }
+        let left = &is.cells[1];
+        assert!(near(left.lines[0].at.x, left.rect.min.x + 0.35 / 2.0 + across), "{:?}", left.lines[0].at);
+        assert!(near(left.lines[0].at.y, left.rect.center().y - 1.25), "{:?}", left.lines[0].at);
+    }
+
+    // A set width wraps in the room its padding leaves, and has to leave some.
+    let mut set = Table { padding_horizontal_mm: 4.0, ..table() };
+    set.columns[1].width_mm = Some(8.6);
+    assert!(set.validate().is_err());
+    set.columns[1].width_mm = Some(8.8);
+    set.validate().unwrap();
+
+    let saved = serde_json::to_value(table()).unwrap();
+    assert!(saved.get("padding_horizontal_mm").is_none() && saved.get("padding_vertical_mm").is_none(), "{saved}");
+    assert_eq!(serde_json::from_value::<Table>(saved).unwrap(), table());
+    let own = Table { padding_horizontal_mm: 2.0, padding_vertical_mm: 0.0, ..table() };
+    let saved = serde_json::to_value(&own).unwrap();
+    assert_eq!((&saved["padding_horizontal_mm"], &saved["padding_vertical_mm"]), (&json!(2.0), &json!(0.0)));
+    assert_eq!(serde_json::from_value::<Table>(saved).unwrap(), own);
+    for bad in [-0.1, 100.1, f64::NAN, f64::INFINITY, f64::MIN] {
+        assert!(Table { padding_horizontal_mm: bad, ..table() }.validate().is_err(), "{bad}");
+        assert!(Table { padding_vertical_mm: bad, ..table() }.validate().is_err(), "{bad}");
+    }
+}
+
+/// Letters that reach below the last line may sink into the vertical padding, never past it: a row grown
+/// to its lines says so when its padding is less than they need.
+#[test]
+fn a_row_warns_when_its_letters_reach_past_its_padding() {
+    let warning = |up: f64| {
+        let mut table = Table { padding_vertical_mm: up, ..table() };
+        table.columns[1].width_mm = Some(10.0);
+        let mut rows = rows();
+        rows[0].fields.insert("part_number".into(), "PL PL PL".into());
+        let layout = table.layout(&rows, Vec2::ZERO, &fixed, &words).unwrap();
+        assert!(layout.rows[0].cells[1].lines.len() > 1);
+        layout.rows[0].cells[1].warning
+    };
+    assert_eq!((warning(1.0), warning(0.75), warning(0.5)), (None, None, Some(Warning::Height)));
+}
+
+/// A fitted column with no heading and empty cells is as wide as its padding and lines, wherever the
+/// table stands and whatever its padding: rounding must not refuse it, and with it the table.
+#[test]
+fn a_column_with_nothing_in_it_is_laid_out_anywhere() {
+    for padding in [0.0, 0.1, PADDING_MM, 2.3] {
+        let mut table = Table { padding_horizontal_mm: padding, ..table() };
+        table.columns.push(Column { content: Content(vec![]), ..column("notes", "", HAlign::Left) });
+        for tenths in 200..600 {
+            let corner = Vec2::new(f64::from(tenths) * 0.1, 100.0);
+            let layout = table.layout(&rows(), corner, &fixed, &words).unwrap();
+            let notes = &layout.rows[0].cells[3];
+            assert!(notes.lines.is_empty() && notes.warning.is_none(), "{padding} {corner:?}");
+            // Half a line between cells, half the outline.
+            let wide = 2.0 * padding + 0.35 / 2.0 + 0.7 / 2.0;
+            assert!((notes.rect.max.x - notes.rect.min.x - wide).abs() < 1e-9, "{padding} {corner:?}: {:?}", notes.rect);
+        }
+    }
 }
 
 #[test]
