@@ -2684,6 +2684,7 @@ fn relinking_a_step_component_reads_the_new_file_and_keeps_what_is_built_on_it()
     assert!(reply["warnings"].to_string().contains("Seat found the faces by their place in the file"), "{reply}");
     assert!((volume(&s) - (8000.0 - 160.0)).abs() < 1e-5, "{} {reply}", volume(&s));
     assert!(s.model.result(cut).unwrap().error.is_none());
+    assert_eq!(body_names(&s), ["bracket"], "the body keeps its name, though the part has the new file's name there");
     assert_eq!(s.doc.features.iter().map(|f| f.id).collect::<Vec<_>>(), before.features.iter().map(|f| f.id).collect::<Vec<_>>());
     assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["changed"], false);
     assert_eq!(s.undo.len(), steps + 1);
@@ -2700,6 +2701,7 @@ fn relinking_a_step_component_reads_the_new_file_and_keeps_what_is_built_on_it()
     export("bracket_rev_b.stp", "solid.box", json!({"length": 50, "width": 20, "height": 10}));
     run(&mut opened, "component.update_links", json!({}));
     assert!((volume(&opened) - (10_000.0 - 160.0)).abs() < 1e-5, "{}", volume(&opened));
+    assert_eq!(body_names(&opened), ["bracket"]);
 
     // A file without the face: the feature fails, and the reply says why.
     let ball = export("ball.step", "solid.sphere", json!({"radius": 5}));

@@ -4934,7 +4934,7 @@ pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     let unsaved = s.is_dirty();
     let before = s.before_change();
     let mut failed = Vec::new();
-    let done = update_links_inner(s, &json!({"components": comps}), true, &mut failed);
+    let done = update_links_inner(s, &json!({"components": comps}), true, false, &mut failed);
     if solidcraft_doc::progress::cancelled() {
         s.put_back(before);
         return None;
@@ -6039,6 +6039,8 @@ struct ApplyContext<'a> {
     /// STEP parts keep the reading of units they were saved with: what the user did not ask for
     /// (a design opening, the refresh of changed links) resizes nothing.
     keep_units: bool,
+    /// The link was given another STEP file ([`replace_step_file`]).
+    replaced: bool,
     /// Links whose bodies changed and whose design's components are kept: their placements are
     /// synced once the refresh has the new bodies.
     tree_queue: &'a mut Vec<(usize, u64, u64, tree::SourceTree, tree::Keep, Option<std::sync::Arc<solidcraft_doc::ModelState>>)>,
@@ -6211,6 +6213,7 @@ fn apply_evaluated_link(
         let now = import.as_ref().and_then(|import| import.bodies.get(new));
         was.zip(now).is_some_and(|(was, now)| same_place(&was.body, &now.body))
     };
+    let one_part = !ctx.s.doc.components.iter().any(|c| c.parent == comp);
     if let Some(f) = ctx.s.doc_mut().feature_mut(link.feature) {
         if !same {
             if old_names.is_empty() {
@@ -6248,6 +6251,9 @@ fn apply_evaluated_link(
                     &eval.faces,
                     link.step_names.is_none().then_some(&same_place),
                 );
+                // A newer file of one part often names it otherwise, and its bodies take the part's
+                // name: they keep the names they have here, which what is built on them goes by.
+                let renamed_part = ctx.replaced && one_part && out.matched_count == 0 && old_names.len() == eval.body_names.len();
                 // A name the body was given here stays, also one that only adds to the design's
                 // (`Pin (left)` for `Pin`).
                 let sources = renamed_source.as_deref().unwrap_or(&link.source_names);
@@ -6257,11 +6263,17 @@ fn apply_evaluated_link(
                     let source = out.old_slots.get(*at).copied().flatten().and_then(|k| sources.get(k));
                     here == source || !here.is_some_and(|here| f.requested_body_names.contains(here))
                 });
-                f.body_names = out.body_names;
-                if !renamed.is_empty() {
-                    ctx.rename_queue.push((slot, link.feature, renamed));
+                if renamed_part {
+                    if f.body_names.is_empty() {
+                        f.body_names.clone_from(&old_names);
+                    }
+                } else {
+                    f.body_names = out.body_names;
+                    if !renamed.is_empty() {
+                        ctx.rename_queue.push((slot, link.feature, renamed));
+                    }
+                    realigned = Some((out.inherited, out.removed));
                 }
-                realigned = Some((out.inherited, out.removed));
             }
             f.kind = eval.kind;
             if !ctx.keep_units {
@@ -6311,12 +6323,13 @@ fn apply_evaluated_link(
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
-    update_links_inner(s, p, false, &mut Vec::new())
+    update_links_inner(s, p, false, false, &mut Vec::new())
 }
 
 /// `failed` takes the links that could not be read, for a caller that gets an error: the reply has
-/// them otherwise.
-fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, failed: &mut Vec<LinkFailure>) -> Result<Value> {
+/// them otherwise. `replaced`: the link names another STEP file than the one it read
+/// ([`replace_step_file`]).
+fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, replaced: bool, failed: &mut Vec<LinkFailure>) -> Result<Value> {
     let cmd = "component.update_links";
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
@@ -6808,6 +6821,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
                     keep_units,
+                    replaced,
                 };
                 let keep = tree::Keep::of(link.tree.as_ref());
                 apply_evaluated_link(
@@ -6985,6 +6999,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                     step_queue: &mut step_queue,
                     tree_queue: &mut tree_queue,
                     keep_units,
+                    replaced,
                 };
                 apply_evaluated_link(&mut ctx, slot, comp, cname, &link, &old, &file, before, eval, tree::Keep::of(link.tree.as_ref()))?;
             }
@@ -8371,7 +8386,7 @@ fn replace_step_file(s: &mut Session, p: &Value, comp: u64, link: &DesignLink) -
         s.revision += 1;
     }
     // Session::execute puts the link back with the rest when the file can't be read.
-    let mut updated = update_links_inner(s, &json!({"component": comp}), false, &mut Vec::new()).map_err(|e| match e {
+    let mut updated = update_links_inner(s, &json!({"component": comp}), false, true, &mut Vec::new()).map_err(|e| match e {
         _ if is_cancelled() => EngineError::Other(format!("{cmd} cancelled")),
         EngineError::BadParams { msg, .. } => bad(cmd, msg),
         e => bad(cmd, e.to_string()),
