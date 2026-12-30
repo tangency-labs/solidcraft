@@ -310,6 +310,19 @@ pub fn route() -> Route {
     work().map_or_else(program_route, |w| Route::first(Some(w.name())))
 }
 
+/// The route of this thread's work ([`route`]) as a cache kept on disk names it: `route:*=other`,
+/// with ` alone` where the work runs on that kernel and no other ([`WorkKernel::run`]), since on the
+/// program's route solidcore may have helped out. `None` where solidcore makes everything, whichever
+/// of the two it is.
+pub fn route_for_a_cache() -> Option<String> {
+    cache_words(&route().spelling(), work().is_some())
+}
+
+fn cache_words(spelling: &std::collections::BTreeMap<String, String>, alone: bool) -> Option<String> {
+    let spelled: Vec<String> = spelling.iter().map(|(op, k)| format!("{op}={k}")).collect();
+    (!spelled.is_empty()).then(|| format!("route:{}{}", spelled.join(","), if alone { " alone" } else { "" }))
+}
+
 /// The program's own route ([`install`]), whatever this thread's work runs on.
 fn program_route() -> Route {
     ROUTE.read().unwrap_or_else(PoisonError::into_inner).clone()
@@ -766,6 +779,23 @@ mod tests {
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe.run(|| panic!("the work failed"))));
         assert!(failed.is_err());
         assert_eq!((chosen(), route()), (program, route_of_program));
+        install(Vec::new(), Route::default());
+    }
+
+    /// A cache names the kernel asked first, or the operations sent to one, and tells work on that
+    /// kernel alone from the program's route, where solidcore may have helped out. All on solidcore
+    /// has no name, for a piece of work as for the program.
+    #[test]
+    fn a_cache_tells_work_on_one_kernel_from_the_programs_route_to_it() {
+        let _routing = routing();
+        assert_eq!(route_for_a_cache(), None);
+        WorkKernel::solidcore().run(|| assert_eq!(route_for_a_cache(), None));
+        register(Arc::new(Named("alt")));
+        assert_eq!(route_for_a_cache().as_deref(), Some("route:*=alt"));
+        WorkKernel::only(Arc::new(Named("alt"))).run(|| assert_eq!(route_for_a_cache().as_deref(), Some("route:*=alt alone")));
+        WorkKernel::solidcore().run(|| assert_eq!(route_for_a_cache(), None));
+        install(vec![Arc::new(Named("alt"))], Route::parse("fillet=alt").0);
+        assert_eq!(route_for_a_cache().as_deref(), Some("route:fillet=alt"));
         install(Vec::new(), Route::default());
     }
 

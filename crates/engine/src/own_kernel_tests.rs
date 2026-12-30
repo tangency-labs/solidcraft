@@ -58,6 +58,24 @@ fn a_step_files_body_does_not_enter_as_solidcores() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The design a file holds is not the open one: opened from a design on the probe, it runs on the
+/// program's kernels, and its saved model, which is solidcore's, is taken as it is.
+#[test]
+fn a_design_opened_from_one_on_another_kernel_is_not_held_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block.sc");
+    let mut from = Session::default();
+    run(&mut from, "solid.cylinder", json!({"radius": 5, "height": 10}));
+    run(&mut from, "file.save", json!({"path": path.to_string_lossy()}));
+    let mut s = on_the_probe();
+    run(&mut s, "solid.box", a_block());
+    let reply = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!((&reply["errors"], s.doc.runs_on.name()), (&json!(0), None), "{reply}");
+    assert_eq!(s.model.last_recomputed, 0, "the saved model is taken");
+    let state = s.model.state();
+    assert!(state.bodies.len() == 1 && state.bodies[0].body.held_body().is_none(), "solidcore's");
+}
+
 /// Triangles are no kernel's, so a mesh comes in; the exact body Convert Mesh makes of it is
 /// solidcore's, and does not.
 #[cfg(feature = "mesh-convert")]

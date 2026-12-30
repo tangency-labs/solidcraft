@@ -5949,7 +5949,6 @@ mod tests {
         assert_eq!(native_cache::identity(), native_cache::identity_for_kernel(active));
         // A route that asks a registered kernel for an operation keeps caches of its own; the
         // all-solidcore route keeps today's identity.
-        let route: std::collections::BTreeMap<String, String> = [("fillet".to_owned(), "probe".to_owned())].into();
         // A design that runs on a kernel of its own names that one in its saved model, which a
         // design on solidcore then does not take.
         #[derive(Debug)]
@@ -5963,10 +5962,10 @@ mod tests {
         let on_own = Document { runs_on: solidcraft_doc::kernel_stamp::RunsOn::only(own), ..doc.clone() };
         let bytes = write_design_container_with_cache(&on_own, DesignCompression::Fast, None, Some(&native_geometry())).unwrap();
         let own_manifest: Value = serde_json::from_slice(&parts(&bytes)["cache/model.json"]).unwrap();
-        assert_eq!(own_manifest["kernel"], json!(format!("{active} route:*=own")));
+        assert_eq!(own_manifest["kernel"], json!(format!("{active} route:*=own alone")));
         assert!(read_design_geometry(&bytes).is_none(), "not solidcore's");
         assert!(on_own.runs_on.run(|| read_design_geometry(&bytes)).is_some(), "its own");
-        let routed = native_cache::identity_for_route("solidcore", &route);
+        let routed = native_cache::identity_for_route("solidcore", Some("route:fillet=probe".to_owned()));
         assert_ne!(routed, native_cache::identity_for_kernel("solidcore"));
         assert_eq!(routed.as_array().and_then(|a| a.last()), Some(&json!("route:fillet=probe")));
 

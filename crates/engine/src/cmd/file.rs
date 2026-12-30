@@ -2771,7 +2771,13 @@ fn take_units(fresh: &mut Session, units: Option<&Value>) -> Result<()> {
     Ok(())
 }
 
+/// `doc.open`. The design in the file is not the one open now: it, its saved model and what was kept
+/// of it are read on the program's kernels, also where the open one runs on a kernel of its own.
 fn open(s: &mut Session, p: &Value) -> Result<Value> {
+    solidcraft_kernel::held_kernel::on_the_programs(|| open_on_the_programs(s, p))
+}
+
+fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     // The window opens the tab and takes the option off before this runs (see `new_doc`).
     if p.get("new_tab").and_then(Value::as_bool) == Some(true) {
         return Err(bad("doc.open", NEW_TAB_NEEDS_TABS));
@@ -8141,7 +8147,12 @@ fn recovery_list(_s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| EngineError::Other(format!("doc.recovery_list: {e}")))
 }
 
+/// `doc.recover`, on the program's kernels as [`open`].
 fn recover(s: &mut Session, p: &Value) -> Result<Value> {
+    solidcraft_kernel::held_kernel::on_the_programs(|| recover_on_the_programs(s, p))
+}
+
+fn recover_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "doc.recover";
     let dir = recovery_dir(p, cmd)?;
     let id = str_(p, "id").ok_or_else(|| bad(cmd, "`id` is required (see doc.recovery_list)"))?;
