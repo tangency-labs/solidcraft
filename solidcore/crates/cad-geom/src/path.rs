@@ -914,6 +914,33 @@ impl PathSpan {
         }
     }
 
+    /// As [`PathSpan::points_after_start`], for a `tol` finer than its most points keep: it gives an
+    /// arc or a Bézier span 512, whose chords lie 0.0019 off a whole circle of radius 100. Here they
+    /// are doubled until each chord's middle is within `tol` of the curve, or they are 16384.
+    #[must_use]
+    pub fn points_within(&self, tol: f64) -> Vec<Vec3> {
+        /// From how many points on they are not doubled.
+        const MOST: usize = 1 << 14;
+        let mut points = self.points_after_start(tol);
+        let mut steps = points.len();
+        while steps < MOST {
+            let mut from = self.start();
+            let close = points.iter().enumerate().all(|(i, to)| {
+                let middle = (from + *to) * 0.5;
+                from = *to;
+                // (the chords of an arc given as few points as `tol` allows are `tol` off it)
+                self.point_on((i as f64 + 0.5) / steps as f64)
+                    .is_none_or(|p| len3(p - middle) <= tol * (1.0 + 1e-6))
+            });
+            if close {
+                break;
+            }
+            steps *= 2;
+            points = self.points_after_start_with_steps_at_planes(steps, tol, &[]);
+        }
+        points
+    }
+
     /// As [`PathSpan::points_after_start`], also including exact interior crossing points with
     /// each plane `(origin, normal)` in `planes` in parameter order.
     ///
@@ -1346,6 +1373,68 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// Points a quarter of 0.001 off a half circle of radius 10 are as many as an arc is given; a
+    /// whole circle of radius 100 is given 512, 100(1 − cos(π/512)) = 0.0019 off, and here enough;
+    /// so is the same circle as an arc of a sketch, and a Bézier span 400 long that turns back. A
+    /// line keeps its one point.
+    #[test]
+    fn points_within_a_fine_tolerance_are_as_close_as_asked() {
+        let tol = 0.25e-3;
+        let arc = |r: f64, angle: f64| PathSpan::Arc {
+            a: Vec3::new(r, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle,
+        };
+        let off = |span: &PathSpan, points: &[Vec3]| {
+            let n = points.len() as f64;
+            let from = std::iter::once(span.start()).chain(points.iter().copied());
+            from.zip(points)
+                .enumerate()
+                .map(|(i, (a, b))| {
+                    let on = span.point_on((i as f64 + 0.5) / n).unwrap();
+                    len3(on - (a + *b) * 0.5)
+                })
+                .fold(0.0, f64::max)
+        };
+        let half = arc(10.0, std::f64::consts::PI);
+        assert_eq!(half.points_within(tol), half.points_after_start(tol));
+        let whole = arc(100.0, std::f64::consts::TAU);
+        let few = whole.points_after_start(tol);
+        assert_eq!(few.len(), 512);
+        assert!(off(&whole, &few) > 1.8e-3);
+        let turning = SpaceBezier::cubic([
+            Vec3::ZERO,
+            Vec3::new(400.0, 0.0, 0.0),
+            Vec3::new(-200.0, 300.0, 50.0),
+            Vec3::new(200.0, 300.0, 0.0),
+        ]);
+        let sketched = PathSpan::Curve {
+            plane: plane_new(
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap(),
+            seg: Seg2::Arc {
+                center: Vec2::new(0.0, 0.0),
+                radius: 1000.0,
+                start: 0.0,
+                sweep: std::f64::consts::TAU,
+            },
+        };
+        for span in [half, whole, PathSpan::Bezier(turning.unwrap()), sketched] {
+            let points = span.points_within(tol);
+            assert!(off(&span, &points) <= tol * (1.0 + 1e-6), "{span:?}");
+            assert!(len3(points.last().copied().unwrap() - span.end()) < 1e-9);
+        }
+        let line = PathSpan::Line {
+            a: Vec3::ZERO,
+            b: Vec3::new(1e3, 0.0, 0.0),
+        };
+        assert_eq!(line.points_within(tol), [line.end()]);
+    }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
     /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond

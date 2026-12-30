@@ -542,7 +542,7 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
 /// spline whose knots span `interval`, its parameter as the line's: `start + t * (end - start)`,
 /// which an edge's interval need not keep inside `[0, 1]`); `None` for a curve with no spline form
 /// here.
-fn as_spline(c: solidcore_record::brep::Curve, [t0, t1]: [f64; 2]) -> Option<solidcore_record::brep::Curve> {
+pub(crate) fn as_spline(c: solidcore_record::brep::Curve, [t0, t1]: [f64; 2]) -> Option<solidcore_record::brep::Curve> {
     use solidcore_record::brep::Curve as C;
     match c {
         C::Line { start, end } => {

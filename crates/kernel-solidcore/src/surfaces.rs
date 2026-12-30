@@ -4503,7 +4503,7 @@ pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
 /// with rails, and a closed 3D section with a curve square to its mean plane or a rational
 /// curve of degree 3 or more.
 pub fn loft_sheet_space_with_rails(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet_space(sections, None, rails, fit, true, false, false)
+    lofted_sheet_space(sections, None, rails, fit, true, false, false, true).map(|(b, _)| b)
 }
 
 /// [`loft_sheet_space_with_rails`] where the pieces of one drawn curve are one curve for the loft,
@@ -4519,7 +4519,7 @@ pub fn loft_sheet_space_with_rails_joined(
     homogeneous_spacing: bool,
     steady: bool,
 ) -> Result<Body> {
-    lofted_sheet_space(sections, Some(joins), rails, fit, true, homogeneous_spacing, steady)
+    lofted_sheet_space(sections, Some(joins), rails, fit, true, homogeneous_spacing, steady, true).map(|(b, _)| b)
 }
 
 /// [`loft_sheet_space_with_rails_joined`] as designs saved before `faced` built it: each wall
@@ -4532,7 +4532,7 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     homogeneous_spacing: bool,
     steady: bool,
 ) -> Result<Body> {
-    lofted_sheet_space(sections, Some(joins), rails, fit, false, homogeneous_spacing, steady)
+    lofted_sheet_space(sections, Some(joins), rails, fit, false, homogeneous_spacing, steady, true).map(|(b, _)| b)
 }
 
 /// Whether the ends of an ordered planar section meet, at the sketch chain's join tolerance.
@@ -4761,7 +4761,16 @@ fn named_sheet(r: Brep, sources: Option<Vec<Vec<usize>>>, matched: &[crate::loft
     }
 }
 
-fn lofted_sheet_space(
+/// For each section of a loft through closed 3D sketch curves, the drawn piece each of its
+/// numbered segments comes from: what its walls' [`FaceOrigin::Profile`] numbers, counted section
+/// after section, name. A planar section's are its own segments, a 3D one's the pieces of its path.
+pub(crate) type SpaceNumbers = Vec<Vec<usize>>;
+
+/// The sheet of a loft through 3D sketch curves ([`loft_sheet_space_with_rails_joined`]), and for
+/// closed sections what its walls' numbers name ([`SpaceNumbers`]; none for open ones). Without
+/// `ring`, closed sections about one plane are refused as a solid loft refuses them: no volume
+/// lies between them.
+pub(crate) fn lofted_sheet_space(
     sections: &[SpaceLoftSection],
     joins: Option<&[Vec<bool>]>,
     rails: &[Vec<Vec3>],
@@ -4769,7 +4778,8 @@ fn lofted_sheet_space(
     faced: bool,
     homogeneous_spacing: bool,
     steady: bool,
-) -> Result<Body> {
+    ring: bool,
+) -> Result<(Body, SpaceNumbers)> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
     }
@@ -4796,14 +4806,15 @@ fn lofted_sheet_space(
             return Err(invalid("the loft sections must be all open or all closed"));
         }
     }
-    let (matched, reversed) =
-        if all_closed { closed_space_sections(sections, joins)? } else { (open_space_sections(sections, joins, steady)?, false) };
+    let (matched, reversed, numbers) =
+        if all_closed { closed_space_sections(sections, joins, ring)? } else { (open_space_sections(sections, joins, steady)?, false, Vec::new()) };
     if rails.len() > 2 {
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
-        return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, homogeneous_spacing)?)?, &[]);
+        let sheet = all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, homogeneous_spacing)?)?, &[])?;
+        return Ok((sheet, numbers));
     }
     let mut lofted = crate::loft_rails::railed(&matched, all_closed, reversed, rails, fit, homogeneous_spacing)?;
-    let ring = all_closed && in_one_plane(&matched);
+    let ring = ring && all_closed && in_one_plane(&matched);
     let flat = ring && all_flat(sections)?;
     // Loops flat to FLAT_LOOP are taken as flat, as a solid loft takes them: their curves are moved
     // onto the one plane, so the ring is flat and [`flat_ring`] can tell a fold by its area.
@@ -4829,9 +4840,12 @@ fn lofted_sheet_space(
         return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], reversed, homogeneous_spacing)?;
+    let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], reversed, homogeneous_spacing).map_err(|e| match e {
+        KernelError::Invalid(said) if said.contains(solidcore_ops::sweep::WALLS_FOLD) && end_curves_meet(&lofted) => ends_meet(sections.len()),
+        e => e,
+    })?;
     if flat {
-        return flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced);
+        return Ok((flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced)?, numbers));
     }
     if ring {
         // Loops about one mean plane that are not flat, one inside the next seen square to it: a
@@ -4845,12 +4859,35 @@ fn lofted_sheet_space(
             return Err(KernelError::Stopped("surface loft: cancelled".into()));
         }
         return match crossed {
-            Ok(false) => Ok(band),
+            Ok(false) => Ok((band, numbers)),
             Ok(true) => Err(crossed_band()),
             Err(why) => Err(failed(format!("surface loft: the sheet could not be checked for passing through itself: {why}"))),
         };
     }
-    named_sheet(r, sources, &matched, all_closed, faced)
+    Ok((named_sheet(r, sources, &matched, all_closed, faced)?, numbers))
+}
+
+/// How far apart (mm) the two ends of a loft must stay: ten times the finest tolerance a body has, as
+/// far as faces are sewn across.
+pub(crate) const ENDS_APART: f64 = 1e-5;
+
+/// The refusal of a loft through `sections` sections whose first and last meet.
+pub(crate) fn ends_meet(sections: usize) -> KernelError {
+    invalid(format!("the loft's two ends, over sections 1 and {sections}, meet or pass through each other: move the sections apart"))
+}
+
+/// Whether a curve of the first of a loft's rows comes within [`ENDS_APART`] of the one of the last row
+/// that its wall runs to: the wall between them then touches or crosses itself there. Curves that can't be
+/// measured are not said to.
+fn end_curves_meet(rows: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> bool {
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return false };
+    let record = |c: &solidcraft_geom::bspline::CurveN<4>| solidcore_record::brep::Curve::RationalSpline {
+        knots: c.knots.clone(),
+        homogeneous: c.ctrl.clone(),
+    };
+    first.iter().zip(last).any(|(a, b)| {
+        crate::watch::under_stop(|| solidcore_ops::curve::crossings(&record(a), &record(b), None, ENDS_APART)).is_ok_and(|at| !at.is_empty())
+    })
 }
 
 /// Whether every closed section is flat: a planar one is, a 3D one where it lies within
@@ -5079,8 +5116,13 @@ fn checked_planar_space_section(plane: &Plane, segs: &[Seg2]) -> Result<()> {
 /// (`cad_geom::space_section`). The pairing (winding, seam, the vertices the sections share) is
 /// decided there, by the one matcher; the loft's curves are the sections' own, each matched
 /// piece of a 3D section the part of its exact curve under that piece. In loft order, and
-/// whether that is the sections' given last first.
-fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]>) -> Result<(Vec<crate::loft_rails::Section>, bool)> {
+/// whether that is the sections' given last first; and what the pieces' numbers name. `ring` as
+/// [`crate::build::closed_loft_reversed`] takes it.
+fn closed_space_sections(
+    sections: &[SpaceLoftSection],
+    joins: Option<&[Vec<bool>]>,
+    ring: bool,
+) -> Result<(Vec<crate::loft_rails::Section>, bool, SpaceNumbers)> {
     use cad_geom::space_section::{FrameRefusal, FramedSection, frame_section, span_part};
     // Each section in its frame; a 3D one with its exact spans; and for every piece, numbered
     // section after section, whether it goes on the run of one drawn curve of the piece before
@@ -5088,12 +5130,14 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
     let mut loops: Vec<(Plane, solidcore_record::Loop2)> = Vec::with_capacity(sections.len());
     let mut framed: Vec<Option<FramedSection>> = Vec::with_capacity(sections.len());
     let mut flat: Vec<bool> = Vec::new();
+    let mut names: SpaceNumbers = Vec::with_capacity(sections.len());
     for (k, sec) in sections.iter().enumerate() {
         match sec {
             SpaceLoftSection::Planar { plane, segs } => {
                 checked_planar_space_section(plane, segs)?;
                 flat.extend((0..segs.len()).map(|i| joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)));
                 loops.push((*plane, solidcore_record::Loop2 { segs: segs.clone() }));
+                names.push((0..segs.len()).collect());
                 framed.push(None);
             }
             SpaceLoftSection::Space(path) => {
@@ -5128,6 +5172,7 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
                 let curve_of = |i: usize| f.of.get(i).map(|g| drawn(*g));
                 flat.extend((0..n).map(|i| joins.is_some() && n > 1 && curve_of(i).is_some() && curve_of(i) == curve_of((i + n - 1) % n)));
                 loops.push((f.frame, solidcore_record::Loop2 { segs: f.segs.clone() }));
+                names.push(f.of.iter().map(|g| drawn(*g)).collect());
                 framed.push(Some(f));
             }
         }
@@ -5146,7 +5191,7 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
         Some((k, g.checked_sub(*starts.get(k)?)?))
     };
     let unpaired = || failed("surface loft: the closed sections could not be paired");
-    let reversed = crate::build::closed_loft_reversed(&mut loops, true)?;
+    let reversed = crate::build::closed_loft_reversed(&mut loops, ring)?;
     // The spans' projections as the matcher gets them.
     for (f, (_, l)) in framed.iter_mut().zip(&loops) {
         if let Some(f) = f {
@@ -5197,7 +5242,7 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
             }
         }
     })?;
-    Ok((matched, reversed))
+    Ok((matched, reversed, names))
 }
 
 /// The lofted sheet `sheet` with each face turned over where it faces away from the side its
@@ -7343,7 +7388,11 @@ mod imp {
         homogeneous_spacing: bool,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let (curves, degree) = sheet_skin(sections);
-        let ops = |e: solidcore_ops::Error| failed(format!("surface loft: {e}"));
+        // (stopped work is passed on as a stop, not read as a loft that can't be made)
+        let ops = |e: solidcore_ops::Error| match e {
+            e if crate::body::ops_stopped(&e) => crate::body::ops_failure("surface loft", e),
+            e => failed(format!("surface loft: {e}")),
+        };
         let (body, sources) = crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves, homogeneous_spacing))
             .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;
         let (r, _) = body.to_record().map_err(ops)?;
