@@ -5637,6 +5637,55 @@ mod tests {
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
     use cad_geom::det::DetMath;
 
+    /// #43569: a face name that is, or holds, a place in the kernel's order, in whatever part of
+    /// it, against names made from geometry and the numbers an Import gives.
+    #[test]
+    fn a_name_that_holds_a_place_in_the_kernels_order_is_told_apart() {
+        let mut doc = crate::Document::default();
+        let import = FeatureKind::Import {
+            file: "part.step".into(),
+            step: std::sync::Arc::from(""),
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
+        let import = doc.add_feature(import, None).unwrap();
+        let block = FeatureKind::Box {
+            corner: crate::point_expr(Vec3::new(0., 0., 0.)),
+            length: "1".into(),
+            width: "1".into(),
+            height: "1".into(),
+            centred: false,
+            turn: None,
+            operation: Operation::NewBody,
+        };
+        let block = doc.add_feature(block, None).unwrap();
+        for name in [
+            format!("F{block}:face:0"),
+            format!("F9:inner(F{block}:face:0)"),
+            // One number of a file, one of the kernel's order.
+            format!("F9:between(F{import}:face:3,F{block}:face:0)"),
+            // No such feature, no feature at all, and a longer word that ends in the import's id.
+            "F99:face:0".to_string(),
+            "F:face:0".to_string(),
+            "face:face:0".to_string(),
+            format!("XF{import}:face:0"),
+        ] {
+            assert!(names_place_in_order(&doc, &name), "{name}");
+        }
+        for name in [
+            String::new(),
+            format!("F{block}:top"),
+            format!("F{block}:side@F9.3"),
+            format!("F{block}:surface:0"),
+            format!("F{import}:face:0"),
+            format!("F9:inner(F{import}:face:12)"),
+        ] {
+            assert!(!names_place_in_order(&doc, &name), "{name}");
+        }
+    }
+
     /// #39192: a plate 110 x 60 x 4 (halfway plane z = 2) with a rib 2 thick right across at x = 30
     /// (its sheet at x = 31) and one along x at y = 40 (at y = 41) that stops short of it, and what
     /// a saved point says of the sheet the number finds, here always the one at y = 41. At a point

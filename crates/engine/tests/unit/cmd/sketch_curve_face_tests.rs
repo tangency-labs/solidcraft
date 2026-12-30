@@ -464,3 +464,43 @@ fn the_curve_of_a_copied_component_follows_the_copys_face() {
         round_post(&s, id, 0.0, cmd);
     }
 }
+
+/// Three helices, each on another copy of a post in a 2 by 2 grid, stay on their copies when either
+/// count changes, and go with them when the grid's spacing does (the copies' names: #39109).
+#[test]
+fn a_helix_on_a_copy_of_a_grid_stays_on_that_copy_when_a_count_changes() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -5], "length": 300, "width": 300, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 30, "base": [0, 0, 0], "operation": "join", "targets": ["Plate"], "name": "Post"}));
+    for name in ["along", "across"] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "2", "unit": ""}));
+    }
+    let grid = json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": "along", "spacing1": 30, "dir2": [0, 1, 0], "count2": "across", "spacing2": 30, "name": "Grid"});
+    run(&mut s, "solid.pattern.rectangular", grid);
+    let copies = [("Right", [1, 0]), ("Behind", [0, 1]), ("Across", [1, 1])];
+    for (name, [i, j]) in copies {
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": name}));
+        run(&mut s, "sketch.helix", json!({"face": [i * 30 + 8, j * 30, 15], "turns": 2}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let check = |s: &Session, step: f64, when: &str| {
+        built(s, when);
+        for (name, at) in copies {
+            let pts = points(s, feature(s, name));
+            for (axis, place) in at.into_iter().enumerate() {
+                let lo = pts.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+                let hi = pts.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max);
+                let middle = f64::from(place) * step;
+                assert!((lo - (middle - 8.0)).abs() < 0.1 && (hi - (middle + 8.0)).abs() < 0.1, "{name}, {when}: axis {axis} from {lo} to {hi}");
+            }
+        }
+    };
+    check(&s, 30.0, "as drawn");
+    for (name, count) in [("across", 3), ("along", 3), ("across", 2), ("along", 2)] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": count.to_string()}));
+        check(&s, 30.0, &format!("{name} = {count}"));
+    }
+    // Each copy to where another one was, or past it.
+    run(&mut s, "timeline.edit", json!({"feature": "Grid", "set": {"pattern.spacing1": "60", "pattern.spacing2": "60"}}));
+    check(&s, 60.0, "twice as far apart");
+}
