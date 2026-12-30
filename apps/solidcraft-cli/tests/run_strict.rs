@@ -266,6 +266,84 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
     }
 }
 
+/// The file a script imports is checked too, not only the input file: the step that imports it
+/// fails, so the steps after it and the outputs are not written (#45012).
+#[test]
+fn fail_on_import_warnings_stops_on_a_file_a_script_imports() {
+    let dir = Scratch::new();
+    let (valid, partial, refusal) = step_inputs(&dir);
+    let checked = dir.0.join("block.step");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_vertex_off_its_edges.step"), &checked).unwrap();
+    // One triangle whose material has a base colour picture: the reader keeps the colour alone,
+    // and warns.
+    let textured = dir.0.join("textured.gltf");
+    let gltf = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+        "buffers": [{"byteLength": 60, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/"}],
+        "bufferViews": [{"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 24}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}
+        ],
+        "images": [{"uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}],
+        "textures": [{"source": 0}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]
+    });
+    std::fs::write(&textured, gltf.to_string()).unwrap();
+
+    let marker = dir.0.join("from-script.obj");
+    let save = dir.0.join("saved.sc");
+    let export = dir.0.join("export.step");
+    let report = dir.0.join("report.json");
+    let script = dir.0.join("import.json");
+    let write_script = |command: &str, input: &PathBuf| {
+        let steps = json!([{"command": command, "params": {"path": input}}, {"command": "file.export", "params": {"path": marker}}]);
+        std::fs::write(&script, steps.to_string()).unwrap();
+    };
+
+    let cases = [("file.insert_step", &partial), ("doc.open", &partial), ("file.insert_step", &checked), ("file.insert_mesh", &textured)];
+    for (command, input) in cases {
+        write_script(command, input);
+        for mode in ["run", "eval"] {
+            let mut strict = cli();
+            strict.args([mode, "--fail-on-import-warnings", "--allow-errors", "--quiet"]).arg(&script).arg("--json-out").arg(&report);
+            if mode == "run" {
+                strict.arg("--save").arg(&save).arg("--out").arg(&export);
+            }
+            let output = strict.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let case = format!("{mode} {command} {input:?}: {stderr}");
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            assert!(stderr.contains(&format!("step 1 ({command}): stopping on import warnings (--fail-on-import-warnings)")), "{case}");
+            assert!(stderr.contains("warning:"), "{case}");
+            for path in [&save, &export, &report, &marker] {
+                assert!(!path.exists(), "{case} wrote {path:?}");
+            }
+        }
+
+        // `--results` says which step stopped, and a script given as `--in` stops too.
+        let output = cli().args(["run", "--fail-on-import-warnings", "--results"]).arg(&script).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        let results: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(results["error"]["step"], 1, "{results}");
+        let output = cli().args(["run", "--fail-on-import-warnings", "--in"]).arg(&script).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(!marker.exists(), "{command} wrote {marker:?}");
+
+        // Without the option the script goes on, as before.
+        let output = cli().args(["run", "--quiet", "--allow-errors"]).arg(&script).output().unwrap();
+        assert!(output.status.success() && marker.exists(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        std::fs::remove_file(&marker).unwrap();
+    }
+
+    write_script("file.insert_step", &valid);
+    let output = cli().args(["run", "--fail-on-import-warnings", "--quiet"]).arg(&script).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && marker.exists(), "{stderr}");
+    assert!(!stderr.contains(&refusal), "{stderr}");
+}
+
 /// Without the font next to the design, changing the text parameter changes the outlines.
 #[test]
 fn missing_sketch_font_warns_and_can_stop_an_export() {
