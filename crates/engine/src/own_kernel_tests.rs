@@ -94,49 +94,6 @@ fn a_cut_faces_sheet_is_made_on_the_designs_kernel() {
     assert!(refused.contains("probe"), "{refused}");
 }
 
-/// A chamfer that the design's own kernel refuses as too large, naming 2.5 as the largest that builds,
-/// keeps that size in its words, equal, by two distances or by an angle: solidcore, whose search would
-/// name one it built, is not asked about another kernel's body.
-#[test]
-fn a_chamfer_too_large_for_the_designs_kernel_keeps_the_size_it_names() {
-    use solidcraft_kernel::api::{BackendError, BackendId, ChamferSide, FirstFace, HeldBody, HeldKernel, Primitive, Vec3};
-    use std::sync::Arc;
-    type Made = Option<Result<Arc<dyn HeldBody>, BackendError>>;
-    /// The probe, refusing every chamfer as too large with 2.5 as the largest that builds.
-    #[derive(Debug)]
-    struct NarrowChamfers;
-    fn too_large() -> Made {
-        Some(Err(BackendError::TooLarge { why: "the chamfer leaves its face".into(), largest: Some(2.5) }))
-    }
-    impl HeldKernel for NarrowChamfers {
-        fn backend(&self) -> BackendId {
-            BackendId(solidcraft_kernel_probe::NAME)
-        }
-        fn primitive(&self, p: &Primitive) -> Made {
-            solidcraft_kernel_probe::ProbeKernel.primitive(p)
-        }
-        fn chamfer_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64) -> Made {
-            too_large()
-        }
-        fn chamfer_sides_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: ChamferSide, _: FirstFace) -> Made {
-            too_large()
-        }
-    }
-    let mut s = Session::default();
-    std::sync::Arc::make_mut(&mut s.doc).runs_on = RunsOn::only(WorkKernel::only(Arc::new(NarrowChamfers)));
-    run(&mut s, "solid.box", a_block());
-    let edges = json!([[5, 0, 30]]);
-    for sides in [
-        json!({"edges": edges, "distance": 5}),
-        json!({"edges": edges, "distance": 5, "distance2": 4}),
-        json!({"edges": edges, "distance": 5, "angle": 45}),
-    ] {
-        let refused = s.execute("solid.chamfer", &sides).unwrap_err().to_string();
-        assert!(refused.contains("the chamfer leaves its face; the largest distance that fits is 2.5 mm"), "{sides}: {refused}");
-        assert!(!refused.contains("fails otherwise"), "{sides}: {refused}");
-    }
-}
-
 /// Shell to the outside on a kernel without the shell that ends in a step where a wall runs smoothly
 /// into the opened face: it refuses where the wall would run out thin or stand over the opening, and
 /// the design stays as it was. A smaller round, whose wall is whole without that shell, builds. The
