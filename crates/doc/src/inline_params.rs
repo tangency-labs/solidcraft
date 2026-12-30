@@ -94,6 +94,23 @@ impl Found {
     }
 }
 
+/// The text of one coordinate of a sketch point.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct CoordinateText {
+    sketch: u64,
+    /// The point; in 3D the constraint that places it.
+    owner: String,
+    /// Which coordinate: one text may be old in x and typed now in y.
+    axis: &'static str,
+    text: String,
+}
+
+impl CoordinateText {
+    fn new(sketch: u64, owner: &str, (axis, text): (&'static str, &String)) -> Self {
+        CoordinateText { sketch, owner: owner.to_string(), axis, text: text.clone() }
+    }
+}
+
 /// How a bare number in the formula of a point's coordinate `e` is read, so that naming it moves
 /// nothing: in the design's unit beside a parameter, as the rebuild reads it (#39384), else in mm, as
 /// the command does. (The command writes the unit after a coordinate that is only a number.)
@@ -112,24 +129,6 @@ impl Document {
     /// the same value in the same unit, so it uses that parameter instead of being refused.
     fn defines_again(&self, d: &Pending) -> bool {
         self.param(&d.name).is_some_and(|p| !p.model && p.expr.trim() == d.expression.trim() && d.unit.as_ref().is_none_or(|u| *u == p.unit))
-    }
-
-    /// The coordinates of sketch points, 2D and 3D, that hold a definition as text: the sketch, the
-    /// point (in 3D the constraint that places it) and the text.
-    fn coordinate_definitions(&self) -> std::collections::BTreeSet<(u64, String, String)> {
-        let mut out = std::collections::BTreeSet::new();
-        for f in &self.features {
-            let FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
-            let points =
-                sketch.points.iter().flat_map(|p| p.exprs.as_deref().map(|e| e.list()).unwrap_or_default().into_iter().map(|e| (&p.id, e.1)));
-            let wires = sketch.wire_constraints.iter().flat_map(|c| match &c.kind {
-                solidcraft_sketch::WireConstraintKind::Fix { exprs: Some(e), .. } => e.list().into_iter().map(|e| (&c.id, e.1)).collect(),
-                _ => Vec::new(),
-            });
-            let texts = points.chain(wires).filter(|(_, e)| expr::definition(e).is_some());
-            out.extend(texts.map(|(owner, e)| (f.id, owner.clone(), e.clone())));
-        }
-        out
     }
 
     /// Store every value typed as `name = expression`: the user parameter `name` with that
@@ -173,26 +172,28 @@ impl Document {
             });
             let id = f.id;
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
-                let new = |owner: &str, e: &str| expr::definition(e).is_some() && !kept.contains(&(id, owner.to_string(), e.to_string()));
+                // For each coordinate that has a text, whether that is a definition typed now.
+                let typed = |owner: &str, list: Vec<(&'static str, &String)>| -> Vec<bool> {
+                    list.into_iter().map(|e| expr::definition(e.1).is_some() && !kept.contains(&CoordinateText::new(id, owner, e))).collect()
+                };
                 let defines =
                     |p: &solidcraft_sketch::SPoint| p.exprs.as_deref().is_some_and(|e| e.list().iter().any(|(_, e)| expr::definition(e).is_some()));
                 // The points are shared between copies of the sketch until one is changed.
                 let named = if sketch.points.iter().any(defines) { sketch.points.iter_mut().collect() } else { Vec::new() };
                 for p in named {
-                    for e in p.exprs.as_deref_mut().map(|exprs| exprs.list_mut()).unwrap_or_default() {
-                        if new(&p.id, e) {
-                            let reads = coordinate_reads(e);
-                            found.take(e, reads);
-                        }
+                    let Some(exprs) = p.exprs.as_deref_mut() else { continue };
+                    let typed = typed(&p.id, exprs.list());
+                    for (e, _) in exprs.list_mut().into_iter().zip(typed).filter(|(_, typed)| *typed) {
+                        let reads = coordinate_reads(e);
+                        found.take(e, reads);
                     }
                 }
                 for c in &mut sketch.wire_constraints {
                     let solidcraft_sketch::WireConstraintKind::Fix { exprs: Some(exprs), .. } = &mut c.kind else { continue };
-                    for e in exprs.list_mut() {
-                        if new(&c.id, e) {
-                            let reads = coordinate_reads(e);
-                            found.take(e, reads);
-                        }
+                    let typed = typed(&c.id, exprs.list());
+                    for (e, _) in exprs.list_mut().into_iter().zip(typed).filter(|(_, typed)| *typed) {
+                        let reads = coordinate_reads(e);
+                        found.take(e, reads);
                     }
                 }
                 for p in &mut sketch.patterns {
@@ -279,5 +280,23 @@ impl Document {
         }
         *self = next;
         Ok(out)
+    }
+
+    /// The coordinates of sketch points, 2D and 3D, that hold a definition as text.
+    fn coordinate_definitions(&self) -> std::collections::BTreeSet<CoordinateText> {
+        let mut out = std::collections::BTreeSet::new();
+        for f in &self.features {
+            let FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+            for p in &sketch.points {
+                out.extend(p.exprs.as_deref().map(|e| e.list()).unwrap_or_default().into_iter().map(|e| CoordinateText::new(f.id, &p.id, e)));
+            }
+            for c in &sketch.wire_constraints {
+                if let solidcraft_sketch::WireConstraintKind::Fix { exprs: Some(exprs), .. } = &c.kind {
+                    out.extend(exprs.list().into_iter().map(|e| CoordinateText::new(f.id, &c.id, e)));
+                }
+            }
+        }
+        out.retain(|c| expr::definition(&c.text).is_some());
+        out
     }
 }

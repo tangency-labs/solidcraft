@@ -194,7 +194,7 @@ fn a_saved_coordinate_that_holds_a_definition_as_text_is_left_as_it_is() {
     };
     doc.sketch_mut(f).unwrap().points.iter_mut().find(|p| p.id == "a").unwrap().exprs.as_mut().unwrap().x = Some("x = w / 2".into());
     let mut s = crate::session_new(doc);
-    let mut s2 = reopened(&s);
+    let (mut s2, mut s3) = (reopened(&s), reopened(&s));
     for s in [&mut s, &mut s2] {
         no_trouble(s);
         assert_eq!(solved(s, "a"), Vec2::new(5.0, 0.0));
@@ -204,6 +204,15 @@ fn a_saved_coordinate_that_holds_a_definition_as_text_is_left_as_it_is() {
         run(s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
         assert_eq!((solved(s, "a"), raw(&s.doc).as_deref()), (Vec2::new(15.0, 0.0), Some("x = w / 2")));
     }
+    // The same text typed now for the point's other coordinate is a definition.
+    run(&mut s3, "sketch.edit", json!({"sketch": "S"}));
+    let r = run(&mut s3, "sketch.point", json!({"point": ["x = w / 2", "x = w / 2"], "id": "a"}));
+    assert_eq!(r["defined"], "x", "{r}");
+    run(&mut s3, "sketch.finish", json!({}));
+    assert_eq!((solved(&s3, "a"), raw(&s3.doc).as_deref()), (Vec2::new(5.0, 5.0), Some("x = w / 2")));
+    run(&mut s3, "parameters.change", json!({"name": "x", "expression": "4 mm"}));
+    no_trouble(&s3);
+    assert_eq!(solved(&s3, "a"), Vec2::new(5.0, 4.0));
 }
 
 /// A point that reads another point's coordinate is placed where that point is, and the two
