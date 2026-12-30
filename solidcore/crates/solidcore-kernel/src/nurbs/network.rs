@@ -5868,7 +5868,8 @@ fn joint_breaks(tracks: &[Track], places: &[Placement], cross: f64) -> Vec<Vec<f
 /// `b` sorted, breaks closer than [`BREAK_GAP`] taken as one. A break that is one of the knots
 /// `knots` to that gap becomes that knot: the interpolant's surface is embedded in the fitting
 /// space, which must have its knots to the last bit, and a knot that averages parameters is a
-/// rounding off the parameter it equals (three curves at 0, ½ and 1).
+/// rounding off the parameter it equals (three curves at 0, ½ and 1). Two breaks on either side of
+/// a knot can be farther than the gap from each other and are that one knot all the same.
 fn sorted_breaks(mut b: Vec<f64>, knots: &[f64]) -> Vec<f64> {
     b.retain(|x| x.is_finite() && (0.0..=1.0).contains(x));
     b.sort_by(f64::total_cmp);
@@ -5880,6 +5881,7 @@ fn sorted_breaks(mut b: Vec<f64>, knots: &[f64]) -> Vec<f64> {
             *x = k;
         }
     }
+    b.dedup();
     b
 }
 
@@ -6449,6 +6451,19 @@ mod tests {
             );
             closes_round_in_u(&s);
         }
+    }
+
+    /// Two breaks on either side of a knot, farther than [`BREAK_GAP`] from each other and each
+    /// nearer than that to it, are that knot once: twice, the space between them would be empty
+    /// (tangency-labs/solidcraft#40199 review). With no knot between them they stay two.
+    #[test]
+    fn breaks_on_either_side_of_a_knot_are_that_knot_once() {
+        let around = [1.0, 0.5 + 0.75e-12, 0.0, 0.5 - 0.75e-12];
+        assert_eq!(
+            sorted_breaks(around.to_vec(), &[0.0, 0.5, 1.0]),
+            [0.0, 0.5, 1.0]
+        );
+        assert_eq!(sorted_breaks(around.to_vec(), &[]).len(), 4);
     }
 
     /// tangency-labs/solidcraft#35147 review: a loft of two rings with joints at their quarter

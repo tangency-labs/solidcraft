@@ -1958,7 +1958,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     // Read from the result, as a timeline edit's reply carries no warning.
     let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
-    b.boundary_sides = features().flat_map(|id| p.model.boundary_sides(&p.doc, id).unwrap_or_default()).collect();
+    b.boundary_sides = boundary_sides(&p);
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))
         .map(|(id, tapers)| {
@@ -2083,7 +2083,14 @@ fn compute_tool_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -
         Err(_) => return WorkerResult::settled(Err("the preview failed".to_string())),
     };
     b.bounds = state_bounds(&tool.after);
+    b.boundary_sides = boundary_sides(&tool);
     WorkerResult::settled(Ok(b))
+}
+
+/// How the boundary surfaces the previewed commands make or edit meet the faces beside them.
+fn boundary_sides(p: &solidcraft_engine::Preview) -> Vec<solidcraft_engine::doc::BoundarySide> {
+    let features = p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64));
+    features.flat_map(|id| p.model.boundary_sides(&p.doc, id).unwrap_or_default()).collect()
 }
 
 fn extrusion_params<'a>(id: &str, params: &'a Value) -> Option<&'a Value> {

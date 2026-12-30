@@ -192,18 +192,33 @@ fn network(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// How boundary surface `id` meets the faces beside its sides with g1 or g2, for the reply
 /// (#40199). Empty for any other feature, and where they can't be measured: the surface is built
-/// all the same.
+/// all the same. The places are in the world, as the call gives its picks and as
+/// `inspect.continuity` reports them; the model measures in the frame of the body the surface is in.
 pub(super) fn side_reports(s: &Session, id: u64) -> Vec<BoundarySide> {
     let sides = s.model.boundary_sides(&s.doc, id).unwrap_or_default();
+    let Some(result) = s.model.result(id) else { return Vec::new() };
+    let frame = |made: &str| {
+        let body = result.state.body(made)?;
+        let component = s.doc.model_body_component(body);
+        let own = if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) };
+        let frame = s.doc.model_body_offset(body).map_or(own, |offset| solidcraft_doc::mat_mul(&own, offset));
+        (!solidcraft_doc::is_identity(&frame)).then_some(frame)
+    };
     sides
         .into_iter()
-        .map(|side| BoundarySide {
-            curve: side.curve,
-            body: side.body,
-            continuity: side.continuity.as_str().to_string(),
-            edges: side.report.seams.iter().map(super::surface_analysis::edge_report).collect(),
-            skipped: side.report.skipped,
-            unmeasured: side.report.unmeasured,
+        .map(|side| {
+            let mut edges: Vec<_> = side.report.seams.iter().map(super::surface_analysis::edge_report).collect();
+            if let Some(frame) = frame(&side.made) {
+                edges.iter_mut().for_each(|edge| edge.place(|p| solidcraft_doc::apply_point(&frame, p)));
+            }
+            BoundarySide {
+                curve: side.curve,
+                body: side.body,
+                continuity: side.continuity.as_str().to_string(),
+                edges,
+                skipped: side.report.skipped,
+                unmeasured: side.report.unmeasured,
+            }
         })
         .collect()
 }

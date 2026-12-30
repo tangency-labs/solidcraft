@@ -3072,8 +3072,10 @@ pub struct BoundarySide {
     /// The continuity asked for: g1 or g2.
     pub continuity: String,
     /// Each of the curve's edges, as `inspect.continuity` reports a seam at its default stations
-    /// and tolerances: the largest gap, angle and curvature difference, each with its place. `edge`
-    /// is the edge's index in `body`, or with `operation: join` in the joined body.
+    /// and tolerances: the largest gap, angle and curvature difference, each with its place in the
+    /// world. Of an edge that runs on past the surface's corners, the part between them. `edge` is
+    /// the edge's index in `body`, or with `operation: join` in the joined body, where one edge can
+    /// be several seams.
     pub edges: Vec<super::surface_analysis::EdgeReport>,
     /// Edges left out of the measurement.
     pub skipped: usize,

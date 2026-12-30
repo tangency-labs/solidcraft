@@ -410,6 +410,21 @@ pub struct EdgeReport {
     pub order: Option<String>,
     pub verdict: Verdict,
 }
+impl EdgeReport {
+    /// Moves every place in the report by `placed`.
+    pub(crate) fn place(&mut self, placed: impl Fn(cad_values::Vec3) -> cad_values::Vec3) {
+        for metric in [
+            &mut self.gap_mm,
+            &mut self.normal_angle_deg,
+            &mut self.curvature_jump_per_mm,
+            &mut self.curvature_change_jump_per_mm2,
+            &mut self.curvature_change_rate_jump_per_mm3,
+        ] {
+            let at = placed(metric.at.into());
+            metric.at = [at.x, at.y, at.z];
+        }
+    }
+}
 #[derive(Serialize, JsonSchema)]
 pub struct BodyReport {
     pub body: String,

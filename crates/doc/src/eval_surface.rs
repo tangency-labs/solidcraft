@@ -2590,7 +2590,10 @@ pub struct BoundarySide {
     pub body: String,
     /// What was asked for there.
     pub continuity: kernel::Continuity,
-    /// The seam along each of its edges, as `inspect.continuity` reports one.
+    /// The body the surface is, or went into with Join: the seams' places are in its frame.
+    pub made: String,
+    /// The seam along each of its edges between the surface's corners, as `inspect.continuity`
+    /// reports one.
     pub report: kernel::ContinuityReport,
 }
 
@@ -2599,12 +2602,13 @@ impl Model {
     /// curvature continuity (#40199): the gap, the angle and the curvature difference along each,
     /// measured on the surface as built, at `inspect.continuity`'s stations and tolerances. The
     /// curves are resolved again on the bodies as they are just before the feature. Empty for any
-    /// other feature, one that failed, and a boundary with no such side.
+    /// other feature, one that failed, is suppressed or rolled back, and a boundary with no such
+    /// side.
     pub fn boundary_sides(&self, doc: &Document, id: u64) -> Result<Vec<BoundarySide>> {
         let (Some(at), Some(result)) = (doc.features.iter().position(|f| f.id == id), self.result(id)) else { return Ok(Vec::new()) };
         let Some(f) = doc.features.get(at) else { return Ok(Vec::new()) };
         let FeatureKind::SurfaceNetwork { u, v, operation, .. } = &f.kind else { return Ok(Vec::new()) };
-        if result.error.is_some() || u.iter().chain(v).all(|c| c.continuity == kernel::Continuity::G0) {
+        if !result.stands() || u.iter().chain(v).all(|c| c.continuity == kernel::Continuity::G0) {
             return Ok(Vec::new());
         }
         let made = if *operation == crate::Operation::Join {
@@ -2628,7 +2632,7 @@ impl Model {
             let tolerances = kernel::ContinuityTolerances::default();
             let Some(report) = kernel::boundary_side_seams(&made.body, curve, kernel::DEFAULT_SAMPLES, tolerances)? else { continue };
             let body = given.body.as_ref().map(ToString::to_string).unwrap_or_default();
-            out.push(BoundarySide { curve: curve.label.clone(), body, continuity: curve.continuity, report });
+            out.push(BoundarySide { curve: curve.label.clone(), body, continuity: curve.continuity, made: made.name.clone(), report });
         }
         Ok(out)
     }

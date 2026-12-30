@@ -344,7 +344,8 @@ fn side_note(n: SideNote, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> BoundaryN
 }
 
 /// How the surface `made` (a boundary surface through `curve`, or the body it was joined into)
-/// meets the faces beside `curve`'s edges, edge by edge along its chain: the gap, the angle and
+/// meets the faces beside `curve`'s edges, edge by edge along its chain and between the surface's
+/// corners, which the edges may run past: the gap, the angle and
 /// the curvature difference, measured as `inspect.continuity` measures a seam (#40199). `None` for
 /// a curve that is no chain of edges, which has no face beside it.
 pub fn boundary_side_seams(
@@ -783,7 +784,7 @@ fn between_vertices<'c>(
 
 /// The parameter in `[t0, t1]` where the distance `d` is least: golden-section search beside the
 /// nearest of 256 samples, or the end itself where that is as near.
-fn nearest_parameter(d: impl Fn(f64) -> f64, [t0, t1]: [f64; 2]) -> f64 {
+pub(crate) fn nearest_parameter(d: impl Fn(f64) -> f64, [t0, t1]: [f64; 2]) -> f64 {
     const SAMPLES: usize = 256;
     let at = |i: usize| t0 + (t1 - t0) * i as f64 / SAMPLES as f64;
     let i = (0..=SAMPLES).min_by(|a, b| d(at(*a)).total_cmp(&d(at(*b)))).unwrap_or(0);

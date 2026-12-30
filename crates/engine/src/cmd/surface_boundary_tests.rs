@@ -1620,3 +1620,97 @@ fn curvature_on_all_four_sides_keeps_a_curve_through_the_middle_each_way() {
     let off = state.body(&name).unwrap().body.nearest_distances(&points).into_iter().fold(0.0, f64::max);
     assert!(off < 1e-3, "{off} mm off the curves");
 }
+
+/// Two flat sheets 30 tall in the XZ plane of the active component, whose open edges stand 10 apart
+/// at x = 10 and x = 20, moved by `x` in the world, and the boundary surface tangent to both between
+/// lines across at `z`: the reply. The lines are 10 long and the sheets run on past them.
+fn between_tall_sheets(s: &mut Session, x: f64, z: [f64; 2], operation: &str) -> Value {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Pair"}));
+    let lines = [line(s, [0.0, 0.0], [10.0, 0.0]), line(s, [20.0, 0.0], [30.0, 0.0])];
+    run(s, "sketch.finish", json!({}));
+    let sheets = lines.map(|l| first(&run(s, "surface.extrude", json!({"sketch": "Pair", "curves": [l], "distance": 30}))["created_bodies"]));
+    // The XZ plane's second axis runs down, along -z.
+    run(s, "sketch.create", json!({"plane": "XZ", "name": "Across"}));
+    let across = z.map(|z| line(s, [10.0, -z], [20.0, -z]));
+    run(s, "sketch.finish", json!({}));
+    let side = |body: &str, at: f64| json!({"body": body, "edges": [[x + at, 0, 15]], "continuity": "g1"});
+    let v: Vec<Value> = across.iter().map(|c| json!({"sketch": "Across", "curves": [c]})).collect();
+    run(s, "surface.boundary", json!({"u": [side(&sheets[0], 10.0), side(&sheets[1], 20.0)], "v": v, "operation": operation}))
+}
+
+/// Picks on edges 30 long with the surface over 20 of them, or over the 10 from 18 to 28, which are
+/// not at the edges' middle (#40199 review): each side is measured along the surface, flat in one
+/// plane with both sheets. Past its corners the gap was up to the distance to the nearest.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_side_longer_than_the_surface_is_measured_between_the_corners() {
+    for z in [[4.0, 24.0], [18.0, 28.0]] {
+        for operation in ["new", "join"] {
+            let made = between_tall_sheets(&mut Session::default(), 0.0, z, operation);
+            let sides = made["sides"].as_array().cloned().unwrap_or_default();
+            assert_eq!(sides.len(), 2, "{z:?}, {operation}: {made}");
+            for side in &sides {
+                if operation == "join" && side["curve"] == json!("U2") {
+                    // The surface goes into the first sheet only: it has no seam with the second.
+                    continue;
+                }
+                assert_eq!((&side["skipped"], &side["unmeasured"]), (&json!(0), &json!(0)), "{z:?}, {operation}: {side}");
+                let edges = side["edges"].as_array().cloned().unwrap_or_default();
+                assert_eq!(edges.len(), 1, "{z:?}, {operation}: {side}");
+                let length = edges[0]["length_mm"].as_f64().unwrap_or(f64::NAN);
+                assert!((length - (z[1] - z[0])).abs() < 1e-6, "{z:?}, {operation}: {length}");
+                assert!(largest(&edges, "gap_mm") < 1e-6 && largest(&edges, "normal_angle_deg") < 1e-6, "{z:?}, {operation}: {side}");
+            }
+        }
+    }
+}
+
+/// In a component moved 100 mm along x the places in `sides` are in the world, as the picks are and
+/// as `inspect.continuity` gives them (#40199 review).
+#[cfg(feature = "solidcore")]
+#[test]
+fn the_sides_places_are_in_the_world_in_a_moved_component() {
+    let metrics = ["gap_mm", "normal_angle_deg", "curvature_jump_per_mm", "curvature_change_jump_per_mm2", "curvature_change_rate_jump_per_mm3"];
+    let at = |edge: &Value, metric: &str| -> Vec<f64> { edge[metric]["at"].as_array().unwrap().iter().filter_map(Value::as_f64).collect() };
+    for operation in ["new", "join"] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0], "space": "world"}));
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let made = between_tall_sheets(&mut s, 100.0, [0.0, 30.0], operation);
+        let side = made["sides"][0].clone();
+        let edge = side["edges"][0].clone();
+        for metric in metrics {
+            let p = at(&edge, metric);
+            assert!((p[0] - 110.0).abs() < 1e-6 && p[1].abs() < 1e-6 && (0.0..=30.0).contains(&p[2]), "{operation}, {metric}: {p:?}");
+        }
+        if operation == "join" {
+            let seams = run(&mut s, "inspect.continuity", json!({"body": side["body"], "edges": [[110, 0, 15]]}));
+            let seam = &seams["bodies"][0]["edges"][0];
+            assert_eq!(seam["length_mm"], edge["length_mm"]);
+            for metric in metrics {
+                // Which station has the largest value is a matter of rounding along a flat seam.
+                let apart = at(&edge, metric).into_iter().zip(at(seam, metric)).take(2).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(apart < 1e-9, "{metric}: {edge} against {seam}");
+            }
+        }
+    }
+}
+
+/// A joined boundary surface that is suppressed, or past the timeline marker, has no sides: the
+/// body it went into is still there, and what lies along its edges is not the surface (#40199 review).
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_boundary_that_is_not_built_has_no_sides() {
+    let mut s = Session::default();
+    let made = between_tall_sheets(&mut s, 0.0, [0.0, 30.0], "join");
+    let id = made["feature"].as_u64().unwrap();
+    let sides = |s: &Session| s.model.boundary_sides(&s.doc, id).unwrap().len();
+    assert_eq!(sides(&s), 2);
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    assert_eq!(sides(&s), 0, "suppressed");
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_eq!(sides(&s), 2);
+    run(&mut s, "timeline.step_back", json!({}));
+    assert_eq!(sides(&s), 0, "rolled back");
+}
