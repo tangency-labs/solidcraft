@@ -9512,7 +9512,7 @@ pub struct NamedView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamedSelection {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json_budget::deserialize_items")]
     pub items: Vec<serde_json::Value>,
     /// The name was made by SolidCraft ("Selection3 – 4 faces"), so it follows an update; a
     /// name the user typed or renamed to stays, whatever it looks like.
