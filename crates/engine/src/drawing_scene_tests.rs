@@ -27,6 +27,10 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap()
 }
 
+fn refused(s: &mut Session, id: &str, p: Value) -> String {
+    s.execute(id, &p).unwrap_err().to_string()
+}
+
 /// The sheet assembly for fixtures that use the default drawing line group.
 fn assemble_for_test<D: Borrow<Drawn>>(
     record: &Sheet,
@@ -260,6 +264,7 @@ fn labels(record: &Sheet) -> Set {
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
+            show_units: false,
             alternate_unit: None,
             number: Default::default(),
             language: String::new(),
@@ -334,6 +339,53 @@ fn stroke_editor() -> (Session, u64, u64) {
 fn stroke_path(item: &Item) -> (&[Seg2], bool, f64) {
     let Item::Stroke { path, closed, width_mm, pattern: None } = item else { panic!("not a stroke: {item:?}") };
     (path, *closed, *width_mm)
+}
+
+/// A sheet sketch's lines are on the drawing's `sketch` layer (#25625): the line group's wide line
+/// until the drawing sets a weight for it. `drawing.sketch.line_weight` puts the whole sketch, or
+/// some of its curves, on another layer or at a width of their own; a curve's own choice wins, and
+/// `null` follows the sketch again. Each change is one undo step; a finished sketch only.
+#[test]
+fn sheet_sketch_lines_take_the_sketch_layer_or_their_own_weight() {
+    let (mut s, _, id) = stroke_editor();
+    run(&mut s, "sketch.line", json!({"points":[[10,10],[60,10]],"infer":false}));
+    run(&mut s, "sketch.line", json!({"points":[[10,20],[60,20]],"infer":false}));
+    let sketch = ids::encode(id);
+    let refusal = refused(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "line": "centre"}));
+    assert!(refusal.contains("finish the sketch first"), "{refusal}");
+    let reading = run(&mut s, "sketch.finish", json!({}));
+    let curves: Vec<String> = reading["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
+    assert_eq!((curves.len(), &reading["weights"]), (2, &json!({})));
+    let sheet = s.doc.drawings[0].sheets[0].id;
+    let widths = |s: &Session| -> Vec<f64> {
+        let scene = built(s, sheet).scene;
+        let group = scene.groups.iter().find(|group| group.kind == ObjectKind::Sketch && group.object == id).unwrap().clone();
+        group.items.iter().map(|item| stroke_path(item).2).collect()
+    };
+    assert_eq!(widths(&s), [0.5, 0.5], "the 0.5 group's wide line");
+    run(&mut s, "drawing.set", json!({"line_weights": {"sketch": 0.7, "centre": 0.2}}));
+    assert_eq!(widths(&s), [0.7, 0.7], "the drawing's sketch layer");
+    let steps = s.undo.len();
+    let reading = run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "line": "centre"}));
+    assert_eq!((&reading["weights"], s.undo.len()), (&json!({"line": "centre"}), steps + 1));
+    assert_eq!(widths(&s), [0.2, 0.2], "the whole sketch on the centre layer");
+    run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "curves": [curves[1]], "line": "0.014 in"}));
+    let own = widths(&s);
+    assert!(own[0] == 0.2 && (own[1] - 0.3556).abs() < 1e-12, "{own:?}");
+    run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "curves": [curves[1]], "line": null}));
+    run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "line": null}));
+    assert_eq!(widths(&s), [0.7, 0.7]);
+    let steps = s.undo.len();
+    run(&mut s, "drawing.sketch.line_weight", json!({"sketch": sketch, "line": null}));
+    assert_eq!(s.undo.len(), steps, "no change, no undo step");
+    for (bad, why) in [
+        (json!({"sketch": sketch, "line": "border"}), "a line is one of visible"),
+        (json!({"sketch": sketch, "line": 5}), "from 0.05 to 2.11 mm"),
+        (json!({"sketch": sketch, "curves": ["nope"], "line": "centre"}), "the sketch has no curve `nope`"),
+    ] {
+        let refusal = refused(&mut s, "drawing.sketch.line_weight", bad.clone());
+        assert!(refusal.contains(why), "{bad}: {refusal}");
+    }
 }
 
 #[test]
@@ -533,6 +585,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             variable_unit: Default::default(),
             radians_trig: false,
             units: None,
+            coordinates: Default::default(),
         })
     });
     for bad in cases {
@@ -1757,6 +1810,22 @@ fn changing_the_second_unit_draws_the_dimensions_again() {
     run(&mut s, "drawing.set", json!({"alternate_unit": null}));
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&one.scene), "and back");
 }
+
+/// Showing the units (#34893) draws the sheet's dimensions again, as a fresh sheet draws them, and
+/// hiding them draws them as they were.
+#[test]
+fn showing_the_units_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}}));
+    let alone = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"show_units": true}));
+    let shown = settled(&mut s, sheet);
+    assert_ne!(bytes(&shown.scene), bytes(&alone.scene), "the sheet was drawn again");
+    assert_eq!(bytes(&shown.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    run(&mut s, "drawing.set", json!({"show_units": false}));
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&alone.scene), "and back");
+}
+
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
 /// font too, as the window's other reads do, so a step never waits for the search. The character is
 /// this test's alone.
@@ -4029,7 +4098,8 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let frames: BTreeMap<_, _> = assembly.placed.iter().map(|(view, (frame, _))| (*view, *frame)).collect();
     let line_group = |view: u64| on.iter().find(|(id, ..)| *id == view).map(|(_, v, _)| v.line_group.value);
     let wanted = dimensions_on(&d, on.iter().map(|(id, ..)| *id));
-    let dimensions = draw_dimensions(&s, None, &d, &wanted, |view| Some((*frames.get(&view)?, line_group(view)?)), |_| ViewShape::default(), true);
+    let dimensions =
+        draw_dimensions(&s, None, &d, &wanted, |view| Some((*frames.get(&view)?, line_group(view)?.into())), |_| ViewShape::default(), true);
     // The other way round from `build`: the sheet's note joins first.
     assembly.add_sheet_texts(&notes);
     assembly.add_dimensions(dimensions.iter());
@@ -4272,6 +4342,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 second_line: None,
                 warnings: vec![],
                 members: vec![],
+                origin: "0".into(),
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
                 reach: [Vec::new(), Vec::new()],
@@ -4560,6 +4631,16 @@ fn a_point_hits_the_smallest_box_then_the_topmost() {
         assert_eq!(on(p, band), None, "{p:?} {band}");
     }
     assert_eq!(hit(&[], at(0.0, 0.0), 0.0), None);
+
+    // Everything there, for a list to choose from: what `hit` finds first, then what is beneath it,
+    // an object drawn in two parts once.
+    let all = |objects: &[SheetObject], p: Vec2| hits(objects, p, 0.0).iter().map(|h| h.object).collect::<Vec<_>>();
+    assert_eq!(all(&nested, at(50.0, 47.0)), [3, 2, 1]);
+    assert_eq!(all(&[dimension, small, big, border], at(50.0, 47.0)), [3, 2, 1]);
+    assert_eq!(all(&[big, small, twin], at(50.0, 55.0)), [4, 2, 1]);
+    assert_eq!(all(&[small, big, small], at(50.0, 55.0)), [2, 1]);
+    assert_eq!(all(&nested, at(200.0, 200.0)), [0; 0]);
+    assert_eq!(all(&nested, at(f64::NAN, 50.0)), [0; 0]);
 }
 
 /// The command answers from the sheet as drawn, evaluating nothing: a view, a dimension on it, and
@@ -4707,6 +4788,39 @@ fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
                 let scan = nearest_indexed_stroke(items.iter().enumerate().filter(|(at, _)| *at != 1024), p, band);
                 assert_eq!(owners.nearest(&items, p, band), scan, "point {p:?}, band {band}");
             }
+        }
+    }
+}
+
+#[test]
+fn hidden_picks_share_the_index_and_preserve_scan_ties_and_gaps() {
+    let stroke = |x, dashed: bool| Item::Stroke {
+        path: vec![Seg2::Line { a: Vec2::new(x, -2.0), b: Vec2::new(x, 2.0) }],
+        closed: false,
+        width_mm: 0.25,
+        pattern: dashed.then(|| Dashes { lengths_mm: vec![1.0, 2.0], phase_mm: 0.0 }),
+    };
+    let mut items: Vec<_> = (0..2048).map(|i| stroke(f64::from(i) + 100., true)).collect();
+    items[0] = stroke(1.0, true);
+    items[3] = stroke(0.0, false);
+    items[137] = stroke(-1.0, true);
+    items[2047] = stroke(0.0, true);
+    let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
+    sources[2047] = None;
+    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    let dashed = |item: &Item| matches!(item, Item::Stroke { pattern: Some(_), .. });
+    let visited = std::cell::Cell::new(0);
+    let hidden = owners.nearest_matching(&items, Vec2::ZERO, 1.0, |item| {
+        visited.set(visited.get() + 1);
+        dashed(item)
+    });
+    assert_eq!(hidden, Some((137, 1.0)));
+    assert!(visited.get() < 64);
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((3, 0.0)));
+    for point in [Vec2::ZERO, Vec2::new(0.25, 0.0), Vec2::new(100.5, 0.0)] {
+        for band in [0.0, 0.5, 1.0_f64.next_down(), 1.0, 5.0] {
+            let scan = items.iter().enumerate().filter(|(i, item)| owners.items[*i].is_some() && dashed(item));
+            assert_eq!(owners.nearest_matching(&items, point, band, dashed), nearest_indexed_stroke(scan, point, band));
         }
     }
 }
@@ -13243,7 +13357,7 @@ fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
     }
     let group = Group { object: 1, kind: ObjectKind::View, items };
     let owners: Vec<_> = (0..7).map(Some).collect();
-    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT, CHORD_MM).unwrap();
+    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT.into(), CHORD_MM).unwrap();
     let arcs: Vec<_> = shortened
         .items
         .iter()
