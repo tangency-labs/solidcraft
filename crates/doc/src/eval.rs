@@ -49083,6 +49083,37 @@ mod chain_tests {
         assert!(walls_moved(&mesh, &Default::default(), false, 1.0).is_err());
     }
 
+    /// Faces are joined where they meet within 2°: a prism whose sides turn by 1.9°, 1.9° and 2.1° chains
+    /// the first three from any of them, and neither the fourth nor the ends.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_face_chain_stops_where_the_faces_turn_by_more_than_two_degrees() {
+        let mut at = Vec2::ZERO;
+        let mut section = vec![at];
+        let mut middles = Vec::new();
+        for heading in [0.0_f64, 1.9, 3.8, 5.9] {
+            let a = heading.to_radians();
+            let next = at + Vec2::new(10.0 * a.det_cos(), 10.0 * a.det_sin());
+            let middle = (at + next) * 0.5;
+            middles.push(Vec3::new(middle.x, middle.y, 5.0));
+            section.push(next);
+            at = next;
+        }
+        section.extend([Vec2::new(at.x, 30.0), Vec2::new(0.0, 30.0)]);
+        let region = Region2 { outer: cad_values::Loop2::polygon(&section), holes: Vec::new() };
+        let prism = kernel::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().pop().unwrap();
+        let b = ModelBody::new("Prism".into(), prism, 1);
+        let side = |p: Vec3| crate::appearance::face_index_at(&b, p).unwrap();
+        let sides: Vec<usize> = middles.iter().map(|p| side(*p)).collect();
+        for (picked, chained) in [(0, &sides[..3]), (1, &sides[..3]), (2, &sides[..3]), (3, &sides[3..])] {
+            let mut faces: Vec<usize> = tangent_face_chain(&b, &[middles[picked]]).into_iter().map(|(face, _)| face).collect();
+            faces.sort_unstable();
+            let mut chained = chained.to_vec();
+            chained.sort_unstable();
+            assert_eq!(faces, chained, "side {picked}");
+        }
+    }
+
     /// A boss on a stepped plate: the boss's concave side edge at x 20 (z 20…40) runs on in a
     /// straight line as the step's convex edge (z 0…20). A Fillet dialog's tangent chain from
     /// the boss edge is that edge alone, as the feature's exact chain is: a round cannot pass
