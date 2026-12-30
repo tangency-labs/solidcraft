@@ -135,7 +135,7 @@ enum ImportPayload<'a> {
     Step {
         step: Arc<str>,
         digest: u64,
-        closed_surface_models: bool,
+        mode: kernel::StepReadMode,
         saved: &'a [kernel::StepNode],
     },
     Records {
@@ -147,10 +147,9 @@ enum ImportPayload<'a> {
 impl ImportPayload<'_> {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (
-                Self::Step { step: a, digest: da, closed_surface_models: ca, saved: sa },
-                Self::Step { step: b, digest: db, closed_surface_models: cb, saved: sb },
-            ) => da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && sa == sb,
+            (Self::Step { step: a, digest: da, mode: ma, saved: sa }, Self::Step { step: b, digest: db, mode: mb, saved: sb }) => {
+                da == db && ma == mb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && sa == sb
+            }
             (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && a == b,
             _ => false,
         }
@@ -208,7 +207,7 @@ pub(super) fn prefetch_imports(
         last.get(&id).and_then(|j| j.checked_sub(1)).and_then(|j| prev_results.get(j)).map_or(0, |r| depth_digest(&r.state))
     };
     let mut jobs: Vec<ImportJob> = Vec::new();
-    let mut by_digest: HashMap<(u8, u64, usize), Vec<usize>> = HashMap::new();
+    let mut by_digest: HashMap<(Option<kernel::StepReadMode>, u64, usize), Vec<usize>> = HashMap::new();
     let cache_guard = cache.lock().ok();
     for (i, f) in doc.features.iter().enumerate().take(limit) {
         if f.suppressed || subset_imports.contains(&f.id) {
@@ -237,27 +236,25 @@ pub(super) fn prefetch_imports(
         }
         // An import's change is held for its feature outside the other changes
         // ([`EvalCache::imports`]); the main loop finds it there, so look where it looks: a live
-        // preview also takes the change of a mode that checks ([`checked_contexts`]).
+        // preview also takes the change of a mode that checks ([`checked_contexts`]), unless it is
+        // kept with an error: the timeline refuses that one and reads the file.
         let depth = depth_before(f.id);
-        let held = |shared: u64| {
+        let held = |shared: u64, checked: bool| {
             let reads_key = import_reads_key(doc, vals, f, shared, import_digests, depth);
-            cache_guard.as_ref().is_some_and(|m| m.peek_change(reads_key).is_some())
+            cache_guard.as_ref().and_then(|m| m.peek_change(reads_key)).is_some_and(|c| !checked || c.error.is_none())
         };
-        if held(shared_ctx) || checked_contexts(validation).any(|mode| held(shared_ctx ^ mode)) {
+        if held(shared_ctx, false) || checked_contexts(validation).any(|mode| held(shared_ctx ^ mode, true)) {
             continue;
         }
         let (bucket_key, payload) = match records {
             Some(r) => {
                 let d = import_digests.records_digest(f.id, r).unwrap_or(0);
-                ((1u8, d, r.bodies.len()), ImportPayload::Records { records: r.clone(), digest: d })
+                ((None, d, r.bodies.len()), ImportPayload::Records { records: r.clone(), digest: d })
             }
             None => {
                 let d = import_digests.get(f.id, step).unwrap_or(0);
-                let tag = if f.closed_surface_models { 2u8 } else { 0u8 };
-                (
-                    (tag, d, step.len()),
-                    ImportPayload::Step { step: step.clone(), digest: d, closed_surface_models: f.closed_surface_models, saved: components },
-                )
+                let mode = f.step_read_mode();
+                ((Some(mode), d, step.len()), ImportPayload::Step { step: step.clone(), digest: d, mode, saved: components })
             }
         };
         let existing = by_digest.get(&bucket_key).and_then(|indices| indices.iter().copied().find(|&idx| jobs[idx].payload.same(&payload)));
@@ -285,8 +282,8 @@ pub(super) fn prefetch_imports(
             return None;
         }
         match &job.payload {
-            ImportPayload::Step { step, closed_surface_models, saved, .. } => {
-                let imp = kernel::step_import_of_design(step, Some(inner), None, *closed_surface_models, saved).ok()?;
+            ImportPayload::Step { step, mode, saved, .. } => {
+                let imp = kernel::step_import_of_design(step, Some(inner), None, *mode, saved).ok()?;
                 if kernel::watch::cancelled() {
                     return None;
                 }
@@ -717,6 +714,7 @@ fn eval_component_chain(
             repair,
             lost_projections: None,
             refused_faces: None,
+            tries_cut: false,
             ms,
             state: change,
             unchecked: None,
