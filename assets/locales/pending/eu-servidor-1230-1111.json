@@ -44,7 +44,7 @@
     "move.coordinates_help": "Desplazamenduek distantzia bat mugitzen dute. Beste aukerek pibotaren posizioa eta orientazioa ezartzen dituzte hautatutako erreferentzia-sisteman.",
     "move.follow_part": "Jarraitu pieza",
     "move.frame_missing": "Aukeratu erreferentzia baliozko bat pibotarentzat eta koordenatuentzat.",
-    "move.frame_pick": "Aukeratu osagai baten edo giltza baten jatorria nabigatzailean, edo puntu, ertz, aurpegi, ardatz edo plano bat ikuspegian.",
+    "move.frame_pick": "Aukeratu osagai baten edo juntura baten jatorria nabigatzailean, edo puntu, ertz, aurpegi, ardatz edo plano bat ikuspegian.",
     "move.handles": "Heldulekuak",
     "move.handles_help": "Aukeratu geziek eta eraztunek duten norabidea, koordenatuetatik independentea.",
     "move.linked_offset": "Mantendu desplazamenduak parametro batek mugimendua gidatzen duen bitartean. Sartu balioak koordenatuak aldatzeko.",
