@@ -949,6 +949,9 @@ fn the_eased_move_ends_exactly_at_the_computed_placement() {
     assert!(eased && !easing, "the move eased, then ended");
     assert_eq!(pose, Some(want), "shown exactly at the computed placement");
     assert!(h.app.preview.layer_shown().is_none() && h.app.preview.replaced == vec!["Peg".to_string()]);
+    // The ground shadow lies under the peg there, not where it stood (#40987).
+    let casts = h.app.preview.shadow_casts().expect("the preview says where its bodies are");
+    assert!(casts.len() == 1 && casts[0].center().dist(Vec3::new(45.0, 20.0, 13.0)) < 1e-6, "{casts:?}");
     let moved = solidcraft_engine::doc::apply_point(&want, Vec3::new(100.0, 20.0, 0.0));
     assert!(moved.dist(Vec3::new(45.0, 20.0, 10.0)) < 1e-9, "the peg's base onto the hole's rim: {moved:?}");
 }

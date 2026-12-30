@@ -2,7 +2,7 @@
 use super::{RenderSelection, Stage, inspector};
 use crate::{SolveApp, ui_kit};
 use cad_geom::det::DetMath;
-use egui::{Rect, pos2, vec2};
+use egui::{Rect, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{RenderJob, RenderSettings, RenderSetup, largest_accepted_size};
 use solidcraft_theme::Tokens;
@@ -565,7 +565,6 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     if !overlay_visible(app) {
         return;
     }
-    let t = Tokens::get();
     let saved = setup(app, &target(app));
     let Some(frame) = preview_rect(app, viewport) else { return };
     ui_kit::frame_guides(ui, viewport, frame, app.render_workspace.view.frame.guides);
@@ -574,19 +573,6 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     let aspect = ASPECTS.get(index).map(|(key, ..)| *key).unwrap_or("custom");
     let aspect = if aspect == "custom" { tr!(app, "render.frame_custom") } else { aspect };
     let label = format!("{aspect} · {} × {}", saved.width, saved.height);
-    // The frame reaches up behind the step bar: the chip starts where the panels' room does, so
-    // it covers no step (#28321).
-    let top =
-        app.universal_panel_frame().map_or(frame.top(), |panels| frame.top().max(crate::panel_runtime::egui_rect(panels.layout.capacity).top()));
-    ui_kit::Container::navigation_card(
-        ui.ctx(),
-        egui::Id::unique("render_frame_size_chip"),
-        pos2(frame.left() + t.space_8, top + t.space_8),
-        egui::Align2::LEFT_TOP,
-        |ui| {
-            ui_kit::text(ui, &label, ui_kit::Text::Inline);
-        },
-    );
     let lens = if app.cam.fov > 0.0 {
         // Full-frame equivalent using the vertical 24 mm sensor dimension.
         let mm = 12.0 / (app.cam.fov / 2.0).det_tan();
@@ -594,13 +580,35 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     } else {
         tr!(app, "render.stage_orthographic").to_string()
     };
-    ui_kit::Container::navigation_card(
-        ui.ctx(),
-        egui::Id::unique("render_frame_lens_chip"),
-        pos2(frame.left() + t.space_8, frame.bottom() - t.space_8),
-        egui::Align2::LEFT_BOTTOM,
-        |ui| {
-            ui_kit::text(ui, &lens, ui_kit::Text::Inline);
-        },
-    );
+    frame_chips(ui, app.viewport.layout.as_ref(), frame, &label, &lens);
+}
+
+pub(super) fn frame_chips(ui: &mut egui::Ui, layout: Option<&crate::viewport_layout::Layout>, frame: Rect, label: &str, lens: &str) {
+    use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+    use solidcraft_engine::panels::Point;
+
+    // A narrow frame can miss the largest free rectangle yet have room beside a panel (#28321).
+    let (domain, mut obstacles) = match layout.and_then(|layout| layout.usable.as_ref()) {
+        Some(region) => (frame.intersect(egui_rect(region.domain)), region.obstacles.clone()),
+        None => (layout.map_or(frame, |layout| frame.intersect(layout.drawable)), Vec::new()),
+    };
+    if !domain.is_positive() {
+        return;
+    }
+    for (id, text, corner) in [("render_frame_size_chip", label, domain.left_top()), ("render_frame_lens_chip", lens, domain.left_bottom())] {
+        let Ok(room) = resolve_usable_region(logical_rect(domain), &obstacles) else { return };
+        let content = |ui: &mut egui::Ui| ui_kit::text(ui, text, ui_kit::Text::Inline);
+        // Measure the complete card without publishing a handle for a label that may not fit.
+        let mut sizing = ui.new_child(egui::UiBuilder::new().max_rect(ui.ctx().content_rect()).sizing_pass().invisible());
+        let measured = solidcraft_ui_registry::isolated(|| ui_kit::Container::navigation_contents(&mut sizing, content));
+        let size = logical_rect(measured.response.rect).size;
+        let preferred = Point { x: corner.x, y: corner.y };
+        let place = |gap| room.place_footprint(size, preferred, gap);
+        let Some(bounds) = place(Tokens::get().space_8).or_else(|| place(0.0)) else { continue };
+        let card = ui_kit::Container::navigation_card(ui.ctx(), egui::Id::unique(id), egui_rect(bounds).min, egui::Align2::LEFT_TOP, |ui| {
+            ui.set_width(measured.inner.rect.width());
+            content(ui)
+        });
+        obstacles.push(logical_rect(card.response.rect));
+    }
 }
