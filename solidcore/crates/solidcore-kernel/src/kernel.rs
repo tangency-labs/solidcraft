@@ -219,6 +219,47 @@ impl PoleReadings {
     }
 }
 
+/// How long a curve takes its parameters' derivative to hold at a folded corner of a surface, one
+/// where the two first derivatives are parallel (not upstream, tangency-labs/solidcraft#38128). A
+/// length `s` from there takes `sqrt(s)` in the parameters, so the derivative right over one length
+/// is wrong over any other. Most cuts through such a corner build with one length for all; one that
+/// is refused is done again with each span's own. Also how many points at such a corner were met. A
+/// clone counts into the same record ([`ContactReadings`]).
+#[derive(Clone, Debug, Default)]
+pub struct FoldedCorners {
+    by_span: bool,
+    met: Arc<AtomicU64>,
+}
+
+impl FoldedCorners {
+    /// Each span that starts or ends at such a corner takes the derivative over its own length,
+    /// and a curve dropped onto a surface starts and ends on such a corner where it reaches it.
+    #[must_use]
+    pub fn by_span() -> Self {
+        Self {
+            by_span: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::by_span`].
+    #[must_use]
+    pub const fn are_by_span(&self) -> bool {
+        self.by_span
+    }
+
+    /// Counts a point at such a corner.
+    pub fn note(&self) {
+        self.met.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many points at such corners were met.
+    #[must_use]
+    pub fn met(&self) -> u64 {
+        self.met.load(Ordering::Relaxed)
+    }
+}
+
 /// What [`ContactReadings`] can have noted, each by a bit of its own. Two notes with one number do
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
@@ -487,6 +528,8 @@ pub struct ContactReadings {
     traces_turned_walls: bool,
     /// Whether the pieces of a thin band are left to the radial sectors ([`Self::by_sectors`]).
     by_sectors: bool,
+    /// How curves run into folded corners ([`Self::with_folds`]).
+    folds: FoldedCorners,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -885,6 +928,18 @@ impl ContactReadings {
     #[must_use]
     pub const fn poles(&self) -> &PoleReadings {
         &self.poles
+    }
+
+    /// These readings with curves run into folded corners, and those corners counted, by `folds`.
+    #[must_use]
+    pub fn with_folds(self, folds: FoldedCorners) -> Self {
+        Self { folds, ..self }
+    }
+
+    /// How curves run into folded corners.
+    #[must_use]
+    pub const fn folds(&self) -> &FoldedCorners {
+        &self.folds
     }
 
     /// How ends at nodes are drawn.

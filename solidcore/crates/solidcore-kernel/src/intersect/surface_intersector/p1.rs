@@ -145,6 +145,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::{Surface, SurfaceKind};
 
+use super::folded_corner::span_uv_deriv;
 use super::sphere_span;
 
 /// The singular parameter of a curve point at a pole
@@ -718,6 +719,9 @@ pub struct SurfaceIntersector<'s> {
     /// to where it could not go on, off the domains' sides: no step however small gave a good
     /// point, it stalled or it failed.
     pub trace_broke_off: bool,
+    /// Not upstream (tangency-labs/solidcraft#38128): whether a span at a folded corner takes the
+    /// parameters' derivative over its own length ([`crate::kernel::FoldedCorners::by_span`]).
+    pub(super) folds_by_span: bool,
     /// Not upstream (#30537): the trace is running the extension back from its start (the
     /// second pass of `DoPointIntersection`), for [`Self::on_extension`].
     pub extending_back: bool,
@@ -981,6 +985,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_left_closure: false,
             extension_closed: false,
             trace_broke_off: false,
+            folds_by_span: k.contact_readings().folds().are_by_span(),
             traced_end_parameter: None,
             extending_back: false,
             curve_is_closed: false,
@@ -1493,16 +1498,16 @@ impl<'s> SurfaceIntersector<'s> {
         // Create two parameter space Hermite curves and a 3D Hermite curve.
         let uv_crv0 = HermiteCurve::from_2d(
             tsect.uv_pos(SrfIndex::First),
-            tsect.uv_deriv(SrfIndex::First) * step_size,
+            self.span_uv_deriv(&tsect, &next_tsp, SrfIndex::First, step_size) * step_size,
             next_tsp.uv_pos(SrfIndex::First),
-            next_tsp.uv_deriv(SrfIndex::First) * step_size,
+            self.span_uv_deriv(&next_tsp, &tsect, SrfIndex::First, step_size) * step_size,
             2,
         );
         let uv_crv1 = HermiteCurve::from_2d(
             tsect.uv_pos(SrfIndex::Second),
-            tsect.uv_deriv(SrfIndex::Second) * step_size,
+            self.span_uv_deriv(&tsect, &next_tsp, SrfIndex::Second, step_size) * step_size,
             next_tsp.uv_pos(SrfIndex::Second),
-            next_tsp.uv_deriv(SrfIndex::Second) * step_size,
+            self.span_uv_deriv(&next_tsp, &tsect, SrfIndex::Second, step_size) * step_size,
             2,
         );
         let crv_3d = HermiteCurve::new(
@@ -1612,16 +1617,16 @@ impl<'s> SurfaceIntersector<'s> {
         }
         let uv_crv0 = HermiteCurve::from_2d(
             a.uv_pos(SrfIndex::First),
-            a.uv_deriv(SrfIndex::First) * step_size,
+            self.span_uv_deriv(a, b, SrfIndex::First, step_size) * step_size,
             b.uv_pos(SrfIndex::First),
-            b.uv_deriv(SrfIndex::First) * step_size,
+            self.span_uv_deriv(b, a, SrfIndex::First, step_size) * step_size,
             2,
         );
         let uv_crv1 = HermiteCurve::from_2d(
             a.uv_pos(SrfIndex::Second),
-            a.uv_deriv(SrfIndex::Second) * step_size,
+            self.span_uv_deriv(a, b, SrfIndex::Second, step_size) * step_size,
             b.uv_pos(SrfIndex::Second),
-            b.uv_deriv(SrfIndex::Second) * step_size,
+            self.span_uv_deriv(b, a, SrfIndex::Second, step_size) * step_size,
             2,
         );
         let crv_3d = HermiteCurve::new(
@@ -1679,9 +1684,9 @@ impl<'s> SurfaceIntersector<'s> {
             .all(|(srf, surface)| {
                 let uv = [
                     lift(a.uv_pos(srf)),
-                    lift_d(a.uv_deriv(srf)),
+                    lift_d(self.span_uv_deriv(a, b, srf, step_size)),
                     lift(b.uv_pos(srf)),
-                    lift_d(b.uv_deriv(srf)),
+                    lift_d(self.span_uv_deriv(b, a, srf, step_size)),
                 ];
                 !matches!(
                     sphere_span::sphere_span_image_kept(
@@ -2517,11 +2522,33 @@ fn classify_curve_type(
 /// (`WR-52`); upstream maps it to `TRUE` (`SER` inside `SmBoolean`).
 pub fn is_point_on_tsect_curve(
     k: &Kernel,
-    point_to_test: &TsectPnt,
+    tsp: &TsectPnt,
     prev: &TsectPnt,
     next: &TsectPnt,
     approx_tol_3d: f64,
 ) -> Result<bool> {
+    is_point_on_span(k, tsp, prev, next, approx_tol_3d, None)
+}
+
+/// [`is_point_on_tsect_curve`], the span's UV curves over the surfaces' `domains` with the
+/// tangents its own length gives them at a folded corner, where the kernel's readings ask for that
+/// ([`crate::kernel::FoldedCorners::by_span`]). Without domains they are as stored.
+pub(super) fn is_point_on_span(
+    k: &Kernel,
+    point_to_test: &TsectPnt,
+    prev: &TsectPnt,
+    next: &TsectPnt,
+    approx_tol_3d: f64,
+    domains: Option<&[Extent2d; 2]>,
+) -> Result<bool> {
+    let domains = domains.filter(|_| k.contact_readings().folds().are_by_span());
+    let uv_deriv =
+        |p: &TsectPnt, other: &TsectPnt, i: usize, srf: SrfIndex, step: f64| match domains
+            .and_then(|d| d.get(i))
+        {
+            Some(domain) => span_uv_deriv(p, other, srf, domain, step),
+            None => p.uv_deriv(srf),
+        };
     let mut tol = approx_tol_3d;
 
     // get max surfNorm/surfNorm angle at XSectCurve Segment endPoints
@@ -2568,12 +2595,12 @@ pub fn is_point_on_tsect_curve(
     }
 
     // Do bounding-box checks in the uv-space of both surfaces.
-    for srf in [SrfIndex::First, SrfIndex::Second] {
+    for (i, srf) in [SrfIndex::First, SrfIndex::Second].into_iter().enumerate() {
         let herm_uv = HermiteCurve::from_2d(
             prev.uv_pos(srf),
-            prev.uv_deriv(srf) * delta_t,
+            uv_deriv(prev, next, i, srf, delta_t) * delta_t,
             next.uv_pos(srf),
-            next.uv_deriv(srf) * delta_t,
+            uv_deriv(next, prev, i, srf, delta_t) * delta_t,
             2,
         );
 

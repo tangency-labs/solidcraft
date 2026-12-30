@@ -12753,6 +12753,202 @@ fn an_oloid_is_cut_through_its_flat_corners() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// The three recipes of #38128 and a patch of our own, cut through a corner where the ruled patch's
+/// two directions are parallel, and 0.05 mm to either side of it; each also reflected across y = 0
+/// and turned a third of a turn about (1, 1, 1).
+///
+/// The sizes are worked out from the arcs, not read off a build. A patch is
+/// P(u, t) = A + u D, D = B - A, with A(t) = (r cos a - d, 0, r sin a) and B(t) = (d + R cos b, R sin b, 0),
+/// a from the first arc's start to pi and b from 0 to the second's end. Where the two sweep the same
+/// angle, a and b run at one speed, whatever that is. With f = n . (P - O), a plane crosses the ruling at
+/// u = f(A) / (f(A) - f(B)), which bounds each piece's part of it.
+/// - Sheet: a piece's area is the integral of |D x P_t| over its part.
+/// - Solid (the patch and its three mirror images): a piece's volume is a third of the integral of
+///   (P - O) . (D x P_t) over its parts. O is on the plane, so the flat closing face adds nothing.
+/// - Ball of radius q about C: with p = P - C, the field p (1 - (q / |p|)^3) / 3 has divergence 1 and is
+///   0 on the ball, so its flux through the patches' part inside the ball is what the ball takes. C is
+///   outside each solid.
+///
+/// Gauss quadrature of these gives the report's sheet (2241.750 and 503.313) and ball (56872.604 less
+/// 40.619) to every digit it has. The report's solid is ruled between arcs of 112 and 128 degrees, so
+/// its rulings hang on how the loft runs along each: evenly by angle or by equal rational halves
+/// they give 227.37 or 227.39 of 14881.9, so that row is only held to 1 mm³.
+///
+/// Two of the report's planes also cut a lens off beside the corner: the plane leaves the arc there and
+/// meets it again 0.9 mm (sheet) or 0.14 mm (solid) on. The sheet's is 0.0030 mm² and stays in the smaller
+/// piece, as a side of a surface body is one body: without it the piece would be 503.3100. The solid's is
+/// 6.5e-10 mm³, a quarter of a micrometre wide; whether it is a body of its own is left open, as `crumb`.
+///
+/// Our patch has d = 12, r = R = 20 and cos a = r / (2d + r) = 5/11 at its start, which makes the first
+/// ruling tangent to the first arc there.
+#[cfg(feature = "solidcore")]
+#[test]
+fn ruled_corner_cuts_and_their_mirrors_keep_their_pieces() {
+    /// `d`, `r`, `R`, the first arc's start and the second's end.
+    type Patch = (f64, f64, f64, [f64; 2], [f64; 2]);
+    enum Tool {
+        Plane { origin: [f64; 3], x: [f64; 3], y: [f64; 3] },
+        Ball { centre: [f64; 3], radius: f64 },
+    }
+    struct Row {
+        name: String,
+        patch: Patch,
+        solid: bool,
+        tool: Tool,
+        /// The pieces' sizes, the smaller first, and how near they are to be.
+        want: Vec<f64>,
+        near: f64,
+        /// A piece no larger than this is not counted.
+        crumb: f64,
+    }
+    /// How a row lies: as given, reflected across y = 0, or turned (x, y, z) -> (z, x, y).
+    #[derive(Clone, Copy, Debug)]
+    enum Lies {
+        AsGiven,
+        Mirrored,
+        Turned,
+    }
+    impl Lies {
+        fn of(self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+            match self {
+                Self::AsGiven => [x, y, z],
+                Self::Mirrored => [x, -y, z],
+                Self::Turned => [z, x, y],
+            }
+        }
+    }
+    // the sizes of the pieces, or what went wrong
+    let build = |row: &Row, lies: Lies| -> std::result::Result<Vec<f64>, String> {
+        let mut s = Session::default();
+        let step = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).map_err(|e| format!("{id}: {e}"));
+        let (d, r, big, start, end) = row.patch;
+        let arcs = [("C1", -d, [0.0, 0.0, 1.0], start, [-r, 0.0]), ("C2", d, [0.0, 1.0, 0.0], [big, 0.0], end)];
+        for (name, x, up, from, to) in arcs {
+            let plane = json!({"origin": lies.of([x, 0.0, 0.0]), "x_dir": lies.of([1.0, 0.0, 0.0]), "y_dir": lies.of(up)});
+            step(&mut s, "sketch.create", json!({"plane": plane, "name": name}))?;
+            step(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": from, "end": to}))?;
+            step(&mut s, "sketch.finish", json!({}))?;
+        }
+        let sections = json!([{"sketch": "C1", "curves": ["a1"]}, {"sketch": "C2", "curves": ["a1"]}]);
+        step(&mut s, "surface.loft", json!({"sections": sections, "body_name": "P"}))?;
+        if row.solid {
+            // (turned, y is z and z is x)
+            let (across_y, across_z) = if matches!(lies, Lies::Turned) { ("XY", "YZ") } else { ("XZ", "XY") };
+            step(&mut s, "solid.mirror", json!({"bodies": ["P"], "plane": across_y, "body_names": ["Q"]}))?;
+            step(&mut s, "solid.mirror", json!({"bodies": ["P", "Q"], "plane": across_z, "body_names": ["R", "S"]}))?;
+            step(&mut s, "surface.stitch", json!({"bodies": ["P", "Q", "R", "S"], "body_name": "P"}))?;
+        }
+        match row.tool {
+            Tool::Plane { origin, x, y } => {
+                let plane = json!({"origin": lies.of(origin), "x_dir": lies.of(x), "y_dir": lies.of(y)});
+                step(&mut s, "solid.split_body", json!({"body": "P", "plane": plane}))?;
+            }
+            Tool::Ball { centre, radius } => {
+                step(&mut s, "solid.sphere", json!({"center": lies.of(centre), "radius": radius, "operation": "new", "body_name": "T"}))?;
+                step(&mut s, "solid.combine", json!({"operation": "cut", "target": "P", "tools": ["T"]}))?;
+            }
+        }
+        let mut sizes = Vec::new();
+        for b in &s.model.state().bodies {
+            let m = solidcraft_kernel::measure(&b.body).map_err(|e| format!("measure: {e}"))?;
+            sizes.push(if row.solid { m.volume } else { m.area });
+        }
+        if row.crumb > 0.0 {
+            sizes.retain(|size| !(0.0..=row.crumb).contains(size));
+        }
+        sizes.sort_by(f64::total_cmp);
+        Ok(sizes)
+    };
+
+    let mut rows = vec![
+        Row {
+            name: "the report's sheet".into(),
+            patch: (15.0, 30.0, 30.0, [14.999999999999996, 25.98076211353316], [-14.999999999999993, 25.98076211353316]),
+            solid: false,
+            tool: Tool::Plane {
+                origin: [-3.552713678800501e-15, 0.0, 25.98076211353316],
+                x: [0.0, -0.9358903995606733, 0.3522912999353846],
+                y: [-0.8863734026933477, 0.16310067222263955, 0.4332901588062429],
+            },
+            want: vec![503.3130, 2241.7498],
+            near: 0.002,
+            crumb: 0.0,
+        },
+        Row {
+            name: "the report's solid".into(),
+            patch: (9.429971751710266, 15.0, 20.922377621490103, [5.655778588019867, 13.89288193872301], [-12.92813395545119, 16.45020479404861]),
+            solid: true,
+            tool: Tool::Plane {
+                origin: [-3.4981622037409235, 16.45020479404861, 0.0],
+                x: [0.0, 0.5952940297081631, -0.8035079453209014],
+                y: [-0.8471754395399043, -0.42691442162123094, -0.31628760843918624],
+            },
+            want: vec![227.38, 14654.56],
+            near: 1.0,
+            crumb: 1e-6,
+        },
+        Row {
+            name: "the report's ball".into(),
+            patch: (
+                6.58145662105195,
+                28.31038038093797,
+                28.31038038093797,
+                [19.325150411206067, 20.68855236350914],
+                [-19.325150411206067, 20.68855236350914],
+            ),
+            solid: true,
+            tool: Tool::Ball { centre: [16.009516449550254, 8.968014732973732, 24.488285038804506], radius: 10.272723801269384 },
+            want: vec![56831.9846],
+            near: 0.01,
+            crumb: 0.0,
+        },
+    ];
+    let c: f64 = 100.0 / 11.0;
+    let h = (400.0 - c * c).sqrt();
+    let patch = (12.0, 20.0, 20.0, [c, h], [-c, h]);
+    // the plane's origin on the corner, its directions and its normal x cross y; then, for the plane so
+    // far along that normal, the sheet's and the solid's pieces, the smaller first
+    let first = ([c - 12.0, 0.0, h], [0.0, -0.96, 0.28], [-0.8, 0.168, 0.576], [-0.6, -0.224, -0.768]);
+    let second = ([12.0 - c, h, 0.0], [0.0, 0.6, -0.8], [-0.8, -0.48, -0.36], [-0.6, 0.64, 0.48]);
+    let planes = [
+        (first, 0.0, [481.2206, 797.0090], [2170.2435, 19167.1279]),
+        (first, -0.05, [478.4413, 799.7883], [2141.7003, 19195.6711]),
+        (first, 0.05, [483.9947, 794.2349], [2198.9420, 19138.4294]),
+        (second, 0.0, [638.7510, 639.4787], [3643.2026, 17694.1688]),
+        (second, -0.05, [637.2800, 640.9496], [3674.2619, 17663.1095]),
+        (second, 0.05, [636.5489, 641.6807], [3612.2514, 17725.1200]),
+    ];
+    for ((corner, x, y, n), off, sheet, whole) in planes {
+        for (solid, want, near) in [(false, sheet, 0.002), (true, whole, 0.01)] {
+            let origin = std::array::from_fn(|i| corner[i] + off * n[i]);
+            let name = format!("our {} {off} mm off the corner {corner:?}", if solid { "solid" } else { "sheet" });
+            rows.push(Row { name, patch, solid, tool: Tool::Plane { origin, x, y }, want: want.to_vec(), near, crumb: 0.0 });
+        }
+    }
+    // a ball about a point 7 mm from the first corner: (3, 6, 2) is 7 long
+    for (radius, left) in [(7.0, 21326.9472), (6.95, 21328.2887), (7.05, 21325.5180)] {
+        let tool = Tool::Ball { centre: [c - 9.0, 6.0, h + 2.0], radius };
+        let name = format!("our ball of {radius} mm");
+        rows.push(Row { name, patch, solid: true, tool, want: vec![left], near: 0.01, crumb: 0.0 });
+    }
+
+    let mut failed = Vec::new();
+    for row in &rows {
+        for lies in [Lies::AsGiven, Lies::Mirrored, Lies::Turned] {
+            match build(row, lies) {
+                Err(e) => failed.push(format!("{}, {lies:?}: {e}", row.name)),
+                Ok(got) => {
+                    let right = got.len() == row.want.len() && got.iter().zip(&row.want).all(|(g, w)| (g - w).abs() < row.near);
+                    if !right {
+                        failed.push(format!("{}, {lies:?}: {got:?}, not {:?}", row.name, row.want));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// `oloid-patch-cut-misplaced-0.70.0.sc` was saved by SolidCraft 0.70.0: one patch of that oloid
 /// split by a slanted plane through its corner (0, 0, 25.98), into pieces of 599.697 and
 /// 2145.366 mm², cut in the wrong place without a message. The same plane 0.03 mm to either side

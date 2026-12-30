@@ -158,6 +158,25 @@ mod smlib {
 
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
+    ///
+    /// It is made by [`boolean_every_way`]. Where no way gives a body that passes and a curve of the two ran
+    /// into a corner of a face whose two directions are parallel there, all are tried once more with
+    /// each span at that corner fitted over its own length
+    /// ([`solidcore_ops::session::settling_folds`], #38128).
+    pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        // (a cut that runs ahead is judged later, and made again here where that refuses it)
+        let ahead = || AHEAD.with(|h| h.borrow().is_some());
+        solidcore_ops::session::settling_folds(
+            || boolean_every_way(a, b, op),
+            |r| {
+                let made = r.as_ref().map(Option::as_ref);
+                (r.is_ok() && ahead()) || leaving_no_form(made.ok().flatten(), || passes(made, &[a, b]))
+            },
+        )
+    }
+
+    /// [`boolean`] every way but its last.
+    ///
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), where a curve ends
     /// beside a pole with its end put on it ([`solidcore_ops::session::settling_poles`],
@@ -170,7 +189,7 @@ mod smlib {
     /// point proves it wrong, it is tried again with one vertex for both
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
     /// ([`agrees`]).
-    pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    fn boolean_every_way(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = [a, b].into_iter().any(has_ball_face);
         let wrong = |made: &Body| if op == BoolOp::Union { lost_a_piece(made, &[a, b]) } else { gained_material(made, a, b, op) };
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(wrong));
@@ -691,6 +710,14 @@ mod smlib {
     /// the result's history is over `bodies` in order. At least one body. Tried again as
     /// [`boolean`] is.
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
+        solidcore_ops::session::settling_folds(
+            || union_all_every_way(bodies),
+            |r| leaving_no_form(r.as_ref().ok(), || passes(r.as_ref().map(Some), bodies)),
+        )
+    }
+
+    /// [`union_all`] every way but the last.
+    fn union_all_every_way(bodies: &[&Body]) -> Result<Body> {
         let guarded = bodies.iter().any(|b| has_ball_face(b));
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = |turn| {

@@ -495,7 +495,12 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   curve that crosses them there leaves along the one direction in the parameters that holds the
   point to first order, at a speed without bound: a length `s` takes `sqrt(s)`. The point takes
   its normal from the second derivatives along that direction, and its UV derivative from the
-  first step's length (`surface_intersector/folded_corner.rs`).
+  first step's length (`surface_intersector/folded_corner.rs`). That derivative is right over
+  that one length only, and a few cuts are refused for it. Those are made once more, whole, with
+  the readings `FoldedCorners::by_span`: each Hermite span from or to the corner takes,
+  as its derivative there, the step to its own other end over its length, and a curve dropped onto
+  the surface that reaches the corner starts or ends exactly on it, with that same derivative (`surface_drop_lib/folded_ends.rs`,
+  SolidCraft #38128). A cut that builds the first time is not made again.
 - **Grazing a domain boundary.** When a curve approaches a domain edge at a higher-order
   tangency (for example, a plane cutting a torus along a boundary tangent to its top circle,
   approaching the edge quartically), `Extent2d::clip_line` can clip the step to zero as soon as

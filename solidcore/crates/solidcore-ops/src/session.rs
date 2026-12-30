@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
-    Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
-    PoleReading, PoleReadings, UpstreamFixes,
+    Dip, FoldedCorners, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings,
+    NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -374,14 +374,15 @@ pub(crate) fn later_try() -> bool {
 }
 
 /// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
-/// points near poles and where two branches meet as before, putting back the thread's own after it,
-/// also when `f` panics.
+/// points near poles, where two branches meet and on folded corners as before, putting back the
+/// thread's own after it, also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let readings = readings
         .with_poles(own.poles().clone())
         .with_kept_short(own.kept_short().clone())
-        .with_meetings(own.meetings().clone());
+        .with_meetings(own.meetings().clone())
+        .with_folds(own.folds().clone());
     with_readings(readings, f)
 }
 
@@ -863,6 +864,28 @@ pub fn settling_poles<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> 
     drop(first);
     let _ = (take_failure_detail(), take_failure_code());
     trying_again(|| reading_poles(on_pole(), attempt))
+}
+
+/// `attempt`, an operation whose booleans may run a curve into a corner of a face where its two
+/// directions are parallel ([`FoldedCorners`], tangency-labs/solidcraft#38128). Where one did and
+/// the answer does not stand (`stands`), the whole operation, with every other way `attempt` has to
+/// make it, is done once more with each span that starts or ends there fitted over its own length.
+/// Which answer is returned, and what `stands` is to be, are as for [`settling_by`]: an answer that
+/// stands is never made again. `stands` is asked only where such a corner was met.
+pub fn settling_folds<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.folds().are_by_span() {
+        return attempt();
+    }
+    let folds = FoldedCorners::default();
+    let first = with_readings(own.clone().with_folds(folds.clone()), &mut attempt);
+    if folds.met() == 0 {
+        return first;
+    }
+    // (an attempt this one is part of met it too)
+    own.folds().note();
+    let by_span = own.with_folds(FoldedCorners::by_span());
+    settling_by(first, || with_readings(by_span, attempt), stands)
 }
 
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).

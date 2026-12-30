@@ -1713,6 +1713,59 @@ fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
     assert!(!TRYING_AGAIN.with(Cell::get));
 }
 
+/// tangency-labs/solidcraft#38128: an operation that met a corner with parallel directions is made
+/// once more with each span fitted over its own length, only where its answer does not stand. An
+/// answer that stands is never made again; where neither stands the first refusal is told, with its
+/// words. The settlings inside it keep its reading, and an operation around it hears of the corner.
+#[test]
+fn a_cut_through_a_folded_corner_is_made_again_only_where_it_is_refused() {
+    let mut failed = Vec::new();
+    // whether the corner is met, which try stands, and what then runs, by span or not
+    for (meets, stands_by_span, ran, answer) in [
+        (false, None, vec![false], Err(false)),
+        (false, Some(true), vec![false], Err(false)),
+        (true, Some(false), vec![false], Ok(false)),
+        (true, Some(true), vec![false, true], Ok(true)),
+        (true, None, vec![false, true], Err(false)),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            // (as the settlings inside it do, which set the readings anew)
+            reading_contacts(ContactReadings::default(), || {
+                let folds = CONTACTS.with(|c| c.borrow().folds().clone());
+                let by_span = folds.are_by_span();
+                runs.borrow_mut().push(by_span);
+                if meets {
+                    folds.note();
+                }
+                if stands_by_span == Some(by_span) {
+                    return Ok(by_span);
+                }
+                DETAIL.with(|d| d.replace(Some(format!("by span: {by_span}"))));
+                Err(by_span)
+            })
+        };
+        let own = FoldedCorners::default();
+        let readings = ContactReadings::default().with_folds(own.clone());
+        let got = with_readings(readings, || {
+            settling_folds(attempt, std::result::Result::is_ok)
+        });
+        let words = take_failure_detail();
+        let right = got == answer
+            && runs.borrow().as_slice() == ran.as_slice()
+            && (own.met() > 0) == meets
+            && (got.is_ok() || words.as_deref() == Some("by span: false"));
+        if !right {
+            failed.push(format!(
+                "{meets}, {stands_by_span:?}: {got:?} after {:?}, {words:?}, met {}",
+                runs.borrow(),
+                own.met()
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
 /// reach a pole only by a latitude with which some face was kept short of one: by the other it
 /// would do the same again. An answer that stands ends it, and one inside another tells it.

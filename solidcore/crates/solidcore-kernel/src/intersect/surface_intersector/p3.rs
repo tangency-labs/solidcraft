@@ -145,8 +145,8 @@ use crate::topology::ObjectHandle;
 use std::sync::Arc;
 
 use super::p1::{
-    compute_curve_type, is_point_on_tsect_curve, IntersectionPointType, SrfIndex,
-    SurfaceIntersector, TsectId, TsectPnt, MAX_USER_DOUBLES,
+    compute_curve_type, is_point_on_span, IntersectionPointType, SrfIndex, SurfaceIntersector,
+    TsectId, TsectPnt, MAX_USER_DOUBLES,
 };
 use super::p2::{LawPointOptions, TsectCurves};
 use super::tangent_curves::remove_curve;
@@ -4323,7 +4323,7 @@ impl SurfaceIntersector<'_> {
     /// Tests the next traced point `next` against the targets of the trace and the
     /// domain boundaries (`TestPoint`), snapping it
     /// ([`SurfaceIntersector::update_tsect_point`]) to the first target on the span
-    /// from the last curve point to `next` ([`is_point_on_tsect_curve`]):
+    /// from the last curve point to `next` ([`super::p1::is_point_on_tsect_curve`]):
     ///
     /// 1. the first through point: it is removed (the last one sets
     ///    `last_through_parameter` when extension clipping), `clipped_by_through_point`
@@ -4610,9 +4610,9 @@ fn check_snapped_span_domains(
     for (i, s) in [SrfIndex::First, SrfIndex::Second].into_iter().enumerate() {
         let uv_span = HermiteCurve::from_2d(
             from.uv_pos(s),
-            from.uv_deriv(s) * step,
+            si.span_uv_deriv(from, to, s, step) * step,
             to.uv_pos(s),
-            to.uv_deriv(s) * step,
+            si.span_uv_deriv(to, from, s, step) * step,
             2,
         );
         let mut bounds = Extent3d::new();
@@ -4709,12 +4709,13 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         *shifted.uv_pos_mut(SrfIndex::First) = uvs[0];
         *shifted.uv_pos_mut(SrfIndex::Second) = uvs[1];
         if (on_through
-            || is_point_on_tsect_curve(
+            || is_point_on_span(
                 k,
                 &shifted,
                 v.intersector().point(p1)?,
                 v.intersector().point(next)?,
                 tol,
+                Some(&v.intersector().uv_domains),
             )?)
             && snap_trace_point(v, k, p1, next, through, Some(uvs))?
         {
@@ -4768,12 +4769,13 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         }
 
         // if StartTsp is on xsect curve segment
-        if is_point_on_tsect_curve(
+        if is_point_on_span(
             k,
             v.intersector().point(start)?,
             v.intersector().point(p1)?,
             v.intersector().point(next)?,
             tol,
+            Some(&v.intersector().uv_domains),
         )? && snap_trace_point(v, k, p1, next, start, None)?
         {
             // Remove the start point we just crossed (not singular or tangent ones)
@@ -4851,12 +4853,13 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             };
             if prev2 != Some(sp)
                 && (landed
-                    || is_point_on_tsect_curve(
+                    || is_point_on_span(
                         k,
                         v.intersector().point(sp)?,
                         v.intersector().point(p1)?,
                         v.intersector().point(next)?,
                         tol,
+                        Some(&v.intersector().uv_domains),
                     )?)
                 && snap_trace_point(v, k, p1, next, sp, None)?
             {
@@ -4870,12 +4873,13 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     // If we are given an ending point - check it
     if let Some(ep) = v.intersector().end_point {
         let p1 = need_prev()?;
-        if is_point_on_tsect_curve(
+        if is_point_on_span(
             k,
             v.intersector().point(ep)?,
             v.intersector().point(p1)?,
             v.intersector().point(next)?,
             tol,
+            Some(&v.intersector().uv_domains),
         )? {
             let mut on_seam = false;
             if v.intersector().curve_points.first() == Some(&p1) {

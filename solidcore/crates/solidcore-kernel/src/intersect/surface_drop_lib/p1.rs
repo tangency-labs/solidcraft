@@ -120,6 +120,8 @@ use crate::surface::surface::p4::is_point_on_normal as is_point_on_normal_p4;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::p1::SurfaceCache;
 
+use super::folded_ends::FoldedEnd;
+
 /// `SM_BIG_ULONG` (`SmMath.h`): the unset `m_eDropDerivRtn`.
 pub const BIG_ULONG: i32 = 99_999_999;
 
@@ -208,6 +210,9 @@ pub struct DropPt {
     /// Not upstream (#29854): the singularity test reads the drop point as singular, but it
     /// lies off the pole (`DropOffset::on_pole`), set by [`DropPt::set_properties`].
     pub beside_pole: bool,
+    /// Not upstream (#38128): the drop point is on a corner of the surface where its two first
+    /// derivatives are parallel ([`FoldedEnd`]), set by [`DropPt::set_properties`].
+    pub(super) folded: Option<FoldedEnd>,
 }
 
 /// What [`DropPt::test_span_accuracy`] measured (`TestSpanAccuracy`'s outputs).
@@ -301,6 +306,7 @@ impl DropPt {
             drop_deriv_rtn: BIG_ULONG,
             on_knot_line: [false; 2],
             beside_pole: false,
+            folded: None,
         };
         s.set_uninitialized();
         s.t = t;
@@ -341,6 +347,7 @@ impl DropPt {
         self.drop_deriv_rtn = BIG_ULONG;
         self.on_knot_line = [false; 2];
         self.beside_pole = false;
+        self.folded = None;
     }
 
     /// True when the curve tangent drops to the surface within 3 degrees and without
