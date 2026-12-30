@@ -667,6 +667,7 @@ fn the_arrow_its_value_and_the_window_do_not_cover_each_other() {
 #[test]
 fn the_dot_does_not_cover_the_head_of_a_short_arrow() {
     let base = egui::pos2(100.0, 100.0);
-    assert!(!super::main_size::shows_dot(base, base + egui::vec2(6.0, -4.0)));
-    assert!(super::main_size::shows_dot(base, base + egui::vec2(12.0, -9.0)));
+    assert!(!super::main_size::shows_dot(base, base + egui::vec2(6.0, -4.0), 1.0));
+    assert!(super::main_size::shows_dot(base, base + egui::vec2(12.0, -9.0), 1.0));
+    assert!(!super::main_size::shows_dot(base, base + egui::vec2(12.0, -9.0), 2.0), "a head drawn twice as large");
 }

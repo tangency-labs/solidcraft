@@ -51,7 +51,7 @@ fn direction(d: &Dialog) -> &str {
 /// margin of 0, so its arrow is as long at any margin. The other sizes are what their arrow
 /// spans.
 pub(super) fn wall(kind: &Kind) -> Option<Wall> {
-    matches!(kind, Kind::Stock { .. }).then_some(Wall { share: 1.0, range: Range::FROM_ZERO, handle: "arrow" })
+    matches!(kind, Kind::Stock { .. }).then_some(Wall { share: 1.0, range: Range::FROM_ZERO, runs: false, handle: "arrow" })
 }
 
 /// The base of the dialog's arrow and the way a growing value points: `None` for the direction
@@ -68,18 +68,21 @@ pub(super) fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)>
     Some((at, pulls.then_some(dir)))
 }
 
-/// Whether an arrow from `base` (on screen `bs`) along `dir` can be pulled in this view.
-pub(super) fn faces_view(proj: &Proj, half_height: f64, base: Vec3, bs: Pos2, dir: Vec3) -> bool {
-    let tip = proj.to_screen(base + dir * super::px_length(proj, half_height, super::ARROW_STUB));
+/// Whether an arrow from `base` (on screen `bs`) along `dir`, drawn at `scale`, can be pulled in this
+/// view.
+pub(super) fn faces_view(proj: &Proj, half_height: f64, base: Vec3, bs: Pos2, dir: Vec3, scale: f32) -> bool {
+    let tip = proj.to_screen(base + dir * super::px_length(proj, half_height, super::ARROW_SHORTEST * scale));
     tip.is_some_and(|tip| (tip - bs).length() >= super::size_arrows::SHORTEST)
 }
 
 /// Whether the dot that marks the old face at `base` fits beside the head of an arrow that ends at
-/// `tip`: on a thin wall it would lie on the head and hide which way the arrow points.
-pub(super) fn shows_dot(base: Pos2, tip: Pos2) -> bool {
-    /// The head's length and the dot's radius (logical points).
-    const HEAD_AND_DOT: f32 = 15.0;
-    (tip - base).length() >= HEAD_AND_DOT
+/// `tip`, drawn at `scale`: on a thin wall it would lie on the head and hide which way the arrow
+/// points.
+pub(super) fn shows_dot(base: Pos2, tip: Pos2, scale: f32) -> bool {
+    /// The head's length at the arrows' usual size, and the dot's radius (logical points).
+    const HEAD: f32 = 11.0;
+    const DOT: f32 = 4.0;
+    (tip - base).length() >= HEAD * scale + DOT
 }
 
 /// The dialog's arrow `arrow` has just been drawn and dragged, its value `before` that: Esc takes
