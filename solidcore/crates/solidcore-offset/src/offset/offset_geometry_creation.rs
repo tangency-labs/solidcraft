@@ -12263,6 +12263,10 @@ impl OffsetGeometryCreation {
         let mut other_branch = false;
         // (#39008) a curve was no candidate because the faces cross the other way along it
         let mut other_way = false;
+        // (#44991) how near the old edge the nearest such curve's trimmed middle lies, and
+        // whether the intersection gave a piece of no length, which is no candidate either
+        let mut other_way_dist = BIG_DOUBLE;
+        let mut no_length = false;
         let mut min_dist = BIG_DOUBLE;
         // (not upstream) the chosen curve's trim points that no neighbour gave
         let mut min_dropped = usize::MAX;
@@ -12284,6 +12288,7 @@ impl OffsetGeometryCreation {
 
             // skip degenerate curve solutions
             if curve_of(brep, c3)?.is_degenerate(k, EFF_ZERO, None)? {
+                no_length = true;
                 continue;
             }
 
@@ -12439,6 +12444,12 @@ impl OffsetGeometryCreation {
                     )? =>
                 {
                     other_way = true;
+                    // (#44991) measured as the candidates are below: the trimmed middle from the
+                    // old edge's
+                    let orig_mid =
+                        edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?;
+                    let middle = curve_of(brep, c3)?.evaluate_point(k, t.interval.evaluate(0.5))?;
+                    other_way_dist = min2(other_way_dist, distance(middle, orig_mid));
                     None
                 }
                 t => t,
@@ -12533,6 +12544,25 @@ impl OffsetGeometryCreation {
                 }
             }
         } // end iter every extended Surf/Surf intersection
+
+        // (not upstream, solidcraft#44991) Where the curve chosen lies farther from the old edge
+        // than one left out because the surfaces cross the other way along it, and the
+        // intersection also gave a piece of no length, the edge is not mated to it. The surfaces
+        // cross in turn one way and the other, so a meeting the right way lies nearer than the
+        // one left out: here it is the piece that came out without length (the wall of a turned
+        // part moved out by less than its groove beside a flat end is deep), and the curve chosen
+        // is the next one out, past all that lies between (the crest beside the groove, cut
+        // away). Without the piece of no length the nearest curve the right way is the edge's,
+        // however far (a round top moved up past its axis). The edge is refused as one is whose
+        // curves all cross the other way.
+        if no_length
+            && curves_3d.len() > 1
+            && periodic_claims.is_empty()
+            && min_curve.is_some()
+            && min_dist > other_way_dist
+        {
+            min_curve = None;
+        }
 
         // (not upstream, solidcraft#39735) where the insets of an inside edge's faces only touch
         // along the curve chosen, a shell refused with it is tried with the edge round
