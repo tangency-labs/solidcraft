@@ -857,6 +857,52 @@ fn run_on_edges(
     Ok(found)
 }
 
+/// The edges of `rolled`, the face a rail rolled onto from its own face `own`, that carry the
+/// side edges at the ends of `fil_edge` on (#17221): the side edge of `own` at an end lies on a
+/// face there, and where that face goes on beside `rolled` too, their edge starts where the side
+/// edge stops. The End on that face trims the rolled rail there, as it trims a rail that stays
+/// on `own` at the side edge itself.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn rolled_side_edges(
+    target: &Brep,
+    fil_edge: EdgeId,
+    own: FaceId,
+    rolled: FaceId,
+) -> Result<Vec<RunOnEdge>> {
+    let beside = edge::faces(target, fil_edge, None)?;
+    let (fil_start, fil_end) = edge::start_end_vertices(target, fil_edge)?;
+    let mut found = Vec::new();
+    for (end, vertex) in [fil_start, fil_end].into_iter().enumerate() {
+        let Some(vertex) = vertex else {
+            continue;
+        };
+        for side in crate::topology::vertex::edges(target, vertex, None)? {
+            let faces = edge::faces(target, side, None)?;
+            let Some(&end_face) = faces.iter().find(|f| !beside.contains(f) && **f != rolled)
+            else {
+                continue;
+            };
+            if side == fil_edge || !faces.contains(&own) {
+                continue;
+            }
+            let (first, second) = edge::start_end_vertices(target, side)?;
+            let far = if first == Some(vertex) { second } else { first };
+            let Some(far) = far else {
+                continue;
+            };
+            for edge in crate::topology::vertex::edges(target, far, None)? {
+                let faces = edge::faces(target, edge, None)?;
+                if faces.contains(&rolled) && faces.contains(&end_face) {
+                    found.push(RunOnEdge { edge, end });
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The ends of the filleted edge (0 its start vertex, 1 its end vertex) whose side edge in
 /// `face`'s loop (the edge before or after the filleted edge there) the rail crosses at
 /// `at`, across it or through one of its vertices: none where `at` is on no side edge, both
@@ -1477,10 +1523,21 @@ impl FilletSolver {
                 let intervals = intervals
                     .ok_or_else(|| SolidError::blend_null_defect(OP, LENT_CLASSIFICATION))?;
 
-                let run_on = match filleted {
+                let mut run_on = match filleted {
                     Some(e) => run_on_edges(target, fillets, context.corners(), e, rail)?,
                     None => Vec::new(),
                 };
+                let over_a_gap = !run_on.is_empty();
+                if let Some(e) = filleted {
+                    let rolled = solver.solver().rolled_faces.get(ii).copied().flatten();
+                    let own = match solver.solver().edgeuse(ii)? {
+                        Some(u) => eu::face(target, u)?,
+                        None => None,
+                    };
+                    if let (Some(own), true) = (own, rolled == Some(face)) {
+                        run_on.extend(rolled_side_edges(target, e, own, face)?);
+                    }
+                }
                 let inside_body = match filleted {
                     Some(e) => ends_inside_body(k, target, fillets, context.corners(), e, rail)?,
                     None => [false; 2],
@@ -1528,7 +1585,7 @@ impl FilletSolver {
                     while off_face(j_last + 1) {
                         j_last += 1;
                     }
-                    crosses_gap |= !run_on.is_empty() && (closed_rail || (j > 0 && j_last + 1 < n));
+                    crosses_gap |= over_a_gap && (closed_rail || (j > 0 && j_last + 1 < n));
                     // the run at the rail's start goes on from the run at its end
                     if across_seam && j == 0 {
                         continue;

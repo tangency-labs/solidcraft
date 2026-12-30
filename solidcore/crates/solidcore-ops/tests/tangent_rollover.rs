@@ -1432,6 +1432,130 @@ fn a_blend_at_a_boss_s_foot_runs_on_across_a_seam_in_its_wall() {
     }
 }
 
+/// The volume a round `r` adds at the foot of a post of radius 25, standing `h` above a shelf
+/// between the planes y = -`w` and y = `w`, its top edge rounded `r1`: the ball's section (its
+/// contact on the wall, or on the top edge's round once `r` is past the wall's flat height
+/// `h - r1`) turned about the post's axis and cut off by the shelf's two sides. A point `p` from
+/// the axis turns through `2 asin(w / p)` between them, so a height's area is
+/// `p^2 asin(w / p) + w sqrt(p^2 - w^2)` from the wall out to the ball, summed over the height by
+/// Simpson's rule in a variable that softens the arcs' upright ends.
+fn round_at_a_posts_foot(h: f64, r1: f64, w: f64, r: f64) -> f64 {
+    let radius = 25.0;
+    let a = h - r1;
+    let (centre, top) = if r <= a {
+        (radius + r, r)
+    } else {
+        let out = (det::powi(r + r1, 2) - det::powi(r - a, 2)).sqrt();
+        (radius - r1 + out, a + r1 * (r - a) / (r + r1))
+    };
+    let wall = |z: f64| {
+        if z <= a {
+            radius
+        } else {
+            radius - r1 + (r1 * r1 - (z - a) * (z - a)).max(0.0).sqrt()
+        }
+    };
+    let ball = |z: f64| centre - (r * r - (z - r) * (z - r)).max(0.0).sqrt();
+    let within = |p: f64| p * p * det::asin(w / p) + w * (p * p - w * w).sqrt();
+    let n = 2000;
+    let mut total = 0.0;
+    for (low, high) in [(0.0, a.min(top)), (a.min(top), top)] {
+        for i in 0..=n {
+            let s = f64::from(i) / f64::from(n);
+            let z = low + (high - low) * s * s * (3.0 - 2.0 * s);
+            let weight = match i {
+                _ if i == 0 || i == n => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let area = within(ball(z)) - within(wall(z));
+            total += weight * area * (high - low) * 6.0 * s * (1.0 - s) / (3.0 * f64::from(n));
+        }
+    }
+    total
+}
+
+/// #17221: the foot of a round post with a rounded top edge, beside a shelf that ends in the open
+/// on both sides. Past the wall's flat height the round rolls onto the top edge's round, as it
+/// does against a straight wall, and at the shelf's sides it is closed off across both the wall
+/// and that round: the edge between them is a circle, where the cap was only split at a straight
+/// one. Every rolled size was refused there; the first case, on the wall alone, built. Built
+/// valid, each with the volume of its ball's section.
+#[test]
+fn a_round_at_a_post_s_foot_beside_a_shelf_rolls_onto_the_post_s_rounded_top() {
+    fixes();
+    for (h, r1, w, r) in [
+        (4.5, 2.0, 9.0, 2.0),
+        (2.5, 2.0, 9.0, 0.6),
+        (2.5, 2.0, 9.0, 2.0),
+        (3.5, 2.0, 15.0, 2.0),
+        (2.1, 2.0, 3.0, 2.0),
+        (12.0, 10.0, 9.0, 5.0),
+    ] {
+        let at = format!("{h} high, top {r1}, shelf {w}, r {r}");
+        let post = make_cylinder([0.0, 0.0, -20.0], 25.0, 20.0 + h).unwrap();
+        let shelf = make_box([10.0, -w, -15.0], [40.0, 2.0 * w, 15.0]).unwrap();
+        let b = boolean(shelf, post, BooleanOp::Union).unwrap().unwrap();
+        let top = edge_at(&b, [-25.0, 0.0, h]);
+        blend(&b, Blend::Round, &[top], &[r1], &[], Corners::Filled).unwrap();
+        let before = b.volume(1e-9).unwrap();
+        let foot = edge_at(&b, [25.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{at}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{at}: {report}");
+        let added = b.volume(1e-9).unwrap() - before;
+        let expected = round_at_a_posts_foot(h, r1, w, r);
+        assert!(
+            (added - expected).abs() < 1e-6,
+            "{at}: {added}, expected {expected}"
+        );
+    }
+}
+
+/// The post and shelf of the test before with a slot cut through both, between the planes
+/// y = -`s` and y = `s` (#17221, the reporter's part): each foot runs from the shelf's side to the
+/// slot's wall, which does not stand across the foot there. The round ends flush on that wall, on
+/// the wall's edge with the post's rounded top. Both feet are rounded, one after the other, each
+/// with the volume of its half of the shelf less the slot's. Every rolled size was refused.
+#[test]
+fn a_round_at_a_post_s_foot_ends_on_a_slot_cut_through_the_post_s_rounded_top() {
+    fixes();
+    for (h, r1, w, s, r) in [
+        (2.5, 2.0, 9.0, 1.0, 0.6),
+        (2.5, 2.0, 9.0, 1.0, 2.0),
+        (2.5, 2.0, 15.0, 4.0, 2.0),
+        (12.0, 10.0, 9.0, 1.0, 5.0),
+    ] {
+        let at = format!("{h} high, top {r1}, shelf {w}, slot {s}, r {r}");
+        let post = make_cylinder([0.0, 0.0, -20.0], 25.0, 20.0 + h).unwrap();
+        let shelf = make_box([10.0, -w, -15.0], [40.0, 2.0 * w, 15.0]).unwrap();
+        let b = boolean(shelf, post, BooleanOp::Union).unwrap().unwrap();
+        let top = edge_at(&b, [-25.0, 0.0, h]);
+        blend(&b, Blend::Round, &[top], &[r1], &[], Corners::Filled).unwrap();
+        let slot = make_box([0.0, -s, -40.0], [60.0, 2.0 * s, 80.0]).unwrap();
+        let b = boolean(b, slot, BooleanOp::Subtract).unwrap().unwrap();
+        let half = 0.5 * (round_at_a_posts_foot(h, r1, w, r) - round_at_a_posts_foot(h, r1, s, r));
+        let mut before = b.volume(1e-9).unwrap();
+        for side in [1.0, -1.0] {
+            let angle = 0.5 * (det::asin(s / 25.0) + det::asin(w / 25.0));
+            let middle = [25.0 * det::cos(angle), side * 25.0 * det::sin(angle), 0.0];
+            let foot = edge_at(&b, middle);
+            blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{at}, side {side}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{at}, side {side}: {report}");
+            let after = b.volume(1e-9).unwrap();
+            assert!(
+                (after - before - half).abs() < 1e-6,
+                "{at}, side {side}: {}, expected {half}",
+                after - before
+            );
+            before = after;
+        }
+    }
+}
+
 /// A convex round on a block `w` deep along z: its top y = 0 runs from the back face x = 0 to
 /// the front face x = w, whose rim (w, 0) is rounded `r1` first, so the top is flat for
 /// `a = w - r1` and then runs on tangentially into the rim's round.
