@@ -262,3 +262,47 @@ fn a_variants_own_switch_wins_over_a_configuration_rule() {
     assert_eq!(r["results"][0]["metrics"]["bodies"], 1, "{r}");
     assert_eq!(r["results"][1]["metrics"]["bodies"], 2, "{r}");
 }
+
+#[test]
+fn variant_apply_rejects_partial_and_stale_changes_and_undoes_both_dimensions_together() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name":"span","expression":"24 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"depth","expression":"12 mm"}));
+    run(&mut s, "solid.box", json!({"length":"span","width":"depth","height":6}));
+    let original = s.doc.to_json();
+    let undo = s.undo.len();
+    let before = run(&mut s, "document.inspect", json!({"measure":false}));
+    for changes in [json!({"span":"32 mm","depth":"0 mm"}), json!({"span":"32 mm","depth":"1 +"}), json!({"span":" "})] {
+        assert!(s.scratch().prepare_parameter_variant(&changes).is_err());
+    }
+    let unchanged = run(&mut s, "document.inspect", json!({"measure":false}));
+    for key in ["params", "undo", "redo", "timeline"] {
+        assert_eq!(before[key], unchanged[key]);
+    }
+    let changes = json!({"span":"32 mm","depth":"span / 2"});
+    let first = s.scratch().prepare_parameter_variant(&changes).unwrap();
+    let late = s.scratch().prepare_parameter_variant(&changes).unwrap();
+    s.accept_commands(first).unwrap();
+    assert!(s.accept_commands(late).is_err());
+    assert_eq!(s.undo.len(), undo + 1);
+    let measure = run(&mut s, "inspect.measure", json!({}));
+    assert!((measure["total"]["volume_mm3"].as_f64().unwrap() - 3072.0).abs() < 0.01);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), original);
+}
+
+#[test]
+fn variant_parameter_count_is_bounded_for_both_preview_and_apply() {
+    let mut s = crate::session();
+    let mut set = serde_json::Map::new();
+    for i in 1..=17 {
+        let name = format!("size_{i}");
+        run(&mut s, "parameters.add", json!({"name":name,"expression":"1 mm"}));
+        set.insert(name, json!("2 mm"));
+        if i >= 16 {
+            let input = json!({"variants":[{"name":"Trial","set":set}]});
+            assert_eq!(s.execute("inspect.parameter_variants", &input).is_ok(), i == 16);
+            assert_eq!(s.scratch().prepare_parameter_variant(&input["variants"][0]["set"]).is_ok(), i == 16);
+        }
+    }
+}

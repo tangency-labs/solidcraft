@@ -27,6 +27,7 @@ use crate::ui_kit;
 
 #[path = "params_named.rs"]
 mod redesign;
+mod variants;
 pub(crate) use redesign::auto_name;
 
 /// What Import reads. The picker must list them: on macOS, files of a type no filter names
@@ -52,6 +53,7 @@ const UNITS: [&str; expr::UNITS.len() + 2] = {
 #[derive(Default)]
 pub struct ParamsDialog {
     redesign: redesign::State,
+    comparison: Option<variants::Comparison>,
     pub filter: String,
     /// The order by name inside each band (#8563), remembered across openings.
     pub(crate) sort: ui_kit::Sort,
@@ -565,6 +567,13 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
         app.esc_handled = true;
         return true;
     }
+    if let Some(d) = app.params.as_mut()
+        && d.comparison.take().is_some()
+    {
+        d.reset_scroll = true;
+        app.esc_handled = true;
+        return true;
+    }
     // Dropping the dialog discards every draft. The regular preview update clears its scene.
     // What was applied live goes back first; a refused put-back keeps the dialog open to say so.
     if let Some(mut d) = app.params.take() {
@@ -609,7 +618,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let moved = crate::frame::dock_offset(ctx, "PARAMETERS");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
-    let title = solidcraft_ui_text::tr_label("Parameters");
+    let comparing = d.comparison.is_some();
+    let mut back = false;
+    let title = if comparing { tr!("variants.compare") } else { solidcraft_ui_text::tr_label("Parameters") };
     let panel = ui_kit::Panel::new(
         title,
         egui::Id::unique("sc_params_dialog"),
@@ -650,11 +661,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 drag_key: "PARAMETERS",
                 moved,
                 docked,
-                apply_label: (!live).then_some("Apply"),
+                apply_label: (!live && !comparing).then_some("Apply"),
             },
             false,
-            !all.iter().any(|r| r.error.is_some()),
+            !comparing && !all.iter().any(|r| r.error.is_some()),
             |ui| {
+                if let Some(comparison) = &mut d.comparison {
+                    comparison.show(app, ui, d.opening);
+                    return ui_kit::ComputeStatus { text: None, busy: false, applying: false };
+                }
                 redesign::toolbar(app, ui, &mut d, &all);
                 if let Some(error) = d.banner() {
                     ui_kit::text(ui, error, ui_kit::Text::Error("parameters_error"));
@@ -677,10 +692,41 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 redesign::states(app, ui, &mut d, &all, &visible);
                 ui_kit::ComputeStatus { text: None, busy: false, applying: false }
             },
-            |ui| apply_live_checkbox(ui, &mut live_choice, held_status.as_deref()),
+            |ui| {
+                if comparing {
+                    let response = ui_kit::button(ui, tr!("variants.back"), ui_kit::Button::Normal);
+                    crate::scenario::publish_target("variants:back", response.rect);
+                    back = response.clicked();
+                } else {
+                    apply_live_checkbox(ui, &mut live_choice, held_status.as_deref());
+                }
+            },
         );
         resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()));
     });
+    if comparing {
+        SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
+        if outcome.0 || d.closing {
+            d.forget_grids(ctx);
+            return;
+        }
+        // Process a dismissal before accepting a worker result, even on the frame it arrives.
+        let dismiss = back || outcome.1 != ui_kit::Action::None;
+        let applied = !dismiss && d.comparison.as_mut().is_some_and(|c| c.poll(app, ctx));
+        if applied && let Some(c) = &d.comparison {
+            for name in c.applied_names() {
+                d.applied.remove(name);
+                d.editing.remove(name);
+            }
+        }
+        if dismiss || applied {
+            d.comparison = None;
+            d.reset_scroll = true;
+            ctx.request_repaint();
+        }
+        app.params = Some(d);
+        return;
+    }
     if live_choice != live {
         app.preferences.parameters_apply_live = live_choice;
         if live_choice {
@@ -3519,6 +3565,127 @@ mod tests {
         assert!(!crate::keymap::capturing(&h.app));
         assert!(h.app.prefs_window.shell.open && h.app.params.is_some(), "Escape cancels only shortcut capture");
         assert_eq!(escape_state(&h), before);
+    }
+
+    fn variants_dialog(width: usize, height: usize) -> crate::scenario::Harness {
+        variants_in_units(width, height, "mm")
+    }
+
+    fn variants_in_units(width: usize, height: usize, units: &str) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.run("parameters.add", json!({"name":"span","expression":"24 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":"span","width":12,"height":6})).unwrap();
+        h.app.run("document.units", json!({"units":units})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"param:name:span"}})).unwrap();
+        h.step(&json!({"click":{"handle":"params:header:actions"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"params:compare"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.as_ref().unwrap().comparison.is_some());
+        h
+    }
+
+    #[test]
+    fn variants_compare_independent_columns_and_discard_without_history() {
+        let mut h = variants_dialog(1280, 720);
+        let before = escape_state(&h);
+        let oversized = "é".repeat(501);
+        let comparison = h.app.params.as_mut().unwrap().comparison.as_mut().unwrap();
+        comparison.fill_first_row(&["32 mm", "0 mm", "18 mm", " ", &oversized, "1 +"]);
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"variants:evaluate"}})).unwrap();
+        h.frames(2);
+        let (baseline, results) = h.app.params.as_ref().unwrap().comparison.as_ref().unwrap().reports();
+        let check = |metrics: &Value, volume: f64| {
+            assert!((metrics["volume_mm3"].as_f64().unwrap() - volume).abs() < 0.01);
+            assert_eq!(metrics["bodies"], 1);
+            assert!(metrics["mass_g"].as_f64().unwrap() > 0.0);
+        };
+        check(baseline.unwrap(), 1728.0);
+        check(&results[0].unwrap()["metrics"], 2304.0);
+        let failed = results[1].unwrap();
+        assert!(failed.get("metrics").is_none());
+        assert_eq!(failed["diagnostics"]["failed"][0]["name"], "Box1");
+        assert!(failed["diagnostics"]["failed"][0]["error"].is_string());
+        check(&results[2].unwrap()["metrics"], 1296.0);
+        assert!(results[3].is_none() && results[4].is_none());
+        assert!(results[5].unwrap()["error"].is_string());
+        escape_type(&mut h, "variants:1:span", "21 mm");
+        let (_, results) = h.app.params.as_ref().unwrap().comparison.as_ref().unwrap().reports();
+        assert!(results[0].is_none());
+        check(&results[2].unwrap()["metrics"], 1296.0);
+        h.step(&json!({"click":{"handle":"variants:back"}})).unwrap();
+        assert!(h.app.params.as_ref().unwrap().comparison.is_none());
+        assert_eq!(escape_state(&h), before);
+    }
+
+    #[test]
+    fn variants_use_design_units_for_bare_lengths_only() {
+        let mut h = variants_in_units(1280, 720, "in");
+        let before = escape_state(&h);
+        let mut c = h.app.params.as_mut().unwrap().comparison.take().unwrap();
+        c.fill_first_row(&["1", "1 mm", "16 mm * 2"]);
+        c.start(&mut h.app, None).unwrap();
+        assert!(!c.poll(&mut h.app, &h.ctx));
+        let (_, reports) = c.reports();
+        for (report, length) in reports.iter().zip([25.4, 1.0, 32.0]) {
+            let volume = report.unwrap()["metrics"]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - length * 12.0 * 6.0).abs() < 0.01);
+        }
+        assert_eq!(escape_state(&h), before);
+    }
+
+    #[test]
+    fn variants_apply_one_checked_column_then_undo() {
+        let mut h = variants_dialog(900, 600);
+        let undo = h.app.session.undo.len();
+        escape_type(&mut h, "variants:1:span", "32 mm");
+        h.step(&json!({"click":{"handle":"variants:evaluate"}})).unwrap();
+        h.frames(3);
+        assert_eq!(expression(&h, "span"), "24 mm");
+        h.step(&json!({"click":{"handle":"variants:apply:1"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.params.as_ref().unwrap().comparison.is_none());
+        assert_eq!(expression(&h, "span"), "32 mm");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(expression(&h, "span"), "24 mm");
+    }
+
+    #[test]
+    fn variants_bound_trials_and_discard_stale_or_cancelled_apply() {
+        let mut h = variants_dialog(1280, 720);
+        let before = escape_state(&h);
+        let mut c = h.app.params.as_mut().unwrap().comparison.take().unwrap();
+        c.fill_first_row(&["32 mm"; 13]);
+        assert_eq!(c.reports().1.len(), 12);
+        c.fill_first_row(&["32 mm", "0 mm", " "]);
+        c.start(&mut h.app, None).unwrap();
+        assert!(!c.poll(&mut h.app, &h.ctx));
+        assert!(c.start(&mut h.app, Some(1)).is_err());
+        assert!(c.start(&mut h.app, Some(2)).is_err());
+        c.start(&mut h.app, Some(0)).unwrap();
+        h.app.params.as_mut().unwrap().comparison = Some(c);
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        assert_eq!(escape_state(&h), before);
+        assert!(h.app.params.as_ref().unwrap().comparison.is_none());
+
+        let mut h = variants_dialog(1280, 720);
+        let mut c = h.app.params.as_mut().unwrap().comparison.take().unwrap();
+        c.fill_first_row(&["32 mm"]);
+        c.start(&mut h.app, None).unwrap();
+        assert!(!c.poll(&mut h.app, &h.ctx));
+        c.start(&mut h.app, Some(0)).unwrap();
+        h.app.run("parameters.change", json!({"name":"span","expression":"26 mm"})).unwrap();
+        let changed = escape_state(&h);
+        assert!(!c.poll(&mut h.app, &h.ctx));
+        assert!(c.start(&mut h.app, Some(0)).is_err());
+        assert_eq!(escape_state(&h), changed);
     }
 
     /// #9279: a box driven by `w` and `h`, the Parameters dialog open with live updates off.

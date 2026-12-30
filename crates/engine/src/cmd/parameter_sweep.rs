@@ -225,6 +225,49 @@ fn apply_variant(trial: &mut Session, set: Option<&BTreeMap<String, VariantValue
     Ok(())
 }
 
+fn validate_set(s: &Session, set: &BTreeMap<String, VariantValue>) -> Result<()> {
+    if set.is_empty() || set.len() > MAX_VARIANT_PARAMETERS {
+        return Err(bad(VARIANTS_CMD, format!("`set` must contain 1…{MAX_VARIANT_PARAMETERS} parameters")));
+    }
+    for (name, value) in set {
+        if name != name.trim() || !super::parameters::known(s, name) {
+            return Err(bad(VARIANTS_CMD, format!("no parameter `{name}` (parameters.list)")));
+        }
+        let usable = match value {
+            VariantValue::Number(n) => n.is_finite(),
+            VariantValue::Expression(e) => !e.trim().is_empty() && e.len() <= 1000,
+        };
+        if !usable {
+            return Err(bad(VARIANTS_CMD, "each value must be a finite number or a nonblank expression of at most 1000 bytes"));
+        }
+    }
+    Ok(())
+}
+
+impl Session {
+    /// Prepare a single parameter edit for explicit acceptance by the Parameters window.
+    /// A successful command can still leave a failed feature, so check the actual candidate
+    /// before allowing it into the live model and its undo history.
+    pub fn prepare_parameter_variant(self, changes: &Value) -> Result<crate::ComputedCommands> {
+        let set = serde_json::from_value(changes.clone()).map_err(|e| bad(VARIANTS_CMD, e.to_string()))?;
+        validate_set(&self, &set)?;
+        let base = look(&self);
+        let prepared = self.compute_commands(&[("parameters.change".into(), json!({"changes": set}))], None)?;
+        let candidate = &prepared.computed;
+        let diagnostics = compare(&base, &look(candidate));
+        if let Some(f) = diagnostics.failed.first() {
+            return Err(bad(VARIANTS_CMD, format!("{}: {}", f.name, f.error)));
+        }
+        if has_regressions(&diagnostics) || candidate.model.results.iter().any(|r| !r.skipped && r.stale) {
+            return Err(bad(VARIANTS_CMD, "the variant did not rebuild cleanly"));
+        }
+        if metrics(&mut candidate.scratch())?.unmeasured_bodies != 0 {
+            return Err(bad(VARIANTS_CMD, "the variant contains unmeasured bodies"));
+        }
+        Ok(prepared)
+    }
+}
+
 fn variants(s: &mut Session, p: &Value) -> Result<Value> {
     let input: ParameterVariantsParams = serde_json::from_value(p.clone()).map_err(|e| bad(VARIANTS_CMD, e.to_string()))?;
     if input.variants.is_empty() || input.variants.len() > MAX_VARIANTS {
@@ -240,20 +283,8 @@ fn variants(s: &mut Session, p: &Value) -> Result<Value> {
         if variant.set.is_none() && variant.suppress.is_none() {
             return Err(bad(VARIANTS_CMD, "each variant needs `set` (parameters), `suppress` (features) or both"));
         }
-        if variant.set.as_ref().is_some_and(|set| set.is_empty() || set.len() > MAX_VARIANT_PARAMETERS) {
-            return Err(bad(VARIANTS_CMD, format!("`set` must contain 1…{MAX_VARIANT_PARAMETERS} parameters")));
-        }
-        for (name, value) in variant.set.iter().flatten() {
-            if name != name.trim() || !super::parameters::known(s, name) {
-                return Err(bad(VARIANTS_CMD, format!("no parameter `{name}` (parameters.list)")));
-            }
-            let usable = match value {
-                VariantValue::Number(n) => n.is_finite(),
-                VariantValue::Expression(e) => !e.trim().is_empty() && e.len() <= 1000,
-            };
-            if !usable {
-                return Err(bad(VARIANTS_CMD, "each value must be a finite number or a nonblank expression of at most 1000 bytes"));
-            }
+        if let Some(set) = &variant.set {
+            validate_set(s, set)?;
         }
         switches.push(switched_features(s, variant.suppress.as_ref())?);
     }
