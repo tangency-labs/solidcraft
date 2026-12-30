@@ -1,5 +1,6 @@
 //! Associative pitch circles: a centre line circle through the centres of three or more holes
-//! seen face-on in one view, with a radial centre line through each hole.
+//! seen face-on in one view, with a radial centre line through each hole, across the hole alone or
+//! out from the circle's centre.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -37,6 +38,10 @@ pub struct CentreCircle {
     pub holes: Vec<ModelEdge>,
     /// How far each radial line runs past its hole, in millimetres on paper.
     pub overshoot_mm: f64,
+    /// Each radial line starts at the circle's centre and runs out through its hole. Otherwise it
+    /// crosses its hole alone, as every circle saved without this does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_centre: bool,
 }
 
 impl Record for CentreCircle {

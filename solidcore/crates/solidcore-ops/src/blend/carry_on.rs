@@ -819,8 +819,10 @@ fn opened<O: CarryOnOps>(
 /// gives way.
 /// Where none builds, something else is in the blend's way, a hole or a tall pin for one, and
 /// the face gives way, unless the blend has the same section there (`past_turn`) and is thinner past
-/// the end than a hair, so that the cut leaves no ledge ([`CarriedFace::ledge_at_turn`]). `Ok(None)`
-/// where no face builds and none failed at a later step.
+/// the end than a hair, so that the cut leaves no ledge ([`CarriedFace::ledge_at_turn`]). A contact
+/// past a straight smooth boundary onto a nonplanar face is not carried on as a plane: that would
+/// erase the support change, so that face also gives way to the next. `Ok(None)` where no face builds
+/// and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -869,6 +871,14 @@ pub fn carry_on<O: CarryOnOps>(
         let (sheet, raised) = ops
             .face_sheet(c)
             .map_err(failed("taking the flat face's sheet"))?;
+        // A smooth boundary changes the support the blend must touch. Extending the plane
+        // across it and clipping back builds a different blend (a full-radius toe and a
+        // strip on a low rounded wall), even when the result is a closed solid. Leave that
+        // support in place for the other face's construction, or keep the caller's refusal.
+        // Where that boundary runs along the edge, the blend rolls on past it below.
+        if raised.crosses_smooth_boundary && c.turn.is_none() {
+            return Err(None);
+        }
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
         // line than its own box is across.
         let bounds = ops
@@ -1116,7 +1126,9 @@ pub fn carry_on_loop<O: CarryOnOps>(
 /// surface (cut back to any plane the floor meets past the chain's ends) joined on and the groove
 /// cut again as one column down to the floor, so each wall is one face from the floor up; then
 /// `blend` on that body, and of what it adds, what lies inside the outside surface, joined to
-/// `body`. `Ok(None)` where the blend fails on the body with the walls carried on.
+/// `body`. A hole touching the floor's boundary is closed while the walls are carried on;
+/// its column less `body` is cut away only after joining the fill, with `plan.keeps`
+/// preserving the picked spans. `Ok(None)` where the blend fails on the carried-on body.
 ///
 /// # Errors
 /// The step that failed after the blend built.
@@ -1258,12 +1270,69 @@ pub fn fill_past_rim<O: CarryOnOps>(
         &inside,
         CarryOnBool::Intersect,
     )?;
-    let joined = bool_op(
+    // Clipping only at the pinches preserves a pick of just one side of an edge.
+    let mut limited = None;
+    for limits in &plan.keeps {
+        let mut piece = None;
+        for limit in limits {
+            let bound = solid("building the limit at an unpicked span", limit)?;
+            piece = Some(bool_op(
+                "keeping the fill on the picked side of a touching hole",
+                piece.as_ref().unwrap_or(&kept),
+                &bound,
+                CarryOnBool::Intersect,
+            )?);
+        }
+        if let Some(piece) = piece {
+            limited = Some(match limited {
+                Some(whole) => bool_op(
+                    "joining the picked spans' fill",
+                    &whole,
+                    &piece,
+                    CarryOnBool::Union,
+                )?,
+                None => piece,
+            });
+        }
+    }
+    let mut joined = bool_op(
         "joining what the chamfer adds to the body",
         body,
-        &kept,
+        limited.as_ref().unwrap_or(&kept),
         CarryOnBool::Union,
     )?;
+    // Do not cut these holes from the added material alone: at a tangency that
+    // would make separate lobes touching along a line. The original body supplies
+    // the backing, and subtracting only column \ body preserves all its material,
+    // including the wall above a blind hole.
+    for opening in &plan.openings {
+        let what = "building a touching hole's column";
+        let columns = ops
+            .extrude(
+                &plan.plane,
+                std::slice::from_ref(opening),
+                plan.levels[0],
+                plan.levels[1],
+            )
+            .map_err(failed(what))?;
+        if columns.is_empty() {
+            return Err(nothing(what)());
+        }
+        for column in columns {
+            let what = "taking the original material out of the hole's column";
+            if let Some(tool) = ops
+                .boolean(&column, body, CarryOnBool::Cut)
+                .map_err(failed(what))?
+            {
+                joined = bool_op(
+                    "reopening the hole through the joined fill",
+                    &joined,
+                    &tool,
+                    CarryOnBool::Cut,
+                )?;
+            }
+        }
+    }
     let joined = ops
         .closed(joined)
         .map_err(failed("checking that the result is closed"))?;

@@ -18,7 +18,7 @@ Before the first build call, write a table: what must be true, the command that 
 - `measure {}` per body: bbox, face count, `closed`. `inspect.measure {"within":{...}}` measures only what lies in a box.
 - `body_topology {"body":...,"faces":"cylinders"}`: each round hole or boss with `radius`, `origin` and `axis`. `inspect.holes {"body":...}` lists every hole with `center`, `axis`, `diameter`, `depth`, `through` and its thread.
 - `inspect.check_body {"bodies":[...], "tiny_mm":0.05}`: is the body sound? `verdict` is `sound`, `usable` (notes only) or `errors`; each finding has a `kind` (`invalid`, `crossing`, `open_edge`, `crowded_edge`, `short_edge`), `why` and, where one is known, the `edge` or `face` and a point `at` (`invalid` has none). `complete: false` with `verdict: null` means something was not checked (`not_checked` says what, a mesh body for one): that is no pass.
-- `inspect.parameter_sweep {"parameter":..., "from":..., "to":..., "steps":...}`: rebuilds a copy at each value and answers `ok`, `failed`, `sketches_flipped` and `joints_lost` per value. `inspect.parameter_variants` compares named sets of values.
+- `inspect.parameter_sweep {"parameter":..., "from":..., "to":..., "steps":...}`: rebuilds a copy at each value and answers `ok`, `failed`, `sketches_flipped` and `joints_lost` per value. `inspect.parameter_variants` compares named sets of values, and of features switched on or off (`suppress`).
 
 **Degrees of freedom and motion**
 - `joint.list`: `dof` per occurrence (6 free, 0 fixed), `conflicts` (a loop that cannot close), `floating` (a chain joined to nothing grounded). Each moving part must report the count you wrote down; `conflicts` and `floating` must be empty.
@@ -63,7 +63,8 @@ Before the first build call, write a table: what must be true, the command that 
 - `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet. `complete: false` means some points or bodies were not checked (`incomplete` says which), so `below_min: 0` is no pass: check a piece of the body at a time when the check ran out of work, and give `edge_margin` (such as 0.5 mm) when the points are on sharp edges.
 - `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every shown body; a pick finds only shown bodies.
 - `inspect.overhang.report {"angle":45}` for 3D printing; `body.print_faces` before an STL or 3MF export.
-- `inspect.draft {"pull":[0,0,1],"angle":1}` shades the view only and answers no numbers: use it to look, and check moulded faces' draft from the feature's own angle.
+- `inspect.draft {"pull":[0,0,1],"angle":1}` shades the view only and answers no numbers: use it to look, and read a face's draft with `inspect.value_at`.
+- `inspect.value_at {"body":..., "at":[x,y,z], "values":["draft","curvature"], "pull":[0,0,1]}`: the exact `draft_deg` and `curvature` (`min_radius_mm`) of the face at that point.
 
 Screenshots are for the user to look at. They are not checks: a part can look right and be 0.5 mm off, or collide at one step of 72.
 

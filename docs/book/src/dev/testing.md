@@ -45,8 +45,9 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 `cargo test`, which runs the heavy tests and the doc tests too and takes much longer: install it
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
-CI checks the rest. On the pull request it tests the packages that depend on yours and runs
-web-offline-test; the merge queue (and `main`) adds the wasm build of the application crates,
+CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
+compiles what depends on them and runs web-offline-test; the merge batch adds the tests of what
+depends on them, the wasm build of the application crates,
 the doc tests, the heavy tests and the action matrix sample, so a green pull request run does
 not show that those pass.
 

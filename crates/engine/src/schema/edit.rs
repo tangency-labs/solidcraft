@@ -758,7 +758,7 @@ macro_rules! marker_params {
                 if given("feature") && given("position") {
                     return Err(D::Error::custom(whole("give `feature` or `position`, not both")));
                 }
-                serde_path_to_error::deserialize(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
+                super::path_de::deserialize_value(&value).map($name).map_err(|e| D::Error::custom(located(&e)))
             }
         }
 
@@ -1054,7 +1054,7 @@ impl<'de> Deserialize<'de> for TimelineInspectParams {
                 o.remove("feature");
             }
         }
-        serde_path_to_error::deserialize(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineInspectParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1135,6 +1135,10 @@ pub struct FeatureInfo {
     pub suppressed: bool,
     /// Whether the feature is after the history marker, so it is not built.
     pub rolled_back: bool,
+    /// The units of the design. A length in `definition` or `inputs` that is arithmetic without a unit,
+    /// such as `1/4`, is read in them. `timeline.add` takes it, so the length stays the same in a design
+    /// with other units.
+    pub design_units: String,
     /// The fields `timeline.edit`'s `set` changes, with their values now. A fillet's and a
     /// chamfer's always give `tangent_chain`.
     #[schemars(schema_with = "definition_schema")]
@@ -1230,7 +1234,7 @@ pub struct FeatureInput {
     pub param: Option<String>,
     /// Its expression.
     pub expression: String,
-    /// The unit its number is read in.
+    /// The unit its number is read in. Length arithmetic without a unit is read in `design_units`.
     pub unit: String,
 }
 
@@ -1631,7 +1635,7 @@ impl<'de> Deserialize<'de> for TimelineUngroupParams {
         {
             o.remove("group");
         }
-        serde_path_to_error::deserialize(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(TimelineUngroupParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -2005,7 +2009,8 @@ pub struct TimelineRedefined {
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
     /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
-    /// kept at the radius an older version saved it with, gets the size this version builds.
+    /// kept at the radius an older version saved it with, gets the size this version builds, or
+    /// which bodies an edit that names its bodies leaves the material and colour of behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
