@@ -52,6 +52,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::linked_source::extract(app, component);
             }
         }
+        "ui.extractComponentKeep" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::linked_source::extract_with(app, component, true);
+            }
+        }
         "ui.savePartFile" => {
             if let Some(component) = id_of(p, "component") {
                 crate::linked_source::save_part(app, component);
@@ -131,6 +136,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.tree.picked_components.clear();
             }
             app.start("solid.move");
+            crate::dialogs_move::start_at_menu_point(app);
         }
         "ui.rename" => {
             let several: Option<Vec<String>> =
@@ -148,6 +154,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                     return true;
                 }
                 RenameWhat::Feature(f)
+            } else if let Some(o) = id_of(p, "occurrence") {
+                RenameWhat::Occurrence(o)
             } else if let Some(c) = id_of(p, "component") {
                 RenameWhat::Component(c)
             } else if let Some(g) = p.get("group").and_then(ObjectId::from_json) {
@@ -183,6 +191,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let fallback = if bodies.len() == 1 { bodies.join("") } else { format!("{} bodies", bodies.len()) };
             crate::design_properties::open_object(app, command, &params, fallback);
         }
+        "ui.partProperties" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::design_properties::open_component(app, component);
+            }
+        }
         "ui.designProperties" => app.start("document.metadata"),
         "ui.export" => {
             let body = bodies.first().map(String::as_str);
@@ -208,9 +221,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             });
         }
         "ui.groupFeatures" => {
-            let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            if !ids.is_empty() {
-                crate::timeline_folders::group(app, &ids, p.get("parent").and_then(ObjectId::from_json), at);
+            let list = |key: &str| p.get(key).and_then(Value::as_array).into_iter().flatten();
+            let ids: Vec<u64> = list("features").filter_map(Value::as_u64).collect();
+            let groups: Vec<ObjectId> = list("groups").filter_map(ObjectId::from_json).collect();
+            if !ids.is_empty() || !groups.is_empty() {
+                crate::timeline_folders::group(app, &ids, &groups, p.get("parent").and_then(ObjectId::from_json), at);
             }
         }
         "ui.repairLink" => {
@@ -274,11 +289,22 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
             };
             let Some(link) = links["links"].as_array().and_then(|links| links.iter().find(|link| link["component"] == component)) else {
-                app.set_status("This component is no longer linked to a design", true);
+                app.set_status(tr!(app, "link.gone"), true);
                 return true;
             };
             // A link on a network server not allowed yet asks first.
             crate::network_prompt::open_linked(app, link);
+        }
+        // The file a component inside a linked design is made in, found through that design.
+        "ui.openComponentDesign" => {
+            let Some(component) = id_of(p, "component") else { return true };
+            match app.session.execute("component.links", &json!({ "component": component })) {
+                Ok(found) => match found["links"].get(0) {
+                    Some(link) => crate::network_prompt::open_linked(app, link),
+                    None => app.set_status("This component is no longer linked to a design", true),
+                },
+                Err(e) => app.set_status(e.to_string(), true),
+            }
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
@@ -304,6 +330,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 let _ = app.run("canvas.edit", params);
             }
             crate::undo_merge::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
+        }
+        key if key.starts_with("ui.editJointLimits:") => {
+            if let Some(id) = key.strip_prefix("ui.editJointLimits:").and_then(|id| id.parse().ok())
+                && let Some(dialog) = crate::dialogs_assembly::edit_joint_limits(app, id)
+            {
+                app.view_windows.start_tool_panel(app.docs.current_tab());
+                app.tool = None;
+                app.dialog = Some(dialog);
+            }
         }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
@@ -351,6 +386,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                     k.color = look.color;
                     k.opacity = look.opacity;
                     k.pbr = look.pbr;
+                    k.emissive = look.emissive;
                     k.look = Some(look.name.clone());
                 }
                 k.component = Some(name);
@@ -380,6 +416,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             if let Some(id) = id_of(p, "sketch") {
                 let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
                 app.pick_save_command(&format!("{name}.svg"), &["svg"], "sketch.export_svg", json!({"sketch": id}));
+            }
+        }
+        "ui.exportSketchCurves" => {
+            if let Some(id) = id_of(p, "sketch") {
+                crate::toolbar::export_sketch(app, id);
             }
         }
         "ui.extrudeSketch" | "ui.revolveSketch" => {
@@ -424,10 +465,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.newGroup" | "ui.ungroup" | "ui.groupSelected" => crate::browser::group_action(app, &item.id, p),
         "mesh.convert" | "mesh.reduce" if item.params.is_some() => {
-            if let Some(body) = p.get("body").and_then(Value::as_str)
-                && app.run("select.set", json!({ "items": [{"type": "body", "name": body}] })).is_ok()
-            {
-                app.start(&item.id);
+            if let Some(body) = p.get("body").and_then(Value::as_str) {
+                crate::mesh_refusal::open_on(app, &item.id, body);
             }
         }
         // A plane's Create Sketch is the toolbar's with that plane picked first: it replaces a

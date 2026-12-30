@@ -33,6 +33,10 @@ const TAN_30: f64 = 0.577_350_269_189_625_8;
 const TAN_2: f64 = 0.034_920_769_491_747_73;
 const COS_20: f64 = 0.939_692_620_785_908_4;
 const SIN_20: f64 = 0.342_020_143_325_668_7;
+/// asin 3.1/13.7, asin 3.1/8.9 and asin 1.4/3.3, half the angles a strip cuts from circles.
+const ASIN_31_137: f64 = 0.228_254_222_661_160_7;
+const ASIN_31_89: f64 = 0.355_772_514_272_340_6;
+const ASIN_14_33: f64 = 0.438_125_128_400_020_16;
 
 fn degrees(d: f64) -> f64 {
     d * PI / 180.0
@@ -2346,6 +2350,48 @@ fn a_box_with_walls_missing_is_not_swept_as_a_solid() {
     }
 }
 
+/// Moves that are one slide, turn or screw refuse a body that is not one closed solid as other
+/// moves do, though each is swept as that motion where the body is one: a box with walls missing,
+/// and two boxes apart in one body.
+#[test]
+fn one_motion_under_moves_refuses_what_is_not_one_solid() {
+    let near = make_box([4.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+    let far = make_box([4.0, 0.0, 5.0], [1.0, 1.0, 1.0]).unwrap();
+    let two = boolean(near, far, BooleanOp::Union).unwrap().unwrap();
+    let (point, axis) = ([-3.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let motions = [
+        Motion::Slide {
+            by: [3.0, 1.0, 0.5],
+        },
+        Motion::Turn {
+            point,
+            axis,
+            angle: 0.5,
+        },
+        Motion::Screw {
+            point,
+            axis,
+            angle: 0.5,
+            rise: 0.25,
+        },
+    ];
+    for motion in motions {
+        let moves = Moves {
+            steps: vec![motion],
+        };
+        let whole = swept_volume_moved(&box_without_walls(0), &moves);
+        assert!(whole.is_ok(), "{moves:?}: {whole:?}");
+        for tool in [&box_without_walls(1), &box_without_walls(4), &two] {
+            match swept_volume_moved(tool, &moves) {
+                Err(Error::Unsupported(why)) => {
+                    assert!(why.contains("not one closed solid"), "{moves:?}: {why}");
+                }
+                other => panic!("{moves:?}: {other:?}"),
+            }
+        }
+    }
+}
+
 /// The same bar 0.002 and 0.01 from the axis: the hole the turn leaves is far smaller than the
 /// bar, its boundary cut into pieces shorter than the gap a join may have, and is kept. With
 /// `d` its radius, volume `2π (4d + 5)` and area that plus `4π (√((d + 2)² + 1) + d)`: filled
@@ -2848,6 +2894,161 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
             "slid {by:?}"
         );
     }
+}
+
+/// A box slid aslant under moves sweeps the hull of its two places: its volume `abc + |dx| bc +
+/// |dy| ac + |dz| ab`, its area the box's and the six silhouette edges' parallelograms.
+#[test]
+fn a_box_slid_aslant_under_moves_is_the_hull_of_its_ends() {
+    let (a, b, c) = (1.0, 2.0, 3.0);
+    let d = [0.7, 0.4, 0.25];
+    let bx = make_box([0.0; 3], [a, b, c]).unwrap();
+    let moves = Moves {
+        steps: vec![Motion::Slide { by: d }],
+    };
+    let swept = swept_volume_moved(&bx, &moves).unwrap().body;
+    let volume = a * b * c + d[0] * b * c + d[1] * a * c + d[2] * a * b;
+    let area = 2.0 * (a * b + b * c + c * a)
+        + 2.0
+            * (a * det::sqrt(d[1] * d[1] + d[2] * d[2])
+                + b * det::sqrt(d[0] * d[0] + d[2] * d[2])
+                + c * det::sqrt(d[0] * d[0] + d[1] * d[1]));
+    matches("box slid aslant under moves", &swept, volume, area);
+}
+
+/// A box turned about a skew axis by one turn under moves: the general sweep against the
+/// exact envelope of [`swept_volume`] for that turn.
+#[test]
+fn a_box_turned_about_a_skew_axis_under_moves_matches_the_turn() {
+    let bx = make_box([1.0, -0.5, 0.2], [1.8, 0.7, 1.1]).unwrap();
+    let turn = Motion::Turn {
+        point: [0.0, 0.3, -0.4],
+        axis: [0.3, -0.2, 1.0],
+        angle: degrees(40.0),
+    };
+    let exact = swept_volume(&bx, &turn).unwrap();
+    let (v, a) = (exact.volume(1e-10).unwrap(), exact.area(1e-10).unwrap());
+    let moves = Moves { steps: vec![turn] };
+    let swept = swept_volume_moved(&bx, &moves).unwrap().body;
+    matches("box turned about a skew axis under moves", &swept, v, a);
+}
+
+/// A box screwed about an axis along its sides, alone under moves: its
+/// characteristics end at its corners, which the general envelope does not take, so it is swept
+/// as that screw.
+#[test]
+fn a_box_screwed_alone_under_moves_is_swept_as_the_screw() {
+    let bx = make_box([1.0, -0.5, 0.2], [1.8, 0.7, 1.1]).unwrap();
+    let screw = Motion::Screw {
+        point: [0.0, 0.3, -0.4],
+        axis: [0.0, 0.0, 1.0],
+        angle: degrees(60.0),
+        rise: 0.8,
+    };
+    let exact = swept_volume(&bx, &screw).unwrap();
+    let (v, a) = (exact.volume(1e-10).unwrap(), exact.area(1e-10).unwrap());
+    let moves = Moves { steps: vec![screw] };
+    let swept = swept_volume_moved(&bx, &moves).unwrap().body;
+    matches("box screwed under moves", &swept, v, a);
+}
+
+/// brep-bench swept/tumbling-cube: a cube turned by t/4 about the vertical line through
+/// (2, 0, 0) and seen from a frame turned by t about the line through (0, 0.5, 0.5) along x,
+/// t from −75° to 75°. No closed form; next.BREP and cadrs agree on it to 1.4e-9.
+#[test]
+fn a_tumbling_cube_matches_the_bench() {
+    let cube = make_box([2.4, -0.6, 1.4], [1.2, 1.2, 1.2]).unwrap();
+    let b_point = [0.0, 0.5, 0.5];
+    let x = [1.0, 0.0, 0.0];
+    let z = [0.0, 0.0, 1.0];
+    // its place at s in [0, 1] (t = −75° + 150° s) is R_B(75° − 150° s) R_A(−18.75° + 37.5° s):
+    // that is R_B(−150° s) R_A'(37.5° s) after R_B(75°) R_A(−18.75°), A' the line A turned by
+    // 75° about B
+    cube.transform(&affine::rotation([2.0, 0.0, 0.0], z, degrees(-18.75)).unwrap())
+        .unwrap();
+    cube.transform(&affine::rotation(b_point, x, degrees(75.0)).unwrap())
+        .unwrap();
+    // cos 75° and sin 75°
+    let (r6, r2) = (det::sqrt(6.0), det::sqrt(2.0));
+    let (c, s) = ((r6 - r2) / 4.0, (r6 + r2) / 4.0);
+    let (y0, z0) = (0.0 - b_point[1], 0.0 - b_point[2]);
+    let a_point = [
+        2.0,
+        b_point[1] + y0 * c - z0 * s,
+        b_point[2] + y0 * s + z0 * c,
+    ];
+    let a_axis = [0.0, -s, c];
+    let moves = Moves {
+        steps: vec![
+            Motion::Turn {
+                point: a_point,
+                axis: a_axis,
+                angle: degrees(37.5),
+            },
+            Motion::Turn {
+                point: b_point,
+                axis: x,
+                angle: degrees(-150.0),
+            },
+        ],
+    };
+    let swept = swept_volume_moved(&cube, &moves).unwrap().body;
+    matches(
+        "tumbling cube",
+        &swept,
+        11.099_319_388_249_999,
+        35.165_280_050_899_995,
+    );
+}
+
+/// A slid box comes back with its twelve planes however the slide is given: as a slide, as one
+/// step of [`Moves`], or as two slides done together ([`a_box_slid_aslant`]'s volume and area).
+/// A drum turned as one step keeps its cylinders and tori.
+#[test]
+fn moves_that_are_one_motion_keep_its_exact_surfaces() {
+    let slide = |by: [f64; 3]| Motion::Slide { by };
+    let b = make_box([0.0; 3], [10.0, 6.0, 4.0]).unwrap();
+    for steps in [
+        vec![slide([8.0, 5.0, 3.0])],
+        vec![slide([8.0, 0.0, 1.0]), slide([0.0, 5.0, 2.0])],
+    ] {
+        let swept = swept_volume_moved(&b, &Moves { steps }).unwrap().body;
+        matches("box moved aslant", &swept, 812.0, 542.618_931_897_169_2);
+        let (record, _) = swept.to_record().unwrap();
+        assert_eq!(record.faces.len(), 12);
+        for face in &record.faces {
+            assert!(
+                matches!(
+                    face.surface,
+                    solidcore_record::brep::Surface::Plane { .. }
+                        | solidcore_record::brep::Surface::PlaneThrough { .. }
+                ),
+                "{:?}",
+                face.surface
+            );
+        }
+    }
+    let turn = Motion::Turn {
+        point: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: 1.0,
+    };
+    let drum = make_cylinder([10.0, 0.0, 0.0], 1.0, 2.0).unwrap();
+    let kinds = |body: &Body| -> Vec<_> {
+        let (record, _) = body.to_record().unwrap();
+        let mut kinds: Vec<String> = record
+            .faces
+            .iter()
+            .map(|f| format!("{:?}", f.surface).chars().take(5).collect())
+            .collect();
+        kinds.sort();
+        kinds
+    };
+    let exact = swept_volume(&drum, &turn).unwrap();
+    let moved = swept_volume_moved(&drum, &Moves { steps: vec![turn] })
+        .unwrap()
+        .body;
+    assert_eq!(kinds(&moved), kinds(&exact));
 }
 
 /// A box holding a screw's axis off its centre, screwed about it. Where a face of the box stands
@@ -3664,6 +3865,218 @@ fn a_box_with_an_edge_on_the_axis_is_turned() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// What a box from `corner` of `size` passes through as it turns by `angle` about `axis`
+/// through the origin. A ring about the axis lies in the box over a few arcs, each found from the
+/// planes of the box's six faces, and the turn carries each arc on by `angle` or up to the next.
+/// Counted at the middles of 500 by 500 rings.
+#[allow(clippy::disallowed_methods)] // the volume to compare with, not ops computing it
+fn box_turned(corner: [f64; 3], size: [f64; 3], axis: [f64; 3], angle: f64) -> f64 {
+    const RINGS: usize = 500;
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |a: [f64; 3]| a.map(|x| x / dot(a, a).sqrt());
+    let axis = unit(axis);
+    let aside = if axis[0].abs() < 0.8 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = unit(cross(axis, aside));
+    let w = cross(axis, u);
+    let corners = (0..8_usize)
+        .map(|i| std::array::from_fn(|k| corner[k] + if i >> k & 1 == 1 { size[k] } else { 0.0 }));
+    let (mut low, mut high, mut far) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+    for p in corners {
+        let z = dot(p, axis);
+        (low, high) = (low.min(z), high.max(z));
+        far = far.max((dot(p, p) - z * z).max(0.0).sqrt());
+    }
+    let (dz, dr) = ((high - low) / RINGS as f64, far / RINGS as f64);
+    let mut volume = 0.0;
+    for i in 0..RINGS {
+        let z = low + (i as f64 + 0.5) * dz;
+        for j in 0..RINGS {
+            let r = (j as f64 + 0.5) * dr;
+            // each face's plane keeps the part of the ring with cos(f - at) <= most
+            let mut planes = Vec::with_capacity(6);
+            for k in 0..3 {
+                let (reach, at) = (r * (u[k] * u[k] + w[k] * w[k]).sqrt(), w[k].atan2(u[k]));
+                planes.push((at, (corner[k] + size[k] - axis[k] * z) / reach));
+                planes.push((at + PI, (axis[k] * z - corner[k]) / reach));
+            }
+            let inside = |f: f64| planes.iter().all(|&(at, most)| (f - at).cos() <= most);
+            let mut ends: Vec<f64> = planes
+                .iter()
+                .filter(|(_, most)| most.abs() < 1.0)
+                .flat_map(|&(at, most)| [at + most.acos(), at - most.acos()])
+                .map(|f| f.rem_euclid(TAU))
+                .collect();
+            ends.sort_by(f64::total_cmp);
+            let Some(&first) = ends.first() else {
+                volume += if inside(0.0) { TAU * r } else { 0.0 };
+                continue;
+            };
+            ends.push(first + TAU);
+            // the arcs between the ends, in the box or out of it, begun with one that is in it
+            let mut arcs: Vec<(f64, bool)> = ends
+                .windows(2)
+                .map(|e| (e[1] - e[0], inside(0.5 * (e[0] + e[1]))))
+                .collect();
+            let Some(start) = arcs.iter().position(|a| a.1) else {
+                continue;
+            };
+            arcs.rotate_left(start);
+            let (mut covered, mut gap) = (0.0, 0.0);
+            for (length, within) in arcs {
+                if within {
+                    covered += length + angle.min(gap);
+                    gap = 0.0;
+                } else {
+                    gap += length;
+                }
+            }
+            volume += (covered + angle.min(gap)) * r;
+        }
+    }
+    volume * dz * dr
+}
+
+/// Six boxes turned about a line through the origin (solidcraft#38867, the issue's own first).
+/// A wall leaves the box or another wall there at so small an angle that the union of what the
+/// faces sweep keeps a dent up to some thousandths of a millimetre deep, or fails: such a solid is
+/// refused ([`a_torus_carried_along_a_line_leaves_no_bore_uncut`]'s lost half with it), and the
+/// turn is taken back from its end, or in two halves, which joins other walls.
+#[test]
+fn boxes_turned_about_a_slanting_line_are_whole() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    // the rings against a closed form first
+    let edge_on = box_turned([0.0; 3], [10.0, 6.0, 4.0], [0.0, 0.0, 1.0], FRAC_PI_2);
+    let closed = 4.0 * (60.0 + 0.5 * FRAC_PI_2 * 136.0);
+    assert!(
+        (edge_on - closed).abs() < 1e-3 * closed,
+        "{edge_on} {closed}"
+    );
+    for (corner, size, axis, turned) in [
+        (
+            [
+                -12.764_540_758_587_18,
+                -11.028_756_065_649_869,
+                -1.442_886_110_716_813_2,
+            ],
+            [
+                7.300_114_043_269_092,
+                4.230_659_524_801_819,
+                1.405_093_933_876_318_4,
+            ],
+            [
+                -0.131_421_414_443_095_3,
+                0.818_853_050_112_957_8,
+                -0.021_558_355_305_555_97,
+            ],
+            90.0,
+        ),
+        (
+            [
+                -9.334_472_253_434_594,
+                6.895_196_447_815_625,
+                6.384_203_531_973_789,
+            ],
+            [
+                3.851_427_276_897_622_3,
+                2.005_724_537_134_195_6,
+                6.166_088_097_616_097,
+            ],
+            [0.046_915_957_401_878_35, -0.050_331_023_026_461_8, 1.0],
+            179.96,
+        ),
+        (
+            [
+                -14.093_994_760_898_847,
+                -2.554_046_654_206_832_3,
+                -0.297_155_969_600_302_3,
+            ],
+            [
+                5.679_648_143_243_167,
+                5.277_531_832_554_253,
+                5.433_827_122_421_618,
+            ],
+            [
+                -0.127_947_969_366_022_82,
+                0.486_940_362_478_139_2,
+                0.134_700_313_888_184_6,
+            ],
+            60.0,
+        ),
+        (
+            [
+                -9.211_189_676_014_296,
+                6.971_410_633_083_444,
+                3.978_032_201_959_589_3,
+            ],
+            [
+                5.031_856_633_820_712,
+                4.244_883_402_332_253,
+                3.426_126_201_916_686,
+            ],
+            [1.0, 0.011_515_687_318_258_961, 0.011_163_889_705_517_738],
+            90.0,
+        ),
+        (
+            [
+                -0.096_192_490_743_801_43,
+                -12.612_125_447_736_803,
+                0.299_340_199_170_780_25,
+            ],
+            [
+                6.233_331_554_822_596,
+                3.868_787_701_324_823,
+                1.016_143_209_881_897_2,
+            ],
+            [0.067_731_285_961_286_73, -1.0, 0.019_141_121_528_576_832],
+            150.0,
+        ),
+        (
+            [
+                9.747_713_257_299_264,
+                9.934_676_886_866_374,
+                -13.103_333_447_185_017,
+            ],
+            [
+                5.943_610_035_152_534,
+                7.193_481_896_348_399,
+                7.999_377_846_468_095,
+            ],
+            [
+                -0.993_027_530_701_971_1,
+                0.460_704_474_278_549_3,
+                -0.357_779_681_461_376_5,
+            ],
+            60.0,
+        ),
+    ] {
+        let expected = box_turned(corner, size, axis, degrees(turned));
+        let motion = Motion::Turn {
+            point: [0.0; 3],
+            axis,
+            angle: degrees(turned),
+        };
+        let made = swept_volume(&make_box(corner, size).unwrap(), &motion)
+            .map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+        println!("{corner:?}: {made:?}, expected {expected}");
+        if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-3 * expected) {
+            wrong.push((corner, made, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Two four-sided prisms with a side a hair off the axis, and off it by more than the tolerance:
 /// that side sweeps a wall of its own, and is not taken for one on the axis.
 ///
@@ -3713,6 +4126,43 @@ fn a_prism_a_hair_off_the_axis_is_turned() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A six-sided prism turned by 30 degrees about an axis that leans 1.5 degrees from its sides
+/// (solidcraft issue 40583). The walls its faces sweep lie along the prism's own, and some of their
+/// edges run beside another within 5.2e-6 for all their length: those are not split where they end
+/// (tangency-labs/solidcraft#40935), which left strips that no union joined.
+///
+/// The volume is summed ring by ring about the axis: at each radius and height, the arcs inside
+/// the prism's half spaces, each 30 degrees longer and joined where they meet. That sum, over 6000
+/// radii by 1500 heights, is within 2e-6 of the volumes here.
+#[test]
+fn a_prism_turned_about_a_leaning_axis_joins_walls_that_run_together() {
+    all_fixes();
+    let section = [
+        [20.1937, 3.3859, 0.0],
+        [18.1937, 6.850_001_615, 0.0],
+        [14.1937, 6.850_001_615, 0.0],
+        [12.1937, 3.3859, 0.0],
+        [14.1937, -0.078_201_615, 0.0],
+        [18.1937, -0.078_201_615, 0.0],
+    ];
+    let mut wrong = Vec::new();
+    for (height, expected) in [(6.0, 660.131), (7.0, 770.215), (9.3, 1023.82)] {
+        let up = [0.0, 0.0, 1.0];
+        let sides = polygon(&section);
+        let tool = extrude(&sides, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+        let motion = Motion::Turn {
+            point: [0.0; 3],
+            axis: [-0.025_891_317_378_547_867, 0.0, 0.999_664_763_650_496_6],
+            angle: degrees(30.0),
+        };
+        let made = swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+        if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 5e-3) {
+            wrong.push(format!("{height}: {made:?}, expected {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The parts of the same cylinder's turn, apart ([`swept_parts`]): each a solid no larger than the
@@ -4662,4 +5112,266 @@ fn a_drawn_rounded_box_turned() {
             );
         }
     }
+}
+
+/// #38274: a box turned by half a turn about an axis a few degrees off its edges. The last piece
+/// the sweep joins is a sliver of 0.35 mm3, and the curve of one of its faces with a face of the
+/// other pieces is 2e-5 to 6e-5 long: it cuts off a corner of the sliver, beside an edge the
+/// pieces share. A vertex at its end cut a triangle of that size off the sliver, and the union
+/// was refused. The volumes agree to 0.02 % with a count over cylinder coordinates round the
+/// axis, where each circle's part inside the box is lengthened by half a turn.
+#[test]
+fn a_box_turned_by_half_a_turn_joins_the_sliver_whose_corner_lies_in_a_face_plane() {
+    let boxes = [
+        (
+            [7.9772860078488605, -10.692781160759148, -11.79055427376358],
+            [4.319364670429072, 5.9396698143448114, 2.91911034448251],
+            [0.1296495497927248, -1.3142785, -0.1125132436832234],
+            1352.741721,
+            [16, 34, 20],
+        ),
+        (
+            [7.976998839767618, -10.693085717548145, -11.789626696707124],
+            [4.319429198145056, 5.939907917042596, 2.920025219408128],
+            [0.12962458370053803, -1.3142785, -0.11251069568569388],
+            1352.905192,
+            [16, 34, 20],
+        ),
+        (
+            [7.975587103827454, -10.693642988592703, -11.789266770698626],
+            [4.31982522155376, 5.939895385493677, 2.9209446775934116],
+            [0.12956391604575518, -1.3142785, -0.11261672026357747],
+            1352.970582,
+            [16, 34, 20],
+        ),
+        (
+            [7.975697471671475, -10.693551962000196, -11.789139593933967],
+            [4.319355052435791, 5.940500253941841, 2.920326339403811],
+            [0.12952675957394985, -1.3142785, -0.11260088609658184],
+            1352.916453,
+            [16, 35, 21],
+        ),
+    ];
+    for ([x, y, z], [a, b, c], axis, volume, counts) in boxes {
+        let tool = extrude(
+            &polygon(&[[x, y, z], [x + a, y, z], [x + a, y + b, z], [x, y + b, z]]),
+            [0.0, 0.0, 1.0],
+            c,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let turn = Motion::Turn {
+            point: [0.0; 3],
+            axis,
+            angle: PI,
+        };
+        let swept = swept_volume(&tool, &turn).unwrap();
+        let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "box at {x}: {}", report.text);
+        assert_eq!(swept.solid_count().unwrap(), 1);
+        assert_eq!(swept.counts().unwrap(), counts, "box at {x}");
+        let v = swept.volume(1e-10).unwrap();
+        assert!((v - volume).abs() < 1e-4, "box at {x}: {v}, not {volume}");
+    }
+}
+
+/// #38274: boxes turned about an axis a few degrees off their edges, where the length of a face
+/// pair's curve beside a corner says the wrong thing about its end. The first two build only where
+/// the end of a curve of 2e-5 to 3e-5 is a crossing with its own vertex, the last two only where
+/// that of a curve of 1.2e-4 to 1.4e-4 is none, so the sweep reads such ends the other way after
+/// the union is refused. The volumes agree to 0.02 % with the count described at
+/// [`a_box_turned_by_half_a_turn_joins_the_sliver_whose_corner_lies_in_a_face_plane`].
+#[test]
+fn a_turned_box_whose_union_is_refused_reads_the_ends_beside_corners_the_other_way() {
+    let boxes = [
+        (
+            [3.311838297253132, -12.35530302741806, 6.8733658566908495],
+            [1.8161898063310031, 7.424160759307721, 5.6060842638053145],
+            [
+                0.8310119474513105,
+                -0.07130677097539367,
+                0.07827697532496292,
+            ],
+            PI / 2.0,
+            406.502561,
+            17,
+        ),
+        (
+            [-5.496745236984811, -9.59693906766131, 12.716587837179045],
+            [6.635758345352271, 4.492916592825564, 7.293387989624941],
+            [
+                -0.12920811308421987,
+                -0.13668792375959976,
+                0.7479364531123172,
+            ],
+            PI,
+            924.548381,
+            22,
+        ),
+        (
+            [11.664340337315874, 11.932426227345584, -7.440989470651144],
+            [4.733535798879665, 6.190561846352033, 3.378933142785738],
+            [0.17517823413940392, 0.1767205261156573, -1.4538757486036458],
+            PI * 179.999 / 180.0,
+            1703.615427,
+            16,
+        ),
+        (
+            [6.822861206550179, -13.115879228362664, -11.068684368407315],
+            [2.0295223846810027, 5.345374876942807, 7.909144073538013],
+            [-1.3559626949119337, 0.11080026825290878, 0.0692453058583205],
+            PI,
+            772.339862,
+            17,
+        ),
+    ];
+    for ([x, y, z], [a, b, c], axis, angle, volume, faces) in boxes {
+        let tool = extrude(
+            &polygon(&[[x, y, z], [x + a, y, z], [x + a, y + b, z], [x, y + b, z]]),
+            [0.0, 0.0, 1.0],
+            c,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let turn = Motion::Turn {
+            point: [0.0; 3],
+            axis,
+            angle,
+        };
+        let swept = swept_volume(&tool, &turn).unwrap_or_else(|e| panic!("box at {x}: {e:?}"));
+        let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "box at {x}: {}", report.text);
+        assert_eq!(swept.solid_count().unwrap(), 1);
+        let v = swept.volume(1e-10).unwrap();
+        assert!((v - volume).abs() < 1e-3, "box at {x}: {v}, not {volume}");
+        assert_eq!(swept.counts().unwrap()[0], faces, "box at {x}");
+    }
+}
+
+/// Every face of `body` that is no plane is a cylinder in the record, and there is one.
+fn only_cylinders(name: &str, body: &Body) {
+    use solidcore_record::brep::Surface;
+    let (record, _) = body.to_record().unwrap();
+    let curved: Vec<&Surface> = record
+        .faces
+        .iter()
+        .map(|f| &f.surface)
+        .filter(|s| !matches!(s, Surface::Plane { .. }))
+        .collect();
+    assert!(
+        !curved.is_empty() && curved.iter().all(|s| matches!(s, Surface::Cylinder { .. })),
+        "{name}: {curved:?}"
+    );
+}
+
+fn meet(a: Body, b: Body) -> Body {
+    boolean(a, b, BooleanOp::Intersect).unwrap().unwrap()
+}
+
+/// `body`'s volume against a closed form, to 1e-9 of it.
+fn holds(name: &str, body: &Body, volume: f64) {
+    let v = body.volume(1e-11).unwrap();
+    assert!(
+        (v - volume).abs() <= 1e-9 * volume,
+        "{name}: volume {v} (closed form {volume})"
+    );
+}
+
+/// A strip cut across a stepped round post and pushed up: the arcs of its rims, each part of a
+/// circle and square to the push, sweep cylinders, and what they sweep can be pushed on.
+#[test]
+fn arcs_cut_from_a_circle_sweep_cylinders_that_sweep_again() {
+    let (big, low, small, high, half) = (13.7, 4.3, 8.9, 5.1, 3.1);
+    let post = boolean(
+        make_cylinder([0.0; 3], big, low).unwrap(),
+        make_cylinder([0.0; 3], small, low + high).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let strip = make_box([-half, 0.0, -1.3], [2.0 * half, 17.9, 13.1]).unwrap();
+    let start = meet(post, strip);
+    // the strip's part of a disc of radius r: the integral of sqrt(r^2 - x^2) over |x| <= half
+    let part = |r: f64, asin: f64| half * det::sqrt(r * r - half * half) + r * r * asin;
+    let (wide, narrow) = (part(big, ASIN_31_137), part(small, ASIN_31_89));
+    let volume = wide * low + narrow * high;
+    holds("start", &start, volume);
+    let (first, again) = (27.4, 11.3);
+    let swept = slid(&start, [0.0, 0.0, first]);
+    holds("swept", &swept, volume + wide * first);
+    only_cylinders("swept", &swept);
+    let twice = slid(&swept, [0.0, 0.0, again]);
+    holds("twice", &twice, volume + wide * (first + again));
+    only_cylinders("twice", &twice);
+    // what the push added, pushed on
+    let added = slid(&cut(swept, start), [0.0, 0.0, again]);
+    holds("added", &added, wide * (first + again));
+    only_cylinders("added", &added);
+}
+
+/// A square bar of a block with a drilled blind hole in it, pushed aslant along itself across the
+/// hole, the block's part of it taken away again and the rest pushed on: the hole's rim and its
+/// bottom's sweep walls that are no cylinders, but whose lines run along the push.
+///
+/// Each line along the push that leaves the block through the hole's wall is refilled from
+/// there to the bar's end, so the end adds the bar's section times both pushes, and the wall the
+/// integral over it of the distance to the end's plane.
+#[test]
+fn walls_swept_aslant_from_a_drilled_hole_sweep_again() {
+    let (r, top, bottom, tip, half) = (3.3, 7.9, 2.6, 0.7, 1.4);
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let hole = upright_revolution(
+        0.0,
+        &[[0.0, tip], [r, bottom], [r, top + 1.7], [0.0, top + 1.7]],
+    );
+    let block = make_box([-11.3, -4.7, -5.9], [24.1, 9.7, top + 5.9]).unwrap();
+    // the push (-0.6, 0, -0.8), and (0.8, 0, -0.6) across it
+    let along = |s: f64| [-0.6 * s, 0.0, -0.8 * s];
+    let (near, far, back, end) = (-3.4, 2.2, -14.9, 2.7);
+    let at = |across: f64, s: f64| [0.8 * across - 0.6 * s, -half, -0.6 * across - 0.8 * s];
+    let corners = [at(near, back), at(near, end), at(far, end), at(far, back)];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| line(corners[i], corners[(i + 1) % 4]))
+        .collect();
+    let bar = extrude(
+        &sides,
+        [0.0, 1.0, 0.0],
+        2.0 * half,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let start = meet(cut(block, hole), bar);
+    let (first, again) = (12.3, 14.9);
+    let swept = slid(&start, along(first));
+    let all = swept.volume(1e-11).unwrap();
+    let section = (far - near) * 2.0 * half;
+    let pushed_on = slid(&swept, along(again));
+    holds("pushed on", &pushed_on, all + section * again);
+    let added = slid(&cut(swept, start), along(again));
+    // over the wall's y in [-half, half] and z in [bottom, top], x = sqrt(r^2 - y^2):
+    // 0.6 (end + 0.6 x + 0.8 z)
+    let high = top - bottom;
+    let root = half * det::sqrt(r * r - half * half) + r * r * ASIN_14_33;
+    let refilled =
+        0.6 * (2.0 * half * (end * high + 0.4 * (top * top - bottom * bottom)) + 0.6 * high * root);
+    holds("added", &added, section * (first + again) + refilled);
+}
+
+/// A round slab pushed aslant, and what it sweeps pushed on the same way: a convex solid adds its
+/// shadow along the push, here the slab's end and its silhouette, each time.
+#[test]
+fn a_slab_pushed_aslant_is_pushed_on() {
+    let (r, h, by) = (7.31, 4.93, [1.97, 0.0, 6.83]);
+    let slab = PI * r * r * h;
+    let step = PI * r * r * by[2] + 2.0 * r * h * by[0];
+    let once = slid(&make_cylinder([0.0; 3], r, h).unwrap(), by);
+    holds("once", &once, slab + step);
+    let twice = slid(&once, by);
+    holds("twice", &twice, slab + 2.0 * step);
 }

@@ -1,0 +1,1 @@
+blend: a round at a boss's foot beside a slot in a taller block rests on the slot's edge instead of overhanging the slot (#44060)

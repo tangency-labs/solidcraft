@@ -3999,11 +3999,14 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         let eye = camera.eye();
         let highlight_key = crate::viewport::highlight_key(app);
         if highlight_key != app.viewport.hl_key {
-            let overlay = crate::viewport::build_highlight(app);
+            let follows_view = app.viewport.highlight_follows_view();
+            let overlay = crate::viewport::rebuild_highlight(app);
             if let Ok(mut slot) = app.viewport.hl_slot.lock() {
                 *slot = Some(overlay);
             }
-            app.viewport.hl_key = highlight_key;
+            // The key hashes the view only while the highlight follows it (`rebuild_highlight`).
+            let same = follows_view == app.viewport.highlight_follows_view();
+            app.viewport.hl_key = if same { highlight_key } else { crate::viewport::highlight_key(app) };
         }
         // Live plugin screens show in the Render preview as in the 3D view.
         let screens = crate::plugin_screens::gpu_images(app);
@@ -4056,7 +4059,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             motions: Default::default(),
             ground: None,
         };
-        match (feedback, app.viewport.scene_slot()) {
+        match (feedback, crate::view_tiles::paint_slot(app)) {
             (true, tile) => {
                 ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::ProductHighlightCallback(frame, tile)));
             }
