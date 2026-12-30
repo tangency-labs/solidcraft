@@ -3944,11 +3944,11 @@ fn lost_slot(sk: &SurfaceSheet, dev: &Development, out: &SurfaceSheet, (joint, s
     let JointKind::Bend(bend) = &j.kind else { return None };
     let p = if side == 0 { j.a.panel } else { j.b.panel };
     let (from, place) = (dev.placements.get(j.a.panel).copied().flatten()?, dev.placements.get(p).copied().flatten()?);
-    let (origin, along) = (from.point(j.a.origin), from.vector(j.a.dir));
-    let middle = (bend.ends.near.0 + bend.ends.near.1) / 2.0;
+    let (start, stop) = (from.point(j.a.origin + j.a.dir * bend.ends.near.0), from.point(j.a.origin + j.a.dir * bend.ends.near.1));
     let at_end = |trim: &&Trim| {
         let [a, b] = trim.line;
-        trim.slot.is_some() && trim.joint == joint && trim.panel == p && usize::from(((a + b) * 0.5 - origin).dot(along) > middle) == end
+        let at = (a + b) * 0.5;
+        trim.slot.is_some() && trim.joint == joint && trim.panel == p && usize::from(at.dist(start) > at.dist(stop)) == end
     };
     let trims: Vec<&Trim> = dev.trims.iter().filter(at_end).collect();
     if trims.is_empty() {
