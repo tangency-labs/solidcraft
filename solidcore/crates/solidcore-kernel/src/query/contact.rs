@@ -477,10 +477,10 @@ struct TrimPart {
 }
 
 impl TrimPart {
-    /// The part of the homogeneous control points `net`, every coordinate within `err`.
-    fn of(net: Vec<[f64; 3]>, err: f64) -> Self {
-        let size = net.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let wmin = net.iter().fold(f64::INFINITY, |m, q| m.min(q[2]));
+    /// The part of the homogeneous control points `net`, every coordinate within `err`. `size` and
+    /// `wmin` are the largest coordinate and the least weight of the curve it is cut from
+    /// ([`net_size`]).
+    fn of(net: Vec<[f64; 3]>, err: f64, (size, wmin): (f64, f64)) -> Self {
         let pts: Vec<[f64; 2]> = net.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for q in &pts {
@@ -515,14 +515,10 @@ impl TrimPart {
         if self.net.len() < 3 || self.size() <= 16.0 * self.widen {
             return None;
         }
-        let size = self
-            .net
-            .iter()
-            .flatten()
-            .fold(0.0_f64, |m, v| m.max(v.abs()));
-        let err = self.err + gamma(3 * self.net.len()) * size;
+        let of = net_size(&self.net);
+        let err = self.err + gamma(3 * self.net.len()) * of.0;
         let (left, right) = split_net(&self.net, 0.5);
-        Some([Self::of(left, err), Self::of(right, err)])
+        Some([Self::of(left, err, of), Self::of(right, err, of)])
     }
 
     /// Whether the part may meet the rectangle `[u0, u1, v0, v1]`: its box meets it, and no
@@ -663,6 +659,14 @@ fn nurb_parts(
     segment_parts(segments, &poll).map(Some)
 }
 
+/// The largest coordinate of homogeneous control points, and their least weight.
+fn net_size(net: &[[f64; 3]]) -> (f64, f64) {
+    (
+        net.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs())),
+        net.iter().fold(f64::INFINITY, |m, q| m.min(q[2])),
+    )
+}
+
 /// The control points of a Bézier segment's parts before and after `t`: de Casteljau on its
 /// homogeneous points.
 fn split_net(points: &[[f64; 3]], t: f64) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
@@ -695,7 +699,7 @@ fn segment_parts(
 ) -> Result<Vec<TrimPart>> {
     let mut out = Vec::new();
     for pts in segments {
-        let size = pts.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let (size, wmin) = net_size(&pts);
         let degree = pts.len().saturating_sub(1);
         let parts = match pts.as_slice() {
             [[ax, ay, aw], [bx, by, bw]] if aw == bw && (ax == bx || ay == by) => 1,
@@ -713,7 +717,7 @@ fn segment_parts(
                 split_net(&rest, t)
             };
             rest = next;
-            out.push(TrimPart::of(part, err));
+            out.push(TrimPart::of(part, err, (size, wmin)));
         }
     }
     Ok(out)
