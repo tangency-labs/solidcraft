@@ -1,0 +1,1 @@
+offset: a turned part's wall moved out by less than the groove beside its flat end is deep is refused, not built without the crest beside the groove (#44991)

@@ -34847,3 +34847,140 @@ fn a_leaning_neighbour_with_its_cap_in_the_sweep_does_not_take_the_cut_fillet_al
     part.check_solid().unwrap();
     assert_eq!(part.to_record().unwrap().0, before);
 }
+
+/// The turned part of solidcraft#44991: the Bezier curve through `points` (radius, height) in
+/// the xz plane, closed by lines out to the axis at the height of its last point and back along
+/// the axis, turned once about z. Read back from its record, as SolidCraft passes a body between
+/// features. The flat end at the first point is at height 0.
+fn turned_under_a_groove(points: [[f64; 2]; 4]) -> Body {
+    use crate::sweep::{revolve, Curve};
+    let [first, .., last] = points;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let profile = [
+        Curve::Nurbs {
+            degree: 3,
+            points: points.map(|[x, z]| [x, 0.0, z, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        line(last, [0.0, last[1]]),
+        line([0.0, last[1]], [0.0, first[1]]),
+        line([0.0, first[1]], first),
+    ];
+    let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let record = made.to_record().unwrap().0;
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// The record index of the curved wall of [`turned_under_a_groove`]: the face at the middle of
+/// the curve, a quarter turn from the seam.
+fn turned_wall(b: &Body, points: [[f64; 2]; 4]) -> usize {
+    let [p0, p1, p2, p3] = points;
+    let mid = |c: usize| (p0[c] + 3.0 * p1[c] + 3.0 * p2[c] + p3[c]) / 8.0;
+    let picked = crate::pick::faces(b, &[[0.0, mid(0), mid(1)]], 1e-4)
+        .unwrap()
+        .unwrap();
+    let [wall] = picked.as_slice() else {
+        panic!("faces at the wall's middle: {picked:?}");
+    };
+    *wall
+}
+
+/// The profile of solidcraft#44991 as the kernel gets it (the sketch's y is the kernel's -z): a
+/// flat end of radius 10 at height 0, beside it a groove 0.0106 deep, then a crest 0.976 past
+/// the end, and the wall out to radius 17 at height 10.
+const GROOVED_44991: [[f64; 2]; 4] = [[10.0, 0.0], [12.0, 0.3], [13.0, -6.0], [17.0, 10.0]];
+
+/// solidcraft#44991: the wall moved out by less than the groove is deep. The moved wall meets
+/// the flat end's plane three times: at the end's own edge moved (radius 10.030 at 0.004), where
+/// the groove comes up again (10.256, crossed the other way) and past the crest (13.638). The
+/// intersection gives the first without length between about 0.001 and 0.005, the second is
+/// no candidate, and the third was taken: the crest was cut away without a message (7623.610 at
+/// 0.004, where pi times the integral of the moved wall's radius squared from the first meeting
+/// gives 7770.067). The move is refused there at the end's face and the part is left as it was.
+#[test]
+fn a_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_refused() {
+    all_fixes();
+    for d in [0.001, 0.004, 0.005] {
+        let b = turned_under_a_groove(GROOVED_44991);
+        let before = b.to_record().unwrap().0;
+        let o = order(&b);
+        let wall = turned_wall(&b, GROOVED_44991);
+        let error = offset_faces(&b, &o, &[wall], d).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::OffsetRefused {
+                    face: Some(_),
+                    why: crate::OffsetRefusal::FacesApart,
+                }
+            ),
+            "by {d}: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("its new surface and a neighbour's meet nowhere near their edge"),
+            "by {d}: {text}"
+        );
+        // (never the part without its crest, 146 below)
+        let left = volume(&b);
+        assert!((left - 7764.659).abs() < 1e-3, "by {d}: {left}");
+        assert_eq!(b.to_record().unwrap().0, before, "by {d}");
+        b.check_solid().unwrap();
+    }
+}
+
+/// solidcraft#44991: below and above that range the first meeting is a curve and is taken, as it
+/// was: the hand integrals 7765.335 at 0.0005 and 7772.770 at 0.006, 7775.470 at 0.008. The curve
+/// crossed the other way is left out there too, and the one taken lies nearer than it, so nothing
+/// is refused. The crest stays: the part is as high as it was, 0.976 past the flat end.
+#[test]
+fn a_turned_wall_moved_past_or_short_of_that_range_is_built_as_before() {
+    all_fixes();
+    for (d, want) in [(0.0005, 7765.335), (0.006, 7772.770), (0.008, 7775.470)] {
+        let b = turned_under_a_groove(GROOVED_44991);
+        assert!((volume(&b) - 7764.659).abs() < 1e-3, "{}", volume(&b));
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        let wall = turned_wall(&b, GROOVED_44991);
+        offset_faces(&b, &o, &[wall], d).unwrap_or_else(|e| panic!("by {d}: {e:?}"));
+        let got = volume(&b);
+        assert!((got - want).abs() < 2e-3, "by {d}: {got} vs {want}");
+        assert!(got > 7764.659, "by {d}: {got}");
+        assert_eq!(b.counts().unwrap(), counts, "by {d}");
+        assert!(b.is_manifold_solid().unwrap(), "by {d}");
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "by {d}: {}", report.text);
+        // the crest: the wall still reaches 0.976 past the flat end, at height 0
+        let o = order(&b);
+        let lowest = |x: &Extent3d| x.min().z < -0.9 && x.min().z > -1.1;
+        assert_eq!(face(&b, &o, lowest), wall, "by {d}");
+    }
+}
+
+/// solidcraft#44991: the part of #40062 (a little smaller, its crest and groove alike) shows the
+/// same from 0.001 to 0.0045, and is refused the same way.
+#[test]
+fn another_turned_wall_moved_less_than_its_groove_is_deep_is_refused() {
+    all_fixes();
+    let points = [[9.81, 0.0], [11.91, 0.27], [13.35, -6.42], [16.9, 10.0]];
+    let b = turned_under_a_groove(points);
+    let before = b.to_record().unwrap().0;
+    let o = order(&b);
+    let wall = turned_wall(&b, points);
+    let error = offset_faces(&b, &o, &[wall], 0.004).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::FacesApart,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(b.to_record().unwrap().0, before);
+}
