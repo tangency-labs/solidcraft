@@ -462,7 +462,7 @@ but a line across the face comes only from the faces beside the strip, whose cur
 edge within the intersector's own tolerance, half as large or less. Two box bottoms turned against
 each other by 0.2° about a line 2 above them have their edges 1.22e-5 off each other: the corners
 were matched, the crossing was dropped, neither face got the line of the other's edge, and the merge
-found no sector there (tangency-labs/solidcraft#43110). `missing_strip_edges` gives each such edge the
+found no sector there (test `a_box_turned_a_hair_about_the_side_it_shares_is_joined`). `missing_strip_edges` gives each such edge the
 line between its two matched corners, where all of the edge is within the tolerance of the other plane
 and that line runs inside the other face from corner to corner. It does so only where it is asked to
 (`ContactReadings::with_strip_edges`, which also reads the strip as one patch); elsewhere it notes the

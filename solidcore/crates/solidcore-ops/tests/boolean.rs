@@ -25765,6 +25765,10 @@ const OFF_THE_AXES: [[f64; 4]; 4] = [
 /// sides h and h tan(t/2), so h^2 tan(t/2) in all. The union holds
 /// 2 x 50 x 60 x 4 - 60 x 4 tan(t/2) = 24000 - 240 tan(t/2).
 ///
+/// Its outline has eight corners: two at the far end of each box, the point where the long faces
+/// cross on the half that overlaps, and on the half that parts the two boxes' own corners with the
+/// middle line between them. So it has 8 + 2 faces, 3 x 8 edges and 2 x 8 vertices.
+///
 /// The edges of the overlap's strip lie 2 (1 - cos t) off the other face: 3.0e-6 at 0.1 degrees,
 /// 6.9e-6 at 0.15, 1.2e-5 at 0.2, 1.9e-5 at 0.25 and 2.7e-5 at 0.3. Its corners are matched up to
 /// 2e-5, but the lines across the faces came only from curves read within a smaller tolerance.
@@ -25783,6 +25787,11 @@ fn a_box_turned_a_hair_about_the_side_it_shares_is_joined() {
                     let slack = slack_of_a_turned_join(degrees);
                     if let Some(what) = not_one_solid_of(&made, want, slack) {
                         wrong.push(format!("{degrees} degrees, {at}, {order}: {what}"));
+                    } else if let Ok(Some(body)) = &made {
+                        let counts = body.counts().unwrap();
+                        if counts != [10, 24, 16] {
+                            wrong.push(format!("{degrees} degrees, {at}, {order}: {counts:?}"));
+                        }
                     }
                 }
             }
