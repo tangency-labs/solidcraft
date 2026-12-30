@@ -17,6 +17,8 @@ as OK.
 
 **1. Extrude.** Click **Extrude**, then the sketch's profile: a preview appears with an arrow.
 Drag the arrow, or type the distance (12) and press Enter.
+Tick **Follow Sketch** to take everything drawn in the sketch, also what you draw later; without it
+the feature keeps the profiles you picked. Revolve has it too.
 
 <video src="../media/features/extrude.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Extruding the sketch's profile: clicking it, dragging the arrow, then typing 12 and pressing Enter"></video>
 
