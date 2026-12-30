@@ -331,6 +331,12 @@ def without_tests(dirs, listed, names):
     return sorted(n for n in set(names) if lost(n))
 
 
+def named_tests(listed, package, word):
+    """The tests of `package` with `word` in their name that the nextest list `listed` matches."""
+    return sorted(n for s in listed["rust-suites"].values() if s["package-name"] == package
+                  for n, t in s["testcases"].items() if word in n and t["filter-match"]["status"] == "matches")
+
+
 def solidcore_users(meta, root, pkgs, reached):
     """The workspace packages that depend (by path) on a reached solidcore crate, or whose sources
     name a file in one."""
@@ -519,9 +525,17 @@ def main():
                     help="print the cargo target flags for these packages' tests")
     ap.add_argument("--require-tests", nargs="+", metavar=("LIST", "PACKAGE"),
                     help="fail when a package has tests and the nextest list LIST matches none of them")
+    ap.add_argument("--require-named", nargs=3, metavar=("LIST", "PACKAGE", "WORD"),
+                    help="fail when the nextest list LIST matches no test of the package with WORD in its name")
     a = ap.parse_args()
     if a.test_targets is not None:
         print(" ".join(test_target_flags(load_metadata(a.metadata), a.test_targets)))
+        return
+    if a.require_named:
+        listed, package, word = a.require_named
+        with open(listed, encoding="utf-8") as f:
+            if not named_tests(json.load(f), package, word):
+                raise SystemExit(f"affected.py: the filter finds no test of {package} with {word} in its name")
         return
     if a.require_tests:
         root, pkgs = package_dirs(load_metadata(a.metadata))

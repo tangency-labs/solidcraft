@@ -235,8 +235,8 @@ jobs:
       # A pull request that touches STEP code or STEP test files: Native Linux tests also runs the
       # STEP export byte test, which other pull requests leave to the merge queue.
       step_export: ${{ steps.paths.outputs.step_export }}
-      # A pull request that changes scx's adapter or the kernel interface: its test build has the
-      # CLI's `kernel-scx` feature on.
+      # A pull request that changes scx's adapter, the kernel interface or the CLI's lines that use the
+      # adapter: its test build has the CLI's `kernel-scx` feature on.
       kernel_scx: ${{ steps.paths.outputs.kernel_scx }}
       doctests: ${{ steps.paths.outputs.doctests }}
       # Cargo.lock or a Cargo.toml changed (pull requests and merge groups): Dependency advisories.
@@ -673,7 +673,7 @@ jobs:
             select_packages "$RUNNER_TEMP/ci-paths"
             if [ "$full" = true ] || [ -n "$packages" ]; then native=true; fi
             select_own_tests "$RUNNER_TEMP/ci-paths"
-            if grep -qzE '^crates/kernel-(scx|api)/' "$RUNNER_TEMP/ci-paths"; then kernel_scx=true; fi
+            if grep -qzE '^(crates/kernel-(scx|api)/|apps/solidcraft-cli/(Cargo\.toml|src/lib\.rs)$)' "$RUNNER_TEMP/ci-paths"; then kernel_scx=true; fi
           fi
           # The reference tests replay recipes through solidcraft-cli: needed when it, or anything
           # it depends on, is selected.
@@ -1594,6 +1594,10 @@ jobs:
               --ignore-default-filter -E "$filter" --message-format json > "$RUNNER_TEMP/tests.json"
             read -ra changed <<< "$PACKAGES"
             python3 -I scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" "${changed[@]}"
+            # So are no scx tests in a build with scx.
+            if [ "$KERNEL_SCX" = true ]; then
+              python3 -I scripts/ci/affected.py --require-named "$RUNNER_TEMP/tests.json" solidcraft-cli scx
+            fi
           fi
           if [ "$profile" = ci-merge ] && [ "$WARM_DISK" = true ]; then
             # A batch runs the whole workspace: start the tests of the finished binaries while the

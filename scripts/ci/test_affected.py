@@ -4,8 +4,10 @@
 Uses a small synthetic workspace, then the real one (`cargo metadata --no-deps`).
 """
 import copy
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -380,6 +382,18 @@ class RealWorkspace(unittest.TestCase):
             self.assertEqual(affected.without_tests(dirs, {"rust-suites": {"a": empty}}, ["a"]), [])
             # A binary the filter ruled out unread is a lost package.
             self.assertEqual(affected.without_tests(dirs, {"rust-suites": {"a": {**empty, "status": "skipped"}}}, ["a"]), ["a"])
+
+    def test_a_named_test_the_filter_misses_is_an_error(self):
+        def run(package="cli", test="m::scx_is_offered", status="matches"):
+            case = {test: {"ignored": False, "filter-match": {"status": status}}}
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump({"rust-suites": {"x": {"package-name": package, "status": "listed", "testcases": case}}}, f)
+            self.addCleanup(os.unlink, f.name)
+            r = subprocess.run([sys.executable, "-I", affected.__file__, "--require-named", f.name, "cli", "scx"], capture_output=True, text=True)
+            return r.returncode, r.stderr.strip()
+        self.assertEqual(run(), (0, ""))
+        for case in [{"package": "other"}, {"test": "m::other"}, {"status": "mismatch"}]:
+            self.assertEqual(run(**case), (1, "affected.py: the filter finds no test of cli with scx in its name"), case)
 
     def test_vendor_readme_alone_selects_nothing(self):
         self.assertEqual(affected.select(self.meta, ["vendor/README.md"]), (False, []))
