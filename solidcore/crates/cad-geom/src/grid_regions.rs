@@ -136,7 +136,7 @@ mod tests {
         assert!(regions(&["...", "..."]).is_empty());
         assert!(grid_regions(0, 0, Vec2::ZERO, 1.0, |_, _| true).is_empty());
         let placed = grid_regions(2, 1, Vec2::new(10.0, 20.0), 0.5, |_, _| true);
-        let corners: Vec<Vec2> = placed[0].outer.segs.iter().map(|s| s.start()).collect();
+        let corners: Vec<Vec2> = placed[0].outer.segs.iter().map(Seg2Geom::start).collect();
         assert_eq!(
             corners,
             [[11.0, 20.0], [11.0, 20.5], [10.0, 20.5], [10.0, 20.0]].map(|[x, y]| Vec2::new(x, y))
