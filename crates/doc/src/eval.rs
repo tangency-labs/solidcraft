@@ -36228,6 +36228,7 @@ use copy_places::CopyNumbers;
 pub use copy_places::copy_places_to_keep;
 #[path = "eval_pattern_faces.rs"]
 mod pattern_faces;
+pub(crate) use pattern_faces::takes_face_of;
 #[path = "eval_pattern_markers.rs"]
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
