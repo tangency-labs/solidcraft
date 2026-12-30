@@ -507,6 +507,48 @@ fn a_row_steps_clear_of_a_number_put_by_hand_across_it() {
     }
 }
 
+/// Face-on, a pixel is as long for every number. Tilted, even until a direction is edge-on or off
+/// the screen, it is never shorter and at most four times that, so no line runs across the window.
+#[test]
+fn a_pixel_stays_a_few_times_its_length_however_the_view_tilts() {
+    let px = 0.1;
+    let seen = |y: Option<Vec2>| {
+        let to = |p: Vec2| Some(v(p.x / px, 0.0) + if p.y == 0.0 { Vec2::ZERO } else { y? * p.y });
+        RowScale::seen(Vec2::ZERO, px, to).unwrap()
+    };
+    let up = 1.0 / px;
+    for scale in seen(Some(v(0.0, up))) {
+        assert!(close(
+            &[scale.along, scale.across, scale.lean],
+            &[px, px, 0.0]
+        ));
+    }
+    let half = v(28.0, 7.0);
+    for y in [
+        Some(v(0.0, 0.5 * up)),
+        Some(v(0.7 * up, 0.7 * up)),
+        Some(v(up, 1e-9)),
+        Some(v(0.0, 1e-9)),
+        Some(Vec2::ZERO),
+        None,
+    ] {
+        for scale in seen(y) {
+            for length in [scale.along, scale.across] {
+                assert!(
+                    (px..=4.0 * px + 1e-12).contains(&length),
+                    "{y:?}: {scale:?}"
+                );
+            }
+            let longest = 4.0 * px * (half.x + 4.0 * half.y);
+            assert!(
+                (half.x * px..=longest).contains(&scale.half(half).x),
+                "{y:?}: {scale:?}"
+            );
+        }
+    }
+    assert_eq!(RowScale::seen(Vec2::ZERO, px, |_| None), None);
+}
+
 /// Whatever the numbers and sizes, a layout comes back, as long as what was asked.
 #[test]
 fn hostile_numbers_never_panic() {

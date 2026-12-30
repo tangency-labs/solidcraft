@@ -222,7 +222,6 @@ pub use offset_topology::OffsetRoleFlags;
 pub use offset_topology::OffsetRoleKind;
 pub use offset_topology::OffsetTopology;
 pub use ordinate::Ordinate;
-pub use ordinate::RowScale;
 pub use ordinate::ordinate_layout;
 pub use ordinate::ordinate_number;
 pub use ordinate::place_ordinate;

@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
-use cad_geom::ordinate::{Drawing, Drawn, Placed, Straight};
+use cad_geom::ordinate::{Drawing, Drawn, Placed, RowScale, Straight};
 use cad_values::Vec2;
 use egui::{Color32, Galley, Pos2, Rect, Shape, Stroke, vec2};
-use solidcraft_engine::sketch::{Constraint, RowScale, Sketch, ordinate_layout, ordinate_number};
+use solidcraft_engine::sketch::{Constraint, Sketch, ordinate_layout, ordinate_number};
 
 use super::{gap, mm_per_pixel};
 
@@ -19,22 +19,9 @@ pub(crate) const ZERO: &str = "0";
 /// How near straight over its point a dragged number snaps there (screen points).
 const SNAP_PX: f64 = 6.0;
 
-/// The shortest a direction of the sketch is taken to look beside the longer one, and the flattest
-/// the two are taken to cross. Nearly edge-on, sizes that followed the view to the end would grow
-/// without limit, and lines run across the window (#14826).
-const LEAST: f64 = 0.25;
-
 /// How long a pixel is at the sketch point `at` for the level values and for the upright ones.
 fn row_scales(to: impl Fn(Vec2) -> Option<Pos2>, at: Vec2) -> Option<[RowScale; 2]> {
-    let px = mm_per_pixel(&to, at)?;
-    let origin = to(at)?;
-    let [x, y] = [Vec2::X, Vec2::Y].map(|d| to(at + d).map_or(egui::Vec2::ZERO, |p| p - origin));
-    let [level, upright] = [x, y].map(|d| (f64::from(d.length()) * px).clamp(LEAST, 1.0));
-    let square = f64::from(x.length() * y.length());
-    let sine = if square > 0.0 { (f64::from(x.x * y.y - x.y * y.x).abs() / square).clamp(LEAST, 1.0) } else { 1.0 };
-    let lean = (1.0 - sine * sine).sqrt() / sine;
-    let scale = |along: f64, across: f64| RowScale { along: px / (along * sine).max(LEAST), across: px / across, lean };
-    Some([scale(level, upright), scale(upright, level)])
+    RowScale::seen(at, mm_per_pixel(&to, at)?, |p| to(p).map(|q| Vec2::new(q.x.into(), q.y.into())))
 }
 
 /// The ordinate dimensions of a sketch as laid out for one view.
@@ -59,13 +46,12 @@ impl Laid {
         let sized = members.filter_map(|(sk, c, size)| Some((c.id.clone(), ordinate_number(sk, c, Vec2::ZERO)?, size)));
         let sized: Vec<_> = sized.collect();
         // One scale for all of a direction: they share its rows.
-        let larger = |a: RowScale, b: RowScale| RowScale { along: a.along.max(b.along), across: a.across.max(b.across), lean: a.lean.max(b.lean) };
-        let scales = sized.iter().filter_map(|(_, n, _)| row_scales(&to, n.ends[1])).reduce(|[a, b], [c, d]| [larger(a, c), larger(b, d)]);
-        let Some([level, upright]) = scales else { return Self::default() };
+        let scales = sized.iter().filter_map(|(_, n, _)| row_scales(&to, n.ends[1])).reduce(|[a, b], [c, d]| [a.larger(c), b.larger(d)]);
+        let Some(seen) = scales else { return Self::default() };
         let half = |size: egui::Vec2| Vec2::new(f64::from(size.x), f64::from(size.y)) * 0.5;
         let (ids, numbers): (Vec<_>, Vec<_>) =
             sized.into_iter().map(|(id, n, size)| (id, cad_geom::ordinate::Number { half: half(size), ..n })).unzip();
-        let Drawing { numbers, zeros } = ordinate_layout(sk, &numbers, half(zero), level, upright);
+        let Drawing { numbers, zeros } = ordinate_layout(sk, &numbers, half(zero), seen);
         Self { numbers: ids.into_iter().zip(numbers).collect(), zeros, scales }
     }
 

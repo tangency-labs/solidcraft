@@ -25,6 +25,10 @@ const PLACED_HOLD: f64 = 1e6;
 /// the flattest a slanted line gets, about 20 degrees, so neighbouring ones stay apart.
 const FAN: f64 = 0.35;
 
+/// The shortest a direction is taken to look beside the longer one, and the flattest the two are
+/// taken to cross. Nearly edge-on, sizes that followed the view to the end would grow without limit.
+const LEAST_SEEN: f64 = 0.25;
+
 /// The most lines of each direction compared to choose the sides of the rows: a sample of more.
 const MOST_COMPARED: usize = 256;
 
@@ -225,6 +229,66 @@ pub struct RowSizes {
     pub zero: Vec2,
 }
 
+/// How long a pixel of the screen is, in the units of the points, for one direction's numbers. The
+/// two ways differ where the points are seen at a slant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowScale {
+    /// Along the row, square to the lines on screen.
+    pub along: f64,
+    /// Along the lines.
+    pub across: f64,
+    /// How far along its line a number's box reaches past its length for each pixel of its height,
+    /// where the row doesn't run square to the lines on screen.
+    lean: f64,
+}
+
+impl RowScale {
+    /// The scales of the level numbers and of the upright ones round `at`. `to` takes a point to
+    /// the screen, where a pixel is `px` long in the direction that looks longer. `None` where `at`
+    /// is not on the screen.
+    pub fn seen(at: Vec2, px: f64, to: impl Fn(Vec2) -> Option<Vec2>) -> Option<[RowScale; 2]> {
+        let origin = to(at)?;
+        let [x, y] = [Vec2::X, Vec2::Y].map(|d| to(at + d).map_or(Vec2::ZERO, |p| p - origin));
+        let [level, upright] = [x, y].map(|d| (d.len() * px).clamp(LEAST_SEEN, 1.0));
+        let square = x.len() * y.len();
+        let sine = if square > 0.0 {
+            (x.cross(y).abs() / square).clamp(LEAST_SEEN, 1.0)
+        } else {
+            1.0
+        };
+        let lean = (1.0 - sine * sine).sqrt() / sine;
+        let scale = |along: f64, across: f64| RowScale {
+            along: px / (along * sine).max(LEAST_SEEN),
+            across: px / across,
+            lean,
+        };
+        Some([scale(level, upright), scale(upright, level)])
+    }
+
+    /// The scale that leaves room for numbers seen at either.
+    #[must_use]
+    pub fn larger(self, other: RowScale) -> RowScale {
+        RowScale {
+            along: self.along.max(other.along),
+            across: self.across.max(other.across),
+            lean: self.lean.max(other.lean),
+        }
+    }
+
+    fn half(&self, px: Vec2) -> Vec2 {
+        Vec2::new((px.x + self.lean * px.y) * self.across, px.y * self.along)
+    }
+
+    fn sizes(&self, px: &RowSizes, same_place: f64) -> RowSizes {
+        RowSizes {
+            gap: Vec2::new(px.gap.x * self.along, px.gap.y * self.across),
+            jog: px.jog * self.across,
+            same: same_place.max(px.same * self.along),
+            zero: self.half(px.zero),
+        }
+    }
+}
+
 /// A number and its line as drawn.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drawn {
@@ -398,6 +462,33 @@ pub fn lay_out(numbers: &[Number], outline: &[Aabb2], sizes: &Sizes) -> Drawing 
         numbers: numbers.collect(),
         zeros: out.zeros,
     }
+}
+
+/// [`lay_out`] for numbers of one size on a screen, however the points are seen there: `row` and
+/// each number's `half` are in pixels, and `scales` say how long one is for the level numbers and
+/// for the upright ones.
+#[must_use]
+pub fn lay_out_on_screen(
+    numbers: &[Number],
+    outline: &[Aabb2],
+    same_place: f64,
+    row: &RowSizes,
+    scales: [RowScale; 2],
+) -> Drawing {
+    let [level, upright] = scales;
+    let numbers: Vec<Number> = numbers
+        .iter()
+        .map(|n| Number {
+            half: if n.upright { upright } else { level }.half(n.half),
+            ..*n
+        })
+        .collect();
+    let sizes = Sizes {
+        same_place,
+        level: level.sizes(row, same_place),
+        upright: upright.sizes(row, same_place),
+    };
+    lay_out(&numbers, outline, &sizes)
 }
 
 /// The numbers that measure `upright` or level, by where they start, the most numbers first. A

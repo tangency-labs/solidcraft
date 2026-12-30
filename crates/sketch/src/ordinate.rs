@@ -1,7 +1,7 @@
 //! Ordinate dimensions in a sketch: which dimensions can be shown so, how one keeps where its
 //! number was put, and what the layout ([`cad_geom::ordinate`]) needs of the sketch.
 
-use cad_geom::ordinate::{Drawing, Number, RowSizes, Sizes, lay_out, measured_ends, upright};
+use cad_geom::ordinate::{Drawing, Number, RowScale, RowSizes, lay_out_on_screen, measured_ends, upright};
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
@@ -37,43 +37,13 @@ pub fn ordinate_number(sk: &Sketch, c: &Constraint, half: Vec2) -> Option<Number
     Some(Number { ends: [p0, p1], upright: upright(dir)?, placed: kept.text.map(|t| from + t), half })
 }
 
-/// How long a pixel of the screen is in the sketch for one direction's numbers. The two ways differ
-/// when the sketch is seen at a slant.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RowScale {
-    /// Along the row, square to the lines on screen.
-    pub along: f64,
-    /// Along the lines.
-    pub across: f64,
-    /// How far along its line a number's box reaches past its length for each pixel of its height,
-    /// where the row doesn't run square to the lines on screen.
-    pub lean: f64,
-}
-
-impl RowScale {
-    /// `half`, a text's half length and height on screen, in the sketch.
-    fn half(&self, half: Vec2) -> Vec2 {
-        Vec2::new((half.x + self.lean * half.y) * self.across, half.y * self.along)
-    }
-
-    fn sizes(&self, zero: Vec2) -> RowSizes {
-        RowSizes {
-            gap: Vec2::new(self.along, self.across) * 3.0,
-            jog: 8.0 * self.across,
-            same: SAME_PLACE.max(0.05 * self.along),
-            zero: self.half(zero),
-        }
-    }
-}
-
 /// Where `numbers` of `sk` ([`ordinate_number`]) and their zeros are drawn. Their halves and `zero`,
-/// half a zero's length and height, are in pixels; `level` and `upright` say how long one is.
-pub fn ordinate_layout(sk: &Sketch, numbers: &[Number], zero: Vec2, level: RowScale, upright: RowScale) -> Drawing {
+/// half a zero's length and height, are in pixels; `scales` say how long one is.
+pub fn ordinate_layout(sk: &Sketch, numbers: &[Number], zero: Vec2, scales: [RowScale; 2]) -> Drawing {
     let drawn = |i: &usize| sk.curves.get(*i).is_some_and(|c| !c.infinite);
     let outline: Vec<Aabb2> = (0..sk.curves.len()).filter(drawn).map(|i| sk.curve_box(i)).collect();
-    let in_sketch = |n: &Number| Number { half: if n.upright { upright } else { level }.half(n.half), ..*n };
-    let numbers: Vec<Number> = numbers.iter().map(in_sketch).collect();
-    lay_out(&numbers, &outline, &Sizes { same_place: SAME_PLACE, level: level.sizes(zero), upright: upright.sizes(zero) })
+    let row = RowSizes { gap: Vec2::new(3.0, 3.0), jog: 8.0, same: 0.05, zero };
+    lay_out_on_screen(numbers, &outline, SAME_PLACE, &row, scales)
 }
 
 /// Puts the middle of ordinate dimension `id`'s number at `at`, or back in its row for none. False
