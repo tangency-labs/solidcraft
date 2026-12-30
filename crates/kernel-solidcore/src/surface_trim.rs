@@ -481,7 +481,7 @@ pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
     let _span = solidcraft_profile::span("kernel", "extrude_to_next");
     prism.require_brep("extrude To Next")?;
-    to_next("the extrude To Next", prism, bodies, |(prism, order), bodies| {
+    to_next("the extrude To Next", prism, None, bodies, |(prism, order), bodies| {
         solidcore_ops::stop::extrude_to_next(prism, order, bodies, [along.x, along.y, along.z])
     })
 }
@@ -491,7 +491,7 @@ pub fn extrude_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<To
 pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
     let _span = solidcraft_profile::span("kernel", "extrude_to_next");
     prism.require_brep("extrude To Next")?;
-    to_next("the extrude To Next", prism, bodies, |(prism, order), bodies| {
+    to_next("the extrude To Next", prism, None, bodies, |(prism, order), bodies| {
         solidcore_ops::stop::cut_to_next(prism, order, bodies, [along.x, along.y, along.z])
     })
 }
@@ -504,12 +504,20 @@ pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNext
 /// Where the wall starts and ends is handed on as its planes say, never told by an angle: its start
 /// may be oblique to the travel, and a drafted side is no end ([`solidcore_ops::stop::prism_to_next`]).
 ///
+/// Over a hole or another opening in `bodies` the wall ends `overlap` past the face it stands on
+/// beside it, at most half the material there ([`solidcore_ops::stop::wall_to_next`]).
+///
 /// Returns the wall before it is cut, what each of its faces is, and what it found.
 ///
 /// # Errors
 /// A draft the kernel cannot lean the sides by, or one that closes the wall on the segment it
 /// starts from; those of [`extrude_to_next`].
-pub fn wall_to_next(wall: &WallPlanes, draft: Option<(&Plane, Vec3, f64)>, bodies: &[&Body]) -> Result<(Body, Vec<WallFace>, ToNextEnd)> {
+pub fn wall_to_next(
+    wall: &WallPlanes,
+    draft: Option<(&Plane, Vec3, f64)>,
+    overlap: f64,
+    bodies: &[&Body],
+) -> Result<(Body, Vec<WallFace>, ToNextEnd)> {
     const NAME: &str = "the wall To Next";
     let _span = solidcraft_profile::span("kernel", "wall_to_next");
     let [(_, [origin, _]), ..] = wall.planes;
@@ -545,8 +553,35 @@ pub fn wall_to_next(wall: &WallPlanes, draft: Option<(&Plane, Vec3, f64)>, bodie
         far: all(WallFace::Far),
         tip: between.iter().enumerate().filter(|(_, of)| tip(of)).map(|(i, _)| i).collect(),
     };
-    let along = [wall.along.x, wall.along.y, wall.along.z];
-    let end = to_next(NAME, &prism, bodies, |(prism, order), bodies| solidcore_ops::stop::prism_to_next(prism, order, &ends, bodies, along))?;
+    // The wall over its line drawn out past every body, for the openings its ends stand over.
+    let mut out = 0.0_f64;
+    for b in bodies.iter().filter(|b| !b.is_mesh()) {
+        let reach = b.exact_bounds()?;
+        let far = solidcore_ops::measure::box_max_distance_to_point(arr(reach.min), arr(reach.max), arr(origin));
+        out = out.max(far.map_err(|e| KernelError::Failed(format!("{NAME}: {e}")))?);
+    }
+    let no_line = || KernelError::Internal(format!("{NAME}: a line without two ends"));
+    let line = wall.segment().ok_or_else(no_line)?;
+    let drawn_out = wall.drawn_out(out).ok_or_else(no_line)?;
+    let drawn_out = drawn_out.planes.map(|(_, [at, n])| crate::HalfSpace { n, d: cad_geom::vector::distance_along(arr(at), arr(origin), arr(n)) });
+    let (longer, on) = crate::polyhedron::convex_polyhedron_sides_about(origin, &drawn_out)?;
+    let end_of = |side: &usize| wall.planes.get(*side).is_some_and(|(face, _)| *face == WallFace::End);
+    let longer_sides: Vec<_> = on.iter().enumerate().filter(|(_, side)| end_of(side)).map(|(i, _)| i).collect();
+    let longer = longer.ops_body().ok_or_else(|| KernelError::Failed(format!("{NAME}: a body has no solidcore form")))?;
+    let along = arr(wall.along);
+    let sides = all(WallFace::End);
+    let end = to_next(NAME, &prism, ends.far.first().copied(), bodies, |prism, bodies| {
+        let wall = solidcore_ops::stop::Wall {
+            prism,
+            ends: &ends,
+            sides: &sides,
+            longer: (&longer.0, &longer.1),
+            longer_sides: &longer_sides,
+            line: line.map(arr),
+            overlap,
+        };
+        solidcore_ops::stop::wall_to_next(&wall, bodies, along)
+    })?;
     Ok((prism, faces, end))
 }
 
@@ -554,10 +589,12 @@ pub fn wall_to_next(wall: &WallPlanes, draft: Option<(&Plane, Vec3, f64)>, bodie
 type Form<'a> = (&'a solidcore_ops::Body, &'a solidcore_ops::Order);
 
 /// What `run` finds for the solid `prism` among those of `bodies` in its way ([`extrude_to_next`]),
-/// as this crate's value.
+/// as this crate's value. A flat end in an opening of theirs is a piece of the prism's face `far`,
+/// where it would have ended without them; it is new where the prism has none.
 fn to_next(
     name: &str,
     prism: &Body,
+    far: Option<usize>,
     bodies: &[&Body],
     run: impl FnOnce(Form<'_>, &[Form<'_>]) -> solidcore_ops::Result<solidcore_ops::stop::ToNext>,
 ) -> Result<ToNextEnd> {
@@ -588,6 +625,10 @@ fn to_next(
                 .map(|f| match *f {
                     NextFace::Prism(p) => Ok(crate::record::from_face(0, p, crate::history::Change::Kept)),
                     NextFace::Body { body, face } => Ok(crate::record::from_face(1 + body_of(body)?, face, crate::history::Change::Modified)),
+                    NextFace::Opening => Ok(match far {
+                        Some(far) => crate::record::from_face(0, far, crate::history::Change::Modified),
+                        None => crate::history::FaceProv { change: crate::history::Change::Generated, origins: Vec::new() },
+                    }),
                 })
                 .collect::<Result<Vec<_>>>()?;
             let operands: Vec<&Body> = std::iter::once(prism).chain(bodies.iter().copied()).collect();
@@ -4026,7 +4067,7 @@ mod tests {
         {
             let angle = degrees.to_radians();
             let lean = (angle != 0.0).then_some((&neutral, pull, angle));
-            let (prism, faces, end) = wall_to_next(&wall.planes(travel, 2.0), lean, &[&near, &behind]).unwrap();
+            let (prism, faces, end) = wall_to_next(&wall.planes(travel, 2.0), lean, 1.0, &[&near, &behind]).unwrap();
             let far = faces.iter().filter(|f| **f == WallFace::Far).count();
             let sides = |f: &u32| matches!(faces[*f as usize], WallFace::Below | WallFace::Above);
             let tips = prism.record().edges.iter().filter(|e| e.uses.iter().all(|u| sides(&u.face))).count();
@@ -4052,12 +4093,12 @@ mod tests {
         let beyond = slab(40.0);
         let beside = crate::box_solid(Vec3::new(-20.0, 1.0, -0.1), Vec3::new(3.0, 3.0, 0.1)).unwrap();
         let lean = |degrees: f64| Some((&neutral, pull, degrees.to_radians()));
-        let (_, _, end) = wall_to_next(&wall.planes(60.0, 2.0), lean(-2.0), &[&beyond]).unwrap();
+        let (_, _, end) = wall_to_next(&wall.planes(60.0, 2.0), lean(-2.0), 1.0, &[&beyond]).unwrap();
         assert!(matches!(end, ToNextEnd::NoBody | ToNextEnd::Missed { .. }), "{end:?}");
-        let (_, _, end) = wall_to_next(&wall.planes(60.0, 2.0), lean(-2.0), &[&beyond, &beside]).unwrap();
+        let (_, _, end) = wall_to_next(&wall.planes(60.0, 2.0), lean(-2.0), 1.0, &[&beyond, &beside]).unwrap();
         assert!(matches!(end, ToNextEnd::Missed { .. }), "{end:?}");
         for degrees in [12.0, -12.0] {
-            let e = wall_to_next(&wall.planes(60.0, 2.0), lean(degrees), &[&slab(10.0)]).unwrap_err();
+            let e = wall_to_next(&wall.planes(60.0, 2.0), lean(degrees), 1.0, &[&slab(10.0)]).unwrap_err();
             assert!(e.to_string().contains("closes the wall"), "{degrees}: {e}");
         }
     }

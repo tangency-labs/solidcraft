@@ -941,7 +941,13 @@ fn directed_rib_to_next(
     let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false)).transpose()?;
     let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
     let bodies: Vec<_> = supports.iter().map(|b| &b.body).collect();
-    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, &bodies)?;
+    // Over a hole in a support the wall runs on into it as far as one along the sketch normal does.
+    let mut reach = 0.0_f64;
+    for bounds in st.bodies.iter().filter_map(|b| b.body.exact_bounds().ok()) {
+        reach = reach.max((bounds.max - bounds.min).len());
+    }
+    let overlap = cad_geom::extrude::wall_overlap(thickness, reach);
+    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, overlap, &bodies)?;
     // The long sides answer to the names the same wall gives them with a depth.
     let ([low, high], [also_low, also_high]) = if draft.angle == 0.0 {
         extrude_cap_names(CapRoles::ByHeight, -thickness / 2.0, thickness / 2.0, None)
@@ -2002,7 +2008,7 @@ fn rib_tool_normal(
     // the ray's crossings of the bodies' surfaces, each span between two tested at its middle,
     // so no thin wall is stepped over (#16874).
     let limit = reach * 2.0 + 1.0;
-    let step = (limit / 400.0).max(1e-3);
+    let overlap = cad_geom::extrude::wall_overlap(t, reach);
     let hits = |sign: f64| -> Result<Vec<(Vec3, f64, f64)>> {
         let dir = normal * sign;
         let mut out = Vec::new();
@@ -2020,7 +2026,7 @@ fn rib_tool_normal(
     let run = |reached: &[(Vec3, f64, f64)]| -> Option<f64> {
         match depth {
             Some(d) => Some(d),
-            None => reached.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(_, far, out)| far + (t * 0.5).max(step).min(0.5 * (out - far))),
+            None => reached.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(_, far, out)| far + overlap.min(0.5 * (out - far))),
         }
     };
     let no_body = || DocError::Invalid("the rib curves do not face a body along the sketch normal (give a depth)".into());

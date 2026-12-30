@@ -284,13 +284,14 @@ pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNext
 pub fn wall_to_next(
     wall: &cad_geom::plane_geom::WallPlanes,
     draft: Option<(&Plane, Vec3, f64)>,
+    overlap: f64,
     bodies: &[&Body],
 ) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
     let _ = which(OpKind::Split);
     if draft.is_some() {
         let _ = which(OpKind::Draft);
     }
-    solidcraft_kernel_solidcore::wall_to_next(wall, draft, bodies)
+    solidcraft_kernel_solidcore::wall_to_next(wall, draft, overlap, bodies)
 }
 
 /// [`solidcraft_kernel_solidcore::face_split_extended`], marking the Split operation's family used.

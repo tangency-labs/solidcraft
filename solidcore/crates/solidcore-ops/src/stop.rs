@@ -21,6 +21,8 @@
 use std::collections::BTreeSet;
 
 use cad_geom::disjoint::{join_least, root};
+use cad_geom::support_plane::{even_points, WallFloor};
+use cad_geom::vec_geom::Vec3Geom;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
     edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
@@ -29,15 +31,18 @@ use solidcore::query::tangent_edge::{side_along, SideAlong};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::{edge, face, EdgeId};
 use solidcore::{EntityRef, Point3, Vec3};
-use solidcore_record::brep::Brep as Record;
+use solidcore_record::brep::{Brep as Record, Surface};
+use solidcore_record::Vec3 as RecordVec3;
 
 use crate::body::Body;
 use crate::boolean::{boolean, imprint, imprint_edges, intersect_copies, union_all, BooleanOp};
+use crate::eval_curve::ExactCurve;
 use crate::measure::{box_max_distance_to_point, points_meet};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
 use crate::provenance::{self, Carrier, Provenance, FIRST_ID};
 use crate::session::with_body;
+use crate::sweep::{extrude, Curve, DraftCorner};
 use crate::trim::remove_faces;
 use crate::{Error, Result};
 
@@ -1137,6 +1142,8 @@ pub enum NextFace {
         /// Its record face.
         face: usize,
     },
+    /// The flat end of a wall in an opening of the bodies ([`wall_to_next`]): no piece of either.
+    Opening,
 }
 
 /// The solid an extrude To Next keeps ([`extrude_to_next`]).
@@ -1224,7 +1231,7 @@ pub fn extrude_to_next(
     along: [f64; 3],
 ) -> Result<ToNext> {
     let ends = ends_by_angle(prism, order, bodies, along)?;
-    to_next(prism, order, &ends, bodies, along, false)
+    Ok(to_next(prism, order, &ends, bodies, along, false, None)?.0)
 }
 
 /// [`extrude_to_next`] for the tool of a cut: where the profile starts partly inside the bodies'
@@ -1241,7 +1248,7 @@ pub fn cut_to_next(
     along: [f64; 3],
 ) -> Result<ToNext> {
     let ends = ends_by_angle(prism, order, bodies, along)?;
-    to_next(prism, order, &ends, bodies, along, true)
+    Ok(to_next(prism, order, &ends, bodies, along, true, None)?.0)
 }
 
 /// The caps of a straight prism run along `along` ([`extrude_to_next`]), told by their angle to it.
@@ -1295,26 +1302,346 @@ pub fn prism_to_next(
     bodies: &[(&Body, &Order)],
     along: [f64; 3],
 ) -> Result<ToNext> {
-    to_next(prism, order, ends, bodies, along, false)
+    Ok(to_next(prism, order, ends, bodies, along, false, None)?.0)
 }
 
-/// [`prism_to_next`], or with `cut` the same for the tool of a cut ([`cut_to_next`]).
-fn to_next(
+/// A straight wall run To Next ([`wall_to_next`]), as whoever built it knows it.
+#[derive(Clone, Copy, Debug)]
+pub struct Wall<'a> {
+    /// The wall, run on past every body, with its record order.
+    pub prism: (&'a Body, &'a Order),
+    /// Where it starts and ends.
+    pub ends: &'a PrismEnds,
+    /// The record faces of the prism at the two ends of the line it starts from.
+    pub sides: &'a [usize],
+    /// The same wall, undrafted, over a line drawn out both ways past every body.
+    pub longer: (&'a Body, &'a Order),
+    /// The record faces of the longer wall at the two ends of its line.
+    pub longer_sides: &'a [usize],
+    /// The line it starts from.
+    pub line: [[f64; 3]; 2],
+    /// How far it runs on into an opening, along its travel.
+    pub overlap: f64,
+}
+
+/// The largest normal angle a face a wall stands on may have at its least: it faces the travel
+/// somewhere, and is no side of the wall's or of a hole's.
+const FACING_ANGLE: f64 = std::f64::consts::FRAC_PI_2 - CAP_ANGLE;
+
+/// The most faces a wall may stand on that [`wall_to_next`] tries to end it past.
+const MAX_FLOORS: usize = 16;
+
+/// How many equal steps along a wall's line are looked at for the material behind its floor.
+const FLOOR_STEPS: u32 = 32;
+
+/// [`prism_to_next`] of a wall over bodies that have openings in its way: a hole in a plate, a
+/// slot, the gap between two posts. Where part of the wall runs through such an opening
+/// ([`ToNext::Missed`]), or the opening has a side that looks back ([`ToNext::RunsOnPast`]), the
+/// wall ends flat in it, [`Wall::overlap`] past the face it stands on beside it.
+///
+/// That face is one the wall meets from in front: its own plane, or for a curved one the plane of
+/// the wall's start moved on to the farthest the wall meets of it. They are tried from the
+/// farthest on, and the first that closes every opening is taken: all that lies the overlap past
+/// it stops the wall as a body does ([`prism_to_next`]), and what is kept holds nothing behind a
+/// body but the sides of openings past that face. The overlap is at most half the material behind
+/// the face, so the wall does not come out of a thin plate.
+///
+/// An opening has the bodies all round it or on both sides of it along the wall. Where one reaches
+/// an end of the wall, the same wall over the longer line has to meet the bodies again beyond it;
+/// otherwise that end stands on nothing and the wall is refused, as [`prism_to_next`] refuses it.
+///
+/// # Errors
+/// Those of [`prism_to_next`]; [`Error::Argument`] for a line or an overlap that is not finite, an
+/// overlap that is not positive, or a face of the sides the walls do not have.
+pub fn wall_to_next(
+    wall: &Wall<'_>,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<ToNext> {
+    let (prism, order) = wall.prism;
+    let past = |of: &[usize], order: &Order| of.iter().any(|&i| i >= order.faces.len());
+    if past(wall.sides, order)
+        || past(wall.longer_sides, wall.longer.1)
+        || !wall.line.iter().flatten().all(|x| x.is_finite())
+        || !(wall.overlap.is_finite() && wall.overlap > 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let (found, met) = to_next(prism, order, wall.ends, bodies, along, false, None)?;
+    let Some(met) = met else {
+        return Ok(found);
+    };
+    let travel = RecordVec3::from(along)
+        .normalized()
+        .ok_or(Error::Argument)?;
+    for floor in floors(wall, &met, travel)? {
+        if let Some(next) = ending_past(wall, bodies, travel, &floor)? {
+            return Ok(ToNext::Stopped(next));
+        }
+    }
+    Ok(found)
+}
+
+/// Whether every edge of face `face` of `record` lies past `floor` or on it.
+fn lies_past(floor: &WallFloor, record: &Record, face: usize) -> Result<bool> {
+    let reach = face_reach(record, face, floor.normal(), |p| floor.before(p))?;
+    Ok(reach.is_some_and(|[_, before]| before <= largest_tolerance(record)))
+}
+
+/// The least and the greatest of what `height` gives over edge `edge` of `record`, a measure along
+/// the direction `up`: at its ends and where it turns ([`ExactCurve::turns_along`]). `None` where
+/// its turns are not known.
+fn edge_reach(
+    record: &Record,
+    edge: usize,
+    up: RecordVec3,
+    height: impl Fn(RecordVec3) -> f64,
+) -> Result<Option<[f64; 2]>> {
+    let Some(edge) = record.edges.get(edge) else {
+        return Err(Error::Argument);
+    };
+    let curve = ExactCurve::new(edge.parameters())?;
+    let Some(turns) = curve.turns_along(edge.interval, up) else {
+        return Ok(None);
+    };
+    let mut reach = [f64::INFINITY, f64::NEG_INFINITY];
+    for t in edge.interval.into_iter().chain(turns) {
+        let Some(p) = curve.point(t) else {
+            return Ok(None);
+        };
+        reach = [reach[0].min(height(p)), reach[1].max(height(p))];
+    }
+    Ok(Some(reach))
+}
+
+/// The least and the greatest of `height` over the edges of face `face` of `record`
+/// ([`edge_reach`]). `None` for a face with no edges, or an edge whose turns are not known.
+fn face_reach(
+    record: &Record,
+    face: usize,
+    up: RecordVec3,
+    height: impl Fn(RecordVec3) -> f64,
+) -> Result<Option<[f64; 2]>> {
+    let mut reach: Option<[f64; 2]> = None;
+    for (e, edge) in record.edges.iter().enumerate() {
+        if !edge.uses.iter().any(|u| u.face as usize == face) {
+            continue;
+        }
+        let Some([lo, hi]) = edge_reach(record, e, up, &height)? else {
+            return Ok(None);
+        };
+        reach = Some(match reach {
+            Some([a, b]) => [a.min(lo), b.max(hi)],
+            None => [lo, hi],
+        });
+    }
+    Ok(reach)
+}
+
+/// The point on the edges of face `face` of `record` farthest along `travel`, measured square to a
+/// plane with the normal `normal`. `None` as for [`face_reach`].
+fn farthest_on(
+    record: &Record,
+    face: usize,
+    normal: RecordVec3,
+    travel: RecordVec3,
+) -> Result<Option<RecordVec3>> {
+    let up = if normal.dot(travel) < 0.0 {
+        -normal
+    } else {
+        normal
+    };
+    let far = face_reach(record, face, up, |p| p.dot(up))?;
+    Ok(far.map(|[_, far]| up * far))
+}
+
+/// The planes the wall may end past ([`wall_to_next`]), the farthest along its travel first: those
+/// of the faces of the bodies that bound what `met` keeps of it from in front.
+fn floors(wall: &Wall<'_>, met: &Met, travel: RecordVec3) -> Result<Vec<WallFloor>> {
+    let Met { kept, material } = met;
+    let line = wall.line.map(RecordVec3::from);
+    let start = wall.ends.start.first().ok_or(Error::Argument)?;
+    let start = wall.prism.0.face_plane_normal(wall.prism.1, *start)?;
+    let mut floors: Vec<WallFloor> = Vec::new();
+    for &f in &kept.faces {
+        let origin = kept.origins.get(f);
+        if !origin.is_some_and(|o| o.prism.is_empty() && !o.body.is_empty()) {
+            continue;
+        }
+        let angle = kept
+            .body
+            .face_normal_angle_interval_on_arcs(&kept.rorder, f, travel.into())?;
+        if !angle.is_some_and(|[lo, hi]| lo < FACING_ANGLE && hi <= BLOCKING_ANGLE) {
+            continue;
+        }
+        let surface = kept.record.faces.get(f).map(|face| &face.surface);
+        let plane = match (surface, &start) {
+            (
+                Some(Surface::Plane {
+                    origin,
+                    u_axis,
+                    v_axis,
+                }),
+                _,
+            ) => {
+                let (u, v) = (RecordVec3::from(*u_axis), RecordVec3::from(*v_axis));
+                [RecordVec3::from(*origin), u.cross(v)]
+            }
+            (Some(_), Some(start)) => {
+                let normal = RecordVec3::from(start.value);
+                match farthest_on(&kept.record, f, normal, travel)? {
+                    Some(on) => [on, normal],
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        let Some(floor) = WallFloor::new(plane, line, travel, wall.overlap, ON_PAST) else {
+            continue;
+        };
+        if !floors.iter().any(|g| g.is_same(&floor, CAP_ANGLE)) {
+            floors.push(floor);
+        }
+    }
+    floors.sort_by(|a, b| b.travel().total_cmp(&a.travel()));
+    floors.truncate(MAX_FLOORS);
+    let border = material.to_record()?.1;
+    for floor in &mut floors {
+        if let Some(depth) = depth_behind(material, &border, line, travel, floor)? {
+            floor.end_within(depth);
+        }
+    }
+    Ok(floors)
+}
+
+/// The least material of `material` behind `floor`, straight through it, over the points where the
+/// travels from [`FLOOR_STEPS`] equal steps of `line` first meet the material on that plane.
+/// `None` where none does.
+fn depth_behind(
+    material: &Body,
+    order: &Order,
+    line: [RecordVec3; 2],
+    travel: RecordVec3,
+    floor: &WallFloor,
+) -> Result<Option<f64>> {
+    let mut least: Option<f64> = None;
+    for from in even_points(line, FLOOR_STEPS) {
+        let hits = material.face_hits_by_ray(order, from.into(), travel.into())?;
+        let Some(first) = hits.first() else {
+            continue;
+        };
+        if first.enters != Some(true) || !floor.holds(first.point.into(), CAP_ANGLE) {
+            continue;
+        }
+        // (Not along the travel, which may leave the material through the side of a hole.)
+        let through = material.face_hits_by_ray(order, first.point, floor.normal().into())?;
+        let out = through
+            .iter()
+            .find(|h| h.enters == Some(false) && !floor.holds(h.point.into(), CAP_ANGLE));
+        if let Some(out) = out {
+            least = Some(least.map_or(out.distance, |l| l.min(out.distance)));
+        }
+    }
+    Ok(least)
+}
+
+/// The wall ended past `floor` wherever no body stops it before ([`wall_to_next`]); `None` where
+/// that does not close its openings, or leaves an end of it on nothing.
+fn ending_past(
+    wall: &Wall<'_>,
+    bodies: &[(&Body, &Order)],
+    travel: RecordVec3,
+    floor: &WallFloor,
+) -> Result<Option<Next>> {
+    let (prism, order) = wall.prism;
+    let (longer, lorder) = wall.longer;
+    let (lo, hi) = longer.bounds()?;
+    let (square, size) = floor.beyond([lo.into(), hi.into()]);
+    let corners = square.map(<[f64; 3]>::from);
+    let square: Vec<Curve> = corners
+        .into_iter()
+        .zip(corners.into_iter().cycle().skip(1))
+        .map(|(start, end)| Curve::Line { start, end })
+        .collect();
+    let beyond = extrude(
+        &square,
+        floor.normal().into(),
+        size,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )?;
+    let (_, border) = beyond.to_record()?;
+    let opening = bodies.len();
+    let with: Vec<(&Body, &Order)> = bodies.iter().copied().chain([(&beyond, &border)]).collect();
+    let along = travel.into();
+    let (found, _) = to_next(prism, order, wall.ends, &with, along, false, Some(floor))?;
+    let ToNext::Stopped(mut next) = found else {
+        return Ok(None);
+    };
+    let open = |f: &NextFace| matches!(f, NextFace::Body { body, .. } if *body == opening);
+    // Where the wall's flat ends in openings reach an end of its line.
+    let mut reaching = Vec::new();
+    let (made, morder) = Body::from_record(&next.record, true)?;
+    for (e, edge) in next.record.edges.iter().enumerate() {
+        let of = |f: u32| next.from.get(f as usize);
+        let meets = |wanted: &dyn Fn(&NextFace) -> bool| {
+            edge.uses.iter().filter_map(|u| of(u.face)).any(wanted)
+        };
+        if meets(&open) && meets(&|f| matches!(f, NextFace::Prism(p) if wall.sides.contains(p))) {
+            reaching.push(made.edge_middle(&morder, e)?);
+        }
+    }
+    if !reaching.is_empty() {
+        let (cur, material) = tagged(longer, lorder, &PrismEnds::default(), &with)?;
+        let Some(air) = boolean(cur, material, BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        let (record, rorder) = air.to_record()?;
+        let origins = air.carried::<Origin>(&rorder)?.faces;
+        let origin = |f: usize| origins.get(f).and_then(Option::as_ref);
+        let reach = vertex_match_tolerance(largest_tolerance(&record), size);
+        for p in reaching {
+            let end = air.face_at(&rorder, p, reach)?;
+            let end =
+                end.filter(|&f| origin(f).is_some_and(|o| o.body.iter().any(|b| b.0 == opening)));
+            let Some(end) = end else {
+                return Ok(None);
+            };
+            let runs_out = |f: usize| {
+                origin(f).is_some_and(|o| wall.longer_sides.iter().any(|s| o.prism.contains(s)))
+            };
+            if record.edges.iter().any(|e| {
+                let faces = || e.uses.iter().map(|u| u.face as usize);
+                faces().any(|f| f == end) && faces().any(runs_out)
+            }) {
+                return Ok(None);
+            }
+        }
+    }
+    for from in &mut next.from {
+        if open(from) {
+            *from = NextFace::Opening;
+        }
+    }
+    next.hit.retain(|&b| b != opening);
+    Ok(Some(next))
+}
+
+/// What a prism refused To Next keeps of itself before it is refused ([`to_next`]).
+struct Met {
+    kept: Kept,
+    /// The bodies in its way, united.
+    material: Body,
+}
+
+/// The prism and the bodies in its way united, both tagged with their [`Origin`]s.
+fn tagged(
     prism: &Body,
     order: &Order,
     ends: &PrismEnds,
     bodies: &[(&Body, &Order)],
-    along: [f64; 3],
-    cut: bool,
-) -> Result<ToNext> {
-    runs(bodies, along)?;
-    let past = |of: &[usize], count: usize| of.iter().any(|&i| i >= count);
-    if past(&ends.start, order.faces.len())
-        || past(&ends.far, order.faces.len())
-        || past(&ends.tip, order.edges.len())
-    {
-        return Err(Error::Argument);
-    }
+) -> Result<(Body, Body)> {
     provenance::take::<Origin>()?;
     let (cur, mapped) = prism.copy_with_order(order)?;
     let faces = (0..mapped.faces.len()).map(|i| {
@@ -1350,7 +1677,31 @@ fn to_next(
         tool.attach(&tmapped, tags)?;
         tools.push(tool);
     }
-    let material = union_all(tools)?;
+    Ok((cur, union_all(tools)?))
+}
+
+/// [`prism_to_next`], or with `cut` the same for the tool of a cut ([`cut_to_next`]). With `floor`,
+/// a face that lies past that plane may look back: the side of an opening the prism ends in.
+///
+/// Where a part of the prism in air misses the bodies or runs on past one, also what was kept of it.
+fn to_next(
+    prism: &Body,
+    order: &Order,
+    ends: &PrismEnds,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+    cut: bool,
+    floor: Option<&WallFloor>,
+) -> Result<(ToNext, Option<Met>)> {
+    runs(bodies, along)?;
+    let past = |of: &[usize], count: usize| of.iter().any(|&i| i >= count);
+    if past(&ends.start, order.faces.len())
+        || past(&ends.far, order.faces.len())
+        || past(&ends.tip, order.edges.len())
+    {
+        return Err(Error::Argument);
+    }
+    let (cur, material) = tagged(prism, order, ends, bodies)?;
     let air = boolean(cur.copy()?, material.copy()?, BooleanOp::Subtract)?;
     let inside = intersect_copies(&cur, &material)?;
     let air = air.map(starting).transpose()?.flatten();
@@ -1358,7 +1709,7 @@ fn to_next(
     let (kept, is_inside) =
         match (air, inside) {
             (Some(_), Some(k)) if cut => (k, true),
-            (Some(_), Some(_)) => return Ok(ToNext::Mixed),
+            (Some(_), Some(_)) => return Ok((ToNext::Mixed, None)),
             (Some(k), None) => (k, false),
             (None, Some(k)) => (k, true),
             (None, None) => return Err(Error::Internal(
@@ -1366,87 +1717,109 @@ fn to_next(
                     .into(),
             )),
         };
-    let Kept {
-        body,
-        record,
-        rorder,
-        origins,
-        regions,
-        faces,
-        tip,
-    } = kept;
-    // A part that runs on to the far cap or the tip met nothing: told first, as the plainest
-    // reason.
-    let mut missed = tip;
-    for &f in &faces {
-        if origins.get(f).is_some_and(|o| o.far && !o.start) {
-            let edge = record
-                .edges
-                .iter()
-                .position(|e| e.uses.iter().any(|u| u.face as usize == f))
-                .ok_or_else(|| Error::Internal("extrude_to_next: a far cap with no edge".into()))?;
-            missed = Some(edge);
-            break;
-        }
-    }
-    if let Some(edge) = missed {
-        return Ok(ToNext::Missed {
-            near: body.edge_middle(&rorder, edge)?,
-        });
-    }
-    let mut hit = BTreeSet::new();
-    for &f in &faces {
-        let origin = origins.get(f).ok_or_else(|| {
-            Error::Internal(
-                "extrude_to_next: a face comes from neither the prism nor a body".into(),
-            )
-        })?;
-        if origin.start || (!origin.prism.is_empty() && origin.body.is_empty()) {
-            continue;
-        }
-        let Some(&(b, bf)) = origin.body.first() else {
-            return Err(Error::Internal(
-                "extrude_to_next: a face comes from neither the prism nor a body".into(),
-            ));
-        };
-        match body.face_normal_angle_interval_on_arcs(&rorder, f, along)? {
-            None => return Ok(ToNext::Unproved { body: b, face: bf }),
-            Some([_, hi]) if hi > BLOCKING_ANGLE => {
-                return Ok(ToNext::RunsOnPast { body: b, face: bf });
+    let found = kept.judged(is_inside, along, floor)?;
+    let refused = !is_inside && !matches!(found, ToNext::Stopped(_));
+    Ok((found, refused.then_some(Met { kept, material })))
+}
+
+impl Kept {
+    /// What the lumps kept of a prism run along `along` are ([`to_next`]).
+    fn judged(
+        &self,
+        is_inside: bool,
+        along: [f64; 3],
+        floor: Option<&WallFloor>,
+    ) -> Result<ToNext> {
+        let Kept {
+            body,
+            record,
+            rorder,
+            origins,
+            regions,
+            faces,
+            tip,
+        } = self;
+        // A part that runs on to the far cap or the tip met nothing: told first, as the plainest
+        // reason.
+        let mut missed = *tip;
+        for &f in faces {
+            if origins.get(f).is_some_and(|o| o.far && !o.start) {
+                let edge = record
+                    .edges
+                    .iter()
+                    .position(|e| e.uses.iter().any(|u| u.face as usize == f))
+                    .ok_or_else(|| {
+                        Error::Internal("extrude_to_next: a far cap with no edge".into())
+                    })?;
+                missed = Some(edge);
+                break;
             }
-            Some(_) => {}
         }
-        // A body face a prism wall lies on bounds the side, not the end.
-        if origin.prism.is_empty() {
-            hit.extend(origin.body.iter().map(|(b, _)| *b));
+        if let Some(edge) = missed {
+            return Ok(ToNext::Missed {
+                near: body.edge_middle(rorder, edge)?,
+            });
         }
-    }
-    let part = record
-        .part(&regions)
-        .map_err(|e| Error::Internal(format!("extrude_to_next: the kept lumps: {e}")))?;
-    let from = part
-        .faces
-        .iter()
-        .map(|&f| {
-            let o = origins.get(f as usize)?;
-            match (o.prism.first(), o.body.first()) {
-                (Some(&p), _) => Some(NextFace::Prism(p)),
-                (None, Some(&(body, face))) => Some(NextFace::Body { body, face }),
-                (None, None) => None,
+        let mut hit = BTreeSet::new();
+        for &f in faces {
+            let origin = origins.get(f).ok_or_else(|| {
+                Error::Internal(
+                    "extrude_to_next: a face comes from neither the prism nor a body".into(),
+                )
+            })?;
+            if origin.start || (!origin.prism.is_empty() && origin.body.is_empty()) {
+                continue;
             }
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| {
-            Error::Internal(
-                "extrude_to_next: a face comes from neither the prism nor a body".into(),
-            )
-        })?;
-    Ok(ToNext::Stopped(Next {
-        record: part.brep,
-        from,
-        hit: hit.into_iter().collect(),
-        inside: is_inside,
-    }))
+            let Some(&(b, bf)) = origin.body.first() else {
+                return Err(Error::Internal(
+                    "extrude_to_next: a face comes from neither the prism nor a body".into(),
+                ));
+            };
+            // Past a wall's floor a face may look back: a side of the opening the wall ends in.
+            let let_past = match floor {
+                Some(floor) => lies_past(floor, record, f)?,
+                None => false,
+            };
+            match body.face_normal_angle_interval_on_arcs(rorder, f, along)? {
+                _ if let_past => {}
+                None => return Ok(ToNext::Unproved { body: b, face: bf }),
+                Some([_, hi]) if hi > BLOCKING_ANGLE => {
+                    return Ok(ToNext::RunsOnPast { body: b, face: bf });
+                }
+                Some(_) => {}
+            }
+            // A body face a prism wall lies on bounds the side, not the end.
+            if origin.prism.is_empty() {
+                hit.extend(origin.body.iter().map(|(b, _)| *b));
+            }
+        }
+        let part = record
+            .part(regions)
+            .map_err(|e| Error::Internal(format!("extrude_to_next: the kept lumps: {e}")))?;
+        let from = part
+            .faces
+            .iter()
+            .map(|&f| {
+                let o = origins.get(f as usize)?;
+                match (o.prism.first(), o.body.first()) {
+                    (Some(&p), _) => Some(NextFace::Prism(p)),
+                    (None, Some(&(body, face))) => Some(NextFace::Body { body, face }),
+                    (None, None) => None,
+                }
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                Error::Internal(
+                    "extrude_to_next: a face comes from neither the prism nor a body".into(),
+                )
+            })?;
+        Ok(ToNext::Stopped(Next {
+            record: part.brep,
+            from,
+            hit: hit.into_iter().collect(),
+            inside: is_inside,
+        }))
+    }
 }
 
 /// The lumps of a boolean's result that hold a piece of a To Next prism's start cap
@@ -2381,6 +2754,150 @@ mod tests {
                 panic!("not missed: {found:?}");
             };
             assert!((near[1] - end).abs() < 1e-9, "{near:?}");
+        }
+    }
+
+    /// What [`wall_to_next`] finds for a wall 2 thick (y = 19 to 21) from the line x = `run` at
+    /// z = 15, run on by 40 along `along`, with an overlap of `overlap`.
+    fn wall_over(run: [f64; 2], along: [f64; 3], overlap: f64, bodies: &[&Body]) -> ToNext {
+        let far = |x: f64, y: f64| [x + 40.0 * along[0], y, 15.0 + 40.0 * along[2]];
+        let wall = |[a, b]: [f64; 2]| {
+            let corners = [[a, 19.0, 15.0], [b, 19.0, 15.0], far(b, 19.0), far(a, 19.0)];
+            let next = corners.into_iter().cycle().skip(1);
+            let lines = corners.into_iter().zip(next);
+            let section: Vec<Curve> = lines
+                .map(|(start, end)| Curve::Line { start, end })
+                .collect();
+            let across = [0.0, 1.0, 0.0];
+            let wall = extrude(&section, across, 2.0, 0.0, DraftCorner::Curvature, true).unwrap();
+            let (_, order) = wall.to_record().unwrap();
+            let face = |p| wall.face_at(&order, p, 1e-9).unwrap().unwrap();
+            let end = |x: f64| face([x + 20.0 * along[0], 20.0, 15.0 + 20.0 * along[2]]);
+            let middle = 0.5 * (a + b);
+            let ends = PrismEnds {
+                start: vec![face([middle, 20.0, 15.0])],
+                far: vec![face(far(middle, 20.0))],
+                tip: Vec::new(),
+            };
+            let sides = [end(a), end(b)];
+            (wall, order, ends, sides)
+        };
+        let (prism, order, ends, sides) = wall(run);
+        let (longer, lorder, _, longer_sides) = wall([run[0] - 90.0, run[1] + 90.0]);
+        let wall = Wall {
+            prism: (&prism, &order),
+            ends: &ends,
+            sides: &sides,
+            longer: (&longer, &lorder),
+            longer_sides: &longer_sides,
+            line: run.map(|x| [x, 20.0, 15.0]),
+            overlap,
+        };
+        let orders: Vec<Order> = bodies.iter().map(|b| b.to_record().unwrap().1).collect();
+        let with: Vec<(&Body, &Order)> = bodies.iter().copied().zip(orders.iter()).collect();
+        wall_to_next(&wall, &with, along).unwrap()
+    }
+
+    /// A 40 x 40 plate from z = 5 - `deep` up to z = 5, with holes of these `[x, y, radius]`.
+    fn plate_with_holes(deep: f64, holes: &[[f64; 3]]) -> Body {
+        let plate = make_box([0.0, 0.0, 5.0 - deep], [40.0, 40.0, deep]).unwrap();
+        holes.iter().fold(plate, |plate, &[x, y, r]| {
+            let hole = make_cylinder([x, y, -5.0], r, 20.0).unwrap();
+            boolean(plate, hole, BooleanOp::Subtract).unwrap().unwrap()
+        })
+    }
+
+    /// asin(1 / 3), the double nearest it.
+    const ASIN_THIRD: f64 = 0.339_836_909_454_121_94;
+
+    /// A wall 20 x 2 falls 10 onto a plate: 400. Over a hole it ends 1 past the plate's top, which
+    /// adds the hole's part under the wall: pi r r for a small hole wherever it is, half of that
+    /// under the wall's end, and for a hole of radius 3 the strip 2 wide of its disc,
+    /// 2 (2 sqrt 2 + 9 asin(1 / 3)). In a plate 1 thick it ends halfway, and a body behind the plate
+    /// adds nothing. Leaning 3 along the line for 4 down it goes 0.8 deep into a hole.
+    #[test]
+    fn a_wall_over_a_hole_ends_past_the_face_beside_it() {
+        all_fixes();
+        let small = std::f64::consts::PI * 0.09;
+        let strip = 2.0 * (2.0 * std::f64::consts::SQRT_2 + 9.0 * ASIN_THIRD);
+        let down = [0.0, 0.0, -1.0];
+        let lean = [0.6, 0.0, -0.8];
+        for (deep, holes, along, more) in [
+            (5.0, vec![[20.0, 20.0, 0.3]], down, small),
+            (5.0, vec![[17.3, 20.0, 0.3]], down, small),
+            (5.0, vec![[10.0, 20.0, 0.3]], down, 0.5 * small),
+            (5.0, vec![[20.0, 20.0, 3.0]], down, strip),
+            (
+                5.0,
+                vec![[14.0, 20.0, 0.3], [20.0, 20.0, 3.0]],
+                down,
+                small + strip,
+            ),
+            (1.0, vec![[20.0, 20.0, 0.3]], down, 0.5 * small),
+            (5.0, vec![[30.0, 20.0, 0.3]], lean, 0.8 * small),
+            (5.0, vec![[27.3, 20.0, 0.3]], lean, 0.8 * small),
+            (
+                5.0,
+                vec![[24.0, 20.0, 0.3], [30.0, 20.0, 3.0]],
+                lean,
+                0.8 * (small + strip),
+            ),
+        ] {
+            let plate = plate_with_holes(deep, &holes);
+            let behind = make_box([0.0, 0.0, -20.0], [80.0, 40.0, 10.0]).unwrap();
+            for bodies in [vec![&plate], vec![&behind, &plate]] {
+                let found = wall_over([10.0, 30.0], along, 1.0, &bodies);
+                let ToNext::Stopped(next) = &found else {
+                    panic!("{deep} {holes:?} {along:?}: {found:?}");
+                };
+                let ends = next
+                    .from
+                    .iter()
+                    .filter(|f| **f == NextFace::Opening)
+                    .count();
+                assert_eq!(ends, holes.len(), "{deep} {holes:?} {along:?}");
+                let (volume, hit, inside) = kept(found);
+                assert!(
+                    (volume - 400.0 - more).abs() < 1e-6 && hit == [bodies.len() - 1] && !inside,
+                    "{deep} {holes:?} {along:?}: {volume} {hit:?}, not {}",
+                    400.0 + more
+                );
+            }
+        }
+    }
+
+    /// The same wall over two posts with tops at z = 5 bridges the gap between them, 1 deep: 10 x 2
+    /// more. Its end may lie in the gap (15 of it) when a post follows beyond. Where nothing does,
+    /// or beside a hole one end lies past the plate's edge, that end stands on nothing.
+    #[test]
+    fn a_wall_ends_in_an_opening_only_where_the_bodies_go_on_beyond_it() {
+        all_fixes();
+        let down = [0.0, 0.0, -1.0];
+        let post = |x: f64| make_box([x, 0.0, -10.0], [10.0, 40.0, 15.0]).unwrap();
+        let run = [10.0, 30.0];
+        for (other, more) in [(25.0, 20.0), (35.0, 30.0)] {
+            let posts = union_all(vec![post(5.0), post(other), {
+                make_box([5.0, 0.0, -12.0], [other + 5.0, 40.0, 2.0]).unwrap()
+            }]);
+            // (The floor between the posts, at z = -10, is met first: 15 lower than their tops.)
+            let (volume, ..) = kept(wall_over(run, down, 1.0, &[&posts.unwrap()]));
+            assert!(
+                (volume - 400.0 - 15.0 * more).abs() < 1e-6,
+                "{other}: {volume}"
+            );
+            let (one, two) = (post(5.0), post(other));
+            let found = wall_over(run, down, 1.0, &[&one, &two]);
+            let (volume, ..) = kept(found);
+            assert!((volume - 400.0 - more).abs() < 1e-6, "{other}: {volume}");
+        }
+        for (run, body) in [
+            (run, post(5.0)),
+            ([10.0, 50.0], plate_with_holes(5.0, &[])),
+            ([10.0, 50.0], plate_with_holes(5.0, &[[20.0, 20.0, 0.3]])),
+            ([-10.0, 30.0], plate_with_holes(5.0, &[[20.0, 20.0, 3.0]])),
+        ] {
+            let found = wall_over(run, down, 1.0, &[&body]);
+            assert!(matches!(found, ToNext::Missed { .. }), "{run:?}: {found:?}");
         }
     }
 

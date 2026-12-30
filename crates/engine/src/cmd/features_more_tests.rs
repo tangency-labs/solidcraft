@@ -971,6 +971,159 @@ fn inclined_rib_checks_every_wall_and_never_substitutes_a_missing_direction() {
     assert!(s.execute("solid.rib", &p).is_err());
 }
 
+/// A 40 x 40 plate `deep` thick with its top at z = 5, holes of these `[x, y, radius]` through it,
+/// and the lines `l1`, `l2`... of the sketch `R` 10 above that top.
+fn plate_with_holes(deep: f64, holes: &[[f64; 3]], lines: &[[[f64; 2]; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": deep, "corner": [0, 0, 5.0 - deep], "body_name": "Base"}));
+    for [x, y, radius] in holes {
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 20, "base": [x, y, -10], "operation": "cut", "targets": ["Base"]}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+    for (i, points) in lines.iter().enumerate() {
+        run(&mut s, "sketch.line", json!({"points": points, "ids": [format!("l{}", i + 1)]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The strip 2 wide through the middle of a disc of radius 3: 2 (sqrt 8 + 9 asin(1 / 3)).
+fn strip_of_a_hole() -> f64 {
+    2.0 * (8.0_f64.sqrt() + 9.0 * (1.0_f64 / 3.0).det_asin())
+}
+
+/// A wall 20 x 2 x 10 (400) straight down onto a plate with holes under it: along the vector
+/// (0, 0, -1) it was refused where the sketch normal made it (#44749). Both make the same wall now:
+/// in a hole it ends 1 past the plate's top, half its thickness, or halfway through a thinner
+/// plate, whether the hole is on one of the points the normal looks at (x = 20) or between two
+/// (17.3), under an end of the wall, wider than the wall or one of several.
+#[test]
+fn a_wall_along_a_vector_over_holes_is_the_one_along_the_normal() {
+    let small = std::f64::consts::PI * 0.09;
+    let (disc, strip) = (std::f64::consts::PI * 9.0, strip_of_a_hole());
+    let (one, two) = ([[10.0, 20.0], [30.0, 20.0]], [[10.0, 8.0], [30.0, 8.0]]);
+    let mut wrong = Vec::new();
+    for (deep, holes, web, removed, filled) in [
+        (5.0, vec![[20.0, 20.0, 0.3]], false, small, small),
+        (5.0, vec![[17.3, 20.0, 0.3]], false, small, small),
+        (5.0, vec![[10.0, 20.0, 0.3]], false, small, 0.5 * small),
+        (5.0, vec![[20.0, 20.0, 3.0]], false, disc, strip),
+        (5.0, vec![[13.1, 20.0, 0.3], [20.0, 20.0, 3.0], [27.0, 20.0, 0.3]], false, disc + 2.0 * small, strip + 2.0 * small),
+        (1.0, vec![[20.0, 20.0, 0.3]], false, small, 0.5 * small),
+        (5.0, vec![[20.0, 20.0, 3.0], [17.3, 8.0, 0.3]], true, disc + small, strip + small),
+    ] {
+        let walls = if web { 2.0 } else { 1.0 };
+        let expected = 1600.0 * deep - deep * removed + 400.0 * walls + filled;
+        let (command, lines, ids) = if web { ("solid.web", vec![one, two], json!(["l1", "l2"])) } else { ("solid.rib", vec![one], json!(["l1"])) };
+        for params in [
+            json!({"direction": "normal"}),
+            json!({"direction": "custom", "growth": [0, 0, -1]}),
+            json!({"direction": "custom", "growth": [0, 0, 3], "flip": true}),
+            json!({"direction": "custom", "growth": {"axis": "Z"}, "flip": true}),
+        ] {
+            let mut s = plate_with_holes(deep, &holes, &lines);
+            let mut p = params.clone();
+            p["sketch"] = json!("R");
+            p["curves"] = ids.clone();
+            p["thickness"] = json!(2);
+            if let Err(e) = s.execute(command, &p) {
+                wrong.push(format!("{deep} {holes:?} {params}: {e}"));
+                continue;
+            }
+            for s in [&s, &Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())] {
+                let state = s.model.state();
+                assert!(state.bodies.len() == 1 && state.bodies[0].body.validity().is_empty(), "{deep} {holes:?} {params}");
+                let made = body_volume(s, "Base");
+                if rel(made, expected) > 1e-9 {
+                    wrong.push(format!("{deep} {holes:?} {params}: {made}, not {expected}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Leaning 3 along the line or across it for 4 down, the wall still stands on the plate over 20 of
+/// line and 10 of height, 2 thick along the line and 2 / 0.8 = 2.5 across: 400 or 500. It travels
+/// 1 on into a hole, 0.8 down. A second plate behind the first changes nothing, nor does a draft
+/// change that it is built.
+#[test]
+fn a_leaning_wall_ends_just_inside_a_hole_wherever_the_hole_is() {
+    let small = std::f64::consts::PI * 0.09;
+    let (disc, strip) = (std::f64::consts::PI * 9.0, strip_of_a_hole());
+    for (growth, wall, hole, filled) in [
+        ([3, 0, -4], 400.0, [27.5, 20.0, 0.3], small),
+        ([3, 0, -4], 400.0, [24.8, 20.0, 0.3], small),
+        ([3, 0, -4], 400.0, [27.5, 20.0, 3.0], strip),
+        ([0, 3, -4], 500.0, [20.0, 27.5, 0.3], small),
+        ([0, 3, -4], 500.0, [17.3, 27.5, 0.3], small),
+    ] {
+        for behind in [false, true] {
+            let mut s = plate_with_holes(5.0, &[hole], &[[[10.0, 20.0], [30.0, 20.0]]]);
+            if behind {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [0, 0, -15], "length": 60, "width": 60, "height": 5, "operation": "new", "body_name": "Behind"}),
+                );
+            }
+            let mut p = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "custom", "growth": growth});
+            run(&mut s, "solid.rib", p.clone());
+            let removed = if hole[2] > 1.0 { disc } else { small };
+            let expected = 8000.0 - 5.0 * removed + wall + 0.8 * filled;
+            assert!(rel(body_volume(&s, "Base"), expected) < 1e-9, "{growth:?} {hole:?} {behind}: {}, not {expected}", body_volume(&s, "Base"));
+            run(&mut s, "edit.undo", json!({}));
+            p["draft"] = json!("2 deg");
+            run(&mut s, "solid.rib", p);
+            assert!(body_volume(&s, "Base") > expected && s.model.state().bodies.iter().all(|b| b.body.validity().is_empty()), "{growth:?} {hole:?}");
+        }
+    }
+}
+
+/// A line rising 20 over its 20 mm, 2 thick, straight down onto the plate below: 20 x 2 x 13 on
+/// average. The hole under its low end is filled 1 deep below the plate's top, as one under any
+/// other place, not down to what the high end's travel would reach there.
+#[test]
+fn a_wall_from_a_sloped_line_ends_at_the_plate_over_a_hole_too() {
+    let small = std::f64::consts::PI * 0.09;
+    for x in [12.0, 20.0, 28.0] {
+        let mut s = plate_with_holes(5.0, &[[x, 20.0, 0.3]], &[]);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 8], [30, 28]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch": "Side", "curves": ["l1"], "thickness": 2, "direction": "custom", "growth": [0, 0, -1]}));
+        let expected = 8000.0 - 5.0 * small + 520.0 + small;
+        assert!(rel(body_volume(&s, "Base"), expected) < 1e-9, "{x}: {}, not {expected}", body_volume(&s, "Base"));
+    }
+}
+
+/// A slot right across the plate is an opening the wall bridges, 5 x 2 x 1 more. Past the plate's
+/// edge there is no support: the wall is refused by name and nothing is added, with a hole under
+/// the rest of it too, and so is one that misses the plate or has it behind.
+#[test]
+fn a_wall_along_a_vector_past_the_edge_of_its_support_is_still_refused() {
+    let wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "custom", "growth": [0, 0, -1]});
+    let mut s = plate_with_holes(5.0, &[], &[[[10.0, 20.0], [30.0, 20.0]]]);
+    run(&mut s, "solid.box", json!({"corner": [18, -5, -5], "length": 5, "width": 50, "height": 20, "operation": "cut", "targets": ["Base"]}));
+    run(&mut s, "solid.rib", wall.clone());
+    assert!(rel(volume(&mut s), 7000.0 + 400.0 + 10.0) < 1e-9, "{}", volume(&mut s));
+    for (holes, line, growth) in [
+        (vec![], [[20.0, 20.0], [50.0, 20.0]], -1),
+        (vec![[25.0, 20.0, 0.3]], [[20.0, 20.0], [50.0, 20.0]], -1),
+        (vec![[20.0, 20.0, 3.0]], [[-10.0, 20.0], [30.0, 20.0]], -1),
+        (vec![[20.0, 20.0, 0.3]], [[50.0, 20.0], [70.0, 20.0]], -1),
+        (vec![[20.0, 20.0, 0.3]], [[10.0, 20.0], [30.0, 20.0]], 1),
+    ] {
+        let mut s = plate_with_holes(5.0, &holes, &[line]);
+        let before = s.doc.to_json();
+        let mut p = wall.clone();
+        p["growth"] = json!([0, 0, growth]);
+        let e = s.execute("solid.rib", &p).unwrap_err().to_string();
+        assert!(e.contains("does not reach a support across `l1`"), "{holes:?} {line:?}: {e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
 /// A straight wall 20 long, from z = 15 down to a plate at z = 5. Each side inclines
 /// independently, with 2 mm at the sketch and 2 + 20 tan(a) at the root for a +Z pull.
 /// The ends stay square. A crossing web's overlap is the integral of the squared width.
