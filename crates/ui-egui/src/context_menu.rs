@@ -5493,7 +5493,9 @@ mod tests {
         assert!(!error(&h), "{:?}", h.app.status);
         assert_eq!(h.app.menu.target, Target::VisualStyle);
         assert!(h.app.viewport.context_menu.is_some());
-        assert_eq!(items(&h.app, &Target::VisualStyle).len(), 3);
+        // A wireframe has no edge options: the three modes, then the switch for the bodies' own styles.
+        let labels: Vec<_> = items(&h.app, &Target::VisualStyle).into_iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Shaded", "Shaded with edges", "Wireframe", "", "Use body styles"]);
         assert_eq!(items(&h.app, &Target::VisualStyle).iter().find(|i| i.label == "Wireframe").unwrap().checked, Some(true));
         // The drop-down closes on a pick, so the toggle is checked with the opener's rect directly.
         let button = egui::Rect::from_min_size(egui::pos2(40.0, 60.0), egui::vec2(28.0, 28.0));
