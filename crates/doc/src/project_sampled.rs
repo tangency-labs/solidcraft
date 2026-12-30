@@ -113,7 +113,6 @@ fn held_section(
     by_name: bool,
     sampled: &dyn Fn() -> Option<Resolved>,
 ) -> Option<Resolved> {
-    use solidcraft_math::Vec2Geom as _;
     use solidcraft_values::Vec2;
     let mut needed = sk.offset_sources();
     needed.extend(sketch_id.map(|id| picked_curves(doc, id)).unwrap_or_default());
@@ -132,14 +131,7 @@ fn held_section(
     let lines: Vec<[Vec2; 2]> = held.iter().map(|g| if let LinkGeom::Line(a, b) = g { Some([*a, *b]) } else { None }).collect::<Option<_>>()?;
     let section: Vec<Vec<Vec2>> = exact.geom.iter().map(crate::project3d::link_polyline).collect();
     let pieces: Vec<[Vec2; 2]> = section.iter().flat_map(|line| line.windows(2)).filter_map(|w| <[Vec2; 2]>::try_from(w).ok()).collect();
-    let near = |p: Vec2, of: &[[Vec2; 2]]| {
-        of.iter().any(|[a, b]| {
-            let along = *b - *a;
-            let len2 = along.dot(along);
-            let t = if len2 > 0.0 { ((p - *a).dot(along) / len2).clamp(0.0, 1.0) } else { 0.0 };
-            (*a + along * t).dist(p) <= reach
-        })
-    };
+    let near = |p: Vec2, of: &[[Vec2; 2]]| of.iter().any(|[a, b]| solidcraft_math::polyline::point_segment_distance(p, *a, *b) <= reach);
     let on_section = lines.iter().all(|[a, b]| near(*a, &pieces) && near((*a + *b) * 0.5, &pieces) && near(*b, &pieces));
     if lines.is_empty() || !on_section || !section.iter().flatten().all(|p| near(*p, &lines)) {
         return None;

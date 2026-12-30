@@ -2754,9 +2754,8 @@ fn revolved_sheet(
 /// Whether `s` is a line square to the axis direction `d`: turned about the axis, a flat ring.
 fn square_to(s: &Seg2, d: Vec2) -> bool {
     let Seg2::Line { a, b } = *s else { return false };
-    let t = b - a;
-    let len = (t.x * t.x + t.y * t.y).sqrt();
-    len > 0.0 && ((t.x * d.x + t.y * d.y) / len).abs() < 1e-9
+    let flat = |v: Vec2| xv(Vec3::new(v.x, v.y, 0.0));
+    flat(b - a).is_perpendicular_to(flat(d), 1e-9)
 }
 
 /// The sides of a legacy revolve's walls after a full turn (APP-163, decision 237). The pin faces
@@ -2774,7 +2773,7 @@ fn one_side_by_majority<'a>(raw: Vec<Side>, along: Vec<Side>, seg: impl Fn(usize
         }
         // None: a line on the axis, which leaves no wall.
         let own = raw.iter().find(|r| r.0 == segment)?.2;
-        Some((own.dot(side) > 0.0) != square_to(s, d))
+        Some((xv(own).alignment(xv(side), std::f64::consts::FRAC_PI_3) == Alignment::Same) != square_to(s, d))
     };
     let votes: Vec<bool> = along.iter().filter_map(|&(segment, _, side)| vote(segment, side)).collect();
     let Some(&first) = votes.first() else { return Vec::new() };
