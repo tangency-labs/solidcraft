@@ -1017,6 +1017,24 @@ fn as_it_goes_out(e: solidcore::SolidError) -> solidcore::Result<Error> {
     Ok(crate::session::noted(&e, told))
 }
 
+/// The run's answer for `edit`, the outcome of the cusp heal's edit: what it healed, the failure that
+/// [`goes_out`] as it is, or any other one in words, as a heal that could not run. It is one function
+/// so that a test takes the heal's own branch: no body is known whose edit meets a defect (#40645
+/// review). Pinned by `a_defect_is_the_answer_of_the_cusp_heals_run`.
+///
+/// # Errors
+///
+/// A stop, as it is.
+fn healed_or_why<T>(
+    edit: solidcore::Result<T>,
+) -> solidcore::Result<Result<std::result::Result<T, String>>> {
+    match edit {
+        Ok(healed) => Ok(Ok(Ok(healed))),
+        Err(e) if goes_out(&e) => as_it_goes_out(e).map(Err),
+        Err(e) => Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
+    }
+}
+
 /// [`heal_curve_cusps`], with the body's check and the proof of what its result must be worked
 /// out beside the heal's own edit, as [`heal_tolerance_defects_beside`] works them out.
 ///
@@ -1079,12 +1097,13 @@ pub fn heal_curve_cusps_beside(
                 }
                 (a, expect_copy, copies, tolerances, max_orig_tol)
             };
-            let healed = match edit_brep(k, &mut a, |k, b, scope| {
+            let edit = edit_brep(k, &mut a, |k, b, scope| {
                 kernel_heal_curve_cusps(k, b, scope.env)
-            }) {
-                Ok(h) => h,
-                Err(e) if goes_out(&e) => return as_it_goes_out(e).map(Err),
-                Err(e) => return Ok(Ok(Err(format!("the cusp heal failed: {e}")))),
+            });
+            let healed = match healed_or_why(edit)? {
+                Ok(Ok(healed)) => healed,
+                Ok(Err(why)) => return Ok(Ok(Err(why))),
+                Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(Ok((
                 a,
@@ -1718,6 +1737,37 @@ mod tests {
             operation,
             reason
         }));
+    }
+
+    /// #40645 (review): the branch the heal takes for the outcome of its edit. With only a stop let
+    /// out there, the defect comes back as the words of a heal that could not run.
+    #[test]
+    fn a_defect_is_the_answer_of_the_cusp_heals_run() {
+        use super::healed_or_why;
+        use solidcore::error::topology::TopologyFailure;
+        use solidcore::SolidError;
+        let why = "a loop lost its edge";
+        let defect = SolidError::topology("test", TopologyFailure::Defect { why });
+        let said = healed_or_why::<()>(Err(defect)).unwrap().unwrap_err();
+        assert!(
+            said.is_own_defect() && said.to_string().contains(why),
+            "{said}"
+        );
+        // a refusal of the body is a heal that could not run, said in words
+        let refusal = SolidError::InvalidInput {
+            operation: "test",
+            reason: "no such edge",
+        };
+        let words = healed_or_why::<()>(Err(refusal)).unwrap().unwrap();
+        assert!(
+            words
+                .as_ref()
+                .is_err_and(|w| w.starts_with("the cusp heal failed: ")),
+            "{words:?}"
+        );
+        let stop = SolidError::cancelled("test");
+        assert_eq!(healed_or_why::<()>(Err(stop.clone())).unwrap_err(), stop);
+        assert_eq!(healed_or_why(Ok(3)).unwrap().unwrap(), Ok(3));
     }
 
     #[test]
