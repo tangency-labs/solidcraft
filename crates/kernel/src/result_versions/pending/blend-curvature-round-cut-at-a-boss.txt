@@ -1,1 +1,1 @@
-blend: a curvature-continuous round over a pin or cone standing higher than the round is cut at its wall at any part size, where some sizes ran the round on inside the pin and counted its volume twice (#39095)
+blend: a curvature-continuous round over a pin or cone standing higher than the round is cut at its wall at any part size, where some sizes ran the round on inside the pin and counted its volume twice, and small parts were refused (#39095)

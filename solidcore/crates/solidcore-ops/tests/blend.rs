@@ -43252,7 +43252,9 @@ fn a_wide_round_over_a_short_boss_loses_nothing_of_itself() {
 /// then ran on whole inside the boss, whose volume there was counted twice (539 mm³ too much and a
 /// face too many at the first size, with no error). The part is the one made with the round first
 /// and the boss after, which joins them with a boolean; the first size's volume is the report's.
-/// The 200 long part was right before.
+/// The 200 long part was right before. The 40 and 10 long parts were refused: a point of the
+/// round's sheet beside its rail was within the trim's tolerance of the floor, which a curvature
+/// round leaves with the cube of the distance, and the whole sheet was taken for lying on it.
 #[test]
 fn a_curvature_round_is_cut_at_the_wall_of_a_taller_boss_at_any_part_size() {
     all_fixes();
@@ -43268,6 +43270,9 @@ fn a_curvature_round_is_cut_at_the_wall_of_a_taller_boss_at_any_part_size() {
         (2.5, 30.0, 13.0, -125.0, false),
         (2.5, 40.0, 15.0, -130.0, true),
         (0.5, 30.0, 13.0, -125.0, false),
+        (0.1, 20.0, 9.0, -118.0, false),
+        (0.1, 20.0, 9.0, -118.0, true),
+        (0.025, 25.0, 12.0, -122.0, false),
     ] {
         let what = format!("scale {s}, round {r}, boss {pin} at {y}, cone {cone}");
         let boss = || {

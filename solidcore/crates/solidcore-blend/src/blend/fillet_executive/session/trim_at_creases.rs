@@ -1602,8 +1602,9 @@ fn prune_detached_extension_pieces(
 /// #19696: the material class of sheet piece `p` (`in_material`'s `(in, on_boundary)`)
 /// from a probe at least `clearance` from every edge of the piece, when its first probe
 /// `inner` (classified on the target's boundary) lies within `clearance` of one; `None`
-/// when `inner` is clear of them (its class stands) or no probe of the piece is, and the
-/// farthest lies on the boundary.
+/// when no probe of the piece is, and the farthest lies on the boundary. With `inner` clear
+/// of them its class stands (`None`) unless the rest of the piece says otherwise
+/// ([`class_off_the_boundary`]).
 ///
 /// The piece's edges are its creases and rails: each lies on a face of the target, within
 /// the trim's tolerance. A probe within the target's zone tolerance and the trim's `on_tol`
@@ -1640,11 +1641,10 @@ fn classify_clear_of_piece_edges(
         }
         Ok(Some(nearest))
     };
-    if gap(inner, sheet)?.is_some_and(|d| d > clearance) {
-        return Ok(None);
-    }
+    let clear = gap(inner, sheet)?.is_some_and(|d| d > clearance);
+    let samples = face::p2::interior_line_samples(k, sheet, p, 0.5)?;
     let mut best: Option<(f64, Point3)> = None;
-    for q in face::p2::interior_line_samples(k, sheet, p, 0.5)? {
+    for &q in &samples {
         if let Some(d) = gap(q, sheet)? {
             if best.is_none_or(|(b, _)| d > b) {
                 best = Some((d, q));
@@ -1655,6 +1655,9 @@ fn classify_clear_of_piece_edges(
         return Ok(None);
     };
     let class = in_material(k, target, q)?;
+    if clear {
+        return class_off_the_boundary(k, target, class, &samples);
+    }
     // solidcore#3496: a piece too small for any sample to clear `clearance` (on an imported
     // part's 0.01 tolerance it is 0.2: a 0.39 x 0.55 corner of a chamfer past a bevel) is
     // still classified by its sample farthest from its edges when that lies off the
@@ -1665,6 +1668,35 @@ fn classify_clear_of_piece_edges(
     } else {
         Ok(None)
     }
+}
+
+/// The class of a sheet piece whose first probe lies on the target's boundary though it is
+/// clear of the piece's edges (tangency-labs/solidcraft#39095): `farthest`, that of its sample
+/// farthest from them, where that is off the boundary and no other of its `samples` off the
+/// boundary has another class; `None` else, and the first probe's class stands.
+///
+/// A blend leaves the face it rolls on along its rail, a curvature blend with the face's
+/// curvature too, so its height over the face grows with the cube of the distance from the rail.
+/// The strip beside the rail within a fixed tolerance of the face is then far wider than the
+/// tolerance, and on a small part holds the first probe: 1.8e-5 off the face at 0.064 from the
+/// rail, for a radius of 2. That is the blend touching the face it ends on. A piece that lies on
+/// the boundary lies on it at its farthest sample too, and stays refused.
+fn class_off_the_boundary(
+    k: &Kernel,
+    target: &mut Brep,
+    farthest: (bool, bool),
+    samples: &[Point3],
+) -> Result<Option<(bool, bool)>> {
+    if farthest.1 {
+        return Ok(None);
+    }
+    for &q in samples {
+        let (inside, on_boundary) = in_material(k, target, q)?;
+        if !on_boundary && inside != farthest.0 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(farthest))
 }
 
 /// Whether `q`, the crossing of `edge_curve` with the face, is the meet this crease stops
