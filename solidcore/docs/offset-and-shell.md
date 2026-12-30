@@ -1227,6 +1227,18 @@ the direction of the move, as the offset surface would move it, by `(√2 − 1)
 surface moves it by `d`. Where the two faces meet at the angle `α` on the round's side, the middle
 moves `(1 / sin(α/2) − 1) d`.
 
+A round that only *ends* on a moved face comes off too where the move takes a fold across that end
+(`rounds_a_fold_leaves`). A top that changes slope in a rounded corner is two flat faces; one of them
+moved takes their fold along, off the round and onto the wall beside it, or from the wall onto the
+round. The local operation keeps each face's neighbours, so it could not give the round its new end.
+Which rounds, the planes tell: each contact line of the round, and the sharp edge under it, ends on
+the plane it meets first where the faces fall away from the fold and on the one it meets last where
+they rise from it. A round is taken where a contact line ends on another plane after the move and all
+three lines then end on one (`MovedFold::leaves`); one still under the fold stays with the local
+operation. The sharp corner can close along the wrong wall when it moves. So before the round goes
+back its edge must end where the planes say, in a corner of three edges, and run on past the other
+plane (`SharpEnd::is_made`); else the move is refused.
+
 A flat face moved straight out with a slot or a notch through the fillet in its inside corner
 (solidcraft#38382) moves as one with the pieces of fillet beside it (`offset_faces/slide.rs`): the
 removal cannot make the cut's walls shrink to the sharp corner, and nothing has to come off. The

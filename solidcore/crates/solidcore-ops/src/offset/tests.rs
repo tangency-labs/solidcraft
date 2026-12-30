@@ -32995,6 +32995,261 @@ fn a_threaded_rod_bored_in_its_end_gets_its_cores_cavity() {
     }
 }
 
+/// A part 40 to 60 high whose top changes slope along x = 0, the line starting in the rounded
+/// corner of its two front walls: y = 0 for x < 0, and one along (`corner`) for x > 0.
+struct FoldAtRound {
+    left: f64,
+    /// The end of the second wall.
+    corner: [f64; 2],
+    /// The two corners at the back, right then left.
+    back: [[f64; 2]; 2],
+    radius: f64,
+    /// The top's height at x = 0 and its slopes before and after it.
+    top: f64,
+    slopes: [f64; 2],
+}
+
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+impl FoldAtRound {
+    /// The half angle between the walls, the unit vector half way between them, and whether the
+    /// corner is an inside one.
+    fn half_way(&self) -> (f64, [f64; 2], bool) {
+        let turn = self.corner[1].atan2(self.corner[0]);
+        let half = (PI - turn.abs()) / 2.0;
+        let to = if turn < 0.0 { turn - half } else { turn + half };
+        (half, [to.cos(), to.sin()], turn < 0.0)
+    }
+
+    fn body(&self) -> Body {
+        use crate::boolean::boolean;
+        use crate::prism::extrude_planar_regions;
+        use crate::BooleanOp;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+        let (half, way, inside) = self.half_way();
+        let r = self.radius;
+        let (tangent, far) = (r / half.tan(), r / half.sin());
+        let long = self.corner[0].hypot(self.corner[1]);
+        let first = Vec2::new(-tangent, 0.0);
+        let last = Vec2::new(
+            self.corner[0] / long * tangent,
+            self.corner[1] / long * tangent,
+        );
+        let center = Vec2::new(way[0] * far, way[1] * far);
+        let sweep = if inside {
+            2.0 * half - PI
+        } else {
+            PI - 2.0 * half
+        };
+        let p = |p: [f64; 2]| Vec2::new(p[0], p[1]);
+        let [right, left] = self.back.map(p);
+        let (start, corner) = (p([self.left, 0.0]), p(self.corner));
+        let segs = vec![
+            Seg2::Line { a: start, b: first },
+            Seg2::Arc {
+                center,
+                radius: r,
+                start: if inside { PI / 2.0 } else { -PI / 2.0 },
+                sweep,
+            },
+            Seg2::Line { a: last, b: corner },
+            Seg2::Line {
+                a: corner,
+                b: right,
+            },
+            Seg2::Line { a: right, b: left },
+            Seg2::Line { a: left, b: start },
+        ];
+        let plan = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let block = extrude_planar_regions(&Plane::XY, &[plan], 0.0, 200.0).unwrap();
+        let [before, after] = self.slopes;
+        let side = Loop2::polygon(&[
+            Vec2::new(-90.0, -10.0),
+            Vec2::new(90.0, -10.0),
+            Vec2::new(90.0, self.top + 90.0 * after),
+            Vec2::new(0.0, self.top),
+            Vec2::new(-90.0, self.top - 90.0 * before),
+        ]);
+        let upright = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let side = Region2 {
+            outer: side,
+            holes: vec![],
+        };
+        let between = extrude_planar_regions(&upright, &[side], -90.0, 90.0).unwrap();
+        boolean(block, between, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The volume with the half `half` of the top moved out by `d`, which moves the fold to
+    /// x = `fold`. The height is linear on each side of it, so each triangle of the plan there
+    /// counts its area times the mean height of its corners. The round's spandrel lies on one side
+    /// of the fold: the height at its centroid counts, from the kite between the corner, the
+    /// round's two ends and its center less the round's sector.
+    fn volume(&self, half: usize, d: f64) -> f64 {
+        let up = |i: usize| {
+            if i == half {
+                d * self.slopes[i].hypot(1.0)
+            } else {
+                0.0
+            }
+        };
+        let tops = [self.top + up(0), self.top + up(1)];
+        let height = |side: usize, x: f64| tops[side] + self.slopes[side] * x;
+        let fold = (tops[1] - tops[0]) / (self.slopes[0] - self.slopes[1]);
+        let plan = [
+            [self.left, 0.0],
+            [0.0, 0.0],
+            self.corner,
+            self.back[0],
+            self.back[1],
+        ];
+        let mut volume = 0.0;
+        for side in [0, 1] {
+            let past = |p: [f64; 2]| if side == 0 { fold - p[0] } else { p[0] - fold };
+            let mut piece: Vec<[f64; 2]> = Vec::new();
+            for (i, &a) in plan.iter().enumerate() {
+                let b = plan[(i + 1) % plan.len()];
+                if past(a) >= 0.0 {
+                    piece.push(a);
+                }
+                if (past(a) >= 0.0) != (past(b) >= 0.0) {
+                    let t = past(a) / (past(a) - past(b));
+                    piece.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+                }
+            }
+            for w in piece.windows(2) {
+                let (o, p, q) = (piece[0], w[0], w[1]);
+                let twice = (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+                let heights = [o, p, q].map(|p| height(side, p[0]));
+                volume += twice / 6.0 * heights.iter().sum::<f64>();
+            }
+        }
+        let (half, way, inside) = self.half_way();
+        let r = self.radius;
+        let (tangent, far, angle) = (r / half.tan(), r / half.sin(), PI - 2.0 * half);
+        let (kite, sector) = (r * tangent, r * r * angle / 2.0);
+        let moment = kite * (tangent * half.cos() + far) / 3.0
+            - sector * (far - 4.0 * r * (angle / 2.0).sin() / (3.0 * angle));
+        let side = usize::from(fold < 0.0);
+        let spandrel = (kite - sector) * height(side, 0.0) + self.slopes[side] * way[0] * moment;
+        if inside {
+            volume + spandrel
+        } else {
+            volume - spandrel
+        }
+    }
+
+    /// Moves the half `half` of the top out by `d` with Offset Face: `None` where it is refused,
+    /// else the volume it makes.
+    fn moved(&self, half: usize, d: f64) -> Option<f64> {
+        all_fixes();
+        let b = self.body();
+        let (got, want) = (b.volume(1e-10).unwrap(), self.volume(half, 0.0));
+        assert!((got - want).abs() < 1e-8 * want, "{got}, not {want}");
+        let order = b.to_record().unwrap().1;
+        let x = [self.left / 2.0, self.corner[0] / 2.0][half];
+        let at = [x, self.back[0][1] / 2.0, self.top + self.slopes[half] * x];
+        let f = b.face_at(&order, at, 1e-3).unwrap().expect("half the top");
+        offset_faces(&b, &order, &[f], d).ok()?;
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{half} by {d}: {}", report.text);
+        Some(b.volume(1e-10).unwrap())
+    }
+
+    /// [`Self::moved`] checked against the volume by hand.
+    fn moves(&self, half: usize, d: f64) {
+        let got = self
+            .moved(half, d)
+            .unwrap_or_else(|| panic!("{half} by {d} is refused"));
+        let want = self.volume(half, d);
+        assert!(
+            (got - want).abs() < 1e-8 * want,
+            "{half} by {d}: {got}, not {want}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#39952: one half of the top moved, its fold leaves the round for the
+/// wall beside it. The round kept its end on both halves, and the moved one came out with the
+/// fold still running into the round (150944.654 at 3.608) or the move was refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_rounded_inside_corner_follows_the_top_s_fold_off_it() {
+    let part = FoldAtRound {
+        left: -25.576_630_803_967_86,
+        corner: [34.996_394_236_959_31, -3.379_945_823_138_142_7],
+        back: [
+            [37.693_321_725_114_85, 45.515_347_726_712_19],
+            [-23.781_005_113_318_134, 45.515_347_726_712_19],
+        ],
+        radius: 0.257,
+        top: 45.830_479_730_365_5,
+        slopes: [-0.5, 0.278],
+    };
+    let by_hand = part.volume(0, 3.608);
+    assert!((by_hand - 150_946.399_8).abs() < 1e-3, "{by_hand}");
+    for d in [-3.608, -1.0, -0.1, 0.1, 1.0, 3.608, 5.0] {
+        part.moves(0, d);
+        part.moves(1, d);
+    }
+}
+
+/// The same at an outside corner, under a valley and under a ridge.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_rounded_outside_corner_follows_the_top_s_fold_off_it() {
+    for slopes in [[-0.4, 0.45], [0.35, -0.2]] {
+        let part = FoldAtRound {
+            left: -25.0,
+            corner: [30.0, 12.0],
+            back: [[33.0, 45.0], [-22.0, 45.0]],
+            radius: 2.0,
+            top: 50.0,
+            slopes,
+        };
+        for d in [-2.5, -1.2, 1.2, 2.5] {
+            part.moves(0, d);
+            part.moves(1, d);
+        }
+    }
+}
+
+/// Beside a wall that turns away steeply the sharp corner under the round can close along the
+/// first wall instead of the second, and the round would stop short of the top: such a move is
+/// refused, as before, and never comes out wrong.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_round_beside_a_steep_wall_is_right_or_refused() {
+    for (down, slopes) in [(-24.0, [-0.51, 0.25]), (-35.0, [-0.36, -0.06])] {
+        let part = FoldAtRound {
+            left: -30.0,
+            corner: [17.0, down],
+            back: [[18.0, 55.0], [-28.0, 55.0]],
+            radius: 0.35,
+            top: 50.0,
+            slopes,
+        };
+        for d in [-2.2, -0.55, 0.55, 2.2] {
+            for half in [0, 1] {
+                let want = part.volume(half, d);
+                if let Some(got) = part.moved(half, d) {
+                    assert!(
+                        (got - want).abs() < 1e-8 * want,
+                        "{half} by {d}: {got}, not {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// What a round of radius `f` adds in the corner between a post of radius `r` and the flat it
 /// stands on: the square corner turned round the axis, less the ball's quarter circle.
 #[allow(clippy::disallowed_methods)] // closed-form volume, not ops geometry

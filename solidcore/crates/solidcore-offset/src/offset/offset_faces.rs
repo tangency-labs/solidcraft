@@ -705,6 +705,9 @@ pub struct Followed {
     /// (not in the fork, tangency-labs/solidcraft#41009) Whether the faces it rolls on meet at a
     /// right angle or wider: a corner's round, no lug's tip.
     pub at_corner: bool,
+    /// (not in the fork, tangency-labs/solidcraft#39952) Where the sharp edge it goes back on ends
+    /// once the faces have moved, for a round a fold leaves ([`rounds_a_fold_leaves`]).
+    corners: Vec<SharpEnd>,
 }
 
 /// (not in the fork, tangency-labs/solidcraft#39443) The mean of the middles of `f`'s edges.
@@ -838,6 +841,7 @@ fn foot_chamfer(
         taken_off: false,
         corner_on: None,
         at: None,
+        corners: Vec::new(),
         chamfer: true,
         held: false,
         at_corner: false,
@@ -1734,6 +1738,7 @@ impl OffsetFacesExecutive {
                     taken_off: false,
                     corner_on: Some(m),
                     at: None,
+                    corners: Vec::new(),
                     chamfer: false,
                     held: false,
                     at_corner: false,
@@ -1918,6 +1923,7 @@ impl OffsetFacesExecutive {
                 taken_off: false,
                 corner_on: None,
                 at: None,
+                corners: Vec::new(),
                 chamfer: false,
                 held: false,
                 at_corner,
@@ -4035,6 +4041,292 @@ fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
         }
     }
     Ok(out)
+}
+
+/// Not in the fork (tangency-labs/solidcraft#39952): the rounds that end on other faces once the
+/// flat faces `moved` have moved by `distance`, added to `blends`, to be taken off and put back.
+///
+/// A round beside a corner where the top of a part changes slope ends on both halves of the top,
+/// or on one of them with their fold beside it. One half moved takes the fold along, and it can
+/// leave the round for the wall beside it, or come onto the round from there. The local operation
+/// keeps each face's neighbours as they are, so it cannot make that end; with the round off, the
+/// fold runs over the sharp edge as over any other. The two contact lines of the round tell: each
+/// ends, at a fold where the faces rise from each other, on the plane it meets last, and at one
+/// where they fall away on the one it meets first. The rounds taken are those of which a line ends
+/// on another plane after the move, both lines then on the same one ([`MovedFold::leaves`]). They
+/// go back on only where the sharp edge then ends on that plane too ([`SharpEnd::is_made`]).
+///
+/// # Errors
+///
+/// Those of the topology queries, of `IdentifyFillet` and of
+/// [`OffsetFacesExecutive::recognised`].
+fn rounds_a_fold_leaves(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: &[FaceId],
+    distance: f64,
+    blends: &mut Vec<Followed>,
+    tol: f64,
+) -> Result<()> {
+    let options = IdentifyFilletOptions {
+        tol_3d: tol,
+        tangency_tol_deg: TANGENCY_TOL_DEG,
+        require_tangent: true,
+        require_manifold: true,
+        want_min_max_radii: false,
+    };
+    for &f in moved {
+        for fold in face_edges(b, f)? {
+            let Some(g) = face_across(b, fold, f)?.filter(|g| !moved.contains(g)) else {
+                continue;
+            };
+            let (Some(own), Some(other)) = (consumed::plane(b, f)?, consumed::plane(b, g)?) else {
+                continue;
+            };
+            let outer = crate::topology::face::p2::outer_faceuse(b, f)?;
+            let mut side = None;
+            for u in edge::edgeuses(b, fold, None, None)? {
+                if outer.is_some() && crate::topology::edgeuse::p1::faceuse(b, u)? == outer {
+                    side = Some(u);
+                }
+            }
+            let Some(side) = side else {
+                continue;
+            };
+            let convex = convex_on_moved(k, b, side)?;
+            let own = consumed::Plane {
+                origin: own.origin + own.normal * distance,
+                normal: own.normal,
+            };
+            // the faces the fold ends at, and those beside them
+            let mut near = Vec::new();
+            let (s, t) = edge::start_end_vertices(b, fold)?;
+            for v in [s, t].into_iter().flatten() {
+                for e in vertex::edges(b, v, None)? {
+                    for w in edge::faces(b, e, None)? {
+                        if w != f && w != g && !near.contains(&w) {
+                            near.push(w);
+                        }
+                    }
+                }
+            }
+            for w in near.clone() {
+                for c in neighbours(b, w)? {
+                    if c != f && c != g && !near.contains(&c) {
+                        near.push(c);
+                    }
+                }
+            }
+            for c in near {
+                if moved.contains(&c)
+                    || consumed::plane(b, c)?.is_some()
+                    || blends.iter().any(|x| x.blend == Some(c))
+                    || !neighbours(b, c)?.iter().any(|x| *x == f || *x == g)
+                {
+                    continue;
+                }
+                let id = identify_fillet(k, b, c, &options)?;
+                if !id.is_fillet {
+                    continue;
+                }
+                let Recognised::Blend(mut round, _) =
+                    OffsetFacesExecutive::recognised(k, b, c, &id, tol, &[])?
+                else {
+                    continue;
+                };
+                let fold = MovedFold {
+                    faces: [f, g],
+                    planes: [own, other],
+                    convex,
+                };
+                round.corners = fold.leaves(b, &round)?;
+                if !round.corners.is_empty() {
+                    blends.push(*round);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The sine of the angle below which a round's contact line counts as running along a fold's
+/// face (it ends elsewhere), and two flat faces as facing one way.
+const FOLD_IN_LINE: f64 = 1e-6;
+
+/// The fold between two flat faces, once they lie on `planes`; `convex` where the faces fall away
+/// from each other.
+struct MovedFold {
+    faces: [FaceId; 2],
+    planes: [consumed::Plane; 2],
+    convex: bool,
+}
+
+impl MovedFold {
+    /// The ends of the sharp edge under `round` where a contact line of it that ends on one of the
+    /// faces ends on the other once the fold has moved, and the round is then clear of the fold:
+    /// that edge and both lines end on one face. None where the lines are no straight edges or the
+    /// faces the round rolls on are not flat.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn leaves(&self, b: &Brep, round: &Followed) -> Result<Vec<SharpEnd>> {
+        let mut corners = Vec::new();
+        let [Some(first), Some(second)] = round.rails else {
+            return Ok(corners);
+        };
+        let mut walls = [None; 2];
+        for (wall, rail) in walls.iter_mut().zip([first, second]) {
+            for w in edge::faces(b, rail, None)? {
+                if Some(w) != round.blend {
+                    *wall = consumed::plane(b, w)?;
+                }
+            }
+        }
+        let [Some(wall), Some(across)] = walls else {
+            return Ok(corners);
+        };
+        let ends = self.ends(b, second)?;
+        for (at, out, on) in self.ends(b, first)? {
+            let Some(&(beside, _, beside_on)) = ends.iter().find(|(_, o, _)| o.dot(out) > 0.0)
+            else {
+                continue;
+            };
+            // back along the wall to the plane of the other
+            let along = wall.normal.cross(out);
+            let back = across.normal.dot(beside - at) / across.normal.dot(along);
+            let corner = at + along * back;
+            let (Some((_, here)), Some((_, there)), Some((met, lead))) = (
+                self.meets(at, out),
+                self.meets(beside, out),
+                self.meets(corner, out),
+            ) else {
+                continue;
+            };
+            let own = lead > 0.0;
+            if own == (here > 0.0)
+                && own == (there > 0.0)
+                && !(on == [own, !own] && beside_on == [own, !own])
+            {
+                corners.push(SharpEnd {
+                    at: corner + out * met,
+                    walls: [wall.normal, across.normal],
+                    past: lead.abs(),
+                });
+            }
+        }
+        Ok(corners)
+    }
+
+    /// The ends of the straight edge `rail` on the fold's faces: the point, the edge's direction
+    /// out of it there, and on which of the two faces it ends.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn ends(
+        &self,
+        b: &Brep,
+        rail: EdgeId,
+    ) -> Result<Vec<(crate::math::Point3, crate::math::Vec3, [bool; 2])>> {
+        let mut found = Vec::new();
+        if !edge::curve(b, rail)?.is_some_and(|x| matches!(x.kind(), CurveKind::Line(_))) {
+            return Ok(found);
+        }
+        let (Some(s), Some(t)) = edge::start_end_vertices(b, rail)? else {
+            return Ok(found);
+        };
+        for (from, end) in [(s, t), (t, s)] {
+            let mut on = [false; 2];
+            for e in vertex::edges(b, end, None)? {
+                for w in edge::faces(b, e, None)? {
+                    for (on, f) in on.iter_mut().zip(self.faces) {
+                        *on |= w == f;
+                    }
+                }
+            }
+            let at = vertex::point(b, end)?;
+            if let (true, Ok(out)) = (on != [false; 2], (at - vertex::point(b, from)?).unitize()) {
+                found.push((at, out, on));
+            }
+        }
+        Ok(found)
+    }
+
+    /// How far along `out` from `at` a line ends on the planes, and by how much on the first of
+    /// them: above zero there, below on the second; `None` for a line that does not come out of the
+    /// body through both.
+    fn meets(&self, at: crate::math::Point3, out: crate::math::Vec3) -> Option<(f64, f64)> {
+        let mut met = [0.0; 2];
+        for (met, p) in met.iter_mut().zip(self.planes) {
+            let rate = p.normal.dot(out);
+            if rate <= FOLD_IN_LINE {
+                return None;
+            }
+            *met = p.normal.dot(p.origin - at) / rate;
+        }
+        let [own, other] = met;
+        let (end, lead) = if self.convex {
+            (own.min(other), other - own)
+        } else {
+            (own.max(other), own - other)
+        };
+        (end.is_finite() && lead.is_finite()).then_some((end, lead))
+    }
+}
+
+/// Where the sharp edge under a round ends once a fold beside it has moved
+/// ([`MovedFold::leaves`]).
+#[derive(Debug, Clone, Copy)]
+struct SharpEnd {
+    at: crate::math::Point3,
+    /// The normals of the two flat faces the edge is between.
+    walls: [crate::math::Vec3; 2],
+    /// How far the end is from the plane of the fold's other face, along the edge.
+    past: f64,
+}
+
+impl SharpEnd {
+    /// Whether an edge between the two faces ends here, within `tol`, in a corner of three edges,
+    /// and runs on past the plane of the fold's other face. The move of a sharp corner can close the
+    /// body along one of the two faces instead: the edge then ends at that plane, or in two there,
+    /// where a round on it stops short, or a fourth edge runs on from its end.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    fn is_made(&self, b: &Brep, tol: f64) -> Result<bool> {
+        for v in crate::topology::brep::p1::vertices(b, None)? {
+            if self.at.distance(vertex::point(b, v)?) > tol {
+                continue;
+            }
+            let edges = vertex::edges(b, v, None)?;
+            if edges.len() != 3 {
+                continue;
+            }
+            for e in edges {
+                let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+                    continue;
+                };
+                if vertex::point(b, s)?.distance(vertex::point(b, t)?) <= self.past + tol {
+                    continue;
+                }
+                let mut on = [false; 2];
+                for f in edge::faces(b, e, None)? {
+                    let Some(p) = consumed::plane(b, f)? else {
+                        continue;
+                    };
+                    for (on, n) in on.iter_mut().zip(self.walls) {
+                        *on |= p.normal.dot(n) > 0.0 && p.normal.cross(n).length() <= FOLD_IN_LINE;
+                    }
+                }
+                if on == [true; 2] {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// A point of face `f`'s surface, at the middle of the face's parameters, and the face's
@@ -7252,6 +7544,9 @@ impl OffsetFacesExecutive {
         blends.retain(|x| !picked.iter().any(|p| p.blend == x.blend));
         let first_picked = blends.len();
         blends.extend(picked);
+        if let Move::By { distance, .. } = how {
+            rounds_a_fold_leaves(k, b, faces, distance, &mut blends, tol)?;
+        }
         self.with_rounds_at_their_ends(k, b, &mut blends, first_picked, faces, tol, &[])?;
         self.followed = blends.len();
         if blends.is_empty() {
@@ -7883,6 +8178,17 @@ impl OffsetFacesExecutive {
         }
         if blends.is_empty() {
             return FollowedBlendMark::remove_from_topology(b);
+        }
+        if let Move::By { tol, .. } = how {
+            for corner in blends.iter().flat_map(|x| &x.corners) {
+                if !corner.is_made(b, tol)? {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::NotPutBack,
+                        "the edge under a round beside a fold of the moved face would not run on to the end the moved face gives it",
+                        None,
+                    ));
+                }
+            }
         }
         // 5. The sharp edges blended again, all in one call.
         self.reblend(k, b, &blends)?;
@@ -9178,6 +9484,7 @@ mod tests {
             taken_off: true,
             corner_on: None,
             at: None,
+            corners: Vec::new(),
             chamfer: false,
             held: false,
             at_corner: false,
@@ -9229,6 +9536,7 @@ mod tests {
             taken_off: true,
             corner_on: None,
             at: None,
+            corners: Vec::new(),
             chamfer: false,
             held: false,
             at_corner: false,
@@ -9295,6 +9603,7 @@ mod tests {
             taken_off: false,
             corner_on: None,
             at: None,
+            corners: Vec::new(),
             chamfer: false,
             held: false,
             at_corner: false,
@@ -9353,6 +9662,7 @@ mod tests {
             taken_off: true,
             corner_on: None,
             at: None,
+            corners: Vec::new(),
             chamfer: false,
             held: false,
             at_corner: false,
