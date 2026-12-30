@@ -26,6 +26,8 @@ use solidcraft_engine::{
 };
 
 use crate::SolveApp;
+
+mod submenus;
 pub use crate::context_menu_selection::delete;
 
 /// What a menu is about.
@@ -441,6 +443,8 @@ pub enum RenameWhat {
     Bodies(Vec<String>),
     Feature(u64),
     Component(u64),
+    /// One placement, whose row shows a name of its own (#33891).
+    Occurrence(u64),
     Group(solidcraft_engine::doc::ids::ObjectId),
     TimelineGroup(solidcraft_engine::doc::ids::ObjectId),
     Canvas(solidcraft_engine::doc::ids::ObjectId),
@@ -649,7 +653,8 @@ fn show_all_item(app: &SolveApp) -> Item {
         || !vis.hidden_weld_symbols.is_empty()
         || !vis.hidden_routes.is_empty();
     let key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
-    act("ui.showAll", "Show All", "eye").key(&key).on(anything_hidden)
+    // Even if the last item has been shown by hand, Show All still ends the swap.
+    act("ui.showAll", "Show All", "eye").key(&key).on(anything_hidden || vis.swapped)
 }
 
 /// The empty-space menus' Exit Isolation: the same Unisolate as the toggled Isolate entry on the
@@ -835,7 +840,25 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
     app.preferences.radial_tools.tools(app.session.active_sketch.is_some()).iter().filter_map(|id| crate::radial_context::item(app, id)).collect()
 }
 
-/// The list of a menu (under the ring for the viewport).
+/// The rows of a menu as it is shown (under the ring for the viewport): [`items`], with the less
+/// common rows of a face, an edge or a body in submenus.
+pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
+    let rows = items(app, target);
+    let solid = match target {
+        // The Render workspace's body menu is a few rows already.
+        Target::Body { .. } => !crate::render_workspace::active(app),
+        Target::Viewport => {
+            !crate::drawing_workspace::active(app)
+                && app.session.active_sketch.is_none()
+                && (app.session.all_bodies_selected()
+                    || app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })))
+        }
+        _ => false,
+    };
+    if solid { submenus::arrange(rows) } else { rows }
+}
+
+/// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
         Target::Viewport => viewport_items(app),
@@ -1431,6 +1454,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     }
     if !chosen.is_empty() {
         v.push(act("ui.delete", "Delete", "delete").key("Del"));
+        v.push(Item::sep());
+    }
+    // Everything under the right-click, for what lies beneath something else (#37120).
+    if app.menu.over_geometry {
+        v.push(act("ui.selectOther", "Select Other…", "select"));
         v.push(Item::sep());
     }
     if drawing.is_some() {
@@ -2511,6 +2539,17 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     });
     if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if p.as_slice() == path)) {
         delete_selected(app, &mut entries);
+    }
+    // Rename edits the name this row shows. Where that is the placement's own, the component's name
+    // shows nowhere in the row, so it has a row of the menu to itself (#33891).
+    if app.session.occurrence_has_own_name(placement.occurrence) {
+        each_item(&mut entries, &mut |item: &mut Item| {
+            if let Some(i) = item.children.iter().position(|c| c.id == "ui.rename") {
+                item.children[i].params = Some(json!({ "occurrence": placement.occurrence }));
+                let component = act("ui.rename", solidcraft_ui_text::tr_command("component.rename", "Rename Component"), "rename");
+                item.children.insert(i + 1, component.with(json!({ "component": placement.component })));
+            }
+        });
     }
     if let Some(entry) = entries.iter_mut().find(|item| item.id == "ui.opacity") {
         *entry = crate::opacity_menu::menu(app, &crate::opacity_menu::Targets::paths(crate::browser::selected_occurrence_paths(app, path)));
@@ -3914,7 +3953,7 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
         ),
         ([Sel::Feature { id }], [], []) => RenameWhat::Feature(*id),
         ([Sel::Occurrence { path }], [], []) => match app.session.occurrence_placement(path) {
-            Ok(p) => RenameWhat::Component(p.component),
+            Ok(p) => placement_rename(app, p.component, p.occurrence),
             Err(_) => return false,
         },
         ([Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature }], [], []) => {
@@ -3931,6 +3970,13 @@ pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
     true
 }
 
+/// What renaming the row of placement `occurrence` of `component` changes: the name the row
+/// shows. That is the placement's own where it has one, as an import gives it, and otherwise the
+/// component's, which `Block:2` follows (#33891).
+pub(crate) fn placement_rename(app: &SolveApp, component: u64, occurrence: u64) -> RenameWhat {
+    if app.session.occurrence_has_own_name(occurrence) { RenameWhat::Occurrence(occurrence) } else { RenameWhat::Component(component) }
+}
+
 pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
     let doc = &app.session.doc;
     let text = match &what {
@@ -3939,6 +3985,7 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::Feature(f) => doc.feature(*f).map(|f| f.name.clone()).unwrap_or_default(),
         RenameWhat::Component(0) => doc.name.clone(),
         RenameWhat::Component(c) => doc.components.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
+        RenameWhat::Occurrence(o) => doc.occurrences.iter().find(|x| x.id == *o).map(|x| x.name.clone()).unwrap_or_default(),
         RenameWhat::Group(g) => crate::browser::group_name(app, *g).unwrap_or_default(),
         RenameWhat::TimelineGroup(g) => doc.timeline_groups.iter().find(|group| group.id == *g).map(|group| group.name.clone()).unwrap_or_default(),
         RenameWhat::Canvas(c) => doc.canvases.iter().find(|x| x.id == *c).map(|x| x.name.clone()).unwrap_or_default(),
@@ -3980,6 +4027,7 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
             let name = if taken(&name) { solidcraft_engine::doc::copy_name(&name, taken) } else { name };
             app.run("component.rename", json!({ "component": c, "name": name })).map(|_| ())
         }
+        RenameWhat::Occurrence(o) => app.run("occurrence.rename", json!({ "occurrence": o, "name": name })).map(|_| ()),
         RenameWhat::Group(g) => app.run("browser.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::TimelineGroup(g) => app.run("timeline.rename_group", json!({ "group": g, "name": name })).map(|_| ()),
         RenameWhat::Canvas(c) => app.run("canvas.edit", json!({ "canvas": c, "name": name })).map(|_| ()),
@@ -4062,26 +4110,48 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         return;
     }
     if crate::drawing_workspace::active(app) {
-        let under = crate::drawing_sheet_page::hovered(app);
+        use crate::drawing_sheet_page::{Under, auto_marks};
+        // A parts list lies over the marks: the menu is the list's there.
+        let list = crate::drawing_sheet_page::parts_list_under(app);
+        let all = crate::drawing_sheet_page::everything_under(app, at);
+        // What Select Other chose here before stays what the menu is about (#37120). Otherwise an
+        // automatic centre mark or line under the pointer is picked on its own: the menu is its. Its
+        // ends reach past the view, so it is looked for off the view too, as a click does.
+        let (mark, chosen) = match crate::drawing_sheet_page::chosen_from(app, &all) {
+            Some(Under::AutoMark(which)) => (auto_marks::find(app, &which), None),
+            Some(Under::Object(object)) => (None, Some(object)),
+            None => match all.first() {
+                Some(Under::AutoMark(which)) if list.is_none() && !crate::drawing_sheet_page::over_placed(app) => {
+                    (auto_marks::find(app, which), None)
+                }
+                _ => (None, None),
+            },
+        };
+        let list = list.filter(|list| chosen.is_none_or(|object| object == *list));
+        let chosen =
+            chosen.and_then(|id| app.session.selection.iter().find(|sel| matches!(sel, Sel::Drawing { object, .. } if *object == id)).cloned());
+        let under = chosen.or_else(|| crate::drawing_sheet_page::hovered(app));
         // Over a view on the sheet, the model line under the cursor (Hide in This View, #22107).
         let over_view = match &under {
             Some(Sel::Drawing { object, .. }) => app.session.drawing("drawing.inspect").is_ok_and(|drawing| drawing.view(*object).is_some()),
             _ => false,
         };
-        // A parts list lies over the marks: the menu is the list's there.
-        let list = crate::drawing_sheet_page::parts_list_under(app);
-        // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
-        // Its ends reach past the view, so it is looked for off the view too, as a click does.
-        let mark = if list.is_none() { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
         let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
+        let before = app.session.selection.clone();
+        let picks = mark.as_ref().is_some_and(|mark| !auto_marks::is_picked(app, &auto_marks::Which::of(mark)));
         if let Some(mark) = &mark {
-            crate::drawing_sheet_page::auto_marks::pick(app, mark.clone());
+            auto_marks::pick(app, mark.clone());
         }
         open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
+        // The mark took the selection's place: Select Other goes back to what was selected before.
+        if picks {
+            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default() });
+        }
         app.menu.drawing_line = line;
         app.menu.auto_mark = mark;
         app.menu.parts_list = list;
+        app.menu.over_geometry = !all.is_empty();
         app.menu.title_cell = cell;
         return;
     }
@@ -4237,6 +4307,9 @@ pub(crate) fn restore_picked(app: &mut SolveApp, at: Pos2) {
         && app.run("select.set", json!({ "items": picked.before })).is_ok()
     {
         app.viewport.ink_selected_paths.extend(picked.ink_paths);
+        if app.menu.auto_mark.is_some() && crate::drawing_workspace::active(app) {
+            crate::drawing_sheet_page::auto_marks::clear(app);
+        }
     }
 }
 
@@ -4500,7 +4573,7 @@ pub fn describe(app: &SolveApp) -> Value {
     };
     let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
-    let mut rows = items(app, &app.menu.target);
+    let mut rows = shown(app, &app.menu.target);
     show_current_keys(app, &mut rows);
     /// A row with its `placeholder` flag, and a flyout's rows likewise.
     fn describe_items(items: Vec<Item>) -> Vec<Value> {
@@ -4607,7 +4680,7 @@ fn extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
 /// level.
 pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut all = Vec::new();
-    let mut level = items(app, target);
+    let mut level = shown(app, target);
     while !level.is_empty() {
         let next = level.iter().flat_map(|item| item.children.iter().cloned()).collect();
         all.append(&mut level);
@@ -4699,11 +4772,11 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         app.menu.radial = false;
     }
     let target = app.menu.target.clone();
-    let mut list = items(app, &target);
+    // The pen wheel is learned by direction: its wedges come from the one list, whatever stands in
+    // a submenu.
+    let mut list = if app.menu.wheel.is_some() { items(app, &target) } else { shown(app, &target) };
     show_current_keys(app, &mut list);
-    for item in &mut list {
-        item.submenu_action = item.id == "ui.appearance";
-    }
+    each_item(&mut list, &mut |item: &mut Item| item.submenu_action = item.id == "ui.appearance" && !item.children.is_empty());
     if target == Target::Workspace {
         list = workspace_rows(list);
     }
@@ -4908,10 +4981,12 @@ mod tests {
         let swap = menu.iter().find(|i| i.id == "browser.swap_visibility").expect("Swap Shown and Hidden").clone();
         assert_eq!(swap.shortcut, crate::ui_kit::chord_label("Ctrl+Shift+B"));
         run_item(&mut h.app, &swap, Pos2::ZERO);
+        assert!(h.app.session.visibility.swapped);
         assert!(h.app.session.body_visible("A") && !h.app.session.body_visible("B"));
         assert!(h.app.origin_shown(), "the Origin the preference hid shows");
         // The key starts the same command: swapped back, exactly as before.
         h.app.start("browser.swap_visibility");
+        assert!(!h.app.session.visibility.swapped);
         assert!(!h.app.session.body_visible("A") && h.app.session.body_visible("B"));
         assert!(!h.app.origin_shown());
         h.app.start("browser.show_all");
@@ -6155,6 +6230,40 @@ mod tests {
         h.frame_with_input(vec![egui::Event::PointerMoved(at)], input(Source::Mouse, Phase::Move, at, 0));
         h.step(&json!({"click":point,"button":"right"})).unwrap();
         assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a mouse keeps the list");
+    }
+
+    /// The wheel's wedges are the first rows of the one list, not of the list with submenus (#32469):
+    /// a direction learned by hand keeps its command, and a body has no Delete on it.
+    #[test]
+    fn the_pen_wheel_keeps_its_directions_whatever_is_in_a_submenu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Body1"})).unwrap();
+        for (what, picked, delete) in [
+            ("face", json!({"type":"face","body":"Body1","point":[10,5,5]}), false),
+            ("edge", json!({"type":"edge","body":"Body1","point":[10,0,5]}), true),
+            ("body", json!({"type":"body","name":"Body1"}), false),
+        ] {
+            h.app.run("select.set", json!({"items":[picked]})).unwrap();
+            h.settle();
+            let at = h.ctx.content_rect().center();
+            crate::pen_wheel::open(&mut h.app, at, Default::default(), false);
+            h.app.menu.over_geometry = true;
+            h.app.menu.note_at = Some([10.0, 5.0, 5.0]);
+            h.frame();
+            h.frame();
+            let wedges = crate::pen_wheel::wedges(&items(&h.app, &Target::Viewport), "More");
+            assert_eq!(wedges.len(), 8, "{what}");
+            assert_eq!(wedges.iter().any(|wedge| wedge.id == "ui.delete"), delete, "{what}");
+            let center = Menu::marking_center(at, h.ctx.content_rect());
+            for (slot, wedge) in wedges.iter().enumerate() {
+                let on = h.at(&json!({"handle":format!("radial:{}", wedge.id)})).unwrap();
+                let on = pos2(on[0] as f32, on[1] as f32);
+                assert_eq!(Menu::marking_sector(on - center), Some(slot), "{what}: {}", wedge.id);
+            }
+            close(&mut h.app);
+            h.frame();
+        }
     }
 
     #[test]
