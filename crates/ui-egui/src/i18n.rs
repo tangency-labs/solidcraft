@@ -910,6 +910,9 @@ impl LocaleNames for Locale {
         if let Some(message) = shared_edge_note(self, text) {
             return message;
         }
+        if let Some(message) = crate::export_report::translated(self, text) {
+            return message;
+        }
         for id in [
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",

@@ -306,6 +306,7 @@ mod copy_read_audit_tests;
 #[cfg(test)]
 mod edit_value_selected_tests;
 mod export_name;
+mod export_report;
 mod expression_complete;
 #[cfg(test)]
 mod extrude_auto_to_object_tests;
@@ -315,6 +316,7 @@ mod extrude_face_snap;
 #[cfg(test)]
 mod extrude_new_sketch_tests;
 mod extrude_preview;
+mod fbx_export;
 mod file_kind_start;
 mod file_load;
 mod file_picker;
@@ -1139,6 +1141,8 @@ pub struct SolveApp {
     pub(crate) workshop: workshop::State,
     /// What an importer plugin could not carry over from the file it just opened.
     pub(crate) import_report: Option<import_report::Shown>,
+    /// What an exported FBX file leaves out, while the window lists it.
+    pub(crate) export_report: Option<export_report::ExportReport>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
     saving: Option<save_job::Saving>,
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
@@ -1802,6 +1806,7 @@ impl SolveApp {
             plugin_updates: Default::default(),
             workshop: Default::default(),
             import_report: None,
+            export_report: None,
             saving: None,
             batch_save_caller: None,
             batch_beside: None,
@@ -7636,6 +7641,7 @@ impl SolveApp {
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
         import_report::show(self, ui.ctx());
+        export_report::show(self, ui.ctx());
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());

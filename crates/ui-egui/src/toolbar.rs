@@ -870,6 +870,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             vec![
                 row("export_glb", tr!(app, "file_menu.glb"), "", "export", shown),
                 row("export_usd", tr!(app, "file_menu.openusd"), "", "export", shown),
+                row("export_fbx", tr!(app, "file_menu.fbx"), "", "export", shown),
             ],
         ),
         sub(
@@ -1046,6 +1047,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "export_glb" => FileAction::Export("glb").run(app),
         "export_scad" => FileAction::Export("scad").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
+        "export_fbx" => FileAction::Export("fbx").run(app),
         "export_json" => FileAction::Export("json").run(app),
         EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
         "install" => {
@@ -1286,6 +1288,15 @@ pub(crate) fn export(app: &mut SolveApp, ext: &str) {
         // (`dialogs_sdf`). The model is the assembly as a simulator moves it: a link per placement
         // and the joints between them (`kinematics`), every copy of a sub-assembly with its own.
         "sdf" => crate::dialogs_sdf::open(app),
+        // FBX asks which program it is for first (`fbx_export`).
+        "fbx" => {
+            let mut params = json!({"hierarchy": app.preferences.glb_export_hierarchy});
+            if app.preferences.export_visible_only {
+                params["visible_only"] = json!(true);
+            }
+            let name = export_filename(app, ext);
+            crate::fbx_export::open(app, name, params);
+        }
         _ => export_as(app, ext, None),
     }
 }
@@ -1484,6 +1495,8 @@ pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, vi
         app.messages.push(&text, false, crate::now_ms());
     }
     let shown = crate::display_user_path(path);
+    let lines = warnings.iter().map(|warning| language.diagnostic(warning)).collect();
+    crate::export_report::offer(app, path, result.get("format").and_then(Value::as_str), lines);
     let mut line = if let Some(first) = warnings.first() {
         tr!(language, "ui.exported_with_warnings", path = &shown, count = &warnings.len().to_string(), warning = &language.diagnostic(first))
     } else {
@@ -5645,6 +5658,7 @@ mod header_report_tests {
             "file.export_obj",
             "export_glb",
             "export_usd",
+            "export_fbx",
             "file.export_urdf",
             "file.export_mjcf",
             "file.export_sdf",
@@ -5665,6 +5679,7 @@ mod header_report_tests {
             "file.export_view_dxf",
             "export_glb",
             "export_usd",
+            "export_fbx",
             "file.export_urdf",
             "file.export_mjcf",
             "file.export_sdf",

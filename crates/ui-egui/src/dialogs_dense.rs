@@ -120,6 +120,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export_urdf_options"),
         Kind::SdfExport(_) => Some("file.export_sdf"),
+        Kind::FbxExport(_) => Some("file.export"),
         Kind::StepExport { .. } => Some("file.export_step"),
         Kind::IgesExport { .. } => Some("file.export"),
         Kind::Package(_) => Some("file.package"),
@@ -1179,6 +1180,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
+        Kind::FbxExport(f) => crate::fbx_export::rows(host, f),
         Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
             let mut fields = Vec::new();
             if app.session.named_face_selections().next().is_some() {

@@ -252,6 +252,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::ViewNavigator { .. }
         | Kind::UrdfExport { .. }
         | Kind::SdfExport(_)
+        | Kind::FbxExport(_)
         | Kind::StepExport { .. }
         | Kind::IgesExport { .. }
         | Kind::ViewDxf { .. }

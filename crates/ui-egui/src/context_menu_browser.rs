@@ -202,7 +202,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let default_name = crate::export_name::default_for_bodies(app, bodies);
             let name = crate::export_name::offered_for_component(app, body, id_of(p, "component"), &default_name);
             // cadmpeg's Rhino writer needs a temporary file, which the browser has not.
-            let formats: Vec<&str> = ["step", "stp", "igs", "stl", "3mf", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm"]
+            let formats: Vec<&str> = ["step", "stp", "igs", "stl", "3mf", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm", "fbx"]
                 .into_iter()
                 .filter(|f| *f != "3dm" || !cfg!(target_arch = "wasm32"))
                 .collect();
@@ -216,8 +216,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                     "instance_suffix": app.preferences.step_export_instance_suffix,
                 });
                 crate::toolbar::with_export_writer(app, &path, &mut params);
-                // Written on the file worker, as File › Export is.
-                crate::file_load::export(app, &path, params, false);
+                // Written on the file worker, as File › Export is; FBX asks what it is for first.
+                crate::fbx_export::export_to(app, &path, params, false);
             });
         }
         "ui.groupFeatures" => {
