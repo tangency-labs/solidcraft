@@ -113,7 +113,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          one)}] sorted by part number, total_occurrences (children included), total_mass_g (with mass: \
          what the assembly weighs, measured from the design rather than added up from rows; null when unknown), numbered \
          (the view's item numbers are saved: assembly.bom.renumber), warnings? (older links whose suppressed parts may be \
-         counted until Update Links reads them). In a numbered view each level is listed by item number \
+         counted until Update Links reads them; with mass, the first few bodies weighed at the default density, as \
+         no usable material is assigned to them and no mass is given). In a numbered view each level is listed by item number \
          and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
          by the next change), locked and duplicate when true",
         ),
@@ -518,7 +519,8 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.bom";
     let request = request(s, p, cmd)?;
     let state = s.model.state();
-    let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
+    let mut tree = Tree::new(&s.doc, &state);
+    let list = bom::list(&mut tree, &request).map_err(|e| bad(cmd, e.to_string()))?;
     let rows = rows_json(&list, request.view, request.mass);
     let mut out = Map::new();
     out.insert("component".into(), json!(request.source));
@@ -528,10 +530,19 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
     out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
     out.insert("mass".into(), json!(request.mass));
+    let mut warnings = Vec::new();
+    // A drawing prints no mass for a body without a material (#22084), so the list says what its number is worth (#44557).
+    if request.mass
+        && let Some(why) = super::drawing_check::no_material(&tree.at_default_density_in(request.source))
+    {
+        warnings.push(format!(
+            "{why}: weighed at the default density, {} g/cm³. A new drawing prints no mass where a body has no material (material.assign).",
+            solidcraft_doc::DEFAULT_DENSITY
+        ));
+    }
     if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
         // Only warn for linked parts in this view. A list of another component may have none.
         let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
-        let mut warnings = Vec::new();
         for component in &s.doc.components {
             let Some(tree) = s.doc.links.get(&component.id).and_then(|link| link.tree.as_ref()) else { continue };
             if tree.missing_suppressions() && tree.components.values().any(|id| listed.contains(id)) {
@@ -541,9 +552,9 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
-        if !warnings.is_empty() {
-            out.insert("warnings".into(), json!(warnings));
-        }
+    }
+    if !warnings.is_empty() {
+        out.insert("warnings".into(), json!(warnings));
     }
     if let Some(path) = str_(p, "path") {
         let format = match str_(p, "format").map(str::to_ascii_lowercase) {

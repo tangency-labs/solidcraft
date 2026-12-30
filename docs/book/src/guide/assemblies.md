@@ -1162,7 +1162,9 @@ are rows of their own, so it weighs its own bodies, except a folded part (its ro
 one (all it holds) and an inseparable one (all but its purchased parts). A reference placement adds
 nothing. Every part is measured for it, once per definition, so it takes longer. It is `null` when nothing
 in the part has a body, a body can't be measured, or the definitions sharing the row's part number weigh
-differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). `path` writes them to a `.csv` file
+differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). A body
+without a usable physical material and without a mass of its own (`body.mass`) is weighed at the default density.
+`warnings` says so and names the first three such bodies; a new drawing prints no mass for them. A `material` typed in as a part property is text and gives no density. `path` writes them to a `.csv` file
 (the columns item, part_number, description, revision, count, definition, material, quantity and finish (a column added later goes last, so the others keep their places), every field
 quoted, and a field that a spreadsheet would run as a formula written with a `'` before it so the
 spreadsheet shows it as text; children follow their row) or a `.json` file. A formula field is one that
