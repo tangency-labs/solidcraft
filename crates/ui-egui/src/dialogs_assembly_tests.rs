@@ -387,6 +387,31 @@ fn cable_route_rename_keeps_an_unspecified_diameter_and_an_unsupported_edit_keep
 }
 
 #[test]
+fn cable_route_keeps_its_draft_until_cancel_when_an_open_rebuild_finishes() {
+    use crate::extrude_edit_tests::{design_saved_by_another_build, open_before_rebuild};
+
+    let mut h = open_before_rebuild(&design_saved_by_another_build());
+    crate::cable_route::open(&mut h.app, None);
+    let draft = h.app.cable_route.as_mut().unwrap();
+    draft.pick_point(Vec::new(), "root".into(), Vec3::new(0.0, 0.0, 15.0));
+    let (ended, end) = std::sync::mpsc::channel();
+    h.app.session.on_recheck_end(std::sync::Arc::new(move || {
+        let _ = ended.send(());
+    }));
+    h.app.session.begin_recheck();
+    end.recv_timeout(std::time::Duration::from_secs(120)).unwrap();
+
+    // Outlast both the last pointer move and the idle delay with a finished rebuild waiting.
+    h.frames(240);
+    assert_eq!(h.app.cable_route.as_ref().unwrap().anchors.len(), 1);
+    assert!(h.app.session.rechecking());
+    crate::cable_route::cancel(&mut h.app);
+    h.frames(120);
+    assert!(!h.app.session.rechecking());
+    assert!(h.app.session.doc.cable_routes.is_empty() && !h.app.session.is_dirty());
+}
+
+#[test]
 fn cable_route_checks_a_study_by_id_without_leaving_the_model_at_its_tightest_pose() {
     use crate::cable_route::MotionSource;
 

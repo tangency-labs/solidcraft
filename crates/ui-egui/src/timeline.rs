@@ -1325,10 +1325,12 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     let busy = active || app.file_load.busy() || app.saving.is_some();
     // A feature editor (opening, open, or computing its OK) holds the design rolled back to its
     // feature, and its OK and Cancel refuse a design that changed under it: taking the rebuild
-    // then would change it (#29683). The window is not idle while one is open.
+    // then would change it (#29683). A cable draft also depends on the model revision:
+    // replacing the model would discard the picks even if the design has not changed.
     let editing = app.pending_feature_edit.is_some()
         || app.editing_state.is_some()
         || app.applying.is_some()
+        || app.cable_route.is_some()
         || app.dialog.as_ref().is_some_and(|d| d.editing.is_some());
     let last = egui::Id::unique("sc_open_rebuild_last_activity");
     if busy || editing {
