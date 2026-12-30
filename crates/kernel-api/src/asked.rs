@@ -48,6 +48,12 @@ thread_local! {
 #[derive(Clone, Debug, Default)]
 pub struct WorkKernel(Option<Arc<dyn HeldKernel>>);
 
+// A design holds one, and work on a design is caught when it panics. A kernel is asked by many
+// threads at once and the router catches a panic in each ask, so what a panic leaves of one is what
+// the next ask finds with or without a design.
+impl std::panic::UnwindSafe for WorkKernel {}
+impl std::panic::RefUnwindSafe for WorkKernel {}
+
 impl WorkKernel {
     /// Solidcore alone: no other kernel is asked.
     #[must_use]
@@ -133,6 +139,18 @@ impl ThreadKernels {
         let _restore = Restore(self.clone().set());
         f()
     }
+}
+
+/// `f` run on the program's own kernels, also inside work that runs on one of its own
+/// ([`WorkKernel::run`]).
+pub fn on_the_programs<R>(f: impl FnOnce() -> R) -> R {
+    ThreadKernels { work: None, ..thread_kernels() }.within(f)
+}
+
+/// `f` to be run on another thread, on the kernels this one asks now ([`thread_kernels`]).
+pub fn carrying<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
+    let kernels = thread_kernels();
+    move || kernels.within(f)
 }
 
 /// The kernel this thread's work runs on ([`WorkKernel::run`]); `None` where the program's route
@@ -656,6 +674,7 @@ mod tests {
                 assert!(!asks(BackendId("probe")) && !asks(BackendId("alt")) && route().is_all_solidcore());
             });
             assert_eq!(chosen().0, Some("probe"), "the outer work's kernel is back");
+            assert_eq!(on_the_programs(chosen), program, "the program's own, inside the work too");
             bypassed(|| assert_eq!(active_name(), None, "a kernel's own work is not asked for again"));
             with(Arc::new(Named("inner")), || assert_eq!(active_name(), Some("inner")));
             with_fallback(Fallback::Solidcore, || assert_eq!(fallback(), Fallback::Solidcore));
@@ -705,7 +724,9 @@ mod tests {
             (all, bypassed(thread_kernels), with(Arc::new(Named("inner")), || with_fallback(Fallback::Solidcore, thread_kernels)))
         });
         let (work, own, scoped) = handed;
+        let carried = WorkKernel::only(Arc::new(Named("carried"))).run(|| carrying(active_name));
         std::thread::spawn(move || {
+            assert_eq!(carried(), Some("carried"));
             assert_eq!(work.within(|| (active_name(), fallback())), (Some("probe"), Fallback::Refuse));
             assert_eq!(own.within(active_name), None);
             assert_eq!(scoped.within(|| (active_name(), fallback())), (Some("inner"), Fallback::Solidcore));

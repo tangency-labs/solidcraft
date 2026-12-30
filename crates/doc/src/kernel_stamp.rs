@@ -9,8 +9,44 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use solidcraft_kernel::held_kernel::{WorkKernel, on_the_programs};
 
 use crate::eval::{Model, ModelBody};
+
+/// The kernel an open design runs on, whatever the program is set to: its features, its commands
+/// and its saved model ([`RunsOn::run`]). By default the program's. Two open designs can each run
+/// on their own.
+#[derive(Clone, Debug, Default)]
+pub struct RunsOn(Option<WorkKernel>);
+
+impl RunsOn {
+    /// `kernel`, whatever the program is set to.
+    #[must_use]
+    pub fn only(kernel: WorkKernel) -> RunsOn {
+        RunsOn(Some(kernel))
+    }
+
+    /// The kernel's name; `None` for the program's.
+    #[must_use]
+    pub fn name(&self) -> Option<&'static str> {
+        self.0.as_ref().map(WorkKernel::name)
+    }
+
+    /// `f`, work of this design, run on its kernel. A design that has none of its own runs on the
+    /// program's, also where the work of another design asks for it.
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        match &self.0 {
+            Some(kernel) => kernel.run(f),
+            None => on_the_programs(f),
+        }
+    }
+}
+
+impl PartialEq for RunsOn {
+    fn eq(&self, other: &RunsOn) -> bool {
+        self.name() == other.name()
+    }
+}
 
 /// What a design records of the route that built it ([`stamp`]). Left out on the all-solidcore
 /// route, so every design built there keeps its bytes.
@@ -186,6 +222,53 @@ mod tests {
         assert!(said[0].contains("\"alt first, solidcore the rest\"") && said[0].contains("\"all solidcore\""), "{said:?}");
         assert!(said[1].contains(&format!("(F{a})")) && !said[1].contains(&format!("F{b}")), "{said:?}");
         assert!(said[2].ends_with("F999"), "{said:?}");
+    }
+
+    /// Two designs evaluated at the same time run each on its own kernel, and a design with none of
+    /// its own on the program's. The same model evaluated for the design on another kernel is made
+    /// anew, not reused; asked again on the same one, it is reused. Back on the first, the result
+    /// that kernel made before comes back from the model's cache, never the other's. The choice is
+    /// not saved.
+    #[test]
+    fn two_open_designs_each_run_on_their_own_kernel() {
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let mut doc = Document::new("own kernel");
+        let id = feature(
+            &mut doc,
+            serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "20", "height": "5", "operation": "new_body"}),
+        );
+        let on_probe = |doc: &Document| Document { runs_on: RunsOn::only(WorkKernel::only(std::sync::Arc::new(ProbeKernel))), ..doc.clone() };
+        let probe = on_probe(&doc);
+        assert_eq!((doc.runs_on.name(), probe.runs_on.name()), (None, Some(NAME)));
+        let holder = |model: &Model| {
+            let result = model.results.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(result.error, None);
+            result.state.bodies[0].body.held_body().map(|h| h.backend().0)
+        };
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                for (doc, by) in [(&doc, None), (&probe, Some(NAME))] {
+                    threads.spawn(move || {
+                        let mut model = Model::new();
+                        model.evaluate(doc);
+                        assert_eq!(holder(&model), by);
+                    });
+                }
+            }
+        });
+        let mut model = Model::new();
+        for (doc, by, made) in [(&doc, None, 1), (&probe, Some(NAME), 1), (&probe, Some(NAME), 0), (&doc, None, 0)] {
+            model.evaluate(doc);
+            assert_eq!((holder(&model), model.last_recomputed), (by, made));
+        }
+        // The work of one design that asks for another's runs that one on its own.
+        probe.runs_on.run(|| {
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            assert_eq!(holder(&model), None);
+        });
+        assert_eq!(probe.to_json(), doc.to_json(), "not saved");
+        assert_ne!(probe, doc, "but not the same open design");
     }
 
     /// The field reads back as saved, and a design without it saves none.

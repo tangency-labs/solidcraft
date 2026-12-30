@@ -4861,7 +4861,7 @@ impl Session {
         }
         // The kernel route it is saved on, when not all solidcore (`kernel_stamp`): what the
         // design records, never what it was opened with.
-        let kernel = solidcraft_doc::kernel_stamp::stamp(&self.model);
+        let kernel = self.doc.runs_on.run(|| solidcraft_doc::kernel_stamp::stamp(&self.model));
         if design.kernel != kernel {
             design.to_mut().kernel = kernel;
         }

@@ -921,7 +921,7 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
     let stale = stale.to_vec();
     std::thread::Builder::new()
         .name("weld-beads".into())
-        .spawn(move || {
+        .spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let done = Building(shared);
             for weld in stale {
                 let beads = build_named(&weld.settings, &world, &weld.name);
@@ -936,7 +936,7 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
                 keep_rebuilt(&mut held, weld, beads, touches, &model);
                 held.shown = None;
             }
-        })
+        }))
         .is_ok()
 }
 
@@ -1305,12 +1305,14 @@ impl Session {
         // they are, and what is stale when it ends is built after it
         let waits = soon && held.building;
         if !stale.is_empty() && !waits {
-            if soon && start_building(&self.weld_beads, &world, &model, &stale) {
+            // on the design's kernel, there too
+            let runs_on = &self.doc.runs_on;
+            if soon && runs_on.run(|| start_building(&self.weld_beads, &world, &model, &stale)) {
                 held.building = true;
             } else {
                 rebuilt = true;
                 for weld in stale {
-                    let beads = build_named(&weld.settings, &world, &weld.name);
+                    let beads = runs_on.run(|| build_named(&weld.settings, &world, &weld.name));
                     let touches = touched(&weld.settings, &model, &beads.0);
                     keep_rebuilt(held, weld, beads, touches, &model);
                 }
