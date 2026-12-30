@@ -122,7 +122,7 @@ mod tests {
         refined.into_iter().flatten().collect()
     }
 
-    /// The station's points at 100 places along its wire.
+    /// The station's points at 201 places along its wire.
     fn followed(curves: &[SectionCurve]) -> Vec<Point3> {
         let curves: Vec<_> = curves.iter().map(|c| plain_of(c).unwrap()).collect();
         let curves: Vec<_> = curves
@@ -139,8 +139,9 @@ mod tests {
         let station = half_circle();
         let at = followed(&station);
         let (a, b) = (at[0], at[200]);
-        // The point a quarter of the way round, 3 along the line and 2 further from it, each way.
-        for (i, along) in [(50, 3.0), (150, -3.0), (150, 3.0), (100, 0.0)] {
+        // The point an eighth of a turn from an end, a fifth further from the line and 1.5 along it,
+        // each way: within what the points can slide.
+        for (i, along) in [(50, 1.5), (150, -1.5), (150, 1.5), (100, 0.0)] {
             let (p, g) = (at[i], i as f64 / 100.0);
             let q = Vec3::new(p.x + along, p.y * 1.2, 0.0);
             let pairs = [(p, q), (a, a), (b, b)];
@@ -162,7 +163,7 @@ mod tests {
             );
             // The map alone leans it over one of them.
             let leant = warp_rail_station(&station, &gs, &pairs, Vec3::Z, 20.0, false).unwrap();
-            assert!(along == 0.0 || past(&followed(&leant)) > 0.3, "{i} {along}");
+            assert!(along == 0.0 || past(&followed(&leant)) > 0.2, "{i} {along}");
         }
         // Further than the points can slide: it still lands, the shear taking the rest.
         let q = Vec3::new(9.0, -12.0, 0.0);
