@@ -1211,7 +1211,9 @@ fn create_sketch_on_a_selected_edge_or_line_goes_across_it() {
     h.step(&json!({"start":"sketch.create"})).unwrap();
     h.app.dialog.as_mut().unwrap().inputs[0].items.push(solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None });
     h.frames(2);
-    assert!(h.app.session.active_sketch.is_some(), "a picked plane starts the sketch as before");
+    let sketch = h.app.session.active_sketch.expect("a picked plane starts the sketch as before");
+    let plane = h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane;
+    assert!(plane.origin.dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-12 && plane.normal().dist(Vec3::Z) < 1e-12, "on the XY plane: {plane:?}");
     assert_eq!(h.app.session.doc.features.len(), features + 1);
     h.app.run("sketch.cancel", json!({})).unwrap();
 

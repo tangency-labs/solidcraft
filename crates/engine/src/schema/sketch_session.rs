@@ -381,7 +381,7 @@ pub struct CreateKeys {
     #[serde(default)]
     pub path: Option<GeoRefParam>,
     /// Only with `path`: how far along it, as a fraction of its length: 0 at its start, 1 at its
-    /// end (a value outside is taken as the nearer end). Default: 0.5.
+    /// end (a value outside is refused). Default: 0.5.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NumberExpr")]
     pub t: Option<NumberExpr>,

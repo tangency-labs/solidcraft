@@ -1118,12 +1118,12 @@ fn point_along_a_path() {
     // On an arc it is the arc's own point by arc length, to rounding: a third of a quarter turn
     // of radius 10 is 30° round. A t past either end is refused, not moved onto it.
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
-    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
         .as_str()
         .unwrap()
         .to_string();
     run(&mut s, "sketch.finish", json!({}));
-    let path = json!({"sketch": "Round", "curve": "bend"});
+    let path = json!({"sketch": "Round", "curve": arc});
     run(&mut s, "construct.point.along_path", json!({"path": path, "t": "1/3", "name": "Third"}));
     let third = point(&s, "Third");
     let want = Vec3::new(10.0 * (std::f64::consts::PI / 6.0).det_cos(), 5.0, 0.0);
@@ -3770,6 +3770,8 @@ fn a_sketch_across_a_path_brings_its_plane_in_one_step() {
         json!({"path": {"edge": [20, 0, 20]}, "frame": "world"}),
         json!({"path": {"edge": [500, 0, 20]}}),
         json!({"path": {"sketch": "Route", "curve": "none"}}),
+        json!({"path": {"edge": [20, 0, 20]}, "t": 1.5}),
+        json!({"path": {"edge": [20, 0, 20]}, "t": -0.25}),
         json!({"t": 0.5}),
     ] {
         let before = s.doc.clone();

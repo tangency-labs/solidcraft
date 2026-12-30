@@ -35,6 +35,12 @@
     "ui.sketch_across_path_middle": "中点",
     "ui.sketch_across_path_start": "始点"
   },
+  "ko": {
+    "ui.sketch_across_path_end": "끝",
+    "ui.sketch_across_path_hint": "또는 이 경로에 수직으로 스케치를 시작할 위치:",
+    "ui.sketch_across_path_middle": "중간",
+    "ui.sketch_across_path_start": "시작"
+  },
   "vi": {
     "ui.sketch_across_path_end": "Điểm cuối",
     "ui.sketch_across_path_hint": "Hoặc bắt đầu bản phác thảo vuông góc với đường dẫn này, tại:",
