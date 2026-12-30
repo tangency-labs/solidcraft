@@ -697,6 +697,7 @@ impl<'ast> Visit<'ast> for Finder {
         self.visit_expr(&e.expr);
         self.with_scope(|f| {
             f.shadow(&e.pat);
+            iterators::bind_loop(&e.expr, &e.pat, &mut f.elements);
             f.visit_block(&e.body);
         });
     }
@@ -876,7 +877,13 @@ fn site_name(site: &str) -> &str {
 }
 
 /// Match lines that moved with their file, each source used at most once.
-fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], found: &Sites, dirs: &[&str], include_local: bool) -> BTreeMap<&'a str, &'a Line<'a>> {
+fn moved_from<'a>(
+    listed: &[Line<'a>],
+    before: &'a [Line<'a>],
+    found: &Sites,
+    dirs: &[&str],
+    initial_arrays: Option<&Sites>,
+) -> BTreeMap<&'a str, &'a Line<'a>> {
     let mut taken = BTreeSet::new();
     let mut moves = BTreeMap::new();
     for (site, _) in listed {
@@ -885,13 +892,27 @@ fn moved_from<'a>(listed: &[Line<'a>], before: &'a [Line<'a>], found: &Sites, di
         }
         let krate = crate_of(site, dirs);
         // A site still present or listed at its source has not moved.
-        let from = before.iter().find(|(b, _)| {
+        let mut candidates = before.iter().filter(|(b, _)| {
             site_name(b) == site_name(site)
-                && (include_local || crate_of(b, dirs) != krate)
+                && (initial_arrays.is_some() || crate_of(b, dirs) != krate)
                 && !taken.contains(b)
                 && !found.contains_key(*b)
                 && !listed.iter().any(|(l, _)| l == b)
         });
+        // Before the first array ledger, unrelated removed helpers can have the same
+        // file and function name. Prefer the same measured operations, then a source
+        // that covers them. Never take array credit from a helper without arrays.
+        let from = if let (Some(sites), Some(current)) = (initial_arrays, found.get(*site)) {
+            candidates.filter(|(b, _)| !current.contains_key("arrays") || sites.get(*b).is_some_and(|old| old.contains_key("arrays"))).min_by_key(
+                |(b, _)| {
+                    let old = sites.get(*b);
+                    let covers = current.iter().all(|(op, n)| old.and_then(|o| o.get(op)).is_some_and(|k| k >= n));
+                    (old != Some(current), !covers)
+                },
+            )
+        } else {
+            candidates.next()
+        };
         if let Some(line) = from {
             taken.insert(line.0);
             moves.insert(*site, line);
@@ -992,7 +1013,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
                 }
             }
         }
-        let moves = moved_from(&listed, &sources, found, dirs, initial_arrays.is_some());
+        let moves = moved_from(&listed, &sources, found, dirs, initial_arrays);
         // When introducing arrays, discount only reads already measured at the same base
         // site. An operation absent from the ledger (e.g. tan) is still subject to growth.
         let mut growth = now.clone();
@@ -1238,6 +1259,28 @@ mod tests {
     }
 
     #[test]
+    fn array_elements_in_loops_exclude_indices_and_stay_in_scope() {
+        let s = sites(
+            r#"
+            fn pair(a: &[f64], b: &[f64], x: f64, y: f64) {
+                for (x, y) in a.iter().zip(b) { let _ = *x * *y; }
+                let _ = x * y;
+            }
+            fn nested(a: &mut [f64], b: &[f64]) {
+                for (i, x) in a.iter_mut().enumerate() {
+                    for y in b.iter() { *x += *y * *y; }
+                    for x in 0..i { let _ = x * x; }
+                    let _ = i * i;
+                }
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(s.get("pair"), Some(&ops(&[("arrays", 1)])));
+        assert_eq!(s.get("nested"), Some(&ops(&[("arrays", 2)])));
+    }
+
+    #[test]
     fn iterator_elements_respect_nested_bindings() {
         let s = sites(
             r#"
@@ -1344,6 +1387,17 @@ mod tests {
         assert!(check(&format!("crates/kernel/src/a.rs:tilt arrays=1\n{moved}"), &now).unwrap_err().contains("GREW"));
         now.extend(old.clone());
         assert!(check(moved, &now).unwrap_err().contains("GREW"));
+    }
+
+    #[test]
+    fn array_moves_distinguish_removed_helpers_with_the_same_name() {
+        let before = "crates/doc/src/old/a.rs:f dot=1\n";
+        let old =
+            Sites::from([("crates/doc/src/old/a.rs:f".into(), ops(&[("dot", 1)])), ("crates/ui-egui/src/old/a.rs:f".into(), ops(&[("arrays", 2)]))]);
+        let now = Sites::from([("crates/doc/src/new/a.rs:f".into(), ops(&[("arrays", 2)]))]);
+        let check = |list: &str| grade(list, &now, at(&old, Some(before)), &DIRS, &Ceilings::new());
+        check("crates/doc/src/new/a.rs:f arrays=2").unwrap();
+        assert!(check("crates/doc/src/new/a.rs:f arrays=3").unwrap_err().contains("GREW"));
     }
 
     #[test]

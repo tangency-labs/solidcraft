@@ -1,4 +1,4 @@
-//! Which names in an iterator closure stand for elements of a collection.
+//! Which names in iterator closures and loops stand for elements of a collection.
 
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprClosure, ExprMethodCall, Ident, Pat};
@@ -79,6 +79,13 @@ fn item(expr: &Expr) -> Option<Item> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// A loop binds the same item that a closure on this iterator would receive.
+pub(super) fn bind_loop(expr: &Expr, pat: &Pat, names: &mut Vec<Ident>) {
+    if let Some(element) = item(expr) {
+        element.bind(pat, names);
     }
 }
 
