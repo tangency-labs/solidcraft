@@ -1,0 +1,1 @@
+blend: a joint between two parts is cut at every slot across it, where a slot between two of the places it was read at was built over
