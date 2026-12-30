@@ -435,10 +435,11 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     },
                     app_bar::BarAction::ButtonMenu { id } => {
                         let key = if id == "undo" { "sc_undo_history_menu" } else { "sc_redo_history_menu" };
+                        let pass = ui.ctx().cumulative_pass_nr();
                         ui.ctx().data_mut(|d| {
                             let open = d.get_temp::<bool>(egui::Id::unique(key)).unwrap_or(false);
                             d.insert_temp(egui::Id::unique(key), !open);
-                            d.insert_temp(egui::Id::unique(&format!("{key}_opened")), ui.ctx().cumulative_pass_nr());
+                            d.insert_temp(egui::Id::unique(format!("{key}_opened")), pass);
                         });
                     }
                     app_bar::BarAction::Help { x } => {
@@ -828,7 +829,7 @@ fn undo_redo_history_menus(app: &mut SolveApp, ctx: &egui::Context) {
             .filter(|rect| rect.is_finite() && rect.is_positive())
             .map(crate::ui_kit::MenuAnchor::Rect)
             .unwrap_or_else(|| crate::ui_kit::MenuAnchor::Point(pos2(120.0, APP_BAR_HEIGHT)));
-        let opened = egui::Id::unique(&format!("{open_key}_opened"));
+        let opened = egui::Id::unique(format!("{open_key}_opened"));
         let just_opened = ctx.data(|d| d.get_temp::<u64>(opened)) == Some(ctx.cumulative_pass_nr());
         let out = crate::ui_kit::Menu::popup(ctx, egui::Id::unique(area_key), anchor, &rows, just_opened);
         if let Some(chosen) = out.picked
@@ -853,20 +854,16 @@ fn history_menu_rows(app: &SolveApp, undo: bool) -> Vec<crate::ui_kit::Item> {
         return Vec::new();
     }
     let steps = if undo { &app.session.undo } else { &app.session.redo };
-    steps
-        .iter()
-        .rev()
-        .filter(|step| step.part == part)
-        .take(32)
-        .enumerate()
-        .filter_map(|(index, step)| {
-            let label = step.label.trim();
-            if label.is_empty() {
-                return None;
-            }
-            Some(Item::action(format!("history:{index}"), app.tr_label(label), if undo { "undo" } else { "redo" }))
-        })
-        .collect()
+    let mut rows = Vec::new();
+    for (index, step) in steps.iter().rev().filter(|step| step.part == part).take(32).enumerate() {
+        let label = step.label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let id = format!("history:{index}");
+        rows.push(Item::action(&id, app.tr_label(label), if undo { "undo" } else { "redo" }));
+    }
+    rows
 }
 
 fn jump_history(app: &mut SolveApp, undo: bool, steps: usize) {

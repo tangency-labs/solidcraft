@@ -56,6 +56,8 @@ mod snap_cycling;
 mod stand_up_offer;
 #[path = "ui_layout.rs"]
 mod ui_layout;
+#[path = "undo_history_menu_render.rs"]
+mod undo_history_menu_render;
 #[path = "window_widths.rs"]
 mod window_widths;
 #[path = "woken_centre.rs"]
