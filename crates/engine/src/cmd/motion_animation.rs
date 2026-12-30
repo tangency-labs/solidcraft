@@ -199,7 +199,15 @@ pub(super) fn export_with_budget(
             let assembled = crate::view::bounds(&t)?;
             t.pending_moves = exploded_at(moves, 1.0);
             let mut c = crate::view::home_camera(&t)?;
-            c.fit(&solidcraft_render::view_bounds(&assembled.union(&crate::view::bounds(&t)?)));
+            let bounds = solidcraft_render::view_bounds(&assembled.union(&crate::view::bounds(&t)?));
+            // Partial camera settings and keys inherit the original home distance.
+            if width < height && p.get("camera").is_none() && p.get("camera_keys").is_none() {
+                if !bounds.is_empty() && !c.fit_aspect(&bounds, f64::from(width) / f64::from(height)) {
+                    return Err(bad(cmd, "motion exceeds the camera framing range"));
+                }
+            } else {
+                c.fit(&bounds);
+            }
             Ok(c)
         }
         Motion::None | Motion::Drive(..) => crate::view::home_camera(s),
