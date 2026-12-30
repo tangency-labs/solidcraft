@@ -61,6 +61,9 @@ macro_rules! design_preferences {
             /// The folder export dialogs (File › Export, Save As Mesh, drawings and other saved files)
             /// open in, until another folder is chosen in one (#5522). Empty: the folder last used.
             exports_folder: String = String::new(), PAGE_DESIGN;
+            /// The key that makes steps a tenth as large while `step_values` is on: `alt` (the default),
+            /// `shift` or `ctrl`. Shift makes them ten times larger, or Alt where Shift is the fine key (#37117).
+            fine_step_key: FineStepKey = FineStepKey::default(), PAGE_DESIGN;
             /// Fit tolerance for new interactive Forms; saved features retain their tolerance.
             forms_cad_tolerance: f64 = 0.05, PAGE_DESIGN, accept(0.000001..=1.0);
             /// Show submitted Form transforms and their request status beside the viewport.
