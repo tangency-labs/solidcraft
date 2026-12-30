@@ -7241,45 +7241,41 @@ fn an_open_shell_the_sewing_leaves_open_is_read_as_a_sheet_with_all_its_faces() 
 /// them, the face at x = 10 that divides it: loose faces of one CLOSED_SHELL, each with vertices
 /// and edges of its own. The second value is the dividing face's entity.
 fn box_with_a_dividing_face(place: Option<usize>) -> (String, Option<u64>) {
-    type Face = ([[f64; 3]; 4], [f64; 3]);
+    // The corners, the direction of the edge from each to the next, and the normal.
+    type Face = ([[f64; 3]; 4], [[f64; 3]; 4], [f64; 3]);
+    let [east, north, up] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let [west, south, down] = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
     // A half from x = `a` to `b`: its four sides and its end at `end`, corners counter-clockwise
     // seen from outside.
     let half = |a: f64, b: f64, end: f64| -> Vec<Face> {
         let end_face = if end == a {
-            ([[a, 0.0, 0.0], [a, 0.0, 10.0], [a, 10.0, 10.0], [a, 10.0, 0.0]], [-1.0, 0.0, 0.0])
+            ([[a, 0.0, 0.0], [a, 0.0, 10.0], [a, 10.0, 10.0], [a, 10.0, 0.0]], [up, north, down, south], west)
         } else {
-            ([[b, 0.0, 0.0], [b, 10.0, 0.0], [b, 10.0, 10.0], [b, 0.0, 10.0]], [1.0, 0.0, 0.0])
+            ([[b, 0.0, 0.0], [b, 10.0, 0.0], [b, 10.0, 10.0], [b, 0.0, 10.0]], [north, up, south, down], east)
         };
         vec![
             end_face,
-            ([[a, 0.0, 0.0], [b, 0.0, 0.0], [b, 0.0, 10.0], [a, 0.0, 10.0]], [0.0, -1.0, 0.0]),
-            ([[a, 10.0, 0.0], [a, 10.0, 10.0], [b, 10.0, 10.0], [b, 10.0, 0.0]], [0.0, 1.0, 0.0]),
-            ([[a, 0.0, 0.0], [a, 10.0, 0.0], [b, 10.0, 0.0], [b, 0.0, 0.0]], [0.0, 0.0, -1.0]),
-            ([[a, 0.0, 10.0], [b, 0.0, 10.0], [b, 10.0, 10.0], [a, 10.0, 10.0]], [0.0, 0.0, 1.0]),
+            ([[a, 0.0, 0.0], [b, 0.0, 0.0], [b, 0.0, 10.0], [a, 0.0, 10.0]], [east, up, west, down], south),
+            ([[a, 10.0, 0.0], [a, 10.0, 10.0], [b, 10.0, 10.0], [b, 10.0, 0.0]], [up, east, down, west], north),
+            ([[a, 0.0, 0.0], [a, 10.0, 0.0], [b, 10.0, 0.0], [b, 0.0, 0.0]], [north, east, south, west], down),
+            ([[a, 0.0, 10.0], [b, 0.0, 10.0], [b, 10.0, 10.0], [a, 10.0, 10.0]], [east, north, west, south], up),
         ]
     };
     let mut faces = half(0.0, 10.0, 0.0);
     faces.extend(half(10.0, 20.0, 20.0));
     if let Some(at) = place {
-        faces.insert(at, ([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 10.0]], [1.0, 0.0, 0.0]));
+        faces.insert(at, ([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 10.0]], [north, up, south, down], east));
     }
     let list = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
     let mut t = String::from(HEAD);
     let mut used = Vec::new();
-    for (i, (corners, normal)) in faces.iter().enumerate() {
-        // Face i's entities are #(100 (i + 1)) on.
-        let id = 100 * (i + 1);
-        let along = |k: usize| {
-            let (p, q) = (corners[k], corners[(k + 1) % 4]);
-            let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-            // (an edge runs along one axis, so its length is its one step)
-            let length = d.iter().map(|c| c.abs()).sum::<f64>();
-            d.map(|c| c / length)
-        };
+    for (i, (corners, along, normal)) in faces.iter().enumerate() {
+        // Face i's entities are #(1000 (i + 1)) on.
+        let id = 1000 * (i + 1);
         for (k, corner) in corners.iter().enumerate() {
             let (point, vertex, next) = (id + k, id + 10 + k, id + 10 + (k + 1) % 4);
             t += &format!("#{point}=CARTESIAN_POINT('',{});\n#{vertex}=VERTEX_POINT('',#{point});\n", list(*corner));
-            t += &format!("#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n", id + 20 + k, list(along(k)), id + 30 + k, id + 20 + k);
+            t += &format!("#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n", id + 20 + k, list(along[k]), id + 30 + k, id + 20 + k);
             t += &format!(
                 "#{}=LINE('',#{point},#{});\n#{}=EDGE_CURVE('',#{vertex},#{next},#{},.T.);\n",
                 id + 40 + k,
@@ -7295,11 +7291,11 @@ fn box_with_a_dividing_face(place: Option<usize>) -> (String, Option<u64>) {
         t += &format!("#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id + 75, id + 71, id + 74);
         used.push(format!("#{}", id + 75));
     }
-    t += &format!("#20=CLOSED_SHELL('',({}));\n#21=MANIFOLD_SOLID_BREP('Halves',#20);\n", used.join(","));
-    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
-    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Halves',(#21),#10);\n";
+    t += &format!("#100=CLOSED_SHELL('',({}));\n#101=MANIFOLD_SOLID_BREP('Halves',#100);\n", used.join(","));
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
     t += TAIL;
-    (t, place.map(|at| 100 * (at as u64 + 1) + 75))
+    (t, place.map(|at| 1000 * (at as u64 + 1) + 75))
 }
 
 /// #41762: a face that divides a solid in two was dropped by the sewing that closes the solid,
@@ -7316,7 +7312,7 @@ fn a_dividing_face_of_a_solid_is_kept_or_named_wherever_it_stands() {
         assert_eq!(imp.bodies.len(), 1, "place {place}: {:?}", imp.warnings);
         let made = &imp.bodies[0];
         let m = measure(&made.body).unwrap();
-        let named = format!("left out: face #{divider}: ");
+        let named = format!("left out: face #{divider}: the solid's other faces close without it");
         let lost = imp.report.issues.iter().filter(|i| i.kind == IssueKind::FaceLeftOut).collect::<Vec<_>>();
         if made.closed {
             solids += 1;
@@ -7328,6 +7324,17 @@ fn a_dividing_face_of_a_solid_is_kept_or_named_wherever_it_stands() {
         }
     }
     assert!(solids > 0, "a place where the other faces are sewn into the solid");
+    // The solid placed twice, once at twice its size: 8 · 2000 = 16 000 mm³. Each copy names the
+    // face. (The scaled one is a body of its own and lost the note.)
+    let (t, divider) = box_with_a_dividing_face(Some(10));
+    let named = format!("left out: face #{}: the solid's other faces close without it", divider.unwrap());
+    let imp = step_import(&with_scaled_instance(&t, (2.0, 2.0, 2.0))).unwrap();
+    assert_eq!(imp.bodies.len(), 2, "{:?}", imp.warnings);
+    for (made, volume) in imp.bodies.iter().zip([2000.0, 16_000.0]) {
+        let m = measure(&made.body).unwrap();
+        assert!(made.closed && rel(m.volume, volume) < 1e-9, "{} mm³, not {volume}", m.volume);
+        assert_eq!(m.notes.iter().filter(|n| n.contains(&named)).count(), 1, "{volume} mm³: {:?}", m.notes);
+    }
     // The same faces without the dividing one: a solid, with nothing left out.
     let imp = step_import(&box_with_a_dividing_face(None).0).unwrap();
     assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
@@ -9462,6 +9469,77 @@ fn a_face_no_shell_lists_is_a_one_face_sheet() {
     let imp = step_import(&styled).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     assert_eq!(imp.bodies[0].body.face_count(), 1, "{:?}", imp.warnings);
+}
+
+/// #13795: a FACETED_BREP written in the Part 21 short names, as STEP Tools' `clip` and `socks`
+/// are, comes in as the one closed solid it declares, also where sides of its POLY_LOOPs are
+/// shorter than the 0.1 mm its file states. A 10 mm cube whose top steps up by 0.002 mm along
+/// y = 5: 1000.1 mm³. It came in as an open surface without the riser and the two walls beside it.
+/// A step of 5e-13 mm, shorter than any edge the kernel keeps, is none: the cube, its top in two.
+#[test]
+fn a_faceted_solid_in_short_names_with_a_step_under_its_tolerance_is_closed() {
+    for (step, faces, edges, vertices, volume) in [(0.002, 8, 18, 12, 1000.1), (5e-13, 7, 15, 10, 1000.0)] {
+        let imp = step_import(&stepped_cube_in_short_names(step)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let b = &imp.bodies[0];
+        assert!(b.closed && b.refused.is_none(), "{:?}", imp.warnings);
+        let r = b.body.record();
+        assert_eq!((r.faces.len(), r.edges.len(), r.vertices.len()), (faces, edges, vertices), "step {step}: {:?}", imp.warnings);
+        let measured = measure(&b.body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-6, "step {step}: {measured}");
+    }
+}
+
+/// A FACETED_BREP in the Part 21 short names, in a file stating 0.1 mm: a 10 mm cube whose top
+/// steps up by `step` along y = 5.
+fn stepped_cube_in_short_names(step: f64) -> String {
+    let h = 10.0 + step;
+    let points: [(f64, f64, f64); 12] = [
+        (0.0, 0.0, 0.0),
+        (10.0, 0.0, 0.0),
+        (10.0, 10.0, 0.0),
+        (0.0, 10.0, 0.0),
+        (0.0, 0.0, 10.0),
+        (10.0, 0.0, 10.0),
+        (10.0, 5.0, 10.0),
+        (0.0, 5.0, 10.0),
+        (0.0, 5.0, h),
+        (10.0, 5.0, h),
+        (10.0, 10.0, h),
+        (0.0, 10.0, h),
+    ];
+    // Each face's corners counter-clockwise seen from outside, and its outward normal.
+    let faces: [(&str, &str); 8] = [
+        ("#1,#4,#3,#2", "0.,0.,-1."),
+        ("#5,#6,#7,#8", "0.,0.,1."),
+        ("#8,#7,#10,#9", "0.,-1.,0."),
+        ("#9,#10,#11,#12", "0.,0.,1."),
+        ("#1,#2,#6,#5", "0.,-1.,0."),
+        ("#3,#4,#12,#11", "0.,1.,0."),
+        ("#2,#3,#11,#10,#7,#6", "1.,0.,0."),
+        ("#1,#5,#8,#9,#12,#4", "-1.,0.,0."),
+    ];
+    let mut data = String::new();
+    for (i, (x, y, z)) in points.iter().enumerate() {
+        data += &format!("#{}=CRTPNT('',({x:?},{y:?},{z:?}));\n", i + 1);
+    }
+    for (i, (corners, normal)) in faces.iter().enumerate() {
+        let (n, first) = (100 + 10 * i, corners.split(',').next().unwrap());
+        let across = if normal.starts_with('0') { "1.,0.,0." } else { "0.,1.,0." };
+        data += &format!("#{n}=PLYLP('',({corners}));\n#{}=FCOTBN('',#{n},.T.);\n", n + 1);
+        data += &format!("#{}=DRCTN('',({normal}));\n#{}=DRCTN('',({across}));\n", n + 2, n + 3);
+        data += &format!("#{}=A2PL3D('',{first},#{},#{});\n#{}=PLANE('',#{});\n", n + 4, n + 2, n + 3, n + 5, n + 4);
+        data += &format!("#{}=FCSRF('',(#{}),#{},.T.);\n", n + 6, n + 1, n + 5);
+    }
+    format!(
+        "{HEAD}{data}#200=CLSSHL('',(#106,#116,#126,#136,#146,#156,#166,#176));
+#201=FCTBR('Step',#200);
+#202=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#203=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#202,'','');
+#204=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#203)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#202)) REPRESENTATION_CONTEXT('',''));
+#205=SHAPE_REPRESENTATION('',(#201),#204);
+{TAIL}"
+    )
 }
 
 /// SMLib's refusal of a face by its index in the record (NIST CTC 02's face whose NURBS form is
