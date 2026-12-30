@@ -570,6 +570,44 @@ fn a_turned_notes_leader_lands_along_its_text() {
     }
 }
 
+/// A turned note's leader runs through its bends as the level one's does, turned: with its tip and its
+/// bends turned about the place, every point turns with them, straight or as a curve, into a landing along
+/// the text. The pieces its grips lie on leave that landing out, and drawn again for other bends it is
+/// what the note draws once it saves them.
+#[test]
+fn a_turned_notes_leader_runs_through_its_bends_and_lands_along_its_text() {
+    let at = Vec2::new(100.0, 60.0);
+    let level = aligned([at.x, at.y], HAlign::Centre);
+    let strokes = |on: &OnPaper| on.group.items.iter().filter(|item| !matches!(item, Item::Text(_))).cloned().collect::<Vec<_>>();
+    // From its last bend it comes to its text from the left, the right, and from above without a landing.
+    for (bends, pieces) in [([[-60.0, 30.0], [-40.0, -5.0]], 3), ([[-20.0, 40.0], [45.0, 12.0]], 3), ([[-30.0, 30.0], [2.0, 25.0]], 3)] {
+        let tip = Vec2::new(30.0, 40.0);
+        for shape in [LeaderShape::Straight, LeaderShape::Curve] {
+            let flat = drawn(&running(&level, &[LeaderRun { bends: bends.to_vec(), shape }]), "ROUND", Some(tip));
+            for degrees in [45.0, 90.0, 200.0] {
+                let x = Vec2::from_angle(f64::to_radians(degrees));
+                let about = |p: Vec2| x * p.x + x.perp() * p.y;
+                let turned = |p: Vec2| at + about(p - at);
+                let run = |bends: &[[f64; 2]]| LeaderRun { bends: bends.iter().map(|b| about(Vec2::from(*b))).map(|b| [b.x, b.y]).collect(), shape };
+                let note = Note { rotation: degrees, ..level.clone() };
+                let on = drawn(&running(&note, &[run(&bends)]), "ROUND", Some(turned(tip)));
+                let (was, is) = (&flat.layout.lines[0].1, &on.layout.lines[0].1);
+                assert_eq!(was.len(), is.len(), "{bends:?}, {shape:?}, {degrees}: {is:?}");
+                assert!(was.iter().zip(is).all(|(was, is)| same(turned(*was), *is)), "{bends:?}, {shape:?}, {degrees}: {is:?}");
+                let path = |on: &OnPaper| {
+                    on.group.items.iter().find_map(|item| if let Item::Stroke { path, .. } = item { Some(path.clone()) } else { None }).unwrap()
+                };
+                assert!(path(&flat).iter().zip(path(&on)).all(|(was, is)| same(turned(was.mid()), is.mid())), "{bends:?}, {shape:?}, {degrees}");
+                let [leader] = &on.layout.leaders[..] else { panic!("one leader: {:?}", on.layout) };
+                assert_eq!(leader.pieces.len(), pieces, "{bends:?}, {shape:?}, {degrees}: {:?}", leader.pieces);
+                let again = run(&[[-35.0, 5.0]]);
+                let saved = drawn(&running(&note, std::slice::from_ref(&again)), "ROUND", Some(turned(tip)));
+                assert_eq!(leader.drawn_as(&again), Some(strokes(&saved)), "{bends:?}, {shape:?}, {degrees}");
+            }
+        }
+    }
+}
+
 /// The upright box round a turned note, which tells whether it runs off the paper: at a quarter turn
 /// the text's length stands up the sheet.
 #[test]
