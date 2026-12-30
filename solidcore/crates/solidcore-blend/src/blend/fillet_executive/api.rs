@@ -71,7 +71,7 @@ use crate::blend::fillet_solver::p1::{
 };
 use crate::blend::fillet_standard_solver::p1::{BoundaryTrimmingType, FilletLaw};
 use crate::error::blend::BlendFailure;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::PI;
 use crate::surface::surface::Surface;
@@ -379,15 +379,6 @@ pub fn variable_radius_fillet(
         }?;
         stitch_and_orient(k, brep, &StitchAndOrientOptions::default())
     })
-}
-
-/// Keep a value of an upstream call whose status is ignored; `Unported` propagates.
-fn ignored<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
 }
 
 /// The edge solver kind the all-edge wrappers construct.
