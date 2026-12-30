@@ -17103,6 +17103,47 @@ mod largest_fit_tests {
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
     }
 
+    /// A chamfer that the kernel which holds the body refuses as too large, naming 2.5 as the largest
+    /// that builds, keeps that size in its words, equal, by two distances or by an angle: solidcore,
+    /// whose search would name a size it built, is not asked about another kernel's body.
+    #[test]
+    fn a_chamfer_too_large_for_the_designs_kernel_keeps_the_size_it_names() {
+        use kernel::api::{BackendError, BackendId, ChamferSide, FirstFace, HeldBody, HeldKernel, Primitive};
+        use std::sync::Arc;
+        type Made = Option<std::result::Result<Arc<dyn HeldBody>, BackendError>>;
+        /// The probe, refusing every chamfer as too large with 2.5 as the largest that builds.
+        #[derive(Debug)]
+        struct NarrowChamfers;
+        fn too_large() -> Made {
+            Some(Err(BackendError::TooLarge { why: "the chamfer leaves its face".into(), largest: Some(2.5) }))
+        }
+        impl HeldKernel for NarrowChamfers {
+            fn backend(&self) -> BackendId {
+                BackendId(solidcraft_kernel_probe::NAME)
+            }
+            fn primitive(&self, p: &Primitive) -> Made {
+                solidcraft_kernel_probe::ProbeKernel.primitive(p)
+            }
+            fn chamfer_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64) -> Made {
+                too_large()
+            }
+            fn chamfer_sides_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: ChamferSide, _: FirstFace) -> Made {
+                too_large()
+            }
+        }
+        let refused = |distance2: Option<&str>, angle: Option<&str>| {
+            kernel::held_kernel::WorkKernel::only(Arc::new(NarrowChamfers)).run(|| {
+                let block = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+                assert!(held_elsewhere(&block));
+                let [distance2, angle] = [distance2, angle].map(|e| e.map(crate::Expr::new));
+                chamfer_with(&BTreeMap::new(), &block, &[Vec3::new(5.0, 0.0, 30.0)], 5.0, &distance2, &angle, false).unwrap_err().to_string()
+            })
+        };
+        for refused in [refused(None, None), refused(Some("4 mm"), None), refused(None, Some("45 deg"))] {
+            assert_eq!(refused, "the operation failed: the chamfer leaves its face; the largest distance that fits is 2.5 mm");
+        }
+    }
+
     /// A refusal naming 0 mm as the largest radius that fits names no size at all: the clause is
     /// dropped, and the rest of the refusal is kept. A size a round can have stays.
     #[test]
@@ -41893,6 +41934,18 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
+/// Whether a kernel other than solidcore holds `body`: solidcore builds no size to compare with there.
+fn held_elsewhere(body: &kernel::Body) -> bool {
+    body.held_body().is_some_and(|held| held.backend().0 != kernel::api::route::SOLIDCORE)
+}
+
+/// The refusal of a chamfer as too large by the kernel that holds the body ([`held_elsewhere`]), with
+/// the size it names. The size comes without its kind, and is worded as a radius on the way here
+/// ([`kernel::api::BackendError::TooLarge`]): a chamfer has a distance.
+fn too_large_elsewhere(why: &str) -> kernel::KernelError {
+    kernel::KernelError::TooLarge(why.replace("the largest radius that fits is ", "the largest distance that fits is "))
+}
+
 /// A chamfer, equal or by its second distance or angle, its first distance along the face `first`
 /// says.
 fn chamfer_with(
@@ -41912,6 +41965,7 @@ fn chamfer_with(
     };
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
+            Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend as an operation instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
@@ -41973,6 +42027,7 @@ fn chamfer_with(
             other => other?,
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
+            Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             Err(kernel::KernelError::TooLarge(why)) if !REFUSAL_UNREAD.get() => {
                 let hint = kernel::named_fit(&why);
                 return Err(with_largest_fit(why, "distance", || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint))).into());
