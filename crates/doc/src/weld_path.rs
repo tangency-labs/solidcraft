@@ -209,14 +209,49 @@ pub fn wire_tangent_chain(sketch: &solidcraft_sketch::Sketch, start: &str, toler
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use solidcraft_kernel::PathSeg;
+    use solidcraft_kernel::{PathSeg, api};
 
-    /// A bead along a run of many pieces is one solid of few faces, square or with shaped ends. In
-    /// a design on a kernel that cannot take it, that kernel's refusal is what the user reads: no
-    /// bead of solidcore's is put in its place.
+    /// A kernel that sweeps along lines and arcs (the probe's box stands for what it sweeps) but takes
+    /// no body in the neutral model. The one of its two calls named `stops` is stopped by the user.
+    struct Sweeps {
+        stops: Option<&'static str>,
+    }
+
+    impl api::HeldKernel for Sweeps {
+        fn backend(&self) -> api::BackendId {
+            api::BackendId(solidcraft_kernel_probe::NAME)
+        }
+
+        fn from_neutral(&self, _given: &api::NeutralBody) -> Option<Result<api::HandedOver, api::BackendError>> {
+            Some(Err(if self.stops == Some("from_neutral") {
+                api::BackendError::Cancelled("the weld".into())
+            } else {
+                api::BackendError::Failed("no splines here".into())
+            }))
+        }
+
+        fn sweep(
+            &self,
+            _plane: &api::Plane,
+            _region: &api::Region2,
+            _path: &[PathSeg],
+            _options: &api::SweepOptions,
+        ) -> Option<Result<std::sync::Arc<dyn api::HeldBody>, api::BackendError>> {
+            if self.stops == Some("sweep") {
+                return Some(Err(api::BackendError::Cancelled("the weld".into())));
+            }
+            let made = solidcraft_kernel_probe::ProbeBox::new([0.0; 3], [1.0; 3]).unwrap();
+            Some(Ok(std::sync::Arc::new(made)))
+        }
+    }
+
+    /// A bead along a run of many pieces is one solid of few faces, square or with shaped ends. A
+    /// design's own kernel that does not take that solid builds the bead in pieces itself, and the
+    /// weld says so with the kernel's reason; one that builds no pieces either refuses the weld. No
+    /// bead of solidcore's is put in the design, and a stopped weld goes on with nothing.
     #[test]
-    fn a_bead_the_design_s_kernel_does_not_take_is_refused_in_its_words() {
-        use crate::weld_float::{FloatRefusal, FloatSection, float_weld_ended};
+    fn a_bead_the_design_s_kernel_does_not_take_whole_is_built_in_pieces_with_a_word() {
+        use crate::weld_float::{FloatNote, FloatRefusal, FloatSection, float_weld_ended};
         use solidcraft_kernel::held_kernel::WorkKernel;
         use solidcraft_kernel::{Contour, FillOptions, KernelError, bead::End};
         // A half turn of radius 50 in 40 pieces.
@@ -227,13 +262,25 @@ mod tests {
         let path: Vec<PathSeg> = (0..40).map(arc).collect();
         let section = FloatSection::Fillet { legs: [6.0; 2], angle: std::f64::consts::FRAC_PI_2, flip_side: false, flip_up: false };
         let flat = FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None };
-        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let bead = |ends| float_weld_ended(&path, [0.0, 0.0, 1.0], &section, &flat, ends);
+        let square = || bead([End::Square; 2]);
         for (ends, faces) in [([End::Square; 2], 5), ([End::Taper; 2], 11)] {
-            let bead = || float_weld_ended(&path, [0.0, 0.0, 1.0], &section, &flat, ends);
-            assert_eq!(bead().unwrap().welds.iter().map(solidcraft_kernel::Body::face_count).collect::<Vec<_>>(), [faces], "{ends:?}");
-            let refused = probe.run(bead).unwrap_err();
-            assert!(matches!(refused, FloatRefusal::Kernel(KernelError::Refused { .. })), "{ends:?}: {refused}");
+            let own = bead(ends).unwrap();
+            assert_eq!(own.welds.iter().map(solidcraft_kernel::Body::face_count).collect::<Vec<_>>(), [faces], "{ends:?}");
+            assert!(own.notes.is_empty(), "{ends:?}: {:?}", own.notes);
         }
+        let sweeps = |stops| WorkKernel::only(std::sync::Arc::new(Sweeps { stops }));
+        let built = sweeps(None).run(square).unwrap();
+        let holders: Vec<_> = built.welds.iter().map(|b| b.held_body().map(|h| h.backend().0)).collect();
+        assert_eq!(holders, [Some(solidcraft_kernel_probe::NAME)]);
+        assert!(matches!(built.notes.as_slice(), [FloatNote::InPieces { why }] if why.contains("no splines here")), "{:?}", built.notes);
+        for stops in ["from_neutral", "sweep"] {
+            let end = sweeps(Some(stops)).run(square).unwrap_err();
+            assert!(matches!(end, FloatRefusal::Kernel(KernelError::Stopped(_))), "{stops}: {end}");
+        }
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let refused = probe.run(square).unwrap_err();
+        assert!(matches!(refused, FloatRefusal::Kernel(KernelError::Refused { .. })), "{refused}");
     }
 
     /// A sketch's 3D curves, drawn end to end: a line, an arc that leaves it tangent in a plane

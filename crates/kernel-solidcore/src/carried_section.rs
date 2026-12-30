@@ -135,8 +135,10 @@ pub fn sweep_smooth_neutral(
     ends: [PathEnd; 2],
 ) -> Result<Option<solidcraft_kernel_api::NeutralBody>> {
     let _span = solidcraft_profile::span("kernel", "sweep_smooth_neutral");
-    let record = smooth_record(plane, region, path, tolerance, ends)?;
-    record.map(|b| crate::neutral::write::record_to_neutral(&b, std::collections::HashSet::new())).transpose()
+    let Some(record) = smooth_record(plane, region, path, tolerance, ends)? else { return Ok(None) };
+    // checked as `Body::from_record` checks it
+    let record = crate::body::solid_record(record)?;
+    crate::neutral::write::record_to_neutral(&record, std::collections::HashSet::new()).map(Some)
 }
 
 /// The record of [`sweep_smooth`]'s solid.

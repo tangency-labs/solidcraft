@@ -93,7 +93,7 @@ pub struct FloatWeld {
 }
 
 /// What the weld tool tells the user about a floating weld that built.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FloatNote {
     /// At joint `joint` (between piece `joint - 1` and piece `joint`; 0 where a closed path meets
     /// its start) the path turns `angle`
@@ -101,6 +101,9 @@ pub enum FloatNote {
     CornerOutOfPlane { joint: usize, angle: f64 },
     /// At joint `joint` the path doubles back on itself: the weld is split there into two.
     UTurn { joint: usize },
+    /// The design's own kernel does not take the weld as one smooth solid (`why`, in its words): it
+    /// is built piece by piece, with an edge across it at each joint.
+    InPieces { why: String },
 }
 
 /// Why a floating weld is refused.
@@ -204,13 +207,13 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
                     Corner::Straight => n_before,
                     Corner::UTurn => {
                         notes.push(FloatNote::UTurn { joint: from(i) });
-                        bodies.extend(run_bodies(&region, &std::mem::take(&mut run))?);
+                        bodies.extend(run_bodies(&region, &std::mem::take(&mut run), &mut notes)?);
                         welds.push(united(&bodies)?);
                         bodies.clear();
                         n_before
                     }
                     Corner::Turned { up, fill, out_of_plane } => {
-                        bodies.extend(run_bodies(&region, &std::mem::take(&mut run))?);
+                        bodies.extend(run_bodies(&region, &std::mem::take(&mut run), &mut notes)?);
                         bodies.extend(fill);
                         if let Some(angle) = out_of_plane {
                             notes.push(FloatNote::CornerOutOfPlane { joint: from(i), angle });
@@ -241,7 +244,7 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
         }
         run.push((*piece, plane));
     }
-    bodies.extend(run_bodies(&region, &run)?);
+    bodies.extend(run_bodies(&region, &run, &mut notes)?);
     // a closed path (a sketched rectangle) turns at its start too
     if let (Some((end, t, n)), Some((start, first_t))) = (before, first)
         && path.len() > 1
@@ -696,6 +699,7 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
     }
     let fill = fill_section(section, options)?;
     let shape = EndShape::of(section, &fill.region)?;
+    let mut notes = Vec::new();
     if path.len() >= SMOOTH_PIECES && matches!(section, FloatSection::Fillet { .. }) {
         let smooth = |end: End| match end {
             End::Square => PathEnd::Square,
@@ -705,8 +709,8 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
         let (start, along) = station(&path, 0.0)?;
         let [t, n] = affine::orthonormal_axes(along.into(), up)?;
         let plane = Plane { origin: start, x: left_of(t.into(), n.into())?, y: n.into() };
-        if let Some(weld) = swept_smooth(&plane, &fill.region, &path, ends.map(smooth))? {
-            return Ok(FloatWeld { welds: vec![weld], fill, notes: Vec::new() });
+        if let Some(weld) = swept_smooth(&plane, &fill.region, &path, ends.map(smooth), &mut notes)? {
+            return Ok(FloatWeld { welds: vec![weld], fill, notes });
         }
     }
     let long = |end: End, piece: &PathSeg| -> Result<f64> {
@@ -718,10 +722,13 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
         Ok(wanted.min(length / 2.0).min(piece_length(piece)?))
     };
     let (a, b) = (long(ends[0], first)?, long(ends[1], last)?);
-    let (mut welds, mut notes) = (Vec::new(), Vec::new());
+    let mut welds = Vec::new();
     if length - a - b > zone {
         let middle = float_weld(&sub_path(&path, [a, length - b])?, up_from(a)?, section, options)?;
-        (welds, notes) = (middle.welds, middle.notes);
+        welds = middle.welds;
+        // the whole weld's own word on its pieces stands for its middle's
+        let told = !notes.is_empty();
+        notes.extend(middle.notes.into_iter().filter(|note| !(told && matches!(note, FloatNote::InPieces { .. }))));
     }
     for (at_start, end, l) in [(true, ends[0], a), (false, ends[1], b)] {
         if l <= zone {
@@ -1077,26 +1084,39 @@ fn lines_and_arcs(path: &[PathSeg]) -> Result<(Vec<PathSeg>, Vec<usize>)> {
     Ok((out, from))
 }
 
-/// [`sweep_smooth`] within [`SMOOTH_TOL`]. What solidcore refuses is `None`, for its sweep piece by
-/// piece is the same weld with more faces; stopped work stops, and in a design that runs on another
-/// kernel that kernel's refusal is the user's to read.
-fn swept_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], ends: [PathEnd; 2]) -> Result<Option<Body>> {
+/// [`sweep_smooth`] within [`SMOOTH_TOL`]. Where it is refused it is `None`, for the sweep piece by
+/// piece is the same weld with more faces: in a design that runs on another kernel than solidcore
+/// `notes` say so, once, with the reason. Stopped work stops.
+fn swept_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], ends: [PathEnd; 2], notes: &mut Vec<FloatNote>) -> Result<Option<Body>> {
+    let refused = match unless_stopped(sweep_smooth(plane, region, path, SMOOTH_TOL, ends))? {
+        Ok(made) => return Ok(made),
+        Err(refused) => refused,
+    };
     let elsewhere = solidcraft_kernel::held_kernel::held_to().is_some_and(|work| work.name() != solidcraft_kernel::api::route::SOLIDCORE);
-    match sweep_smooth(plane, region, path, SMOOTH_TOL, ends) {
-        Err(e) if elsewhere || matches!(e, KernelError::Stopped(_)) => Err(e.into()),
-        made => Ok(made.ok().flatten()),
+    if elsewhere && !notes.iter().any(|note| matches!(note, FloatNote::InPieces { .. })) {
+        notes.push(FloatNote::InPieces { why: refused.to_string() });
+    }
+    Ok(None)
+}
+
+/// What the kernel `made`, its refusal for the caller to do without; stopped work is the caller's
+/// end too.
+fn unless_stopped<T>(made: std::result::Result<T, KernelError>) -> Result<std::result::Result<T, KernelError>> {
+    match made {
+        Err(stopped @ KernelError::Stopped(_)) => Err(stopped.into()),
+        made => Ok(made),
     }
 }
 
 /// The bodies of `run`, pieces that carry on one another tangent, each with its section's plane: a
 /// run of many, a spline's fitted arcs, as one smooth solid of few faces ([`sweep_smooth`]); else, or
 /// where it cannot be swept so, its exact sweep ([`exact_bodies`]).
-fn run_bodies(region: &Region2, run: &[(PathSeg, Plane)]) -> Result<Vec<Body>> {
+fn run_bodies(region: &Region2, run: &[(PathSeg, Plane)], notes: &mut Vec<FloatNote>) -> Result<Vec<Body>> {
     if run.len() >= SMOOTH_PIECES
         && let Some((_, plane)) = run.first()
     {
         let pieces: Vec<PathSeg> = run.iter().map(|(piece, _)| *piece).collect();
-        if let Some(body) = swept_smooth(plane, region, &pieces, [PathEnd::Square; 2])? {
+        if let Some(body) = swept_smooth(plane, region, &pieces, [PathEnd::Square; 2], notes)? {
             return Ok(vec![body]);
         }
     }
@@ -1112,7 +1132,7 @@ fn exact_bodies(region: &Region2, run: &[(PathSeg, Plane)]) -> Result<Vec<Body>>
         && let Some((_, plane)) = run.first()
     {
         let pieces: Vec<PathSeg> = run.iter().map(|(piece, _)| *piece).collect();
-        if let Ok(body) = sweep(plane, region, &pieces) {
+        if let Ok(body) = unless_stopped(sweep(plane, region, &pieces))? {
             return Ok(vec![body]);
         }
     }
