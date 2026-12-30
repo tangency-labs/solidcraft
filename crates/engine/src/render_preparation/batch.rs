@@ -208,19 +208,35 @@ fn plan_bytes(source: &Session, payload: batch_payload::Counts, scope: Option<&P
         .ok_or_else(|| bad("batch scope byte overflow"))
 }
 fn first(claim: Claim, out: &mut Prepared) -> Result<()> {
+    enum Requests {
+        Shared(Value),
+        Saved(batch_payload::Counts),
+    }
     out.first_params = claim.params;
     let input = out.first_params.as_ref().ok_or_else(|| bad("initial batch input missing"))?;
     let empty = Value::Object(Default::default());
     let input = if input.is_null() { &empty } else { input };
     // Both the original Batch and every nested Start retain their exact guard
     // inputs for current-owner validation before the first real enqueue.
-    let common = crate::cmd::batch_request(&claim.source, input)?;
+    let shared = crate::cmd::shared_batch_request(&claim.source, input)?;
     let (name, camera) = claim.source.doc.render.setups.iter().next().map(|(n, s)| (n.clone(), s.camera)).ok_or_else(|| bad("no saved shots"))?;
-    let params = shot_params(common.clone(), camera)?;
+    // Validate every saved setup before preparing A. Only A remains in
+    // command metadata while we reserve the entire plan on its real host.
+    let (first, requests) = match shared {
+        Some(request) => (request.clone(), Requests::Shared(request)),
+        None => {
+            let (first, counts) = batch_payload::count_rows(crate::cmd::saved_batch_rows(&claim.source, &claim.cancel), &claim.cancel)?;
+            (first, Requests::Saved(counts))
+        }
+    };
+    let params = shot_params(first, camera)?;
     let mut inner = super::prepare(claim.source, Kind::Start, params, claim.cancel.clone())?;
     inner.shot = Some(name);
     out.inner = Some(inner);
-    let counts = batch_payload::count(&common, &claim.cancel)?;
+    let counts = match &requests {
+        Requests::Shared(request) => batch_payload::count(request, &claim.cancel)?,
+        Requests::Saved(counts) => *counts,
+    };
     let source = &out.inner.as_ref().ok_or_else(|| bad("missing first prepared owner"))?.source;
     let bytes = plan_bytes(source, counts, claim.scope.as_ref())?;
     let lease = super::submission(&out.inner.as_ref().ok_or_else(|| bad("missing first preparation"))?.capture)?
@@ -241,7 +257,10 @@ fn first(claim: Claim, out: &mut Prepared) -> Result<()> {
         copied.push_str(name);
         rows.push(Row { name: copied, camera: setup.camera });
     }
-    let payload = Payload::new(common, counts, &claim.cancel)?;
+    let payload = match requests {
+        Requests::Shared(request) => Payload::new(request, counts, &claim.cancel)?,
+        Requests::Saved(_) => Payload::from_rows(crate::cmd::saved_batch_rows(source, &claim.cancel), counts, &claim.cancel)?,
+    };
     // No normalized Arc<Value> remains alongside this arena. The exact original
     // Batch input belongs only to this first Prepared command metadata owner,
     // never to the persistent Plan, and retires on the same worker after finish.
@@ -257,7 +276,7 @@ fn next(mut claim: Claim, out: &mut Prepared) -> Result<()> {
     out.plan = claim.plan.take();
     let plan = out.plan.as_ref().ok_or_else(|| bad("missing next-shot plan"))?;
     let row = plan.rows.get(claim.front).ok_or_else(|| bad("batch camera row missing"))?;
-    let params = shot_params(plan.payload.value(&claim.cancel)?, row.camera)?;
+    let params = shot_params(plan.payload.shot(claim.front, &claim.cancel)?, row.camera)?;
     let mut inner = super::prepare_with_metadata(claim.source, Kind::Start, params, claim.cancel.clone(), Some(&plan.lease))?;
     inner.shot = Some(row.name.clone());
     out.inner = Some(inner);

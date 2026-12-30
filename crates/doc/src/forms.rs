@@ -27,7 +27,7 @@ pub use association::{MatchRequest, Matching, NamedEdge, SupportRef, match_openi
 pub(crate) use capping::cap;
 pub use collapse::{PreparedBoundaryCollapse, author_boundary_collapse, prepare_boundary_collapse};
 pub use edge_curve::{EdgeCurve, edge_curves};
-pub use pipe::{Generator, Pipe, PipeSource};
+pub use pipe::{Generator, Pipe, PipeSource, Revolve, SourceModel};
 pub use placement::Placement;
 pub(crate) use planar_wall::build as build_planar_wall;
 pub use planar_wall::can_build_planar_wall;
@@ -117,6 +117,8 @@ impl FormResult {
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionReport {
     pub sampled_deviation_mm: f64,
+    /// The tolerance of the fit used: the one asked for, or that of the second fit ([`convert`]).
+    pub tolerance_mm: f64,
     pub subdivision_level: usize,
     pub patches: usize,
     pub patch_roots: Vec<usize>,
@@ -238,14 +240,19 @@ pub fn validate_frozen_controls(definition: &Definition) -> Result<()> {
     }
     Ok(())
 }
+/// The Form's CAD body, fitted within `tolerance`. Where the body check refuses that fit, the Form
+/// is fitted once more at a fifth of the tolerance, and that body is used if it passes.
 pub fn convert(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport)> {
-    convert_with(definition, tolerance, StarFit::Independent)
-}
-/// [`convert`], with the roots at smooth star points fitted as `stars` says. Only an offset of the
-/// finished Form asks for another fit than [`convert`]'s (#24961).
-pub(crate) fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport)> {
-    let (body, report, _) = convert_source_with_preview(definition, tolerance, false, stars)?;
+    let (body, report, _) = convert_source(definition, tolerance)?;
     Ok((body, report))
+}
+/// The Form fitted once, at `tolerance`, with the roots at smooth star points fitted as `stars`
+/// says, and whether the check at the feature's end will refuse it. Only an offset of the finished
+/// Form asks for another fit than [`convert`]'s (#24961).
+pub(crate) fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport, bool)> {
+    let mut refused = false;
+    let (body, report, _) = convert_once(definition, tolerance, false, stars, &mut refused)?;
+    Ok((body, report, refused))
 }
 /// Exact skin and logical guide routes from the very same source fit.
 pub fn convert_with_guides(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, SelectionGuides)> {
@@ -259,14 +266,14 @@ pub fn convert_with_selection(
     definition: &Definition,
     tolerance: f64,
 ) -> Result<(crate::kernel::Body, ConversionReport, SelectionGuides, SelectionFrames)> {
-    let (body, report, source) = convert_source_with_preview(definition, tolerance, true, StarFit::Independent)?;
+    let (body, report, source) = convert_source_with_preview(definition, tolerance, true)?;
     let mut frames = SelectionFrames::from_faces(definition, &source);
     let guides = selection_guides::from_source(definition, source);
     frames.add_guides(definition, &guides);
     Ok((body, report, guides, frames))
 }
 fn convert_source(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
-    convert_source_with_preview(definition, tolerance, false, StarFit::Independent)
+    convert_source_with_preview(definition, tolerance, false)
 }
 /// Every edge of the Form's faces (its refined layout's, when it has one) is shared by two.
 fn cage_closed(definition: &Definition) -> Result<bool> {
@@ -291,12 +298,66 @@ pub fn check_result(definition: &Definition) -> Result<()> {
     Ok(())
 }
 
+/// [`convert`]'s two fits.
 fn convert_source_with_preview(
     definition: &Definition,
     tolerance: f64,
     compact_preview: bool,
-    stars: StarFit,
 ) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
+    let mut refused = false;
+    let first = convert_once(definition, tolerance, compact_preview, StarFit::Independent, &mut refused);
+    refused |= first.as_ref().is_err_and(check_refused);
+    if !refused || stopped() {
+        return first;
+    }
+    let mut refused_again = false;
+    match convert_once(definition, tolerance / 5.0, compact_preview, StarFit::Independent, &mut refused_again) {
+        Ok(finer) if !refused_again => Ok(finer),
+        Err(error) if stopped() => Err(error),
+        // The user reads why the fit at the tolerance asked for was refused.
+        _ => first,
+    }
+}
+
+/// Whether the work on this thread was asked to stop: no second fit starts then.
+pub(crate) fn stopped() -> bool {
+    crate::kernel::stop_token().is_some_and(|token| token.is_cancelled()) || crate::kernel::watch::cancelled() || crate::progress::cancelled()
+}
+
+/// Whether `error` is the check of a fitted sheet or of the body refusing it. A finer fit can cure
+/// that, and nothing else [`convert_once`] fails with: a definition, the fit's own budget, a stop.
+pub(crate) fn check_refused(error: &DocError) -> bool {
+    let words = error.to_string();
+    ["SMLib's check refuses the result", "failed native validation", "failed native validity", "Forms CAD solid failed validation"]
+        .iter()
+        .any(|refusal| words.contains(refusal))
+}
+
+/// `sheets` sewn into one body. An evaluation leaves a refusal of the stitch's check to the end of
+/// the feature, so it is asked for here and told in `refused`.
+fn sew(sheets: &[crate::kernel::Body], refused: &mut bool) -> Result<crate::kernel::Body> {
+    let sheets: Vec<_> = sheets.iter().collect();
+    let body = crate::kernel::stitch(&sheets, 1e-7)?;
+    let check = crate::kernel::check_kept(&body);
+    if crate::kernel::kept_check_intact(&body) {
+        return Ok(body);
+    }
+    *refused |= check.is_err_and(|error| check_refused(&error.into()));
+    // The check took what the stitch left for the feature's own check: sewn again, the body has it.
+    Ok(crate::kernel::stitch(&sheets, 1e-7)?)
+}
+
+/// One fit of the Form at `tolerance`, sewn. `refused` is set where the body is made but the check
+/// at the feature's end will refuse it ([`sew`]).
+fn convert_once(
+    definition: &Definition,
+    tolerance: f64,
+    compact_preview: bool,
+    stars: StarFit,
+    refused: &mut bool,
+) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
+    #[cfg(test)]
+    tests::fit_started();
     validate_definition(definition)?;
     #[cfg(test)]
     let timing = std::time::Instant::now();
@@ -313,7 +374,7 @@ fn convert_source_with_preview(
     }
     let site =
         definition.hierarchy.as_ref().map(|h| h.validated_boundary_collapse()).transpose().map_err(|e| DocError::Invalid(e.to_string()))?.flatten();
-    let collapsed = site.map(|site| collapse::stitch(&mut source, site)).transpose()?;
+    let collapsed = site.map(|site| collapse::stitch(&mut source, site, refused)).transpose()?;
     let FittedSource { fit, sheets, trimmed_roots, quad_caps } = &source;
     #[cfg(test)]
     solidcraft_geom::note!("Forms fit ({} patches): {:?}", fit.patches.len(), timing.elapsed());
@@ -333,7 +394,7 @@ fn convert_source_with_preview(
     let (mut body, patch_roots, sampled_deviation) = match prepared {
         Some(preview) => preview,
         None => {
-            let body = crate::kernel::stitch(&sheets.iter().collect::<Vec<_>>(), 1e-7)?;
+            let body = sew(sheets, refused)?;
             let owners = stitched_roots(&body, sheets, &sheet_roots)?;
             (body, owners, fit.sampled_deviation)
         }
@@ -374,6 +435,7 @@ fn convert_source_with_preview(
         body,
         ConversionReport {
             sampled_deviation_mm: sampled_deviation,
+            tolerance_mm: tolerance,
             subdivision_level: fit.subdivision_level,
             patches: patch_roots.len(),
             root_surfaces: fit.patches.len() + quad_caps.len(),
@@ -523,9 +585,19 @@ fn filter_evaluator_patches(
     Ok(())
 }
 impl crate::walk::Walk for Definition {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::ExprItem<'a>)) {
+        if let Some(pipe) = &self.pipe {
+            crate::walk::Walk::walk_exprs(pipe.as_ref(), f);
+        }
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::ExprItemMut<'a>)) {
+        if let Some(pipe) = &mut self.pipe {
+            crate::walk::Walk::walk_exprs_mut(pipe.as_mut(), f);
+        }
+    }
     fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::RefItem<'a>)) {
         if let Some(pipe) = &self.pipe {
-            crate::walk::Walk::walk_refs(&pipe.source, f);
+            crate::walk::Walk::walk_refs(pipe.as_ref(), f);
         }
         if let Some(profile) = &self.profile {
             crate::walk::Walk::walk_refs(profile.as_ref(), f);
@@ -536,7 +608,7 @@ impl crate::walk::Walk for Definition {
     }
     fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::RefItemMut<'a>)) {
         if let Some(pipe) = &mut self.pipe {
-            crate::walk::Walk::walk_refs_mut(&mut pipe.source, f);
+            crate::walk::Walk::walk_refs_mut(pipe.as_mut(), f);
         }
         if let Some(profile) = &mut self.profile {
             crate::walk::Walk::walk_refs_mut(profile.as_mut(), f);
@@ -547,7 +619,7 @@ impl crate::walk::Walk for Definition {
     }
     fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(crate::walk::GeoItem<'a>)) {
         if let Some(pipe) = &self.pipe {
-            crate::walk::Walk::walk_geometry(&pipe.source, f);
+            crate::walk::Walk::walk_geometry(pipe.as_ref(), f);
         }
         if let Some(profile) = &self.profile {
             crate::walk::Walk::walk_geometry(profile.as_ref(), f);
@@ -562,7 +634,7 @@ impl crate::walk::Walk for Definition {
     }
     fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::GeoItemMut<'a>)) {
         if let Some(pipe) = &mut self.pipe {
-            crate::walk::Walk::walk_geometry_mut(&mut pipe.source, f);
+            crate::walk::Walk::walk_geometry_mut(pipe.as_mut(), f);
         }
         if let Some(profile) = &mut self.profile {
             crate::walk::Walk::walk_geometry_mut(profile.as_mut(), f);
@@ -868,10 +940,11 @@ mod tests {
             follow_path: true,
             generator: None,
         };
-        let original = pipe.rebuild(&state).unwrap();
+        let doc = crate::Document::default();
+        let original = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         let keys: Vec<_> = original.segments.iter().map(|s| s.key.clone()).collect();
         state.bodies[0] = crate::ModelBody::new("Support".into(), crate::kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 20.0)).unwrap(), 1);
-        let updated = pipe.rebuild(&state).unwrap();
+        let updated = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert_eq!(updated.segments.iter().map(|s| s.key.clone()).collect::<Vec<_>>(), keys);
         assert!(updated.cage.points.iter().any(|p| p.x > 29.9));
         assert!(!original.cage.points.iter().any(|p| p.x > 21.0));
@@ -879,14 +952,16 @@ mod tests {
         assert_eq!(restored, pipe);
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
-        assert_eq!(frozen.recompute(&original.cage, &crate::ModelState::default()).unwrap(), original.cage);
-        assert!(pipe.rebuild(&crate::ModelState::default()).is_err());
+        let empty = crate::ModelState::default();
+        assert_eq!(frozen.recompute(&original.cage, &SourceModel::new(&doc, 0, &empty, &empty)).unwrap(), original.cage);
+        assert!(pipe.rebuild(&SourceModel::new(&doc, 0, &empty, &empty)).is_err());
         let mut sketch = solidcraft_sketch::Sketch::new();
         for (id, end) in [("a", Vec2::new(20.0, 0.0)), ("b", Vec2::new(-20.0, 0.0)), ("c", Vec2::new(0.0, 20.0))] {
             sketch.add_line(Vec2::ZERO, end, None, None, Some(id)).unwrap();
         }
         let report = solidcraft_sketch::solve(&mut sketch);
         let solved = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 7,
             name: "Path".into(),
             plane: Plane::XY,
@@ -903,12 +978,12 @@ mod tests {
             generator: None,
         };
         state.sketches.push(std::sync::Arc::new(solved));
-        let first = pipe.rebuild(&state).unwrap();
+        let first = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert_eq!(first.segments.len(), 3);
         let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
         let solidcraft_sketch::CurveKind::Line { b, .. } = solved.sketch.curves[0].kind else { panic!("line") };
         solved.sketch.points[b].pos.x = 35.0;
-        let second = pipe.recompute(&first.cage, &state).unwrap();
+        let second = pipe.recompute(&first.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap();
         assert!(second.points.iter().any(|p| p.x > 34.9));
     }
     #[test]
@@ -920,6 +995,7 @@ mod tests {
         sketch.add_circle(Vec2::new(5.0, 0.0), 10.0, None, Some("rim")).unwrap();
         let report = solidcraft_sketch::solve(&mut sketch);
         let solved = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 7,
             name: "Profile".into(),
             plane: Plane::XY,
@@ -938,7 +1014,8 @@ mod tests {
         };
         let mut state = crate::ModelState::default();
         state.sketches.push(std::sync::Arc::new(solved));
-        let built = pipe.rebuild(&state).unwrap();
+        let doc = crate::Document::default();
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
         // Three rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
         // generator has no pipe segments.
         assert_eq!((built.cage.points.len(), built.cage.faces.len()), (3 * 16 + 2 * 9, 2 * 16 + 2 * 16));
@@ -955,12 +1032,12 @@ mod tests {
         let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
         let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
         *r = 20.0;
-        let wider = pipe.recompute(&built.cage, &state).unwrap();
+        let wider = pipe.recompute(&built.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap();
         let [low, high] = reach(&wider, |p| p.x);
         assert!((low + 15.52).abs() < 0.01 && (high - 25.52).abs() < 0.01, "{low} {high}");
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
-        assert_eq!(frozen.recompute(&built.cage, &state).unwrap(), built.cage);
+        assert_eq!(frozen.recompute(&built.cage, &SourceModel::new(&doc, 0, &state, &state)).unwrap(), built.cage);
         // A triangle drawn clockwise about the sketch plane's normal still goes along that normal.
         let mut sketch = solidcraft_sketch::Sketch::new();
         for (id, [from, to]) in [("a", [[0.0, 0.0], [0.0, 40.0]]), ("b", [[0.0, 40.0], [30.0, 0.0]]), ("c", [[30.0, 0.0], [0.0, 0.0]])] {
@@ -968,6 +1045,7 @@ mod tests {
         }
         let report = solidcraft_sketch::solve(&mut sketch);
         let solved = crate::SolvedSketch {
+            guessed_side_names: false,
             feature: 8,
             name: "Triangle".into(),
             plane: Plane::XY,
@@ -983,7 +1061,7 @@ mod tests {
             ..pipe.clone()
         };
         state.sketches.push(std::sync::Arc::new(solved));
-        assert_eq!(reach(&triangle.rebuild(&state).unwrap().cage, |p| p.z), [0.0, 5.0]);
+        assert_eq!(reach(&triangle.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap().cage, |p| p.z), [0.0, 5.0]);
         // The generator is saved beside the source, without the pipe settings it does not read.
         let saved = serde_json::to_value(&pipe).unwrap();
         let expected = json!({
@@ -1015,8 +1093,240 @@ mod tests {
         // Settings out of range are refused before anything is built, and an unknown generator is not read.
         let wrong = Pipe { generator: Some(Generator::Extrude(ExtrudeSettings { segments: 2, ..settings })), ..pipe.clone() };
         assert!(wrong.validate().unwrap_err().to_string().contains("3 to 256 segments"));
-        let unknown = json!({"source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]}, "follow_path": true, "generator": {"revolve": {}}});
+        let unknown = json!({"source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]}, "follow_path": true, "generator": {"sweep": {}}});
         assert!(serde_json::from_value::<Pipe>(unknown).is_err());
+    }
+    #[test]
+    fn a_revolve_generator_follows_its_profile_and_the_sketch_of_its_axis() {
+        use crate::walk::{Geo, Ref, Walk};
+        use crate::{AxisRef, Dir};
+        use serde_json::json;
+        use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_revolution::RevolveSettings};
+        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
+        let solved = |feature: u64, name: &str, lines: &[(&str, [[f64; 2]; 2])]| {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            for (id, [from, to]) in lines {
+                sketch.add_line(Vec2::new(from[0], from[1]), Vec2::new(to[0], to[1]), None, None, Some(id)).unwrap();
+            }
+            let report = solidcraft_sketch::solve(&mut sketch);
+            crate::SolvedSketch {
+                guessed_side_names: false,
+                feature,
+                name: name.into(),
+                plane: Plane::XY,
+                sketch,
+                report,
+                profiles: Vec::new(),
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        // A rectangle from 10 to 20 mm beside the Y axis and 20 mm along it, and in a second
+        // sketch a line along the Y axis.
+        let corners = [[10.0, 0.0], [20.0, 0.0], [20.0, 20.0], [10.0, 20.0]];
+        let sides =
+            [("a", [corners[0], corners[1]]), ("b", [corners[1], corners[2]]), ("c", [corners[2], corners[3]]), ("d", [corners[3], corners[0]])];
+        let profile = solved(7, "Profile", &sides);
+        let axis = solved(8, "Axis", &[("axis", [[0.0, 0.0], [0.0, 30.0]])]);
+        let settings = RevolveSettings { segments: 12, ..Default::default() };
+        let source = PipeSource::from_sketch(&profile, &[]).unwrap();
+        let turned = |axis: AxisRef, settings: &RevolveSettings| Pipe {
+            source: source.clone(),
+            settings: PipeSettings::default(),
+            follow_path: true,
+            generator: Some(Generator::Revolve(Revolve { axis, settings: settings.clone() })),
+        };
+        let about = |axis: AxisRef| turned(axis, &settings);
+        // The axis is a solid Revolve's: here the line of the second sketch.
+        let pipe = about(AxisRef::SketchLine { curve: "axis".into(), sketch: Some(8) });
+        let doc = crate::Document::default();
+        let mut state = crate::ModelState::default();
+        state.sketches.push(std::sync::Arc::new(profile));
+        state.sketches.push(std::sync::Arc::new(axis));
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state, &state)).unwrap();
+        // Sixteen rings of twelve controls and as many quads; a generator has no pipe segments.
+        assert_eq!((built.cage.points.len(), built.cage.faces.len()), (16 * 12, 16 * 12));
+        assert!(built.segments.is_empty());
+        let reach = |cage: &Cage, of: fn(&Vec3) -> f64| {
+            cage.points.iter().map(of).fold([f64::MAX, f64::MIN], |[low, high], value| [low.min(value), high.max(value)])
+        };
+        // The rings' controls lie outside the circles they round off to, 3 / (2 + cos 22.5 degrees)
+        // = 1.026034 of their radius: the widest 20.52 mm from the Y axis. Along the axis the
+        // rectangle's sharp corners keep their place.
+        let [low, high] = reach(&built.cage, |p| p.x);
+        assert!((low + 20.5207).abs() < 1e-3 && (high - 20.5207).abs() < 1e-3, "{low} {high}");
+        let [low, high] = reach(&built.cage, |p| p.y);
+        assert!(low.abs() < 1e-9 && (high - 20.0).abs() < 1e-9, "{low} {high}");
+        // The cage follows the sketch of its axis: about a line 5 mm beside the Y axis the widest
+        // circle is 15 mm, so the controls reach from 5 - 15.39 to 5 + 15.39 mm.
+        let moved = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Line { a, b } = moved.sketch.curves[0].kind else { panic!("line") };
+        moved.sketch.points[a].pos.x = 5.0;
+        moved.sketch.points[b].pos.x = 5.0;
+        let model = SourceModel::new(&doc, 0, &state, &state);
+        let beside = pipe.recompute(&built.cage, &model).unwrap();
+        let [low, high] = reach(&beside, |p| p.x);
+        assert!((low + 10.3905).abs() < 1e-3 && (high - 20.3905).abs() < 1e-3, "{low} {high}");
+        let mut frozen = pipe.clone();
+        frozen.follow_path = false;
+        assert_eq!(frozen.recompute(&built.cage, &model).unwrap(), built.cage);
+        // Without the sketch of its axis there is no turn, and the refusal names that sketch.
+        let mut alone = state.clone();
+        alone.sketches.truncate(1);
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone, &alone)).err().unwrap().to_string();
+        assert!(error.contains("unknown sketch 8 (it must come earlier in the timeline)"), "{error}");
+        // The Form names the sketch of its profile. Its axis names what a solid Revolve's names:
+        // a construction axis by its feature, and no sketch for a line of one.
+        let definition = Definition {
+            imported: None,
+            pipe: Some(Box::new(pipe.clone())),
+            profile: None,
+            matching: None,
+            placement: Default::default(),
+            cage: built.cage.clone(),
+            parameters: Parameters::default(),
+            symmetry: None,
+            hierarchy: None,
+            frozen: Default::default(),
+            result: None,
+        };
+        let names = |definition: &Definition| {
+            let mut named = Vec::new();
+            definition.walk_refs(&mut |item| match item {
+                Ref::Sketch(sketch) => named.push(("sketch", sketch.0)),
+                Ref::Feature(feature) => named.push(("feature", feature.0)),
+                _ => {}
+            });
+            named
+        };
+        assert_eq!(names(&definition), [("sketch", 7)]);
+        let built_on = about(AxisRef::Construction { feature: 9.into() });
+        assert_eq!(names(&Definition { pipe: Some(Box::new(built_on)), ..definition.clone() }), [("sketch", 7), ("feature", 9)]);
+        // The generator is saved beside the source, without the pipe settings it does not read,
+        // and its axis as a solid Revolve saves its own.
+        let saved = serde_json::to_value(&pipe).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["a", "b", "c", "d"]},
+            "follow_path": true,
+            "generator": {"revolve": {
+                "axis": {"type": "sketch_line", "curve": "axis", "sketch": 8},
+                "settings": {"angle": 360.0, "symmetric": false, "segments": 12, "around": 16, "corner_angle": 30.0, "caps": true}
+            }}
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), pipe);
+        let near = |a: &Cage, b: &Cage| a.points.len() == b.points.len() && a.points.iter().zip(&b.points).all(|(a, b)| a.dist(*b) < 1e-9);
+        // A stated axis is saved as a line. About the line through (5, 0, 0) along Y the turn is
+        // the one about the moved sketch line.
+        let line = AxisRef::Line { origin: crate::point_expr(Vec3::new(5.0, 0.0, 0.0)), dir: Dir(Vec3::new(0.0, 2.0, 0.0)) };
+        let stated = about(line.clone());
+        assert!(near(&stated.rebuild(&model).unwrap().cage, &beside));
+        let saved = serde_json::to_value(&stated).unwrap();
+        assert_eq!(saved["generator"]["revolve"]["axis"], json!({"type": "line", "origin": [5.0, 0.0, 0.0], "dir": [0.0, 2.0, 0.0]}));
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), stated);
+        // Its origin follows a parameter, read with the values of the evaluation. The design
+        // itself has no such parameter.
+        let follows = about(AxisRef::Line { origin: ["w".into(), "0".into(), "0".into()], dir: Dir(Vec3::Y) });
+        let mut names_w = Vec::new();
+        follows.walk_exprs(&mut |(_, expression, ..)| names_w.push(expression.to_string()));
+        assert_eq!(names_w, ["w", "0", "0"]);
+        let values = std::collections::BTreeMap::from([("w".to_string(), crate::expr::Value::length(5.0))]);
+        assert!(near(&follows.rebuild(&SourceModel { values: Some(&values), ..model }).unwrap().cage, &beside));
+        let error = follows.rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("unknown parameter `w`"), "{error}");
+        // The origin and the direction are the record's geometry beside the picks of edges, in
+        // the frame of the Form's component. A placement that turns X to Y and moves 10 mm along
+        // Z carries both, and the pick of an edge the profile turns about.
+        let mut walked = Vec::new();
+        stated.walk_geometry(&mut |item| match item {
+            Geo::Placement(point) => walked.push(format!("origin {point:?}")),
+            Geo::Dir(direction) => walked.push(format!("direction {direction:?}")),
+            _ => {}
+        });
+        assert_eq!(walked.len(), 2, "{walked:?}");
+        let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 10.0, 1.0]];
+        let mut moved = line.clone();
+        moved.transform_geometry(&quarter);
+        assert_eq!(moved, AxisRef::Line { origin: crate::point_expr(Vec3::new(0.0, 5.0, 10.0)), dir: Dir(Vec3::new(-2.0, 0.0, 0.0)) });
+        // The picks of an edit session are the world's: an edge's goes there and back, and an
+        // axis that is no pick stays in the Form's component.
+        let edge = |at: Vec3| AxisRef::Model { geo: crate::construct::GeoRef::Edge { at, name: None } };
+        let mut picked = about(edge(Vec3::new(5.0, 0.0, 0.0)));
+        picked.transform_picks(&quarter);
+        assert_eq!(picked.axis(), Some(&edge(Vec3::new(0.0, 5.0, 10.0))));
+        let mut placed = stated.clone();
+        placed.transform_picks(&quarter);
+        assert_eq!(placed, stated);
+        // The sketch's own Y axis and the component's are the same line here, and each turns as
+        // the sketch line along it does. The component's Z axis is not in the sketch plane, and
+        // neither is a line 5 mm above it.
+        let whole = about(AxisRef::SketchLine { curve: "axis".into(), sketch: Some(8) });
+        let straight = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Line { a, b } = straight.sketch.curves[0].kind else { panic!("line") };
+        straight.sketch.points[a].pos.x = 0.0;
+        straight.sketch.points[b].pos.x = 0.0;
+        let model = SourceModel::new(&doc, 0, &state, &state);
+        let about_line = whole.rebuild(&model).unwrap().cage;
+        assert_eq!(about_line, built.cage);
+        for axis in [AxisRef::SketchAxis { axis: "y".into() }, AxisRef::World { axis: "Y".into() }] {
+            assert!(near(&about(axis.clone()).rebuild(&model).unwrap().cage, &about_line), "{axis:?}");
+        }
+        let error = about(AxisRef::World { axis: "Z".into() }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("the Z axis does not lie in the sketch plane"), "{error}");
+        let above = AxisRef::Line { origin: crate::point_expr(Vec3::new(0.0, 0.0, 5.0)), dir: Dir(Vec3::Y) };
+        let error = about(above).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("the revolve axis does not lie in the sketch plane"), "{error}");
+        // A positive angle turns the profile to the side the sketch plane's normal points to,
+        // as a solid Revolve does, whichever way the axis points: a quarter turn of the rectangle
+        // beside the Y axis of the XY plane goes from z = 0 up to the plane through the axis where
+        // its far side stands at z = 20, and a negative one down to z = -20.
+        let quarter_turn = |angle: f64, y: f64| {
+            let axis = AxisRef::Line { origin: crate::point_expr(Vec3::ZERO), dir: Dir(Vec3::new(0.0, y, 0.0)) };
+            let cage = turned(axis, &RevolveSettings { angle, ..settings.clone() }).rebuild(&model).unwrap().cage;
+            reach(&cage, |p| p.z)
+        };
+        for y in [1.0, -1.0] {
+            let [low, high] = quarter_turn(90.0, y);
+            assert!(low.abs() < 1e-9 && (high - 20.0).abs() < 0.7, "{y}: {low} {high}");
+            let [low, high] = quarter_turn(-90.0, y);
+            assert!(high.abs() < 1e-9 && (low + 20.0).abs() < 0.7, "{y}: {low} {high}");
+        }
+        // A side of the rectangle may be its axis and is then no part of the profile: the other
+        // three sides turn into a cylinder. Of their 13 stations two at each end make a pole's
+        // grid of nine controls, which leaves nine rings of sixteen.
+        let own = about(AxisRef::SketchLine { curve: "c".into(), sketch: None });
+        let cylinder = own.rebuild(&model).unwrap().cage;
+        assert_eq!((cylinder.points.len(), cylinder.faces.len()), (9 * 16 + 2 * 9, 8 * 16 + 2 * 16));
+        // A line through the rectangle is no axis for it, and a curve that is no line none at all.
+        let through = about(AxisRef::Line { origin: crate::point_expr(Vec3::new(15.0, 0.0, 0.0)), dir: Dir(Vec3::Y) });
+        let error = through.rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("one half-plane beside the axis"), "{error}");
+        let error = about(AxisRef::SketchLine { curve: "gone".into(), sketch: None }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("unknown sketch line `gone`"), "{error}");
+        let error = about(AxisRef::Line { origin: crate::point_expr(Vec3::ZERO), dir: Dir(Vec3::ZERO) }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("revolve axis has no direction"), "{error}");
+        // Settings out of range are refused before anything is built; a revolve without its axis
+        // or its settings, with a key of its own it does not know, and an unknown generator are not read.
+        let wrong = turned(line, &RevolveSettings { around: 2, ..settings.clone() });
+        assert!(wrong.validate().unwrap_err().to_string().contains("1 to 256 around the axis (at least 3 for a full turn)"));
+        let source = json!({"kind": "sketch", "sketch": 7, "curves": ["a"]});
+        let record =
+            |generator: serde_json::Value| serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true, "generator": generator}));
+        let axis = json!({"type": "line", "origin": [0, 0, 0], "dir": [0, 1, 0]});
+        assert!(record(json!({"revolve": {"axis": axis, "settings": {}}})).is_ok());
+        assert!(record(json!({"revolve": {}})).unwrap_err().to_string().contains("missing field `axis`"));
+        assert!(record(json!({"revolve": {"axis": axis}})).unwrap_err().to_string().contains("missing field `settings`"));
+        assert!(
+            record(json!({"revolve": {"axis": axis, "settings": {}, "circular": true}}))
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `circular`")
+        );
+        assert!(
+            record(json!({"revolve": {"axis": axis, "settings": {"circular": true}}})).unwrap_err().to_string().contains("unknown field `circular`")
+        );
+        assert!(record(json!({"revolve": {"axis": {"point": [0, 0, 0]}, "settings": {}}})).is_err());
+        assert!(record(json!({"sweep": {}})).is_err());
     }
     #[test]
     fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {
@@ -2967,6 +3277,205 @@ mod tests {
         let (definition, warnings, _) = opened(&saved(&short));
         assert_eq!((definition.symmetry.as_ref(), warnings), (Some(&short), Vec::new()));
         assert!(convert(&definition, 0.05).unwrap_err().to_string().contains("invalid saved symmetry"));
+    }
+    thread_local! {
+        /// Fits [`convert_once`] made on this thread, and who cancels as the second one starts.
+        static FITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static CANCEL_SECOND: std::cell::RefCell<Option<std::sync::Arc<crate::progress::Progress>>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn fit_started() {
+        FITS.with(|fits| fits.set(fits.get() + 1));
+        if FITS.get() == 2 {
+            CANCEL_SECOND.with_borrow(|progress| progress.iter().for_each(|progress| progress.cancel()));
+        }
+    }
+    /// `f`'s result and the fits it made on this thread.
+    fn fits<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        FITS.set(0);
+        let result = f();
+        (result, FITS.get())
+    }
+    /// A flat sheet of `segments` faces with its points at `positions`, thickened with sharp rims.
+    fn thick_sheet(segments: [usize; 3], positions: &[[f64; 3]], creased: &[usize], thickness: f64) -> Definition {
+        let parameters = Parameters { kind: "face".into(), dimensions: [100.0, 100.0, 1.0], segments, ..Default::default() };
+        let mut cage = parameters.build().unwrap();
+        assert_eq!(cage.points.len(), positions.len());
+        cage.points = positions.iter().map(|&[x, y, z]| solidcraft_kernel::api::Vec3::new(x, y, z)).collect();
+        cage.vertex_creases = creased.iter().map(|&vertex| solidcraft_feature_forms::VertexCrease { vertex, sharpness: 7.2307 }).collect();
+        plain_form(parameters, cage.thicken(thickness, true).unwrap())
+    }
+    /// A wavy sheet of 380 x 470 mm, thickened by 8 mm (#40710). Fitted at 0.05 mm, a curve at its
+    /// rounded rim corner has a cusp and SMLib's check refuses the body; at a fifth it passes.
+    fn wavy_sheet() -> Definition {
+        let positions = [
+            [-191.2064, -231.224, -41.916],
+            [-58.8096, -237.8992, 40.6448],
+            [-65.3144, -119.1216, -18.8184],
+            [-189.308, -113.7368, 19.4072],
+            [59.788, -239.0744, 16.4416],
+            [66.572, -121.1, -7.6128],
+            [192.4544, -234.7472, -50.9496],
+            [186.6984, -120.2536, 23.5896],
+            [-66.7536, 4.2584, -53.808],
+            [-192.1608, 1.9424, 55.4904],
+            [62.3752, 2.8048, -21.7664],
+            [189.2096, 0.2136, 67.4504],
+            [-67.316, 114.1432, -18.8184],
+            [-191.2368, 120.3592, 19.4072],
+            [60.9328, 118.4176, -7.6128],
+            [192.316, 121.2552, 23.5896],
+            [-64.5472, 233.0088, 40.6448],
+            [-190.6616, 238.5912, -41.916],
+            [68.0512, 239.3416, 16.4416],
+            [192.8832, 238.9408, -50.9496],
+        ];
+        thick_sheet([3, 4, 1], &positions, &[], 8.0)
+    }
+
+    fn form_feature(definition: &Definition, operation: crate::Operation) -> crate::FeatureKind {
+        crate::FeatureKind::Form { definition: Box::new(definition.clone()), tolerance: "0.05 mm".into(), operation, targets: Vec::new() }
+    }
+
+    /// Every way to the body takes the second fit, and says its tolerance and deviation: the live
+    /// preview as an edit does, and a saved Form, where the evaluation leaves the check of the
+    /// first fit to the end of the feature.
+    #[test]
+    fn a_form_the_check_refuses_is_fitted_once_more_at_a_fifth_of_the_tolerance() {
+        let definition = wavy_sheet();
+        let ((body, report, ..), made) = fits(|| convert_with_selection(&definition, 0.05).unwrap());
+        assert_eq!((made, report.tolerance_mm, report.solid), (2, 0.01, true));
+        assert!(report.sampled_deviation_mm <= 0.01, "{report:?}");
+        // 380 x 470 x 8 mm is 1.43e6 mm³ flat; the waves add a few percent.
+        let volume = crate::kernel::measure_mass(&body).unwrap().volume;
+        assert!((1.43e6..1.5e6).contains(&volume), "{volume}");
+
+        let mut document = crate::Document::new("Wavy");
+        document.add_feature(form_feature(&definition, crate::Operation::NewBody), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&crate::Document::from_json(&document.to_json()).unwrap());
+        assert_eq!(model.results[0].error, None);
+        assert!(model.state().bodies[0].body.same_content(&body));
+    }
+
+    /// A box joined with another, and the sheet joined with that other one, which is part of the
+    /// box now.
+    fn sheet_joined_to_a_post(x: f64) -> crate::Document {
+        let mut document = crate::Document::new("Post");
+        for z in [0.0, 150.0] {
+            let parameters = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 200.0], segments: [1; 3], ..Default::default() };
+            let mut cage = parameters.build().unwrap();
+            cage.points.iter_mut().for_each(|point| *point = solidcraft_kernel::api::Vec3::new(point.x + x, point.y, point.z + z));
+            document.add_feature(form_feature(&plain_form(parameters, cage), crate::Operation::NewBody), None).unwrap();
+        }
+        let combine = crate::FeatureKind::Combine {
+            target: "Body1".into(),
+            tools: vec!["Body2".into()],
+            tool_features: Vec::new(),
+            operation: crate::Operation::Join,
+            keep_tools: false,
+            offset: None,
+            offset_edges: Default::default(),
+            offset_faces: Vec::new(),
+            offset_radius: None,
+            placement: Vec::new(),
+        };
+        document.add_feature(combine, None).unwrap();
+        let mut sheet = form_feature(&wavy_sheet(), crate::Operation::Join);
+        if let crate::FeatureKind::Form { targets, .. } = &mut sheet {
+            *targets = vec!["Body2".into()];
+        }
+        document.add_feature(sheet, None).unwrap();
+        document
+    }
+
+    /// The box is a post through the sheet: the check takes the two joined with the sheet's first
+    /// fit, whose cusp the sheet brings along, and that body stays as it was. Clear of the sheet,
+    /// the sheet stays a body of its own, which the check refuses: it is fitted once more. What
+    /// the first try noted is not said twice.
+    #[test]
+    fn a_combined_form_is_fitted_again_only_where_its_result_is_refused() {
+        // Two fits are the boxes'. A second fit of the sheet comes after a first one made again.
+        for (x, bodies, sheet_fits) in [(0.0, 1, 1), (1000.0, 2, 3)] {
+            let document = sheet_joined_to_a_post(x);
+            let mut model = crate::Model::new();
+            let ((), made) = fits(|| model.evaluate(&document));
+            assert!(model.results.iter().all(|result| result.error.is_none()), "{:?}", model.results[3].error);
+            assert_eq!((model.state().bodies.len(), made), (bodies, 2 + sheet_fits), "box at {x}");
+            let note = model.results[3].warning.clone().unwrap_or_default();
+            assert_eq!(note.matches("`Body2` is part of `Body1` now").count(), 1, "box at {x}: {note}");
+        }
+    }
+
+    /// Cancel, given while the sheet's first fit is checked with the box, starts no other fit.
+    #[test]
+    fn cancel_during_the_check_of_a_combined_form_starts_no_second_fit() {
+        struct AtTheCheck;
+        impl crate::kernel::watch::Watch for AtTheCheck {
+            fn cancelled(&self) -> bool {
+                let mut checks = 0;
+                crate::eval::cost_tests::count(|counts| checks = counts.kept_checks);
+                FITS.get() == 3 && checks > 0
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let document = sheet_joined_to_a_post(1000.0);
+        let ((), made) = fits(|| {
+            crate::eval::cost_tests::counted(|| {
+                crate::kernel::watch::scoped(Some(std::sync::Arc::new(AtTheCheck)), || crate::Model::new().evaluate(&document));
+            });
+        });
+        assert_eq!(made, 3);
+    }
+
+    /// A sheet of 283 x 48 mm: the check refuses its fit at 0.01 mm, and at 0.002 mm there is none
+    /// within the refinement budget, which would have the user type a larger tolerance.
+    #[test]
+    fn a_form_refused_twice_says_why_the_first_fit_was() {
+        let positions = [
+            [-144.7892, -23.7532, 0.0535],
+            [2.4076, -24.0056, 0.1934],
+            [-0.2072, 0.0522, -0.5908],
+            [-139.8014, -0.0223, -0.1633],
+            [142.5997, -23.6902, -0.415],
+            [140.59, 0.0719, 1.2675],
+            [1.5057, 23.518, 0.2289],
+            [-142.6379, 23.8489, 0.0633],
+            [139.8927, 24.3004, -0.491],
+        ];
+        let definition = thick_sheet([2, 2, 1], &positions, &[6, 1], -3.0308);
+        let first = convert_with(&definition, 0.01, StarFit::Independent).unwrap_err().to_string();
+        assert!(first.contains("failed native validation"), "{first}");
+        let (error, made) = fits(|| convert(&definition, 0.01).unwrap_err().to_string());
+        assert_eq!((error, made), (first, 2));
+    }
+
+    #[test]
+    fn a_form_a_finer_fit_cannot_cure_is_fitted_once() {
+        let sphere = Parameters { kind: "sphere".into(), dimensions: [50.0; 3], ..Default::default() };
+        let over_budget = plain_form(sphere.clone(), sphere.build().unwrap());
+        let mut no_cage = over_budget.clone();
+        no_cage.cage.faces[0][0] = usize::MAX;
+        for (definition, tolerance, why) in [(&over_budget, 0.001, "CAD fit validation budget"), (&no_cage, 0.05, "invalid vertex")] {
+            let (error, made) = fits(|| convert(definition, tolerance).unwrap_err().to_string());
+            assert!(made == 1 && error.contains(why), "{made}: {error}");
+        }
+        let (_, made) = fits(|| convert(&over_budget, 0.05).unwrap());
+        assert_eq!(made, 1);
+    }
+
+    /// Cancel, given as the second fit starts, ends it: without it that fit gives a body. The error
+    /// is what the stopped fit ended with, not the refusal before it. Given at the start, there is
+    /// no second fit.
+    #[test]
+    fn cancel_stops_the_second_fit_of_a_form() {
+        let definition = wavy_sheet();
+        let progress = std::sync::Arc::new(crate::progress::Progress::default());
+        CANCEL_SECOND.set(Some(progress.clone()));
+        let (error, made) = fits(|| crate::progress::watch(progress.clone(), || convert(&definition, 0.05)).unwrap_err());
+        CANCEL_SECOND.set(None);
+        assert!(made == 2 && !check_refused(&error), "{made}: {error}");
+        let (error, made) = fits(|| crate::progress::watch(progress, || convert(&definition, 0.05)).unwrap_err());
+        assert!(made == 1 && !check_refused(&error), "{made}: {error}");
     }
     #[test]
     fn sharp_thickened_sheet_is_a_valid_cad_solid_of_the_requested_height() {

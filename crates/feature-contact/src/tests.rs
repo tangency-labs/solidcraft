@@ -3,7 +3,7 @@ use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, Vec2};
-use solidcraft_kernel::{BoolOp, boolean, extrude_planar_regions, measure_mass, transform_matrix};
+use solidcraft_kernel::{BoolOp, boolean, extrude_planar_regions, face_surface, measure_mass, transform_matrix};
 
 use super::*;
 use crate::segments::{area, box_gap, distance, inside};
@@ -15,6 +15,14 @@ const IDENTITY: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.
 
 fn shift(x: f64, y: f64, z: f64) -> Mat {
     turned(Vec3::new(x, y, z), 0.0, 0.0)
+}
+
+/// Every way `body` is a stack of prisms with outlines of lines and arcs (or held between two such, for
+/// walls swept from splines), those of fewest layers first. None for a body that is not a flat part.
+pub(crate) fn outlines(body: &Body) -> Vec<Outline> {
+    let directions = Directions::of(body);
+    Part { body, directions: &directions }.outlines().count();
+    directions.into_read()
 }
 
 /// Turned by `roll` about x, then by `turn` about z, then moved by `by`.
@@ -128,7 +136,7 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> Loop2 {
 fn outlines_say(a: &Body, b: &Body, at: &Mat) -> bool {
     let (oa, ob) = (outlines(a), outlines(b));
     let found = [(&oa, &IDENTITY, &ob, at), (&ob, at, &oa, &IDENTITY)]
-        .map(|(x, fx, y, fy)| !FlatPair::new(x, fx, y, fy).expect("both flat").overlap(TOUCH).expect("decided").is_empty());
+        .map(|(x, fx, y, fy)| !FlatPair::of_outlines(x, fx, y, fy).expect("both flat").overlap(TOUCH).expect("decided").is_empty());
     assert_eq!(found[0], found[1], "the other way round");
     found[0]
 }
@@ -318,7 +326,7 @@ fn a_cap_split_into_two_faces_is_read_whole() {
 fn a_part_tilted_out_of_the_plane_is_not_decided_on_outlines() {
     let round = || Loop2::circle(Vec2::new(0.0, 0.0), 5.0);
     let (a, b) = (outlines(&plate(round(), Vec::new(), 0.0, 5.0)), outlines(&plate(round(), Vec::new(), 0.0, 5.0)));
-    let pair = |angle: f64| FlatPair::new(&a, &IDENTITY, &b, &turned(Vec3::ZERO, angle, 0.0)).is_some();
+    let pair = |angle: f64| FlatPair::of_outlines(&a, &IDENTITY, &b, &turned(Vec3::ZERO, angle, 0.0)).is_some();
     assert!(pair(0.0) && pair(PI));
     assert!(!pair(1e-6) && !pair(-1e-6) && !pair(PI + 1e-6) && !pair(1.0));
 }
@@ -445,8 +453,8 @@ fn a_pin_goes_into_a_hole_across_an_edge_as_far_as_the_hole_is_wide_at_its_caps(
         let at = shift(x, y, 0.0);
         assert_eq!(both_say(&block, &pin, &at), want.is_none(), "{x} {y}");
         let Some(want) = want else { continue };
-        for gap in
-            [FlatPair::new(&ob, &IDENTITY, &op, &at), FlatPair::new(&op, &at, &ob, &IDENTITY)].map(|p| p.unwrap().gap(&MetLayers::default(), true))
+        for gap in [FlatPair::of_outlines(&ob, &IDENTITY, &op, &at), FlatPair::of_outlines(&op, &at, &ob, &IDENTITY)]
+            .map(|p| p.unwrap().gap(&MetLayers::default(), true))
         {
             assert!(gap.is_some_and(|g| (g - want).abs() < 1e-9), "{x} {y}: {gap:?} {want}");
         }
@@ -491,12 +499,12 @@ fn a_shouldered_pin_in_a_counterbored_hole() {
     assert!(both_say(&plate, &fits, &over(12.01)));
     // How far it is from the shoulder, from the wall, and from the layer the move leads into.
     let (op, of) = (outlines(&plate), outlines(&fits));
-    let pair = |at: &Mat| FlatPair::new(&op, &IDENTITY, &of, at).unwrap().gap(&MetLayers::default(), false).unwrap();
+    let pair = |at: &Mat| FlatPair::of_outlines(&op, &IDENTITY, &of, at).unwrap().gap(&MetLayers::default(), false).unwrap();
     assert!((pair(&shift(0.0, 0.0, 0.03)) - 0.03).abs() < 1e-9);
     assert!((pair(&shift(0.0, 0.0, 2.0)) - 0.1).abs() < 1e-9);
-    let resting = FlatPair::new(&op, &IDENTITY, &of, &IDENTITY).unwrap();
+    let resting = FlatPair::of_outlines(&op, &IDENTITY, &of, &IDENTITY).unwrap();
     assert!(resting.gap(&MetLayers::default(), false).unwrap() < 1e-9);
-    let aside = FlatPair::new(&op, &IDENTITY, &of, &shift(0.15, 0.0, 0.0)).unwrap().overlap(TOUCH).unwrap();
+    let aside = FlatPair::of_outlines(&op, &IDENTITY, &of, &shift(0.15, 0.0, 0.0)).unwrap().overlap(TOUCH).unwrap();
     assert!(!aside.is_empty() && (resting.gap(&aside, false).unwrap() - 0.1).abs() < 1e-9, "{aside:?}");
 }
 
@@ -526,10 +534,10 @@ fn parts_resting_on_each_other_have_no_gap() {
         outlines(&plate(rect(40.0, 40.0, 20.0, 20.0), Vec::new(), 0.0, 10.0)),
     );
     for off in [-1e-9, -1e-13, 0.0, 1e-13, 1e-9] {
-        let gap = FlatPair::new(&a, &IDENTITY, &b, &shift(0.0, 0.0, 10.0 + off)).unwrap().gap(&MetLayers::default(), false).unwrap();
+        let gap = FlatPair::of_outlines(&a, &IDENTITY, &b, &shift(0.0, 0.0, 10.0 + off)).unwrap().gap(&MetLayers::default(), false).unwrap();
         assert!(gap <= 2e-9, "{off}: {gap}");
     }
-    let gap = |x: f64, z: f64| FlatPair::new(&a, &IDENTITY, &b, &shift(x, 0.0, z)).unwrap().gap(&MetLayers::default(), false).unwrap();
+    let gap = |x: f64, z: f64| FlatPair::of_outlines(&a, &IDENTITY, &b, &shift(x, 0.0, z)).unwrap().gap(&MetLayers::default(), false).unwrap();
     assert!((gap(0.0, 12.0) - 2.0).abs() < 1e-12);
     assert!((gap(63.0, 4.0) - 3.0).abs() < 1e-12);
     assert!((gap(63.0, 14.0) - 5.0).abs() < 1e-12);
@@ -580,7 +588,7 @@ fn scattered_pairs_are_decided_as_their_solids() {
 fn what_is_not_rigid_or_not_solid_is_refused() {
     let part = plate(rect(0.0, 0.0, 10.0, 10.0), Vec::new(), 0.0, 5.0);
     let read = outlines(&part);
-    let pair = |at: &Mat| FlatPair::new(&read, &IDENTITY, &read, at).is_some();
+    let pair = |at: &Mat| FlatPair::of_outlines(&read, &IDENTITY, &read, at).is_some();
     assert!(pair(&IDENTITY));
     for (row, column, to) in [(0, 0, -1.0), (2, 2, 2.0), (3, 0, f64::NAN), (1, 1, f64::INFINITY)] {
         let mut at = IDENTITY;
@@ -686,7 +694,7 @@ fn what_is_too_far_away_or_too_large_is_refused() {
     assert!(outlines(&transform_matrix(&near, shift(1.1e6, 0.0, 0.0)).unwrap()).is_empty());
     assert!(!outlines(&transform_matrix(&near, shift(0.9e6, 0.0, 0.0)).unwrap()).is_empty());
     let read = outlines(&near);
-    let pair = |x: f64, z: f64| FlatPair::new(&read, &IDENTITY, &read, &shift(x, 0.0, z)).is_some();
+    let pair = |x: f64, z: f64| FlatPair::of_outlines(&read, &IDENTITY, &read, &shift(x, 0.0, z)).is_some();
     assert!(pair(0.9e6, 0.0) && !pair(1.1e6, 0.0) && !pair(0.0, -1.1e6) && !pair(f64::INFINITY, 0.0));
     let arc = |radius: f64| Seg2::Arc { center: Vec2::new(0.0, -radius), radius, start: FRAC_PI_2, sweep: -1e-6 };
     let usable = |s: Seg2| Layer::new(0.0, 1.0, vec![Region2 { outer: Loop2 { segs: vec![s] }, holes: Vec::new() }]).is_usable();
@@ -702,7 +710,7 @@ fn bosses_a_hair_high_on_a_very_long_plate_are_not_lost() {
     let body = joined(&joined(&base, &round(10.0, 10.0, 5.0, 10.0, 10.000_05)), &round(10.0, 10.0, 5.0, -0.000_05, 0.0));
     let probe = plate(rect(8.0, 8.0, 4.0, 4.0), Vec::new(), 10.000_01, 15.0);
     let (ob, op) = (outlines(&body), outlines(&probe));
-    let said = FlatPair::new(&ob, &IDENTITY, &op, &IDENTITY).map(|p| p.overlap(TOUCH));
+    let said = FlatPair::of_outlines(&ob, &IDENTITY, &op, &IDENTITY).map(|p| p.overlap(TOUCH));
     assert!(!matches!(said, Some(Some(ref m)) if m.is_empty()), "{said:?}, levels {:?}", layers_along_z(&body));
 }
 
@@ -713,10 +721,10 @@ fn bosses_a_hair_high_on_a_very_long_plate_are_not_lost() {
 fn a_turn_too_small_to_read_is_not_taken_as_none_across_a_large_outline() {
     let disc = outlines(&round(0.0, 0.0, 100_000.0, 0.0, 10.0));
     let at = turned(Vec3::new(0.0, 0.0, 10.000_04), 8e-10, 0.0);
-    let said = FlatPair::new(&disc, &IDENTITY, &disc, &at).map(|p| p.overlap(TOUCH));
+    let said = FlatPair::of_outlines(&disc, &IDENTITY, &disc, &at).map(|p| p.overlap(TOUCH));
     assert!(!matches!(said, Some(Some(ref m)) if m.is_empty()), "{said:?}");
     // Parallel, the same discs are decided as before.
-    let level = FlatPair::new(&disc, &IDENTITY, &disc, &shift(0.0, 0.0, 10.000_04)).expect("flat").overlap(TOUCH);
+    let level = FlatPair::of_outlines(&disc, &IDENTITY, &disc, &shift(0.0, 0.0, 10.000_04)).expect("flat").overlap(TOUCH);
     assert_eq!(level.map(|m| m.is_empty()), Some(true));
 }
 
@@ -824,7 +832,7 @@ fn a_hole_across_is_read_with_the_most_and_the_least_there_is() {
 fn outlines_decide(a: &Body, b: &Body, at: &Mat) -> (Option<bool>, Option<bool>) {
     let (oa, ob) = (outlines(a), outlines(b));
     let found = [(&oa, &IDENTITY, &ob, at), (&ob, at, &oa, &IDENTITY)]
-        .map(|(x, fx, y, fy)| FlatPair::new(x, fx, y, fy).expect("both flat").overlap(TOUCH).map(|met| !met.is_empty()));
+        .map(|(x, fx, y, fy)| FlatPair::of_outlines(x, fx, y, fy).expect("both flat").overlap(TOUCH).map(|met| !met.is_empty()));
     assert_eq!(found[0], found[1], "the other way round");
     let solids = shared_volume(a, b, at).map(|v| v > 0.0);
     if let (Some(hit), Some(solid)) = (found[0], solids) {
@@ -872,7 +880,7 @@ fn a_part_against_a_hole_across_is_undecided_where_the_most_and_the_least_differ
 #[test]
 fn a_gap_to_a_part_with_a_hole_across_is_told_beside_it_over_it_and_in_it() {
     let (plate, pin) = (outlines(&cross_drilled()), outlines(&round(0.0, 0.0, 0.9, -1.0, 1.0)));
-    let pair = |x: f64, y: f64, z: f64| FlatPair::new(&plate, &IDENTITY, &pin, &shift(x, y, z)).unwrap();
+    let pair = |x: f64, y: f64, z: f64| FlatPair::of_outlines(&plate, &IDENTITY, &pin, &shift(x, y, z)).unwrap();
     for kept in [true, false] {
         let gap = |x: f64, z: f64| pair(x, 15.0, z).gap(&MetLayers::default(), kept);
         assert!((gap(50.0, 5.0).unwrap() - 9.1).abs() < 1e-9);
@@ -1005,7 +1013,7 @@ fn a_spline_nose_before_a_block_is_as_far_from_it_as_the_band_allows() {
     let (on_nose, on_block) = (outlines(&nose), outlines(&block));
     let band = BAND * nose.size();
     for gap in [1.0, 1e-2, 1e-3, 1e-4, 3.0 * band] {
-        let pair = FlatPair::new(&on_nose, &IDENTITY, &on_block, &shift(8.75 + gap, 0.0, 0.0)).unwrap();
+        let pair = FlatPair::of_outlines(&on_nose, &IDENTITY, &on_block, &shift(8.75 + gap, 0.0, 0.0)).unwrap();
         let met = pair.overlap(TOUCH).expect("decided");
         assert!(met.is_empty());
         let told = pair.gap(&met, false).unwrap();
@@ -1027,10 +1035,135 @@ fn bars_placed_about_a_spline_nose_are_decided_as_their_solids() {
     for k in 0..80 {
         let by = Vec3::new(5.0 + 6.0 * numbers.next(), 12.0 * numbers.next() - 6.0, 0.0);
         let at = turned(by, if k % 2 == 0 { 0.0 } else { PI }, TAU * numbers.next());
-        let Some(met) = FlatPair::new(&on_nose, &IDENTITY, &on_bar, &at).unwrap().overlap(TOUCH) else { continue };
+        let Some(met) = FlatPair::of_outlines(&on_nose, &IDENTITY, &on_bar, &at).unwrap().overlap(TOUCH) else { continue };
         let hit = !met.is_empty();
         assert_eq!(shared_volume(&nose, &bar, &at).map(|v| v > 0.0), Some(hit), "{at:?}");
         seen[usize::from(hit)] += 1;
     }
     assert!(seen[0] > 20 && seen[1] > 20, "{seen:?}");
+}
+
+/// Parts of many kinds: with one direction they are flat along or several, of one layer or more, with holes
+/// across, round and countersunk, with one that is no whole hole, with curved walls, in lumps, in short and
+/// very long; and those not read at all.
+fn parts() -> Vec<(&'static str, Body)> {
+    let base = || plate(rect(0.0, 0.0, 40.0, 30.0), Vec::new(), 0.0, 10.0);
+    let half = less(&base(), &across_y(40.0, 5.0, 2.0));
+    let comb = (0..4).fold(base(), |b, k| joined(&b, &plate(rect(10.0 * f64::from(k), 0.0, 5.0, 30.0), Vec::new(), 10.0, 16.0)));
+    let toothed = less(&comb, &round(37.0, 15.0, 1.0, -1.0, 17.0));
+    let twice = less(&cross_drilled(), &solidcraft_kernel::cylinder(Vec3::new(-1.0, 8.0, 5.0), Vec3::X, 1.5, 15.0).unwrap());
+    let lumps = joined(&base(), &plate(rect(0.0, 0.0, 40.0, 30.0), Vec::new(), 14.0, 20.0));
+    let six = plate(
+        Loop2::polygon(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|k: f64| Vec2::new((k * PI / 3.0).det_cos(), (k * PI / 3.0).det_sin()) * 9.0)),
+        Vec::new(),
+        0.0,
+        6.0,
+    );
+    let halves = less(&base(), &plate(rect(-1.0, 10.0, 42.0, 5.0), Vec::new(), 4.0, 11.0));
+    let edge = |x: f64, y: f64, z: f64| solidcraft_kernel::fillet(&base(), &[Vec3::new(x, y, z)], 1.0).unwrap();
+    vec![
+        ("block", base()),
+        ("disc", round(20.0, 15.0, 9.0, 0.0, 10.0)),
+        ("drilled", cross_drilled()),
+        ("countersunk", countersunk()),
+        ("half a hole", half),
+        ("comb", comb),
+        ("drilled comb", toothed),
+        ("drilled twice", twice),
+        ("lumps", lumps),
+        ("hexagon", six),
+        ("slot", halves),
+        ("rounded along y", edge(40.0, 15.0, 10.0)),
+        ("rounded along x", edge(20.0, 30.0, 10.0)),
+        ("spline nose", nosed_plate()),
+        ("ball", solidcraft_kernel::sphere(Vec3::new(5.0, 5.0, 5.0), 5.0).unwrap()),
+        ("long", plate(rect(0.0, 0.0, 50_000.0, 30.0), Vec::new(), 0.0, 20.0)),
+    ]
+}
+
+/// The least the rank of an outline can be, told before it is read, is no more than its rank. It is mostly
+/// the rank itself: less where holes across cut a layer into more pieces, or a countersunk one passes.
+#[test]
+fn the_least_the_rank_of_an_outline_can_be_is_no_more_than_its_rank() {
+    let (mut read, mut equal) = (0, 0);
+    for (name, body) in parts() {
+        let directions = Directions::of(&body);
+        let part = Part { body: &body, directions: &directions };
+        for (least, rank) in part.least_and_ranks() {
+            // (A direction without an outline comes nowhere.)
+            let Some(rank) = rank else { continue };
+            assert!(least.is_some_and(|least| least <= rank), "{name}: {least:?} {rank:?}");
+            (read, equal) = (read + 1, equal + usize::from(least == Some(rank)));
+        }
+    }
+    assert!(read > 25 && 3 * equal > 2 * read, "{equal} of {read}");
+}
+
+/// Two parts read along a direction only when they need it are compared along the ones they are compared
+/// along with every direction of both read, or along none as then, whichever way they stand; and what one
+/// comparison left read or unread makes no difference to the next. Fewer directions are read.
+#[test]
+fn parts_read_along_a_direction_when_they_need_it_are_compared_as_with_every_one_read() {
+    let parts = parts();
+    let whole: Vec<Vec<Outline>> = parts.iter().map(|(_, b)| outlines(b)).collect();
+    let stands = [
+        IDENTITY,
+        shift(3.0, 60.0, 2.0),
+        turned(Vec3::ZERO, 0.0, 0.5),
+        turned(Vec3::ZERO, 0.5, 0.0),
+        turned(Vec3::ZERO, FRAC_PI_2, 0.0),
+        turned(Vec3::ZERO, 0.0, FRAC_PI_2),
+        turned(Vec3::ZERO, FRAC_PI_2, FRAC_PI_2),
+        turned(Vec3::ZERO, 0.4, 1.1),
+    ];
+    let normals = |x: &Outline, y: &Outline| (x.plane.normal(), y.plane.normal());
+    let kept: Vec<Directions> = parts.iter().map(|(_, b)| Directions::of(b)).collect();
+    let (mut compared, mut read, mut all) = (0, 0, 0);
+    for (i, (name, a)) in parts.iter().enumerate() {
+        for (j, (other, b)) in parts.iter().enumerate() {
+            for (k, at) in stands.iter().enumerate() {
+                let (wa, wb) = (&whole[i], &whole[j]);
+                let want = FlatPair::of_outlines(wa, &IDENTITY, wb, at);
+                let fresh = [Directions::of(a), Directions::of(b)];
+                for [da, db] in [[&fresh[0], &fresh[1]], [&kept[i], &kept[j]]] {
+                    let (pa, pb) = (Part { body: a, directions: da }, Part { body: b, directions: db });
+                    let found = FlatPair::between(pa, &IDENTITY, pb, at);
+                    let after = da.read() + db.read();
+                    FlatPair::between(pa, &IDENTITY, pb, at);
+                    assert_eq!(da.read() + db.read(), after, "{name}, {other}, {k}: read again");
+                    assert_eq!(found.is_some(), want.is_some(), "{name}, {other}, {k}");
+                    let (Some(found), Some(want)) = (&found, &want) else { continue };
+                    let (fa, fb) = found.along_indices();
+                    let (ga, gb) = want.along_indices();
+                    assert_eq!(normals(pa.outline(fa).unwrap(), pb.outline(fb).unwrap()), normals(&wa[ga], &wb[gb]), "{name}, {other}, {k}");
+                    assert_eq!(format!("{:?}", found.layers()), format!("{:?}", want.layers()), "{name}, {other}, {k}");
+                    compared += 1;
+                }
+                read += fresh[0].read() + fresh[1].read();
+                all += wa.len() + wb.len();
+            }
+        }
+    }
+    assert!(compared > 2000 && 5 * read < 3 * all, "{compared} compared, {read} read, {all} outlines");
+}
+
+/// Where a direction may come first and something passes across, the part of fewer faces is read along it
+/// first: here a notch round about an axis out of the part leaves it no outline along x, and the other, with
+/// holes across x, is read along z alone, which the two are compared along.
+#[test]
+fn a_direction_one_part_has_no_outline_along_is_not_read_of_the_other() {
+    let stepped = |b: Body| joined(&b, &plate(rect(0.0, 2.0, 40.0, 5.0), Vec::new(), 10.0, 14.0));
+    let base = || plate(rect(0.0, 0.0, 40.0, 30.0), Vec::new(), 0.0, 10.0);
+    let notched = stepped(less(&base(), &round(40.5, 15.0, 2.0, -1.0, 11.0)));
+    let holed = stepped([12.0, 20.0, 28.0].iter().fold(base(), |b, x| less(&b, &round(*x, 15.0, 2.0, -1.0, 11.0))));
+    for turned_round in [false, true] {
+        let (da, db) = (Directions::of(&notched), Directions::of(&holed));
+        let (a, b) = (Part { body: &notched, directions: &da }, Part { body: &holed, directions: &db });
+        let (first, second) = if turned_round { (b, a) } else { (a, b) };
+        let pair = FlatPair::between(first, &IDENTITY, second, &shift(0.0, 50.0, 0.0)).unwrap();
+        let along = first.outline(pair.along_indices().0).unwrap();
+        assert!(parallel(along.plane.normal(), Vec3::Z));
+        assert_eq!(db.read(), 1);
+        assert_eq!(da.read(), if turned_round { 1 } else { 2 });
+    }
 }

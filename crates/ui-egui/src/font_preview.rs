@@ -194,6 +194,11 @@ struct WorkerHandle {
 #[cfg(not(target_arch = "wasm32"))]
 impl WorkerHandle {
     fn spawn() -> Option<Self> {
+        Self::spawn_drawing(draw_job)
+    }
+
+    /// A worker that draws each job with `draw`.
+    fn spawn_drawing(draw: fn(&WorkerJob) -> Option<RasterizedPreview>) -> Option<Self> {
         let shared = Arc::new((
             Mutex::new(WorkerShared {
                 pending: Vec::new(),
@@ -206,7 +211,7 @@ impl WorkerHandle {
         ));
         let worker_shared = shared.clone();
         let spawned = std::thread::Builder::new().name("font-preview".into()).spawn(move || {
-            worker_loop(&worker_shared);
+            worker_loop(&worker_shared, draw);
         });
         spawned.ok().map(|_| Self { shared })
     }
@@ -258,8 +263,24 @@ impl Drop for WorkerHandle {
     }
 }
 
+/// Reads a job's font file and draws its name.
 #[cfg(not(target_arch = "wasm32"))]
-fn worker_loop(shared: &(Mutex<WorkerShared>, std::sync::Condvar)) {
+fn draw_job(job: &WorkerJob) -> Option<RasterizedPreview> {
+    let bytes = solidcraft_engine::sketch::preview_font_bytes(&job.path, job.index, &job.text, MAX_PREVIEW_FONT_BYTES)?;
+    rasterize_preview(
+        &bytes,
+        job.index,
+        &job.text,
+        job.config.font_size_px(),
+        job.config.cell_w_px,
+        job.config.cell_h_px,
+        job.config.ppp(),
+        job.config.transfer(),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_loop(shared: &(Mutex<WorkerShared>, std::sync::Condvar), draw: fn(&WorkerJob) -> Option<RasterizedPreview>) {
     loop {
         let job = {
             let Ok(mut guard) = shared.0.lock() else { return };
@@ -277,18 +298,9 @@ fn worker_loop(shared: &(Mutex<WorkerShared>, std::sync::Condvar)) {
             guard.active = Some((job.generation, job.key.clone()));
             job
         };
-        let preview = solidcraft_engine::sketch::preview_font_bytes(&job.path, job.index, &job.text, MAX_PREVIEW_FONT_BYTES).and_then(|bytes| {
-            rasterize_preview(
-                &bytes,
-                job.index,
-                &job.text,
-                job.config.font_size_px(),
-                job.config.cell_w_px,
-                job.config.cell_h_px,
-                job.config.ppp(),
-                job.config.transfer(),
-            )
-        });
+        // An installed font can be damaged in a way its libraries panic on: that name stays in the
+        // interface font, and the worker goes on to the next one (#39881).
+        let preview = std::panic::catch_unwind(|| draw(&job)).ok().flatten();
         let repaint = {
             let Ok(mut guard) = shared.0.lock() else { return };
             guard.active = None;
@@ -953,22 +965,67 @@ mod tests {
 
     #[test]
     fn undersized_cap_height_fonts_normalize_up_to_readable_proportion() {
-        // Build a minimal valid font whose Latin capital 'H' only reaches 40% of units_per_em
-        // (matching Arabic-primary faces like Jomhuria where raw `font_size_px / upem` looks tiny).
+        // The height of the capital H drawn from `bytes`, in pixels of a 48 px cell.
+        let ink_height = |bytes: &[u8]| {
+            let out = rasterize_preview(bytes, 0, "H", 24.0, 510, 48, 2.0, FontColorTransferFunction::Off).unwrap();
+            let inked: Vec<usize> = (0..out.height_px).filter(|y| (0..out.width_px).any(|x| out.pixels[y * out.width_px + x].a() > 64)).collect();
+            assert!(inked[0] > 0 && inked[inked.len() - 1] < out.height_px - 1, "the letter is cut off");
+            inked.len() as f32
+        };
+        // Liberation Sans, and the same letters in a font whose em is that much larger that the
+        // capital H reaches only 40% of it (as in Arabic-primary faces like Jomhuria).
         let bytes = solidcraft_engine::sketch::default_font_bytes();
-        // Compare Liberation Sans at 24 px vs a normal-sized preview: verify ink height covers a
-        // comfortable band of the 48 px cell.
-        let out = rasterize_preview(bytes, 0, "Liberation Sans", 24.0, 510, 48, 2.0, FontColorTransferFunction::Off).unwrap();
-        let mut min_y = out.height_px;
-        let mut max_y = 0usize;
-        for y in 0..out.height_px {
-            if (0..out.width_px).any(|x| out.pixels[y * out.width_px + x].a() > 64) {
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
+        let face = ttf_parser::Face::parse(bytes, 0).unwrap();
+        let cap = f32::from(face.glyph_bounding_box(face.glyph_index('H').unwrap()).unwrap().y_max);
+        let upem = (cap / 0.4).round() as u16;
+        let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).unwrap();
+        let units_per_em = head.as_ptr() as usize - bytes.as_ptr() as usize + 18;
+        let mut small = bytes.to_vec();
+        small[units_per_em..units_per_em + 2].copy_from_slice(&upem.to_be_bytes());
+        assert_eq!(ttf_parser::Face::parse(&small, 0).unwrap().units_per_em(), upem);
+        // Drawn at its own size it would be 40% of 24 px high, which is hard to read.
+        let (unscaled, drawn, normal) = (0.4 * 24.0, ink_height(&small), ink_height(bytes));
+        assert!(drawn > unscaled * 1.5, "{drawn} px is hardly more than the {unscaled} px of its own size");
+        assert!(drawn < normal * 1.3, "{drawn} px stands out beside the {normal} px of Liberation Sans");
+    }
+
+    /// #39881: a font whose drawing panics stays in the interface font, and the worker still draws
+    /// the next one in its own typeface.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_font_that_panics_leaves_the_next_ones_their_previews() {
+        let path = std::env::temp_dir().join(format!("solidcraft-font-preview-{}.ttf", std::process::id()));
+        let bytes = solidcraft_engine::sketch::default_font_bytes();
+        std::fs::write(&path, bytes).unwrap();
+        let config = AtlasConfig {
+            transfer_kind: 0,
+            transfer_gamma_bits: 0,
+            ppp_bits: 1.0_f32.to_bits(),
+            font_size_bits: 12.0_f32.to_bits(),
+            cell_w_px: 200,
+            cell_h_px: 24,
+        };
+        let job = |name: &str| WorkerJob {
+            generation: 1,
+            key: PreviewKey::Installed(name.to_owned()),
+            text: name.to_owned(),
+            path: path.clone(),
+            index: 0,
+            config,
+        };
+        let worker = WorkerHandle::spawn_drawing(|job| if job.text == "Damaged" { panic!("a damaged font") } else { draw_job(job) }).unwrap();
+        worker.replace_pending(vec![job("Damaged"), job("Liberation Sans")], None);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut results = Vec::new();
+        while results.len() < 2 && std::time::Instant::now() < until {
+            results.extend(worker.drain_completed(2).0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let ink_h = max_y.saturating_sub(min_y);
-        assert!((12..=36).contains(&ink_h), "rendered ink height should sit comfortably in a 48 px cell: {ink_h}");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(results.len(), 2, "the worker stopped at the damaged font");
+        assert!(results[0].key == PreviewKey::Installed("Damaged".into()) && results[0].preview.is_none());
+        let want = rasterize_preview(bytes, 0, "Liberation Sans", 12.0, 200, 24, 1.0, FontColorTransferFunction::Off).unwrap();
+        assert!(results[1].preview.as_ref().is_some_and(|p| p.pixels == want.pixels), "drawn in its own typeface");
     }
 
     #[test]

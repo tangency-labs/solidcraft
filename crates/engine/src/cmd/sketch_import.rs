@@ -30,6 +30,12 @@ const EXPORT_SVG_CONTRACT: TypedContract<ExportSvgParams> = TypedContract::new()
 
 /// A command's reply as JSON, built from the type its output schema describes so the two can't
 /// drift apart.
+/// An insert's `angle` in degrees, refused when a design file could not hold it as radians (the
+/// group's axis and a text's turn keep it, and the file holds no number past 1e9).
+fn angle_within_file(degrees: f64, cmd: &str) -> Result<f64> {
+    crate::schema::sketch_import::AngleDegrees::within_file(degrees).map_err(|why| bad(cmd, format!("`angle` {why}")))
+}
+
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
@@ -46,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("svg")
         .contract(&INSERT_SVG_CONTRACT)
         .output(output_schema_for::<DrawingInserted>)
-        .params(concat!("path | text: SVG; at?: [x,y] offset, scale? | width? | height?: mm, the drawing's size before rotation, aspect kept (win over scale); dpi?: the dots per inch the file's pixels are read at, 1 to 10000 (default 96; a file drawn at 72 dpi comes in at its drawn size with 72; lengths with a unit such as mm keep it); size_from?: \"geometry\" (default: width and height are the bounds of the drawn geometry) | \"viewbox\" (the SVG sheet: its viewBox, else its width and height; a drawing smaller than its sheet then comes out smaller than width or height say); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's (or sheet's) middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center, the sheet's middle with size_from viewbox too), its axis along `angle` and about the drawing's size; imported text joins the group; the reply's `group` gives its id, axis and origin); fixed?: bool (every point it adds gets a Fix constraint, so the drawing stays where it is put; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
+        .params(concat!("path | text: SVG; at?: [x,y] offset, scale? | width? | height?: mm, the drawing's size before rotation, aspect kept (win over scale); dpi?: the dots per inch the file's pixels are read at, 1 to 10000 (default 96; a file drawn at 72 dpi comes in at its drawn size with 72; lengths with a unit such as mm keep it); size_from?: \"geometry\" (default: width and height are the bounds of the drawn geometry) | \"viewbox\" (the SVG sheet: its viewBox, else its width and height; a drawing smaller than its sheet then comes out smaller than width or height say); angle?: degrees, about the drawing's origin (or its centre); flip_x?: bool (default false: mirror left to right about the anchor before turning); flip_y?: bool (default false: mirror top to bottom about the anchor before turning; with flip_x too, turns 180 degrees including text; one flip alone keeps text letters unmirrored with a warning); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's (or sheet's) middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center, the sheet's middle with size_from viewbox too), its axis along `angle` and about the drawing's size; imported text joins the group; the reply's `group` gives its id, axis and origin); fixed?: bool (every point it adds gets a Fix constraint, so the drawing stays where it is put; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
     CommandSpec::new("sketch.insert_airfoil", "Insert Airfoil", crate::checked!("sketch.insert_airfoil", insert_airfoil))
         .at("SKETCH", "INSERT")
         .icon("airfoil")
@@ -133,6 +139,19 @@ pub(super) fn add_geometry_counting(
     k: f64,
     q: f64,
 ) -> Result<(Vec<usize>, Vec<Geom2>, Dropped)> {
+    add_geometry_counting_oriented(sk, geom, f, k, q, false)
+}
+
+/// [`add_geometry_counting`], swapping arc ends when `mirrored` (an orientation-reversing map)
+/// so counter-clockwise arcs stay on the mirrored side instead of drawing their complement.
+fn add_geometry_counting_oriented(
+    sk: &mut Sketch,
+    geom: &[Geom2],
+    f: &dyn Fn(Vec2) -> Vec2,
+    k: f64,
+    q: f64,
+    mirrored: bool,
+) -> Result<(Vec<usize>, Vec<Geom2>, Dropped)> {
     // A dense drawing adds tens of thousands of points and curves: a batch finds each new id
     // without searching the whole sketch, so the insert takes time in proportion to its size.
     let sk = &mut sk.batch();
@@ -172,10 +191,12 @@ pub(super) fn add_geometry_counting(
                 // Only curve ends join in the weld map; an arc's centre stays its own point and
                 // moves onto the perpendicular bisector of the (possibly welded) ends so both ends
                 // remain at the same radius even when every point is fixed (#27979).
-                let (a_i, b_i) = (pt(sk, *a)?, pt(sk, *b)?);
+                // A single-axis flip reverses orientation, so swap ends to keep the same sweep.
+                let (a, b) = if mirrored { (*b, *a) } else { (*a, *b) };
+                let (a_i, b_i) = (pt(sk, a)?, pt(sk, b)?);
                 let fc = f(*c);
                 if a_i != b_i
-                    && fc.dist(f(*a)) > 1e-12
+                    && fc.dist(f(a)) > 1e-12
                     && let (Some(pa), Some(pb)) = (sk.sketch().point(a_i), sk.sketch().point(b_i))
                 {
                     let c_pos = if fc.x.is_finite() && fc.y.is_finite() {
@@ -485,6 +506,8 @@ fn drawing_bounds(_s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The most a drawing may be simplified by, in mm: `simplify` is brought inside this.
 const MAX_SIMPLIFY_MM: f64 = 100.0;
+/// The most `tolerance` joins ends across, mm.
+const MAX_JOIN_MM: f64 = 10.0;
 
 /// The join tolerance the insert commands use when the caller gives none, in mm of the drawing's
 /// place.
@@ -644,6 +667,17 @@ fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 }
 
 fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
+    if !svg && let Some(key) = ["flip_x", "flip_y"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, format!("`{key}` is for SVG drawings; a DXF is not mirrored on insert")));
+    }
+    let flip_flag = |key: &str| -> Result<bool> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+        }
+    };
+    let (flip_x, flip_y) = (flip_flag("flip_x")?, flip_flag("flip_y")?);
     let group = match p.get("group") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -657,9 +691,31 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             return Err(bad(cmd, "`simplify` does not apply with `three_d`: every segment comes in as drawn"));
         }
         let text = source_text(p, cmd, false)?;
-        let (mut geom3, skipped) = solidcraft_io::read_dxf_3d_counting(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+        let (mut geom3, mut skipped) = solidcraft_io::read_dxf_3d_counting(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+        let fresh = s.active_sketch.is_none();
+        // The text goes flat into a sketch of its own. What is read here is not left out.
+        let want_text = bool_(p, "text_sketch").unwrap_or(false);
+        let mut notes: Vec<String> = Vec::new();
+        let mut labels = Vec::new();
+        if want_text && fresh {
+            // Text that can't be read does not stop the lines, which come in without this option.
+            match solidcraft_io::read_dxf_labels(&text) {
+                Ok(read) => labels = read,
+                Err(e) => notes.push(format!("the drawing's text could not be read, so it was left out: {e}")),
+            }
+        }
+        for (name, count) in &mut skipped {
+            let read = labels.iter().filter(|l| name.eq_ignore_ascii_case(label_kind(l))).count();
+            *count = count.saturating_sub(read);
+        }
+        skipped.retain(|(_, count)| *count > 0);
         if let Some(names) = layer_names(p, cmd)? {
-            let have = solidcraft_io::layers_3d(&geom3);
+            let mut have = solidcraft_io::layers_3d(&geom3);
+            for l in &labels {
+                if !have.contains(&l.layer) {
+                    have.push(l.layer.clone());
+                }
+            }
             let mut keep = Vec::new();
             for n in &names {
                 match have.iter().find(|h| h.eq_ignore_ascii_case(n)) {
@@ -668,7 +724,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                 }
             }
             geom3.retain(|g| keep.contains(&g.layer));
+            labels.retain(|l| keep.iter().any(|k| k.eq_ignore_ascii_case(&l.layer)));
         }
+        let texts: Vec<Geom2> = labels.into_iter().map(|l| l.text).collect();
         let Some((lo, hi)) = solidcraft_io::bounds_3d(&geom3) else {
             return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
         };
@@ -684,7 +742,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             (Some(k), _) | (None, Some(k)) => k,
             (None, None) => num(p, "scale").filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0),
         };
-        let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
+        let angle = angle_within_file(p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0), cmd)?.to_radians();
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
         // `at_z` moves the placed drawing up or down, as `at` moves it across.
         let at_z = num(p, "at_z").filter(|z| z.is_finite()).unwrap_or(0.0);
@@ -701,9 +759,40 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
         let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
-        let mut notes: Vec<String> = Vec::new();
+        if want_text && !fresh {
+            notes.push("`text_sketch` needs a new sketch: the sketch being edited is 3D and holds no text".into());
+        } else if !texts.is_empty() {
+            // Placed like the points around it.
+            let f = placement(Vec2::new(pivot[0], pivot[1]), Vec2::new(k, k), angle, off);
+            let total = texts.len();
+            let texts: Vec<Geom2> = texts
+                .into_iter()
+                .filter_map(|g| match g {
+                    Geom2::Text { text, at, height, angle } => Some(Geom2::Text { text, at: f(at), height: height * k, angle }),
+                    _ => None,
+                })
+                .collect();
+            // The sketch is flat, so it lies at the height of the file's points (the labels belong to
+            // them; the file's other lines may run far above or below), else at the middle of the
+            // placed heights, and moves with them (Place by, Z box) instead of staying at Z 0.
+            let heights: Vec<f64> =
+                geom3.iter().filter_map(|g| if let solidcraft_io::Geom3::Point(p) = &g.geom { Some(p.z) } else { None }).collect();
+            let z = if heights.is_empty() {
+                solidcraft_io::bounds_3d(&geom3).map_or(0.0, |(lo, hi)| (lo[2] + hi[2]) * 0.5)
+            } else {
+                heights.iter().sum::<f64>() / heights.len() as f64
+            };
+            let plane = json!({"origin": [0.0, 0.0, z], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]});
+            if let Some((sketch, n)) = texts_into_own_sketch(s, cmd, plane, texts, angle)? {
+                notes.extend(text_left_out_note(n, total));
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert("text_sketch".into(), json!(sketch));
+                    map.insert("texts".into(), json!(n));
+                }
+            }
+        }
         if !skipped.is_empty() {
-            notes.push(format!("{} entities are not read in 3D (only lines, polylines and points are)", entity_list(&skipped)));
+            notes.push(format!("{} entities are not read in 3D (lines, polylines, points, arcs and circles are)", entity_list(&skipped)));
         }
         if flattened + left > 0 {
             notes.push(format!(
@@ -757,7 +846,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     };
     let k = from_size.or_else(|| num(p, "scale")).filter(|k| *k > 1e-9 && *k < 1e6).unwrap_or(1.0);
     let angle = match p.get("angle") {
-        Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
+        Some(v) => {
+            angle_within_file(v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?, cmd)?.to_radians()
+        }
         None => 0.0,
     };
     let pivot = match str_(p, "align") {
@@ -775,8 +866,12 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let r = (super::find_command("sketch.create").ok_or_else(|| bad(cmd, "sketch.create"))?.run)(s, &cp)?;
         created = r.get("sketch").and_then(Value::as_u64);
     }
-    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
-    let f = placement(pivot, Vec2::new(k, k), angle, off);
+    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, MAX_JOIN_MM);
+    let sx = if flip_x { -k } else { k };
+    let sy = if flip_y { -k } else { k };
+    let f = placement(pivot, Vec2::new(sx, sy), angle, off);
+    let mirrored = flip_x != flip_y;
+    let text_angle = if flip_x && flip_y { angle + std::f64::consts::PI } else { angle };
     // `simplify` is measured on the drawing as it is drawn, so it means the same at any size
     // factor: the preview, imported at scale 1, then simplifies exactly as the confirmed command
     // does. It is never more than a hundredth of the drawing's own span, so a drawing cannot be
@@ -792,10 +887,29 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     } else {
         geom
     };
+    // A text keeps its own turn (an SVG `rotate(90)` is a quarter turn) and takes the insert's `angle`
+    // on top of it (plus half a turn when both flips are on); the design stores the sum, and a file holds no angle past 1e9 radians.
+    if let Some(sum) = geom
+        .iter()
+        .filter_map(|g| if let Geom2::Text { angle: own, .. } = g { Some(own + text_angle) } else { None })
+        .find(|a| a.abs() > solidcraft_doc::format::MAX_REAL)
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`angle` {:e} degrees turns a text of the drawing to {sum:e} radians, past the {:e} radians a design file holds: give a smaller angle",
+                angle.to_degrees(),
+                solidcraft_doc::format::MAX_REAL
+            ),
+        ));
+    }
     // A dense SVG/DXF (a floorplan) can yield far more entities than a sketch takes; refuse
     // before adding so the message names the cap and what reduces it (#10874). Scale alone does
     // not shrink the count; `simplify` does.
     let fixed = bool_(p, "fixed").unwrap_or(false);
+    let want_own = !svg && bool_(p, "text_sketch").unwrap_or(false);
+    // Text that gets a sketch of its own stays out of the group too.
+    let own_text = want_own && created.is_some();
     let place = |s: &mut Session, geom: &[Geom2]| -> Result<_> {
         let limit = solidcraft_sketch::limits::max_points();
         // A group adds its axis: one line and its two points.
@@ -814,10 +928,11 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let target = sketch_store::target(s, p, cmd)?;
         edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
             let first = sk.points.len();
-            let (cs, texts, dropped) = add_geometry_counting(sk, geom, &f, k, tol)?;
+            let (cs, texts, dropped) = add_geometry_counting_oriented(sk, geom, &f, k, tol, mirrored)?;
+            let gap = small_gap(sk, &(first..sk.points.len()));
             let ids = ids_of(sk, &cs);
             let mut group_ids = ids.clone();
-            let (remaining_texts, n_text_in_group) = if group {
+            let (remaining_texts, n_text_in_group) = if group && !own_text {
                 let mut n = 0usize;
                 for t in texts {
                     let Geom2::Text { text, at, height, angle: own } = t else { continue };
@@ -826,7 +941,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                         text,
                         at,
                         height,
-                        angle: own + angle,
+                        angle: own + text_angle,
                         font: None,
                         color: None,
                         style: Default::default(),
@@ -890,10 +1005,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
                 }
             }
-            Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made, dropped), Left::Unsolved))
+            Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made, dropped, gap), Left::Unsolved))
         })
     };
-    let ((curves, texts, n_text_in_group, n_fixed, made, dropped), report) = match place(s, &geom) {
+    let ((curves, texts, n_text_in_group, n_fixed, made, dropped, gap), report) = match place(s, &geom) {
         // The drawing could not be added with its long splines kept whole (#10875), whatever the reason:
         // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
         // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
@@ -919,13 +1034,36 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     if !svg {
         warnings.extend(dropped_notes(&dropped));
     }
+    warnings.extend(gap);
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
     let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let n_text = if group { n_text_in_group } else { add_texts(s, id, texts, angle)? };
+    let mut text_sketch = None;
+    let n_text = if own_text {
+        // The drawing's own sketch is finished first: only one sketch is edited at a time.
+        (super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?.run)(s, &json!({}))?;
+        let plane = p.get("plane").cloned().unwrap_or(json!("XY"));
+        let total = texts.iter().filter(|t| matches!(t, Geom2::Text { .. })).count();
+        match texts_into_own_sketch(s, cmd, plane, texts, angle)? {
+            Some((sketch, n)) => {
+                warnings.extend(text_left_out_note(n, total));
+                text_sketch = Some(sketch);
+                n
+            }
+            None => 0,
+        }
+    } else {
+        if want_own {
+            warnings.push("`text_sketch` needs a new sketch: the drawing went into the sketch being edited, text included".into());
+        }
+        if group { n_text_in_group } else { add_texts(s, id, texts, text_angle)? }
+    };
+    if mirrored && n_text > 0 {
+        warnings.push("the drawing's text was placed at its flipped position without mirroring its letters".into());
+    }
     reply(
         cmd,
         DrawingInserted {
@@ -933,6 +1071,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             created_sketch: created,
             curves: curves.len(),
             texts: n_text,
+            text_sketch,
             fixed: fixed.then_some(n_fixed),
             group: made.map(|m| InsertedGroup { id: m.group, axis: m.axis, origin: m.origin }),
             info,
@@ -942,6 +1081,25 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// A warning for a drawing whose outline comes in open by a hair (#38823): how many ends of the
+/// curves at the points `added` touch no other curve, and the gap between two of them that reads as
+/// an outline left open ([`solidcraft_sketch::outline_gap`]) and that `tolerance` can close. None
+/// without such a gap: a drawing has loose ends on purpose too, in dashes, centre marks and hatching.
+fn small_gap(sk: &Sketch, added: &std::ops::Range<usize>) -> Option<String> {
+    let ends = solidcraft_sketch::loose_ends(sk);
+    let open: Vec<usize> = ends.open.into_iter().filter(|p| added.contains(p)).collect();
+    let (p, _, apart) = solidcraft_sketch::outline_gap(sk, &open, &ends.untied, MAX_JOIN_MM)?;
+    let at = sk.point(p)?;
+    let apart = format!("{apart:.6}");
+    Some(format!(
+        "an outline in the drawing may be open: {} ends touch no other curve, and two of them are {} mm apart, at ({:.3}, {:.3}); a `tolerance` above that joins them",
+        open.len(),
+        apart.trim_end_matches('0').trim_end_matches('.'),
+        at.x,
+        at.y
+    ))
 }
 
 /// The `layers` of a DXF insert: `None` when not given.
@@ -1007,6 +1165,34 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
         s.set_doc(doc);
     }
     Ok(n)
+}
+
+/// Put the drawing's `texts` in a new sketch named "Text" on `plane` and finish it; returns the
+/// sketch and how many texts it holds. No texts: no sketch.
+fn texts_into_own_sketch(s: &mut Session, cmd: &str, plane: Value, texts: Vec<Geom2>, angle: f64) -> Result<Option<(u64, usize)>> {
+    if !texts.iter().any(|t| matches!(t, Geom2::Text { .. })) {
+        return Ok(None);
+    }
+    let create = super::find_command("sketch.create").ok_or_else(|| bad(cmd, "sketch.create"))?;
+    let made = (create.run)(s, &json!({"plane": plane, "project_edges": false, "name": "Text"}))?;
+    let id = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the Text sketch was not made"))?;
+    let n = add_texts(s, id, texts, angle)?;
+    let finish = super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?;
+    (finish.run)(s, &json!({}))?;
+    Ok(Some((id, n)))
+}
+
+/// What to say when the Text sketch took only `n` of the drawing's `total` texts.
+fn text_left_out_note(n: usize, total: usize) -> Option<String> {
+    (n < total).then(|| format!("{} of {total} texts were left out of the Text sketch: they are blank, or too small or too large to draw", total - n))
+}
+
+/// The DXF type name of a label.
+fn label_kind(label: &solidcraft_io::DxfLabel) -> &'static str {
+    match label.kind {
+        solidcraft_io::DxfTextRecordKind::Text => "TEXT",
+        solidcraft_io::DxfTextRecordKind::MText => "MTEXT",
+    }
 }
 
 fn binary_airfoil_error(p: &Value) -> EngineError {
@@ -1099,7 +1285,9 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         None => 0.0,
     };
     let angle = match p.get("angle") {
-        Some(v) => v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?.to_radians(),
+        Some(v) => {
+            angle_within_file(v.as_f64().filter(|a| a.is_finite()).ok_or_else(|| bad(cmd, "`angle` must be a number (degrees)"))?, cmd)?.to_radians()
+        }
         None => 0.0,
     };
     let flip = match p.get("flip").filter(|v| !v.is_null()) {
@@ -1111,7 +1299,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => Some(v.as_str().and_then(AirfoilFormat::parse).ok_or_else(|| bad(cmd, "`format` must be \"selig\" or \"lednicer\""))?),
     };
-    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, MAX_JOIN_MM);
     let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let airfoil = solidcraft_io::read_airfoil(&text, format).map_err(|e| airfoil_error(p, e.to_string()))?;
     if airfoil.points.len() > solidcraft_sketch::MAX_SPLINE_POINTS {
@@ -1714,6 +1902,48 @@ mod tests {
 
     use crate::Session;
 
+    /// #38823: an outline open by a hair says so, with the gap a larger `tolerance` closes, also in a
+    /// drawing that has a centre mark. Ends a drawing leaves loose on purpose say nothing: those of an
+    /// open outline, a short line, a centre mark, a dashed line, an arrow and hatching, near or far
+    /// apart, beside a plate that closes.
+    #[test]
+    fn a_small_gap_in_a_drawing_is_said() {
+        let dxf = |lines: &[[f64; 4]]| {
+            let line = |[a, b, c, d]: &[f64; 4]| format!("0\nLINE\n8\n0\n10\n{a}\n20\n{b}\n11\n{c}\n21\n{d}\n");
+            format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", lines.iter().map(line).collect::<String>())
+        };
+        let said = |lines: &[[f64; 4]], tolerance: f64| {
+            let r = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf(lines), "tolerance": tolerance})).unwrap();
+            r.get("warnings").and_then(|w| w.as_array()).and_then(|w| w.first()).and_then(|w| w.as_str()).unwrap_or_default().to_string()
+        };
+        let plate = |gap: f64| vec![[0.0, 0.0, 100.0, 0.0], [100.0, gap, 100.0, 60.0], [100.0, 60.0, 0.0, 60.0], [0.0, 60.0, 0.0, 0.0]];
+        // A cross 6 long with 1.2 out of its middle on each arm, so its pieces are 2.4 long.
+        let mark = |x: f64, y: f64| vec![[x - 3.0, y, x - 0.6, y], [x + 0.6, y, x + 3.0, y], [x, y - 3.0, x, y - 0.6], [x, y + 0.6, x, y + 3.0]];
+        let dashes: Vec<[f64; 4]> = (0..25).map(|k| [10.0 + 3.0 * f64::from(k), 30.0, 12.0 + 3.0 * f64::from(k), 30.0]).collect();
+        let hatch = |step: f64| -> Vec<[f64; 4]> { (0..40).map(|k| [20.0 + step * f64::from(k), 1.0, 20.0 + step * f64::from(k), 59.0]).collect() };
+        let arrow = vec![[10.0, 70.0, 90.0, 70.0], [11.0, 70.5, 13.0, 71.0], [11.0, 69.5, 13.0, 69.0]];
+        let with = |gap: f64, more: Vec<[f64; 4]>| [plate(gap), more].concat();
+
+        for (lines, ends) in [(plate(0.001), 2), (with(0.001, mark(50.0, 30.0)), 10), (with(0.3, dashes.clone()), 52)] {
+            let gap = lines[1][1];
+            let w = said(&lines, 1e-4);
+            assert!(w.contains(&format!("{ends} ends touch no other curve, and two of them are {gap} mm apart, at (100.000, 0.")), "{w}");
+            assert_eq!(said(&lines, gap * 1.1), "", "closed by the tolerance it asks for");
+        }
+        for (what, more) in [
+            ("nothing", vec![]),
+            ("a short line", vec![[10.0, 10.0, 10.1, 10.0]]),
+            ("a centre mark", mark(50.0, 30.0)),
+            ("dashes", dashes),
+            ("hatching 0.5 apart", hatch(0.5)),
+            ("hatching 1 apart", hatch(1.0)),
+            ("an arrow", arrow),
+        ] {
+            assert_eq!(said(&with(0.0, more), 1e-4), "", "{what}");
+        }
+        assert_eq!(said(&plate(0.0)[..2], 1e-4), "", "an open outline");
+    }
+
     /// A flat DXF insert says what it assumed or dropped that no entity kind explains: the length
     /// unit when `$INSUNITS` is a code the DXF reference does not list (the lengths are read as mm,
     /// as ever), and the shapes that have no length or size to draw, counted by kind. A drawing
@@ -1950,6 +2180,123 @@ mod tests {
         near(b.z, 2005.0);
     }
 
+    /// `text_sketch` puts the drawing's text in a sketch named Text of its own, flat and placed like
+    /// the rest, in a flat import and with `three_d` alike; without it the text stays where it was.
+    #[test]
+    fn text_sketch_puts_the_text_in_a_sketch_of_its_own() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n100\n20\n0\n30\n1980\n11\n110\n21\n10\n31\n2000\n0\nTEXT\n8\nA\n10\n105\n20\n5\n30\n1990\n40\n2\n1\nhi\n0\nENDSEC\n0\nEOF\n";
+        for three_d in [true, false] {
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": three_d, "text_sketch": true, "align": "center"})).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap_or_else(|| panic!("a Text sketch (three_d {three_d}): {r}"));
+            assert_ne!(Some(own), r["sketch"].as_u64(), "not the drawing's sketch (three_d {three_d})");
+            assert_eq!(r["texts"], json!(1), "one text (three_d {three_d}): {r}");
+            assert!(s.active_sketch.is_none(), "both sketches are finished (three_d {three_d})");
+            let sk = super::sketch_store::read(&s.doc, own).unwrap();
+            assert!(sk.points.len() > 3, "the text has outlines (three_d {three_d})");
+            assert!(!r.to_string().contains("TEXT entities are not read"), "text is read: {r}");
+        }
+        // As a group: the lines are the group, and the text still goes to its own sketch.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "group": true, "text_sketch": true})).unwrap();
+        let own = r["text_sketch"].as_u64().unwrap_or_else(|| panic!("a Text sketch beside the group: {r}"));
+        assert_eq!((r["texts"].as_u64(), r["group"].is_object()), (Some(1), true), "{r}");
+        let lines = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+        assert!(lines.links.is_empty() && lines.groups.len() == 1, "no text in the group's sketch");
+        assert!(super::sketch_store::read(&s.doc, own).unwrap().groups.is_empty(), "the text is not grouped");
+        // With Keep Z the Text sketch lies at the height of the file's points (else the middle of
+        // the placed heights) and follows `at_z`: a file whose lines run far above its points
+        // keeps the labels with the points.
+        let tall = "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\nA\n10\n0\n20\n0\n30\n1985\n0\nLINE\n8\nB\n10\n0\n20\n0\n30\n1000\n11\n10\n21\n10\n31\n3000\n0\nTEXT\n8\nA\n10\n1\n20\n1\n30\n1985\n40\n2\n1\nhi\n0\nENDSEC\n0\nEOF\n";
+        for (extra, z) in
+            [(json!({"align": "origin"}), 1985.0), (json!({"align": "origin", "at_z": -1985}), 0.0), (json!({"align": "center"}), 1985.0)]
+        {
+            let mut params = json!({"text": tall, "three_d": true, "text_sketch": true});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap();
+            let height = s.world_state().unwrap().sketch(own).unwrap().plane.origin.z;
+            assert!((height - z).abs() < 1e-6, "{extra}: the Text sketch lies at {height}, not {z}");
+        }
+        for (extra, z) in [
+            (json!({"align": "origin"}), 1990.0),
+            (json!({"align": "origin", "at_z": -2000}), -10.0),
+            (json!({"align": "center", "at_z": 7}), 1997.0),
+        ] {
+            let mut params = json!({"text": dxf, "three_d": true, "text_sketch": true});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap();
+            let height = s.world_state().unwrap().sketch(own).unwrap().plane.origin.z;
+            assert!((height - z).abs() < 1e-6, "{extra}: the Text sketch lies at {height}, not {z}");
+        }
+        // Left out: the text stays in the drawing's sketch (flat), or is not read (3D).
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        assert!(r.get("text_sketch").is_none(), "{r}");
+        assert_eq!(r["texts"], json!(1));
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true})).unwrap();
+        assert_eq!(r["texts"], json!(0));
+    }
+
+    /// Keep Z with `text_sketch` reads the labels and nothing else of the flat drawing: `layers`
+    /// picks them too, MTEXT that came in is not reported as left out, a block array the flat
+    /// reader refuses does not matter, and text that can't be read or drawn is reported.
+    #[test]
+    fn keep_z_text_follows_the_layers_and_says_what_it_left_out() {
+        let line = |layer: &str| format!("0\nLINE\n8\n{layer}\n10\n0\n20\n0\n30\n0\n11\n10\n21\n10\n31\n5\n");
+        let label = |kind: &str, layer: &str, x: f64| format!("0\n{kind}\n8\n{layer}\n10\n{x}\n20\n1\n40\n2\n1\nhi\n");
+        let dxf = |before: &str, entities: &str| format!("{before}0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n");
+        let run = |text: &str, more: serde_json::Value| {
+            let mut params = json!({"text": text, "three_d": true, "text_sketch": true});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), more.as_object()) {
+                map.extend(more.clone());
+            }
+            Session::default().execute("sketch.insert_dxf", &params)
+        };
+        // One label on each of two layers, and a layer that holds nothing but text.
+        let two = dxf("", &[line("A"), label("TEXT", "A", 1.0), line("B"), label("TEXT", "b2", 5.0)].concat());
+        for (layers, texts) in [(json!(["a"]), 1), (json!(["B"]), 0), (json!(["A", "B2"]), 2)] {
+            let r = run(&two, json!({"layers": layers})).unwrap();
+            assert_eq!(r["texts"], json!(texts), "{layers}: {r}");
+            assert!(!r.to_string().contains("not read in 3D"), "a label on another layer was not asked for: {r}");
+        }
+        let e = run(&two, json!({"layers": ["C"]})).unwrap_err().to_string();
+        assert!(e.contains("A, B, b2"), "{e}");
+        // MTEXT comes in and is not reported; what did not come in still is.
+        let r = run(&dxf("", &[line("A"), label("MTEXT", "A", 1.0), "0\nSPLINE\n8\nA\n".into()].concat()), json!({})).unwrap();
+        assert_eq!(r["texts"], json!(1), "{r}");
+        assert!(!r.to_string().contains("MTEXT") && r.to_string().contains("1 SPLINE"), "{r}");
+        // A block array past the flat reader's limit.
+        let block = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n",
+            "0\nLINE\n10\n0\n20\n0\n11\n1\n21\n1\n".repeat(4)
+        );
+        let array = "0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n10000\n71\n10000\n44\n2\n45\n2\n".to_string();
+        let r = run(&dxf(&block, &[array, line("A"), label("TEXT", "A", 1.0)].concat()), json!({})).unwrap();
+        assert_eq!((&r["curves"], &r["texts"]), (&json!(1), &json!(1)), "{r}");
+        assert!(r.to_string().contains("1 INSERT"), "{r}");
+        // Text the reader refuses: the lines still come in, and the reply says why there is no text.
+        let long = format!("0\nTEXT\n8\nA\n10\n0\n20\n0\n40\n2\n1\n{}\n", "x".repeat(5_000_000));
+        let r = run(&dxf("", &[line("A"), long].concat()), json!({})).unwrap();
+        assert_eq!((&r["curves"], &r["texts"]), (&json!(1), &json!(0)), "{r}");
+        let said = r["warnings"].to_string();
+        assert!(said.contains("text could not be read") && said.contains("1 TEXT"), "{r}");
+        // Too small to draw: the reply says so, flat and with Keep Z.
+        for three_d in [true, false] {
+            let r = run(&dxf("", &[line("A"), label("TEXT", "A", 1.0)].concat()), json!({"scale": 1e-7, "three_d": three_d})).unwrap();
+            assert_eq!(r["texts"], json!(0), "{r}");
+            assert!(r["warnings"].to_string().contains("1 of 1 texts were left out"), "three_d {three_d}: {r}");
+        }
+    }
+
     /// A file that imported as chords before still imports: a bulge so small the arc's radius is
     /// out of range is a line, and arcs past the sketch's size budget are left out and counted while
     /// the lines still come in.
@@ -2055,6 +2402,151 @@ mod tests {
         assert_eq!(s.model.state().bodies.len(), 1);
         let volume = total_volume(&s);
         assert!((volume - area * 2.0).abs() < 1e-6, "volume {volume}");
+    }
+
+    /// #25681: `sketch.insert_svg` mirrors geometry horizontally/vertically about its anchor
+    /// before turning, keeps arcs on the mirrored side (not their reflex complement), warns when
+    /// a single flip leaves text letters unmirrored, turns text 180 degrees when both flips are
+    /// on, and refuses flip flags on DXF or non-boolean values.
+    #[test]
+    fn svg_insert_flips_geometry_arcs_and_text_about_the_anchor() {
+        let mut s = Session::default();
+        // Asymmetric L-shape with a quarter-circle arc on the upper-right corner (SVG y down -> sketch y up).
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60mm" height="40mm" viewBox="0 0 60 40">
+            <path d="M 5 35 L 5 5 L 35 5 A 15 15 0 0 1 50 20 L 20 20 L 20 35 Z"/>
+            <text x="40" y="32" font-size="6">Hi</text>
+        </svg>"#;
+        let arc_midpoints = |s: &Session, id: u64| -> Vec<Vec2> {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            (0..sk.curves.len())
+                .filter_map(|i| match sk.shape(i) {
+                    Some(solidcraft_sketch::Shape::Round { c, r, start, sweep }) if sweep < std::f64::consts::TAU - 1e-6 => {
+                        let mid = start + sweep * 0.5;
+                        Some(c + Vec2::new(mid.det_cos(), mid.det_sin()) * r)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let bounds = |s: &Session, id: u64| -> (Vec2, Vec2) {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            let mut pts = Vec::new();
+            for (i, c) in sk.curves.iter().enumerate() {
+                if c.link.is_some() {
+                    continue;
+                }
+                match sk.shape(i) {
+                    Some(solidcraft_sketch::Shape::Line { a, b }) => pts.extend([a, b]),
+                    Some(solidcraft_sketch::Shape::Round { c, r, start, sweep }) if sweep < std::f64::consts::TAU - 1e-6 => {
+                        let end = start + sweep;
+                        pts.extend([c + Vec2::new(start.det_cos(), start.det_sin()) * r, c + Vec2::new(end.det_cos(), end.det_sin()) * r]);
+                    }
+                    _ => {}
+                }
+            }
+            let lo = Vec2::new(pts.iter().map(|p| p.x).fold(f64::MAX, f64::min), pts.iter().map(|p| p.y).fold(f64::MAX, f64::min));
+            let hi = Vec2::new(pts.iter().map(|p| p.x).fold(f64::MIN, f64::max), pts.iter().map(|p| p.y).fold(f64::MIN, f64::max));
+            (lo, hi)
+        };
+        let text_of = |s: &Session, id: u64| -> (Vec2, f64) {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            sk.links
+                .iter()
+                .find_map(|l| match l.source {
+                    solidcraft_sketch::LinkSource::Text { at, angle, .. } => Some((at, angle)),
+                    _ => None,
+                })
+                .expect("text link")
+        };
+
+        // Baseline: unflipped, aligned to center at [0, 0].
+        let base_r = s.execute("sketch.insert_svg", &json!({"text": svg, "align": "center"})).unwrap();
+        let base_id = base_r["sketch"].as_u64().unwrap();
+        assert!(base_r.get("warnings").is_none(), "{base_r}");
+        let base_mid = arc_midpoints(&s, base_id);
+        assert_eq!(base_mid.len(), 1);
+        let base_area = profile_areas(&s, base_id).into_iter().fold(0.0_f64, f64::max);
+        let expected_area = 450.0 + 225.0 + std::f64::consts::FRAC_PI_4 * 225.0;
+        assert!((base_area - expected_area).abs() < 1e-6, "base area {base_area} vs {expected_area}");
+        let (base_lo, base_hi) = bounds(&s, base_id);
+        let (base_txt, base_ang) = text_of(&s, base_id);
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Flip horizontal (left-to-right), vertical (top-to-bottom), and both (180° turn).
+        for (fx, fy, want_warn, want_ang) in
+            [(true, false, true, base_ang), (false, true, true, base_ang), (true, true, false, base_ang + std::f64::consts::PI)]
+        {
+            let r = s.execute("sketch.insert_svg", &json!({"text": svg, "align": "center", "flip_x": fx, "flip_y": fy})).unwrap();
+            let id = r["sketch"].as_u64().unwrap();
+            let sx = if fx { -1.0 } else { 1.0 };
+            let sy = if fy { -1.0 } else { 1.0 };
+            let mid = arc_midpoints(&s, id);
+            assert_eq!(mid.len(), 1, "flip=({fx},{fy})");
+            let want_mid = Vec2::new(base_mid[0].x * sx, base_mid[0].y * sy);
+            assert!(mid[0].dist(want_mid) < 1e-6, "flip=({fx},{fy}): arc mid {:?} vs {want_mid:?}", mid[0]);
+            let area = profile_areas(&s, id).into_iter().fold(0.0_f64, f64::max);
+            assert!((area - base_area).abs() < 1e-6, "flip=({fx},{fy}): area {area} vs {base_area}");
+            let (lo, hi) = bounds(&s, id);
+            assert!(
+                (lo.x - base_lo.x).abs() < 1e-6
+                    && (hi.x - base_hi.x).abs() < 1e-6
+                    && (lo.y - base_lo.y).abs() < 1e-6
+                    && (hi.y - base_hi.y).abs() < 1e-6
+            );
+            let (txt, ang) = text_of(&s, id);
+            assert!(txt.dist(Vec2::new(base_txt.x * sx, base_txt.y * sy)) < 1e-6, "flip=({fx},{fy}): text {txt:?}");
+            assert!((ang - want_ang).abs() < 1e-9, "flip=({fx},{fy}): angle {ang} vs {want_ang}");
+            let has_warn = r
+                .get("warnings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|t| t.contains("without mirroring"))));
+            assert_eq!(has_warn, want_warn, "flip=({fx},{fy}): {r}");
+            s.execute("sketch.finish", &json!({})).unwrap();
+        }
+
+        // Flip horizontal about the file's origin moves positive X into negative X; angle turns after flip.
+        let r = s.execute("sketch.insert_svg", &json!({"text": svg, "align": "origin", "flip_x": true, "angle": 90})).unwrap();
+        let id = r["sketch"].as_u64().unwrap();
+        let (lo, hi) = bounds(&s, id);
+        // SVG y-down imports as x in [5, 50], y in [-35, -5]. Flip X -> x in [-50, -5], y in [-35, -5].
+        // Turn +90 -> (x', y') = (-y, x), so x in [5, 35], y in [-50, -5].
+        assert!((lo.x - 5.0).abs() < 1e-6 && (hi.x - 35.0).abs() < 1e-6 && (lo.y + 50.0).abs() < 1e-6 && (hi.y + 5.0).abs() < 1e-6, "{lo:?}..{hi:?}");
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Grouped SVG keeps the flip and still produces a closed mirrored profile.
+        let grouped = s.execute("sketch.insert_svg", &json!({"text": svg, "align": "center", "flip_x": true, "group": true})).unwrap();
+        let gid = grouped["sketch"].as_u64().unwrap();
+        assert!(grouped["group"]["id"].is_string(), "{grouped}");
+        assert!((profile_areas(&s, gid).into_iter().fold(0.0_f64, f64::max) - base_area).abs() < 1e-6);
+        let gmid = arc_midpoints(&s, gid);
+        assert!(gmid[0].dist(Vec2::new(-base_mid[0].x, base_mid[0].y)) < 1e-6);
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        // Non-boolean and DXF calls are refused.
+        assert!(s.execute("sketch.insert_svg", &json!({"text": svg, "flip_x": "yes"})).is_err());
+        assert!(s.execute("sketch.insert_svg", &json!({"text": svg, "flip_y": 1})).is_err());
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        assert!(s.execute("sketch.insert_dxf", &json!({"text": dxf, "flip_x": true})).is_err());
+        assert!(s.execute("sketch.insert_dxf", &json!({"text": dxf, "flip_y": true})).is_err());
+
+        // `doc.open` forwards the single-axis text warning for both flips and omits it when both flips are on.
+        let dir = std::env::temp_dir().join(format!("solidcraft-svg-flip-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("flipped.svg");
+        std::fs::write(&path, svg).unwrap();
+        for (fx, fy, want_warn) in [(true, false, true), (false, true, true), (true, true, false)] {
+            let mut opened = Session::default();
+            let r = opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "svg_placement": {"flip_x": fx, "flip_y": fy}})).unwrap();
+            let has_warn = r
+                .get("warnings")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|t| t.contains("without mirroring"))));
+            assert_eq!(has_warn, want_warn, "doc.open flip=({fx},{fy}): {r}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A degree-9 SPLINE (solidcraft#5269) with fewer control points than its degree needs still
@@ -3133,6 +3625,51 @@ EOF
             p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
             assert!(s.execute("sketch.insert_svg", &p).is_err(), "{bad}");
         }
+        // An angle that a design file cannot hold as radians (1e9) was taken into the group's axis, and
+        // the design then saved but did not open again: "damaged design: the number 1.7e298 is out of
+        // range". It is refused, naming the parameter and the number, and the design is as it was.
+        let before = s.doc.to_json();
+        for (angle, said) in [(1e300, "1e300"), (-1e12, "-1e12")] {
+            for (id, text) in [("sketch.insert_svg", PLATE), ("sketch.insert_dxf", RECT_DXF)] {
+                let e = s.execute(id, &json!({"text": text, "group": true, "angle": angle})).unwrap_err().to_string();
+                assert!(e.contains("`angle`") && e.contains(said) && e.contains("1e9"), "{id}: {e}");
+                assert_eq!(s.doc.to_json(), before, "{id} {said}: the refused insert changed the design");
+            }
+        }
+        s.execute("sketch.insert_svg", &json!({"text": PLATE, "group": true, "angle": 5.0e10})).unwrap();
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "an angle near the limit opens again");
+    }
+
+    /// A drawing's text keeps its own turn on top of the insert's `angle`, and the design stores the
+    /// sum: an angle that is within 1e9 radians by itself but not with the text's quarter turn was
+    /// accepted, and the saved design did not open again. One of the two signs adds to the quarter
+    /// turn, so it is refused; the other, and any angle of a drawing without text, stays accepted.
+    #[test]
+    fn an_insert_angle_that_with_a_texts_own_turn_passes_the_file_limit_is_refused() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><text x="5" y="20" font-size="10" transform="rotate(90 5 20)">Hi</text></svg>"#;
+        let edge = solidcraft_doc::format::MAX_REAL.to_degrees();
+        let mut refused = 0;
+        for angle in [edge, -edge] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            let before = s.doc.to_json();
+            match s.execute("sketch.insert_svg", &json!({"text": svg, "angle": angle})) {
+                Ok(_) => {
+                    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "angle {angle:e}: the saved design does not open again")
+                }
+                Err(e) => {
+                    refused += 1;
+                    let e = e.to_string();
+                    assert!(e.contains("`angle`") && e.contains("radians"), "{e}");
+                    assert_eq!(s.doc.to_json(), before, "the refused insert changed the design");
+                }
+            }
+        }
+        assert_eq!(refused, 1, "exactly the sign that adds to the text's own turn is refused");
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.insert_svg", &json!({"text": PLATE, "angle": edge})).unwrap();
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok());
     }
 
     /// A 20 × 10 rectangle drawn at (10, 10) on a 100 × 50 sheet.

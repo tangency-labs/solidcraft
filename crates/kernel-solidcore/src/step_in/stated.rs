@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use solidcore_step::validation::{Compared, Kind, Measured, Outcome, Part, PartItem, Quantity, Reason, Row, Stated, Subject, check, covered};
-use solidcraft_kernel_api::import::{IssueKind, StatedCheck, StatedChecks, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue};
+use solidcraft_kernel_api::import::{
+    IssueKind, LeftOut, StatedCheck, StatedChecks, StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue,
+};
 
 use super::p21::Param;
 use super::{IDENTITY, M4, Reader, placement_inverse};
@@ -85,7 +87,8 @@ impl Reader {
                     .zip(items)
                     .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
                     .map(|(b, item)| PartItem { item, body: Some(*b) });
-                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item));
+                let aside = |l: &LeftOut| planned.get(l.at).is_some_and(|i| self.set_aside.contains(i));
+                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item) && !aside(l));
                 let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
                 Part { definition: *pd, assembly: *assembly, items }
             })

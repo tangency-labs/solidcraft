@@ -1094,6 +1094,7 @@ fn agents_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                                         for option in options {
                                             crate::ui_kit::settings_search::follow(ui, option, response.rect);
                                         }
+                                        response.backing_on_hover_text(tr!("ai.prefs.permission_override_tip", global = tr!("ui.ai_mode_global")));
                                         match pick {
                                             Some(Some(mode)) => {
                                                 app.preferences.agent_permissions.insert(entry.id.clone(), mode);

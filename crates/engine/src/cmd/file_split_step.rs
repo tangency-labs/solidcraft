@@ -46,6 +46,11 @@ pub(crate) struct Written {
     /// What came of the values the file states for its parts, as `file.insert_step` replies give it
     /// (`checks`); null when they were not checked.
     pub checks: Value,
+    /// The shapes of the parts the file gives alternatives of, as `file.insert_step` replies list
+    /// them (`representations`); empty when it names none.
+    pub representations: Vec<Value>,
+    /// Original STEP ids, never the ids of the split components.
+    pub step_tasks: Vec<Value>,
     /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
     /// `structure: true`: the part file has one Import component, and keeping it would nest it.
     pub assembly: bool,
@@ -88,6 +93,7 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
     let step_import = imported.get("step_import").cloned();
     let surface_bodies: Vec<Value> = imported["surface_bodies"].as_array().cloned().unwrap_or_default();
     let checks = imported.get("checks").cloned().unwrap_or_default();
+    let representations: Vec<Value> = imported["representations"].as_array().cloned().unwrap_or_default();
     let step_meta = |warnings: Vec<String>| Written {
         step_path: path.to_string(),
         root: PathBuf::new(),
@@ -98,6 +104,8 @@ pub(super) fn write(path: &str, options: &StepOptions, folder: &Path, overwrite:
         content_sha256: content_sha256.clone(),
         surface_bodies: surface_bodies.clone(),
         checks: checks.clone(),
+        representations: representations.clone(),
+        step_tasks: imported["step_tasks"].as_array().cloned().unwrap_or_default(),
         assembly: false,
     };
 
@@ -824,6 +832,12 @@ pub(super) fn annotate(reply: &mut Value, written: &Written) {
     }
     if !written.checks.is_null() {
         reply["checks"] = written.checks.clone();
+    }
+    if !written.step_tasks.is_empty() {
+        reply["step_tasks"] = json!(written.step_tasks);
+    }
+    if !written.representations.is_empty() {
+        reply["representations"] = json!(written.representations);
     }
     if !written.warnings.is_empty() {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {
