@@ -106,7 +106,7 @@ pub use ray::{
     LiveBrepObjects, SideObject, SidedFaceServices,
 };
 
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
@@ -960,6 +960,57 @@ fn body_cylinders(b: &Brep) -> Result<Vec<(Point3, Vec3, f64)>> {
         }
     }
     Ok(cylinders)
+}
+
+/// Face crossings of one classification ray. With a zero zone tolerance,
+/// rounding alone can put one bank of a tear just behind the other. Observe
+/// both before the nearest-hit solve discards the farther one. The usual
+/// one-face crossing allocates nothing.
+#[derive(Default)]
+struct RayFaces {
+    first: Cell<Option<(FaceId, f64)>>,
+    rest: Cell<Vec<(FaceId, f64)>>,
+}
+
+impl RayFaces {
+    fn record(&self, face: FaceId, distance: f64) {
+        if self.first.get().is_none() {
+            self.first.set(Some((face, distance)));
+        } else {
+            let mut rest = self.rest.take();
+            rest.push((face, distance));
+            self.rest.set(rest);
+        }
+    }
+
+    /// Only a tie on the chosen face of the same solid makes its side
+    /// uncertain. Edge and vertex hits are classified by their sectors.
+    fn same_region_contact(
+        self,
+        b: &Brep,
+        start: Point3,
+        hit: FaceId,
+        distance: f64,
+    ) -> Result<bool> {
+        let rest = self.rest.into_inner();
+        if rest.is_empty() {
+            return Ok(false);
+        }
+        // Numerical zero of the ray fire, independent of the query tolerance.
+        let zero = EFF_ZERO * (1.0 + start.max_dimension());
+        for (other, t) in self.first.into_inner().into_iter().chain(rest) {
+            if other == hit || (t - distance).abs() > zero {
+                continue;
+            }
+            let sides = face::p2::face_side_regions(b, hit)?;
+            for r in face::p2::face_side_regions(b, other)?.into_iter().flatten() {
+                if sides.contains(&Some(r)) && b.region(r)?.is_void() == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// [`CLASSIFY_RAYS`] in the order [`BrepQuery::point_3d_classify`] fires them from `point`
@@ -2398,6 +2449,7 @@ impl<'a> BrepQuery<'a> {
             // are measured along the same one
             let direction = direction.unitize()?;
             let b = target.mutable()?;
+            let faces = RayFaces::default();
             let fired = self.cache(k, b).and_then(|cache| {
                 let bbox = self.bounding_box(k, b)?;
                 bp2::ray_fire_with_bbox_and_solver(
@@ -2409,7 +2461,7 @@ impl<'a> BrepQuery<'a> {
                     ray_tol,
                     None,
                     |b, point, options| {
-                        solve_mutable_brep_point_kept(
+                        ray::solve_with_ray_faces(
                             k,
                             b,
                             &identity,
@@ -2417,6 +2469,7 @@ impl<'a> BrepQuery<'a> {
                             &self.face_caches,
                             point,
                             options,
+                            Some(&faces),
                         )
                     },
                 )
@@ -2433,7 +2486,15 @@ impl<'a> BrepQuery<'a> {
             };
             // A ray that passes an edge before its hit is not certain (solidcraft#29727): it can
             // slip between the edge's faces, and miss the body's boundary there.
-            let grade = if self.ray_hit_is_certain(k, target.mutable()?, hit, direction, ray_tol)? {
+            // Nor is one whose hit lies in two face interiors of one solid (solidcraft#42329).
+            let settles = self.ray_hit_is_certain(k, target.mutable()?, hit, direction, ray_tol)?
+                && match (hit.point_class(), hit.object()) {
+                    (PointClassType::Face, Some(EntityRef::Face(face))) => {
+                        !faces.same_region_contact(target.shared(), point, face, hit.deviation())?
+                    }
+                    _ => true,
+                };
+            let grade = if settles {
                 if hit.object().is_none() {
                     RayGrade::Missed
                 } else {
@@ -3242,6 +3303,45 @@ mod tests {
             .unwrap();
         assert_eq!(inside.object(), solid);
         assert!(trim_count(&b) > 0, "the trims are made on the box itself");
+    }
+
+    #[test]
+    fn only_a_second_face_of_the_hit_solid_at_the_hit_distance_is_a_contact() {
+        use crate::boolean::api_brep::combine_disjoint_breps;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let a = create_box(&mut k, Point3::ZERO, 1., 1., 1.).unwrap();
+        let b = create_box(&mut k, Point3::new(1., 0., 0.), 1., 1., 1.).unwrap();
+        let mut both = combine_disjoint_breps(&mut k, vec![a, b]).unwrap();
+        let query = BrepQuery::of_brep(&both);
+        let mut face_at = |origin, direction| {
+            let ray = Ray::new(origin, direction).unwrap();
+            query
+                .first_face_hit(&k, &mut both, ray)
+                .unwrap()
+                .unwrap()
+                .face
+        };
+        let x = Vec3::new(1., 0., 0.);
+        let left = face_at(Point3::new(-1., 0.5, 0.5), x);
+        let right = face_at(Point3::new(3., 0.5, 0.5), -x);
+        let bottom = face_at(Point3::new(0.5, 0.5, -1.), Vec3::new(0., 0., 1.));
+
+        // Feed the two solves in both orders. A duplicate of one face, a
+        // second solid across a common void, and a real gap are not ties.
+        let contact = |a, b, delta| {
+            let hits = RayFaces::default();
+            hits.record(a, 1.0 + delta);
+            hits.record(b, 1.0);
+            hits.same_region_contact(&both, Point3::ZERO, left, 1.0)
+                .unwrap()
+        };
+        assert!(contact(bottom, left, f64::EPSILON));
+        assert!(contact(left, bottom, 0.0));
+        assert!(!contact(left, left, 0.0));
+        assert!(!contact(right, left, 0.0));
+        assert!(!contact(bottom, left, 1e-8));
     }
 
     /// A ray that enters a 100 mm cube 0.001 mm from a vertical edge and leaves 0.001 mm from

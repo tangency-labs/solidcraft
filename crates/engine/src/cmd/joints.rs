@@ -197,7 +197,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "joint; a?, b?: joint origins as joint.create takes them (a side left out keeps its place; the two must stay on different occurrences); \
              translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets; an offset that follows an expression keeps it, with the shift added), \
              keep_in_place?: bool (default false; true derives flip, offset, offset_x/offset_y, angle and relation values from the current world poses so moving a/b or changing alignment/type keeps the parts in place; refuses if combined with offset/offset_x/offset_y/angle/flip/translate_world, expression-driven offsets/angle, or incompatible origins), \
-             type?, flip? (left out, the joint keeps its own; when a and b both move to other faces and it keeps flip: true, the reply's warnings say so), offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name? (left out, an automatic name such as Rigid Joint1 follows a changed type and the reply gives the new one; any other stays); the joint re-solves, keeping \
+             type? (a motion study's keys on the joint keep their meaning: a slider's distance goes on as a cylindrical joint's; one the new type has no value for is dropped; the reply's warnings name each key moved or dropped), flip? (left out, the joint keeps its own; when a and b both move to other faces and it keeps flip: true, the reply's warnings say so), offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name? (left out, an automatic name such as Rigid Joint1 follows a changed type and the reply gives the new one; any other stays); the joint re-solves, keeping \
              its limits and expressions (a relation's values start again where its parts are); an edit that places it again (not a rename alone) \
              meets a loop it closes as joint.create does, turning an angle a half turn where only that meets it",
         ),
@@ -5492,22 +5492,104 @@ fn reset_captured(captured: &mut solidcraft_doc::CapturedJoint, was_kind: JointK
     }
 }
 
-/// A change of joint `id`'s type from `was_kind` to `k` in the motion studies: a key on a value
-/// the new type no longer has goes, as a deleted joint's keys go (played, it gave the joint a
-/// value its type lacks, and `motion.study` refused the key listed back); a key whose value
-/// changes unit drops its expressions and segment formulas, which would no longer work out.
-fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKind, k: JointKind) {
+/// The value of a joint of type `k` that takes over a motion study's key on value `i` of type
+/// `was`. A slider, a revolute and a cylindrical joint move along and about one axis, so it is the
+/// value of the same name, wherever it stands. Between other types it is the value at the same
+/// place, when both are angles or both distances. `None`: the key has nowhere to go.
+fn study_key_value(was: JointKind, k: JointKind, i: usize) -> Option<usize> {
+    let on_one_axis = |kind| matches!(kind, JointKind::Slider | JointKind::Revolute | JointKind::Cylindrical);
+    if on_one_axis(was) && on_one_axis(k) {
+        let name = was.dofs().get(i)?;
+        return k.dofs().iter().position(|value| value == name);
+    }
+    (i < k.dofs().len() && was.is_angle(i) == k.is_angle(i)).then_some(i)
+}
+
+/// A change of joint `id`'s type from `was_kind` to `k` in the motion studies: each key goes to
+/// the value [`study_key_value`] finds for it, with its expressions and formulas, which keep their
+/// unit. One that has none goes, as a deleted joint's keys go: kept, a slide's 20 mm was played as
+/// a turn of 20 radians (#43991). Returns a line for each key moved or dropped.
+fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKind, k: JointKind) -> Vec<String> {
+    let mut changes = Vec::new();
     if k == was_kind {
-        return;
+        return changes;
     }
-    let dofs = k.dofs().len();
+    let joint = doc.joint(id).map_or_else(|| id.to_string(), |j| j.name.clone());
+    let kind = filter::kind_name(k);
     for study in &mut doc.assembly.studies {
-        study.keys.retain(|key| key.joint != id || key.index < dofs);
-        for key in study.keys.iter_mut().filter(|key| key.joint == id && was_kind.is_angle(key.index) != k.is_angle(key.index)) {
-            key.exprs.clear();
-            key.curves.clear();
-        }
+        let title = &study.name;
+        study.keys.retain_mut(|key| {
+            if key.joint != id {
+                return true;
+            }
+            let value = was_kind.dofs().get(key.index).copied().unwrap_or("value");
+            let Some(index) = study_key_value(was_kind, k, key.index) else {
+                changes.push(format!("motion study {title}: the {value} key of {joint} is dropped, as the joint is now {kind}"));
+                return false;
+            };
+            if index != key.index {
+                changes.push(format!("motion study {title}: the {value} key of {joint} now has index {index}, as the joint is now {kind}"));
+                key.index = index;
+            }
+            true
+        });
     }
+    changes
+}
+
+/// A change of joint `id`'s type from `was` to `k` in what else keeps the joint's plain values: the
+/// positions of drawing views and the kept motion traces. Each value goes on as the one of the new
+/// type that means the same ([`JointKind::value_in`]): kept as it was, a slide's 20 mm was drawn as
+/// a turn of 20 radians (#44105). Returns a line for each value the new type has no place for.
+fn follow_joint_type(doc: &mut Document, id: u64, was: JointKind, k: JointKind) -> Vec<String> {
+    if k == was {
+        return Vec::new();
+    }
+    let joint = doc.joint(id).map_or_else(|| id.to_string(), |j| j.name.clone());
+    let kind = filter::kind_name(k);
+    let lost = doc.drawings_follow_joint_type(id, was, k);
+    let mut lines: Vec<String> = lost
+        .iter()
+        .filter_map(|(drawing, lost)| {
+            let d = doc.drawing(*drawing)?;
+            let view = d.views.iter().find(|v| v.id == lost.view)?;
+            let name = view.saved_name().map_or_else(|| super::drawing::view_label(d, view), str::to_string);
+            let (place, left) = match (lost.overlay, lost.emptied) {
+                (None, false) => ("position", ""),
+                (None, true) => ("position", "; the view now draws the design's position"),
+                (Some(_), false) => ("overlay", ""),
+                (Some(_), true) => ("overlay", "; the overlay is gone"),
+            };
+            Some(format!(
+                "drawing {}, view {name}: the {} of {joint} in its {place} is dropped, as the joint is now {kind}{left}",
+                d.name, lost.value
+            ))
+        })
+        .collect();
+    let mut detached = Vec::new();
+    doc.assembly.traces.retain_mut(|trace| {
+        // Where the trace starts from, also when another joint drives it.
+        for (_, start) in trace.seeds.iter_mut().filter(|(joint, _)| *joint == id) {
+            *start = was.values_in(k, start).unwrap_or_else(|| vec![0.0; k.dofs().len()]);
+        }
+        let solidcraft_doc::motion::TraceMotion::Joint { joint, index, .. } = &mut trace.motion else { return true };
+        if *joint != id {
+            return true;
+        }
+        let Some(at) = was.value_in(k, *index) else {
+            detached.push((trace.sketch, was.dofs().get(*index).copied().unwrap_or("value")));
+            return false;
+        };
+        *index = at;
+        true
+    });
+    for (sketch, value) in detached {
+        let name = doc.feature(sketch).map_or_else(|| sketch.to_string(), |f| f.name.clone());
+        lines.push(format!(
+            "motion trace {name}: the {value} of {joint} is dropped, as the joint is now {kind}; its curve stays and no longer updates"
+        ));
+    }
+    lines
 }
 
 /// Refuses changing joint `id` to type `k` while a motion link ties a value the new type does not
@@ -5737,8 +5819,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
             suppress_joints(s.doc_mut(), &[id], x);
         }
         if let Some(k) = kind {
-            clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
+            warnings.extend(clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k));
             reset_session_captures(s, id, was_kind, k);
+            warnings.extend(follow_joint_type(s.doc_mut(), id, was_kind, k));
         }
         s.pending_joint_bases.remove(&id);
         let sol = resolve(s);
@@ -5826,8 +5909,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         suppress_joints(s.doc_mut(), &[id], x);
     }
     if let Some(k) = kind {
-        clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
+        warnings.extend(clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k));
         reset_session_captures(s, id, was_kind, k);
+        warnings.extend(follow_joint_type(s.doc_mut(), id, was_kind, k));
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
     // is now, keeping the turn the joint was given within a half turn (#22215). A relation's
