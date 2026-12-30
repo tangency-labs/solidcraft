@@ -1132,7 +1132,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         &self,
         u: &[solidcraft_kernel_api::HeldBoundaryCurve<'_>],
         v: &[solidcraft_kernel_api::HeldBoundaryCurve<'_>],
-    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<crate::BoundaryNote>), BackendError>> {
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcraft_kernel_api::op_values::BoundaryNote>), BackendError>> {
         let own = |curves: &[solidcraft_kernel_api::HeldBoundaryCurve<'_>]| {
             curves.iter().map(|curve| curve.over(|body| Self::own(body))).collect::<Option<Vec<_>>>()
         };
