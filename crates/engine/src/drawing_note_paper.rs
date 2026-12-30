@@ -3,7 +3,8 @@
 //! with no alignment, saved before them, is centred as a block with its lines starting at its left edge),
 //! at its own cap height or a dimension's, set in the drawing's lettering by the dimension's text
 //! rule ([`Text::set`]), with its own line breaks, and broken between words to its wrap width when it
-//! sets one (#25829). A note that points at the model has a leader
+//! sets one (#25829), and all of it turned about the place by the note's rotation (#34834), its
+//! leaders' landings with it. A note that points at the model has a leader
 //! from where each thing it points at is now to its text, ending as its sheet's dimensions end, with a
 //! landing on the side of the text it comes from: drawn once on each side, where the other leaders
 //! from that side meet it. It runs through its bends (#37703), straight or as one curve, and comes to
@@ -26,7 +27,7 @@ use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{PaperFonts, TextAlign, TextStyle};
 
-use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed, terminator};
+use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, Turn, placed, terminator};
 
 /// Where one leader of a note ends on the model now, on paper: its number ([`Note::leaders`]) and its
 /// arrow's tip.
@@ -50,8 +51,9 @@ pub struct NoteLeader {
     /// Each piece drawn, in order from the arrow, its landing left out, with the number a bend added there
     /// takes.
     pub pieces: Vec<(usize, Seg2)>,
-    /// The text's box, as its middle and half its size.
+    /// The text's box, as its middle, its turn about that and half its size.
     centre: Vec2,
+    turn: Turn,
     half: Vec2,
     line_mm: f64,
     ends: EndStyle,
@@ -85,7 +87,7 @@ impl NoteLeader {
     pub fn drawn_as(&self, run: &LeaderRun) -> Option<Vec<Item>> {
         let bends: Vec<Vec2> = on_paper(self.place, run).collect();
         let mut landed = self.landed;
-        leader(self.tip, &bends, run.shape, (self.centre, self.half), self.line_mm, self.ends, &mut landed).map(|laid| laid.items)
+        leader(self.tip, &bends, run.shape, (self.centre, self.turn, self.half), self.line_mm, self.ends, &mut landed).map(|laid| laid.items)
     }
 }
 
@@ -107,9 +109,10 @@ pub fn note_group(note: &Note, text: &str, tips: &[Tip], line_mm: f64, ends: End
         let group = Group { object: note.id, kind: ObjectKind::Note, items: Vec::new() };
         return OnPaper { group, fonts: Vec::new(), why: text.why, pending: false, layout: Layout::default() };
     }
-    // The text's box stands from its place by the alignment, level with it; its leaders, its landings
-    // and its group are laid out from the box.
-    let centre = box_centre(note, text.half);
+    // The text's box stands from its place by the alignment, level with it or turned about it; its
+    // leaders, its landings and its group are laid out from the box.
+    let turn = Turn::of(note.rotation);
+    let (centre, dir) = (box_centre(note, text.half), turn.on(Vec2::X));
     let mut why = text.why;
     let (mut items, mut layout) = (Vec::new(), Layout::default());
     // Whether a leader has drawn the landing on the text's left and on its right.
@@ -119,7 +122,7 @@ pub fn note_group(note: &Note, text: &str, tips: &[Tip], line_mm: f64, ends: End
         let run = note.run(*number);
         let bends: Vec<Vec2> = on_paper(place, &run).collect();
         let before = landed;
-        let Some(Laid { items: drawn, pieces }) = leader(*tip, &bends, run.shape, (centre, text.half), line_mm, ends, &mut landed) else {
+        let Some(Laid { items: drawn, pieces }) = leader(*tip, &bends, run.shape, (centre, turn, text.half), line_mm, ends, &mut landed) else {
             why = why.or_else(|| Some("its leader ends too near its text to draw".to_string()));
             continue;
         };
@@ -127,13 +130,25 @@ pub fn note_group(note: &Note, text: &str, tips: &[Tip], line_mm: f64, ends: End
         // Its arrowhead points at its tip from the next point, as the arrowhead is placed.
         layout.arrows.extend(points.get(1).and_then(|next| leader::arrow_direction(*tip, *next)).map(|dir| (*tip, dir)));
         layout.lines.push((LineRole::Leader, points));
-        layout.leaders.push(NoteLeader { leader: *number, tip: *tip, place, run, pieces, centre, half: text.half, line_mm, ends, landed: before });
+        layout.leaders.push(NoteLeader {
+            leader: *number,
+            tip: *tip,
+            place,
+            run,
+            pieces,
+            centre,
+            turn,
+            half: text.half,
+            line_mm,
+            ends,
+            landed: before,
+        });
         items.extend(drawn);
     }
     if !text.runs.is_empty() {
-        layout.text_boxes.push(crate::drawing_dimension_paper::text_box(centre, Vec2::X, text.half));
+        layout.text_boxes.push(crate::drawing_dimension_paper::text_box(centre, dir, text.half));
     }
-    items.extend(placed(text.runs, text.half, cap_mm, centre, Vec2::X));
+    items.extend(placed(text.runs, text.half, cap_mm, centre, dir));
     OnPaper { group: Group { object: note.id, kind: ObjectKind::Note, items }, fonts: text.fonts, why, pending: text.pending, layout }
 }
 
@@ -171,7 +186,7 @@ fn style(note: &Note) -> TextStyle {
 }
 
 /// The middle of the box a text `half` in size takes round `note`'s place by its alignment: the box
-/// starts at the place for left, is centred on it, or ends at it for right. The one rule the group, its
+/// starts at the place for left, is centred on it, or ends at it for right, along the way it reads. The one rule the group, its
 /// leaders and [`text_box`] share.
 fn box_centre(note: &Note, half: Vec2) -> Vec2 {
     let reach = match note.align {
@@ -179,7 +194,8 @@ fn box_centre(note: &Note, half: Vec2) -> Vec2 {
         Some(HAlign::Centre) | None => 0.0,
         Some(HAlign::Right) => -half.x,
     };
-    Vec2::new(note.at[0] + reach, note.at[1])
+    let place = Vec2::new(note.at[0], note.at[1]);
+    place + Turn::of(note.rotation).on(Vec2::new(reach, 0.0))
 }
 
 /// The height of a view label's capitals for ISO drawings: the ISO 3098-2 height after a
@@ -206,15 +222,15 @@ pub fn label_group(view: u64, text: &str, cap_mm: f64, lettering: &PaperFonts) -
     (OnPaper { group, fonts: text.fonts, why: text.why, pending: text.pending, layout: Layout::default() }, text.half)
 }
 
-/// The box `note`'s text, reading `text`, takes at its place by its alignment (from its sheet's corner, or from
+/// The upright box round `note`'s text, reading `text`, at its place by its alignment (from its sheet's corner, or from
 /// its view's centre), set in `lettering` as [`note_group`] sets it; None while it isn't set.
 pub fn text_box(note: &Note, text: &str, lettering: &PaperFonts) -> Option<Aabb2> {
     let set = Text::set_within(Some(text), note.cap_mm.unwrap_or(TEXT_MM), note.wrap_mm, lettering, &style(note));
     if set.runs.is_empty() {
         return None;
     }
-    let centre = box_centre(note, set.half);
-    Some(Aabb2 { min: centre - set.half, max: centre + set.half })
+    let dir = Turn::of(note.rotation).on(Vec2::X);
+    Some(crate::drawing_dimension_paper::text_box(box_centre(note, set.half), dir, set.half).into_iter().collect())
 }
 
 /// A leader as [`leader`] laid it out: what it draws, and [`NoteLeader::pieces`].
@@ -223,15 +239,26 @@ struct Laid {
     pieces: Vec<(usize, Seg2)>,
 }
 
-/// A leader from `tip` through `bends`, run as `shape`, to the text whose box is `text` (its middle and
-/// half its size). It comes to the text from the last point before it: its last bend, or its tip. From
+/// A leader from `tip` through `bends`, run as `shape`, to the text whose box is `text`: its middle, its
+/// turn about that and half its size. The sides and the landings below are the text's own; the tip and the
+/// bends are where they are on paper, however the text is turned. It comes to the text from the last
+/// point before it: its last bend, or its tip. From
 /// beside the text it ends with a landing on the side it comes from, unless one is drawn there
 /// (`landed`, left then right): then it ends where that landing starts, a curve level with it. From over
 /// or under it, where a landing would run back through it, straight to the nearer side. A bend that
 /// leaves its piece no length, or no room for the arrowhead, is passed by, and the leader is laid out as
 /// if it had no such bend. None when it is too short for its arrowhead without one.
-fn leader(tip: Vec2, bends: &[Vec2], shape: LeaderShape, text: (Vec2, Vec2), line_mm: f64, ends: EndStyle, landed: &mut [bool; 2]) -> Option<Laid> {
-    let (centre, half) = text;
+fn leader(
+    tip: Vec2,
+    bends: &[Vec2],
+    shape: LeaderShape,
+    text: (Vec2, Turn, Vec2),
+    line_mm: f64,
+    ends: EndStyle,
+    landed: &mut [bool; 2],
+) -> Option<Laid> {
+    let (centre, turn, half) = text;
+    let level = turn == Turn::default();
     let landing = LANDING_PER_LINE_WIDTH * line_mm;
     let beside = half.x + GAP_MM;
     let (left, right) = (centre.x - beside, centre.x + beside);
@@ -242,29 +269,38 @@ fn leader(tip: Vec2, bends: &[Vec2], shape: LeaderShape, text: (Vec2, Vec2), lin
         let mut points = vec![(0, tip)];
         points.extend(bends.iter().copied().enumerate().skip(passed));
         let (_, from) = points.last().copied()?;
-        // Where it ends, and the way its landing goes on from there.
-        let (end, level) = if from.x < left - landing {
+        // The point it comes from as the text sees it: laid out level round the same centre.
+        let seen = if level { from } else { centre + turn.back(from - centre) };
+        // Where it ends, and the way its landing goes on from there, along the text.
+        let (end, way) = if seen.x < left - landing {
             (left - landing, Some(Vec2::X))
-        } else if from.x > right + landing {
+        } else if seen.x > right + landing {
             (right + landing, Some(-Vec2::X))
         } else {
-            (if from.x < centre.x { left } else { right }, None)
+            (if seen.x < centre.x { left } else { right }, None)
         };
-        points.push((bends.len(), Vec2::new(end, centre.y)));
+        let end = if level { Vec2::new(end, centre.y) } else { centre + turn.on(Vec2::new(end - centre.x, 0.0)) };
+        let way = way.map(|way| turn.on(way));
+        points.push((bends.len(), end));
         points.dedup_by(|next, before| next.1 == before.1);
-        let side = landed.get_mut(usize::from(from.x > centre.x))?;
-        let landing_mm = level.map(|_| landing).filter(|_| !*side);
+        let side = landed.get_mut(usize::from(seen.x > centre.x))?;
+        let landing_mm = way.map(|_| landing).filter(|_| !*side);
         let through = points.iter().map(|(_, at)| *at).collect();
-        let line = Leader { points: through, landing_mm, terminator: terminator(ends, line_mm), width_mm: line_mm };
+        // [`Leader`] draws its landing level, so a turned text's is added to its line below.
+        let level_landing = landing_mm.filter(|_| level);
+        let line = Leader { points: through, landing_mm: level_landing, terminator: terminator(ends, line_mm), width_mm: line_mm };
         let drawn = match shape {
             LeaderShape::Straight => line.items(),
-            LeaderShape::Curve => line.curved(level),
+            LeaderShape::Curve => line.curved(way),
         };
-        let items = drawn.ok()?;
+        let mut items = drawn.ok()?;
         *side |= landing_mm.is_some();
-        let path = items.iter().find_map(|item| if let Item::Stroke { path, .. } = item { Some(path) } else { None });
+        let path = items.iter_mut().find_map(|item| if let Item::Stroke { path, .. } = item { Some(path) } else { None })?;
+        if let (false, Some(mm), Some(way)) = (level, landing_mm, way) {
+            path.push(Seg2::Line { a: end, b: end + way * mm });
+        }
         // A piece runs to each point but the tip. The landing after the last is none of the leader's to bend.
-        let pieces = points.iter().skip(1).map(|(bend, _)| *bend).zip(path.into_iter().flatten().copied()).collect();
+        let pieces = points.iter().skip(1).map(|(bend, _)| *bend).zip(path.iter().copied()).collect();
         Some(Laid { items, pieces })
     })
 }

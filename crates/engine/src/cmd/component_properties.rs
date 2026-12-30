@@ -315,10 +315,33 @@ pub(super) const BODY_MASS_CONTRACT: crate::schema::TypedContract<crate::schema:
 /// tendon drawn along its route) keeps its material and look and weighs nothing.
 pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "body.mass";
-    let include = match p.get("include") {
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`include` must be true or false"))?,
-        None => return Err(bad(cmd, "give `include`: false leaves the bodies out of the mass, true counts them")),
+    let include = match p.get("include").filter(|v| !v.is_null()) {
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad(cmd, "`include` must be true or false"))?),
+        None => None,
     };
+    // `mass`: absent keeps the given mass; null takes it off; a number gives it.
+    let mass: Option<Option<f64>> = match p.get("mass") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => match v.as_f64() {
+            Some(kg) if kg.is_finite() && kg > 0.0 && kg <= solidcraft_doc::Document::MAX_BODY_MASS => Some(Some(kg)),
+            _ => {
+                return Err(bad(
+                    cmd,
+                    format!("`mass` must be a mass in kg above 0 and at most {}, or null", solidcraft_doc::Document::MAX_BODY_MASS),
+                ));
+            }
+        },
+    };
+    if include.is_none() && mass.is_none() {
+        return Err(bad(cmd, "give `include` (false leaves the bodies out of the mass, true counts them), `mass` (kg, or null), or both"));
+    }
+    if include == Some(false) && matches!(mass, Some(Some(_))) {
+        return Err(bad(cmd, "a body left out of the mass (`include: false`) weighs nothing: it takes no `mass`"));
+    }
+    if matches!(mass, Some(Some(_))) && (p.get("bodies").is_some_and(|v| !v.is_null()) || p.get("component").is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, "give a `mass` with one `body`: each body is given its own"));
+    }
     let state = s.model.state();
     // A `body` that is not a name is refused here, not read as missing (which would let a
     // `component` beside it set all of that component's bodies).
@@ -359,14 +382,75 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let doc = s.doc_mut();
     for b in &bodies {
-        if include {
-            doc.massless_bodies.remove(b);
-        } else {
-            doc.massless_bodies.insert(b.clone());
+        match include {
+            Some(true) => {
+                doc.massless_bodies.remove(b);
+            }
+            Some(false) => {
+                doc.massless_bodies.insert(b.clone());
+                doc.body_masses.remove(b);
+            }
+            None => {}
+        }
+        match mass {
+            Some(Some(kg)) => {
+                // A body given a mass weighs it, so it is in the mass.
+                doc.massless_bodies.remove(b);
+                doc.body_masses.insert(b.clone(), kg);
+            }
+            Some(None) => {
+                doc.body_masses.remove(b);
+            }
+            None => {}
         }
     }
     crate::cmd::component_link::keep_mass_set_here(s, &bodies);
-    Ok(json!({"bodies": bodies, "include": include}))
+    let first = bodies.first().map(String::as_str).unwrap_or_default();
+    let mut out = json!({"bodies": bodies, "include": s.doc.adds_mass(first)});
+    if let Some(kg) = s.doc.body_mass(first) {
+        out["mass"] = json!(kg);
+    }
+    Ok(out)
+}
+
+pub(super) const BODY_VISUAL_STYLE_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyVisualStyleParams> =
+    crate::schema::TypedContract::new();
+
+pub(super) fn body_visual_style(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::component::{BodyVisualStyleParams, BodyVisualStyleResult};
+    let cmd = "body.visual_style";
+    let request: BodyVisualStyleParams = crate::schema::read(cmd, p)?;
+    let bodies = match (request.body, request.bodies) {
+        (Some(name), None) => vec![name],
+        (None, Some(names)) => names,
+        _ => return Err(bad(cmd, "give exactly one of `body` or `bodies`")),
+    };
+    let bodies = s.body_style_targets(&bodies);
+    check_display_bodies(s, cmd, &bodies)?;
+    let styles = &mut s.doc_mut().body_visual_styles;
+    for body in &bodies {
+        if let Some(style) = request.style {
+            styles.insert(body.clone(), style);
+        } else {
+            styles.remove(body);
+        }
+    }
+    let style = request.style.map_or("inherit", solidcraft_doc::BodyVisualStyle::name);
+    super::reply(BodyVisualStyleResult { bodies, style, param_warnings: Vec::new() })
+}
+
+/// Check the whole selection before changing any body's display settings.
+fn check_display_bodies(s: &Session, cmd: &str, bodies: &[String]) -> Result<()> {
+    if bodies.is_empty() {
+        return Err(bad(cmd, "`bodies` is empty"));
+    }
+    // One set of the model's names: a Select All can send tens of thousands of bodies.
+    let state = s.model.state();
+    let known: HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    Ok(())
 }
 
 pub(super) const BODY_EDGE_LINES_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyEdgeLinesParams> =
@@ -386,17 +470,9 @@ pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Result<_>>()?
         }
     };
-    if bodies.is_empty() {
-        return Err(bad(cmd, "`bodies` is empty"));
-    }
     // A body named as another placement of its part shows it is the part's own.
     let bodies = s.own_body_names(bodies);
-    // One set of the model's names: a Select All can send tens of thousands of bodies.
-    let state = s.model.state();
-    let known: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
-    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
-        return Err(bad(cmd, format!("no body `{name}`")));
-    }
+    check_display_bodies(s, cmd, &bodies)?;
     let show = match p.get("show").filter(|v| !v.is_null()) {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`show` must be true or false"))?,
@@ -717,7 +793,8 @@ fn measure_together(
             body_volume = measured.volume;
         }
         let density = doc.density(&body.name);
-        let body_mass = body_volume * density / 1000.0;
+        // A body given a mass (`body.mass`) weighs that (kg, here in g); its inertia scales with it.
+        let body_mass = doc.body_mass(&body.name).map_or(body_volume * density / 1000.0, |kg| kg * 1000.0);
         let closed = measured.closed;
         // The body's spread with the exact mass, so the tensor agrees with the mass shown.
         let body_inertia = spread

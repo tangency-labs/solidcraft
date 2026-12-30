@@ -64,6 +64,186 @@ fn type_into(h: &mut Harness, key: &str, text: &str) {
     h.step(&json!({"text": text})).unwrap();
 }
 
+fn tool_form_tree(h: &Harness) -> Value {
+    let view = h
+        .app
+        .describe_modules(&h.ctx, crate::module_host::Describe { module: Some(crate::ui_intent::ModuleId::new("tool").unwrap()), all: false })
+        .unwrap();
+    let panel = &view["modules"][0];
+    assert_eq!(panel["role"], "tool_panel", "{view}");
+    assert_eq!(panel["visible"], true);
+    panel.clone()
+}
+
+// Check every text slot, including nested groups, choice labels and deferred placeholders.
+fn assert_resolved_tool_text(cmd: &str, value: &Value) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| assert_resolved_tool_text(cmd, item)),
+        Value::Object(object) => {
+            if let Some(text) = object.get("user").and_then(Value::as_str) {
+                assert!(!text.starts_with("ui."), "{cmd} exposed a message id: {text}");
+            }
+            object.values().for_each(|item| assert_resolved_tool_text(cmd, item));
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn tool_form_describes_open_tool_families() {
+    for cmd in ["solid.box", "solid.fillet", "solid.hole", "weld.create", "sketch.mirror"] {
+        let mut h = design("mm");
+        if cmd.starts_with("sketch.") {
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        }
+        h.app.start(cmd);
+        h.frames(3);
+        let view = tool_form_tree(&h);
+        let root = &view["root"];
+        assert_eq!(root["id"], "tool", "{cmd}");
+        assert!(
+            root["kind"]["group"]["children"].as_array().unwrap().iter().any(|n| !n["id"].as_str().unwrap().contains("footer:")),
+            "{cmd}: {view}"
+        );
+        assert_resolved_tool_text(cmd, root);
+        let node: crate::ui_intent::Node = serde_json::from_value(root.clone()).unwrap();
+        // Tree validation checks ID uniqueness, including nested groups.
+        if let Err(errors) = crate::ui_intent::validate(&node) {
+            panic!("{cmd}: {errors:?}");
+        }
+        let children = root["kind"]["group"]["children"].as_array().unwrap();
+        if cmd == "solid.box" {
+            for name in ["length", "width", "height", "body_name"] {
+                let id = format!("tool/{name}");
+                let field = children.iter().find(|n| n["id"] == id).unwrap();
+                assert_eq!(field["kind"]["value"]["label"]["user"], solidcraft_ui_text::tr_by_id(&format!("ui.{name}")));
+            }
+        }
+        let expected: &[&str] = match cmd {
+            "solid.box" => &["Point"],
+            "solid.fillet" => &["Edges"],
+            "solid.hole" => &["Face", "Reference 1", "Reference 2", "Target Bodies"],
+            _ => continue,
+        };
+        let picks: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("tool/pick")).collect();
+        assert_eq!(picks.len(), expected.len(), "{cmd}: {picks:?}");
+        for (i, label) in expected.iter().enumerate() {
+            assert_eq!(picks[i]["id"], format!("tool/pick_{i}"));
+            assert_eq!(picks[i]["kind"]["deferred"]["placeholder"]["user"], solidcraft_ui_text::tr_label(label));
+        }
+    }
+}
+
+fn tool_form_set(h: &mut Harness, instance: &Value, phase: &str, set: Value) -> Value {
+    tool_form_set_field(h, instance, "width", phase, set)
+}
+
+fn tool_form_set_field(h: &mut Harness, instance: &Value, field: &str, phase: &str, set: Value) -> Value {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = json!({"node":format!("tool/{field}"),"instance":instance,"act":{"set":set},"phase":phase});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.frames(2);
+    h.app.finish_module_replies();
+    rx.try_recv().unwrap()["result"]["results"][0]["outcome"].clone()
+}
+
+#[test]
+fn tool_form_whole_value_edit_matches_typing_and_cancel_restores() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let before = fields(&h);
+    for value in [json!({"expression":"NaN"}), json!({"expression":"1e300"}), json!({"expression":"1".repeat(65537)}), json!({"bool":true})] {
+        assert_eq!(tool_form_set(&mut h, &instance, "commit", value), "invalid");
+    }
+    assert_eq!(fields(&h), before);
+    let set = json!({"expression":"32 mm"});
+    assert_eq!(tool_form_set(&mut h, &instance, "live", set.clone()), "handled");
+    assert_eq!(fields(&h)[1].1, "32 mm");
+    assert_eq!(tool_form_set(&mut h, &instance, "cancel", set.clone()), "handled");
+    assert_eq!(fields(&h), before);
+    assert_eq!(tool_form_set(&mut h, &instance, "live", set.clone()), "handled");
+    assert_eq!(tool_form_set(&mut h, &instance, "commit", set.clone()), "handled");
+    let command = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.step(&json!({"key":"Z","cmd":true})).unwrap();
+    assert_eq!(fields(&h), before);
+    h.call("ui.key", json!({"key":"Escape"}));
+    h.app.start("solid.box");
+    h.frames(3);
+    assert_eq!(tool_form_set(&mut h, &instance, "commit", set), "stale");
+    assert_eq!(fields(&h), before);
+    type_into(&mut h, "width", "32 mm");
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), command);
+}
+
+#[test]
+fn tool_form_applies_each_set_in_one_request() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Width draws after length, so the second Set must wait for another pass.
+    let p = json!({"intents":[
+        {"node":"tool/width","instance":instance,"act":{"set":{"expression":"40 mm"}},"phase":"commit"},
+        {"node":"tool/length","instance":instance,"act":{"set":{"expression":"30 mm"}},"phase":"commit"}
+    ]});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    // These can occur during logic-only ticks, before the next panel presentation.
+    for _ in 0..4 {
+        h.app.finish_module_replies();
+    }
+    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    h.frames(3);
+    let result = rx.try_recv().unwrap();
+    assert_eq!(
+        result["result"]["results"],
+        json!([
+            {"node":"tool/width","outcome":"handled"}, {"node":"tool/length","outcome":"handled"}
+        ])
+    );
+    assert_eq!(fields(&h)[0].1, "30 mm");
+    assert_eq!(fields(&h)[1].1, "40 mm");
+    h.step(&json!({"key":"Z","cmd":true})).unwrap();
+    assert_eq!(fields(&h)[0].1, "20 mm");
+    assert_eq!(fields(&h)[1].1, "40 mm");
+}
+
+#[test]
+fn tool_form_queued_set_expires_when_panel_stops_drawing() {
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    let instance = tool_form_tree(&h)["instance"].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = json!({"node":"tool/width","instance":instance,"act":{"set":{"expression":"40 mm"}},"phase":"commit"});
+    h.app.post_module_intents(&h.ctx, &p, tx).unwrap();
+    h.app.dialog = None;
+    h.frames(2);
+    assert_eq!(rx.try_recv().unwrap()["result"]["results"][0]["outcome"], "stale");
+}
+
+#[test]
+fn tool_form_cancel_keeps_other_live_undo_baseline() {
+    for order in [[("width", "40 mm"), ("length", "30 mm")], [("length", "30 mm"), ("width", "40 mm")]] {
+        let mut h = design("mm");
+        h.app.start("solid.box");
+        h.frames(3);
+        let instance = tool_form_tree(&h)["instance"].clone();
+        let before = fields(&h);
+        for (field, value) in order {
+            assert_eq!(tool_form_set_field(&mut h, &instance, field, "live", json!({"expression":value})), "handled");
+        }
+        assert_eq!(tool_form_set_field(&mut h, &instance, "length", "cancel", json!({"expression":"30 mm"})), "handled");
+        assert_eq!(fields(&h)[0].1, before[0].1);
+        assert_eq!(fields(&h)[1].1, "40 mm");
+        assert_eq!(tool_form_set_field(&mut h, &instance, "width", "commit", json!({"expression":"40 mm"})), "handled");
+        h.step(&json!({"key":"Z","cmd":true})).unwrap();
+        assert_eq!(fields(&h), before);
+    }
+}
+
 fn ok(h: &mut Harness) {
     // The preview computes off the window thread and the window's height changes while it says
     // so: wait for it, as a person does, so the click lands where OK now is.
@@ -643,12 +823,14 @@ fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
 #[test]
 fn operation_length_defaults_follow_every_design_unit() {
     const CASES: &[(&str, &[&str])] = &[
-        ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
+        // The blank before the two walls is the Profile Offset (#36512).
+        ("solid.extrude", &["10", "10", "", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
-        ("solid.rib", &["2", ""]),
-        ("solid.web", &["2", ""]),
+        // The last field is the Allowance, blank until the user gives one (#36051).
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3", ""]),
+        ("solid.rib", &["2", "", "", "", ""]),
+        ("solid.web", &["2", "", "", "", ""]),
         ("solid.emboss", &["1", "", ""]),
         ("solid.offset_face", &["2"]),
         ("solid.pattern.rectangular", &["20", "20", "100", "100"]),

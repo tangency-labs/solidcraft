@@ -16,7 +16,6 @@ solidcraft-ui-kit = { workspace = true }
 # The tokens the glyph painters draw with.
 solidcraft-theme = { workspace = true }
 egui = { workspace = true }
-log = { workspace = true }
 
 [dev-dependencies]
 # The masters' tests rasterise them.

@@ -9,6 +9,8 @@
 //! - **The alignment** ([`HAlign`], the one title blocks and tables use) says which end of the text
 //!   sits at the place: its start (left), its middle (centre) or its end (right), each line the same
 //!   way. A new note starts at its place; a note saved before this has none and keeps its layout.
+//! - **The rotation** (#34834) turns the text about the place, its lines and its wrap with it, so it
+//!   can run along an edge or a fold line. It is on paper: a view's own turn doesn't add to it.
 //! - **The content** is the title block's text with fields ([`Content`]), so a sheet's number works
 //!   in a note. It reads what a note can name: never an answer given when a block was placed, or a
 //!   table's row.
@@ -44,6 +46,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use super::by_id::Record;
 use super::dimension::{CentreEnd, Lookup, ModelEdge, ModelPoint, Reference, Status, check_edge, check_point};
 use super::hardware_callout::{self, HardwareRef};
+use super::view::kept_turn;
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -266,6 +269,10 @@ pub struct Note {
     /// did; the commands make a new note left.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<HAlign>,
+    /// How far its text is turned about its place, in degrees anticlockwise, kept as a view's turn is
+    /// ([`kept_turn`], #34834). 0, as every note was before: level, and not written.
+    #[serde(default, skip_serializing_if = "level")]
+    pub rotation: f64,
     /// Its leaders beside its anchor's, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<Branch>,
@@ -283,6 +290,11 @@ pub struct Note {
     /// read-only to the note commands, and replaced when a template is applied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub format: bool,
+}
+
+/// Whether a note isn't turned.
+fn level(rotation: &f64) -> bool {
+    *rotation == 0.0
 }
 
 impl Note {
@@ -468,7 +480,8 @@ impl Drawing {
         require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))?;
         require(n.wrap_mm.is_none_or(|width| WRAP_MM.contains(&width)), || {
             format!("the width it wraps to is {} to {} mm", WRAP_MM.start(), WRAP_MM.end())
-        })
+        })?;
+        require(n.rotation == kept_turn(n.rotation), || "its rotation is 0 up to 360 degrees, kept to 0.01°".into())
     }
 }
 

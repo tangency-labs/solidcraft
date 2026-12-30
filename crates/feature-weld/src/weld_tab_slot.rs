@@ -1,4 +1,4 @@
-//! Welds round a tab through a slot, its top flush with the plate's (T264; Alexander, 7 Dec: both
+//! Welds round a tab through a slot, its top flush with the plate's (T264; AlexanderMech, 7 Dec: both
 //! welds offered, the user's choice). The butt weld fills the clearance round the tab through the
 //! plate ([`slot_groove`]); the edge weld caps it on top, the clearance left open below
 //! ([`slot_cap`]). Either runs all round the slot, whichever of its seams was picked. Both are read
@@ -22,7 +22,8 @@
 //! the slot is welded round with a fillet ([`crate::weld_fillet_apart::fillet_weld_between_joints`]);
 //! the slot is not filled round it (Q224).
 
-use solidcraft_kernel::api::{Plane, Region2, Seg2, Vec2};
+use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
 use solidcraft_kernel::{
     Body, BoolOp, KernelError, affine, boolean, extrude_planar_regions, planar_faces_on, planar_regions_boolean, profiles, regions_overlap,
 };
@@ -66,6 +67,28 @@ pub struct TabInSlot {
     tab: Region2,
     /// How thick the plate is beside the tab.
     depth: f64,
+}
+
+impl TabInSlot {
+    /// The way the plate's face and the tab's look where they are flush.
+    pub(crate) fn normal(&self) -> [f64; 3] {
+        self.normal
+    }
+
+    /// The slot's rim on the plate's top face, in that face's plane: what the weld runs round.
+    pub(crate) fn rim(&self) -> (&Plane, &Loop2) {
+        (&self.plane, &self.hole.outer)
+    }
+
+    /// Whether each of `points`, in the top plane, lies on the slot's rim (a free-form stretch of it,
+    /// which gives no distance, is taken to hold them).
+    fn holds_edge(&self, points: &[Vec3]) -> bool {
+        let along = |p: &Vec3, way: Vec3| affine::distance_along(self.plane.origin.into(), way.into(), (*p).into());
+        points.iter().all(|p| {
+            let v = Vec2::new(along(p, self.plane.x), along(p, self.plane.y));
+            self.hole.outer.segs.iter().any(|seg| affine::segment_distance(seg, v).is_none_or(|d| d <= OFF_EDGE))
+        })
+    }
 }
 
 fn zone() -> Result<f64> {
@@ -145,7 +168,9 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
         })
     };
     let depth = tab_depth()?.map_or(depth, |t| depth.min(t));
-    Ok(Some(TabInSlot { plane, normal, hole, tab: tab_region.clone(), depth }))
+    // (a pipe's end by its outline: its bore is no clearance to fill)
+    let tab = Region2 { outer: tab_region.outer.clone(), holes: Vec::new() };
+    Ok(Some(TabInSlot { plane, normal, hole, tab, depth }))
 }
 
 /// How far off the slot's edge the plate's thickness is read when the gap's edge was picked (mm).
@@ -160,24 +185,29 @@ const OFF_EDGE: f64 = 0.05;
 ///
 /// # Errors
 /// The kernel's failure reading the faces.
-pub fn tab_in_slot_by_edge(edge_part: &Body, edge_faces: &[usize], q: [f64; 3], other: &Body) -> Result<Option<(TabInSlot, bool)>> {
+pub fn tab_in_slot_by_edge(edge_part: &Body, edge_faces: &[usize], points: &[Vec3], q: [f64; 3], other: &Body) -> Result<Option<(TabInSlot, bool)>> {
     let zone = zone()?;
+    // (another tab's slot that cannot be read from here does not hide the one clicked)
+    let mut failed = None;
     for &f in edge_faces {
         let Some(plane) = edge_part.planar_face(f) else {
             continue;
         };
         for g in planar_faces_on(other, &plane, zone)? {
             for (plate, top, tab, tab_top, mine) in [(edge_part, f, other, g.face, true), (other, g.face, edge_part, f, false)] {
-                let Some(at) = beside_slot(plate, top, tab, tab_top, q)? else {
-                    continue;
-                };
-                if let Some(slot) = tab_in_slot(plate, top, at, tab, tab_top)? {
-                    return Ok(Some((slot, mine)));
+                let read = beside_slot(plate, top, tab, tab_top, q).and_then(|at| match at {
+                    Some(at) => tab_in_slot(plate, top, at, tab, tab_top),
+                    None => Ok(None),
+                });
+                match read {
+                    Ok(Some(slot)) if !mine || slot.holds_edge(points) => return Ok(Some((slot, mine))),
+                    Ok(_) => {}
+                    Err(e) => failed = failed.or(Some(e)),
                 }
             }
         }
     }
-    Ok(None)
+    failed.map_or(Ok(None), Err)
 }
 
 /// A point of `plate`'s face `top` [`OFF_EDGE`] off its point nearest `q`, away from `tab`'s face

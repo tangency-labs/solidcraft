@@ -651,12 +651,12 @@ mod tests {
         assert!(alone["why"].as_str().is_some_and(|why| why.contains("joins nothing")), "{alone}");
     }
     /// W83: a built weld's notices reach weld.status in the builder's words: a spot on two sheets
-    /// 0.5 mm apart builds and says the sheet before the lower one ends 0.50 mm short of it.
+    /// 0.15 mm apart builds and says the sheet before the lower one ends 0.15 mm short of it.
     #[test]
     fn weld_status_tells_a_built_welds_notices() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
         s.execute("solid.box", &json!({"length":40,"width":40,"height":1.5,"corner":[-20,-20,0],"operation":"new","body_name":"Lower"})).unwrap();
-        s.execute("solid.box", &json!({"length":40,"width":40,"height":1,"corner":[-20,-20,2],"operation":"new","body_name":"Upper"})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":40,"height":1,"corner":[-20,-20,1.65],"operation":"new","body_name":"Upper"})).unwrap();
         let state = s.model.state();
         let top_at = |name: &str, z: f64| {
             state
@@ -669,7 +669,7 @@ mod tests {
                 .find(|h| (h.point[2] - z).abs() < 1e-6)
                 .unwrap()
         };
-        let (upper_top, lower_top) = (top_at("Upper", 3.0), top_at("Lower", 1.5));
+        let (upper_top, lower_top) = (top_at("Upper", 2.65), top_at("Lower", 1.5));
         let weld = json!({"weld_type":"spot","size":{"d":5},"picks":{
             "point":[{"face":upper_top.point,"body":"Upper","index":upper_top.face}],
             "area":[{"face":lower_top.point,"body":"Lower","index":lower_top.face}]
@@ -681,20 +681,22 @@ mod tests {
         let entry = &reply["welds"][0];
         assert_eq!(entry["status"], "built", "{reply}");
         let notices = entry["notices"].as_array().unwrap_or_else(|| panic!("no notices: {reply}"));
-        assert!(notices.iter().any(|n| n.as_str().is_some_and(|t| t.contains("0.50 mm") && t.contains("off the sheet before it"))), "{reply}");
+        assert!(notices.iter().any(|n| n.as_str().is_some_and(|t| t.contains("0.15 mm") && t.contains("off the sheet before it"))), "{reply}");
         assert_eq!(s.execute("weld.status", &json!({"id":id})).unwrap()["welds"][0]["notices"].as_array().map(Vec::len), Some(notices.len()));
     }
     /// #24180 W60: a fillet with legs of 4 along a web 400 long (its bead x from 4 to 8, z from 8
-    /// to 12) runs into a rib standing on the base at x from 6 to 10, y from -2 to 2: they share
-    /// 4 × 2 = 8 mm³ around x 7, y 0, z 9, under the share of the bead that is cut out of it, and
-    /// the note names the rib. The rib moved clear, or only touching the bead's toe, nothing is
-    /// told; moved back, the note is back; suppressed, it is gone.
+    /// to 12) runs into a rib standing on the base at x from 7.65, y from -2 to 2: they share
+    /// 0.35² / 2 × 4 = 0.245 mm³ around x 7.825, y 0, z 8.175. That is under a hundredth of the
+    /// 4 mm of bead beside the rib (4² / 2 × 4 = 32 mm³), so it is not cut out of the bead, and the
+    /// note names the rib. The rib moved clear, or only touching the bead's toe, nothing is told;
+    /// moved back, the note is back. At x from 6 they share 8 mm³, a quarter of that stretch: the
+    /// bead stops at the rib, and nothing is told. Suppressed, the note is gone.
     #[test]
     fn weld_status_names_a_part_the_bead_runs_into() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
         s.execute("solid.box", &json!({"length":60,"width":400,"height":8,"corner":[-30,-200,0],"operation":"new","body_name":"Base"})).unwrap();
         s.execute("solid.box", &json!({"length":8,"width":400,"height":32,"corner":[-4,-200,8],"operation":"new","body_name":"Web"})).unwrap();
-        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[6,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[7.65,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
         let rib = s.doc.features.last().unwrap().id;
         let state = s.model.state();
         let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
@@ -717,15 +719,16 @@ mod tests {
             let [note] = notes.as_slice() else { panic!("{notes:?}") };
             assert_eq!((&note["code"], &note["words"]["part"]), (&json!("clash"), &json!("Rib")), "{note}");
             let near = |key: &str, want: f64| note["values"][key].as_f64().is_some_and(|v| (v - want).abs() < 1e-3);
-            assert!(near("volume", 8.0) && near("x", 7.0) && near("y", 0.0) && near("z", 9.0), "{note}");
+            assert!(near("volume", 0.245) && near("x", 7.825) && near("y", 0.0) && near("z", 8.175), "{note}");
         };
         clashes(&mut s);
-        // clear of the bead, then with its foot's edge on the bead's toe
-        for corner in [[20, -2, 8], [8, -2, 8]] {
+        // clear of the bead, then with its foot's edge on the bead's toe,
+        // and well into the bead, which is cut there
+        for corner in [[20, -2, 8], [8, -2, 8], [6, -2, 8]] {
             s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":corner}})).unwrap();
             assert!(notes(&mut s).is_empty(), "the rib at {corner:?}");
         }
-        s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":[6,-2,8]}})).unwrap();
+        s.execute("timeline.edit", &json!({"feature":rib,"set":{"corner":[7.65,-2,8]}})).unwrap();
         clashes(&mut s);
         s.execute("timeline.suppress", &json!({"feature":rib,"suppressed":true})).unwrap();
         assert!(notes(&mut s).is_empty(), "the rib suppressed");
@@ -738,7 +741,7 @@ mod tests {
         s.execute("solid.box", &json!({"length":60,"width":400,"height":8,"corner":[-30,-200,0],"operation":"new","body_name":"Base"})).unwrap();
         s.execute("solid.box", &json!({"length":8,"width":400,"height":32,"corner":[-4,-200,8],"operation":"new","body_name":"Web"})).unwrap();
         // where the bead of the parts moved 100 along x runs, and far from it before
-        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[106,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":4,"height":6,"corner":[107.65,-2,8],"operation":"new","body_name":"Rib"})).unwrap();
         let state = s.model.state();
         let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
         let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
@@ -757,7 +760,7 @@ mod tests {
             solidcraft_doc::weld_build::WeldNotice::Clash { part, at, .. } if part == "Rib" => Some(*at),
             _ => None,
         });
-        assert!(at.is_some_and(|[x, y, z]| (x - 107.0).abs() < 1e-3 && y.abs() < 1e-3 && (z - 9.0).abs() < 1e-3), "{told:?}");
+        assert!(at.is_some_and(|[x, y, z]| (x - 107.825).abs() < 1e-3 && y.abs() < 1e-3 && (z - 8.175).abs() < 1e-3), "{told:?}");
     }
     /// #24180 W19: a built weld's notices the panel words come back as notes, a code and its
     /// numbers: a slot through the base under the web's foot (y from -5 to 5) splits the fillet
@@ -1208,6 +1211,92 @@ mod tests {
         }
     }
 
+    /// A weld along a sketch is laid on one side: another weld, or the same one, asked for on its
+    /// other side is refused, naming the key, and nothing is saved. Each side as a weld of its own
+    /// builds, and so does a double groove, which is prepared from both faces. An older design that
+    /// saved such a weld still opens, and its arrow side still builds.
+    #[test]
+    fn weld_floating_refuses_the_other_side_it_does_not_build() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 0], [100, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let path = json!({"sketch":sketch,"curves":line["curves"]});
+        let vee = json!({"weld_type":"butt","groove":"v"});
+        let one_side = "a weld along a sketch is built on one side only";
+        for (weld, key, why) in [
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`", one_side),
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"other_side":vee}), "`other_side`", one_side),
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true}), "`both_sides`", one_side),
+            (json!({"weld_type":"fillet","size":{"z":5},"both_sides":true}), "`both_sides`", one_side),
+            (json!({"weld_type":"seam","size":{"w":4},"both_sides":true,"other_side":vee}), "`other_side`", "a seam weld along a sketch"),
+            (
+                json!({"weld_type":"butt","groove":"x","size":{"t":12},"both_sides":true,"other_side":vee}),
+                "`other_side`",
+                "a groove x along a sketch",
+            ),
+        ] {
+            let mut weld = weld;
+            weld["path"] = path.clone();
+            let before = s.doc.clone();
+            let error = s.execute("weld.create", &weld).err().unwrap_or_else(|| panic!("taken: {weld}")).to_string();
+            assert!(error.contains(&format!("{key}: {why}")), "{weld}: {error}");
+            assert_eq!(s.doc, before, "{weld}");
+        }
+        for weld in [
+            json!({"weld_type":"fillet","size":{"z":5},"path":path}),
+            json!({"weld_type":"fillet","size":{"z":5},"side":"other","path":path}),
+            json!({"weld_type":"butt","groove":"x","size":{"t":20},"both_sides":true,"path":path}),
+        ] {
+            s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{weld}: {e}"));
+        }
+        assert_eq!(s.weld_beads().len(), 4, "a fillet each side and the double V's two halves");
+        // the bevel with its V as an older version saved it
+        let bevel = json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"path":path});
+        s.execute("weld.create", &bevel).unwrap();
+        let last = s.doc.welds.len() - 1;
+        let old = &mut s.doc_mut().welds[last].settings;
+        old.other_side = Some(solidcraft_doc::weld::WeldOtherSide { groove: "v".into(), ..solidcraft_doc::weld::WeldOtherSide::of(old) });
+        old.both_sides = true;
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        let mut opened = Session::new(back);
+        assert_eq!(opened.execute("weld.status", &json!({})).unwrap()["welds"][last]["status"], "built");
+        // a new colour alone builds nothing, so it is taken; another size is refused
+        opened.weld_beads();
+        let mut edit = serde_json::to_value(&opened.doc.welds[last].settings).unwrap();
+        (edit["replace"], edit["bead_colour"]) = (json!(opened.doc.welds[last].id), json!([200, 10, 10]));
+        opened.execute("weld.create", &edit).unwrap();
+        assert_eq!(opened.doc.welds[last].settings.bead_colour, Some([200, 10, 10]));
+        edit["size"]["t"] = json!(10);
+        assert!(opened.execute("weld.create", &edit).unwrap_err().to_string().contains(one_side));
+    }
+
+    /// A seam clicked at the ends of a guide sketch's line follows the line, and so is one weld along
+    /// a sketch: another weld asked for on its other side is refused, though no path was given.
+    #[test]
+    fn weld_seam_clicked_on_a_guide_sketch_refuses_the_other_side_it_does_not_build() {
+        let mut s = Session::default();
+        for (name, z) in [("Lower", -4), ("Upper", -2)] {
+            let sheet = json!({"length":60,"width":40,"height":2,"corner":[-30,-20,z],"operation":"new","body_name":name});
+            s.execute("solid.box", &sheet).unwrap();
+        }
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[-15, 0], [15, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let state = s.model.state();
+        let top = state.body("Upper").unwrap().body.face_hits_by_ray([0.0, 0.0, 10.0], [0.0, 0.0, -1.0]).unwrap()[0].face;
+        let click = |x: f64| json!({"face":[x, 0, 0],"body":"Upper","index":top});
+        let mut seam = json!({"weld_type":"seam","size":{"w":4},"both_sides":true,"picks":{"line":[click(-15.0), click(15.0)]}});
+        seam["other_side"] = json!({"weld_type":"butt","groove":"v"});
+        let error = s.execute("weld.create", &seam).unwrap_err().to_string();
+        assert!(error.contains("`other_side`: a seam weld along a sketch"), "{error}");
+        assert!(s.doc.welds.is_empty());
+        seam.as_object_mut().unwrap().remove("other_side");
+        s.execute("weld.create", &seam).unwrap();
+        assert!(s.doc.welds[0].settings.path.is_some(), "the clicks give the line as its path");
+    }
+
     /// FO44: Tangent Chain on an edge picked by command. A block 40 × 20 × 10 rounded 5 at its
     /// upright edge at (40, 0): the top's front edge brings the round's top arc and the right
     /// side's top edge (a square corner ends the chain), each once; again, nothing more; off,
@@ -1244,6 +1333,75 @@ mod tests {
         off.picks.insert("line".into(), vec![pick]);
         solidcraft_doc::weld_path::chain_edge_picks(&mut off, &state);
         assert_eq!(indices(&off), [front], "off: the pick alone");
+    }
+
+    /// B3-11, B47-U4: Tangent Chain on picked faces. A block 40 × 20 × 10 on a plate, rounded 5 at its
+    /// upright edge at (40, 0), legs 3 flat (4.5 mm²). Its front face, with the plate or alone, goes
+    /// on round the corner as its foot edge does: 35 + 15 straight and a quarter turn at radius
+    /// 5 + 3 / 3 (Pappus), 4.5 · (50 + 6 π / 2) = 267.41. Off: the front alone, 4.5 · 35 = 157.5.
+    #[test]
+    fn weld_tangentchain_on_faces_goes_round_the_foot() {
+        // each weld on a fresh design, so two on one joint are not refused as one place
+        let volume = |plate: bool, chain: bool| -> f64 {
+            let mut s = Session::default();
+            for (name, corner, size) in [("Plate", [-20, -20, -5], [80, 60, 5]), ("Block", [0, 0, 0], [40, 20, 10])] {
+                let [length, width, height] = size;
+                let mut solid = json!({"corner":corner,"length":length,"width":width,"height":height,"body_name":name});
+                (solid["operation"], solid["touching"]) = (json!("new_body"), json!("separate"));
+                s.execute("solid.box", &solid).unwrap();
+            }
+            s.execute("solid.fillet", &json!({"body":"Block","edges":[[40, 0, 5]],"radius":5})).unwrap();
+            let state = s.world_state().unwrap();
+            let face = |name: &str, p: [f64; 3]| {
+                let index = state.body(name).unwrap().body.face_within(p.into(), 1e-6).unwrap().unwrap();
+                json!({"face":p,"body":name,"index":index})
+            };
+            let mut line = vec![face("Block", [17.5, 0.0, 5.0])];
+            if plate {
+                line.push(face("Plate", [-10.0, -10.0, 0.0]));
+            }
+            let weld = json!({"weld_type":"fillet","size":{"z":3},"face":"flat","tangent_chain":chain,"picks":{"line":line}});
+            s.execute("weld.create", &weld).unwrap();
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            shown.bodies.iter().filter(|b| b.name.starts_with("W1")).map(|b| b.body.volume_at(1e-6).unwrap()).sum()
+        };
+        let round = 4.5 * (50.0 + 6.0 * std::f64::consts::FRAC_PI_2);
+        for (plate, chain, want) in [(true, true, round), (false, true, round), (true, false, 157.5)] {
+            let got = volume(plate, chain);
+            assert!((got - want).abs() <= 1e-3 * want, "plate {plate}, chain {chain}: {got}, by hand {want}");
+        }
+    }
+
+    /// Tangent Chain past another part: the block and plate of the test above, legs 3 flat (4.5 mm²), a rib 10 high against
+    /// the block. All along its side (y 5 to 20) it covers that edge: the front clicked brings the round corner alone,
+    /// 4.5 · (35 + 6 π / 2) = 199.91. On x 15 to 20 of the front it covers that edge's middle: the side clicked brings the
+    /// corner and the front, bare under the rib, 4.5 · (15 + 6 π / 2 + 35 - 5) = 244.91.
+    #[test]
+    fn weld_tangentchain_leaves_out_what_another_part_covers() {
+        let round = 6.0 * std::f64::consts::FRAC_PI_2;
+        let cases = [
+            ([40, 5, 0], [20, 15, 10], [17.5, 0.0, 0.0], 2, 4.5 * (35.0 + round)),
+            ([15, -10, 0], [5, 10, 10], [40.0, 12.5, 0.0], 3, 4.5 * (45.0 + round)),
+        ];
+        for (corner, size, click, picks, want) in cases {
+            let mut s = Session::default();
+            for (name, corner, size) in [("Rib", corner, size), ("Plate", [-20, -20, -5], [100, 60, 5]), ("Block", [0, 0, 0], [40, 20, 10])] {
+                let [length, width, height] = size;
+                let mut solid = json!({"corner":corner,"length":length,"width":width,"height":height,"body_name":name});
+                (solid["operation"], solid["touching"]) = (json!("new_body"), json!("separate"));
+                s.execute("solid.box", &solid).unwrap();
+            }
+            s.execute("solid.fillet", &json!({"body":"Block","edges":[[40, 0, 5]],"radius":5})).unwrap();
+            let state = s.world_state().unwrap();
+            let index = state.body("Block").unwrap().body.nearest_edge(click.into(), 1e-6).unwrap().unwrap().0;
+            let line = json!([{"edge":click,"body":"Block","index":index}]);
+            let weld = json!({"weld_type":"fillet","size":{"z":3},"face":"flat","tangent_chain":true,"picks":{"line":line}});
+            s.execute("weld.create", &weld).unwrap();
+            assert_eq!(s.doc.welds[0].settings.picks["line"].len(), picks, "rib at {corner:?}: the edges with an open stretch");
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            let got: f64 = shown.bodies.iter().filter(|b| b.name.starts_with("W1")).map(|b| b.body.volume_at(1e-6).unwrap()).sum();
+            assert!((got - want).abs() <= 1e-3 * want, "rib at {corner:?}: {got}, by hand {want}");
+        }
     }
 
     /// An edited weld keeps its beads only while they are its own: with Tangent Chain turned on for
@@ -1485,11 +1643,13 @@ pub struct WeldCreateParams {
     /// With path: the second leg, or the groove, below the sketch's plane. Default: false.
     #[serde(default)]
     pub flip_up: Option<bool>,
-    /// both sides. Default: false.
+    /// both sides. weld.create refuses it for a fillet, butt, edge, tack or surfacing weld with path,
+    /// except a groove x, k, uu or jj with no other_side. Default: false.
     #[serde(default)]
     pub both_sides: Option<bool>,
     /// With both_sides: the other side's own weld where it differs from the arrow side's (its
     /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides.
+    /// weld.create refuses it without both_sides, and for a weld with path.
     #[serde(default)]
     pub other_side: Option<WeldOtherSideParams>,
     /// staggered. Default: false.
@@ -1585,7 +1745,9 @@ pub struct WeldCreateParams {
     /// Reference plane: sketch.
     #[serde(default)]
     pub reference_plane: Option<String>,
-    /// Material density in kg/m³, as a number or unitless expression. Omitted: no mass.
+    /// Material density in kg/m³, as a number or unitless expression. The bead itself adds no
+    /// mass; the bodies weld.to_bodies makes of it have this density. Omitted: they are given no
+    /// material.
     #[serde(default)]
     pub density: Option<NumberExpr>,
     /// Optional overlap (mm); omitted follows h.
@@ -2102,6 +2264,10 @@ pub struct WeldBodyMade {
     pub feature: u64,
     /// The body's name.
     pub body: String,
+    /// The design material the body is made of, which has the weld's density. Left out for a weld
+    /// with no density: its bodies are given no material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
 }
 /// A weld left as it is.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -2241,7 +2407,9 @@ pub struct WeldStatusEntry {
     /// faces meet at `degrees`, outside `least` to `most` of `source`, built all the same;
     /// row_past_joint: `built` of the `saved` intermittent lengths fit on joint `joint`, `length`
     /// mm long; around_ends_flush: all around a foot flush with its part's ends, a bead along each
-    /// side only; convex_built_flat: a convex face the kernel cannot prove on the joint, built flat;
+    /// side only; around_sides_flush: all around a foot with `sides` sides that have no corner, the
+    /// bead round the others; around_not_built: the bead all around does not build (`why`), beads on
+    /// the sides that do; convex_built_flat: a convex face the kernel cannot prove on the joint, built flat;
     /// stops_past_fillet_angle: round a tube on a tube joint `joint`'s bead stops where the faces
     /// open past `degrees`, per `source`, and a groove weld is needed beyond;
     /// stops_where_leg_leaves_face: round a tube on a tube joint `joint`'s bead stops where a leg

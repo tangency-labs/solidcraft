@@ -1,9 +1,10 @@
 use serde_json::{Value, json};
+use solidcraft_engine::doc::display_units::{AlternatePlacement, AlternateUnit};
 use solidcraft_engine::doc::drawing::auto_marks::AutoKinds;
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
-    dimension::{DimensionKind, DimensionRole, DimensionTolerance},
+    dimension::{Annotated, DimensionKind, DimensionRole, DimensionTolerance, SecondUnit},
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
@@ -15,15 +16,14 @@ use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
     drawing_view::{NamedView, Scale},
     paper::annotate::EndStyle,
-    title_block::{self, TitleBlock},
 };
+use solidcraft_engine::paper_words::{BuiltInBlock, built_in_block};
 use solidcraft_engine::render::VisualStyle;
 use solidcraft_theme::Tokens;
-use std::sync::LazyLock;
 
 use crate::SolveApp;
 use crate::drawing_sheet_page::{active_sheet, select_sheet};
-use crate::ui_kit::{self, BackingTooltipExt as _, Button};
+use crate::ui_kit::{self, BackingTooltipExt as _, Button, parse_number};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
@@ -283,7 +283,7 @@ impl ViewScale {
         if text.trim().is_empty() && self.sheet.is_some() {
             return Some((!follows).then_some(Value::Null));
         }
-        let typed = text.trim().parse::<Scale>().ok()?;
+        let typed = typed_scale(text)?;
         Some((follows || typed != self.drawn).then(|| json!(typed)))
     }
 }
@@ -487,10 +487,9 @@ impl MarksEdit {
 
     /// The kinds the fields give; none while a number doesn't read or a limit is out of range.
     fn kinds(&self) -> Option<AutoKinds> {
-        let number = |text: &str| text.trim().parse::<f64>().ok();
         let max_radius_mm = match self.max_radius.trim() {
             "" => None,
-            text => Some(number(text)?),
+            text => Some(mark_limit(text)?),
         };
         let kinds = AutoKinds {
             holes: self.holes,
@@ -498,9 +497,9 @@ impl MarksEdit {
             axes: self.axes,
             bolt_circles: self.bolt_circles,
             patterns: self.patterns,
-            min_radius_mm: number(&self.min_radius)?,
+            min_radius_mm: mark_limit(&self.min_radius)?,
             max_radius_mm,
-            min_arc_deg: number(&self.min_arc)?,
+            min_arc_deg: mark_limit(&self.min_arc)?,
         };
         kinds.check().ok().map(|()| kinds)
     }
@@ -807,7 +806,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if let Some((feature, copy)) = callout {
         let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
         if let Err(error) = app.run("drawing.hardware_callout.add", params) {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.hardware_callout.add", &error);
         }
         app.drawing_workspace.view_edit = Some(edit);
         return false;
@@ -887,7 +886,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         // The view's list changed, so the next frame reads the rows again.
         Ok(_) => ok,
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.view.edit", &error);
             false
         }
     }
@@ -907,6 +906,23 @@ pub(super) struct DimensionEdit {
     /// Its first end's style and its second's, each 0 for its sheet's, else one past its place in
     /// `EndStyle::ALL`.
     ends: [usize; 2],
+    /// What the sketch dimension it follows says beside its value, read at this revision of the
+    /// design ([`solidcraft_engine::cmd::drawing_followed_tolerance`]).
+    followed: (u64, Option<Annotated>),
+    /// Whether `role` and `tolerance` are that sketch dimension's, not typed here.
+    of_sketch: bool,
+    /// Its second unit (#22084): 0 the drawing's, 1 none, else one of [`second_unit_names`] two past
+    /// its place.
+    second: usize,
+}
+
+/// A dimension's own second unit as the editor lists it ([`DimensionEdit::second`]).
+fn second_choice(own: Option<&SecondUnit>) -> usize {
+    match own {
+        None => 0,
+        Some(SecondUnit::None) => 1,
+        Some(SecondUnit::Unit(unit)) => second_unit_at(&unit.unit) + 2,
+    }
 }
 
 /// A tolerance as the dimension editor shows and takes it: the choice (0 none, 1 deviations, 2
@@ -938,9 +954,10 @@ fn tolerance_fields(tolerance: Option<&DimensionTolerance>, angle: bool, units: 
     ToleranceFields { choice, first, second }
 }
 
-/// A number typed in a tolerance field, with or without `suffix`, a minus or a hyphen for below 0.
+/// A number typed in a tolerance field, with a decimal point or comma and with or without `suffix`, a
+/// minus or a hyphen for below 0.
 pub(super) fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
-    ui_kit::parse_number(typed.trim().trim_end_matches(suffix))
+    parse_number(typed.trim().trim_end_matches(suffix))
 }
 
 /// The `tolerance` `drawing.dimension.edit` takes for `fields`, in the drawing's units or degrees
@@ -1012,17 +1029,77 @@ fn reading_choice(kind: &DimensionKind) -> Option<usize> {
     })
 }
 
+/// A scale typed in a scale field: `1:2.5`, one number or a fraction, each number with a decimal point
+/// or a decimal comma, as the sheet prints the drawing's (#22084).
+pub(super) fn typed_scale(typed: &str) -> Option<Scale> {
+    Scale::typed(typed).ok()
+}
+
+/// A radius or an angle typed as a limit of a view's automatic centre marks.
+fn mark_limit(typed: &str) -> Option<f64> {
+    parse_number(typed)
+}
+
+/// A resolution typed for the sheet's pictures: a number a sheet may have.
+fn picture_dpi(typed: &str) -> Option<f64> {
+    parse_number(typed).filter(|value| (MIN_DPI..=MAX_DPI).contains(value))
+}
+
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
 pub(super) fn offset_mm(typed: &str) -> Option<f64> {
-    ui_kit::parse_number(typed.trim().trim_end_matches("mm"))
+    parse_number(typed.trim().trim_end_matches("mm"))
+}
+
+/// A dimension's role, and its tolerance in `suffix` while it is a normal one: whether what is typed
+/// there reads.
+fn role_and_tolerance(ui: &mut egui::Ui, edit: &mut DimensionEdit, suffix: &str) -> bool {
+    let roles = [tr!("ui.drawing_panel.role_normal"), tr!("ui.drawing_panel.role_auxiliary"), tr!("ui.drawing_panel.role_exact")];
+    edit.role = edit.role.min(roles.len() - 1);
+    ui_kit::choice_row(ui, tr!("ui.drawing_panel.role"), "drawing:dimension:role", &mut edit.role, &roles);
+    if edit.role == 0 {
+        let kinds = [
+            tr!("ui.drawing_panel.none"),
+            tr!("ui.drawing_panel.tolerance_deviations"),
+            tr!("ui.drawing_panel.tolerance_limits"),
+            tr!("ui.drawing_panel.tolerance_fit"),
+        ];
+        let fields = &mut edit.tolerance;
+        fields.choice = fields.choice.min(kinds.len() - 1);
+        ui_kit::choice_row(ui, tr!("ui.drawing_panel.tolerance"), "drawing:dimension:tolerance", &mut fields.choice, &kinds);
+        match fields.choice {
+            1 => {
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
+            }
+            2 => {
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_lower"), &mut fields.second, suffix);
+            }
+            3 => {
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_fit"), &mut fields.first, "H7");
+            }
+            _ => {}
+        }
+        tolerance_param(fields, suffix).is_some()
+    } else {
+        caption(ui, "ui.drawing_panel.tolerance_with_role");
+        true
+    }
 }
 
 /// A placed dimension's options: how far its line sits from what it measures, whether it reads
 /// the length or angle as the view shows it or as the model has it, how many decimals its number
 /// shows, the text shown instead of the number (none: the number), and, but for a chain's or a
-/// set's, its role (auxiliary or exact) or its tolerance. Apply and OK change it through
+/// set's, its role (auxiliary or exact) or its tolerance: shown, not changed, while they are those of
+/// the sketch dimension it was brought in from (#39134). Apply and OK change it through
 /// `drawing.dimension.edit`, in one undo step. Returns whether to close.
 pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bool {
+    let kept = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected);
+    let revision = app.session.revision;
+    let followed = match &kept {
+        Some(edit) if edit.followed.0 == revision => edit.followed.1.clone(),
+        _ => solidcraft_engine::cmd::drawing_followed_tolerance(&app.session, selected),
+    };
     let placed = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
         let item = drawing.dimension(selected)?;
         let kind = match item.kind {
@@ -1033,19 +1110,35 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let single = !matches!(item.kind, DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. });
         let units = app.session.doc.drawing_units(drawing);
         let suffix = if kind == 2 { "\u{b0}" } else { solidcraft_engine::doc::display_units::unit_scale(units).1 };
-        let role = match item.role {
+        // Its own, where it has any, else the sketch dimension's, which only the sketch changes.
+        let theirs = followed.clone().filter(|_| item.own().is_plain());
+        let of_sketch = theirs.is_some();
+        let shows = theirs.unwrap_or_else(|| item.own());
+        let role = match shows.role {
             DimensionRole::Normal => 0,
             DimensionRole::Auxiliary => 1,
             DimensionRole::Exact => 2,
         };
         let ends = [item.first_end, item.second_end].map(ends_choice);
+        let own_unit = if let Some(SecondUnit::Unit(unit)) = &item.alternate_unit { Some(unit.unit.clone()) } else { None };
+        let second = (second_choice(item.alternate_unit.as_ref()), own_unit, drawing.alternate_unit.as_ref().map(|unit| unit.place));
         let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default());
-        Some((shown, single, suffix, role, tolerance_fields(item.tolerance.as_ref(), kind == 2, units), ends, ends_shown(&item.kind)))
+        let limits = (role, tolerance_fields(shows.tolerance.as_ref(), kind == 2, units), of_sketch);
+        Some((shown, single, suffix, limits, ends, ends_shown(&item.kind), second))
     });
-    let Some(((kind, offset, decimals, reading, text), single, suffix, role, tolerance, ends, ends_shown)) = placed else {
+    let Some((
+        (kind, offset, decimals, reading, text),
+        single,
+        suffix,
+        (role, tolerance, of_sketch),
+        ends,
+        ends_shown,
+        (second, own_unit, drawings_place),
+    )) = placed
+    else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
-    let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
+    let mut edit = kept.unwrap_or_else(|| DimensionEdit {
         dimension: selected,
         offset: format!("{offset} mm"),
         decimals,
@@ -1054,7 +1147,16 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         role,
         tolerance: tolerance.clone(),
         ends,
+        followed: (revision, None),
+        of_sketch,
+        second,
     });
+    edit.followed = (revision, followed);
+    // The sketch's are never typed here, nor left behind as if they were once it follows none.
+    if of_sketch || edit.of_sketch {
+        (edit.role, edit.tolerance) = (role, tolerance.clone());
+    }
+    edit.of_sketch = of_sketch;
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
             segments(
@@ -1074,6 +1176,11 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
         ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        if kind != 2 {
+            let mut seconds = vec![tr!("ui.drawing_panel.as_drawing"), tr!("ui.drawing_panel.none")];
+            seconds.extend(second_unit_names(own_unit.as_deref()));
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.second_unit"), "drawing:dimension:second_unit", &mut edit.second, &seconds);
+        }
         let mut ends_labels = vec![tr!("ui.drawing_panel.as_sheet")];
         ends_labels.extend(end_style_labels());
         let rows = [
@@ -1087,36 +1194,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let mut typed = true;
         if single {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.role_and_tolerance"));
-            let roles = [tr!("ui.drawing_panel.role_normal"), tr!("ui.drawing_panel.role_auxiliary"), tr!("ui.drawing_panel.role_exact")];
-            edit.role = edit.role.min(roles.len() - 1);
-            ui_kit::choice_row(ui, tr!("ui.drawing_panel.role"), "drawing:dimension:role", &mut edit.role, &roles);
-            if edit.role == 0 {
-                let kinds = [
-                    tr!("ui.drawing_panel.none"),
-                    tr!("ui.drawing_panel.tolerance_deviations"),
-                    tr!("ui.drawing_panel.tolerance_limits"),
-                    tr!("ui.drawing_panel.tolerance_fit"),
-                ];
-                let fields = &mut edit.tolerance;
-                fields.choice = fields.choice.min(kinds.len() - 1);
-                ui_kit::choice_row(ui, tr!("ui.drawing_panel.tolerance"), "drawing:dimension:tolerance", &mut fields.choice, &kinds);
-                match fields.choice {
-                    1 => {
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
-                    }
-                    2 => {
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_lower"), &mut fields.second, suffix);
-                    }
-                    3 => {
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_fit"), &mut fields.first, "H7");
-                    }
-                    _ => {}
-                }
-                typed = tolerance_param(fields, suffix).is_some();
-            } else {
-                caption(ui, "ui.drawing_panel.tolerance_with_role");
+            typed = ui.add_enabled_ui(!of_sketch, |ui| role_and_tolerance(ui, &mut edit, suffix)).inner || of_sketch;
+            if of_sketch {
+                caption(ui, "ui.drawing_panel.tolerance_of_sketch");
             }
         }
         let valid = offset_mm(&edit.offset).is_some() && typed;
@@ -1148,6 +1228,16 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     if typed != text {
         set.insert("override_text".into(), if typed.is_empty() { Value::Null } else { json!(typed) });
     }
+    if edit.second != second {
+        let own = match edit.second {
+            0 => json!("drawing"),
+            1 => json!("none"),
+            at => SECOND_UNITS
+                .get(at - 2)
+                .map_or_else(|| json!("drawing"), |unit| second_unit_record(*unit, drawings_place.unwrap_or(AlternatePlacement::Brackets))),
+        };
+        set.insert("alternate_unit".into(), own);
+    }
     if single {
         if edit.role != role {
             set.insert("role".into(), json!(["normal", "auxiliary", "exact"].get(edit.role).copied().unwrap_or("normal")));
@@ -1178,7 +1268,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         Ok(_) => ok,
         Err(error) => {
             app.drawing_workspace.dimension_edit = Some(edit);
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.dimension.edit", &error);
             false
         }
     }
@@ -1236,8 +1326,6 @@ pub(super) struct AddSheet {
 
 const SIZES: &[PaperSize] =
     &[PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::A5, PaperSize::Letter, PaperSize::AnsiB];
-static STANDARD_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::default_block);
-static COMPACT_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::compact_block);
 
 pub(super) fn valid_sheet_name(name: &str) -> bool {
     name.is_empty() || (!name.trim().is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control))
@@ -1296,7 +1384,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
             sheet_columns(ui, &mut form.paper, |fields, paper| {
                 let block = match form.title_block {
                     0 => after.title_block.is_some(),
-                    1 | 3 => true,
+                    1 | 3 | 4 => true,
                     _ => false,
                 };
                 paper_preview(fields, paper, after.border.is_some(), block);
@@ -1306,18 +1394,20 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                     tr!("ui.drawing_panel.inherit"),
                     tr!("ui.drawing_panel.built_in"),
                     tr!("ui.drawing_panel.none"),
-                    tr!("ui.drawing_panel.compact"),
+                    tr!("ui.drawing_panel.block_180x49"),
+                    tr!("ui.drawing_panel.iso_7200"),
                 ];
-                let inherited = match &after.title_block {
-                    Some(block) if *block == *STANDARD_TITLE_BLOCK => choices[1],
-                    Some(block) if *block == *COMPACT_TITLE_BLOCK => choices[3],
-                    Some(_) => choices[0],
+                let inherited = match after.title_block.as_ref().map(built_in_block) {
+                    Some(Some(BuiltInBlock::Standard)) => choices[1],
+                    Some(Some(BuiltInBlock::Compact)) => choices[3],
+                    Some(Some(BuiltInBlock::Iso7200)) => choices[4],
+                    Some(None) => choices[0],
                     None => choices[2],
                 };
-                let current = [inherited, choices[1], choices[2], choices[3]].get(form.title_block).copied().unwrap_or(inherited);
+                let current = [inherited, choices[1], choices[2], choices[3], choices[4]].get(form.title_block).copied().unwrap_or(inherited);
                 ui_kit::row(fields, tr!("ui.drawing_panel.title_block"), |ui| {
                     ui_kit::dropdown_menu(ui, "drawing_add_sheet_block", current, |ui| {
-                        for (index, label) in choices.into_iter().enumerate() {
+                        for (index, label) in [(0, choices[0]), (1, choices[1]), (4, choices[4]), (2, choices[2]), (3, choices[3])] {
                             if ui_kit::list_picker(ui, &format!("drawing_add_sheet_block_{index}"), label, form.title_block == index).clicked() {
                                 form.title_block = index;
                                 ui.close();
@@ -1325,7 +1415,11 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                         }
                     })
                 });
-                let names = drawing.sheets.iter().map(|sheet| tr!("ui.drawing_first.after_named", name = &sheet.name)).collect::<Vec<_>>();
+                let names = drawing
+                    .sheets
+                    .iter()
+                    .map(|sheet| tr!("ui.drawing_first.after_named", name = &crate::i18n::tr_sheet_name(&sheet.name)))
+                    .collect::<Vec<_>>();
                 let names = names.iter().map(String::as_str).collect::<Vec<_>>();
                 ui_kit::choice_row(fields, tr!("ui.drawing_first.position"), "drawing_add_sheet_after", &mut form.after, &names);
             });
@@ -1352,6 +1446,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
             1 => params["title_block"] = json!("built-in"),
             2 => params["title_block"] = Value::Null,
             3 => params["title_block"] = json!("compact"),
+            4 => params["title_block"] = json!("iso-7200"),
             _ => {}
         }
         match app.run("drawing.sheet.add", params) {
@@ -1366,7 +1461,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                 }
                 return None;
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, "drawing.sheet.add", &error),
         }
     }
     Some(form)
@@ -1396,7 +1491,7 @@ impl PaperChoice {
         let size = if let Some(size) = self.size {
             SheetSize::Standard(size)
         } else {
-            SheetSize::Custom { sides_mm: [ui_kit::parse_number(&self.short)?, ui_kit::parse_number(&self.long)?] }
+            SheetSize::Custom { sides_mm: [parse_number(&self.short)?, parse_number(&self.long)?] }
         };
         let orientation = if self.orientation == 0 { Orientation::Landscape } else { Orientation::Portrait };
         let paper = Paper { size, orientation };
@@ -1558,7 +1653,7 @@ pub(super) fn set_sheet(app: &mut SolveApp, sheet: u64, mut params: Value) -> bo
             true
         }
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, "drawing.sheet.set", &error);
             false
         }
     }
@@ -1730,6 +1825,73 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+    let mut shown = drawing.show_units;
+    let check = ui_kit::checkbox(ui, tr!("ui.drawing_panel.show_units"), &mut shown);
+    crate::scenario::publish_target("drawing:settings:show_units", check.rect);
+    if check.changed() {
+        change_drawing(app, "show_units", json!(shown));
+    }
+    settings_note(ui, "ui.drawing_settings.show_units_help");
+    second_unit_fields(app, ui, drawing);
+}
+
+/// The second units the panels offer (#22084), each with the decimals it starts with: three for an
+/// inch keeps about a hundredth of a millimetre, one for a millimetre about a thousandth of an inch.
+const SECOND_UNITS: [(&str, u8); 2] = [("in", 3), ("mm", 1)];
+
+/// The second units a list offers, by name: [`SECOND_UNITS`], and `now`, the one it shows, when a
+/// command gave it another, so it is read and can be taken away.
+fn second_unit_names(now: Option<&str>) -> impl Iterator<Item = &str> {
+    let own = now.filter(|now| SECOND_UNITS.iter().all(|(name, _)| name != now));
+    SECOND_UNITS.iter().map(|(name, _)| *name).chain(own)
+}
+
+/// Where `unit` is in [`second_unit_names`] of a list that shows it.
+fn second_unit_at(unit: &str) -> usize {
+    SECOND_UNITS.iter().position(|(name, _)| *name == unit).unwrap_or(SECOND_UNITS.len())
+}
+
+/// `unit` (one of [`SECOND_UNITS`]) as `drawing.set` and `drawing.dimension.edit` take it, at its
+/// starting decimals and `place`.
+fn second_unit_record(unit: (&str, u8), place: AlternatePlacement) -> Value {
+    json!(AlternateUnit { unit: unit.0.into(), decimals: unit.1, place })
+}
+
+/// The second unit the drawing's dimensions show (#22084): none, inches or millimetres, then its
+/// decimals and whether it goes after the first value or under it. `drawing.set`, one undo step.
+fn second_unit_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    let now = drawing.alternate_unit.as_ref();
+    let current = now.map_or(0, |unit| second_unit_at(&unit.unit) + 1);
+    let mut chosen = current;
+    let mut units = vec![tr!("ui.drawing_panel.none")];
+    units.extend(second_unit_names(now.map(|unit| unit.unit.as_str())));
+    ui_kit::choice_row(ui, tr!("ui.drawing_panel.second_unit"), "drawing:settings:second_unit", &mut chosen, &units);
+    if chosen != current {
+        let place = now.map_or(AlternatePlacement::Brackets, |unit| unit.place);
+        let record = chosen.checked_sub(1).and_then(|at| SECOND_UNITS.get(at)).map_or(Value::Null, |unit| second_unit_record(*unit, place));
+        change_drawing(app, "alternate_unit", record);
+        return;
+    }
+    let Some(unit) = now else { return };
+    let labels = ["0", "1", "2", "3", "4", "5", "6", "7", "8"];
+    let mut decimals = usize::from(unit.decimals).min(labels.len() - 1);
+    let before = decimals;
+    ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:settings:second_decimals", &mut decimals, &labels);
+    let mut below = usize::from(unit.place == AlternatePlacement::Below);
+    let moved = ui_kit::row(ui, tr!("ui.drawing_panel.second_unit_place"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut below,
+            &[tr!("ui.drawing_panel.second_unit_after"), tr!("ui.drawing_panel.second_unit_below")],
+            ui_kit::Segments { workspace_accent: true, ..Default::default() },
+        )
+    });
+    if decimals != before || moved {
+        let place = if below == 1 { AlternatePlacement::Below } else { AlternatePlacement::Brackets };
+        let decimals = u8::try_from(decimals).unwrap_or(unit.decimals);
+        change_drawing(app, "alternate_unit", json!(AlternateUnit { unit: unit.unit.clone(), decimals, place }));
+    }
+    settings_note(ui, "ui.drawing_settings.second_unit_help");
 }
 
 /// Whether the drawing's views draw tangent edges unless a view chooses: the drawing's own setting,
@@ -1760,7 +1922,7 @@ fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
     let mut params = json!({});
     params[key] = value;
     if let Err(error) = app.run("drawing.set", params) {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.set", &error);
     }
 }
 
@@ -1780,7 +1942,7 @@ fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
         let typed = text.trim();
         if typed.is_empty() && sheet.scale.is_some() {
             change_sheet(app, sheet.id, "scale", Value::Null);
-        } else if let Ok(scale) = typed.parse::<Scale>()
+        } else if let Some(scale) = typed_scale(typed)
             && sheet.scale != Some(scale)
         {
             change_sheet(app, sheet.id, "scale", json!(scale));
@@ -1863,8 +2025,7 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
         settings_note(ui, "ui.drawing_settings.picture_help");
     });
     if enter || response.lost_focus() {
-        if let Ok(value) = dpi.parse::<f64>()
-            && (MIN_DPI..=MAX_DPI).contains(&value)
+        if let Some(value) = picture_dpi(&dpi)
             && value != sheet.dpi
         {
             change_sheet(app, sheet.id, "dpi", json!(value));
@@ -1886,17 +2047,19 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u6
     }
     let built_in = tr!("ui.drawing_panel.built_in");
     let none = tr!("ui.drawing_panel.none");
-    let compact = tr!("ui.drawing_panel.compact");
-    let current = match sheet.title_block.as_ref() {
-        Some(block) if *block == *STANDARD_TITLE_BLOCK => built_in,
-        Some(block) if *block == *COMPACT_TITLE_BLOCK => compact,
-        Some(_) => tr!("ui.graphics_custom"),
+    let compact = tr!("ui.drawing_panel.block_180x49");
+    let iso_7200 = tr!("ui.drawing_panel.iso_7200");
+    let current = match sheet.title_block.as_ref().map(built_in_block) {
+        Some(Some(BuiltInBlock::Standard)) => built_in,
+        Some(Some(BuiltInBlock::Iso7200)) => iso_7200,
+        Some(Some(BuiltInBlock::Compact)) => compact,
+        Some(None) => tr!("ui.graphics_custom"),
         None => none,
     };
     let mut replacement = None;
     ui_kit::row(ui, tr!("ui.drawing_panel.title_block"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_title_block", current, |ui| {
-            for (label, value) in [(built_in, json!("built-in")), (compact, json!("compact")), (none, Value::Null)] {
+            for (label, value) in [(built_in, json!("built-in")), (iso_7200, json!("iso-7200")), (compact, json!("compact")), (none, Value::Null)] {
                 if ui_kit::list_picker(ui, label, label, current == label).clicked() {
                     if current != label {
                         replacement = Some(value);
@@ -1952,4 +2115,29 @@ fn clip_to_bytes(text: &mut String, most: usize) {
         let end = (0..=most).rev().find(|&at| text.is_char_boundary(at)).unwrap_or_default();
         text.truncate(end);
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    let paper = PaperChoice { size: None, orientation: 0, short: typed.into(), long: typed.into() }.selected();
+    let [short, long] = match paper.map(|paper| paper.size) {
+        Some(SheetSize::Custom { sides_mm: [short, long] }) => [Some(short), Some(long)],
+        _ => [None, None],
+    };
+    vec![
+        ("offset", offset_mm(typed)),
+        ("sheet's short side", short),
+        ("sheet's long side", long),
+        ("picture resolution", picture_dpi(typed)),
+        ("automatic marks' limit", mark_limit(typed)),
+        ("tolerance", tolerance_number(typed, "mm")),
+    ]
+}
+
+/// What a view's Scale field reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_view_scale(typed: &str) -> Option<Scale> {
+    let shown = ViewScale { drawn: Scale::new(1.0, 1.0).ok()?, own: true, sheet: None };
+    serde_json::from_value(shown.change(typed)??).ok()
 }
