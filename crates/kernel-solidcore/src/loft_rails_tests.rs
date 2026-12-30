@@ -155,6 +155,39 @@ fn stretch_rails_build_until_their_guided_points_pass() {
     }
 }
 
+/// Three squares of 20 mm, 40 mm apart. Up to the middle one both rails run straight up; from there
+/// one goes round the corner (wire parameter 0.5 + f) and the other down the side beyond it
+/// (1.75 - 0.65f), so their points pass each other at f = 25/33, where the rails are
+/// 80/33 (1, -1), 3.43 mm, apart. The refusal names those two sections by their numbers as given,
+/// for the solid and the sheet, with the sections listed from either end.
+///
+/// Between two squares, rails along the lower side whose points meet at 0.4 of the height are
+/// refused too where one of them is bent 0.96 mm outwards there.
+#[test]
+fn stretch_rails_that_pass_apart_name_the_sections_they_pass_between() {
+    let refused = |made: crate::Result<crate::Body>, between: &str, case: &str| match made {
+        Err(KernelError::Invalid(m)) => {
+            assert!(m.contains(&format!("pass each other on the outline between {between} while the rails are apart")), "{case}: {m}");
+        }
+        other => panic!("{case}: {other:?}"),
+    };
+    let rails = [
+        vec![Vec3::new(0.0, -10.0, 0.0), Vec3::new(0.0, -10.0, 40.0), Vec3::new(10.0, 0.0, 80.0)],
+        vec![Vec3::new(10.0, 5.0, 0.0), Vec3::new(10.0, 5.0, 40.0), Vec3::new(10.0, -8.0, 80.0)],
+    ];
+    for (heights, between) in [([0.0, 40.0, 80.0], "section 2 and section 3"), ([80.0, 40.0, 0.0], "section 1 and section 2")] {
+        let sections = heights.map(|z| (at(z), square(10.0)));
+        refused(loft_with_rails(&sections, &rails, RailFit::Stretch), between, "solid");
+        let sheet = heights.map(|z| (at(z), square(10.0).segs));
+        refused(loft_sheet_with_rails(&sheet, &rails, RailFit::Stretch), between, "sheet");
+    }
+
+    let sections = [(at(0.0), square(10.0)), (at(40.0), square(10.0))];
+    let along = vec![Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 40.0)];
+    let bent = (0..=40).map(|i| f64::from(i) / 40.0).map(|f| Vec3::new(-5.0 * f, -10.0 - 4.0 * f * (1.0 - f), 40.0 * f)).collect();
+    refused(loft_with_rails(&sections, &[along, bent], RailFit::Stretch), "section 1 and section 2", "bent");
+}
+
 /// Squares of 100 and 80 mm, 300 mm apart. The moving guide's wire parameter is 0.92 + 1.28 f,
 /// so it reaches a corner at f = 1/16, where an even station stands too, but for rounding.
 /// Two rows so close refused the loft.
