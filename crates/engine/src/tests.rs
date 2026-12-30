@@ -3410,6 +3410,7 @@ mod elliptic_shell_far_out_saved;
 mod extend_beside;
 mod extend_up_to_longer_saved;
 mod extended_split_thicken_saved;
+mod fillet_chain_floors_two_degrees_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_ends_on_round_saved;
 mod fillet_half_pocket_saved;

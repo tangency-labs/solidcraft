@@ -7594,6 +7594,17 @@ mod tests {
         assert_eq!(tangent_chain_edges(&corner, &[pick]).unwrap().len(), 1, "3° is a corner");
     }
 
+    /// A turn of exactly 2° at a vertex, the most a chain runs on through, runs on whichever way the
+    /// turn's rounding falls: a 180-gon, 2° at every vertex, chains whole from one pick. A 179-gon,
+    /// 360 / 179 = 2.011° at every vertex, a hundredth of a degree past it, stops at the pick's edge.
+    #[test]
+    fn a_chain_runs_through_a_turn_of_exactly_two_degrees() {
+        let (exact, pick) = polygon_prism(180);
+        assert_eq!(tangent_chain_edges(&exact, &[pick]).unwrap().len(), 180, "the whole top outline");
+        let (past, pick) = polygon_prism(179);
+        assert_eq!(tangent_chain_edges(&past, &[pick]).unwrap().len(), 1, "2.011° is a corner");
+    }
+
     /// The tangent chain walked by scanning the chain for every edge it looks at, as [`chain_of`]
     /// did before it kept a membership array beside the chain (#19245): the order the chain must
     /// keep.

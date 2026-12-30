@@ -2,7 +2,20 @@
 //! point and the curve's tangent there, as `[x, y, z]`.
 
 use crate::disjoint::{join_least, root};
-use crate::vector::{add, dot, max_dimension, scaled, sub};
+use crate::vector::{EFF_ZERO_RAD, add, dot, max_dimension, scaled, sub};
+
+/// Whether a chain that runs on through turns of at most `limit` radians runs on through a turn
+/// of `turn` radians, how far one edge or curve turns from running straight on into the next at
+/// the point they share. A turn within the numeric zero of angles ([`EFF_ZERO_RAD`], a
+/// ten-thousandth of a degree) past the limit is the limit. A turn modelled as exactly the limit
+/// (two plates turned 2 degrees, for a chain of 2 degrees) is measured to its construction's
+/// rounding, a few units in the last place either side of it, and the chain must not hang on
+/// which side. A turn modelled a thousandth of a degree past the limit lies ten times that zero
+/// past it and stays out. A turn that is not a number is not within the limit.
+#[must_use]
+pub fn turn_within(turn: f64, limit: f64) -> bool {
+    turn <= limit + EFF_ZERO_RAD
+}
 
 /// A point and a unit direction there.
 pub type PointDir = ([f64; 3], [f64; 3]);
@@ -175,6 +188,23 @@ pub fn gap_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain of 2 degrees runs on through a turn of 1.9 degrees, of exactly 2, of 2 a unit in
+    /// the last place over (a construction's rounding) and of 2 and a twentieth of the numeric
+    /// zero of angles; not through 2.001 degrees (ten numeric zeros past), 2.01 or a turn that
+    /// is not a number.
+    #[test]
+    fn a_turn_of_exactly_the_limit_is_within_it() {
+        let degree = std::f64::consts::PI / 180.0;
+        let limit = 2.0 * degree;
+        let up = f64::from_bits(limit.to_bits() + 1);
+        for within in [1.9 * degree, limit, up, limit + EFF_ZERO_RAD / 20.0] {
+            assert!(turn_within(within, limit), "{within}");
+        }
+        for past in [2.001 * degree, 2.01 * degree, f64::NAN] {
+            assert!(!turn_within(past, limit), "{past}");
+        }
+    }
 
     /// Two lines meeting end to end are one stretch, a third apart is another, and a ring of
     /// three arcs' ends (each meeting the next) is one; the lengths add up whatever the count.

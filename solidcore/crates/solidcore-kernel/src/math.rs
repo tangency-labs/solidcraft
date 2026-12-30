@@ -55,9 +55,9 @@ pub const EFF_ZERO_SQRT: f64 = 1.0e-6;
 /// `SM_EFF_ZERO_PARAM`: numeric zero tolerance for knot/parameter values.
 pub const EFF_ZERO_PARAM: f64 = 1.2e-8;
 /// `SM_EFF_ZERO_DEG`: numeric zero tolerance for angles in degrees.
-pub const EFF_ZERO_DEG: f64 = 1.0e-4;
+pub const EFF_ZERO_DEG: f64 = cad_geom::vector::EFF_ZERO_DEG;
 /// `SM_EFF_ZERO_RAD`: numeric zero tolerance for angles in radians.
-pub const EFF_ZERO_RAD: f64 = EFF_ZERO_DEG * PI / 180.0;
+pub const EFF_ZERO_RAD: f64 = cad_geom::vector::EFF_ZERO_RAD;
 /// `SM_UNDEF_DOUBLE`: upstream's sentinel for an unset double.
 pub const UNDEF_DOUBLE: f64 = 1.23456e-61;
 /// `SM_BIG_DOUBLE`: a value larger than any coordinate (used for "inside out" extents).
