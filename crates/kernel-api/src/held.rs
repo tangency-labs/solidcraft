@@ -999,6 +999,19 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
 /// them, or sketch curves.
 pub type HeldClosedLoftSection<'a> = crate::op_values::ClosedLoftSection<'a, dyn HeldBody>;
 
+/// A curve of [`HeldKernel::boundary_surface`], its edges those of a body the kernel holds.
+pub type HeldBoundaryCurve<'a> = crate::op_values::BoundaryCurve<'a, dyn HeldBody>;
+
+/// A solid a kernel made of faces ([`HeldKernel::sew_touching`]).
+#[derive(Clone, Debug)]
+pub struct HeldSewn {
+    /// The solid.
+    pub body: std::sync::Arc<dyn HeldBody>,
+    /// For each face of the body, by its id, each once, the place among the faces given of the one
+    /// it was made from. `None`: the kernel can't tell.
+    pub from: Option<Vec<(u64, usize)>>,
+}
+
 /// Where a prism of [`HeldKernel::prism_to_next`] starts and ends, by the kernel's ids: neither a
 /// slanted cap nor a leaning side shows by its angle which it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1912,6 +1925,79 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _start: f64,
         _far: f64,
     ) -> Option<Result<Option<Vec<std::sync::Arc<dyn HeldBody>>>, BackendError>> {
+        None
+    }
+
+    /// The flat surface filling `region` on `plane`, its normal along the plane's. The numbers of
+    /// its edges are saved in designs, and they come from the order in which the kernel's topology
+    /// lists them. So the face lists its outer loop first and then the holes in the region's
+    /// order; seen from the side the plane's normal points to, the outer loop runs counter-clockwise
+    /// and the holes clockwise. Each loop has one edge for each segment and starts with the region's
+    /// first; a loop drawn the other way round is turned over, so it starts with its last. The
+    /// shell uses the face forward. Held by this kernel, with its history over no operands: the
+    /// face is new. `None`: the router runs solidcore's.
+    fn patch_region(&self, _plane: &crate::Plane, _region: &crate::Region2) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The surface filling the closed `path` of curves in space, its edges those curves, one for
+    /// each piece. `crown` (-0.9 to 3) fills its middle; a path that lies in a plane gives the
+    /// plane, whatever the crown. Held by this kernel, without a history. `None`: the router runs
+    /// solidcore's.
+    fn patch_path(&self, _path: &crate::PointPath, _crown: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The one-face `sheet` raised to a dome over its loop: `crown` (-0.9 to 3) times the loop's
+    /// diagonal high, along the plane's normal whose largest component is positive. It keeps the
+    /// plane along the loop to the highest of `orders`, at least the tangent plane, and it keeps the
+    /// sheet's edges and the side it faces. The router doesn't ask for a crown of 0, which is the
+    /// sheet itself. Held by this kernel, with its history over `[sheet]`: the face is new, each edge
+    /// comes from the sheet's. `None`: the router runs solidcore's.
+    fn crown_loop_sheet(
+        &self,
+        _sheet: &dyn HeldBody,
+        _crown: f64,
+        _orders: &[crate::Continuity],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// One face joining two `boundaries`, each with `samples` stations and the order it repeats of
+    /// the surface beside it (G0 to G3). `crown` (-0.9 to 3) shapes only the middle. Held by this
+    /// kernel, without a history. `None`: the router runs solidcore's.
+    fn boundary_patch(
+        &self,
+        _boundaries: &[crate::op_values::Boundary],
+        _crown: f64,
+        _samples: usize,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// One face through the curves `u`, crossed by the curves `v` (none: through `u` alone), with
+    /// what is worth telling of it. Each pick of a body's edges takes the whole edge the user sees,
+    /// also where a seam cuts it into pieces. Where the whole edges close on themselves (a full rim
+    /// picked for part of it) or do not form a chain, only the pieces picked are taken. A curve's
+    /// `label` is its name for messages, and the notes name it by that. Held by this kernel, with
+    /// its history over no operands: the face and its edges are new. `None`: the router runs
+    /// solidcore's.
+    #[allow(clippy::type_complexity)]
+    fn boundary_surface(
+        &self,
+        _u: &[HeldBoundaryCurve<'_>],
+        _v: &[HeldBoundaryCurve<'_>],
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<crate::op_values::BoundaryNote>), BackendError>> {
+        None
+    }
+
+    /// The closed solid with the faces `faces`, which may touch itself. Where four faces meet along a
+    /// straight edge, each two of them around one wedge of material get an edge of their own. Where
+    /// faces meet at a point in groups that share no edge, each group gets a vertex of its own. A
+    /// face whose loops meet at a vertex has them as one loop through it. Held by this kernel,
+    /// without a history: [`HeldSewn::from`] says what its faces were made from. `None`: the router
+    /// runs solidcore's.
+    fn sew_touching(&self, _faces: &[crate::op_values::FaceSpec]) -> Option<Result<HeldSewn, BackendError>> {
         None
     }
 

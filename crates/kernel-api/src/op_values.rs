@@ -1301,7 +1301,7 @@ pub struct PatchReport {
 }
 
 /// Where a curve of a boundary surface comes from, `B` the kernel's body.
-pub enum CurveSource<'a, B> {
+pub enum CurveSource<'a, B: ?Sized> {
     /// Sketch segments on a plane, each starting where the one before it ends.
     Sketch { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     /// A curve held only as points: followed smoothly through them (a cubic spline). Where it is
@@ -1324,11 +1324,26 @@ pub enum CurveSource<'a, B> {
 /// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
 /// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
 /// `MIN_TANGENT_STRENGTH` to `MAX_TANGENT_STRENGTH`).
-pub struct BoundaryCurve<'a, B> {
+pub struct BoundaryCurve<'a, B: ?Sized> {
     pub label: String,
     pub source: CurveSource<'a, B>,
     pub continuity: crate::Continuity,
     pub strength: f64,
+}
+
+impl<'a, B: ?Sized> BoundaryCurve<'a, B> {
+    /// The same curve over another form of the body whose edges it is, which `body` gives. `None`
+    /// where it gives none.
+    pub fn over<'b, C: ?Sized>(&'b self, body: impl FnOnce(&'a B) -> Option<&'b C>) -> Option<BoundaryCurve<'b, C>> {
+        let source = match &self.source {
+            CurveSource::Sketch { plane, segs } => CurveSource::Sketch { plane: *plane, segs: segs.clone() },
+            CurveSource::Points(points) => CurveSource::Points(points.clone()),
+            CurveSource::Path(path) => CurveSource::Path(path),
+            CurveSource::Edges { body: of, at } => CurveSource::Edges { body: body(of)?, at: at.clone() },
+            CurveSource::Point(point) => CurveSource::Point(*point),
+        };
+        Some(BoundaryCurve { label: self.label.clone(), source, continuity: self.continuity, strength: self.strength })
+    }
 }
 
 /// What a caller may want to say about a boundary surface that built (`boundary_surface_noted`),

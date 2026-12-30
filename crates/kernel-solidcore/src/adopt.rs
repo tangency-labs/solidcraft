@@ -152,6 +152,29 @@ pub fn wall(made: &solidcraft_kernel_api::HeldWall, kernel: &str) -> Result<(Bod
     }
 }
 
+/// A solid the registered kernel sewed of `given` faces
+/// ([`solidcraft_kernel_api::HeldKernel::sew_touching`]), held, with the place among them each of its
+/// faces was made from, in face order (`None`: the kernel can't tell), as
+/// [`crate::sew_touching_traced`] gives it.
+///
+/// # Errors
+/// The kernel says of only some faces what they were made from, or names one it was not given.
+pub fn sewn(made: solidcraft_kernel_api::HeldSewn, kernel: &str, given: usize) -> Result<(Body, Option<Vec<usize>>)> {
+    let body = Body::held(made.body);
+    let Some(named) = made.from else { return Ok((body, None)) };
+    let place = |f: usize| {
+        let ids = face_ids(&body, kernel, &[f])?;
+        let mut of = named.iter().filter(|(id, _)| ids == [*id]);
+        let (_, place) = of.next()?;
+        (of.next().is_none() && *place < given).then_some(*place)
+    };
+    let from = (0..body.face_count()).map(place).collect::<Option<Vec<_>>>();
+    match from.filter(|from| from.len() == named.len()) {
+        Some(from) => Ok((body, Some(from))),
+        None => Err(crate::KernelError::Failed(format!("the kernel {kernel} doesn't say what each face of a sewn solid was made from, once"))),
+    }
+}
+
 /// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
 /// (`made`), adopted as [`made_of`], with what solidcore's join keeps on its result: each face's
 /// construction source and whether it is unchecked, from the face of the piece it is (by the

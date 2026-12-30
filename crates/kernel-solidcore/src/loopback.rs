@@ -1097,6 +1097,60 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(made.map(|parts| parts.map(|p| p.into_iter().map(Self::hold_made).collect())).map_err(BackendError::from))
     }
 
+    fn patch_region(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        region: &solidcraft_kernel_api::Region2,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::patch_region(plane, region))
+    }
+
+    fn patch_path(&self, path: &solidcraft_kernel_api::PointPath, crown: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::patch_path(path, crown)))
+    }
+
+    fn crown_loop_sheet(
+        &self,
+        sheet: &dyn HeldBody,
+        crown: f64,
+        orders: &[solidcraft_kernel_api::Continuity],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(sheet)?;
+        Self::held(crate::held_kernel::bypassed(|| crate::crown_loop_sheet(own, crown, orders)))
+    }
+
+    fn boundary_patch(
+        &self,
+        boundaries: &[solidcraft_kernel_api::op_values::Boundary],
+        crown: f64,
+        samples: usize,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::held_kernel::bypassed(|| crate::boundary_patch(boundaries, crown, samples)))
+    }
+
+    fn boundary_surface(
+        &self,
+        u: &[solidcraft_kernel_api::HeldBoundaryCurve<'_>],
+        v: &[solidcraft_kernel_api::HeldBoundaryCurve<'_>],
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<crate::BoundaryNote>), BackendError>> {
+        let own = |curves: &[solidcraft_kernel_api::HeldBoundaryCurve<'_>]| {
+            curves.iter().map(|curve| curve.over(|body| Self::own(body))).collect::<Option<Vec<_>>>()
+        };
+        let (u, v) = (own(u)?, own(v)?);
+        let made = crate::held_kernel::bypassed(|| crate::boundary_surface_noted(&u, &v));
+        Some(made.map(|(body, notes)| (Self::hold_made(body), notes)).map_err(BackendError::from))
+    }
+
+    fn sew_touching(&self, faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Option<Result<solidcraft_kernel_api::HeldSewn, BackendError>> {
+        // The loopback's ids are its record's indices.
+        let made = crate::held_kernel::bypassed(|| crate::sew_touching_traced(faces));
+        let held = |(body, from): (Body, Option<Vec<usize>>)| solidcraft_kernel_api::HeldSewn {
+            body: Self::hold_made(body),
+            from: from.map(|from| (0..).zip(from).collect()),
+        };
+        Some(made.map(held).map_err(BackendError::from))
+    }
+
     fn loft_sheet_relimited(
         &self,
         body: &dyn HeldBody,
