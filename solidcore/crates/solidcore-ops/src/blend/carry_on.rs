@@ -1050,9 +1050,10 @@ pub fn carry_on<O: CarryOnOps>(
 /// the slab that carries the face on, and the blend is refused beside that sliver, though it lies on
 /// both faces (solidcraft#15388). On the two faces alone there is no sliver.
 ///
-/// `None` where that isn't the blend of `body`: something stands on one of the faces, more than
-/// a thousandth of the blend lies past the outline of either, or the body already holds some
-/// of what the blend adds. Also where a step fails: the caller keeps its own answer.
+/// `None` where that isn't the blend of `body`: something stands on one of the faces, a face ends
+/// between the edge's two ends before the blend's contact with it, more than a thousandth of the blend
+/// lies past the outline of either, or the body already holds some of what the blend adds. Also
+/// where a step fails: the caller keeps its own answer.
 fn on_bare_faces<O: CarryOnOps>(
     ops: &O,
     body: &O::Body,
@@ -1094,7 +1095,8 @@ fn on_bare_faces<O: CarryOnOps>(
     // what of `part` of the fill stands over one of the faces, where that is nearly all of the fill
     let over = |c: &CarriedFace, part: &O::Body| {
         let (sheet, raised) = ops.face_sheet(c).ok()?;
-        if !(raised.feet.is_empty() && raised.lids.is_empty()) {
+        // (a face that ends short of the blend's contact all along leaves a ledge at its rim)
+        if raised.ledge || !(raised.feet.is_empty() && raised.lids.is_empty()) {
             return None;
         }
         let prism = ops.thicken_both_sides(&sheet, room.thickness).ok()?;
