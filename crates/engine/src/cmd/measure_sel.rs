@@ -12,13 +12,14 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
-use crate::cut_face::StandIns;
+use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
 use crate::schema::inspect::{
-    EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
+    EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, PartOffsets, Spacing,
     SpacingPattern,
 };
 use crate::{Result, Sel, Session};
+use solidcraft_kernel::PathSeg;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 use solidcraft_kernel::curves::{EllipseClosest, EllipseTarget};
 
@@ -79,8 +80,8 @@ struct Item {
 }
 
 /// A picked item's record edges or faces, whole body, point, bounded sketch line, sketch arc
-/// (where a sketch ellipse is measured against it), sketch ellipse (as an ellipse record), or axis,
-/// which runs on for ever.
+/// (where a sketch ellipse or spline is measured against it), sketch ellipse (as an ellipse record),
+/// sketch spline or conic (as its exact pieces, end to end), or axis, which runs on for ever.
 enum Exact {
     Edges { body: String, edges: Vec<usize> },
     Faces { body: String, faces: Vec<usize> },
@@ -90,6 +91,7 @@ enum Exact {
     Axis { origin: Vec3, dir: Vec3 },
     Arc { center: Vec3, axis: Vec3, start: Vec3, radius: f64, angle: f64 },
     Ellipse(Curve),
+    Path(Vec<PathSeg>),
 }
 
 /// The circle through a polyline's points (all on one within `tol`): a fallback for edges the
@@ -237,8 +239,8 @@ fn freeform_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Op
     }
 }
 
-/// A sketch curve. A spline or a conic is described only when `measure`: its length is all that is
-/// known of it, and a hover ([`shape_of`]) has no use for that.
+/// A sketch curve. A spline or a conic is described only when `measure`: it has no shape a hover
+/// ([`shape_of`]) could use.
 fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> Option<Item> {
     use solidcraft_sketch::CurveKind;
     let sk = &ss.sketch;
@@ -287,7 +289,9 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> O
             let length = super::sketch::exact_curve_length(sk, index)?;
             let pts: Vec<Vec3> = sk.polyline(index).into_iter().map(|p| ss.plane.to_world(p)).collect();
             let json = json!({"type": "sketch_curve", "id": id, "length_mm": length});
-            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact: None });
+            // Its distance to other items is found on its exact pieces, not on that polyline.
+            let exact = super::sketch::exact_curve_path(sk, index, &ss.plane).map(Exact::Path);
+            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact });
         }
         _ => return None,
     };
@@ -307,24 +311,23 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> O
     Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None, exact })
 }
 
-/// The length of 3D curve `w` along the curve itself, as its exact spans where it has them: a
-/// control point spline's B-spline, a fit point spline's spans, a linked curve held exactly.
-/// `None` for a curve known only as points (its polyline is then the curve).
-fn wire_curve_len(w: &solidcraft_sketch::Wire) -> Option<f64> {
-    let spans = if let Some(c) = w.control_curve() {
-        solidcraft_kernel::curve_path(&c.curve, c.interval).ok()?
+/// 3D curve `w` itself, as its exact spans where it has them: a control point spline's B-spline,
+/// a fit point spline's spans, a linked curve held exactly. `None` for a curve known only as
+/// points (its polyline is then the curve).
+fn wire_spans(w: &solidcraft_sketch::Wire) -> Option<Vec<PathSeg>> {
+    if let Some(c) = w.control_curve() {
+        solidcraft_kernel::curve_path(&c.curve, c.interval).ok()
     } else if w.fit.len() >= 3 {
-        solidcraft_kernel::piece_spans(&solidcraft_kernel::PointPiece::Spline { fit: w.fit.clone(), reversed: false }).ok()??
+        solidcraft_kernel::piece_spans(&solidcraft_kernel::PointPiece::Spline { fit: w.fit.clone(), reversed: false }).ok()?
     } else if !w.exact.is_empty() {
         let mut all = Vec::new();
         for c in &w.exact {
             all.extend(solidcraft_kernel::curve_path(&c.curve, c.interval).ok()?);
         }
-        all
+        Some(all)
     } else {
-        return None;
-    };
-    spans.iter().map(|s| s.length()).sum::<Option<f64>>().filter(|l| *l > 0.0)
+        None
+    }
 }
 
 /// A curve drawn in a 3D sketch, or a linked 3D curve (a wire, #14051), whose points are in world
@@ -369,8 +372,10 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
         pts => {
             // A spline measures along its own curve, not along the polyline drawn for it, which
             // runs inside it.
-            json["length_mm"] = json!(wire_curve_len(w).unwrap_or_else(|| polyline_len(pts)));
-            Some(Item { geo: Geo::Points(pts.to_vec()), dir: None, json, shape: Shape::Other, slot: None, exact: None })
+            let spans = wire_spans(w);
+            let length = spans.as_ref().and_then(|spans| spans.iter().map(PathSeg::length).sum::<Option<f64>>()).filter(|l| *l > 0.0);
+            json["length_mm"] = json!(length.unwrap_or_else(|| polyline_len(pts)));
+            Some(Item { geo: Geo::Points(pts.to_vec()), dir: None, json, shape: Shape::Other, slot: None, exact: spans.map(Exact::Path) })
         }
     }
 }
@@ -519,7 +524,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
             let m = b.mesh();
-            let index = edge_index(&m, Some(*index), *point)?;
+            let index = if is_stand_in(body) { *index } else { edge_index(&m, Some(*index), *point)? };
             let pts = m.edges.get(index)?;
             let rim = m.circular_rim(index);
             if rim.len() > 1 {
@@ -690,7 +695,7 @@ pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>
 /// (a planar face's normal, a straight edge's direction) and, for an edge, whether it is a line,
 /// a circle, an arc or another curve.
 pub(super) fn resolve(s: &Session, st: &std::sync::Arc<solidcraft_doc::ModelState>, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
-    if matches!(sel, Sel::CutFace { .. }) {
+    if sel.cut().is_some() {
         let mut cuts = StandIns::new(st.clone());
         let face = cuts.stand_in(s, sel.clone()).ok()?;
         return resolve(s, &cuts.world(), &face);
@@ -889,9 +894,9 @@ fn body_farthest_from_plane(body: &solidcraft_kernel::Body, point: Vec3, normal:
 /// arc whose missing piece is where the circle comes nearest read the whole circle's distance.
 const WHOLE_CIRCLE_SLACK: f64 = 1e-9;
 
-/// What a sketch ellipse is measured against exactly: a point, a straight line, a sketch arc, a
-/// whole planar circle, a datum plane or another ellipse. `None` for anything else (a face, a
-/// body, an edge arc whose ends it doesn't have).
+/// What a sketch ellipse or spline is measured against exactly, short of a body: a point, a
+/// straight line, a sketch arc, a whole planar circle, a datum plane or another ellipse. `None` for
+/// anything else (a face, a body, an edge arc whose ends it doesn't have).
 fn ellipse_target(item: &Item, unbounded: bool) -> Option<EllipseTarget> {
     match &item.exact {
         Some(Exact::Ellipse(e)) => return Some(EllipseTarget::Ellipse { curve: e.clone() }),
@@ -924,12 +929,13 @@ fn ellipse_target(item: &Item, unbounded: bool) -> Option<EllipseTarget> {
 }
 
 /// An item's geometry as triangles for [`TriangleSet::closest`]: a straight edge or axis is one
-/// flat triangle along it, so it is measured as the whole segment, and a point is a triangle with
-/// all three corners at it.
+/// flat triangle along it, so it is measured as the whole segment, a spline or a conic is one along
+/// each side of its drawn polyline, and a point is a triangle with all three corners at it.
 fn triangle_set(item: &Item) -> TriangleSet {
     let tris: Vec<[Vec3; 3]> = match (&item.geo, item.shape) {
         (Geo::Tris(t), _) => t.clone(),
         (Geo::Points(_), Shape::Line { a, b }) => vec![[a, b, b]],
+        (Geo::Points(p), _) if matches!(item.exact, Some(Exact::Path(_))) => p.iter().zip(p.iter().skip(1)).map(|(&a, &b)| [a, b, b]).collect(),
         (Geo::Points(p), _) => p.iter().map(|&p| [p, p, p]).collect(),
     };
     let positions: Vec<Vec3> = tris.iter().flatten().copied().collect();
@@ -987,10 +993,90 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
     triangle_set(a).closest(&triangle_set(b), f64::INFINITY).map(|m| (m.a, m.b))
 }
 
+/// A sketch spline or conic, as its exact pieces `path`, against another item: a body's faces or
+/// edges, a whole body, a point, a sketch line, arc, circle or ellipse, an axis (as the segment of
+/// it beside the curve), the outline of a round profile, or another spline or conic. `None` for an
+/// item with no exact form here (a mesh body, any other profile, a datum plane).
+fn path_to_item(
+    st: &solidcraft_doc::ModelState,
+    path: &[PathSeg],
+    other: &Item,
+) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
+    use solidcraft_kernel::{Members, curve_path, path_closest, path_point_closest, paths_closest};
+    let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
+    let whole_turn = [0.0, std::f64::consts::TAU];
+    let found = match &other.exact {
+        Some(Exact::Faces { body: y, faces }) => path_closest(path, body(y)?, Members::Faces(faces)),
+        Some(Exact::Edges { body: y, edges }) => path_closest(path, body(y)?, Members::Edges(edges)),
+        Some(Exact::Body { body: y }) => {
+            let y = body(y)?;
+            let faces: Vec<usize> = (0..y.face_count()).collect();
+            path_closest(path, y, Members::Faces(&faces))
+        }
+        Some(Exact::Path(to)) => paths_closest(path, to).map(Some),
+        _ => match ellipse_target(other, false) {
+            Some(EllipseTarget::Point { point }) => path_point_closest(path, point.into()).map(Some),
+            Some(EllipseTarget::Segment { start, end }) if start == end => path_point_closest(path, start.into()).map(Some),
+            Some(EllipseTarget::Segment { start, end }) => paths_closest(path, &[PathSeg::Line { a: start.into(), b: end.into() }]).map(Some),
+            Some(EllipseTarget::Arc { center, normal, start, radius, angle }) => {
+                let center = Vec3::from(center);
+                let from = center + Vec3::from(start) * radius;
+                let arc = solidcraft_kernel::datum::arc_curve(center, normal.into(), radius, from, angle);
+                arc.and_then(|(circle, turn)| curve_path(&circle, turn)).and_then(|to| paths_closest(path, &to)).map(Some)
+            }
+            Some(EllipseTarget::Ellipse { curve }) => curve_path(&curve, whole_turn).and_then(|to| paths_closest(path, &to)).map(Some),
+            Some(EllipseTarget::Plane { .. }) | None => Ok(None),
+        },
+    };
+    found.map_err(|e| e.to_string())
+}
+
+/// Whether a piece of `path` is a conic other than a parabola (weights that differ). A parabola is
+/// a degree 2 spline.
+fn has_conic(path: &[PathSeg]) -> bool {
+    path.iter().any(|piece| match piece {
+        PathSeg::Curve { seg: cad_values::Seg2::Conic { w, .. }, .. } => *w != 1.0,
+        PathSeg::Bezier(b) => b.ctrl().iter().zip(b.ctrl().iter().skip(1)).any(|(p, q)| p.w != q.w),
+        _ => false,
+    })
+}
+
+/// Whether `a` and `b` are a sketch spline or conic and a face or whole body, both curved, with a
+/// conic in the pair: the kernel's search between a curve and faces can stop at a distance that is
+/// too large, and doesn't prove it as the one between two curves does (#42337). A flat face counts
+/// with its edges: its nearest point can lie on a curved one.
+fn conic_against_curved_body(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> bool {
+    use solidcraft_kernel::{EdgeCurveKind, FaceSurface};
+    let (path, other) = match (&a.exact, &b.exact) {
+        (Some(Exact::Path(path)), other) | (other, Some(Exact::Path(path))) => (path, other),
+        _ => return false,
+    };
+    let Some(Exact::Faces { body, .. } | Exact::Body { body }) = other else { return false };
+    if path.iter().all(|piece| matches!(piece, PathSeg::Line { .. })) {
+        return false;
+    }
+    let Some(b) = st.body(body) else { return true };
+    let topology = b.body.topology();
+    let (faces, edges): (Vec<usize>, Vec<usize>) = match other {
+        Some(Exact::Faces { faces, .. }) => {
+            (faces.clone(), (0..topology.edge_count()).filter(|&e| topology.edge_faces(e).iter().any(|f| faces.contains(f))).collect())
+        }
+        _ => ((0..b.body.face_count()).collect(), (0..b.body.edge_count()).collect()),
+    };
+    let kinds: Vec<_> = edges.iter().map(|&e| (e, b.body.edge_curve_kind(e))).collect();
+    let curved = kinds.iter().any(|(_, kind)| !matches!(kind, EdgeCurveKind::Line | EdgeCurveKind::Polyline))
+        || !faces.iter().all(|&f| matches!(face_surface_of(b, f), Some(FaceSurface::Plane { .. })));
+    curved
+        && (has_conic(path)
+            || kinds.iter().any(|(e, kind)| {
+                matches!(kind, EdgeCurveKind::Spline) && solidcraft_kernel::edge_path(&b.body, *e).map_or(true, |path| has_conic(&path))
+            }))
+}
+
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
 /// vertices against one another, bounded sketch lines and axes against trimmed body faces, edges and
-/// whole bodies, points against whole bodies, and two whole bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
-/// triangles are their geometry.
+/// whole bodies, points, edges and faces against whole bodies, and two whole bodies against each other.
+/// Returns `None` for unsupported pairs and mesh bodies, whose triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
     let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
@@ -1001,6 +1087,11 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
     let forced_failure = false;
     if forced_failure {
         return Err("the kernel's solve was made to fail for a test".into());
+    }
+    match (&a.exact, &b.exact) {
+        (Some(Exact::Path(path)), _) => return path_to_item(st, path, b),
+        (_, Some(Exact::Path(path))) => return path_to_item(st, path, a).map(swap),
+        _ => {}
     }
     // An axis against a body is measured as a segment of it that runs past the body's exact box.
     let cut = |x: &Item, other: &Item| -> std::result::Result<Option<Exact>, String> {
@@ -1063,6 +1154,27 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
             let y = body(y)?;
             let faces: Vec<usize> = (0..y.face_count()).collect();
             point_closest(*p, y, Members::Faces(&faces))
+        }
+        // Edges or faces and a whole body, likewise.
+        (Some(Exact::Edges { body: x, edges }), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let faces: Vec<usize> = (0..y.face_count()).collect();
+            edges_closest(body(x)?, edges, y, Members::Faces(&faces))
+        }
+        (Some(Exact::Body { body: x }), Some(Exact::Edges { body: y, edges })) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            edges_closest(body(y)?, edges, x, Members::Faces(&faces)).map(swap)
+        }
+        (Some(Exact::Faces { body: x, faces }), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let to: Vec<usize> = (0..y.face_count()).collect();
+            faces_closest(body(x)?, faces, y, &to)
+        }
+        (Some(Exact::Body { body: x }), Some(Exact::Faces { body: y, faces: to })) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            faces_closest(x, &faces, body(y)?, to)
         }
         // Two whole bodies: the kernel's own minimum distance between their exact faces, edges
         // and vertices (#28236). A mesh body gives `None`, and keeps the display mesh's answer.
@@ -1227,7 +1339,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     }
     let st = s.world_state()?;
     let mut sels = Vec::new();
-    // A section's cut face is measured as the flat sheet it is.
+    // A section's cut face is measured as the flat sheet it is, and its edges and corners as
+    // that sheet's.
     let mut cuts = StandIns::new(st.clone());
     for value in list {
         let sel = match value.get("type").and_then(Value::as_str) {
@@ -1258,15 +1371,6 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let world = cuts.world();
     let mut described = Vec::new();
     for x in &sels {
-        // Nothing finds the exact distance from a spline or a conic to another item yet.
-        if sels.len() > 1
-            && let Some(kind @ ("spline" | "conic")) = freeform_curve(s, &world, x)
-        {
-            return Err(bad(
-                cmd,
-                format!("a sketch {kind} can only be measured on its own: Measure gives its length, but not yet its distance to another item"),
-            ));
-        }
         described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), freeform_curve(s, &world, x)) {
             (Some(why), _) => bad(cmd, why),
             (None, Some(kind)) => bad(cmd, format!("this sketch {kind} can't be measured: its exact length can't be found")),
@@ -1358,6 +1462,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // surfaces do, not where the display mesh's chords and triangles do (#17823). Where the
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
         // retain their marked approximate result.
+        let has_path = [a, b].iter().any(|x| matches!(x.exact, Some(Exact::Path(_))));
         match exact_closest(&world, a, b) {
             Ok(Some(e)) => {
                 out.set_closest(e.distance, e.from, e.to);
@@ -1374,8 +1479,19 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
                         "approximate: these edges' curves can't be searched to prove this closest".into()
                     });
                 }
+                if conic_against_curved_body(&world, a, b) {
+                    out.closest_exact = Some(false);
+                    out.closest_note =
+                        Some("approximate: the search between a conic and a curved face or body can stop before the closest points".into());
+                }
+            }
+            // A spline or a conic against an item with no exact form here (a square profile, a mesh body).
+            Ok(None) if has_path && out.distance_mm.is_some() => {
+                out.closest_exact = Some(false);
+                out.closest_note = Some("approximate, from the curve's drawn polyline".into());
             }
             Ok(None) => {}
+            Err(_) if has_path && solidcraft_kernel::watch::cancelled() => return Err(crate::EngineError::Cancelled("measure".into())),
             Err(e) => {
                 if matches!((&a.exact, &b.exact), (Some(Exact::Faces { .. }), Some(Exact::Faces { .. }))) {
                     return Err(crate::EngineError::Other(e));
@@ -1422,7 +1538,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             }),
             (None, None) => None,
         };
-        let has_ellipse = ellipse(a).is_some() || ellipse(b).is_some();
+        // (against a spline or a conic, the exact solve above has measured the ellipse)
+        let has_ellipse = !has_path && (ellipse(a).is_some() || ellipse(b).is_some());
         match found {
             Some(Ok(c)) => {
                 out.set_closest(c.distance, c.on_ellipse.into(), c.on_target.into());
@@ -1480,6 +1597,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             out.center_delta = Some((c.to - c.from).into());
         }
         out.measure = Some(if c.is_some() { MeasureKind::Center } else { MeasureKind::Min });
+        out.part_offsets = part_offsets(s, &world, &sels, &out);
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
             let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
@@ -1493,6 +1611,54 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         }
     }
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// Two bodies may belong to one part. Two copies of it, even if coincident,
+/// have different paths. Body names alone cannot tell which frame to use.
+fn part_offsets(s: &Session, world: &solidcraft_doc::ModelState, sels: &[Sel], out: &MeasuredItems) -> Option<PartOffsets> {
+    let [Sel::Face { body: a, .. }, Sel::Face { body: b, .. }] = sels else { return None };
+    if s.doc.occurrences.is_empty() {
+        return None;
+    }
+    let paths = solidcraft_doc::world_body_paths(&s.doc, &s.model.state());
+    // A stand-in for a section cut adds a body with no occurrence.
+    if paths.len() != world.bodies.len() {
+        return None;
+    }
+    let path_of = |name: &str| {
+        let mut matches = world.bodies.iter().zip(&paths).filter(|(body, _)| body.name == name);
+        let (_, path) = matches.next()?;
+        matches.next().is_none().then_some(path)
+    };
+    let path = path_of(a)?;
+    if path.is_empty() || (a != b && path_of(b)? != path) {
+        return None;
+    }
+    // Include pending moves and parents, but not a body's own modelling offset.
+    let placed = s.shown_occurrence_placement(path).ok()?;
+    if ![a, b].iter().all(|name| placed.bodies.iter().any(|body| &body.world == *name)) {
+        return None;
+    }
+    offsets_in_part(placed.path, placed.name, &placed.world, out)
+}
+
+fn offsets_in_part(path: Vec<u64>, name: String, frame: &solidcraft_doc::Mat, out: &MeasuredItems) -> Option<PartOffsets> {
+    if !solidcraft_doc::is_composed_placement(frame, path.len()) {
+        return None;
+    }
+    let inverse = solidcraft_doc::mat_inverse(&solidcraft_doc::exact_placement(frame)?)?;
+    // Rotate the signed displacement, so the translation cannot change a distance.
+    let local = |delta: [f64; 3]| {
+        let v = solidcraft_doc::apply_vector(&inverse, delta.into());
+        v.is_finite().then_some(v.into())
+    };
+    let delta = out.delta.and_then(local);
+    let max_delta = out.max_delta.and_then(local);
+    let center_delta = out.center_delta.and_then(local);
+    if delta.is_none() && max_delta.is_none() && center_delta.is_none() {
+        return None;
+    }
+    Some(PartOffsets { path, name, delta, max_delta, center_delta })
 }
 
 impl MeasuredItems {

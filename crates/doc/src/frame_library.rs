@@ -470,7 +470,7 @@ impl crate::Document {
                 LibrarySection::BuiltIn { profile } => Some(profile),
                 LibrarySection::Drawn { .. } => None,
             },
-            frame::MemberProfile::Sketch { .. } => None,
+            frame::MemberProfile::Sketch { .. } | frame::MemberProfile::Custom { .. } => None,
         }
     }
 

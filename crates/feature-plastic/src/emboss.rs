@@ -32,6 +32,7 @@ use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Frame, Surface};
 use solidcraft_kernel::api::refusals::NoCroppedSlab;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
+use solidcraft_kernel::history::FaceOrigin;
 use solidcraft_kernel::offset::Surf;
 use solidcraft_kernel::{KernelError, Result, guard};
 use solidcraft_math::numbered::{NumberedLoop, NumberedRegion};
@@ -243,10 +244,32 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
     })
 }
 
+/// One solid piece of a projected emboss or deboss ([`emboss_project_pieces`]).
+pub struct ProjectedPiece {
+    pub body: Body,
+    /// Which faces of `body` came from the slab between the face's offsets: the cap or the floor, and
+    /// the one a little past the picked face on its other side. `None` where the kernel gives no
+    /// history.
+    pub from_slab: Option<Vec<bool>>,
+}
+
+/// The faces of `body` with an origin that `from` takes; `None` without a history.
+fn faces_from(body: &Body, from: impl Fn(&FaceOrigin) -> bool) -> Option<Vec<bool>> {
+    Some(body.history()?.faces.iter().map(|face| face.origins.iter().any(&from)).collect())
+}
+
 /// Build the solid pieces that [`emboss_project_face`] joins to or cuts from `body`, without
 /// applying the final boolean so callers can track each boolean step's kernel lineage. `place`
 /// says in a refusal where the profiles off the face are.
-pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, place: Place) -> Result<Vec<Body>> {
+pub fn emboss_project_pieces(
+    body: &Body,
+    face: usize,
+    at: Vec3,
+    plane: &Plane,
+    regions: &[Region2],
+    depth: f64,
+    place: Place,
+) -> Result<Vec<ProjectedPiece>> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(refuse("needs finite nonzero depth and 1..4096 profiles"));
@@ -319,7 +342,10 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             let t = a.cross(radial0);
             let tangent0 = if t.dot(reading) >= 0.0 { t } else { -t };
             let (u0, z0) = ((plane.origin - o).dot(tangent0), (plane.origin - o).dot(a));
-            let angles: Vec<_> = wall.iter().map(|f| wall_angles(body, *f, o, a, radial0, tangent0)).collect();
+            let angles: Vec<_> = wall
+                .iter()
+                .map(|f| wall_angles(body, *f, o, a, radial0, tangent0).or_else(|| outline_angles(body, *f, o, a, radial0, tangent0, r, tol)))
+                .collect();
             let tau = std::f64::consts::TAU;
             // A sketch point's angle about the axis and height along it, as the wall lays it out.
             let (tx, ty) = (plane.x.dot(tangent0), plane.y.dot(tangent0));
@@ -329,10 +355,11 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 return Err(refuse(ACROSS_AXIS));
             }
             let eps = 1e-9 * (1.0 + body.size());
-            // On a face of the wall: within its angles and heights, where its edges give them.
+            // On a face of the wall: within its angles, whole turns aside, and heights, where its
+            // edges give them.
             let on_wall = |(theta, height): (f64, f64)| {
                 angles.iter().zip(&heights).any(|(turn, along)| {
-                    turn.is_none_or(|(alo, ahi)| [theta - tau, theta, theta + tau].iter().any(|t| (alo - eps..=ahi + eps).contains(t)))
+                    turn.is_none_or(|(alo, ahi)| (theta - (alo - eps)).rem_euclid(tau) <= ahi - alo + 2.0 * eps)
                         && along.is_none_or(|(zl, zh)| (zl - eps..=zh + eps).contains(&height))
                 })
             };
@@ -364,6 +391,10 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                         return Err(refuse("the sketch plane must face the selected wall: parallel to the axis and outside it"));
                     }
                     missed.push(i);
+                    continue;
+                }
+                // Once one is off, the rest are only looked at, to name them all.
+                if !missed.is_empty() {
                     continue;
                 }
                 let radial = radial0 * theta.det_cos() + tangent0 * theta.det_sin();
@@ -435,7 +466,7 @@ fn fitted_pieces(
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
     place: Place,
-) -> Result<Vec<Body>> {
+) -> Result<Vec<ProjectedPiece>> {
     // Every region must reach the face: one that misses it would leave its letter out.
     let mut pieces = Vec::new();
     let mut missed = Vec::new();
@@ -444,6 +475,7 @@ fn fitted_pieces(
             missed.push(i);
             continue;
         };
+        let mut from_slab = faces_from(&piece, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }));
         if let Some((start, end)) = prism_heights {
             // A face can cross the prism more than once: both sides of a tube or of a closed
             // body. Where the crossing nearest the pick alone separates the prism's ends, it is
@@ -454,6 +486,10 @@ fn fitted_pieces(
                 _ => None,
             };
             if let Some(patch) = picked {
+                // The history of a patch is over the whole intersection, not over prism and slab
+                // (#42753).
+                from_slab = from_slab
+                    .and_then(|whole| faces_from(&patch, |o| matches!(o, FaceOrigin::Face { operand: 0, face } if whole.get(*face) == Some(&true))));
                 piece = patch;
             } else {
                 // Otherwise keep the whole intersection where cutting the whole slab leaves
@@ -466,7 +502,7 @@ fn fitted_pieces(
                 }
             }
         }
-        pieces.push(piece);
+        pieces.push(ProjectedPiece { body: piece, from_slab });
     }
     if !missed.is_empty() {
         return Err(not_fitting(&missed, regions, place));
@@ -483,7 +519,7 @@ fn fitted_pieces(
 /// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
 /// on any other face it is projected along the sketch normal.
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?;
+    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?.into_iter().map(|p| p.body).collect();
     guard("emboss", || apply_pieces(body, pieces, depth))
 }
 
@@ -1962,6 +1998,17 @@ fn wall_outline(
         }
     }
     Ok(out)
+}
+
+/// The angles a wall face of any shape spans about the axis, seen from `radial`: those of all the
+/// loops of its [`wall_outline`]. A curve the outline keeps as a box counts with its
+/// whole box, so the span is never too narrow. `None` where the outline cannot be read.
+#[allow(clippy::too_many_arguments)]
+fn outline_angles(body: &Body, face: usize, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3, r: f64, tol: f64) -> Option<(f64, f64)> {
+    let loops = wall_outline(body, face, o, axis, radial, tangent, r, tol).ok()?;
+    let bounds = loops.iter().flat_map(|l| l.edges.iter().map(WallEdge::bounds));
+    let (lo, hi) = bounds.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (bl, bh)| (lo.min(bl.x), hi.max(bh.x)));
+    (lo <= hi).then_some((lo / r, hi / r))
 }
 
 /// [`cad_geom::cylinder::hull_round_axis`] on the kernel's points.
@@ -4119,6 +4166,64 @@ mod tests {
             Region2 { outer: Loop2::polygon(&[Vec2::new(1., -3.), Vec2::new(23., -3.), Vec2::new(23., 3.), Vec2::new(1., 3.)]), holes: vec![] };
         let e = emboss_project_face(&trough, inner, at, &sketch, &[wide], 1.).unwrap_err();
         assert!(e.to_string().contains("not fitting the selected target face"), "{e}");
+    }
+
+    /// #41427: on a radius-20 wall 30° wide that runs on into flats, a square past the wall's edge
+    /// is refused, also where a notch or an earlier emboss gives the wall more than four edges. It
+    /// used to be built inside the block, under the flat, in part or whole. One on the wall is
+    /// raised as before: the added section is that of the test below, 3 tall.
+    #[test]
+    fn a_projected_emboss_past_the_edge_of_a_notched_wall_is_refused() {
+        let end = |deg: f64, along: f64| {
+            let (s, c) = deg.to_radians().det_sin_cos();
+            Vec2::new(20. * c + along * s, 20. * s - along * c)
+        };
+        let (right, left) = (end(75., 0.), end(105., 0.));
+        let (far_right, far_left) = (end(75., 20.), end(105., -20.));
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let (low_left, low_right) = (Vec2::new(far_left.x, -10.), Vec2::new(far_right.x, -10.));
+        let outline = Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: 20., start: 75f64.to_radians(), sweep: 30f64.to_radians() },
+                line(left, far_left),
+                line(far_left, low_left),
+                line(low_left, low_right),
+                line(low_right, far_right),
+                line(far_right, right),
+            ],
+        };
+        let ground = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let plain = solidcraft_kernel::extrude(&ground, &[Region2 { outer: outline, holes: vec![] }], 0., 12.).unwrap().remove(0);
+        let cutter = solidcraft_kernel::box_solid(Vec3::new(-2., 15., 10.), Vec3::new(2., 25., 14.)).unwrap();
+        let notched = solidcraft_kernel::boolean(&plain, &cutter, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        // The sketch stands 5 off the wall, so the squares are projected onto it, not wrapped.
+        let sketch = Plane::new(Vec3::new(0., 25., 6.), -Vec3::X, Vec3::Z).unwrap();
+        let at = Vec3::new(0., 20., 2.);
+        let wall_of = |b: &Body| face_where(b, |s| matches!(s, Surf::Cylinder { r, convex: true, .. } if (r - 20.).abs() < 1e-9));
+        let square_at = |x: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x - 1.5, -1.5), Vec2::new(x + 1.5, -1.5), Vec2::new(x + 1.5, 1.5), Vec2::new(x - 1.5, 1.5)]),
+            holes: vec![],
+        };
+        let labelled = emboss_project_face(&plain, wall_of(&plain), at, &sketch, &[square_at(0.)], 0.5).unwrap();
+        let quarter = |r: f64, y: f64| 0.5 * (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin());
+        let want = 3. * 2. * (quarter(20.5, 1.5) - quarter(20., 1.5));
+        for (name, body) in [("plain", &plain), ("notched", &notched), ("labelled", &labelled)] {
+            let wall = wall_of(body);
+            // The wall ends 20 · 15° = 5.236 round from its middle.
+            for depth in [0.5, -0.5] {
+                for x in [-8., 8., -4.5, 4.5, 4.5 + 2. * std::f64::consts::TAU * 20.] {
+                    let e = emboss_project_face(body, wall, at, &sketch, &[square_at(x)], depth).map(|b| volume(&b) - volume(body));
+                    let e = e.expect_err(&format!("{name}, square at {x}, depth {depth}: built")).to_string();
+                    assert!(e.contains("not fitting the selected target face"), "{name}, {x}, {depth}: {e}");
+                }
+            }
+            // Two whole turns round the axis lead to the same place.
+            for x in [-3.5, 3.5, 3.5 + 2. * std::f64::consts::TAU * 20.] {
+                let raised = emboss_project_face(body, wall, at, &sketch, &[square_at(x)], 0.5).unwrap();
+                let added = volume(&raised) - volume(body);
+                assert!((added - want).abs() < 1e-4 * want, "{name}, {x}: added {added}, want {want}");
+            }
+        }
     }
 
     /// solidcore#3431: a rectangle `2 w` wide and 4 tall on a plane tangent to a radius-30 wall,

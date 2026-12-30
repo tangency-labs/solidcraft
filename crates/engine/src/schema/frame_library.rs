@@ -20,7 +20,7 @@ use crate::params::bad;
 /// The call's parameters read as `T`, with the contract's message on the key that is wrong.
 pub fn typed<T: DeserializeOwned>(cmd: &str, p: &Value) -> crate::Result<T> {
     let v = if p.is_null() { Value::Object(Default::default()) } else { p.clone() };
-    serde_path_to_error::deserialize(&v).map_err(|e| bad(cmd, located(&e)))
+    super::path_de::deserialize_value(&v).map_err(|e| bad(cmd, located(&e)))
 }
 
 /// A placement point an entry names: `{name, at: [x, y]}` in the profile's own mm, or

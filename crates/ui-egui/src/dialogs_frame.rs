@@ -141,6 +141,12 @@ pub struct Member {
     /// A profile sketch whose whole drawn section is the member's (nested loops alternating), as
     /// a feature made that way keeps it while no section is picked.
     pub whole: Option<u64>,
+    /// Where the cross-section comes from: built-in library, a sketch in this design, or a DXF /
+    /// SolidCraft file.
+    pub section_source: crate::frame_section_picker::SectionSource,
+    /// Companion 2D Section Picker sheet state (used by both `Sketch` and `From File`).
+    /// Boxed so `Kind::Frame` does not enlarge the `Dialog::kind` enum.
+    pub picker: Box<crate::frame_section_picker::SectionPicker>,
     pub anchor: usize,
     pub locate: Option<[f64; 2]>,
     /// Offset A and B: how far the section is moved from its anchor, along its own axes as drawn
@@ -604,6 +610,8 @@ impl Member {
             kind,
             dims,
             whole: None,
+            section_source: crate::frame_section_picker::SectionSource::Builtin,
+            picker: Box::default(),
             anchor: 0,
             locate: None,
             offset: Default::default(),
@@ -1011,8 +1019,9 @@ pub(crate) fn member_ends(app: &SolveApp) -> Vec<Hit> {
         // A copy names its bodies by position among its members (under Auto, each line's pieces), as
         // `end_cap::member` finds them. When they don't pair up (a piece left with no body), they
         // aren't looked up: every end is offered.
-        let made = s.model.result(f.id).map_or(0, |r| r.state.bodies.iter().filter(|b| b.feature == f.id).count());
-        let members = frame::member_line_ids(&before, &f.kind).ok().filter(|ids| ids.len() == made);
+        let Some(state) = s.model.result(f.id).map(|r| &r.state) else { continue };
+        let made: Vec<&String> = state.bodies.iter().filter(|b| b.feature == f.id).map(|b| &b.name).collect();
+        let members = if f.body_names.is_empty() { None } else { frame::copy_line_ids(state, f).ok().flatten() };
         for (line, a, b) in segments {
             // A hidden member (its body, component or occurrence) offers no end to pick: the
             // markers are drawn over everything and would take a click meant for what is shown.
@@ -1021,7 +1030,7 @@ pub(crate) fn member_ends(app: &SolveApp) -> Vec<Hit> {
             let shown = if f.body_names.is_empty() {
                 visible(names.get(&line))
             } else {
-                members.as_ref().is_none_or(|ids| visible(ids.iter().position(|id| *id == line).and_then(|k| f.body_names.get(k))))
+                members.as_ref().is_none_or(|ids| visible(ids.iter().position(|id| *id == line).and_then(|k| made.get(k).copied())))
             };
             if !shown {
                 continue;
@@ -1127,6 +1136,18 @@ fn refusal(app: &SolveApp, d: &Dialog, before: &[Sel]) -> Result<Option<Vec<(Str
     // A point now waiting for its partner builds nothing new.
     if (lines.len(), pairs.len()) == had {
         return Ok(None);
+    }
+    // Defer preview/geometry refusal while the user has chosen Sketch or From File mode but has
+    // not yet selected an enclosed area, so valid path picks are kept instead of rolled back.
+    if let Kind::Frame(m) = &d.kind {
+        let section_pending = match m.section_source {
+            crate::frame_section_picker::SectionSource::Builtin => false,
+            crate::frame_section_picker::SectionSource::Sketch => crate::selection::items(&d.inputs, 1).profiles().is_empty() && m.whole.is_none(),
+            crate::frame_section_picker::SectionSource::File => m.picker.file_selected_regions().is_empty(),
+        };
+        if section_pending {
+            return Ok(None);
+        }
     }
     // What fails already (a value, a point gone) is not this pick's doing: its own error shows.
     // Nor is a failure whose path before isn't known to build yet (its preview still computing).
@@ -1554,38 +1575,139 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
     }
     let continuous_label = tr!(app, "ui.frame.continuous").to_string();
     render(host, [Field::toggle("m_continuous", &continuous_label, &mut m.continuous)]);
+    use crate::frame_section_picker::SectionSource;
     let picked = !crate::selection::items(inputs, 1).is_empty();
-    if let Some(sketch) = m.whole.filter(|_| !picked) {
-        let name = app.session.doc.feature(sketch).map(|f| f.name.clone()).unwrap_or_default();
-        let mut on = true;
-        render(
-            host,
-            [Field::accessory("whole_section", crate::tool_form::Accessory::LabeledToggle { label: "Section", caption: &name, value: &mut on })],
-        );
-        if !on {
-            m.whole = None;
-        }
-    } else if !picked {
-        enter |= library_rows(app, host, m);
-        if m.library.is_none() {
-            let kinds = frame::profile_kinds();
-            let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
-            let before = m.kind;
-            render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
-            if m.kind != before {
-                carry_typed_dims(&kinds, &mut m.dims, before, m.kind);
-                m.point = None;
-            }
-            if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
-                for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
-                    let id = format!("profile:{}:{name}", k.kind);
-                    let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
-                    enter |= render(host, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
+    // Picking a profile directly in the 3D view switches to Sketch mode automatically.
+    if (picked || m.whole.is_some()) && m.section_source == SectionSource::Builtin {
+        m.section_source = SectionSource::Sketch;
+    }
+
+    let src_labels = [
+        tr!(app, "ui.frame_section.source_builtin").to_string(),
+        tr!(app, "ui.frame_section.source_sketch").to_string(),
+        tr!(app, "ui.frame_section.source_file").to_string(),
+    ];
+    let src_refs: Vec<&str> = src_labels.iter().map(String::as_str).collect();
+    let mut src_idx = m.section_source.index();
+    let src_targets = ["dialog:frame_section:builtin", "dialog:frame_section:sketch", "dialog:frame_section:file"];
+    render(
+        host,
+        [
+            Field::hint("frame_section_source_label", tr!(app, "ui.frame_section.source")),
+            Field::control(
+                "frame_section_source",
+                crate::tool_form::Control::FullWidthSegments { selected: &mut src_idx, options: &src_refs, targets: &src_targets },
+            )
+            .target("dialog:frame_section:source"),
+        ],
+    );
+    let new_src = SectionSource::from_index(src_idx);
+    if new_src != m.section_source {
+        m.section_source = new_src;
+        match new_src {
+            SectionSource::Builtin => {
+                m.picker.open = false;
+                m.whole = None;
+                if let Some(slot) = inputs.get_mut(1) {
+                    slot.items.clear();
                 }
+            }
+            SectionSource::Sketch | SectionSource::File => {
+                m.picker.open = true;
             }
         }
     }
-    if m.library.is_none() {
+
+    match m.section_source {
+        // The built-in kinds, and the libraries' profiles beside them.
+        SectionSource::Builtin => {
+            enter |= library_rows(app, host, m);
+            if m.library.is_none() {
+                let kinds = frame::profile_kinds();
+                let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
+                let before = m.kind;
+                render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
+                if m.kind != before {
+                    carry_typed_dims(&kinds, &mut m.dims, before, m.kind);
+                    m.point = None;
+                }
+                if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
+                    for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
+                        let id = format!("profile:{}:{name}", k.kind);
+                        let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
+                        enter |= render(host, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
+                    }
+                }
+            }
+        }
+        SectionSource::Sketch | SectionSource::File => {
+            let mut whole_row_shown = false;
+            if m.section_source == SectionSource::Sketch
+                && let Some(sketch) = m.whole.filter(|_| !picked)
+            {
+                let name = app.session.doc.feature(sketch).map(|f| f.name.clone()).unwrap_or_default();
+                let mut on = true;
+                render(
+                    host,
+                    [Field::accessory(
+                        "whole_section",
+                        crate::tool_form::Accessory::LabeledToggle { label: "Section", caption: &name, value: &mut on },
+                    )],
+                );
+                whole_row_shown = true;
+                if !on {
+                    m.whole = None;
+                    m.section_source = SectionSource::Builtin;
+                    m.picker.open = false;
+                }
+            }
+            let (title, count, overall) = m.picker.summary(app, m.section_source, inputs, m.whole);
+            let readout = if let Some(bb) = overall {
+                let sz = bb.size();
+                let w = crate::frame_section_picker::format_dim(&app.session.doc, sz.x);
+                let h = crate::frame_section_picker::format_dim(&app.session.doc, sz.y);
+                tr!(app, "ui.frame_section.selected_summary", count = &count.to_string(), width = &w, height = &h).to_string()
+            } else {
+                tr!(app, "ui.frame_section.none_selected").to_string()
+            };
+            if whole_row_shown {
+                render(host, [Field::hint("frame_section_dims", &readout)]);
+            } else {
+                render(host, [Field::value("frame_section_summary", "Section", &title), Field::hint("frame_section_dims", &readout)]);
+            }
+            let mut toggle_sheet = false;
+            let mut pick_file = false;
+            let sheet_label = if m.picker.open {
+                tr!(app, "ui.frame_section.hide_picker").to_string()
+            } else {
+                tr!(app, "ui.frame_section.choose_areas").to_string()
+            };
+            let file_label = if m.picker.loaded.is_some() {
+                tr!(app, "ui.frame_section.change_file").to_string()
+            } else {
+                tr!(app, "ui.frame_section.choose_file").to_string()
+            };
+            let mut buttons: Vec<(&str, &str, bool, &mut bool)> = vec![("dialog:frame_section:picker", &sheet_label, true, &mut toggle_sheet)];
+            if m.section_source == SectionSource::File {
+                buttons.push(("dialog:frame_section:browse", &file_label, true, &mut pick_file));
+            }
+            render(host, [Field::control("frame_section_actions", crate::tool_form::Control::Actions { buttons })]);
+            if toggle_sheet {
+                m.picker.open = !m.picker.open;
+            }
+            if pick_file {
+                m.picker.request_file_pick = true;
+            }
+        }
+    }
+    // Only a section the window has whole: not a library profile, nor one still to be picked, nor
+    // one from a file.
+    let can_save = match m.section_source {
+        SectionSource::Builtin => m.library.is_none(),
+        SectionSource::Sketch => m.whole.is_some() || !crate::selection::items(inputs, 1).is_empty(),
+        SectionSource::File => false,
+    };
+    if can_save {
         // Save to Library opens its name and category first; pressed again, it saves.
         if m.save_open {
             let (name, category) = save_defaults(app, m, inputs);
@@ -1608,7 +1730,7 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
     }
     // The Point row: which placement point sits on each line (the anchors, the profile kind's own
     // points, a library profile's named points); a named point takes no Offset A or B.
-    let (names, offset, point_labels, mut point_index) = point_choices(app, m, picked || m.whole.is_some());
+    let (names, offset, point_labels, mut point_index) = point_choices(app, m, own_section(m, inputs));
     let point_before = point_index;
     let shown: Vec<&str> = point_labels.iter().map(String::as_str).collect();
     let named = m.point.is_some() || default_point_holds(app, m, inputs);
@@ -1721,12 +1843,17 @@ fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<
     m.params_applied = key;
 }
 
+/// Whether the section is a sketch's or a file's, chosen or still to be picked: then a library
+/// profile picked before isn't the member's.
+fn own_section(m: &Member, inputs: &[SelInput]) -> bool {
+    m.section_source != crate::frame_section_picker::SectionSource::Builtin || m.whole.is_some() || !crate::selection::items(inputs, 1).is_empty()
+}
+
 /// Whether a library profile's default point, one other than its origin, is what sits on the line:
 /// no point or anchor chosen, and the section not moved by an offset or a `locate`, which are
 /// measured from the origin instead.
 fn default_point_holds(app: &SolveApp, m: &Member, inputs: &[SelInput]) -> bool {
-    let sketch_section = m.whole.is_some() || !crate::selection::items(inputs, 1).is_empty();
-    !sketch_section
+    !own_section(m, inputs)
         && m.point.is_none()
         && m.anchor == 0
         && m.locate.is_none()
@@ -2212,6 +2339,8 @@ pub(crate) fn save_requested(app: &mut SolveApp) {
                 m.folder = folder;
                 m.library = Some(id);
                 m.whole = None;
+                m.section_source = crate::frame_section_picker::SectionSource::Builtin;
+                m.picker.open = false;
                 m.save_name.clear();
                 m.save_category.clear();
                 // The picked section goes too, or OK would still make the member from the sketch
@@ -2426,15 +2555,29 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
         }
         p["continuous"] = json!(true);
     }
-    if let Some(ps) = section_sketch {
-        p["profile_sketch"] = json!(ps);
-        if !section.is_empty() {
-            p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
+    match m.section_source {
+        crate::frame_section_picker::SectionSource::File => {
+            p["profile_custom"] = m.picker.custom_profile_param()?;
         }
-    } else if let Some(id) = &m.library {
-        p["library"] = json!(id);
-    } else {
-        p["profile"] = builtin_profile(m)?;
+        crate::frame_section_picker::SectionSource::Sketch => {
+            let ps = section_sketch.ok_or("select at least one enclosed area in the Section Picker")?;
+            p["profile_sketch"] = json!(ps);
+            if !section.is_empty() {
+                p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
+            }
+        }
+        crate::frame_section_picker::SectionSource::Builtin => {
+            if let Some(ps) = section_sketch {
+                p["profile_sketch"] = json!(ps);
+                if !section.is_empty() {
+                    p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
+                }
+            } else if let Some(id) = &m.library {
+                p["library"] = json!(id);
+            } else {
+                p["profile"] = builtin_profile(m)?;
+            }
+        }
     }
     if m.anchor != 0
         && let Some((anchor, _)) = ANCHORS.get(m.anchor)
@@ -2653,12 +2796,21 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
             }
         }
         MemberProfile::LibraryProfile { id } => m.library = Some(id.clone()),
-        MemberProfile::Sketch { sketch, profiles: ProfileSel::All } => m.whole = Some(sketch.0),
+        MemberProfile::Sketch { sketch, profiles: ProfileSel::All } => {
+            m.whole = Some(sketch.0);
+            m.picker.design_sketch = Some(sketch.0);
+        }
         MemberProfile::Sketch { sketch, profiles } => {
+            m.section_source = crate::frame_section_picker::SectionSource::Sketch;
+            m.picker.design_sketch = Some(sketch.0);
             let picks = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
             if let Some(i) = inputs.get_mut(1) {
                 i.items = picks.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
             }
+        }
+        MemberProfile::Custom { regions, label, origin } => {
+            m.section_source = crate::frame_section_picker::SectionSource::File;
+            m.picker.load_saved_custom(regions, label, origin.as_ref(), app.session.path.as_deref());
         }
     }
     m.anchor = anchor_index(*anchor).unwrap_or(0);

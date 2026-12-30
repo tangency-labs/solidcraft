@@ -445,7 +445,7 @@ mod fit_members_side_by_side {
         let segs: Vec<(String, Vec3, Vec3)> = lines.iter().enumerate().map(|(k, [a, b])| (format!("l{}", k + 1), point(*a), point(*b))).collect();
         let planes = vec![Some((Vec3::Z, Vec3::X)); segs.len()];
         let drawn: Vec<usize> = (0..segs.len()).collect();
-        let plan = frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &[]).ok()?;
+        let plan = frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &|_, _| true, &[]).ok()?;
         let crossed = cut_pieces(&plan);
         let (segs, _, drawn) = pieced(segs, planes, drawn, Some(&plan)).ok()?;
         let axes: Vec<Axes> = segs.iter().map(|(_, a, b)| frame::member_axes(*b - *a, 0.0, frame::UpAxis::Z)).collect::<Option<_>>()?;
@@ -453,7 +453,7 @@ mod fit_members_side_by_side {
         let (ends, fits, cut) = {
             let placed = placer(&axes, &ats);
             let ((ends, copes), fits) = auto_ends(&segs, regions, &placed, plan, (Some(Vec3::X), &drawn), coped, gap).ok()?;
-            let cut = cut_members(&segs, regions, (&placed, &|_, _| None), &ends, copes, false).ok()?;
+            let cut = cut_members(&segs, regions, (&placed, &|_, _| None), &ends, copes, Faces::default()).ok()?;
             (ends, fits, cut)
         };
         Some(Laid { segs, axes, ats, ends, fits, crossed, cut })

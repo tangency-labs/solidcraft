@@ -29,9 +29,9 @@ use crate::params::{bad, bool_, expr, num, str_, string_list, vec2};
 use crate::schema::features::FeatureResult;
 use crate::schema::frame::{
     CORNER_ENTRY, CopeDxfParams, CopeDxfResult, CopeParams, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams,
-    ProfileInsertParams, ProfileInsertResult, ProfileKindInfo, ProfileListParams, ProfileListResult, ProfileOut, ProfilePropertiesParams,
-    ProfilePropertiesResult, ProfileSection, RemoveMemberParams, RemoveMemberResult, SizeFamilyInfo, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry,
-    removed_members, trim_kind, trim_members,
+    ProfileFileInspectParams, ProfileFileInspectResult, ProfileInsertParams, ProfileInsertResult, ProfileKindInfo, ProfileListParams,
+    ProfileListResult, ProfileOut, ProfilePropertiesParams, ProfilePropertiesResult, ProfileSection, RemoveMemberParams, RemoveMemberResult,
+    SizeFamilyInfo, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry, removed_members, trim_kind, trim_members,
 };
 use crate::schema::frame_plate::{BoltPattern, PlateOutline, PlateParams};
 use crate::schema::{TypedContract, output_schema_for};
@@ -56,6 +56,7 @@ const PROPERTIES_CONTRACT: TypedContract<ProfilePropertiesParams> = TypedContrac
 const INSERT_CONTRACT: TypedContract<ProfileInsertParams> = TypedContract::new();
 const REMOVE_CONTRACT: TypedContract<RemoveMemberParams> = TypedContract::new();
 const MULTI_TRIM_CONTRACT: TypedContract<MultiTrimParams> = TypedContract::new();
+const PROFILE_FILE_INSPECT_CONTRACT: TypedContract<ProfileFileInspectParams> = TypedContract::new();
 
 /// The profile parameter, as every frame command documents it.
 macro_rules! profile_doc {
@@ -91,9 +92,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     )),
     CommandSpec::new("frame.trim", "Trim/Extend", crate::checked!("frame.trim", trim)).contract(&TRIM_CONTRACT).output(output_schema_for::<FeatureResult>).at("WELDMENTS", "MODIFY").icon("frame_trim").enabled(not_in_sketch).params(concat!(
         "members: [member…] (the members to trim or extend: each a member's body name, or {feature: the frame member feature (name or id), line: its line's id}); ",
-        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it; or {point: a point reference as `construct` reads it: {vertex: [x,y,z]}, {sketch, point}, {construct_point: name}, the origin…}: the end cut square to the member through the point; or {line: a line reference: {edge: [x,y,z]}, {sketch, curve} a sketch line, {axis: name}…}: the end cut in the plane through the line nearest square to the member, a line along the member refused; or {surface: a face reference, {face: [x,y,z]}}: the end run on past the face and cut by its surface (extended), flat or curved; or {body: a body's name, a member's too}: the end run on past the body and coped to its real shape (a solid cut out of the member, a surface body cutting it); a surface or body must cut across the member's whole section, the piece holding the member's middle is kept, takes no gap, and a member coped so reads as changed after; points and lines as saved ({type, …}) too, as Edit Feature keeps them); ",
+        "to: [target…] (or one target: what each member's end is trimmed or extended to: a member (its body name, or {member, side?: right|left|top|bottom of its profile; default the side the trimmed member meets}): a butt joint against that side, worked out from its line and profile so it follows edits; or {plane: XY|XZ|YZ|a construction plane|{origin, normal}|{face: [x,y,z]} a planar face}, or {plane_ref} a plane as the design saves it, as Edit Feature keeps it; or {point: a point reference as `construct` reads it: {vertex: [x,y,z]}, {sketch, point}, {construct_point: name}, the origin…}: the end cut square to the member through the point; or {line: a line reference: {edge: [x,y,z]}, {sketch, curve} a sketch line, {axis: name}…}: the end cut in the plane through the line nearest square to the member, a line along the member refused; or {surface: a face reference, {face: [x,y,z]}}: the end run on past the face and cut by its surface (extended), flat or curved; or {body: a body's name, a member's too}: the end run on past the body and coped to its real shape (a solid cut out of the member, a surface body cutting it); a surface or single body must cut across the member's whole section, the piece holding the member's middle is kept, and a member coped so reads as changed after; points and lines as saved ({type, …}) too, as Edit Feature keeps them); ",
         "end?: auto|start|end (which end of each member moves; default auto: for each target the end nearer it); gap?: length expr (the weld gap between each end and its target, default 0, at most 1 m). ",
-        "Each member's end that meets a target is rebuilt flat against it (a slanted face cuts it at a slant); a member keeps its body and name. Members changed by later features are refused as members or member targets; use a planar face target for a modified body. Every member must meet a target, and two targets may not move the same end",
+        "The end meeting a target is rebuilt against it. A member keeps its body and name. Members changed by later features are refused as members or member targets; use a planar face target for a modified body. Every member must meet a target. Touching rails can shape one end together. A common plane gives one cut. A split pipe can give one continuous cylindrical seat inside its width. Other round rails use supporting planes. A corner without a clean seat is refused. A member fitted to rails can be trimmed again. A free-form cope to a body or surface counts as a change. Separate targets must give compatible cuts. Unused targets give a warning",
         feature_common_doc!(),
         ". Returns the feature and the bodies it changed"
     )),
@@ -111,6 +112,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ProfileListResult>)
         .params("family?: RSC|PFC|RSA|SHS|RHS|CHS (list only that family's sizes). Returns kinds: [{kind, label, required, optional, example}]: the built-in profiles, each SolidCraft's own parametric definition; and sizes: [{family, kind, standard, source, names, additional?}]: the standard steel sizes by name, each family with the published table its dimensions come from (frame.profile.properties with {profile: {size}} gives a size's dimensions and section)"),
+    CommandSpec::new("frame.profile_file.inspect", "Inspect Profile File", crate::checked!("frame.profile_file.inspect", super::frame_profile_file::inspect_command))
+        .icon("import")
+        .noundo()
+        .doc_only()
+        .contract(&PROFILE_FILE_INSPECT_CONTRACT)
+        .output(output_schema_for::<ProfileFileInspectResult>)
+        .params("path? | text?: a DXF drawing or SolidCraft design/part file (.dxf, .sc, .scprt, .scasm, .solidcraft, .json); file_name?: display name when giving text; format?: dxf|solidcraft; units?: file|mm|in|cm (DXF unit mode, default file); layers?: [layer names] (DXF layer filter). Returns file_name, format, detected_unit_mm, layers, and sketches with their selectable enclosed areas (index, area, width, height, min, max, holes, depth). Does not modify the design."),
     CommandSpec::new("frame.profile.properties", "Profile Properties", crate::checked!("frame.profile.properties", properties))
         .icon("measure")
         .noundo()
@@ -698,20 +706,21 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
     if body_name.as_deref().is_some_and(super::browser::body_name_has_control) {
         return Err(bad(cmd, "`body_name` must not contain line breaks or other control characters"));
     }
-    let (profile, default_name) = match (p.get("profile"), p.get("profile_sketch"), p.get("library")) {
-        (None, None, Some(v)) => {
+    let (profile, default_name) = match (p.get("profile"), p.get("profile_sketch"), p.get("profile_file"), p.get("profile_custom"), p.get("library"))
+    {
+        (None, None, None, None, Some(v)) => {
             let key =
                 v.as_str().map(str::trim).filter(|k| !k.is_empty()).ok_or_else(|| bad(cmd, "`library` must be a library profile's id or name"))?;
             super::frame_library::member_profile(s, cmd, key)?
         }
-        (Some(_), None, None) => {
+        (Some(_), None, None, None, None) => {
             let spec = profile_spec(cmd, p)?;
             let pr = resolve(s, cmd, &spec)?;
             pr.region().map_err(|e| bad(cmd, e.to_string()))?;
             let name = spec.size.clone().unwrap_or_else(|| pr.description());
             (MemberProfile::Library { profile: spec }, name)
         }
-        (None, Some(v), None) => {
+        (None, Some(v), None, None, None) => {
             let id = sketch_id(s, Some(v), cmd, "profile_sketch")?;
             if Some(id) == path_sketch {
                 return Err(bad(cmd, "the profile sketch must not be the frame sketch"));
@@ -719,8 +728,13 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
             let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| "Member".into());
             (MemberProfile::Sketch { sketch: SketchId(id), profiles: super::feature_sketch_profiles(s, p, id, cmd)? }, name)
         }
+        (None, None, Some(v), None, None) => super::frame_profile_file::profile_from_file_param(cmd, v)?,
+        (None, None, None, Some(v), None) => super::frame_profile_file::profile_from_custom_param(cmd, v)?,
         _ => {
-            return Err(bad(cmd, "give `profile` (a built-in profile), `profile_sketch` (a sketch) or `library` (a library profile), one of them"));
+            return Err(bad(
+                cmd,
+                "give `profile` (a built-in profile), `profile_sketch` (a sketch), `profile_file` (a DXF or SolidCraft file), `profile_custom` or `library` (a library profile), one of them",
+            ));
         }
     };
     let anchor: Anchor = match p.get("anchor") {

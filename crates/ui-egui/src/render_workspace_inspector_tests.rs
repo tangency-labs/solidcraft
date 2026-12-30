@@ -137,7 +137,7 @@ fn render_settings_keeps_sections_collapsed_from_before_the_inset() {
     select_editor(&mut h.app, Editor::Scene);
     let ctx = crate::fonts::test_context();
     // Seed the two saved states in the original scroll area and editor scope.
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    let mut output = ctx.run_ui(Default::default(), |ui| {
         egui::ScrollArea::vertical().id_salt(("render_inspector", "scene", h.app.docs.active)).show(ui, |ui| {
             ui.scope(|ui| {
                 for section in ["render_quick_setup", "render_scene_stages"] {
@@ -147,10 +147,12 @@ fn render_settings_keeps_sections_collapsed_from_before_the_inset() {
             });
         });
     });
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    output.textures_delta.clear();
+    let mut output = ctx.run_ui(Default::default(), |ui| {
         crate::scenario::clear_handles();
         super::super::inspector_panel::shared_body(&mut h.app, ui);
     });
+    output.textures_delta.clear();
     ordered_sections(&["render.quick_setup", "render.scene_stages"], &h.app);
     assert!(crate::scenario::rect_of("render:quick:quality:quick").is_none());
     assert!(crate::scenario::rect_of("render:scene:look").is_none());
@@ -409,6 +411,35 @@ fn numerical_editor_saves_before_switch_and_keeps_navigation_camera_explicit() {
     assert_eq!(h.app.render_workspace.view.selection, super::super::RenderSelection::Shot("B".into()));
     assert_eq!(h.app.render_workspace.view.draft.width, 321);
     assert_eq!(h.app.session.doc.render.setups["A"].width, 123);
+}
+
+#[test]
+fn translated_draft_choices_fit_and_keep_the_current_shot() {
+    for language in ["es", "de", "fr"] {
+        let mut h = fixture();
+        h.call("ui.prefs", json!({"language":language}));
+        h.call("ui.resize", json!({"width":900,"height":560}));
+        h.app.render_workspace.view.name = "A".into();
+        setups::save(&mut h.app).unwrap();
+        h.app.run("render.settings.set", json!({"name":"B","set":{"width":321,"job":{"method":"raster"}}})).unwrap();
+        h.app.render_workspace.view.draft.width = 777;
+        request_action(&mut h.app, PendingAction::Switch("B".into()));
+        h.frames(3);
+        let rect = |name| crate::scenario::rect_of(name).unwrap();
+        let message = rect("dialog:report:render-pending-shot");
+        let discard = rect("dialog:apply");
+        let keep = rect("dialog:cancel");
+        let save = rect("dialog:ok");
+        assert!(message.bottom() <= discard.top() && discard.left() >= 0.0 && save.right() <= 900.0);
+        assert!(discard.right() <= keep.left() && keep.right() <= save.left() && save.bottom() <= 560.0);
+        if language == "es" {
+            assert!(discard.width() > 170.0, "Spanish discard label clipped: {discard:?}");
+        }
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert_eq!(h.app.render_workspace.view.name, "A");
+        assert_eq!(h.app.render_workspace.view.draft.width, 777);
+        assert!(!confirmation_open(&h.app));
+    }
 }
 
 #[test]

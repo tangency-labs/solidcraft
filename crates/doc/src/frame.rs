@@ -367,9 +367,9 @@ impl crate::walk::Walk for ProfileSpec {
 }
 
 pub use crate::eval::frame_member::{
-    LaterPieces, SectionView, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing, is_member_line,
-    is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names, member_of_body, member_parts, member_segments,
-    member_turns, members_cross, members_of_bodies, overlap_parent, section_view, sketch_point, sketch_section,
+    LaterPieces, SectionView, copy_line_ids, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing,
+    is_member_line, is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names, member_of_body, member_parts,
+    member_segments, member_turns, members_cross, members_of_bodies, overlap_parent, section_view, sketch_point, sketch_section,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};
@@ -395,6 +395,30 @@ pub fn parse_pair_id(id: &str) -> Option<u32> {
     id.strip_prefix("pair")?.parse::<u32>().ok().filter(|n| *n > 0 && pair_id(*n) == id)
 }
 
+/// Provenance of a custom frame section loaded from an external DXF or SolidCraft file.
+/// Kept for display and Edit Feature recall; the feature evaluates from its embedded `regions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ProfileSource {
+    /// Display file name (for example `"40x40-tslot.dxf"` or `"rails.scprt"`).
+    pub file_name: String,
+    /// Optional path to the source file on disk so Edit Feature can reload all available sections
+    /// without re-browsing; the feature still evaluates from its embedded `regions` if moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// Optional sketch name inside an external SolidCraft design or part file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch_name: Option<String>,
+    /// Optional DXF unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    /// Optional DXF layer allow-list active when the section was picked (`None` = all layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<String>>,
+    /// Selected enclosed area indices in the source file or sketch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<usize>,
+}
+
 /// Where a frame member's cross-section comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "source", rename_all = "snake_case")]
@@ -414,6 +438,14 @@ pub enum MemberProfile {
     /// A profile of the design's profile library (`Document::frame_profiles`), by id: editing the
     /// entry changes the members.
     LibraryProfile { id: String },
+    /// A custom section imported from an external DXF or SolidCraft design/part file, stored as
+    /// exact 2D regions in millimetres around its origin so the design stays self-contained.
+    Custom {
+        regions: Vec<Region2>,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ProfileSource>,
+    },
 }
 
 /// One member: the member a `FrameMember` feature lays on one of its lines. A member is known by
@@ -490,15 +522,36 @@ pub const MAX_TRIM_TARGETS: usize = 256;
 /// The largest weld gap (mm).
 pub const MAX_TRIM_GAP: f64 = 1000.0;
 
-/// Whether a Frame Trim to `to` with the weld gap `gap` (mm) offsets a target (#33587): only a gap
-/// above 0, and only for a body or a face's surface, which the member is coped to and which the gap
-/// moves towards it (`kernel::offset_tool`, `kernel::offset_surface`). A member, plane, point or
-/// line is met by a plane moved back by the gap, and a gap of 0 moves nothing. The evaluation
-/// copes with an offset, and a saved trim needs the offset family
-/// (`model_cache::required_family`), by this one test, so the two cannot drift apart.
+/// A weld gap on a cope needs the Offset family in saved models (#33587).
+/// Member stops use planes or an outside cylinder with the gap added to
+/// its radius. Neither uses a surface offset.
 #[must_use]
 pub fn trim_offsets(to: &[TrimTarget], gap: f64) -> bool {
     gap > 0.0 && to.iter().any(|t| matches!(t, TrimTarget::Body { .. } | TrimTarget::Surface { .. }))
+}
+
+/// A cut that must be replayed from uncut stock when the opposite end moves.
+/// The tip plane used for end selection cannot describe the missing material.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum FittedEnd {
+    Planes { stock: Plane, faces: Vec<Plane>, ridge: bool },
+    Cylinder { stock: Plane, tool: crate::frame_cope::Cylinder },
+}
+
+impl FittedEnd {
+    /// Distinct cut planes that actually left a face on this end.
+    /// Several rails can share a plane, or one can miss the section.
+    pub(crate) fn exposed_planes(&self, body: &solidcraft_kernel::Body) -> Vec<Plane> {
+        let Self::Planes { faces, .. } = self else { return Vec::new() };
+        let mut exposed = Vec::new();
+        for plane in faces {
+            let matches = |p: &Plane| plane.matches_oriented_face(p.origin, p.normal(), 1.0 - 1e-12, 1e-6);
+            if !exposed.iter().any(matches) && (0..body.face_count()).filter_map(|i| body.planar_face(i)).any(|p| matches(&p)) {
+                exposed.push(*plane);
+            }
+        }
+        exposed
+    }
 }
 
 /// A member as the model holds it after the features so far: its body, and where its ends are, so
@@ -512,6 +565,13 @@ pub struct MemberRecord {
     /// The plane each end (start, end) is cut in, its normal out of the member; none: square at
     /// its line's end.
     pub ends: [Option<Plane>; 2],
+    /// The cut at either tip that a single plane in `ends` cannot describe.
+    #[serde(default)]
+    pub(crate) fitted: [Option<FittedEnd>; 2],
+    /// A joint or notch made by Frame Member may not be reproducible
+    /// from two planes. Keep the stock just before fitting in that case.
+    #[serde(skip)]
+    pub(crate) joint_stock: Option<std::sync::Arc<crate::ModelBody>>,
     /// Shared body of the last member/trim build. Body identity detects even a symmetric
     /// rotation or a modification entirely inside the outline. Saved states preserve whether
     /// the live body still shares this shape; old caches are evaluated again.

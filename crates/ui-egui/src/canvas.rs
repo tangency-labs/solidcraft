@@ -1437,6 +1437,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         _ => false,
     };
     let mut focus = take_focus(ui.ctx(), d);
+    let scale = arrow_scale(ui.ctx());
     let half_height = app.cam.half_height();
     let grid_ctx = grid_draw_context(app, proj);
     let decimals = app.preferences.length_decimals;
@@ -1502,7 +1503,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             )
         });
         if let Some(tip) = ts {
-            handles.push(arrow_grab(bs, tip));
+            handles.push(arrow_grab(bs, tip, scale));
         }
         second_line = ts.map(|tip| (bs, tip));
         secondary_boxes.push(SecondaryCanvasBox {
@@ -1543,7 +1544,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         dragged2 = *distance2 != before || crate::motion::primary_dragging(ui.ctx(), egui::Id::unique("sc_manipulator2"));
     }
     if let Some(tip) = tip2 {
-        handles.push(arrow_grab(bs, tip));
+        handles.push(arrow_grab(bs, tip, scale));
     }
     if dragged2 {
         set_chamfer_editing(d, 1);
@@ -1571,7 +1572,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         // Text that is no length yet has no tip: the box stays beside the base, as Extent's
         // does, so typing goes on in it.
         if let Some(tip) = ts {
-            handles.push(arrow_grab(bs, tip));
+            handles.push(arrow_grab(bs, tip, scale));
         }
         secondary_boxes.push(SecondaryCanvasBox {
             field: SecondaryCanvasField::PatternExtent2,
@@ -1618,7 +1619,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 )
             });
             if let Some(tip) = ts {
-                handles.push(arrow_grab(bs, tip));
+                handles.push(arrow_grab(bs, tip, scale));
             }
             // A solid pattern's Spacing 2 has its box at the tip, as Spacing has (#8523); with
             // no tip it stays beside the base, below Extent 2's, so typing goes on in it.
@@ -1773,7 +1774,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             decimals,
             depth,
         ) {
-            handles.push(arrow_grab(bs, tip));
+            handles.push(arrow_grab(bs, tip, scale));
         }
         // Dragging the depth turns "through all" into a distance.
         if *depth != before {
@@ -1821,7 +1822,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             )
         });
         if let Some(tip) = ts {
-            handles.push(arrow_grab(bs, tip));
+            handles.push(arrow_grab(bs, tip, scale));
         }
         // Its own area and field, including while incomplete text has no arrow.
         secondary_boxes.push(SecondaryCanvasBox {
@@ -1844,7 +1845,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         let id = egui::Id::unique("sc_manipulator_extent");
         let ts = extent_arrow(doc, ui, painter, proj, (base, bs, n), sides1, id, half_height, grid_ctx, decimals, second_inks(), extent);
         if let Some(tip) = ts {
-            handles.push(arrow_grab(bs, tip));
+            handles.push(arrow_grab(bs, tip, scale));
         }
         secondary_boxes.push(SecondaryCanvasBox {
             field: SecondaryCanvasField::PatternExtent1,
@@ -1876,7 +1877,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // A placement marker at the base: the arrow stands above it and the base dot is the marker's.
     // A sketch corner's arrow starts past the corner point, which a click still picks or lets go (#38923).
     let clear = match &d.kind {
-        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => ARROW_TIP,
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => ARROW_TIP * scale,
         _ => crate::place_gizmo::arrow_clearance(app, d),
     };
     // While an extrude's arrow is dragged, the flat faces it can stop at (#2398).
@@ -1915,6 +1916,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
         _ => None,
     };
+    let keep_clear = matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }));
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1962,6 +1964,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 l: half + baseline,
                 signed,
                 clear_px: clear,
+                keep_clear,
                 look: look1,
                 max: blend_cap,
                 head_on_value,
@@ -1998,7 +2001,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 measure_end(painter, bs);
                 dot_drawn = true;
             }
-            handles.push(arrow_grab(bs, ts));
+            handles.push(arrow_grab(bs, ts, scale));
             if along_arrow {
                 anchor = ts;
                 past_tip = Some((bs, ts));
@@ -2047,8 +2050,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let size = box_size(ui, egui::Id::unique("sc_canvas_area"), label, note.as_deref());
     let rect = match past_tip {
         Some((from, ts)) => {
-            place.handles = Some(arrow_grab(from, ts));
-            keep_in_view(past_arrow(from, ts, size), place.view)
+            place.handles = Some(arrow_grab(from, ts, scale));
+            keep_in_view(past_arrow(from, ts, size, scale), place.view)
         }
         None => rect_at(box_at, egui::Align2::LEFT_TOP, size),
     };
@@ -2829,12 +2832,38 @@ pub(crate) fn box_size(ui: &egui::Ui, area: egui::Id, label: &str, note: Option<
     if size.is_finite() && size.x > 0.0 && size.y > 0.0 { size } else { crate::sketch_dims::BOX }
 }
 
-/// How far (logical points) from an arrow's stem a press still takes the arrow.
+/// The `drag_arrow_scale` values Preferences › Tools offers and the arrows honour (#38924).
+pub(crate) const ARROW_SCALES: std::ops::RangeInclusive<f32> = 1.0..=2.0;
+
+/// Where the frame's `drag_arrow_scale` is kept for the code that draws and takes the arrows.
+fn arrow_scale_id() -> egui::Id {
+    egui::Id::unique("sc_drag_arrow_scale")
+}
+
+/// Sets how large this frame's drag arrows are drawn and taken, a multiple of their usual size.
+/// A value outside [`ARROW_SCALES`] (a hand-edited settings file) is brought into it.
+pub(crate) fn set_arrow_scale(ctx: &egui::Context, scale: f32) {
+    let scale = if scale.is_finite() { scale.clamp(*ARROW_SCALES.start(), *ARROW_SCALES.end()) } else { 1.0 };
+    ctx.data_mut(|d| d.insert_temp(arrow_scale_id(), scale));
+}
+
+/// How large drag arrows are drawn and taken ([`set_arrow_scale`]).
+pub(crate) fn arrow_scale(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp(arrow_scale_id())).unwrap_or(1.0)
+}
+
+/// How far (logical points) from an arrow's stem a press still takes the arrow, at the usual size.
 const ARROW_STEM_REACH: f32 = 6.0;
 
-/// Where a press takes an extrude's base dot at `bs`.
-fn base_dot_area(bs: Pos2) -> egui::Rect {
-    egui::Rect::from_center_size(bs, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH))
+/// The shortest an arrow is drawn however small its value (logical points), at the usual size.
+const ARROW_SHORTEST: f32 = 40.0;
+
+/// The ring round the tip of an arrow under the pointer, at the usual size.
+const ARROW_HOT_RING: f32 = 8.0;
+
+/// Where a press takes an extrude's base dot at `bs`, with arrows drawn at `scale`.
+fn base_dot_area(bs: Pos2, scale: f32) -> egui::Rect {
+    egui::Rect::from_center_size(bs, egui::Vec2::splat(2.0 * ARROW_STEM_REACH * scale))
 }
 
 /// An extrude's base dot offsets it along `n2` (#25590): One Side becomes Two Sides with the
@@ -2857,11 +2886,11 @@ fn drag_base_dot(
     }
     // Like the arrows: hovered or pressed on (a finger or pen has no hover before its press), and
     // only the primary button, so a pan or orbit that starts on the dot moves the view.
-    let hit = base_dot_area(bs);
+    let id = egui::Id::unique("sc_base_dot");
+    let hit = base_dot_area(bs, crate::motion::reach_scale(ui.ctx(), id, crate::motion::Reach::Area(base_dot_area(bs, 1.0)), arrow_scale(ui.ctx())));
     let pressed_on = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| hit.contains(p));
     let area = if pressed_on || ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| hit.contains(p)) { hit } else { egui::Rect::NOTHING };
-    let r =
-        crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, egui::Id::unique("sc_base_dot"), egui::Sense::DRAG), pressed_on));
+    let r = crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, id, egui::Sense::DRAG), pressed_on));
     crate::scenario::publish_handle("base_dot", bs);
     if r.hovered() || r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -2906,22 +2935,27 @@ fn reversed_direction(direction: usize) -> Option<usize> {
     }
 }
 
-/// The square about an arrow's tip a press takes the arrow in (logical points).
+/// The square about an arrow's tip a press takes the arrow in (logical points), at the usual size.
 const ARROW_TIP: f32 = 20.0;
+
+/// Where a press takes an arrow by its tip at `ts`, with arrows drawn at `scale`.
+fn arrow_tip_area(ts: Pos2, scale: f32) -> egui::Rect {
+    egui::Rect::from_center_size(ts, egui::Vec2::splat(ARROW_TIP * scale))
+}
 
 /// The room a value box placed past an arrow leaves around where a press takes the arrow.
 const ARROW_BOX_GAP: f32 = 12.0;
 
 /// Where a press takes the arrow from `from` to its tip `ts`: the tip's square and the stem's
-/// reach, as one rectangle.
-fn arrow_grab(from: Pos2, ts: Pos2) -> egui::Rect {
-    egui::Rect::from_center_size(ts, vec2(ARROW_TIP, ARROW_TIP)).union(egui::Rect::from_two_pos(from, ts).expand(ARROW_STEM_REACH))
+/// reach, as one rectangle, with arrows drawn at `scale`.
+fn arrow_grab(from: Pos2, ts: Pos2, scale: f32) -> egui::Rect {
+    arrow_tip_area(ts, scale).union(egui::Rect::from_two_pos(from, ts).expand(ARROW_STEM_REACH * scale))
 }
 
 /// Where a value box of `size` goes past the tip of the arrow from `from` to `ts`: beyond the
 /// end the arrow points at, centred on its line, and [`ARROW_BOX_GAP`] clear of
 /// [`arrow_grab`].
-fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
+fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2, scale: f32) -> egui::Rect {
     let u = Some((ts - from).normalized()).filter(|u| u.is_finite() && u.length() > 0.5).unwrap_or(vec2(0.0, -1.0));
     let pivot = match (u.x.abs() > u.y.abs(), u.x > 0.0, u.y > 0.0) {
         (true, true, _) => egui::Align2::LEFT_CENTER,
@@ -2929,8 +2963,8 @@ fn past_arrow(from: Pos2, ts: Pos2, size: egui::Vec2) -> egui::Rect {
         (false, _, true) => egui::Align2::CENTER_TOP,
         (false, _, false) => egui::Align2::CENTER_BOTTOM,
     };
-    let grab = arrow_grab(from, ts).expand(ARROW_BOX_GAP);
-    let mut rect = rect_at(ts + u * (ARROW_TIP * 0.5 + ARROW_BOX_GAP), pivot, size);
+    let grab = arrow_grab(from, ts, scale).expand(ARROW_BOX_GAP);
+    let mut rect = rect_at(ts + u * (ARROW_TIP * scale * 0.5 + ARROW_BOX_GAP), pivot, size);
     for _ in 0..16 {
         if !rect.intersects(grab) {
             break;
@@ -3115,6 +3149,7 @@ fn extent_arrow(
         l: l * scale,
         signed: false,
         clear_px: 0.0,
+        keep_clear: false,
         look: ArrowLook::Plain,
         max: None,
         head_on_value: false,
@@ -3157,7 +3192,7 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false };
+    let line = ArrowLine { base, bs, n, l, signed, clear_px, keep_clear: false, look, max: None, head_on_value, give_way: None, base_dot: false };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -3215,6 +3250,7 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             l: length,
             signed: false,
             clear_px: 0.0,
+            keep_clear: false,
             look: ArrowLook::Plain,
             max: None,
             head_on_value: false,
@@ -3319,6 +3355,7 @@ fn weld_extent_on_path(
     let length_of =
         |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
     let mut grips = Vec::new();
+    let scale = arrow_scale(ui.ctx());
     // an arrow with its head `at` mm along: how far along a drag takes it, and whether it runs free
     let mut arrow = |name: &str, at: f64, [rest, hot]: [Color32; 2]| -> Option<(f64, bool)> {
         let at = at.clamp(0.0, total);
@@ -3327,15 +3364,16 @@ fn weld_extent_on_path(
         let way = (path_point_at(&screen, at + near)? - path_point_at(&screen, at - near)?).normalized();
         // a path seen end on has no direction on screen
         let way = if way == egui::Vec2::ZERO { vec2(1.0, 0.0) } else { way };
-        let grip = egui::Rect::from_center_size(head, vec2(ARROW_TIP, ARROW_TIP));
-        let r = crate::motion::handle(ui, grip, egui::Id::unique(name), egui::Sense::DRAG);
+        let id = egui::Id::unique(name);
+        let grip = arrow_tip_area(head, crate::motion::reach_scale(ui.ctx(), id, crate::motion::Reach::Area(arrow_tip_area(head, 1.0)), scale));
+        let r = crate::motion::handle(ui, grip, id, egui::Sense::DRAG);
         crate::scenario::publish_handle(name, head);
-        grips.push(grip);
+        grips.push(arrow_tip_area(head, scale));
         let lit = r.hovered() || r.dragged();
         let colour = if lit { hot } else { rest };
-        arrow_wide(painter, head - way * 40.0, head, colour, 2.0);
+        arrow_wide(painter, head - way * (ARROW_SHORTEST * scale), head, colour, 2.0);
         if lit {
-            painter.circle_stroke(head, 8.0, Stroke::new(1.5, colour));
+            painter.circle_stroke(head, ARROW_HOT_RING * scale, Stroke::new(1.5, colour));
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
         if !r.dragged() {
@@ -3556,6 +3594,7 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         l: span.length,
         signed: false,
         clear_px: 0.0,
+        keep_clear: false,
         look: ArrowLook::Plain,
         max: Some(high - begin),
         head_on_value: false,
@@ -3593,6 +3632,8 @@ struct ArrowLine {
     l: f64,
     signed: bool,
     clear_px: f32,
+    /// The head stays past `clear_px` on screen in a slanted view too: the arrow is drawn longer.
+    keep_clear: bool,
     look: ArrowLook,
     /// The most a drag may reach: a blend's largest size that fits ([`blend_drag_cap`]).
     max: Option<f64>,
@@ -3683,9 +3724,21 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, keep_clear, look, max, head_on_value, give_way, base_dot } = line;
+    let scale = arrow_scale(ui.ctx());
     let mut stopped = None;
-    let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+    // The shortest arrow, longer when the arrows are drawn larger, so that its head fits on it.
+    let shortest = f64::from(ARROW_SHORTEST * scale + clear_px);
+    let mut min = shortest * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+    // Seen at a slant the shortest arrow is shorter on screen, and its head would cover what it is
+    // to keep clear: it is drawn as long as it would be seen square on, or not at all end on.
+    if keep_clear {
+        let seen = f64::from((proj.to_screen(base + n * min)? - bs).length()) / shortest;
+        if seen < 0.05 {
+            return None;
+        }
+        min /= seen.min(1.0);
+    }
     // The arrow's tail and head on screen for a value.
     let ends = |length: f64| {
         let (tail, head) = arrow_ends(base, n, length, min, head_on_value);
@@ -3697,7 +3750,11 @@ fn drag_arrow_to(
     let start = |tail: Pos2, ts: Pos2| {
         if clear_px > 0.0 && (ts - tail).length() > clear_px { tail + (ts - tail).normalized() * clear_px } else { tail }
     };
-    let at_tip = egui::Rect::from_center_size(ts, vec2(ARROW_TIP, ARROW_TIP));
+    // Where the larger reach would take a press from a handle under the pointer, it is the usual one.
+    let usual = crate::motion::Reach::Arrow { from: start(tail, ts), to: ts, stem: ARROW_STEM_REACH, tip: ARROW_TIP * 0.5 };
+    let taken_at = crate::motion::reach_scale(ui.ctx(), id, usual, scale);
+    let reach = ARROW_STEM_REACH * taken_at;
+    let at_tip = arrow_tip_area(ts, taken_at);
     // Over the stem, the arrow answers where the pointer is. A placement handle the arrow crosses
     // (the turn ring's grip) keeps the pointer: the arrow then answers nowhere.
     let hover = ui.input(|i| i.pointer.hover_pos());
@@ -3706,22 +3763,24 @@ fn drag_arrow_to(
     let other = give_way.filter(|(from, to)| {
         (*to - *from).length() < (ts - tail).length() && to_segment(*to, tail, ts) <= ARROW_STEM_REACH && !ui.ctx().is_being_dragged(id)
     });
+    // Past this arrow's usual reach, another's larger one has the press only where it is as near.
+    let shared = |p: Pos2, away: f32| !usual.contains(p) && away <= to_segment(p, start(tail, ts), ts);
     let on_other = |p: Pos2| {
         other.is_some_and(|(from, to)| {
-            egui::Rect::from_center_size(to, vec2(ARROW_TIP, ARROW_TIP)).contains(p) || to_segment(p, from, to) <= ARROW_STEM_REACH
+            let away = to_segment(p, from, to);
+            let taken = |scale: f32| arrow_tip_area(to, scale).contains(p) || away <= ARROW_STEM_REACH * scale;
+            taken(1.0) || (shared(p, away) && taken(scale))
         })
     };
-    let on_dot = |p: Pos2| base_dot && base_dot_area(bs).contains(p);
+    let on_dot =
+        |p: Pos2| base_dot && (base_dot_area(bs, 1.0).contains(p) || (shared(p, to_segment(p, bs, bs)) && base_dot_area(bs, scale).contains(p)));
     let on_handle = hover.is_some_and(|p| crate::place_gizmo::drawn_at(p) || on_other(p) || on_dot(p));
-    let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(tail, ts), ts) <= ARROW_STEM_REACH);
-    let area = if on_handle {
-        egui::Rect::NOTHING
-    } else {
-        on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, vec2(2.0 * ARROW_STEM_REACH, 2.0 * ARROW_STEM_REACH)))
-    };
-    let press_on_stem = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| {
-        !crate::place_gizmo::drawn_at(p) && !on_dot(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= ARROW_STEM_REACH
-    });
+    let on_stem = hover.filter(|p| !on_handle && !at_tip.contains(*p) && to_segment(*p, start(tail, ts), ts) <= reach);
+    let area =
+        if on_handle { egui::Rect::NOTHING } else { on_stem.map_or(at_tip, |p| egui::Rect::from_center_size(p, egui::Vec2::splat(2.0 * reach))) };
+    let press_on_stem = ui
+        .input(|i| i.pointer.press_origin())
+        .is_some_and(|p| !crate::place_gizmo::drawn_at(p) && !on_dot(p) && !at_tip.contains(p) && to_segment(p, start(tail, ts), ts) <= reach);
     // Taken presses are the primary button's; what egui reads back for them is filtered again.
     let r = crate::motion::primary_only(take_press(ui, crate::motion::handle(ui, area, id, egui::Sense::DRAG), on_stem.is_some() && press_on_stem));
     let double = r.contains_pointer() && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
@@ -3793,7 +3852,7 @@ fn drag_arrow_to(
     };
     arrow_wide(painter, start(tail, ts), ts, col, width);
     if hot {
-        painter.circle_stroke(ts, 8.0, Stroke::new(1.5, col));
+        painter.circle_stroke(ts, ARROW_HOT_RING * scale, Stroke::new(1.5, col));
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
     Some((ts, stopped, double))
@@ -5323,7 +5382,7 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32) {
     arrow_wide(painter, a, b, col, 2.0);
 }
 
-/// [`arrow`] with a stem `width` points wide.
+/// [`arrow`] with a stem `width` points wide at the usual size, drawn at [`arrow_scale`].
 pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, width: f32) {
     let v = b - a;
     let l = v.length();
@@ -5332,8 +5391,9 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
     }
     let u = v / l;
     let n = vec2(-u.y, u.x);
-    painter.line_segment([a, b], Stroke::new(width, col));
-    let head = 11.0f32.min(l * 0.6);
+    let scale = arrow_scale(painter.ctx());
+    painter.line_segment([a, b], Stroke::new(width * scale, col));
+    let head = (11.0 * scale).min(l * 0.6);
     painter.add(egui::Shape::convex_polygon(vec![b, b - u * head + n * head * 0.45, b - u * head - n * head * 0.45], col, Stroke::NONE));
 }
 
@@ -5640,7 +5700,7 @@ mod tests {
     fn a_value_box_clears_a_window_and_arrow_near_either_viewport_wall() {
         let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
         let dialog = egui::Rect::from_min_max(egui::pos2(720.0, 200.0), egui::pos2(1000.0, 500.0));
-        let arrow = arrow_grab(egui::pos2(650.0, 330.0), egui::pos2(690.0, 350.0));
+        let arrow = arrow_grab(egui::pos2(650.0, 330.0), egui::pos2(690.0, 350.0), 1.0);
         let field = egui::Rect::from_min_size(egui::pos2(704.0, 338.0), egui::vec2(140.0, 24.0));
         for mirror in [false, true] {
             let reflected = |r: egui::Rect| {
@@ -5667,7 +5727,7 @@ mod tests {
         let view = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1000.0, 700.0));
         let base = egui::pos2(500.0, 350.0);
         let tips = [egui::pos2(50.0, 5.0), egui::pos2(950.0, 695.0)];
-        let handles = tips.map(|tip| arrow_grab(base, tip));
+        let handles = tips.map(|tip| arrow_grab(base, tip, 1.0));
         let field = egui::Rect::from_min_size(tips[1] + egui::vec2(14.0, -12.0), egui::vec2(140.0, 24.0));
         let kept = clear_of_dialog(field, BoxPlace { view: Some(view), handle_obstacles: &handles, ..Default::default() });
         assert!(view.contains_rect(kept), "field remains in the viewport: {kept:?}");
@@ -5687,7 +5747,7 @@ mod tests {
         let dialog = egui::Rect::from_min_max(egui::pos2(420.0, 400.0), egui::pos2(780.0, 700.0));
         let base = egui::pos2(900.0, 350.0);
         let tips = [egui::pos2(350.0, 205.0), egui::pos2(990.0, 695.0)];
-        let handles = tips.map(|tip| arrow_grab(base, tip));
+        let handles = tips.map(|tip| arrow_grab(base, tip, 1.0));
         let field = egui::Rect::from_min_size(tips[1] + egui::vec2(14.0, -12.0), egui::vec2(140.0, 24.0));
         let kept = clear_of_dialog(field, BoxPlace { dialog: Some(dialog), view: Some(view), handle_obstacles: &handles, ..Default::default() });
         assert!(view.contains_rect(kept), "field remains in the viewport: {kept:?}");
@@ -6089,7 +6149,7 @@ mod tests {
         let field = egui::Rect::from_min_size(tip + vec2(14.0, -12.0), size);
         // The taper handle, 40 px to the screen-right of the tip, inside the old box.
         let taper = egui::Rect::from_center_size(tip + vec2(36.0, 0.0), vec2(16.0, 16.0));
-        let grab = arrow_grab(from, tip);
+        let grab = arrow_grab(from, tip, 1.0);
         assert!(field.intersects(taper), "the case overlaps the handle: {field:?} {taper:?}");
         assert!(!field.intersects(dialog));
         let handles = [grab, taper];
@@ -6125,7 +6185,7 @@ mod tests {
                 let tip = crate::scenario::handle_at("arrow").unwrap_or_else(|| panic!("{plane} from {back:?}: no arrow"));
                 let field = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).unwrap_or_else(|| panic!("{plane}: no distance box"));
                 let base = h.at(&serde_json::json!({"world": [0, 0, 0]})).map(|p| egui::pos2(p[0] as f32, p[1] as f32)).unwrap();
-                let grab = arrow_grab(base, tip);
+                let grab = arrow_grab(base, tip, 1.0);
                 assert!(!field.intersects(grab.expand(4.0)), "{plane} fov {fov} from {back:?}: the box {field:?} covers the arrow {grab:?}");
                 assert!(field.center().distance(tip) < 260.0, "{plane} fov {fov} from {back:?}: the box {field:?} is far from the tip {tip:?}");
                 if let Some(window) = h.app.viewport.dialog_rect {
@@ -6143,12 +6203,12 @@ mod tests {
         let ts = egui::pos2(500.0, 400.0);
         for k in 0..32 {
             let a = k as f32 * std::f32::consts::TAU / 32.0;
-            for len in [0.0, 40.0, 120.0] {
+            for (len, scale) in [0.0, 40.0, 120.0].into_iter().flat_map(|len| [(len, 1.0), (len, 2.0)]) {
                 let from = ts - vec2(a.det_cos(), a.det_sin()) * len;
-                let rect = past_arrow(from, ts, size);
+                let rect = past_arrow(from, ts, size, scale);
                 assert!((rect.size() - size).length() < 1e-3, "{rect:?}");
-                let grab = arrow_grab(from, ts).expand(ARROW_BOX_GAP - 0.5);
-                assert!(!rect.intersects(grab), "angle {a}, length {len}: the box {rect:?} meets the arrow's grab {grab:?}");
+                let grab = arrow_grab(from, ts, scale).expand(ARROW_BOX_GAP - 0.5);
+                assert!(!rect.intersects(grab), "angle {a}, length {len}, scale {scale}: the box {rect:?} meets the arrow's grab {grab:?}");
             }
         }
     }
@@ -6172,7 +6232,7 @@ mod tests {
                 let tip = crate::scenario::handle_at("arrow").expect("the section's arrow");
                 let base = h.at(&serde_json::json!({"world": [0, 0, 0]})).map(|p| egui::pos2(p[0] as f32, p[1] as f32)).unwrap();
                 let field = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_canvas_area"))).expect("the distance box");
-                let grab = arrow_grab(base, tip);
+                let grab = arrow_grab(base, tip, 1.0);
                 assert!(!field.intersects(grab.expand(ARROW_STEM_REACH)), "view {view:?} at {distance}: the box {field:?} meets the arrow {grab:?}");
             }
         }

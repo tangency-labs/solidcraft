@@ -78,19 +78,20 @@ fn save_library(app: &mut SolveApp, token: Arc<()>, overwrite: bool) {
     app.pick_save("my-library.solidcraft-library.json", &["json"], move |app, path| {
         let Some(path) = path else { return };
         if !Arc::ptr_eq(&origin, &app.session.doc) {
-            app.set_status("The library export document changed while choosing its destination", true);
+            app.set_status(tr!(app, "library.export_design_changed"), true);
             return;
         }
         match app.run("library.export", json!({"path":path,"overwrite":overwrite})) {
             Ok(result) => {
                 let parsed = result.get("catalog").cloned().and_then(|v| serde_json::from_value::<Catalog>(v).ok()).map(display_order);
                 let count = parsed.as_ref().map_or(0, |c| c.entries.len());
+                let note = tr!(app, "library.saved", count = &count.to_string());
                 if let Some(k) = editor(app, &token) {
                     k.local.path = path;
                     k.local.catalog = parsed;
                     k.local.selected = None;
                     k.local.search.clear();
-                    k.note = Some(format!("Saved {count} reusable definitions. The design is unchanged."));
+                    k.note = Some(note);
                 }
             }
             Err(error) => {
@@ -129,7 +130,7 @@ fn export(app: &mut SolveApp, k: &mut Ap, path: String, overwrite: bool) {
             k.local.catalog = parsed;
             k.local.selected = None;
             k.local.search.clear();
-            format!("Saved {count} reusable definitions. The design is unchanged.")
+            tr!(app, "library.saved", count = &count.to_string())
         }
         Err(error) => error,
     });
@@ -160,6 +161,7 @@ pub(crate) fn local_looks(k: &Ap) -> Vec<crate::dialogs_appearance::Look> {
                 color: look.color,
                 opacity: look.opacity,
                 pbr: look.pbr,
+                emissive: None,
             }),
             _ => None,
         })
@@ -174,7 +176,7 @@ fn catalog_name(k: &Ap) -> String {
 fn load(app: &mut SolveApp, library: &mut LocalLibrary) -> Result<String, String> {
     let result = app.run("library.inspect", json!({"path":library.path}))?;
     let catalog: Catalog = serde_json::from_value(result.get("catalog").cloned().ok_or("Library response is missing")?).map_err(|e| e.to_string())?;
-    let note = format!("Opened {} ({} entries)", catalog.name, catalog.entries.len());
+    let note = tr!(app, "library.opened", name = &catalog.name, count = &catalog.entries.len().to_string());
     library.catalog = Some(display_order(catalog));
     library.selected = None;
     library.search.clear();
@@ -370,6 +372,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[
                     k.color = look.color;
                     k.opacity = look.opacity;
                     k.pbr = look.pbr;
+                    k.emissive = None;
                     k.look = Some(look.name.clone());
                     k.preset_id = None;
                     k.remove_override = false;
