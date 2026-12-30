@@ -8,7 +8,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::ids::ObjectId;
-use solidcraft_geom::MeshGeom;
+use solidcraft_geom::{MeshGeom, Vec3Geom};
 
 use crate::{EngineError, Sel, Session};
 
@@ -2210,6 +2210,176 @@ fn editing_a_feature_refuses_a_number_a_design_file_cannot_hold() {
     assert!(reopens(&s), "a corner at the limit opens again");
     run(&mut s, "timeline.edit", json!({"feature": "Other", "set": {"corner": [30, 0, 0]}}));
     assert!(reopens(&s));
+}
+
+fn checkpoint_plate(s: &mut Session, edges: Value) {
+    run(s, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+    run(s, "sketch.line", json!({"points":[[0,0],[100,0],[100,40],[60,40],[60,70],[0,70]],"closed":true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch":"Outline","distance":15,"operation":"new_body","name":"Plate","body_name":"Bracket"}));
+    run(s, "solid.fillet", json!({"edges":edges,"radius":"5 mm","name":"Corner rounds"}));
+}
+
+fn remove_plate_step(s: &mut Session) {
+    run(s, "sketch.edit", json!({"sketch":"Outline"}));
+    run(s, "sketch.delete", json!({"entities":["l2","l3","l4","l5"]}));
+    run(s, "sketch.line", json!({"points":["l1.end",[100,70],"l6.start"]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+#[test]
+fn inspect_pick_replays_an_isolated_prefix_with_the_session_cache_and_validation() {
+    use solidcraft_kernel::Validation;
+    let mut s = Session::default();
+    checkpoint_plate(&mut s, json!([[100, 40, 7]]));
+    let marker = s.doc.marker;
+    let mut prefix = (*s.doc).clone();
+    prefix.marker = Some(2);
+    for mode in [Validation::Off, Validation::EachStep, Validation::EachFeature] {
+        s.set_validation(mode);
+        let model = crate::cmd::pick_history::replay(&s, &prefix);
+        assert_eq!(model.validation(), mode);
+        assert!(Arc::ptr_eq(&model.cache, &s.model.cache));
+        assert!(model.result(2).unwrap().error.is_none());
+        assert_eq!(s.doc.marker, marker);
+    }
+}
+
+#[test]
+fn inspect_pick_worker_returns_evidence_without_restoring_the_checkpoint() {
+    use crate::browser_ahead::{Mirror, pick_answer, pick_request};
+    let mut s = Session::default();
+    s.set_validation(solidcraft_kernel::Validation::Off);
+    checkpoint_plate(&mut s, json!([[100, 40, 7]]));
+    let checkpoint = s.checkpoint();
+    remove_plate_step(&mut s);
+    let broken = s.checkpoint();
+    let original = s.doc.clone();
+    let mut worker = Mirror::default();
+    let mut p = json!({"feature":"Corner rounds","index":0,"checkpoint":checkpoint,"path":[],"outline":true});
+    let request = pick_request(&s, &p).unwrap();
+    let reply = worker.answer(&request).unwrap();
+    let found = pick_answer(&reply).unwrap();
+    let direct = run(&mut s, "timeline.inspect_pick", p.clone());
+    assert_eq!(found.checkpoint, checkpoint);
+    assert_eq!(direct["name"], found.name);
+    assert_eq!(direct["source_feature"], found.source_feature);
+    assert_eq!(direct["point_mm"], json!(found.point_mm));
+    assert!(found.before.iter().any(|line| line.picked));
+    assert!(!found.now.is_empty() && found.now.iter().all(|line| !line.picked));
+    assert!(worker.answer(&request[..request.len() - 1]).is_err());
+    assert!(pick_answer(&reply[..reply.len() - 1]).is_err());
+    p["checkpoint"] = json!(broken);
+    assert!(pick_answer(&worker.answer(&pick_request(&s, &p).unwrap()).unwrap()).is_err());
+    p["checkpoint"] = json!(s.internal_checkpoint());
+    assert!(pick_request(&s, &p).is_err());
+    assert!(Arc::ptr_eq(&s.doc, &original));
+}
+
+#[test]
+fn inspect_pick_uses_the_checkpoint_input_and_leaves_history_alone() {
+    let mut s = Session::default();
+    let absent = s.checkpoint();
+    checkpoint_plate(&mut s, json!([[100, 40, 7], [60, 40, 7], [60, 70, 7], [0, 70, 7]]));
+    run(&mut s, "solid.draft", json!({"faces":[[80,40,7],[60,55,7]],"neutral":"XY","angle":"2 deg","name":"Side draft"}));
+    let intact = s.checkpoint();
+    remove_plate_step(&mut s);
+    let broken = s.checkpoint();
+    run(&mut s, "timeline.rename", json!({"feature":"Plate","name":"Edited plate"}));
+    s.selection = vec![Sel::Feature { id: 2 }];
+    let doc = s.doc.clone();
+    let snapshot = |s: &Session| (s.revision, s.selection.clone(), s.undo.len(), s.redo.len(), s.checkpoints().collect::<Vec<_>>());
+    let saved = snapshot(&s);
+    let command = "timeline.inspect_pick";
+    for (feature, input, name, x) in [("Corner rounds", "edges", "F2:side:l2|F2:side:l3", 100.0), ("Side draft", "faces", "F2:side:l3", 80.0)] {
+        let mut p = json!({"feature":feature,"index":0,"checkpoint":broken,"outline":true});
+        assert!(s.execute(command, &p).is_err());
+        assert_eq!(snapshot(&s), saved);
+        p["checkpoint"] = json!(absent);
+        assert!(s.execute(command, &p).is_err());
+        assert_eq!(snapshot(&s), saved);
+        p["checkpoint"] = json!(intact);
+        let hit = run(&mut s, command, p.clone());
+        assert_eq!(hit["checkpoint"], intact);
+        assert_eq!(hit["input"], input);
+        assert_eq!(hit["name"], name);
+        assert_eq!(hit["source_feature"], 2);
+        let point: [f64; 3] = serde_json::from_value(hit["point_mm"].clone()).unwrap();
+        assert!(Vec3::new(point[0], point[1], point[2]).dist(Vec3::new(x, 40.0, 7.0)) < 1e-7);
+        assert!(hit["before"].as_array().unwrap().iter().any(|line| line["picked"] == true));
+        assert_eq!(s.ahead_for(&[(command.into(), p.clone())]).replies(&[(command.into(), p)]).pop().unwrap().unwrap(), hit);
+        assert_eq!(snapshot(&s), saved);
+        assert!(Arc::ptr_eq(&s.doc, &doc));
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.feature(2).unwrap().name, "Plate");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.feature(2).unwrap().name, "Edited plate");
+}
+
+#[test]
+fn inspect_pick_checks_the_slot_and_document_even_when_names_match() {
+    let mut s = Session::default();
+    checkpoint_plate(&mut s, json!([[100, 40, 7], [0, 0, 7]]));
+    let internal = s.internal_checkpoint();
+    let checkpoint = s.checkpoint();
+    remove_plate_step(&mut s);
+    let cmd = "timeline.inspect_pick";
+    let p = json!({"feature":"Corner rounds","index":0,"checkpoint":checkpoint});
+    let hit = run(&mut s, cmd, p.clone());
+    assert_eq!(hit["index"], 0);
+    assert!(hit.get("before").is_none() && hit.get("now").is_none());
+    assert_eq!(crate::cmd::pick_history::checkpoints(&s).collect::<Vec<_>>(), vec![checkpoint]);
+    assert!(s.execute(cmd, &json!({"feature":"Corner rounds","index":0,"checkpoint":internal})).is_err());
+    assert!(s.execute(cmd, &json!({"feature":"Corner rounds","index":0,"checkpoint":checkpoint,"path":null})).is_err());
+    for index in [1, 2] {
+        assert!(s.execute(cmd, &json!({"feature":"Corner rounds","index":index,"checkpoint":checkpoint})).is_err());
+    }
+    // An identical solid copied into the same slot by a different producer cannot stand in for the source.
+    let id = s.doc.find_feature("Corner rounds").unwrap().id;
+    let pos = s.model.results.iter().position(|r| r.id == id).unwrap();
+    Arc::make_mut(&mut s.model.results[pos - 1].state).bodies[0].feature += 1000;
+    assert!(s.execute(cmd, &p).unwrap_err().to_string().contains("original input body"));
+    let identical = Session::new((*s.doc).clone());
+    s.replace_design(identical);
+    s.refresh();
+    assert!(s.execute(cmd, &p).unwrap_err().to_string().contains("user checkpoint"));
+}
+
+#[test]
+fn inspect_pick_requires_the_same_placed_source() {
+    let mut s = Session::default();
+    let created = run(&mut s, "component.create", json!({"name":"Part"}));
+    let part = created["component"].as_u64().unwrap();
+    let first = created["occurrence"].as_u64().unwrap();
+    checkpoint_plate(&mut s, json!([[100, 40, 7]]));
+    let shift = solidcraft_doc::rigid(Vec3::new(0.0, 0.0, 90.0), Vec3::ZERO, Vec3::Z, 0.0);
+    let copy = s.doc_mut().add_occurrence(part, 0, shift).unwrap();
+    s.refresh();
+    let checkpoint = s.checkpoint();
+    remove_plate_step(&mut s);
+    let cmd = "timeline.inspect_pick";
+    let id = s.doc.features.iter().find(|f| f.name == "Corner rounds").unwrap().id;
+    let mut p = json!({"feature":id,"index":0,"checkpoint":checkpoint});
+    assert!(s.execute(cmd, &p).is_err(), "two placements need an explicit path");
+    p["path"] = json!([]);
+    assert!(s.execute(cmd, &p).is_err(), "the root is not the part");
+    p["path"] = json!([first]);
+    let original = run(&mut s, cmd, p.clone());
+    assert_eq!(original["path"], json!([first]));
+    assert_eq!(original["point_mm"], json!([100.0, 40.0, 7.0]));
+    p["path"] = json!([copy]);
+    let hit = run(&mut s, cmd, p.clone());
+    assert_eq!(hit["component"], part);
+    assert_eq!(hit["source_feature"], original["source_feature"]);
+    assert_eq!(hit["path"], json!([copy]));
+    assert_eq!(hit["point_mm"], json!([100.0, 40.0, 97.0]));
+    s.pending_moves.insert(copy, shift);
+    assert!(crate::browser_ahead::pick_request(&s, &p).is_err());
+    s.pending_moves.remove(&copy);
+    s.doc_mut().occurrences.retain(|o| o.id != copy);
+    s.refresh();
+    assert!(s.execute(cmd, &p).is_err());
 }
 
 /// `timeline.inspect` gives the names a feature follows its picks by in `pick_names`, as the

@@ -5428,18 +5428,7 @@ impl Session {
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
-        let evaluated = if let Some(inputs) = self.captured_drag_inputs() {
-            // Run every feature and resolve the recorded move, including its parameters.
-            // The settled joints are the only inputs left out of this evaluation. No feature
-            // reads a joint value or starts a joint here, so all fingerprints carry over.
-            let evaluated = self.model.evaluate_shared(&inputs);
-            if evaluated && self.model.fingerprinted_for(&inputs) {
-                self.model.refingerprint_shared(&self.doc, self.doc.features.len());
-            }
-            evaluated
-        } else {
-            self.model.evaluate_shared(&self.doc)
-        };
+        let evaluated = self.evaluate_with_drag();
         self.model.set_background_checks(false);
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
@@ -5642,13 +5631,12 @@ impl Session {
     /// find every occurrence where it is.
     fn solve_joints(&mut self) -> Option<solidcraft_doc::joints::Solution> {
         let state = self.model.state();
-        // Capture Position can produce a new model state. The free drag checked that its
-        // joints read only explicit frames. Any subsequent write (including capture sync or
-        // a changed placement) detaches the document and invalidates that proof.
+        // A capture must have verified its geometry during evaluation. A subsequent
+        // write (including capture sync) detaches the document and invalidates the proof.
         if let Some(placed) = &self.joints_settled
-            && matches!(placed.drag, DragProof::Moved | DragProof::Captured)
+            && placed.drag == DragProof::Moved
             && Arc::ptr_eq(&placed.doc, &self.doc)
-            && (placed.model.as_ptr() == Arc::as_ptr(&state) || (placed.drag == DragProof::Captured && self.assembling()))
+            && placed.model.as_ptr() == Arc::as_ptr(&state)
             && self.can_keep_drag_solution()
         {
             self.remember_placement(DragProof::Unchanged);
@@ -9998,20 +9986,24 @@ impl Session {
         Ahead(copy, None)
     }
 
-    /// [`Session::ahead`] for `commands`: the copy also takes the checkpoints they go back to
-    /// (`edit.restore_checkpoint`), so it restores and evaluates what this session will. Only
-    /// those, as each holds its undo history; a copy has none otherwise.
-    pub fn ahead_for(&self, commands: &[(String, Value)]) -> Ahead {
-        let mut ahead = self.ahead();
-        let restored: Vec<u64> = commands
+    /// Give this copy the checkpoints of `of` that `commands` restore or inspect, and the number of
+    /// its next one. Only those, as each holds its undo history.
+    pub fn checkpoints_as(&mut self, of: &Session, commands: &[(String, Value)]) {
+        let referenced: Vec<u64> = commands
             .iter()
-            .filter(|(id, _)| find_command(id).is_some_and(|spec| spec.id == "edit.restore_checkpoint"))
+            .filter(|(id, _)| find_command(id).is_some_and(|spec| matches!(spec.id, "edit.restore_checkpoint" | cmd::pick_history::COMMAND)))
             .filter_map(|(_, params)| params.get("checkpoint").and_then(Value::as_u64))
             .collect();
-        if !restored.is_empty() {
-            ahead.0.checkpoints = self.checkpoints.iter().filter(|c| restored.contains(&c.id)).cloned().collect();
-            ahead.0.next_checkpoint = self.next_checkpoint;
+        if !referenced.is_empty() {
+            self.checkpoints = of.checkpoints.iter().filter(|c| referenced.contains(&c.id)).cloned().collect();
+            self.next_checkpoint = of.next_checkpoint;
         }
+    }
+
+    /// [`Session::ahead`] for `commands`, with the checkpoints they restore or inspect.
+    pub fn ahead_for(&self, commands: &[(String, Value)]) -> Ahead {
+        let mut ahead = self.ahead();
+        ahead.0.checkpoints_as(self, commands);
         ahead
     }
 
