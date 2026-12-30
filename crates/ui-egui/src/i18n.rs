@@ -510,10 +510,15 @@ fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
     changed.then(|| parts.join("; "))
 }
 
-/// A Shell's note of a wall that runs out thin beside its opening (`doc::thin_wall_notice`),
-/// wherever it stands in `text`.
-fn thin_wall_beside_round(locale: Locale, text: &str) -> Option<String> {
-    let id = "diagnostic.shell_thin_beside_round";
+/// A Shell's notes of a wall that runs out thin beside its opening (`doc::thin_wall_notice`) and of metal
+/// over it (`doc::over_opening_notice`), wherever they stand in `text`: it can have both.
+fn shell_opening_notes(locale: Locale, text: &str) -> Option<String> {
+    let thin = shell_opening_note(locale, text, "diagnostic.shell_thin_beside_round");
+    let over = shell_opening_note(locale, thin.as_deref().unwrap_or(text), "diagnostic.shell_metal_over_opening");
+    over.or(thin)
+}
+
+fn shell_opening_note(locale: Locale, text: &str, id: &str) -> Option<String> {
     let english = Locale::new(&ENGLISH).text(id);
     let (start, end) = english.split_once("{point}")?;
     let (before, from) = text.split_once(start)?;
@@ -896,7 +901,7 @@ impl LocaleNames for Locale {
         if let Some(message) = boundary_turns_back(self, text) {
             return message;
         }
-        if let Some(message) = thin_wall_beside_round(self, text) {
+        if let Some(message) = shell_opening_notes(self, text) {
             return message;
         }
         if let Some(message) = curve_pick_error(self, text) {
@@ -963,6 +968,18 @@ pub fn tr_dyn(text: &str) -> String {
 }
 pub fn tr_name(text: &str) -> String {
     solidcraft_ui_text::locale().given_name(text)
+}
+/// The name SolidCraft gives a drawing's sheet (`Sheet 1`), in the interface language; none for a
+/// name someone typed. Apart from [`default_name`], so a body someone called "Sheet 1" keeps it.
+pub fn default_sheet_name(name: &str) -> Option<String> {
+    let number = split_numbered_prefix(name, "Sheet ")?;
+    Some(tr!("ui.drawing_sheets.default_name", number = number))
+}
+/// A drawing sheet's name as the app shows it. The saved name stays as it is (#28975): files,
+/// scripts and a title block read that one, and so do the fields it is edited in. A sheet someone
+/// called "Body2" keeps that name, so this does not use [`tr_name`].
+pub fn tr_sheet_name(name: &str) -> String {
+    default_sheet_name(name).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(name).into_owned())
 }
 /// A design's own name ([`LocaleNames::design_name`]).
 pub fn tr_design_name(text: &str) -> String {
@@ -1708,6 +1725,21 @@ mod tests {
         assert!(found.is_empty(), "mojibake in assets/locales:\n{}", found.join("\n"));
     }
 
+    /// A sheet SolidCraft named is shown in the interface language, and a name someone typed as
+    /// typed. A body or component called "Sheet 1" is not a sheet, so it keeps its name (#28975).
+    #[test]
+    fn default_sheet_names_are_translated_and_typed_ones_are_not() {
+        install();
+        for (language, want) in [("de", "Blatt 2"), ("fr", "Feuille 2"), ("ja", "シート2"), ("en", "Sheet 2"), ("en-GB", "Sheet 2")] {
+            let _language = scope(language);
+            assert_eq!(tr_sheet_name("Sheet 2"), want, "{language}");
+            for typed in ["Sheet", "Sheet A", "Sheet 2b", "sheet 2", "Front plate", "Body2", "Sketch1", "Untitled"] {
+                assert_eq!(tr_sheet_name(typed), typed, "{language}: typed");
+            }
+            assert_eq!(tr_name("Sheet 2"), "Sheet 2", "{language}: a body's name");
+        }
+    }
+
     /// A name someone gave is shown in display order, like a catalog message: a multi-word
     /// Hebrew name must read from the right, not with its words backwards (#10471).
     #[test]
@@ -2083,6 +2115,23 @@ mod tests {
                 assert_eq!(translated, expected, "{language} {key}");
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
             }
+        }
+    }
+
+    /// #42675: a Shell can say that a wall is thin and that metal stands over the opening. Both notes are
+    /// translated, each with its own place.
+    #[test]
+    fn a_shells_two_opening_notes_are_both_translated() {
+        install();
+        use solidcraft_engine::doc::{over_opening_notice, thin_wall_notice};
+        let message = format!("{}; {}", thin_wall_notice([1.0, 2.0, 3.0].into()), over_opening_notice([-4.0, 5.5, 0.0].into()));
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "he", "ja", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let thin = locale.format("diagnostic.shell_thin_beside_round", &[("point", "[1.000, 2.000, 3.000]")]);
+            let over = locale.format("diagnostic.shell_metal_over_opening", &[("point", "[-4.000, 5.500, 0.000]")]);
+            assert_eq!(locale.diagnostic(&message), format!("{thin}; {over}"), "{language}");
+            assert!(!over.contains("metal stands") && over.contains("5.500"), "{language}: {over}");
         }
     }
 
@@ -3426,6 +3475,8 @@ mod tests {
         // A Cable body's default name (`feature_name.Cable`) keeps its number, so Cable1 and Cable2
         // read apart, and a right-to-left one is put in display order once, as Extrude1 is.
         assert_eq!(fr.given_name("Cable2"), "Câble2");
+        // A move that makes a copy (#41276), apart from one that doesn't.
+        assert_eq!([de.given_name("Copy/Move2"), de.given_name("Move2")], ["Kopieren/Verschieben 2", "Verschieben 2"]);
         assert_eq!(de.given_name("Cable2"), "Kabel 2");
         assert_eq!(Locale::for_language("ja").given_name("Cable2"), "ケーブル2");
         assert_eq!(Locale::for_language("ar").given_name("Cable2"), "2 كابل");

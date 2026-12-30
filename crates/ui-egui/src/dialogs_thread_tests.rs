@@ -1,6 +1,6 @@
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::geom::MeshGeom as _;
+use solidcraft_engine::geom::{MeshGeom as _, Vec3Geom as _};
 
 use super::*;
 use crate::dialogs::{Kind, apply_commands, edge_sel};
@@ -2318,4 +2318,91 @@ fn the_thread_rows_of_the_hole_dialog_carry_a_tooltip() {
     for (id, help) in &host.0 {
         assert!(help.as_deref().is_some_and(|h| !h.is_empty()), "the {id} row has no tooltip");
     }
+}
+
+/// #41268: with a typed length, the thread's Length is pulled at an arrow that starts where the
+/// thread does and runs the way it runs: from the end the pick lies near or the end picked to
+/// start from, moved in by the Offset, on a shaft and in a hole, for a new thread and in Edit
+/// Feature.
+#[test]
+fn a_threads_length_is_pulled_at_an_arrow_from_where_it_starts() {
+    // Internal, where along the face it is picked, an edge to start from, the Offset, and where
+    // the thread then starts and which way it runs.
+    let cases = [
+        (false, 27.0, None, "", 30.0, -1.0),
+        (false, 3.0, None, "5 mm", 5.0, 1.0),
+        (false, 27.0, Some(0.0), "", 0.0, 1.0),
+        (true, 27.0, None, "2 mm", 28.0, -1.0),
+    ];
+    for (internal, picked, from, offset, z, way) in cases {
+        let case = format!("internal {internal}, picked at {picked}, from {from:?}, offset {offset:?}");
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        if internal {
+            h.app.run("solid.box", json!({"corner":[-10,-10,0],"length":20,"width":20,"height":30})).unwrap();
+        }
+        let radius = if internal { 3.4 } else { 4.0 };
+        let operation = if internal { "cut" } else { "new" };
+        h.app.run("solid.cylinder", json!({"radius":radius,"height":30,"operation":operation})).unwrap();
+        h.call("ui.view", json!({"view":"iso"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        let Sel::Face { body, index, .. } = thread_face(&h.app, "Body1") else { panic!("a face") };
+        h.app.session.selection = vec![Sel::Face { body, index, point: Vec3::new(radius, 0.0, picked) }];
+        h.step(&json!({"start":"solid.thread"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.as_mut().unwrap().primary().is_none(), "the whole face has no length to pull");
+        let Kind::Thread { options, length, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Thread") };
+        options.extent = LENGTH;
+        options.offset = offset.into();
+        *length = "6 mm".into();
+        h.frames(2);
+        if let Some(end) = from {
+            let edge = edge_sel(&h.app.session, Vec3::new(radius, 0.0, end)).unwrap();
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs.iter_mut().find(|i| i.label == START_END).unwrap().items = vec![edge];
+        }
+        let pull = |h: &mut Harness, mm: f64| {
+            h.frames(3);
+            let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let dir = dir.unwrap_or_else(|| panic!("{case}: a direction"));
+            // The pick lies on the displayed face, a hair inside the exact cylinder.
+            assert!((at.z - z).abs() < 1e-6 && (at - Vec3::new(radius, 0.0, z)).len() < 0.05 && (dir.z - way).abs() < 1e-9, "{case}: {at:?} {dir:?}");
+            let to = at + dir * mm;
+            h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [to.x, to.y, to.z]}], "ctrl": true})).unwrap();
+            let doc = h.app.session.doc.clone();
+            let (label, kind, text) = h.app.dialog.as_mut().unwrap().primary().unwrap();
+            let pulled = crate::length_input::eval(&doc, text, kind).unwrap();
+            assert!(label == "Length" && (pulled - mm).abs() < 0.5, "{case}: {label} pulled to {mm} mm: {pulled}");
+            *text = format!("{mm} mm");
+            h.step(&json!({"widget": "OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{case}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+            // The thread built runs from the arrow's start to its tip.
+            let state = h.app.session.model.state();
+            let t = state.threads.last().unwrap();
+            let ends = [t.start, t.end].map(|s| t.axis_point.z + t.axis.z * s);
+            for end in [z, z + way * mm] {
+                assert!(ends.iter().any(|e| (e - end).abs() < 1e-6), "{case}: {ends:?}, not to {end}");
+            }
+        };
+        pull(&mut h, 12.0);
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        pull(&mut h, 20.0);
+    }
+}
+
+/// #41268: picked in the middle of a shaft with two free ends, a thread has no start until one is
+/// picked: its Length can be typed in the view, and there is nothing to pull.
+#[test]
+fn a_thread_with_no_start_yet_has_no_length_arrow() {
+    let mut h = shaft();
+    let Some(Sel::Face { point, .. }) = h.app.dialog.as_mut().unwrap().inputs[0].items.first_mut() else { panic!("a face") };
+    *point = Vec3::new(4.0, 0.0, 5.0);
+    let Kind::Thread { options, length, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Thread") };
+    options.extent = LENGTH;
+    *length = "4 mm".into();
+    h.frames(3);
+    let (at, dir) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!((at - Vec3::new(4.0, 0.0, 5.0)).len() < 1e-6 && dir.is_none(), "{at:?} {dir:?}");
+    assert!(h.app.dialog.as_mut().unwrap().primary().is_some());
 }

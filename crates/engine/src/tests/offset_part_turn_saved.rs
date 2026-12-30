@@ -6,8 +6,8 @@ use super::*;
 /// bound") and kept the revolve's body.
 ///
 /// It opens as saved, with that error and the revolve's body. The rebuild beside the window makes the
-/// move, so the part keeps the saved body (`Body1 Saved Model`), says that it came out differently,
-/// and Undo shows the moved top. By Pappus the volume is 12.5 pi times the area under the arc of radius `r`, 15 either
+/// move, says so and shows the moved top. Undo shows the part as saved, its body kept beside the
+/// timeline (`Body1 Saved Model`). By Pappus the volume is 12.5 pi times the area under the arc of radius `r`, 15 either
 /// side of its middle, 15 sqrt(r² - 15²) + r² asin(15 / r): r = 25 before the move and 26 after.
 #[test]
 fn a_quarter_turns_top_0_70_0_refused_to_move_builds_when_opened() {
@@ -27,13 +27,13 @@ fn a_quarter_turns_top_0_70_0_refused_to_move_builds_when_opened() {
     assert!((v - want(25.0)).abs() < 0.02, "the revolve's body: {v}");
 
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
     assert!(s.doc.find_feature("Body1 Saved Model").is_some() && s.is_dirty(), "{said}");
     assert_eq!(errors(&s), Vec::<String>::new(), "the move builds now");
     let v = volume(&mut s);
     assert!((v - want(25.0)).abs() < 0.02, "kept as saved: {v}");
 
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(errors(&s), Vec::<String>::new(), "rebuilt");
     let v = volume(&mut s);
     assert!((v - want(26.0)).abs() < 0.02, "the moved top: {v}");
