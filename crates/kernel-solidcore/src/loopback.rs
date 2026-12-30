@@ -274,6 +274,15 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::fillet_each(Self::own(body)?, edges, radii, turn))
     }
 
+    fn chamfer_each(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        distances: &[f64],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_each(Self::own(body)?, edges, distances))
+    }
+
     fn chamfer_sides(
         &self,
         body: &dyn HeldBody,

@@ -1808,6 +1808,12 @@ pub enum FeatureKind {
         /// Cut each picked edge's tangent chain with it (the default), or only the picked edges.
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         tangent_chain: bool,
+        /// Each picked edge's own distance, in the order of `edges`, all chamfered in one blend
+        /// (`distance` is then the first edge's). Empty, the default: every edge takes `distance`.
+        /// An equal, mitred chamfer of the picked edges alone (`format/pending/chamfer-edge-distances.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Edge distance")]
+        edge_distances: Vec<Expr>,
         /// How the sizes are measured where chamfers saved before were built otherwise: `exact`
         /// (a knife edge, two faces tangent along it and folded back on each other, takes its
         /// distances along its faces from the edge, as any other edge does) or `as_before` (a
@@ -5537,6 +5543,11 @@ impl ChamferCorner {
 /// follow the picks one for one.
 pub const EDGE_RADII_TAKE: &str = "each edge at its own radius (`edge_radii`) is a constant round of the picked edges alone: \
 it takes `type: constant`, `fit: exact`, `corner: rolling`, no `setbacks`, `turn: mitre` or `auto` and `tangent_chain: false`";
+
+/// Why per-edge distances are refused with a chamfer's other options: the kernel cuts each picked edge
+/// at its own equal distance, mitred at the corners, and the distances follow the picks one for one.
+pub const EDGE_DISTANCES_TAKE: &str = "each edge at its own distance (`edge_distances`) is an equal chamfer of the picked edges alone: \
+it takes no `distance2` or `angle`, `corner: mitre`, `overflow: roll_past` and `tangent_chain: false`";
 
 impl FilletTurn {
     pub fn is_mitre(&self) -> bool {

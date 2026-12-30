@@ -281,6 +281,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "distance: expr; ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is cut with it; false: exactly the picked edges); ",
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
+            "edge_distances?: [expr] (each picked edge's own distance, in the order of edges; equal chamfers with tangent_chain: false); ",
             "flip?: bool (which face is first: by default the one facing up most); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
             after_doc!(),
@@ -4969,26 +4970,33 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
                 format!("({old}) + ({more})")
             };
-            // A fillet with a radius per edge is built from those: only the pressed round's one
-            // changes. `radius` stays the first edge's.
+            // A blend with a size per edge is built from those: only the pressed face's one changes.
+            // `radius` or `distance` stays the first edge's.
             let mut set = json!({});
             let new = match &f.kind {
-                FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
-                    let mut radii = edge_radii.clone();
+                FeatureKind::Fillet { edge_radii: own, .. } | FeatureKind::Chamfer { edge_distances: own, .. } if !own.is_empty() => {
+                    let mut radii = own.clone();
                     let pressed = {
                         let st = s.model.state();
                         st.bodies
                             .iter()
                             .filter(|b| target_body.is_none_or(|t| b.name == t))
                             .filter(|b| solidcraft_doc::naming::face_name_at_body(b, fp).as_deref() == Some(name.as_str()))
-                            .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, fp, &f.edge_names))
+                            .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, fp, &f.edge_names, key == "distance"))
                     };
                     let Some((i, radius)) = pressed.and_then(|i| Some((i, radii.get_mut(i)?))) else {
-                        return Err(bad(cmd, "which edge's round this is cannot be told: change the fillet's radii in the fillet itself"));
+                        return Err(bad(
+                            cmd,
+                            if key == "distance" {
+                                "which edge's bevel this is cannot be told: change the chamfer's distances in the chamfer itself"
+                            } else {
+                                "which edge's round this is cannot be told: change the fillet's radii in the fillet itself"
+                            },
+                        ));
                     };
                     let new = grown(s, radius);
                     *radius = Expr::new(new.clone());
-                    set["edge_radii"] = json!(radii);
+                    set[if key == "distance" { "edge_distances" } else { "edge_radii" }] = json!(radii);
                     if i == 0 {
                         set[key] = json!(new);
                     }
@@ -5192,30 +5200,7 @@ fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         edge_points(s, p, cmd)?
     };
-    // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
-    let mut edge_radii = Vec::new();
-    if let Some(list) = p.get("edge_radii") {
-        let list = list.as_array().ok_or_else(|| bad(cmd, "`edge_radii` is a list of radii, one per picked edge in the order of `edges`"))?;
-        for r in list {
-            let r = match r {
-                Value::String(x) => x.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => return Err(bad(cmd, "an edge radius is a number or an expression")),
-            };
-            check_expr(s, &r, Kind::Length, cmd, "edge radius")?;
-            edge_radii.push(Expr::from(r));
-        }
-        if edge_radii.len() != picks.points.len() {
-            return Err(bad(
-                cmd,
-                format!(
-                    "`edge_radii` gives {} radii for {} picked edges: one per edge, in the order of `edges`",
-                    edge_radii.len(),
-                    picks.points.len()
-                ),
-            ));
-        }
-    }
+    let edge_radii = own_edge_sizes(s, p, cmd, ("edge_radii", "radius", "radii"), picks.points.len())?;
     // `radius` stays the fillet's nominal radius (the first edge's, with `edge_radii`).
     let radius = if full_round {
         Expr::default()
@@ -5412,6 +5397,27 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     after_feature(s, p, "solid.chamfer", chamfer_at_marker)
 }
 
+/// Each picked edge's own size, in the order of `edges` (all blended in one feature): the list `key`,
+/// of `one`s (`many`), one per each of the `picked` edges. Empty where it isn't given.
+fn own_edge_sizes(s: &Session, p: &Value, cmd: &str, (key, one, many): (&str, &str, &str), picked: usize) -> Result<Vec<Expr>> {
+    let Some(list) = p.get(key).filter(|list| !list.is_null()) else { return Ok(Vec::new()) };
+    let list = list.as_array().ok_or_else(|| bad(cmd, format!("`{key}` is a list of {many}, one per picked edge in the order of `edges`")))?;
+    let mut sizes = Vec::with_capacity(list.len());
+    for size in list {
+        let size = match size {
+            Value::String(x) => x.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => return Err(bad(cmd, format!("an edge {one} is a number or an expression"))),
+        };
+        check_expr(s, &size, Kind::Length, cmd, &format!("edge {one}"))?;
+        sizes.push(Expr::from(size));
+    }
+    if sizes.len() != picked {
+        return Err(bad(cmd, format!("`{key}` gives {} {many} for {picked} picked edges: one per edge, in the order of `edges`", sizes.len())));
+    }
+    Ok(sizes)
+}
+
 fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
     let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
@@ -5451,6 +5457,12 @@ fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
     let picked_edges = picks.points.len();
+    // `distance` stays the chamfer's nominal distance (the first edge's, with `edge_distances`).
+    let edge_distances = own_edge_sizes(s, p, cmd, ("edge_distances", "distance", "distances"), picked_edges)?;
+    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
+    if !edge_distances.is_empty() && (distance2.is_some() || angle.is_some() || !corner.is_mitre() || !overflow.is_roll_past() || tangent_chain) {
+        return Err(bad(cmd, solidcraft_doc::EDGE_DISTANCES_TAKE));
+    }
     let kind = FeatureKind::Chamfer {
         faces: faces.into_iter().map(FacePick).collect(),
         edges: picks.points.into_iter().map(Position).collect(),
@@ -5459,7 +5471,8 @@ fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
         angle,
         flip,
         body: picks.body.map(BodyName::from),
-        tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
+        tangent_chain,
+        edge_distances,
         measure: solidcraft_doc::ChamferMeasure::NEW,
         corner,
         overflow,
@@ -13065,6 +13078,153 @@ mod corner_tests {
         let (types, v) = three(None);
         assert_eq!((types.get("sphere"), types.get("cylinder"), types.get("torus")), (Some(&1), Some(&3), None), "{types:?}");
         assert_eq!(v.to_bits(), three(Some("mitre")).1.to_bits());
+    }
+
+    /// `solid.chamfer edge_distances: [d, ...]`: each picked edge at its own distance in one blend. On a
+    /// 40 x 30 x 10 box, a chamfer of d takes d²/2 along its edge. Two that meet in a corner share
+    /// the integral of (d1 - h)(d2 - h) over h from 0 to the smaller one. The distances are saved (and
+    /// nothing is written without them), reopen to the same body, and are refused with another option,
+    /// the wrong count or chained edges.
+    #[test]
+    fn each_picked_edge_takes_its_own_distance_in_one_chamfer() {
+        let plate = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            s
+        };
+        let volume = |s: &Session| {
+            let body = s.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            solidcraft_kernel::measure(&body).unwrap().volume
+        };
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        let shared = |a: f64, b: f64| {
+            let h = a.min(b);
+            a * b * h - (a + b) * h * h / 2.0 + h * h * h / 3.0
+        };
+        // Two parallel edges.
+        let mut both = plate();
+        let reply = run(
+            &mut both,
+            "solid.chamfer",
+            &json!({"edges": [[20, 0, 10], [20, 30, 10]], "distance": 1, "edge_distances": [1, "3 mm"], "tangent_chain": false}),
+        );
+        assert_eq!(reply["warning"], json!(null), "{reply}");
+        assert!(near(volume(&both), 12000.0 - 40.0 * (0.5 + 4.5)), "{}", volume(&both));
+        let json = both.doc.to_json();
+        assert!(json.contains("\"edge_distances\""), "{json}");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&json).unwrap());
+        assert_eq!(volume(&reopened).to_bits(), volume(&both).to_bits(), "reopened to another body");
+        // Two edges meeting at the corner (40, 0, 10), in both orders and near equal; then all four.
+        for (a, b) in [(1.0, 3.0), (3.0, 1.0), (2.0, 2.001), (0.01, 3.0), (2.0, 2.0)] {
+            let mut s = plate();
+            let p = json!({"edges": [[20, 0, 10], [40, 15, 10]], "distance": a, "edge_distances": [a, b], "tangent_chain": false});
+            let reply = run(&mut s, "solid.chamfer", &p);
+            assert_eq!(reply["warning"], json!(null), "{reply}");
+            let want = 12000.0 - 20.0 * a * a - 15.0 * b * b + shared(a, b);
+            assert!(near(volume(&s), want), "{a} and {b}: {} against {want}", volume(&s));
+        }
+        let mut s = plate();
+        let edges = json!([[20, 0, 10], [40, 15, 10], [20, 30, 10], [0, 15, 10]]);
+        run(&mut s, "solid.chamfer", &json!({"edges": edges, "distance": 1, "edge_distances": [1, 3, 2, 4], "tangent_chain": false}));
+        let want = 12000.0 - 20.0 * (1.0 + 4.0) - 15.0 * (9.0 + 16.0) + shared(1.0, 3.0) + shared(3.0, 2.0) + shared(2.0, 4.0) + shared(4.0, 1.0);
+        assert!(near(volume(&s), want), "all round the top: {} against {want}", volume(&s));
+        // The upright edge at the corner too. All three chamfers share 3/4 there: the volume under
+        // x + z < 2, y + z < 2 and x + y < 1 is 1/2 for z up to 1 and 1/3 - 1/12 above it.
+        let mut s = plate();
+        let edges = json!([[20, 0, 10], [40, 15, 10], [40, 0, 5]]);
+        run(&mut s, "solid.chamfer", &json!({"edges": edges, "distance": 1, "edge_distances": [2, 2, 1], "tangent_chain": false}));
+        let want = 12000.0 - 20.0 * 4.0 - 15.0 * 4.0 - 5.0 + shared(2.0, 2.0) + 2.0 * shared(2.0, 1.0) - 0.75;
+        assert!(near(volume(&s), want), "three at a corner: {} against {want}", volume(&s));
+        // One distance as large as the other two together leaves them no crease: refused with what fits.
+        let p = json!({"edges": edges, "distance": 1, "edge_distances": [1, 3, 2], "tangent_chain": false});
+        let e = plate().execute("solid.chamfer", &p).unwrap_err().to_string();
+        assert!(e.contains("the largest distance that fits"), "{e}");
+        // Faces beside them: the face's edges take `distance`.
+        let mut s = plate();
+        let p =
+            json!({"faces": [[20, 15, 0]], "edges": [[20, 0, 10], [40, 15, 10]], "distance": 1, "edge_distances": [2, 3], "tangent_chain": false});
+        run(&mut s, "solid.chamfer", &p);
+        let want = 12000.0 - 20.0 * 4.0 - 15.0 * 9.0 + shared(2.0, 3.0) - 2.0 * (20.0 + 15.0) + 4.0 * shared(1.0, 1.0);
+        assert!(near(volume(&s), want), "with a face: {} against {want}", volume(&s));
+        // A chamfer in an inside corner that runs past its wall, beside one of another distance.
+        let step = |list: Value| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            run(&mut s, "solid.box", &json!({"corner": [0, 0, 10], "length": 10, "width": 30, "height": 4, "operation": "join"}));
+            let r = s.execute(
+                "solid.chamfer",
+                &json!({"edges": [[10, 15, 10], [40, 15, 0]], "distance": 1, "edge_distances": list, "tangent_chain": false}),
+            );
+            r.map(|_| volume(&s)).map_err(|e| e.to_string())
+        };
+        assert!(near(step(json!([3, 2])).unwrap(), 13200.0 + 30.0 * 4.5 - 30.0 * 2.0));
+        assert_eq!(step(json!([5, 5])).is_ok(), step(json!([5, 4])).is_ok(), "{:?} and {:?}", step(json!([5, 5])), step(json!([5, 4])));
+        // A chamfer of one distance writes no list.
+        let mut one = plate();
+        run(&mut one, "solid.chamfer", &json!({"edges": [[20, 0, 10]], "distance": 1}));
+        assert!(!one.doc.to_json().contains("edge_distances"));
+        // Refusals: another option, chained edges, the wrong count, a non-length.
+        let picks = json!([[20, 0, 10], [20, 30, 10]]);
+        let mut s = plate();
+        let own = |list: Value| json!({"edges": picks, "distance": 1, "edge_distances": list, "tangent_chain": false});
+        for (key, value) in [
+            ("distance2", json!(2)),
+            ("angle", json!("30 deg")),
+            ("corner", json!("chamfer")),
+            ("overflow", json!("keep_edges")),
+            ("tangent_chain", json!(true)),
+        ] {
+            let mut p = own(json!([1, 3]));
+            p[key] = value;
+            let e = s.execute("solid.chamfer", &p).unwrap_err().to_string();
+            assert!(e.contains(solidcraft_doc::EDGE_DISTANCES_TAKE), "{key}: {e}");
+        }
+        let mut chained = own(json!([1, 3]));
+        chained.as_object_mut().unwrap().remove("tangent_chain");
+        assert!(s.execute("solid.chamfer", &chained).unwrap_err().to_string().contains(solidcraft_doc::EDGE_DISTANCES_TAKE));
+        let e = s.execute("solid.chamfer", &own(json!([1]))).unwrap_err().to_string();
+        assert!(e.contains("gives 1 distances for 2 picked edges"), "{e}");
+        assert!(s.execute("solid.chamfer", &own(json!([1, "30 deg"]))).is_err());
+        assert!(s.execute("solid.chamfer", &own(json!([1, 0]))).is_err());
+    }
+
+    /// A chamfer with a distance per edge in a pattern, a mirror and converted to a fillet and back:
+    /// each copy's edges take their own distances.
+    #[test]
+    fn a_chamfer_with_a_distance_per_edge_is_copied_and_converted_with_them() {
+        let volume =
+            |s: &Session| -> f64 { s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        let chamfer = json!({"edges": [[5, 0, 10], [5, 10, 10]], "distance": 1, "edge_distances": [1, 2], "tangent_chain": false, "name": "Bevels"});
+        // Two bosses of 10 x 10 x 5 on a plate, both made by one pattern together with the chamfer.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 40, "width": 10, "height": 5, "body_name": "B"}));
+        run(&mut s, "solid.box", &json!({"corner": [0, 0, 5], "length": 10, "width": 10, "height": 5, "operation": "join", "name": "Boss"}));
+        run(&mut s, "solid.chamfer", &chamfer);
+        let boss = 500.0 - 10.0 * (0.5 + 2.0);
+        assert!(near(volume(&s), 2000.0 + boss), "{}", volume(&s));
+        run(&mut s, "solid.pattern.rectangular", &json!({"features": ["Boss", "Bevels"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25}));
+        assert!(near(volume(&s), 2000.0 + 2.0 * boss), "{}", volume(&s));
+        // Changed, the copy follows.
+        run(&mut s, "timeline.edit", &json!({"feature": "Bevels", "set": {"edge_distances": [2, 3]}}));
+        let changed = 500.0 - 10.0 * (2.0 + 4.5);
+        assert!(near(volume(&s), 2000.0 + 2.0 * changed), "{}", volume(&s));
+        // To a fillet and back.
+        let own = |s: &Session| match &s.doc.find_feature("Bevels").unwrap().kind {
+            solidcraft_doc::FeatureKind::Chamfer { edge_distances: own, .. } | solidcraft_doc::FeatureKind::Fillet { edge_radii: own, .. } => {
+                own.clone()
+            }
+            _ => panic!("a blend"),
+        };
+        let was = own(&s);
+        run(&mut s, "solid.convert_blend", &json!({"feature": "Bevels", "target": "fillet"}));
+        assert_eq!(own(&s), was);
+        let round = 500.0 - 10.0 * (1.0 - std::f64::consts::FRAC_PI_4) * (4.0 + 9.0);
+        assert!((volume(&s) - (2000.0 + 2.0 * round)).abs() < 1e-6 * round, "{}", volume(&s));
+        run(&mut s, "solid.convert_blend", &json!({"feature": "Bevels", "target": "chamfer"}));
+        assert_eq!(own(&s), was);
+        assert!(near(volume(&s), 2000.0 + 2.0 * changed), "{}", volume(&s));
     }
 
     /// `solid.fillet edge_radii: [r, ...]`: each picked edge at its own radius in one blend. On a

@@ -3808,6 +3808,43 @@ fn fillet_editor_keeps_each_edges_radius() {
     assert!(sent.get("faces").is_some() && sent.get("edge_radii").is_none(), "{sent}");
 }
 
+/// Edit Feature of a chamfer with a distance per edge keeps each edge's own distance on OK; a changed
+/// Distance field gives every edge that distance, and another type drops them.
+#[test]
+fn chamfer_editor_keeps_each_edges_distance() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();
+    let chamfer = json!({"edges": [[20, 0, 20], [20, 30, 20]], "distance": 2, "edge_distances": [2, 5], "tangent_chain": false});
+    let id = h.app.run("solid.chamfer", chamfer).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    let params = |change: &dyn Fn(&mut Kind)| {
+        let mut d = h.app.dialog.clone().unwrap();
+        change(&mut d.kind);
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    assert_eq!(params(&|_| {})["edge_distances"], json!(["2", "5"]));
+    let typed = params(&|k| {
+        if let Kind::Fillet { radius, .. } = k {
+            *radius = "3 mm".into();
+        }
+    });
+    assert!(typed.get("edge_distances").is_none(), "{typed}");
+    let two = params(&|k| {
+        if let Kind::Fillet { ctype, .. } = k {
+            *ctype = 1;
+        }
+    });
+    assert!(two.get("edge_distances").is_none(), "{two}");
+    // A face added in the window: the picked edges keep their own, the face's take the window's.
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 0.0)).unwrap();
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[0].items.push(face);
+    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone();
+    assert!(sent.get("faces").is_some(), "{sent}");
+    assert_eq!(sent["edges"].as_array().map(Vec::len), Some(2), "{sent}");
+    assert_eq!(sent["edge_distances"], json!(["2", "5"]), "{sent}");
+}
+
 /// Edit Feature of a bounding solid with a margin for each side keeps them on OK; a changed
 /// Margin field gives every side that margin.
 #[test]

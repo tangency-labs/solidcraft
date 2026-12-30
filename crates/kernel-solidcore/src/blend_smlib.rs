@@ -135,6 +135,11 @@ pub(crate) fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body
     imp::blend(body, "chamfer", Kind::Chamfer, edges, &vec![distance; edges.len()])
 }
 
+/// An equal-distance chamfer of each edge at its own distance ([`crate::chamfer_each`]).
+pub(crate) fn chamfer_each(body: &Body, edges: &[Vec3], distances: &[f64]) -> Result<Body> {
+    imp::blend(body, "chamfer", Kind::Chamfer, edges, distances)
+}
+
 /// A thread's end chamfered by its cone ([`crate::chamfer_end`]).
 pub(crate) fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
     imp::end(body, end)

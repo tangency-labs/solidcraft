@@ -3908,9 +3908,6 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             if to == BlendTarget::Fillet {
                 return Err("feature is already a fillet".into());
             }
-            if !edge_radii.is_empty() {
-                return Err("cannot convert a fillet with per-edge radii to a chamfer".into());
-            }
             if !setbacks.is_empty() {
                 return Err("cannot convert a fillet with corner setbacks to a chamfer".into());
             }
@@ -3943,6 +3940,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     faces: faces.clone(),
                     edges: edges.clone(),
                     distance: radius.clone(),
+                    edge_distances: edge_radii.clone(),
                     distance2,
                     angle: None,
                     flip,
@@ -3957,7 +3955,20 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { faces, edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
+        FeatureKind::Chamfer {
+            faces,
+            edges,
+            distance,
+            edge_distances,
+            distance2,
+            angle,
+            flip,
+            body,
+            tangent_chain,
+            measure: _,
+            corner,
+            overflow: _,
+        } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
@@ -3987,7 +3998,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     setbacks: Vec::new(),
                     turn: FilletTurn::Auto,
                     tangent_chain: *tangent_chain,
-                    edge_radii: Vec::new(),
+                    edge_radii: edge_distances.clone(),
                     overflow: FilletOverflow::NEW,
                     saved_radii: Vec::new(),
                 },

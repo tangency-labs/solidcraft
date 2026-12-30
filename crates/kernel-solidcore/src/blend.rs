@@ -2579,6 +2579,54 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     crate::blend_smlib::chamfer(body, edges, distance)
 }
 
+/// An equal chamfer of each edge nearest `edges` at its own distance (`distances` in `edges`' order),
+/// in one blend. Equal distances are the chamfer of one distance.
+///
+/// # Errors
+/// As [`chamfer`]; [`KernelError::Invalid`] for `distances` not one per edge.
+pub fn chamfer_each(body: &Body, edges: &[Vec3], distances: &[f64]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "chamfer_each");
+    if distances.len() != edges.len() {
+        return Err(KernelError::Invalid("one distance per edge".into()));
+    }
+    if let Some(d) = distances.first().filter(|d| distances.iter().all(|x| x.to_bits() == d.to_bits())) {
+        return chamfer_carrying_face(body, edges, *d);
+    }
+    body.require_brep("chamfer")?;
+    if let Some(d) = distances.iter().find(|d| !crate::checks::blend_size_ok(**d)) {
+        return Err(crate::checks::blend_size_refusal(*d, "chamfer size", "chamfer size must be positive"));
+    }
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
+    }
+    // Some of the picks together, each at its own distance.
+    let go = |b: &Body, at: &[Vec3], sizes: &[f64]| match sizes.first() {
+        Some(d) if sizes.iter().all(|x| x.to_bits() == d.to_bits()) => chamfer_in_one_go(b, at, *d),
+        _ => crate::blend_smlib::chamfer_each(b, at, sizes),
+    };
+    let built = match go(body, edges, distances) {
+        // As a chamfer of one distance: lone chamfers that need their face carried on go in turn.
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
+            attempts::run_opt("app.chamfer.lone_chamfers_in_turn", || {
+                let reach = distances.iter().copied().fold(0.0, f64::max);
+                let built = lone_blends_in_turn(body, edges, reach, |out, at, stands_for| {
+                    let sizes: Vec<f64> = stands_for.iter().filter_map(|&i| distances.get(i).copied()).collect();
+                    let next = go(out, at, &sizes)?;
+                    if let ([i], [d]) = (stands_for, sizes.as_slice())
+                        && let Some(&pick) = edges.get(*i)
+                    {
+                        apart_from_the_others([body, &chamfer_in_one_go(body, &[pick], *d)?], [out, &next])?;
+                    }
+                    Ok((next, Vec::new()))
+                })?;
+                Ok(built.map(|(b, _)| b))
+            })
+        }),
+        out => out,
+    }?;
+    closed(body, built)
+}
+
 /// A tangent conic fillet with a setback on each adjacent face.
 pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
     let checked = || crate::checks::fillet_two_distances(edges, distances);

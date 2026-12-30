@@ -3746,6 +3746,7 @@ fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
         let (mut doc, _) = plate_doc();
         let kind = FeatureKind::Chamfer {
             faces: Vec::new(),
+            edge_distances: Vec::new(),
             edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
             distance: "3".into(),
             distance2: None,
@@ -3800,6 +3801,7 @@ fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
         }
         let kind = FeatureKind::Chamfer {
             faces: Vec::new(),
+            edge_distances: Vec::new(),
             edges: vec![Position(Vec3::new(10.0, 0.0, 20.0)), Position(Vec3::new(50.0, 0.0, 20.0))],
             distance: "3".into(),
             distance2: None,
@@ -11880,6 +11882,7 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
     doc.add_feature(
         FeatureKind::Chamfer {
             faces: Vec::new(),
+            edge_distances: Vec::new(),
             edges: vec![Position(Vec3::new(TIP, 0.0, 5.0))],
             distance: format!("{d}").as_str().into(),
             distance2: None,

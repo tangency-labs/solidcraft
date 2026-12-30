@@ -22980,6 +22980,40 @@ impl ModelBody {
     }
 }
 
+/// A blend's own size per picked edge as saved (`edge_radii`, `edge_distances`), with the field's name
+/// and what it lists. Empty where every edge takes the feature's one size.
+fn own_edge_sizes(kind: &FeatureKind) -> (&[crate::Expr], &'static str, &'static str) {
+    match kind {
+        FeatureKind::Fillet { edge_radii, .. } => (edge_radii, "edge_radii", "radii"),
+        FeatureKind::Chamfer { edge_distances, .. } => (edge_distances, "edge_distances", "distances"),
+        _ => (&[], "", ""),
+    }
+}
+
+/// The refusal of a list of own sizes that isn't one per picked edge.
+fn own_sizes_miscounted(kind: &FeatureKind, sizes: usize, edges: usize) -> DocError {
+    let (_, field, what) = own_edge_sizes(kind);
+    DocError::Invalid(format!("`{field}` gives {sizes} {what} for {edges} picked edges: one per edge, in the order of `edges`"))
+}
+
+/// Why a blend with a size per edge is refused where one of its picks is lost.
+fn own_size_lost(kind: &FeatureKind) -> String {
+    let (what, field) = if matches!(kind, FeatureKind::Chamfer { .. }) { ("distance", "edge_distances") } else { ("radius", "edge_radii") };
+    format!("an edge given its own {what} (`{field}`) no longer resolves to one edge: each {what} needs its edge")
+}
+
+/// Each edge blended at its own size, in one blend, as `kind` blends.
+fn blend_each(kind: &FeatureKind, body: &kernel::Body, edges: &[Vec3], sizes: &[f64]) -> kernel::Result<kernel::Body> {
+    match kind {
+        FeatureKind::Fillet { turn, .. } => kernel::fillet_each(body, edges, sizes, turn.kernel()),
+        FeatureKind::Chamfer { corner, .. } => {
+            let _corner_scope = kernel::chamfer_corner_scope(corner.kernel());
+            kernel::chamfer_each(body, edges, sizes)
+        }
+        _ => Err(kernel::KernelError::Invalid("blend".into())),
+    }
+}
+
 /// Body `mb` with blend `f` applied at `edges` (radius or distance `r`), the radii a fitted fillet
 /// used (when it reduced any) and the edges it tapered.
 fn blend_body(
@@ -22994,8 +23028,13 @@ fn blend_body(
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
     // mitred, the picked edges alone).
-    if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
-        let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
+    if let Some(each) = each {
+        // what an earlier chamfer on this thread noted is not this one's
+        let _ = kernel::take_narrow_rim_chamfer();
+        let nb = blend_each(&f.kind, &mb.body, edges, each)?;
+        if let Some([width, asked]) = kernel::take_narrow_rim_chamfer().filter(|_| matches!(f.kind, FeatureKind::Chamfer { .. })) {
+            append_warning(warning, narrow_chamfer_note(width, asked));
+        }
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
     // A reduced round another version saved: at the radii it had then, while it is the same round.
@@ -38619,12 +38658,10 @@ fn replay_planned(
                 return Err(DocError::Invalid("a full round needs its three faces at each end. Mirror or pattern the finished body instead".into()));
             }
             let r = val(vals, radius, Kind::Length)?;
-            // A fillet's own per-edge radii, in the order of its picks (as it saved its edges).
-            let each_r: Option<Vec<f64>> = match &src.kind {
-                FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
-                    Some(edge_radii.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<_>>()?)
-                }
-                _ => None,
+            // Its own size per edge, in the order of its picks (as it saved its edges).
+            let each_r: Option<Vec<f64>> = match own_edge_sizes(&src.kind).0 {
+                [] => None,
+                sizes => Some(sizes.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<_>>()?),
             };
             // The edges the feature blended in this evaluation (found by name), falling back to
             // its picked points.
@@ -38653,7 +38690,7 @@ fn replay_planned(
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
-                    (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                    (FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
                         fillet_copies_together(
                             st,
@@ -38665,11 +38702,11 @@ fn replay_planned(
                             chain,
                             None,
                             Some((&radii, r)),
-                            |mb, pts, all| Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.kernel())?))),
+                            |mb, pts, all| Ok(Some(mb.traced().then(blend_each(&src.kind, &mb.body, pts, all)?))),
                         )
                         .map_err(|e| copied_edge_missing(e, src, f))?
                     }
-                    (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
+                    (_, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
                         let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
                         fillet_copies_together(
@@ -38682,7 +38719,7 @@ fn replay_planned(
                             false,
                             None,
                             Some((&radii, r)),
-                            |mb, pts, all| Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, all, turn.kernel())?))),
+                            |mb, pts, all| Ok(Some(mb.traced().then(blend_each(&src.kind, &mb.body, pts, all)?))),
                         )
                         .map_err(|e| copied_edge_missing(e, src, f))?
                     }
@@ -38778,31 +38815,25 @@ fn replay_planned(
                     PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
-                        (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                        (FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }, Some(used)) => {
                             let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
                             let (pts, radii) = if chain {
                                 expand_copy_chain_radii(&mb.body, &moved, &used, r).map_err(|e| copied_edge_missing(e, src, f))?
                             } else {
                                 (moved, used)
                             };
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &pts, &radii, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                            mb.traced().then(blend_each(&src.kind, &mb.body, &pts, &radii).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
-                        // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
-                        (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {
-                            // Before its fillet has run (a pattern placed ahead of it): the radii
+                        // A copy of a blend with a size per edge pairs each copied edge with its own.
+                        (_, None) if each_r.is_some() => {
+                            // Before its blend has run (a pattern placed ahead of it): the radii
                             // pair with the picks, so their count is checked as the fillet checks it.
                             let all = each_r.as_deref().unwrap_or(&[]);
                             if all.len() != edges.len() {
-                                return Err(DocError::Invalid(format!(
-                                    "`edge_radii` gives {} radii for {} picked edges: one per edge, in the order of `edges`",
-                                    all.len(),
-                                    edges.len()
-                                )));
+                                return Err(own_sizes_miscounted(&src.kind, all.len(), edges.len()));
                             }
                             let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                            mb.traced().then(blend_each(&src.kind, &mb.body, &moved, &used).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
                         // Otherwise the copy is the same blend, with its type, fit, corners and
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
@@ -45212,32 +45243,31 @@ fn eval_feature_kind(
             {
                 return Err(DocError::Invalid("corner setbacks are built for a constant-radius fillet (type: constant, fit: exact) only".into()));
             }
-            // Each picked edge at its own radius: one value per pick, for the blend that supports it.
-            let each_r: Option<Vec<f64>> = match &f.kind {
-                FeatureKind::Fillet { edge_radii, style, fit, corner, setbacks, turn, tangent_chain, .. } if !edge_radii.is_empty() => {
-                    if !style.is_constant()
-                        || !fit.is_exact()
-                        || !corner.is_rolling()
-                        || !setbacks.is_empty()
-                        || !turn.takes_edge_radii()
-                        || *tangent_chain
-                    {
-                        return Err(DocError::Invalid(crate::EDGE_RADII_TAKE.into()));
-                    }
-                    if edge_radii.len() != edges.len() {
-                        return Err(DocError::Invalid(format!(
-                            "`edge_radii` gives {} radii for {} picked edges: one per edge, in the order of `edges`",
-                            edge_radii.len(),
-                            edges.len()
-                        )));
-                    }
-                    let mut v = Vec::with_capacity(edge_radii.len());
-                    for e in edge_radii {
-                        v.push(val(vals, e, Kind::Length)?);
-                    }
-                    Some(v)
+            // Each picked edge at its own size: one value per pick, for the blend that supports it.
+            match &f.kind {
+                FeatureKind::Fillet { edge_radii, style, fit, corner, setbacks, turn, tangent_chain, .. }
+                    if !edge_radii.is_empty()
+                        && (!style.is_constant()
+                            || !fit.is_exact()
+                            || !corner.is_rolling()
+                            || !setbacks.is_empty()
+                            || !turn.takes_edge_radii()
+                            || *tangent_chain) =>
+                {
+                    return Err(DocError::Invalid(crate::EDGE_RADII_TAKE.into()));
                 }
-                _ => None,
+                FeatureKind::Chamfer { edge_distances, distance2, angle, corner, overflow, tangent_chain, .. }
+                    if !edge_distances.is_empty()
+                        && (distance2.is_some() || angle.is_some() || !corner.is_mitre() || !overflow.is_roll_past() || *tangent_chain) =>
+                {
+                    return Err(DocError::Invalid(crate::EDGE_DISTANCES_TAKE.into()));
+                }
+                _ => {}
+            }
+            let each_r: Option<Vec<f64>> = match own_edge_sizes(&f.kind).0 {
+                [] => None,
+                sizes if sizes.len() != edges.len() => return Err(own_sizes_miscounted(&f.kind, sizes.len(), edges.len())),
+                sizes => Some(sizes.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<_>>()?),
             };
             let (targets, on_several, lost_at_body) = if edges.is_empty()
                 && matches!(&f.kind, FeatureKind::Fillet { faces, .. } | FeatureKind::Chamfer { faces, .. } if !faces.is_empty())
@@ -45306,9 +45336,7 @@ fn eval_feature_kind(
                 if let Some(all) = &each_r {
                     let mut seen_picks = std::collections::BTreeSet::new();
                     if res.points.len() + res.suppressed_count != idx.len() || res.points.iter().any(|(i, _)| !seen_picks.insert(*i)) {
-                        return Err(DocError::Invalid(
-                            "an edge given its own radius (`edge_radii`) no longer resolves to one edge: each radius needs its edge".into(),
-                        ));
+                        return Err(DocError::Invalid(own_size_lost(&f.kind)));
                     }
                     for &(i, p) in &res.points {
                         radius_of.insert(key(*ti, &p), (i, all.get(i).copied().unwrap_or(r)));
@@ -45355,9 +45383,7 @@ fn eval_feature_kind(
                 }
             }
             if each_r.is_some() && unnamed_lost > 0 {
-                return Err(DocError::Invalid(
-                    "an edge given its own radius (`edge_radii`) no longer resolves to one edge: each radius needs its edge".into(),
-                ));
+                return Err(DocError::Invalid(own_size_lost(&f.kind)));
             }
             if lost_at_body > 0 {
                 notes.push(format!("{lost_at_body} edge reference(s) no longer found and skipped"));
@@ -49578,6 +49604,7 @@ mod chain_tests {
             doc.add_feature(plate, None).unwrap();
             let chamfer = FeatureKind::Chamfer {
                 faces: Vec::new(),
+                edge_distances: Vec::new(),
                 edges: picks.into_iter().map(crate::Position).collect(),
                 distance: "30".into(),
                 distance2: None,
@@ -49624,6 +49651,7 @@ mod chain_tests {
         doc.add_feature(plate, None).unwrap();
         let chamfer = FeatureKind::Chamfer {
             faces: Vec::new(),
+            edge_distances: Vec::new(),
             edges: [Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 40.0, 10.0)].into_iter().map(crate::Position).collect(),
             distance: "45".into(),
             distance2: None,
@@ -49701,6 +49729,7 @@ mod chain_tests {
         assert!(removed < -0.15 && removed > -0.4, "{removed}");
         let bevel = FeatureKind::Chamfer {
             faces: Vec::new(),
+            edge_distances: Vec::new(),
             edges: vec![crate::Position(quarter)],
             distance: "0.5".into(),
             distance2: None,

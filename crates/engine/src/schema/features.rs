@@ -1699,6 +1699,11 @@ pub struct ChamferParams {
     /// crosses (no `distance2` or `angle`), the bevel cuts the whole rim, and the distance runs
     /// from the circle of the thread's crests (the hole or the shaft as the thread left it).
     pub distance: LengthExpr,
+    /// Each picked edge's own distance, one per edge in the order of `edges`, all cut in one chamfer
+    /// (`distance` is then the nominal one, usually the first). Takes an equal, mitred chamfer with
+    /// `tangent_chain: false`.
+    #[serde(default)]
+    pub edge_distances: Option<Vec<LengthExpr>>,
     /// How far the bevel cuts back along the second face. Not with `angle`.
     #[serde(default)]
     pub distance2: Option<LengthExpr>,

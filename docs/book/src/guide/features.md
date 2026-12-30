@@ -592,6 +592,14 @@ other option, or a count that does not match the edges, the command is refused, 
 {"command": "solid.fillet", "params": {"edges": [[20, 0, 10], [40, 15, 10]], "radius": 1, "edge_radii": [1, "3 mm"], "tangent_chain": false}}
 ```
 
+To chamfer several edges at different distances in one chamfer, scripts give `edge_distances` to
+`solid.chamfer` in the same way: one distance per picked edge, in the order of `edges`. `distance`
+stays the nominal distance. It takes an equal, mitred chamfer without tangent chains
+(`tangent_chain: false`). Edges of a picked face that are not in `edges` take `distance`:
+```json
+{"command": "solid.chamfer", "params": {"edges": [[20, 0, 10], [40, 15, 10]], "distance": 1, "edge_distances": [1, "3 mm"], "tangent_chain": false}}
+```
+
 Where three or more rounded edges meet at a corner, the Fillet dialog shows **Corners**: **Ball**
 (the default, a piece of the rolling ball's sphere, tangent (G1) to each round) or **Smooth
 patch** (`corner: "g2"`: the corner is set back along each edge and filled with a
@@ -1046,7 +1054,7 @@ still be added through `set`. The fields of the common features:
 | Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `profile_offset`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
-| Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |
+| Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `faces`, `body`, `corner` (mitre\|chamfer), `edge_distances` (one distance per edge) |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |

@@ -741,6 +741,9 @@ pub trait Modelling: Backend {
     fn fillet_setback(&self, body: &Self::Form, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Self::Form, Self::Error>;
     /// An equal chamfer of the edges nearest `edges`.
     fn chamfer(&self, body: &Self::Form, edges: &[Vec3], distance: f64) -> Result<Self::Form, Self::Error>;
+    /// An equal chamfer of each edge nearest `edges` at its own distance (`distances` in `edges`'
+    /// order), in one blend.
+    fn chamfer_each(&self, body: &Self::Form, edges: &[Vec3], distances: &[f64]) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::chamfer`], and where a single concave chamfer runs off the flat face it
     /// rolls on, that face carried on.
     fn chamfer_carrying_face(&self, body: &Self::Form, edges: &[Vec3], distance: f64) -> Result<Self::Form, Self::Error>;

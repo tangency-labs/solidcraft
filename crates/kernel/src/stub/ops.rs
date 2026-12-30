@@ -224,6 +224,14 @@ pub fn fillet(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<Body> {
     refused("fillet")
 }
 
+/// An equal chamfer of each edge at its own distance (`distances` in `edges`' order), in one blend.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_each(_body: &Body, _edges: &[Vec3], _distances: &[f64]) -> Result<Body> {
+    refused("chamfer each")
+}
+
 /// The fillet of each edge at its own radius (`radii` in `edges`' order), in one blend.
 ///
 /// # Errors

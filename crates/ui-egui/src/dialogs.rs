@@ -11625,7 +11625,7 @@ fn first_edge_ends(st: &solidcraft_engine::doc::ModelState, picks: &[Sel]) -> Op
         })
 }
 
-/// The `edge_radii` an edited fillet keeps with the picked `edges`: each edge its own, a newly
+/// The `edge_radii` (`edge_distances`) an edited fillet (chamfer) keeps with the picked `edges`: each edge its own, a newly
 /// picked one the window's radius. `None` once the Radius field is changed (one radius for all),
 /// with another type or smooth corners, or with Tangent Chain.
 fn kept_edge_radii(d: &Dialog, radius: &str, lone_edges: bool, edges: &Value) -> Option<Value> {
@@ -13096,6 +13096,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
+                }
+                // As a fillet's own radii (below), for one equal distance. The edges of a face picked
+                // with them take the window's distance.
+                if *ctype == 0
+                    && let Some(distances) = kept_edge_radii(d, radius, lone_edges, &p["edges"])
+                {
+                    p["edge_distances"] = distances;
                 }
                 if let Some(corner) = dense::chamfer_corner_param(&d.extra, *ctype == 0) {
                     p["corner"] = json!(corner);
@@ -16939,7 +16946,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             // Radii of their own, one per edge (`edge_radii`, set by a command): kept with the point
             // of the pick each belongs to, for OK to send them in the picks' order.
-            if let FeatureKind::Fillet { edge_radii, .. } = &f.kind
+            if let FeatureKind::Fillet { edge_radii, .. } | FeatureKind::Chamfer { edge_distances: edge_radii, .. } = &f.kind
                 && edge_radii.len() == edges.len()
                 && !edge_radii.is_empty()
             {

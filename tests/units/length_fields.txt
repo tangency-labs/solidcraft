@@ -1332,6 +1332,7 @@ solid.cell_grid .size LengthExpr
 solid.cell_grid .web LengthExpr
 solid.chamfer .distance LengthExpr
 solid.chamfer .distance2 LengthExpr
+solid.chamfer .edge_distances[] LengthExpr
 solid.chamfer .edges<EdgeRefs>[]<EdgeRef> Point3
 solid.chamfer .edges<EdgeRefs>[]<EdgeRef>.point Point3
 solid.chamfer .faces<FaceRefs>[]<FaceRef> Point3

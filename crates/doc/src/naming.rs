@@ -821,9 +821,10 @@ pub(crate) fn blend_sides(name: &str) -> Option<(&str, &str)> {
 }
 
 /// Which of a blend's picked edges, saved as `edge_names`, the round at `point` on body `b` was
-/// made from: the one whose two faces the round runs into tangentially. `None` when no edge or
-/// more than one is. The round's own name cannot tell: rounds that meet are named after one edge.
-pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Option<usize> {
+/// made from: the one whose two faces the round runs into tangentially. A `bevel`, an equal chamfer's
+/// face, is instead the one that makes the same angle with both. `None` when no edge or more than one
+/// is. The face's own name cannot tell: rounds that meet are named after one edge.
+pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String], bevel: bool) -> Option<usize> {
     if b.body.is_mesh() || !point.is_finite() {
         return None;
     }
@@ -832,29 +833,36 @@ pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Opt
     // A face as the pick named it, whatever later split or copied it.
     let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
     let topology = b.body.topology();
-    // Whether the face and `other` share a tangent plane half way along `edge`.
-    let tangent = |edge: usize, other: usize| {
-        let Some(curve) = b.body.edge_curve(edge) else { return false };
+    // How far the tangent planes of the face and `other` lean apart half way along `edge`, 0 to 90 degrees.
+    let lean = |edge: usize, other: usize| {
+        let curve = b.body.edge_curve(edge)?;
         let [t0, t1] = curve.interval();
-        let Some(at) = curve.point(0.5 * (t0 + t1)) else { return false };
+        let at = curve.point(0.5 * (t0 + t1))?;
         let normal = |f: usize| b.body.face_normal_at(f, at).ok().flatten();
-        // Parallel within about half a degree.
-        matches!((normal(face), normal(other)), (Some(m), Some(n)) if m.dot(n).abs() > 0.999_96)
+        let apart = solidcraft_kernel::angle_between_deg(normal(face)?.into(), normal(other)?.into());
+        Some(apart.min(180.0 - apart))
     };
-    let beside: Vec<String> = topology
+    let beside: Vec<(String, f64)> = topology
         .face_edge_loops(face)?
         .into_iter()
         .flatten()
         .map(|(e, _)| e as usize)
         .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
-        .filter(|(e, f)| *f != face && tangent(*e, *f))
-        .flat_map(|(_, f)| names.faces.get(f).into_iter().chain(names.info.get(f).into_iter().flat_map(|i| &i.synonyms)))
-        .map(|n| plain(n))
+        .filter(|(_, f)| *f != face)
+        .filter_map(|(e, f)| Some((f, lean(e, f).filter(|x| bevel || *x < 0.5125)?)))
+        .flat_map(|(f, x)| {
+            let called = names.faces.get(f).into_iter().chain(names.info.get(f).into_iter().flat_map(|i| &i.synonyms));
+            called.map(move |n| (n, x)).collect::<Vec<_>>()
+        })
+        .map(|(n, x)| (plain(n), x))
         .collect();
-    let mut found = edge_names
-        .iter()
-        .enumerate()
-        .filter(|(_, edge)| edge_sides(edge).is_some_and(|(c, d)| beside.contains(&plain(c)) && beside.contains(&plain(d))));
+    let leans = |side: &str| {
+        let side = plain(side);
+        beside.iter().filter(move |(n, _)| *n == side).map(|(_, x)| *x)
+    };
+    // A larger bevel also reaches the side of a smaller one that it meets, but at another angle.
+    let alike = |c: &str, d: &str| leans(c).any(|x| leans(d).any(|y| (x - y).abs() < 0.1));
+    let mut found = edge_names.iter().enumerate().filter(|(_, edge)| edge_sides(edge).is_some_and(|(c, d)| alike(c, d)));
     let (i, _) = found.next()?;
     found.next().is_none().then_some(i)
 }

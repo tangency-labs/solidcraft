@@ -1000,6 +1000,7 @@ impl Builder {
                 };
                 FeatureKind::Chamfer {
                     faces: Vec::new(),
+                    edge_distances: Vec::new(),
                     edges,
                     distance,
                     distance2,

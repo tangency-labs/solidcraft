@@ -1080,6 +1080,17 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// An equal chamfer of each edge of `body` nearest `edges` at its own distance (`distances` in
+    /// `edges`' order), in one blend, held by this kernel. `None`: the router runs solidcore's.
+    fn chamfer_each(
+        &self,
+        _body: &dyn HeldBody,
+        _edges: &[crate::Vec3],
+        _distances: &[f64],
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A chamfer of the edges of `body` nearest `edges` with different setbacks on their two
     /// faces: `d1` along the first face (the one facing up most, the other with `flip`), the
     /// second as `side` says. `None`: the router runs solidcore's.

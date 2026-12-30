@@ -330,6 +330,7 @@ fn schemas_and_the_key_check_agree() {
             "corner",
             "distance",
             "distance2",
+            "edge_distances",
             "edges",
             "faces",
             "flip",

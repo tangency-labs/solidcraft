@@ -13608,6 +13608,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         .add_feature(
             FeatureKind::Chamfer {
                 faces: Vec::new(),
+                edge_distances: Vec::new(),
                 edges: vec![Position(Vec3::new(20.0, 30.0, 12.0))],
                 distance: "1".into(),
                 distance2: None,
@@ -13740,6 +13741,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         .add_feature(
             FeatureKind::Chamfer {
                 faces: Vec::new(),
+                edge_distances: Vec::new(),
                 edges: vec![Position(Vec3::new(15.0, 20.0, 10.0))],
                 distance: "1".into(),
                 distance2: None,
@@ -13903,6 +13905,7 @@ fn a_chamfer_of_a_picked_face_is_reused_as_one_of_picked_edges() {
     let kind = FeatureKind::Chamfer {
         faces: vec![FacePick(Vec3::new(5.0, 5.0, 10.0))],
         edges: Vec::new(),
+        edge_distances: Vec::new(),
         distance: "1".into(),
         distance2: None,
         angle: None,
@@ -14433,6 +14436,7 @@ fn bench_placement_reuse_parametric() {
             .add_feature(
                 FeatureKind::Chamfer {
                     faces: Vec::new(),
+                    edge_distances: Vec::new(),
                     edges: vec![Position(Vec3::new(15.0, 20.0, 12.0))],
                     distance: "1".into(),
                     distance2: None,
@@ -22501,6 +22505,7 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
         .add_feature(
             FeatureKind::Chamfer {
                 faces: Vec::new(),
+                edge_distances: Vec::new(),
                 edges: picks.into_iter().map(Position).collect(),
                 distance: "1".into(),
                 distance2: None,
@@ -23975,6 +23980,7 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
         comp,
         FeatureKind::Chamfer {
             faces: Vec::new(),
+            edge_distances: Vec::new(),
             edges: vec![Position(p)],
             distance: "0.3".into(),
             distance2: None,

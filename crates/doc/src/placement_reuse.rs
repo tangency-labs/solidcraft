@@ -778,7 +778,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             overflow: _,
             saved_radii: _,
         }
-        | FeatureKind::Chamfer { faces: _, edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _, overflow: _ } => {
+        | FeatureKind::Chamfer { faces: _, edges: _, distance: _, edge_distances: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _, corner: _, overflow: _ } => {
             face_names_owned_by(doc, components, before, f, f.component)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
