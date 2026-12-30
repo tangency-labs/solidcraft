@@ -215,9 +215,30 @@ fn has_face_reference(plane: &PlaneRef) -> bool {
     }
 }
 
+/// Whether `name` is of a piece of a face told from the other pieces by the faces around it (`#[…]`),
+/// not by a number, which another piece can get.
+fn is_piece_by_its_neighbours(name: &str) -> bool {
+    crate::naming::strip_piece(name) != name && !crate::piece_names::has_tie_number(name)
+}
+
+/// The one face of `body` with the whole of `name`, a piece's name by its neighbours
+/// ([`is_piece_by_its_neighbours`]): that piece, wherever it lies now.
+fn piece_named(body: &ModelBody, name: &str) -> Option<usize> {
+    if !is_piece_by_its_neighbours(name) {
+        return None;
+    }
+    let names = crate::naming::face_names(body);
+    let mut called = names.iter().enumerate().filter(|(_, n)| *n == name).map(|(face, _)| face);
+    let face = called.next()?;
+    called.next().is_none().then_some(face)
+}
+
 /// The face `name` of `body` picked at `point`: the only one of that name, wherever the point is, since
 /// the face may have moved under its name after the pick; of several, the one the point lies on.
 fn picked_face(body: &ModelBody, name: &str, point: Vec3) -> Option<usize> {
+    if let Some(piece) = piece_named(body, name) {
+        return Some(piece);
+    }
     let named = crate::naming::faces_with_stem(body, name);
     if let [only] = named[..] {
         return Some(only);
@@ -271,17 +292,24 @@ fn on_surface(
 }
 
 /// Whether, and how surely, a joint picked at `point` on the face `name` of `old` may go to face
-/// `index` of `new`, which lies there now: it still has the name, is the same face, or is the only one
-/// on that surface that can be it, since every other one there is accounted for.
+/// `index` of `new`, which lies there now: it still has the name, is the same face, is a piece of the
+/// face the joint's piece was of and not known to be another one, or is the only one on that surface
+/// that can be it, since every other one there is accounted for.
 fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&ModelBody, usize)) -> Option<Follows> {
-    if crate::naming::faces_with_stem(new, name).contains(&index) {
+    let of_the_face = crate::naming::faces_with_stem(new, name).contains(&index);
+    if of_the_face && !is_piece_by_its_neighbours(name) {
         return Some(Follows::Surely);
     }
     let was = picked_face(old, name, point)?;
     if same_place((new, index), (old, was)) {
         return Some(Follows::Surely);
     }
-    only_one_left((old, was), (new, index)).then_some(Follows::OnlyOneLeft)
+    if of_the_face {
+        let names = crate::naming::face_names(new);
+        let another = names.get(index).and_then(|now| piece_named(new, now).and(piece_named(old, now))).is_some_and(|before| before != was);
+        return (!another).then_some(Follows::Likely);
+    }
+    only_one_left((old, was), (new, index)).then_some(Follows::Likely)
 }
 
 /// How sure it is that a joint's face is the one found where it was picked ([`joint_follows`]).
@@ -289,12 +317,13 @@ fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&M
 enum Follows {
     /// It has the name or the place and size the joint's face had.
     Surely,
-    /// It is not in the same place and of the same size, but no other face is left that could be it.
-    OnlyOneLeft,
+    /// It is not in the same place and of the same size, but is a piece of the same face, or no other
+    /// face is left that could be it.
+    Likely,
 }
 
 /// A joint or named joint origin that went to a face which is not in the same place and of the same
-/// size as the one it was on ([`Follows::OnlyOneLeft`]), or a joint origin whose face is lost.
+/// size as the one it was on ([`Follows::Likely`]), or a joint origin whose face is lost.
 struct ChangedFace {
     /// The first of the updated links it did so for.
     link: usize,
@@ -448,7 +477,7 @@ impl Document {
                 for (name, pick) in joint_face_picks(&mut origin.snap) {
                     for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
                         let Some(new) = after.bodies.iter().find(|b| b.definition_name() == old.definition_name()) else { continue };
-                        if crate::naming::faces_with_stem(new, name).len() == 1 {
+                        if crate::naming::faces_with_stem(new, name).len() == 1 || piece_named(new, name).is_some() {
                             continue;
                         }
                         let local =
