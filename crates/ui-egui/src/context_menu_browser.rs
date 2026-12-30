@@ -154,6 +154,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                     return true;
                 }
                 RenameWhat::Feature(f)
+            } else if let Some(o) = id_of(p, "occurrence") {
+                RenameWhat::Occurrence(o)
             } else if let Some(c) = id_of(p, "component") {
                 RenameWhat::Component(c)
             } else if let Some(g) = p.get("group").and_then(ObjectId::from_json) {

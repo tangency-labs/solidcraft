@@ -43,7 +43,6 @@ use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
 use solidcraft_kernel::FaceExact;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
-use solidcraft_kernel::api::record::brep::Face as RecordFace;
 use solidcraft_kernel::api::topology::{TopoLoop, TopoShell};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface, planar_regions_boolean};
 
@@ -393,24 +392,6 @@ pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> 
         }
     }
     Ok(out)
-}
-
-/// Whether faces `a` and `b` lie on one surface within `tol` inside `region`
-/// ([`solidcraft_kernel::same_surface`] for analytic surfaces,
-/// [`solidcraft_kernel::same_face_record_surface`] for spline and blend surfaces): a cut leaves
-/// the faces it didn't make on the surfaces they had, even when a boolean shifts operands far from
-/// the origin and back to the last few units of floating-point rounding.
-pub(crate) fn same_surface(
-    a: (Option<FaceSurface>, &RecordFace),
-    b: (Option<FaceSurface>, &RecordFace),
-    tol: f64,
-    region: &solidcraft_geom::Aabb3,
-) -> bool {
-    match (a.0, b.0) {
-        (Some(x), Some(y)) => solidcraft_kernel::same_surface(&x, &y, tol, region),
-        (None, None) => solidcraft_kernel::same_face_record_surface(a.1, b.1, tol),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -1734,7 +1715,7 @@ fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use cad_values::{Loop2, Region2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
     use solidcraft_kernel::api::eval::RecordEval as _;
@@ -1803,7 +1784,7 @@ mod tests {
     /// The walls a cut leaves, each outline edge sampled once per face, not once per edge of the
     /// face measured from it (#28830).
     #[cfg(feature = "solidcore")]
-    mod sampled_once {
+    pub(crate) mod sampled_once {
         use super::super::{Reader, SAMPLED, Slab, shadow, used_forward, walls};
         use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
         use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface as PanelSurface};
@@ -1877,7 +1858,7 @@ mod tests {
         }
 
         /// `b` held by [`Held`]: the router asks its queries, not its record.
-        fn hold(b: &Body, points: bool) -> Body {
+        pub(crate) fn hold(b: &Body, points: bool) -> Body {
             Body::held(std::sync::Arc::new(Held { record: b.record().clone(), points }))
         }
 

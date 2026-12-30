@@ -2083,7 +2083,8 @@ fn radius_step(radius: f64) -> f64 {
 
 /// The largest radius below `radius` (to three significant digits) at which the fillet of
 /// these edges works, with its result; `Ok(None)` when none does. Each candidate is a real fillet
-/// of the edges, so the radius returned is one that was built; the search runs up to 22 of
+/// of the edges, so the radius returned is one that was built, and one whose body can be measured
+/// where one is found; the search runs up to 22 of
 /// them, with up to 6 led by the sizes the refusals name (a refusal of a fillet feature's exact
 /// fit runs it to name the largest that fits, and so does `fit: reduce`). The budget is that
 /// count of candidates, never time, so the radius found is the same on every computer and
@@ -2119,7 +2120,7 @@ fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, turn: Fille
         Ok(rounded)
     };
     let search = attempts::run("app.fit.fillet_max", || -> Result<FitSearch> {
-        let widest = largest_that_fits(radius, hint, blend)?;
+        let widest = largest_that_measures(body, radius, hint, blend)?;
         let off = match &widest.found {
             Some((r, rounded)) => leaves_a_sliver(body, rounded)? && cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
             None => false,
@@ -2127,7 +2128,7 @@ fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, turn: Fille
         if !off {
             return Ok(widest);
         }
-        let beside = largest_that_fits(radius, hint, |r| {
+        let beside = largest_that_measures(body, radius, hint, |r| {
             let rounded = blend(r)?;
             match contact(body, edges, &rounded)? {
                 Some(Contact::BothSides) => Ok(rounded),
@@ -2288,8 +2289,8 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
         // no size named: where the faces say about where the largest lies, the search starts there (#38239)
         let near = if hint.is_none() { chamfer_estimate(body, edges) } else { None };
         attempts::run("app.fit.chamfer_max", || match near {
-            Some(near) => largest_that_fits_near(distance, near, blend),
-            None => largest_that_fits(distance, hint, blend),
+            Some(near) => largest_that_measures_near(body, distance, near, blend),
+            None => largest_that_measures(body, distance, hint, blend),
         })
     };
     // On a post's rim the largest size is known from the rim: it is built at once, without a search
@@ -2373,11 +2374,13 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
         // As the equal chamfer: on a post's rim the largest size is known (#38749).
         ChamferSide::Distance(_) => match largest_on_a_rim(1.0, build) {
             Ok(Some((_, round))) => Ok(round),
-            Ok(None) => largest_that_fits(1.0, None, |scale| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || build(scale))),
+            Ok(None) => {
+                largest_that_measures(body, 1.0, None, |scale| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || build(scale)))
+            }
             Err(e) => Err(e),
         },
         // The rim knows no largest size by an angle.
-        ChamferSide::Angle(_) => largest_tried_then_proved(build),
+        ChamferSide::Angle(_) => largest_tried_then_proved(build, |made| measures(body, made)),
     };
     a.end(&out);
     out
@@ -2405,27 +2408,37 @@ pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f
 const PROVED_BELOW: [f64; 4] = [0.95, 0.9, 0.8, 0.5];
 
 /// [`chamfer_sides_max_why`]'s search by an angle: the sizes tried, then the first of
-/// [`PROVED_BELOW`] that is proved. Where none is, or the size found is so small that its first
-/// step down is less than one of the search's, it names no size: the refusal stands as it was.
-fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+/// [`PROVED_BELOW`] that is proved and whose body `serves` ([`measures`]): one that is proved may
+/// not be measured where it runs beside a ball's pole (tangency-labs/solidcraft#38667), and the
+/// next size below is then asked. Where no proved one serves, the largest that is proved is the
+/// answer. Where none is proved, or the size found is so small that its first step down is less
+/// than one of the search's, it names no size: the refusal stands as it was.
+fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>, serves: impl Fn(&Body) -> Result<bool>) -> Result<FitSearch> {
     let mut tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;
     // sampling accepts what the proof does and more: where no size passes it, none is proved
     let Some((largest, _)) = tried.found.take() else {
         return Ok(tried);
     };
     let step = solidcore_ops::fit_step(1.0);
+    // the largest size proved whose body does not serve
+    let mut aside = None;
     if largest * (1.0 - PROVED_BELOW[0]) >= step {
         for back in PROVED_BELOW {
             let scale = (largest * back / step * (1.0 + 1e-12)).floor() * step;
             match solidcore_ops::with_estimated_sizes(|| fit_candidate(scale, &build)) {
-                Ok(proved) => return Ok(FitSearch { found: Some((scale, proved)), smallest_refused: None, tried: tried.tried }),
+                Ok(proved) => {
+                    if serves(&proved)? {
+                        return Ok(FitSearch { found: Some((scale, proved)), smallest_refused: None, tried: tried.tried });
+                    }
+                    aside = aside.or(Some((scale, proved)));
+                }
                 Err(_) if crate::watch::cancelled() => return Err(search_cancelled()),
                 Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => {}
                 Err(e) => return Err(e),
             }
         }
     }
-    Ok(FitSearch { found: None, smallest_refused: None, tried: tried.tried })
+    Ok(FitSearch { found: aside, smallest_refused: None, tried: tried.tried })
 }
 
 /// One candidate of a search, checked as it is built whatever the evaluation's validation mode
@@ -2442,7 +2455,7 @@ fn search_cancelled() -> KernelError {
     crate::watch::cancelled_error("the search for the largest size that fits")
 }
 
-/// What [`largest_that_fits`] found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
+/// What `largest_that_measures` found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
 /// largest size it built, with its result, or (none built) the smallest size it tried and that
 /// candidate's own refusal.
 pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelError>;
@@ -2456,11 +2469,46 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelErr
 /// mode, and its refusal is read only for where to look next: solidcore's estimate, not a size it
 /// builds again for each candidate. A cancelled evaluation stops the search with an error,
 /// before its next candidate or as the candidate it stopped returns.
+///
+/// The size found is one whose body can be measured ([`crate::measure_mass`]): the largest that
+/// builds may not be, where a round's contact line runs beside a ball's pole
+/// (tangency-labs/solidcraft#38667), and the search then goes on under it
+/// ([`solidcore_ops::largest_that_serves`]). It costs one measurement, of the body about to be
+/// returned, which that body keeps for whoever measures it next; more only where that one fails.
+/// Where no smaller size measures either, or `body` itself can't be measured, so that no blend of
+/// it says anything of its size, the largest that builds is the one found.
+fn largest_that_measures(body: &Body, size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    solidcore_ops::with_estimated_sizes(|| largest_that_serves_within(size, hint, blend, FIT_CANDIDATES, |made| measures(body, made)))
+}
+
+/// Whether `made`, a blend of `body`, can be measured, or `body` itself can't be, so that the
+/// answer says nothing of the blend's size. An error where the evaluation was cancelled while it
+/// was asked: the answer then says nothing of the body.
+fn measures(body: &Body, made: &Body) -> Result<bool> {
+    let measures = crate::measure_mass(made).is_ok() || crate::measure_mass(body).is_err();
+    if crate::watch::cancelled() { Err(crate::watch::cancelled_error("the search for the largest size that fits")) } else { Ok(measures) }
+}
+
+/// [`largest_that_measures`] without the measuring: the largest size that builds.
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
 }
 
-/// The same search started at `near`, where the faces say the largest size lies about
+/// [`largest_that_measures`] started at `near`, where the faces say the largest size lies about:
+/// the size [`largest_that_fits_near`] finds, unless its body can't be measured. Then the whole
+/// search looks for one that can.
+fn largest_that_measures_near(body: &Body, size: f64, near: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    let quick = largest_that_fits_near(size, near, &blend)?;
+    let Some((_, made)) = &quick.found else { return Ok(quick) };
+    if measures(body, made)? {
+        return Ok(quick);
+    }
+    let mut search = largest_that_measures(body, size, None, blend)?;
+    search.tried += quick.tried;
+    Ok(search)
+}
+
+/// [`solidcore_ops::largest_that_fits`] started at `near`, where the faces say the largest size lies about
 /// ([`solidcore_ops::largest_that_fits_near`]).
 fn largest_that_fits_near(size: f64, near: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     solidcore_ops::with_estimated_sizes(|| {
@@ -2468,12 +2516,24 @@ fn largest_that_fits_near(size: f64, near: f64, blend: impl Fn(f64) -> Result<Bo
     })
 }
 
-/// The most candidates [`largest_that_fits`] builds ([`solidcore_ops::FIT_CANDIDATES`]).
+/// The most candidates [`largest_that_measures`] builds ([`solidcore_ops::FIT_CANDIDATES`]).
 const FIT_CANDIDATES: usize = solidcore_ops::FIT_CANDIDATES;
 
-/// The same search with a budget of `budget` candidates (blends built or refused).
+/// [`largest_that_fits`] with a budget of `budget` candidates (blends built or refused).
 fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
-    searched(blend, |candidate, refusal| solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal))
+    largest_that_serves_within(size, hint, blend, budget, |_| Ok(true))
+}
+
+/// The search of [`largest_that_measures`] with a budget of `budget` candidates, for a body that
+/// `serves`.
+fn largest_that_serves_within(
+    size: f64,
+    hint: Option<f64>,
+    blend: impl Fn(f64) -> Result<Body>,
+    budget: usize,
+    serves: impl Fn(&Body) -> Result<bool>,
+) -> Result<FitSearch> {
+    searched(blend, |candidate, refusal| solidcore_ops::largest_that_serves(size, hint, budget, candidate, refusal, serves))
 }
 
 /// One size built and checked, as [`searched`] gives it to the kernel's search.
@@ -2527,7 +2587,9 @@ fn searched(
 /// `radius` is searched as one refused as too large is; any other failure is the error. `hint`: the largest radius the refusal of `radius` for all the edges named
 /// ([`named_fit`]), tried first when they are searched together, as [`fillet_max_why`] takes it
 /// (T-5606: without it the search bisects from half the radius, each size refused above the
-/// largest that fits costing a whole blend).
+/// largest that fits costing a whole blend). Each reduced radius is one whose body can be measured
+/// where one is found ([`fillet_max_why`]); as the groups share no face, their rounds are the same
+/// in the blend of them all, which is not measured again here.
 pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     Ok(fillet_max_each_removing(body, edges, radius, turn, hint)?.map(|(radii, b, _)| (radii, b)))
 }
@@ -2539,7 +2601,7 @@ pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 /// As [`fillet_max_each`].
 pub fn fillet_max_each_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<Reduced>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
-    // A search of sizes: its refusals name solidcore's estimates ([`largest_that_fits`]).
+    // A search of sizes: its refusals name solidcore's estimates ([`largest_that_measures`]).
     attempts::run("app.fit.fillet_max_each", || solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn, hint)))
 }
 
@@ -7098,13 +7160,20 @@ mod tests {
         let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let run = |sampled: f64, proved: f64| {
             let proofs = std::cell::RefCell::new(Vec::new());
-            let search = largest_tried_then_proved(|scale| {
-                let trying = solidcore_ops::session::tries_sizes();
-                if !trying {
-                    proofs.borrow_mut().push((scale * 1000.0).round());
-                }
-                if scale <= (if trying { sampled } else { proved }) + 1e-9 { Ok(body.clone()) } else { Err(KernelError::Failed("not proved".into())) }
-            })
+            let search = largest_tried_then_proved(
+                |scale| {
+                    let trying = solidcore_ops::session::tries_sizes();
+                    if !trying {
+                        proofs.borrow_mut().push((scale * 1000.0).round());
+                    }
+                    if scale <= (if trying { sampled } else { proved }) + 1e-9 {
+                        Ok(body.clone())
+                    } else {
+                        Err(KernelError::Failed("not proved".into()))
+                    }
+                },
+                |_| Ok(true),
+            )
             .unwrap();
             (search.found.map(|(scale, _)| (scale * 1000.0).round()), search.smallest_refused.is_some(), proofs.into_inner())
         };
@@ -7113,6 +7182,47 @@ mod tests {
         assert_eq!(run(0.3, 0.0), (None, false, vec![285.0, 270.0, 240.0, 150.0]));
         assert_eq!(run(0.003, 0.0), (None, false, vec![]));
         assert_eq!(run(0.0, 0.0), (None, true, vec![]), "none builds even sampled: the smallest tried is given");
+    }
+
+    /// What the search by an angle finds where every size up to 0.3 builds and is proved, and the
+    /// answers of the check whether a proved body serves are `says`, one for each size proved: the
+    /// size it names, in thousandths, and the sizes proved.
+    fn found_by_an_angle(says: &[Result<bool>]) -> (Result<Option<f64>>, Vec<f64>) {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let proofs = std::cell::RefCell::new(Vec::new());
+        let asked = std::cell::Cell::new(0);
+        let search = largest_tried_then_proved(
+            |scale| {
+                if !solidcore_ops::session::tries_sizes() {
+                    proofs.borrow_mut().push((scale * 1000.0).round());
+                }
+                if scale <= 0.3 + 1e-9 { Ok(body.clone()) } else { Err(KernelError::Failed("too large".into())) }
+            },
+            |_| {
+                let n = asked.replace(asked.get() + 1);
+                says.get(n).cloned().expect("asked once for each size proved")
+            },
+        );
+        (search.map(|s| s.found.map(|(scale, _)| (scale * 1000.0).round())), proofs.into_inner())
+    }
+
+    /// A size by an angle that is proved but whose body can't be measured is passed over for the
+    /// next one below that can (#38667). A cancel while that is asked is an error, no answer.
+    #[test]
+    fn a_search_by_an_angle_goes_on_below_a_proved_size_that_cannot_be_measured() {
+        let (found, proofs) = found_by_an_angle(&[Ok(false), Ok(false), Ok(true)]);
+        assert_eq!((found.unwrap(), proofs), (Some(240.0), vec![285.0, 270.0, 240.0]));
+        let (stopped, proofs) = found_by_an_angle(&[Ok(false), Err(search_cancelled())]);
+        assert!(stopped.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(proofs, vec![285.0, 270.0]);
+    }
+
+    /// Where no proved size can be measured, the largest proved is the answer, as before the
+    /// question was asked: never a refusal where a size is proved.
+    #[test]
+    fn a_search_by_an_angle_keeps_the_largest_proved_size_where_none_can_be_measured() {
+        let (found, proofs) = found_by_an_angle(&[Ok(false), Ok(false), Ok(false), Ok(false)]);
+        assert_eq!((found.unwrap(), proofs), (Some(285.0), vec![285.0, 270.0, 240.0, 150.0]));
     }
 
     /// A rounded rectangle's prism (19.01 x 12.47, corners 0.5) leaning 2 degrees, cut square at

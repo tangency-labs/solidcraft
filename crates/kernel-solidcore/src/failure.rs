@@ -47,6 +47,13 @@ pub fn not_supported(code: &ErrorCode) -> bool {
     code.kind == solidcore_ops::FailureCode::UNSUPPORTED
 }
 
+/// A result refused because it is not a closed solid ([`solidcore_ops::Error::NotSolid`]), told by
+/// the refusal's name, never its words.
+#[must_use]
+pub fn not_a_closed_solid(code: &ErrorCode) -> bool {
+    code.kind == solidcore_ops::FailureCode::OPS && matches!(code.operation.as_str(), "NotSolid" | "NotSolidBecause")
+}
+
 /// Forgets the last failed call on this thread: before the work whose failure [`code_in`] is
 /// asked about.
 pub fn clear() {
