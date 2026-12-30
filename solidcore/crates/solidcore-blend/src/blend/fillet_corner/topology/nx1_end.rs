@@ -3345,6 +3345,7 @@ impl FilletCorner {
                     wall: se.wall,
                     seam_point: se.at,
                     seam_vertex,
+                    seam_centre: across.and_then(|across| across.arc_centre),
                 });
             }
 

@@ -545,6 +545,78 @@ fn round_s_cut_over_a_floor(
         .sum()
 }
 
+/// #44195 at a round boss: a floor (z -6 to 0) with a boss of radius 12 about (-12, 7) on it, their
+/// foot rounded 3, so the flat floor runs on into a ring at 15 from the boss's axis; and a block
+/// against the boss (x to 5, y 3 to 11, z 0 to 12), an upright edge of which at x = 5 is blended
+/// `r`, on the side y = 3 or (`far_side`) y = 11. The contact line x = 5 - r of an `r` of 3 ends
+/// past the flat floor's end at y = 3, x = sqrt(209) - 12 = 2.457. The blend takes off, over
+/// (x, y) between the side and its section g(x) deep (r - sqrt(r^2 - u^2) for a round, u for a
+/// chamfer, u = x - 5 + r), what stands from the ring's height 3 - sqrt(9 - (15 - d)^2), d the
+/// distance from the boss's axis (0 past 15), to z = 12.
+#[test]
+fn a_blend_past_the_flat_floor_at_a_round_boss_ends_on_the_floor_and_the_ring() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let boss_and_block = || {
+        let floor = make_box([-40.0, -25.0, -6.0], [80.0, 64.0, 6.0]).unwrap();
+        let boss = make_cylinder([-12.0, 7.0, 0.0], 12.0, 18.0).unwrap();
+        let b = boolean::boolean(floor, boss, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let foot = edge_at(&b, [-12.0, 19.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[3.0], &[], Corners::Filled).unwrap();
+        let block = make_box([-12.0, 3.0, 0.0], [17.0, 8.0, 12.0]).unwrap();
+        boolean::boolean(b, block, BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let height = |x: f64, y: f64| {
+        let d = ((x + 12.0) * (x + 12.0) + (y - 7.0) * (y - 7.0)).sqrt();
+        let t = (15.0 - d).max(0.0);
+        3.0 - (9.0 - t * t).max(0.0).sqrt()
+    };
+    let removed = |how: Blend, r: f64| -> f64 {
+        let (n, m) = (4_000, 200);
+        (0..n)
+            .map(|i| {
+                let s = (f64::from(i) + 0.5) / f64::from(n);
+                let u = r * s * s * (3.0 - 2.0 * s);
+                let g = if how == Blend::Chamfer {
+                    u
+                } else {
+                    r - (r * r - u * u).max(0.0).sqrt()
+                };
+                let column: f64 = (0..m)
+                    .map(|j| {
+                        let y = 3.0 + g * (f64::from(j) + 0.5) / f64::from(m);
+                        (12.0 - height(5.0 - r + u, y)) * g / f64::from(m)
+                    })
+                    .sum();
+                column * 6.0 * s * (1.0 - s) * r / f64::from(n)
+            })
+            .sum()
+    };
+    for (how, r, far_side) in [
+        (Blend::Round, 2.0, false),
+        (Blend::Round, 3.0, false),
+        (Blend::Round, 4.0, false),
+        (Blend::Round, 4.0, true),
+        (Blend::Chamfer, 3.0, false),
+        (Blend::Chamfer, 4.0, true),
+    ] {
+        let at = format!("{how:?} {r} far side {far_side}");
+        let b = boss_and_block();
+        let before = b.volume(1e-9).unwrap();
+        let edge = edge_at(&b, [5.0, if far_side { 11.0 } else { 3.0 }, 6.0]);
+        blend(&b, how, &[edge], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+        let cut = before - b.volume(1e-9).unwrap();
+        let want = removed(how, r);
+        assert!((cut - want).abs() < 1e-4, "{at}: {cut} against {want}");
+    }
+}
+
 /// #44195 where the floor curves down past its flat part, over a rim of radius 3, and the block
 /// goes down in front of it: the round follows the floor down over the rim. At x under 3 the
 /// floor is 3 - sqrt(9 - (3 - x)^2) below the flat.

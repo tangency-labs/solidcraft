@@ -5240,7 +5240,11 @@ fn facing_round_is_this_one_carried_on(
 ///
 /// # Errors
 /// Those of the arc test and of [`on_circle`].
-fn circle_of(k: &Kernel, curve: &Curve, tol: f64) -> Result<Option<(Point3, Vec3, f64)>> {
+pub(crate) fn circle_of(
+    k: &Kernel,
+    curve: &Curve,
+    tol: f64,
+) -> Result<Option<(Point3, Vec3, f64)>> {
     let Some((at, radius, _, _)) = curve.is_arc(k, 11, tol)? else {
         return Ok(None);
     };

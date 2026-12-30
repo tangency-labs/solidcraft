@@ -409,6 +409,9 @@ pub(crate) struct SeamCap {
     /// The fillet vertex at W, where the topology made the cap's side edge end there
     /// (#44195); `None` where W is found on the side edges by its point.
     pub seam_vertex: Option<VertexId>,
+    /// The centre of the seam's circle, where the seam is an arc of less than half a turn
+    /// (#44195); `None` where it is straight.
+    pub seam_centre: Option<Point3>,
 }
 
 /// What the corner methods operate on besides the corner itself.
