@@ -8460,8 +8460,12 @@ mod tests {
 
     /// Six circles on the rim of a larger one, each cut by it into a piece inside and one outside:
     /// all six inside pieces are of one size, and all outside ones. They are listed as SolidCraft
-    /// lists them (APP-196): the middles were read off what 0.60.2, and 0.64.0 and 0.77.0, extrude
-    /// for each place. 0.60.2 rounded with the system's C library, the nearest to correct rounding.
+    /// lists them (APP-196): the middles were read off what 0.64.0 and 0.77.0 extrude for each
+    /// place. 0.60.2 on Linux had another order, whose last digits came from the C library of the
+    /// system it ran on, and the design does not say which that was. Correct rounding is near that
+    /// library and not the same: it gives seven of 0.60.2's places the same piece. The other five
+    /// can't be known, so another piece may come there, but only where main's rounding disagrees
+    /// too, for that is what makes a feature say that its region is to be checked.
     #[test]
     fn the_pieces_of_circles_on_a_rim_are_listed_as_solidcraft_lists_them() {
         let mut sk = Sketch::new();
@@ -8478,20 +8482,33 @@ mod tests {
             sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
         }
         let profiles = find_profiles(&sk);
-        let middles = |order: ListOrder| -> Vec<Vec2> { listed(&sk, &profiles, order).iter().skip(1).map(|&i| profiles[i].centroid).collect() };
+        // The middle of a piece's box, as it was read off the bodies.
+        let middle = |p: &Profile| {
+            let b = p.region.bounds();
+            Vec2::new((b.min.x + b.max.x) / 2.0, (b.min.y + b.max.y) / 2.0)
+        };
+        let middles = |order: ListOrder| -> Vec<Vec2> { listed(&sk, &profiles, order).iter().skip(1).map(|&i| middle(&profiles[i])).collect() };
         let (ax, ay, bx, by) = (45.94, 174.45, 46.07, 177.59);
         let since_0_64_0 =
             [(ay, ax), (-ax, ay), (ax, -ay), (ax, ay), (-ax, -ay), (-ay, ax), (-bx, by), (by, bx), (bx, -by), (bx, by), (-by, bx), (-bx, -by)];
         let of_0_60_2 =
             [(ax, ay), (ay, ax), (-ax, ay), (-ax, -ay), (-ay, ax), (ax, -ay), (bx, -by), (-by, bx), (by, bx), (-bx, by), (-bx, -by), (bx, by)];
         assert_eq!(listed(&sk, &profiles, ListOrder::TODAY), (0..13).collect::<Vec<_>>());
-        for (order, want) in
-            [(ListOrder::TODAY, since_0_64_0), (ListOrder::Areas { sums: AreaSums::AboutOrigin, rounding: Rounding::Correct }, of_0_60_2)]
-        {
-            let got = middles(order);
-            assert_eq!(got.len(), want.len(), "{order:?}");
-            for (place, (m, (x, y))) in got.iter().zip(want).enumerate() {
-                assert!(m.dist(Vec2::new(x, y)) < 0.05, "{order:?}, place {}: {m:?}, not ({x}, {y})", place + 1);
+        let is_at = |m: Vec2, (x, y): (f64, f64)| m.dist(Vec2::new(x, y)) < 0.05;
+        let today = middles(ListOrder::TODAY);
+        assert_eq!(today.len(), since_0_64_0.len());
+        for (place, (m, want)) in today.iter().zip(since_0_64_0).enumerate() {
+            assert!(is_at(*m, want), "place {}: {m:?}, not {want:?}", place + 1);
+        }
+        let then = |rounding| middles(ListOrder::Areas { sums: AreaSums::AboutOrigin, rounding });
+        let (followed, by_main) = (then(Rounding::Correct), then(Rounding::Main));
+        assert_eq!((followed.len(), by_main.len()), (of_0_60_2.len(), of_0_60_2.len()));
+        for (place, ((m, other), was)) in followed.iter().zip(&by_main).zip(of_0_60_2).enumerate() {
+            let (place, told) = (place + 1, m.dist(*other) > 1.0);
+            if [4, 5, 8, 9, 10].contains(&place) {
+                assert!(is_at(*m, was) || told, "place {place}: {m:?} was {was:?} in 0.60.2, and nothing would be said");
+            } else {
+                assert!(is_at(*m, was) && !told, "place {place}: {m:?}, not {was:?} without a word (said: {told})");
             }
         }
         // Only the areas compared are main's: what is built is the search's own.

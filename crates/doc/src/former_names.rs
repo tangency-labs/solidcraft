@@ -107,10 +107,16 @@ pub(crate) fn check_regions(feature: u64, sketch: u64, at: impl IntoIterator<Ite
     READING.with(|r| r.borrow_mut().regions_to_check.entry(feature).or_default().regions.extend(at.into_iter().map(|place| (sketch, place))));
 }
 
-/// Notes that bodies of `feature` of the design being read may have changed names
-/// ([`crate::Document::regions_to_check`]).
-pub(crate) fn check_bodies(feature: u64) {
-    READING.with(|r| r.borrow_mut().regions_to_check.entry(feature).or_default().bodies = true);
+/// Notes that `feature` of the design being read makes its bodies in another order than when it was
+/// saved ([`crate::Document::regions_to_check`]), and with `unsure` that which had which name is to
+/// be checked.
+pub(crate) fn check_bodies(feature: u64, unsure: bool) {
+    READING.with(|r| {
+        let mut r = r.borrow_mut();
+        let check = r.regions_to_check.entry(feature).or_default();
+        check.names = true;
+        check.bodies |= unsure;
+    });
 }
 
 /// Says that the design being read was saved with format number `version` and the pending changes `applied`.

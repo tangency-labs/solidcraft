@@ -22,6 +22,9 @@ pub struct ToCheck {
     pub(crate) regions: BTreeSet<(u64, usize)>,
     /// Its bodies of one size may have changed names ([`keep_body_names`]).
     pub(crate) bodies: bool,
+    /// Its stored body names are in the order it makes its bodies in now, and the model saved with
+    /// the design has them in another ([`crate::Document::stored_names_stand`]).
+    pub(crate) names: bool,
 }
 
 /// The order a design's picks by place were saved in.
@@ -246,7 +249,7 @@ pub(crate) fn keep_body_names(text: &str, former: ListOrder, is_one: impl Fn(u32
             if features.iter().any(|copied| moved.contains(&copied.0)) {
                 moved.insert(feature.id);
                 if several {
-                    crate::former_names::check_bodies(feature.id);
+                    crate::former_names::check_bodies(feature.id, true);
                 }
             }
             continue;
@@ -259,6 +262,7 @@ pub(crate) fn keep_body_names(text: &str, former: ListOrder, is_one: impl Fn(u32
         });
         let Some(places) = solved.as_ref().and_then(|drawn| former_places(drawn, &sel, former)) else { continue };
         moved.insert(feature.id);
+        crate::former_names::check_bodies(feature.id, false);
         // One body of each region, named by its place; a patch goes on with its other loops.
         let one_each = match &feature.kind {
             crate::FeatureKind::Extrude { thin, .. } => thin.is_none(),
@@ -271,7 +275,7 @@ pub(crate) fn keep_body_names(text: &str, former: ListOrder, is_one: impl Fn(u32
             Some(places) => {
                 named.insert(index, places);
             }
-            None => crate::former_names::check_bodies(feature.id),
+            None => crate::former_names::check_bodies(feature.id, true),
         }
     }
     for (index, places) in named {
@@ -322,6 +326,13 @@ impl crate::Document {
             places_picked(sel, picked.entry(sketch).or_default());
         }
         regions.regions.iter().filter(|(sketch, place)| picked.get(sketch).is_some_and(|p| p.contains(place))).copied().collect()
+    }
+
+    /// Whether the stored body names of the feature `id` stand against those in `result`, which holds
+    /// its bodies in the order another build made them in: pinned from there, they would name other
+    /// bodies once this build makes the feature again.
+    pub fn stored_names_stand(&self, id: u64, result: &crate::FeatureResult) -> bool {
+        result.results.is_none() && self.regions_to_check.get(&id).is_some_and(|check| check.names)
     }
 
     /// Whether the bodies of `feature` may have changed names ([`ToCheck::bodies`]).

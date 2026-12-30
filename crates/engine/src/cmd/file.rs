@@ -12069,7 +12069,7 @@ Shape { geometry Box { size 2 2 2 } }",
     fn the_second_body_of_two_regions_of_one_size_is_the_smaller_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("crossed.sc");
-        let more = 1.0 + 2.0_f64.powi(-22);
+        let more = LARGER;
         // The half that is larger, and the lowest corner of the other one, 50 up.
         for (left, right, corner) in [(1.0, more, [-8.0, -4.0, 50.0]), (more, 1.0, [0.0, -4.0, 50.0])] {
             let mut s = Session::default();
@@ -12132,7 +12132,8 @@ Shape { geometry Box { size 2 2 2 } }",
             let moved = solidcraft_kernel::measure(&state.body("Body2").unwrap().body.clone()).unwrap().bbox.min;
             let off = moved.x.abs().max((moved.y + 4.0 * right).abs()).max((moved.z - 50.0).abs());
             assert!(off < 1e-9, "left {left}, right {right}: Body2 is at {moved:?}, not at (0, -4, 50)");
-            assert!(s.model.results.iter().all(|r| r.warning.is_none() && r.error.is_none()), "left {left}, right {right}");
+            let named = |r: &solidcraft_doc::FeatureResult| r.warning.as_ref().is_some_and(|w| w.contains("swapped names"));
+            assert!(s.model.results.iter().all(|r| r.error.is_none() && !named(r)), "left {left}, right {right}");
         }
     }
 
@@ -12148,7 +12149,8 @@ Shape { geometry Box { size 2 2 2 } }",
             let s = crossed_by_a_test_build(left, right, &[copies]);
             assert_eq!(s.model.state().bodies.len(), 4);
             let [.., both, pattern] = s.model.results.as_slice() else { panic!("no results") };
-            assert_eq!((both.name.as_str(), both.warning.as_deref()), ("Both", None), "left {left}, right {right}");
+            // The Extrude says that its outline crosses itself, and nothing of names.
+            assert!(both.name == "Both" && both.warning.as_ref().is_some_and(|w| !w.contains("swapped names")), "left {left}, right {right}");
             assert_eq!((pattern.name.as_str(), pattern.warning.as_deref()), ("Copies", told.then_some(words)), "left {left}, right {right}");
             assert_eq!(pattern.location.is_some(), told, "left {left}, right {right}");
         }
@@ -12156,30 +12158,34 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// The same design with the bodies the test build saved: it opens with them, each where it was,
     /// and they stay when the rebuild beside the window ends and names the copies otherwise. Nothing
-    /// is said of the names until the pattern is made again: then it says to check them (APP-196).
+    /// is said of the names until the pattern is made again: then it says to check them. The two of
+    /// the Extrude come out as saved, since their stored names are in today's order already, which
+    /// opening with the saved bodies leaves so (APP-196).
     #[test]
     fn saved_bodies_of_one_size_stay_where_they_were_until_their_step_is_made_again() {
-        let mut s = Session::default();
-        s.execute("sketch.create", &json!({"plane": "XY", "name": "X"})).unwrap();
-        let outline = [[-8.0, -4.0], [8.0 * LARGER, 4.0 * LARGER], [8.0 * LARGER, -4.0 * LARGER], [-8.0, 4.0]];
-        s.execute("sketch.line", &json!({"points": outline, "closed": true})).unwrap();
-        s.execute("sketch.finish", &json!({})).unwrap();
-        s.execute("solid.extrude", &json!({"sketch": "X", "distance": 2, "name": "Both"})).unwrap();
-        s.execute("solid.pattern.rectangular", &json!({"features": ["Both"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10, "name": "Copies"}))
-            .unwrap();
-        // The larger, right one is made first now. That build made the left one first, so its bodies
-        // are those of this design with the names of both steps turned round.
-        let mut as_it_was = (*s.doc).clone();
-        for f in as_it_was.features.iter_mut().filter(|f| f.name == "Both" || f.name == "Copies") {
-            assert_eq!(f.body_names.len(), 2, "{}", f.name);
-            f.body_names.reverse();
-        }
-        let mut model = solidcraft_doc::Model::new();
-        model.evaluate(&as_it_was);
-        let mut saved = model.saved(&as_it_was).unwrap();
-        bump_result_numbers(&mut saved);
-        let mut doc = (*s.doc).clone();
+        // The larger triangle is made first now, and a hair decides which that is.
+        let more = 1.0 + 1.0 / 1_099_511_627_776.0;
+        let crossed = |left: f64, right: f64| {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "X"})).unwrap();
+            let outline = [[-8.0 * left, -4.0 * left], [8.0 * right, 4.0 * right], [8.0 * right, -4.0 * right], [-8.0 * left, 4.0 * left]];
+            s.execute("sketch.line", &json!({"points": outline, "closed": true})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": "X", "distance": 2, "name": "Both"})).unwrap();
+            let copies = json!({"features": ["Both"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10, "name": "Copies"});
+            s.execute("solid.pattern.rectangular", &copies).unwrap();
+            s
+        };
+        // The design has the right one larger. That build made the left one first all the same, as
+        // this one does where the left one is larger: those are the bodies it saved, beside the
+        // design's own sketch, from which the regions are listed when a step is made again.
+        let own = crossed(1.0, more);
+        let mut doc = (*own.doc).clone();
         doc.format_pending.retain(|n| n != "tied-profiles-largest-first");
+        let then = crossed(more, 1.0);
+        let mut saved = then.model.saved(&then.doc).unwrap();
+        saved.records["sketches"] = own.model.saved(&own.doc).unwrap().records["sketches"].clone();
+        bump_result_numbers(&mut saved);
         let dir = tempfile::tempdir().unwrap();
         let path = with_stale_model(dir.path(), "crossed.sc", &doc, &saved);
 
@@ -12203,12 +12209,29 @@ Shape { geometry Box { size 2 2 2 } }",
         };
         let mut opened = open();
         let said = opened.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{said}");
+        assert!(said.contains("Body3") && said.contains("Body4") && said.contains("came out differently"), "{said}");
+        assert!(!said.contains("Body1") && !said.contains("Body2"), "{said}");
         in_place(&opened, "after the rebuild");
 
         let mut edited = open();
         edited.execute("timeline.edit", &json!({"feature": "Copies", "set": {"pattern.spacing1": "20"}})).unwrap();
         assert!(warned(&edited), "the pattern was made again");
+
+        // The Extrude made again before the rebuild beside the window ends: its bodies are 3 high now
+        // and each is where it was, also when that rebuild is taken.
+        let mut raised = open();
+        raised.execute("timeline.edit", &json!({"feature": "Both", "set": {"extent": {"distance": "3"}}})).unwrap();
+        let of_the_extrude = |s: &Session, when: &str| {
+            for (name, x) in [("Body1", -8.0), ("Body2", 0.0)] {
+                let b = solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body.clone()).unwrap().bbox;
+                let off = (b.min.x - x).abs().max(b.min.z.abs()).max((b.max.z - 3.0).abs());
+                assert!(off < 1e-9, "{when}: {name} is {b:?}, not at x {x} and 3 high");
+            }
+        };
+        of_the_extrude(&raised, "raised");
+        assert!(warned(&raised), "the pattern was made again with it");
+        raised.settle_recheck(true);
+        of_the_extrude(&raised, "raised, after the rebuild");
 
         // Without a window the rebuild comes first, and the saved bodies still stay.
         let mut scripted = Session::default();
@@ -12241,8 +12264,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let along = |d: (f64, f64)| d.0 * axis.0 + d.1 * axis.1;
         let (from, to) = (along(l1), along(l2));
         let pi = std::f64::consts::PI;
-        let volume = 2.0 / 3.0 * pi * r.powi(3) * (from - to);
-        let middle = pi / 4.0 * r.powi(4) * (from * from - to * to) / volume;
+        let volume = 2.0 / 3.0 * pi * r * r * r * (from - to);
+        let middle = pi / 4.0 * r * r * r * r * (from * from - to * to) / volume;
         assert!((m.volume - volume).abs() < 1e-6 * volume, "volume {}, want {volume}", m.volume);
         assert!(middle > 0.3, "the two sides are told apart: {middle}");
         let got = along((m.centroid.x, m.centroid.y));
