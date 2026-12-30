@@ -1,0 +1,1 @@
+blend: a round or chamfer made with a cut inside it keeps a grazed corner as one (#20533)

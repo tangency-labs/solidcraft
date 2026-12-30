@@ -1,0 +1,1 @@
+split: a split or trim whose tool grazes a corner keeps it as one (#20533)
