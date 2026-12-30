@@ -9046,10 +9046,21 @@ mod projection_cache_tests {
         assert_eq!(traced, 1);
     }
 
-    /// Bodies with the plane each is seen from, how many curves its outline has (none: not worked
-    /// out by hand) and the box of those curves' ends (none: a closed curve).
+    /// A body, the plane it is seen from, and its outline as worked out by hand.
     #[cfg(feature = "solidcore")]
-    fn outlined_bodies() -> Vec<(&'static str, crate::kernel::Body, Plane, Option<usize>, Option<[Vec2; 2]>)> {
+    struct Outlined {
+        what: &'static str,
+        body: crate::kernel::Body,
+        plane: Plane,
+        /// Where two of the outline's curves meet at an angle.
+        corners: Vec<[f64; 2]>,
+        /// Halves of ellipses 5 across and 4 up and down, each by the height of its centre and `1.0` for
+        /// the half above it, `-1.0` for the one below: a rim of radius 5 seen at a slant.
+        rims: Vec<[f64; 2]>,
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn outlined_bodies() -> Vec<Outlined> {
         use crate::kernel::{BoolOp, boolean, box_solid, cylinder, extrude, revolve};
         use cad_values::{Loop2, Region2};
         let at = Vec2::new;
@@ -9058,7 +9069,15 @@ mod projection_cache_tests {
         // The same, turned about Z: its x is no quarter turn from a rim's start, where a circle by its
         // angle and the same circle as a rational spline are at one parameter.
         let turned = Plane { origin: Vec3::ZERO, x: Vec3::new(0.6, 0.8, 0.0), y: Vec3::new(-0.64, 0.48, -0.6) };
-        let ends = |x0: f64, y0: f64, x1: f64, y1: f64| Some([Vec2::new(x0, y0), Vec2::new(x1, y1)]);
+        // The corners at `x` either side of the middle, at each height.
+        let pairs = |at: &[(f64, f64)]| at.iter().flat_map(|&(x, y)| [[x, y], [-x, y]]).collect::<Vec<_>>();
+        let case = |what, body: &crate::kernel::Body, plane, corners: &[(f64, f64)], rims: &[[f64; 2]]| Outlined {
+            what,
+            body: body.clone(),
+            plane,
+            corners: pairs(corners),
+            rims: rims.to_vec(),
+        };
         let arch = Loop2 {
             segs: vec![
                 Seg2::Cubic { p0: at(5.0, 0.0), p1: at(4.0, 9.0), p2: at(-7.0, 12.0), p3: at(-5.0, 0.0) },
@@ -9079,20 +9098,20 @@ mod projection_cache_tests {
         let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, 10.0, 20.0)).unwrap();
         let bored = boolean(&block, &cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 5.0, 22.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
         vec![
-            // Its top and the face towards +Y are seen, one above the other and as wide: a rectangle, whose
-            // sides at x = -10 and 10 each run along an edge of both.
-            ("a block at a slant", block, slant, Some(4), ends(-10.0, -20.0, 10.0, 8.0)),
-            // Two sides, and half of each rim, an ellipse.
-            ("a shaft at a slant", shaft.clone(), slant, Some(4), ends(-5.0, -12.0, 5.0, 0.0)),
-            // The start of a rim parts one of the halves again.
-            ("a shaft at a turned slant", shaft.clone(), turned, None, ends(-5.0, -12.0, 5.0, 0.0)),
-            ("a shaft from its side", shaft.clone(), Plane::XZ, Some(4), ends(-5.0, -20.0, 5.0, 0.0)),
-            ("a shaft from its end", shaft, Plane::XY, Some(1), None),
-            ("a bored block at a slant", bored, slant, None, ends(-10.0, -20.0, 10.0, 8.0)),
+            // Its top and the face towards +Y are seen, one above the other and as wide: a rectangle.
+            case("a block at a slant", &block, slant, &[(10.0, 8.0), (10.0, -20.0)], &[]),
+            // Two sides, the far half of the top rim and the near half of the bottom one.
+            case("a shaft at a slant", &shaft, slant, &[(5.0, 0.0), (5.0, -12.0)], &[[0.0, 1.0], [-12.0, -1.0]]),
+            case("a shaft at a turned slant", &shaft, turned, &[(5.0, 0.0), (5.0, -12.0)], &[[0.0, 1.0], [-12.0, -1.0]]),
+            case("a shaft from its side", &shaft, Plane::XZ, &[(5.0, 0.0), (5.0, -20.0)], &[]),
+            // A circle, which has no ends.
+            case("a shaft from its end", &shaft, Plane::XY, &[], &[]),
+            // A bore's wall faces its axis, so it has the other half of each rim.
+            case("a bored block at a slant", &bored, slant, &[(10.0, 8.0), (10.0, -20.0), (5.0, 0.0), (5.0, -12.0)], &[[0.0, -1.0], [-12.0, 1.0]]),
             // Its curved wall runs along the view: only the cubic and the line are left.
-            ("an arch along its extrusion", arch, Plane::XY, Some(2), ends(-5.0, 0.0, 5.0, 0.0)),
-            // Two ends and the profile on either side.
-            ("a turned spline from its side", vase, Plane::XZ, Some(4), ends(-6.0, -15.0, 6.0, 0.0)),
+            case("an arch along its extrusion", &arch, Plane::XY, &[(5.0, 0.0)], &[]),
+            // Seen from the plane its profile is in: its two ends, and the profile on either side.
+            case("a turned spline from its side", &vase, Plane::XZ, &[(5.0, 0.0), (6.0, 15.0)], &[]),
         ]
     }
 
@@ -9102,22 +9121,32 @@ mod projection_cache_tests {
         exact_silhouette_traced(&crate::ModelBody::new("Part".into(), body.clone(), 1), plane)
     }
 
-    /// `outline` has as many curves as worked out by hand, and their ends reach as far.
+    /// `outline` is closed, has every corner worked out by hand and no other, and where a curve ends
+    /// elsewhere (a half ellipse is several conics) it is on one of the rims.
     #[cfg(feature = "solidcore")]
-    fn assert_outline(what: &str, outline: &[LinkGeom], curves: Option<usize>, ends: Option<[Vec2; 2]>) {
-        assert_eq!(outline.len(), curves.unwrap_or(outline.len()), "{what}: {outline:?}");
-        let points: Vec<Vec2> = outline.iter().filter_map(piece_ends).flatten().collect();
-        let Some([lo, hi]) = ends else {
-            assert!(
-                points.is_empty() && matches!(outline, [LinkGeom::Circle(c, r)] if [c.x, c.y, r - 5.0].iter().all(|d| d.abs() < 1e-9)),
-                "{what}: {outline:?}"
-            );
+    fn assert_outline(of: &Outlined, outline: &[LinkGeom]) {
+        const NEAR: f64 = 1e-6;
+        let what = of.what;
+        if of.corners.is_empty() {
+            let round = matches!(outline, [LinkGeom::Circle(c, r)] if [c.x, c.y, r - 5.0].iter().all(|d| d.abs() < 1e-9));
+            assert!(round, "{what}: {outline:?}");
             return;
-        };
-        let reach = |of: fn(f64, f64) -> f64| points.iter().skip(1).fold(points[0], |a, p| Vec2::new(of(a.x, p.x), of(a.y, p.y)));
-        let (least, most) = (reach(f64::min), reach(f64::max));
-        let off = [least.x - lo.x, least.y - lo.y, most.x - hi.x, most.y - hi.y];
-        assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {least:?} to {most:?}");
+        }
+        let ends: Vec<Vec2> = outline.iter().filter_map(piece_ends).flatten().collect();
+        assert_eq!(ends.len(), 2 * outline.len(), "{what}: {outline:?}");
+        let meeting = |x: f64, y: f64| ends.iter().filter(|p| (p.x - x).abs() < NEAR && (p.y - y).abs() < NEAR).count();
+        for [x, y] in &of.corners {
+            assert_eq!(meeting(*x, *y), 2, "{what}, the corner {x}, {y}: {outline:?}");
+        }
+        for p in &ends {
+            assert_eq!(meeting(p.x, p.y), 2, "{what}, open at {p:?}: {outline:?}");
+            let corner = of.corners.iter().any(|[x, y]| (p.x - x).abs() < NEAR && (p.y - y).abs() < NEAR);
+            let on_rim = |[centre, half]: &[f64; 2]| {
+                let up = p.y - centre;
+                (p.x * p.x / 25.0 + up * up / 16.0 - 1.0).abs() < NEAR && up * half > 0.0
+            };
+            assert!(corner || of.rims.iter().any(on_rim), "{what}, {p:?}: {outline:?}");
+        }
     }
 
     /// Tracing the outline of a body another kernel holds gives the one of the same body in solidcore,
@@ -9126,13 +9155,14 @@ mod projection_cache_tests {
     #[test]
     #[cfg(feature = "solidcore")]
     fn the_outline_of_a_body_another_kernel_holds_takes_only_the_hidden_lines_from_its_record() {
-        for (what, body, plane, curves, ends) in outlined_bodies() {
-            let outline = outline_of(&body, &plane).unwrap_or_else(|| panic!("{what}: no exact outline"));
-            assert_outline(what, &outline, curves, ends);
-            let held = crate::sheet_surface_shadow::tests::sampled_once::hold(&body, true);
+        for of in outlined_bodies() {
+            let Outlined { what, body, plane, .. } = &of;
+            let outline = outline_of(body, plane).unwrap_or_else(|| panic!("{what}: no exact outline"));
+            assert_outline(&of, &outline);
+            let held = crate::sheet_surface_shadow::tests::sampled_once::hold(body, true);
             assert!(held.outline_prepared().is_some(), "{what}");
             let prepared = held.held_record_reads();
-            let read = outline_of(&held, &plane).unwrap_or_else(|| panic!("{what}, held: no exact outline"));
+            let read = outline_of(&held, plane).unwrap_or_else(|| panic!("{what}, held: no exact outline"));
             assert_eq!(format!("{read:?}"), format!("{outline:?}"), "{what}");
             assert_eq!(held.held_record_reads(), prepared, "{what}: {:?}", crate::kernel::record_reads().sites);
         }
@@ -9144,10 +9174,10 @@ mod projection_cache_tests {
     #[cfg(feature = "solidcore")]
     fn the_outline_of_a_body_whose_kernel_gives_no_queries_ends_where_its_edges_turn() {
         use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
-        for (what, body, plane, curves, ends) in outlined_bodies() {
-            let held = hold_giving(&body, Gives { queries: false, ..Gives::ALL });
-            let outline = outline_of(&held, &plane).unwrap_or_else(|| panic!("{what}: no exact outline"));
-            assert_outline(what, &outline, curves, ends);
+        for of in outlined_bodies() {
+            let held = hold_giving(&of.body, Gives { queries: false, ..Gives::ALL });
+            let outline = outline_of(&held, &of.plane).unwrap_or_else(|| panic!("{}: no exact outline", of.what));
+            assert_outline(&of, &outline);
         }
     }
 
@@ -9159,7 +9189,7 @@ mod projection_cache_tests {
     fn an_edge_partly_on_the_outline_is_not_cut_on_a_curve_its_kernel_did_not_give() {
         use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
         let mut cut = 0;
-        for (what, body, plane, ..) in outlined_bodies() {
+        for Outlined { what, body, plane, .. } in outlined_bodies() {
             let stretches = solidcraft_kernel::query::Query::of(&body).outline_stretches(plane.normal(), body.size()).unwrap();
             let partly = stretches.iter().any(|s| !s.whole);
             cut += usize::from(partly);
@@ -9176,7 +9206,7 @@ mod projection_cache_tests {
     #[cfg(feature = "solidcore")]
     fn the_outline_of_a_body_whose_kernel_gives_no_record_is_left_to_the_mesh() {
         use crate::sheet_surface_shadow::tests::sampled_once::{Gives, hold_giving};
-        for (what, body, plane, ..) in outlined_bodies() {
+        for Outlined { what, body, plane, .. } in outlined_bodies() {
             let held = hold_giving(&body, Gives { record: false, ..Gives::ALL });
             assert_eq!(outline_of(&held, &plane), None, "{what}");
         }
