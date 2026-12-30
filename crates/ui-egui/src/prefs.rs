@@ -2169,15 +2169,22 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// search box. The choice applies at once, like the other preferences.
 fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     let builtin = tr!("sketch_text.builtin_font", family = "IBM Plex Sans");
-    let current = if app.preferences.ui_font.trim().is_empty() { builtin.clone() } else { app.preferences.ui_font.clone() };
+    let current = if app.preferences.ui_font.trim().is_empty() {
+        builtin.clone()
+    } else {
+        crate::sketch_text::shown_family(&app.preferences.ui_font).to_owned()
+    };
     let families = crate::sketch_text::families(ui.ctx());
     let mut values = vec![(String::new(), builtin.clone(), "prefs:font_builtin".to_string())];
     if let Some(families) = &families {
-        values.extend(families.iter().map(|family| (family.clone(), family.clone(), format!("prefs:font:{family}"))));
+        values.extend(
+            families.iter().map(|family| (family.clone(), crate::sketch_text::shown_family(family).to_owned(), format!("prefs:font:{family}"))),
+        );
     }
     let options: Vec<_> = values.iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle: Some(handle) }).collect();
     let chosen = ui_kit::named_control(ui, app.tr_label("Interface font"), |ui| {
-        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface);
+        let mut preview =
+            crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface, app.preferences.ui_font.trim());
         ui_kit::searchable_dropdown_with_painter(
             ui,
             "pref_ui_font",
