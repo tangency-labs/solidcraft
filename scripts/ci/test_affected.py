@@ -310,20 +310,39 @@ class RealWorkspace(unittest.TestCase):
             (["solidcore/crates/goldens/src/lib.rs"], ([], [])),
             (["assets/locales/ja.json"], (["solidcraft-ui-egui", "xtask"], [])),
         ]:
-            self.assertEqual(affected.changed(self.meta, paths), want, paths)
+            self.assertEqual(affected.changed(self.meta, paths), (*want, []), paths)
 
     def test_a_pull_request_tests_no_package_for_a_file_that_reaches_all(self):
         for p in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", "solidcore/Cargo.toml",
-                  "solidcore/Cargo.lock", "solidcore/README.md", "docs/a.md", "scripts/triage/a.py", "examples/a.json"]:
-            self.assertEqual(affected.changed(self.meta, [p]), ([], []), p)
+                  "solidcore/Cargo.lock", "solidcore/README.md", "docs/a.md", "scripts/triage/a.py"]:
+            self.assertEqual(affected.changed(self.meta, [p]), ([], [], []), p)
         for p in ["scripts/ci/affected.py", ".config/nextest.toml", ".github/workflows/ci.yml"]:
-            self.assertEqual(affected.changed(self.meta, [p]), (["xtask"], []), p)
+            self.assertEqual(affected.changed(self.meta, [p]), (["xtask"], [], []), p)
 
     def test_a_pull_request_tests_the_readers_of_changed_test_data(self):
-        self.assertEqual(affected.changed(self.meta, ["tests/units/length_fields.txt"]), (["solidcraft-engine"], []))
-        # No mapping names these: the packages whose sources name the file.
-        self.assertEqual(affected.changed(self.meta, ["solidcore/fixtures/topology.brep_p4/island_swap.smb"]), ([], ["diagnostics"]))
-        self.assertEqual(affected.changed(self.meta, ["tests/fixtures/no-source-names-this.step"]), ([], []))
+        for path, ws, sc in [
+            ("tests/units/length_fields.txt", ["solidcraft-engine"], []),
+            ("tests/ssi-corpus/cases/c1_cone_plane_ellipse.json.gz", ["solidcraft-smlib"], []),
+            ("solidcore/fixtures/topology.brep_p4/island_swap.smb", [], ["diagnostics"]),
+        ]:
+            self.assertEqual(affected.changed(self.meta, [path]), (ws, sc, []), path)
+        for path, reader in [
+            ("assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf", "solidcraft-ui-egui"),
+            ("assets/sheet-metal/standard-library.json", "solidcraft-doc"),
+            ("examples/regressions/ball_pieces_join_2.json", "solidcraft-engine"),
+            ("vendor/winit/src/lib.rs", "solidcraft-window-gpu"),
+            ("vendor/gerber_parser/src/lib.rs", "solidcraft-io"),
+            ("vendor/gerber-types/src/lib.rs", "solidcraft-io"),
+            ("vendor/occt-capi/src/lib.rs", "solidcraft-kernel-solidcore"),
+        ]:
+            ws, sc, unread = affected.changed(self.meta, [path])
+            self.assertIn(reader, ws, path)
+            self.assertEqual((sc, unread), ([], []), path)
+            self.assertLess(len(ws), 12, path)
+
+    def test_a_file_no_package_reads_is_reported(self):
+        for p in ["examples/no-source-names-this.json", "vendor/new/src/lib.rs", "tests/nobody/no-source-names-this.step", "solidcore/fixtures/nobody/x.smb"]:
+            self.assertEqual(affected.changed(self.meta, [p]), ([], [], [p]), p)
 
     def test_a_pull_request_never_tests_more_than_its_batch(self):
         for paths in (["crates/engine/src/lib.rs"], ["solidcore/crates/cad-geom/src/lib.rs", "crates/ui-kit/src/lib.rs"], ["tests/oracle/box/recipe.json"]):

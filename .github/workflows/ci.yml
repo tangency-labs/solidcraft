@@ -348,6 +348,16 @@ jobs:
             own=$(python3 -I scripts/ci/affected.py --changed --paths "$1")
             echo "$own"
             own_tests=$(sed -n 's/^tests=//p' <<<"$own")
+            # Changed files no package was found to read: say that only the batch tests them.
+            if grep -q '^unread=' <<<"$own"; then
+              {
+                echo "No package was found that reads these changed files. The merge batch tests them, this run does not:"
+                echo '```'
+                sed -n 's/^unread=//p' <<<"$own" | sed -n '1,20p'
+                echo "($(grep -c '^unread=' <<<"$own") in all)"
+                echo '```'
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
             test_extra=$(sed -n 's/^extra_tests=//p' <<<"$own")
             solidcore_changed=$(sed -n 's/^solidcore_tests=//p' <<<"$own")
             solidcore_filter='none()'

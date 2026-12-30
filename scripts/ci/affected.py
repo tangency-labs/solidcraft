@@ -19,6 +19,7 @@ Prints and optionally appends to $GITHUB_OUTPUT:
 With --changed it prints what a pull request tests, instead:
   tests=a b c            the workspace packages the paths themselves change
   solidcore_tests=a b c  the crates of solidcore/ the paths change
+  unread=PATH            (a line each) a changed file no package was found for: only the batch tests it
   extra_tests=FILTER     a nextest filter of further tests, empty while KERNEL_CHANGE_RUNS_ENGINE_TESTS is off
 The packages that depend on those are compiled on the pull request (Clippy, the test build) and tested
 once, in its merge batch, which takes the selection above. So do the files that can change every
@@ -194,55 +195,104 @@ def solidcore_crates(root):
     return dirs, dependents
 
 
-def naming(base, dirs, wanted):
-    """The packages of {name: its directory under base} whose Rust sources name one of the files `wanted`."""
-    found = set()
-    if not wanted:
-        return found
+def naming(base, dirs, paths):
+    """{path: the packages of {name: its directory under base} whose Rust sources (not their comment lines) name the file, or else end
+    a string with a folder it is in (at least two deep: a test that reads the whole folder)}."""
+    wanted = {}
+    for path in paths:
+        parts = path.split("/")
+        wanted[path] = ["/".join(parts[-2:]), parts[-1]] + ["/".join(parts[:n]) + '"' for n in range(len(parts) - 1, 1, -1)]
+    readers = {w: set() for ws in wanted.values() for w in ws}
+    if not readers:
+        return {}
+    # Not the end of a longer file name.
+    exact = {w: re.compile(r"(?<![\w.-])" + re.escape(w)) for w in readers}
+    comment = re.compile(r"^\s*//.*$", re.M)
     for name, rel in dirs.items():
         for d, subdirs, files in os.walk(os.path.join(base, rel)):
             subdirs[:] = [x for x in subdirs if x != "target"]
             for f in files:
-                if name in found or not f.endswith(".rs"):
-                    continue
-                with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-                if any(w in text for w in wanted):
-                    found.add(name)
-    return found
+                if f.endswith(".rs"):
+                    with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                    found = [w for w in readers if name not in readers[w] and w in text]
+                    if found:
+                        text = comment.sub("", text)
+                        for w in found:
+                            if exact[w].search(text):
+                                readers[w].add(name)
+    return {path: next((readers[w] for w in ws if readers[w]), set()) for path, ws in wanted.items()}
+
+
+def vendored_users(meta, root, tree):
+    """The packages that depend on a crate of vendor/<tree>/; when none does, on a vendored crate that uses it."""
+    crates = {}  # name: (its tree, the names it depends on)
+    for d, _, files in os.walk(os.path.join(root, "vendor")):
+        if "Cargo.toml" in files:
+            with open(os.path.join(d, "Cargo.toml"), "rb") as f:
+                toml = tomllib.load(f)
+            name = toml.get("package", {}).get("name")
+            if name:
+                crates[name] = (os.path.relpath(d, os.path.join(root, "vendor")).split(os.sep)[0], set(toml.get("dependencies", {})))
+    names = {n for n, (t, _) in crates.items() if t == tree}
+    while names:
+        users = {p["name"] for p in meta["packages"] if any(d["name"] in names for d in p["dependencies"])}
+        if users:
+            return users
+        names, before = names | {n for n, (_, uses) in crates.items() if uses & names}, names
+        if names == before:
+            break
+    return set()
 
 
 def changed(meta, paths):
-    """(workspace packages, solidcore crates) whose own files the paths change: what a pull request
-    tests. Nothing here selects a package because it depends on another one; the merge batch does.
+    """(workspace packages, solidcore crates, files without a reader): what a pull request tests, the
+    packages whose own files the paths change. Nothing here selects a package because it depends on
+    another one; the merge batch does.
 
     - a file of a package or of a solidcore crate: that one (the goldens crate never: it runs nightly);
-    - test data, vendored code and embedded files: the packages owners() maps them to, and for a data
-      file no mapping names, the packages whose sources name that file;
+    - test data, vendored code and embedded files: the packages owners() maps them to; for vendored code
+      it does not map, the packages that use it, and for any other file no package owns (tests/, assets/,
+      examples/, solidcore/fixtures/), the packages whose sources name it (naming());
     - scripts/, .config/ and the CI workflows: xtask, whose tests read them (their own self-tests run in
       the repository checks);
-    - lockfiles, workspace manifests, the toolchain and .cargo/: none. Everything is compiled."""
+    - lockfiles, workspace manifests, the toolchain and .cargo/: none. Everything is compiled.
+
+    A file no package is found for is returned, so that the run can say it left it to the batch."""
     root, pkgs = package_dirs(meta)
     dirs, _ = solidcore_crates(root) or ({}, {})
-    ws, sc, rest, data, sc_data = set(), set(), [], set(), set()
+    ws, sc, data, sc_data, unread = set(), set(), [], [], []
     for path in paths:
         if path.startswith("solidcore/crates/"):
-            sc.update(n for d, n in dirs.items() if path[len("solidcore/crates/"):].startswith(d))
+            hit = {n for d, n in dirs.items() if path[len("solidcore/crates/"):].startswith(d)}
+            sc |= hit
+            if not hit:
+                unread.append(path)
         elif path.startswith("solidcore/fixtures/"):
-            sc_data.add(path.rsplit("/", 1)[1])
+            sc_data.append(path[len(SOLIDCORE):])
         elif path.startswith(SOLIDCORE) or path in ("Cargo.toml", "Cargo.lock") or path.startswith((".cargo/", "rust-toolchain")):
             continue
         elif path in FULL_FILES or (path.startswith(FULL_PREFIXES) and not path.startswith(IGNORED_PREFIXES)):
             if "xtask" in pkgs:
                 ws.add("xtask")
-        elif path.startswith("tests/") and not path.startswith(tuple(TEST_DATA)):
-            data.add(path.rsplit("/", 1)[1])
         else:
-            rest.append(path)
-    ws |= owners(meta, rest)[1]
-    ws |= naming(root, pkgs, data)
-    sc |= naming(os.path.join(root, "solidcore", "crates"), {n: d for d, n in dirs.items()}, sc_data)
-    return sorted(ws), sorted(sc - {"goldens"})
+            full, hit = owners(meta, [path])
+            if full and path.startswith("vendor/"):
+                hit = vendored_users(meta, root, path.split("/")[1])
+                if not hit:
+                    unread.append(path)
+            elif full:
+                data.append(path)
+            ws |= hit
+    for path, hit in naming(root, pkgs, data).items():
+        ws |= hit
+        if not hit:
+            unread.append(path)
+    for path, hit in naming(os.path.join(root, "solidcore", "crates"), {n: d for d, n in dirs.items()}, sc_data).items():
+        sc |= hit
+        if not hit:
+            unread.append(SOLIDCORE + path)
+    return sorted(ws), sorted(sc - {"goldens"}), sorted(unread)
 
 
 def extra_tests(tests, solidcore_tests, on=KERNEL_CHANGE_RUNS_ENGINE_TESTS):
@@ -488,9 +538,11 @@ def main():
         ap.error("--paths is required")
     meta, paths = load_metadata(a.metadata), read_paths(a.paths)
     if a.changed:
-        tests, solidcore_tests = changed(meta, paths)
+        tests, solidcore_tests, unread = changed(meta, paths)
         lines = [f"tests={' '.join(tests)}", f"solidcore_tests={' '.join(solidcore_tests)}",
                  f"extra_tests={extra_tests(tests, solidcore_tests)}"]
+        # A path is a contributor's text: one line each, and only plain characters.
+        lines += [f"unread={re.sub(r'[^A-Za-z0-9_./+ -]', '?', p)}" for p in unread]
     else:
         if a.owners:
             full, hit = owners(meta, paths)
