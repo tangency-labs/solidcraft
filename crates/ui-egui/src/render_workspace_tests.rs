@@ -5931,6 +5931,18 @@ fn render_workspace_chrome_uses_tokens_instead_of_literal_colours() {
     }
 }
 
+/// The Scene panel's header buttons, by object, by look and find, have an icon each (#39157).
+#[test]
+fn the_scene_panels_two_orders_have_icons_of_their_own() {
+    use solidcraft_engine::panels::PanelKind;
+    let mut h = Harness::new();
+    enter(&mut h.app, true).unwrap();
+    h.frames(3);
+    let scene = h.app.panel_runtime().unwrap().layout().registry().get(&PanelKind::new("solidcraft.render_browser").unwrap()).unwrap();
+    let icons: Vec<_> = scene.header_actions.iter().map(|a| a.icon.as_str()).collect();
+    assert_eq!(icons, ["body", "appearance", "zoom"]);
+}
+
 #[test]
 fn render_workspace_shots_toggle_persists_and_design_roundtrip_preserves_state() {
     let mut h = Harness::new();
@@ -5962,10 +5974,6 @@ fn render_workspace_shots_toggle_persists_and_design_roundtrip_preserves_state()
     let spec = h.app.panel_runtime().unwrap().layout().registry().get(&PanelKind::new("solidcraft.render_shots").unwrap()).unwrap();
     assert!(shots.inline);
     assert_eq!(shots.outer.size.height, spec.fixed_bottom_height.unwrap());
-    // The Scene panel's two orders, by object and by look, have icons of their own (#39157).
-    let scene = h.app.panel_runtime().unwrap().layout().registry().get(&PanelKind::new("solidcraft.render_browser").unwrap()).unwrap();
-    let icons: std::collections::BTreeSet<_> = scene.header_actions.iter().map(|a| a.icon.as_str()).collect();
-    assert_eq!(icons.len(), scene.header_actions.len(), "{icons:?}");
     h.step(&json!({"click":{"handle":"render:shots:hide"}})).unwrap();
     assert!(!h.app.preferences.render_shots_strip);
     enter(&mut h.app, false).unwrap();

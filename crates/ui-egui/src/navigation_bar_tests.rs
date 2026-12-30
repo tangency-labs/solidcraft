@@ -628,7 +628,7 @@ fn an_idle_bars_icons_read_on_what_lies_behind_it() {
                 assert!(contrast >= 3.0, "{name} on {colour:?}: {contrast}");
             }
         }
-        let opacity = navigation_opacity(&t, NavigationIdle::Fade, &NAV_BEHIND_PICTURE, false);
+        let opacity = navigation_opacity(&t, NavigationIdle::Fade, &solidcraft_theme::PICTURE_GREYS, false);
         assert!((NAV_IDLE_OPACITY..0.8).contains(&opacity), "{name}: {opacity}");
         for grey in 0..=255 {
             let contrast = navigation_idle_contrast(&t, opacity, Color32::from_gray(grey));
@@ -642,7 +642,6 @@ fn an_idle_bars_icons_read_on_what_lies_behind_it() {
 /// Render from the picture.
 #[test]
 fn an_idle_bar_fades_by_the_background_of_its_view() {
-    use crate::ui_kit::*;
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.viewport_theme = crate::theme::ViewportTheme::Light;
     h.app.ui.dark = true;
@@ -651,7 +650,7 @@ fn an_idle_bar_fades_by_the_background_of_its_view() {
     assert_eq!(view[0], solidcraft_theme::Tokens::light().viewport_top);
     crate::render_workspace::enter(&mut h.app, true).unwrap();
     h.frames(2);
-    assert_eq!(crate::navigation_bar_view::behind(&h.app), NAV_BEHIND_PICTURE);
+    assert_eq!(crate::navigation_bar_view::behind(&h.app), solidcraft_theme::PICTURE_GREYS);
 }
 
 #[test]

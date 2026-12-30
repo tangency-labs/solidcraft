@@ -164,9 +164,6 @@ pub const NAV_ACTIVE_MIN_CONTRAST: f64 = 4.5;
 /// WCAG contrast for an idle bar's icons on the bar, faded as they are over what lies behind it.
 pub const NAV_IDLE_MIN_CONTRAST: f64 = 3.0;
 
-/// The greys a picture of any brightness is taken as, behind a bar.
-pub const NAV_BEHIND_PICTURE: [egui::Color32; 3] = [egui::Color32::BLACK, egui::Color32::GRAY, egui::Color32::WHITE];
-
 /// How strongly the bar is painted; `behind` are the colours that lie behind it.
 pub fn navigation_opacity(t: &Tokens, idle: NavigationIdle, behind: &[egui::Color32], active: bool) -> f32 {
     match idle {

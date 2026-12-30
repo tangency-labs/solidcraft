@@ -176,7 +176,7 @@ fn preview_slots(app: &SolveApp, bar: &BarLayout, editing: (NavCaps, bool)) -> V
 /// environment, backdrop and lit model can have any brightness.
 pub(crate) fn behind(app: &SolveApp) -> [Color32; 3] {
     if crate::render_workspace::active(app) {
-        return ui_kit::NAV_BEHIND_PICTURE;
+        return solidcraft_theme::PICTURE_GREYS;
     }
     let view = Tokens::view();
     [view.viewport_top, view.viewport_middle.unwrap_or(view.viewport_top), view.viewport_bottom]
