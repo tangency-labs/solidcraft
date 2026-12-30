@@ -135,3 +135,72 @@ fn rebuild_as_timeline_starts_from_coaxial_faces() {
     assert_eq!(asked["faces"].as_array().map(Vec::len), Some(2), "{asked}");
     assert!(form(&h).ready(&h.app));
 }
+
+/// The body changes while the window is open: what is measured and proposed changes with it, and
+/// what was typed or ticked stays.
+#[test]
+fn rebuild_as_timeline_measures_a_changed_body_again() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "journal", "expression": "4 mm"})).unwrap();
+    for (z, r, high, operation) in [(0, json!(6), 10, "new"), (10, json!("journal"), 8, "join"), (0, json!(2), 18, "cut")] {
+        let part = json!({"base": [0, 0, z], "axis": [0, 0, 1], "radius": r, "height": high, "operation": operation});
+        h.app.run("solid.cylinder", part).unwrap();
+    }
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    h.frames(3);
+    opened(&mut h, &body);
+    let Some(Kind::RebuildTimeline(f)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no window") };
+    f.rows[0].keep = true;
+    f.rows[4].text = "17.5 mm".into();
+    h.frames(1);
+    read_through(&mut h);
+    h.app.run("parameters.change", json!({"changes": {"journal": "5 mm"}})).unwrap();
+    h.frames(1);
+    read_through(&mut h);
+    let rows = &form(&h).rows;
+    // ⌀10 in place of ⌀8, and nothing else.
+    for (row, want) in rows.iter().zip([12.0, 10.0, 4.0, 10.0, 18.0]) {
+        assert!((row.measured - want).abs() < 1e-6, "{row:?}, not {want}");
+    }
+    assert!(rows[1].text == length(&h.app, 10.0) && !rows[1].keep, "{:?}", rows[1]);
+    assert!(rows[0].keep && rows[4].text == "17.5 mm", "{rows:?}");
+    let asked = &form(&h).shown.as_ref().unwrap().params;
+    assert_eq!((&asked["keep"], &asked["values"]), (&json!(["diameter_1"]), &json!({"total_length": 17.5})));
+}
+
+/// No tab free: the result waits, and opens once there is one.
+#[test]
+fn rebuild_as_timeline_keeps_its_result_until_a_tab_is_free() {
+    let mut h = Harness::new();
+    let body = shaft(&mut h);
+    opened(&mut h, &body);
+    while h.app.docs.count() < crate::documents::MAX_OPEN {
+        crate::documents::open_tab_behind(&mut h.app, Session::default()).unwrap();
+    }
+    let waiting = form(&h).clone();
+    let refused = run(&mut h.app, &waiting).unwrap_err();
+    assert!(refused.contains("designs can be open"), "{refused}");
+    assert!(form(&h).ready(&h.app));
+    let last = h.app.docs.background().last().map(|s| s.uid).and_then(|uid| crate::documents::tab_for_uid(&h.app, uid)).unwrap();
+    crate::documents::close_clean_tab(&mut h.app, last, &json!({}), None).unwrap();
+    run(&mut h.app, &waiting).unwrap();
+    assert!(h.app.session.doc.param("diameter_2").is_some(), "the new design is shown");
+}
+
+/// A host that refuses the command refuses it without a file too, from a script and from OK.
+#[test]
+fn a_host_can_refuse_rebuild_as_timeline() {
+    let mut h = Harness::new();
+    let body = shaft(&mut h);
+    opened(&mut h, &body);
+    let tabs = h.app.docs.count();
+    h.app.session.set_command_check(Some(Arc::new(|id, _, _| if id == "import.rebuild_timeline" { Err("not here".into()) } else { Ok(()) })));
+    let waiting = form(&h).clone();
+    assert!(run(&mut h.app, &waiting).unwrap_err().contains("not here"));
+    assert!(h.app.run("import.rebuild_timeline", json!({"body": body})).unwrap_err().contains("not here"));
+    assert_eq!(h.app.docs.count(), tabs);
+    h.app.session.set_command_check(None);
+    run(&mut h.app, &waiting).unwrap();
+    assert_eq!(h.app.docs.count(), tabs + 1);
+}

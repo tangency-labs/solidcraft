@@ -455,14 +455,12 @@ pub fn stretch(faces: &[Face], candidate: &Suggested) -> Option<[Vec3; 2]> {
 }
 
 /// The least and the most of `values`; `None` for none, or one that is not finite.
-fn reach(values: impl Iterator<Item = f64>) -> Option<[f64; 2]> {
-    let [lo, hi] = values.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], v| {
-        if v.is_nan() {
-            [f64::NAN; 2]
-        } else {
-            [lo.min(v), hi.max(v)]
-        }
-    });
+fn reach(mut values: impl Iterator<Item = f64>) -> Option<[f64; 2]> {
+    let none = [f64::INFINITY, f64::NEG_INFINITY];
+    // Stops at the first: the least and the most of a NaN and a number are the number.
+    let [lo, hi] = values.try_fold(none, |[lo, hi], v| {
+        v.is_finite().then(|| [lo.min(v), hi.max(v)])
+    })?;
     (lo.is_finite() && hi.is_finite()).then_some([lo, hi])
 }
 

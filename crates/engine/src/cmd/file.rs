@@ -3717,6 +3717,27 @@ fn check_design_name(cmd: &str, path: &str) -> Result<()> {
     Err(bad(cmd, format!("{path}: a .{ext} file opens as {kind}, not as a design; save the design as .{}{export}", solidcraft_io::DESIGN_EXT)))
 }
 
+/// The design as Save As writes it, to a name nothing has: one that something has by the time it is
+/// written stays as it is, and the save is refused.
+pub(super) fn save_new(s: &mut Session, path: &str, cmd: &str) -> Result<()> {
+    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+    check_design_name(cmd, path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(folder) = missing_save_folder(path) {
+        return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path`, or create the folder")));
+    }
+    if !s.model.is_stale() {
+        s.pin_body_names();
+    }
+    let bytes = if default_design_format(path) == "json" {
+        solidcraft_io::write_design(&s.design_saved(Some(path)))
+    } else {
+        s.container_bytes(Some(path), solidcraft_io::DesignCompression::Fast, false, true, None, true)
+    };
+    let bytes = bytes.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    publish_export_file(path, &bytes, false)
+}
+
 /// The folder a save of `path` would write into when it is gone, else `None`. A design path that
 /// is a link is followed to where the write lands, so a link into a deleted folder is named
 /// too; only a folder the system reports as not found counts, never one it refuses to show
