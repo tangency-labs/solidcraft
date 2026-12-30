@@ -6507,7 +6507,8 @@ pub struct Hardware {
 /// A Single hole's reference edge (#37): a point on a straight edge of the hole's face, and the
 /// distance of the hole's centre from that edge's line, in the face's plane. With `circle`, the
 /// edge is a circle or an arc instead (#18047): the centre goes on the circle's centre, moved by
-/// the offset, and `distance` is not used.
+/// the offset, and `distance` is not used. With `centred`, the only reference edge also places the
+/// centre along it: square to the edge from its middle (#17612).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct HoleReference {
     pub edge: Position,
@@ -6515,6 +6516,8 @@ pub struct HoleReference {
     pub distance: Expr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circle: Option<CircleOffset>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub centred: bool,
 }
 
 /// How far a hole's centre (or a cylinder's base centre) sits from the centre of its reference

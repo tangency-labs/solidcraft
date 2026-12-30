@@ -108,7 +108,8 @@ pub struct HoleParams {
     #[schemars(schema_with = "measure_from_schema")]
     pub measure_from: Option<String>,
     /// Up to two straight edges of the hole's face, each `{edge: [x, y, z], distance}`: the centre
-    /// goes that far from each edge's line, in the face's plane, and follows the edges. Or one
+    /// goes that far from each edge's line, in the face's plane, and follows the edges. With one
+    /// edge, `centred: true` beside its distance puts the centre opposite the edge's middle. Or one
     /// circle or arc edge, `{circle: [x, y, z], offset?: [x, y]}` (lengths): the centre goes on
     /// the circle's centre, put on the hole's face, moved by the offset square to the circle's
     /// axis (X along world X projected, else world Y), and follows the edge. With a numeric

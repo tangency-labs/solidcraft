@@ -485,7 +485,8 @@ pub struct CylinderParams {
     pub axis: Option<AxisDirExpr>,
     /// Up to two straight edges of the face it stands on, each `{edge: [x, y, z], distance: expr}`
     /// (as `solid.hole`'s): the base centre goes that far from each edge's line, in the face's
-    /// plane, and follows the edges. Or one circle or arc edge square to the axis,
+    /// plane, and follows the edges; `centred: true` on the only edge puts it opposite the edge's
+    /// middle. Or one circle or arc edge square to the axis,
     /// `{circle: [x, y, z], offset?: [x, y]}`: the base centre goes on its centre, moved by the
     /// offset. With a numeric `base` only.
     #[serde(default)]
@@ -712,8 +713,8 @@ pub struct ConeParams {
     #[schemars(with = "AxisDirExpr")]
     pub axis: Option<AxisDirExpr>,
     /// Placed as `solid.cylinder` is: up to two straight edges of the face it stands on, each
-    /// `{edge: [x, y, z], distance: expr}`, or one `{circle: [x, y, z], offset?: [x, y]}` whose
-    /// centre it takes. With a numeric `base` only.
+    /// `{edge: [x, y, z], distance: expr}` (`centred: true` on the only one: opposite its middle),
+    /// or one `{circle: [x, y, z], offset?: [x, y]}` whose centre it takes. With a numeric `base` only.
     #[serde(default)]
     #[schemars(with = "Option<Vec<serde_json::Value>>")]
     pub references: Option<serde_json::Value>,
