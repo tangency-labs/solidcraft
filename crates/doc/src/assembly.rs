@@ -2421,7 +2421,7 @@ pub const MAX_OCCURRENCES: usize = 100_000;
 /// Is `a` inside `b` (or `b` itself), following each component up to the one it was created in?
 /// `parent_of` gives that parent, `None` for an unknown component. The walk stops after 1000
 /// steps.
-fn created_within(a: u64, b: u64, parent_of: impl Fn(u64) -> Option<u64>) -> bool {
+pub fn created_within(a: u64, b: u64, parent_of: impl Fn(u64) -> Option<u64>) -> bool {
     let mut c = a;
     for _ in 0..1000 {
         if c == b {
