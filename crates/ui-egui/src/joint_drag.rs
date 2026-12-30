@@ -2727,6 +2727,42 @@ mod tests {
         release(&mut h, b);
     }
 
+    /// A part moved on the GPU by a joint drag is not drawn from a plan that is fine in one box alone
+    /// (#42225 review): the view looks at it where the drag began, and the motion brings the rest of it
+    /// into the picture. Before the drag the same view keeps the plan, whose box holds all it shows.
+    #[test]
+    fn a_part_moved_by_its_joint_is_drawn_at_the_chosen_level() {
+        let (mut h, _, a, b) = hinged_arm();
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        h.app.viewport.suspend_refinement = true;
+        h.frames(2);
+        let q = solidcraft_engine::doc::display_quality::DisplayQuality::Fine;
+        let world = crate::open_meshing::shown_world(&h.app);
+        let arm = world.bodies.iter().find(|b| b.mesh_bounds().max.x > 50.0).expect("the arm");
+        h.app.viewport.lod.lock().unwrap().force_part(arm, &arm.mesh_bounds());
+        let rect = h.app.viewport.rect.expect("a view");
+        let left = |h: &mut Harness| {
+            // Close up, so that the view shows a part of the arm.
+            let distance = std::mem::replace(&mut h.app.cam.distance, 20.0);
+            let proj = crate::viewport::projection(&h.app, rect);
+            crate::viewport::leave_coarser_rests(&mut h.app, &proj, rect, q);
+            h.app.cam.distance = distance;
+            h.app.viewport.lod.lock().unwrap().coarser_rests(q).len()
+        };
+        assert_eq!(left(&mut h), 1, "nothing moves: its box holds all that is seen");
+        press_and_move(&mut h, a, b);
+        h.frames(1);
+        assert_eq!(crate::viewport::joint_motions::moved_bodies(&h.app).len(), 1, "the arm is moved on the GPU");
+        assert_eq!(left(&mut h), 0, "moved off the box");
+    }
+
     /// #6325: on a GPU viewport the frames of a drag move the arm on the GPU. The world shown
     /// stays the one the drag began on (nothing is placed again, and no scene is built again),
     /// the arm's motion puts it where the frame's solve has it, the view's extent follows it, and

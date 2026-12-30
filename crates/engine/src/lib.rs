@@ -2758,6 +2758,13 @@ pub fn section_cuts(planes: &[SectionPlane], slices: &std::collections::BTreeMap
     cuts
 }
 
+/// The box `planes` keep, where they are its three slices, one square to each world axis
+/// (`inspect.section`'s `box`, or three slices added one by one).
+pub fn section_box(planes: &[SectionPlane], slices: &std::collections::BTreeMap<u64, f64>) -> Option<geom::Aabb3> {
+    let slabs = planes.iter().map(|c| Some((c.origin, c.normal, slices.get(&c.id)?.max(SLICE_MIN_MM)))).collect::<Option<Vec<_>>>()?;
+    cad_geom::plane_geom::box_of_slabs(&slabs)
+}
+
 impl SectionPlane {
     /// The plane as (normal, d): what lies where normal·p > d is hidden.
     pub fn clip(&self) -> (Vec3, f64) {
@@ -2835,6 +2842,12 @@ impl Session {
     /// The half-spaces the section cuts with now: [`section_cuts`] of the planes on show.
     pub fn section_cuts(&self) -> Vec<SectionPlane> {
         section_cuts(&self.section, &self.section_slices)
+    }
+
+    /// The box the section is, its hidden planes counted: [`section_box`] of every plane it has.
+    pub fn section_box(&self) -> Option<geom::Aabb3> {
+        let planes: Vec<SectionPlane> = self.section.iter().chain(&self.section_hidden).copied().collect();
+        section_box(&planes, &self.section_slices)
     }
 
     pub fn set_section_state(&mut self, state: SectionState) {

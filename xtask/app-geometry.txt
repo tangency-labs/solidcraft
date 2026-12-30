@@ -2387,6 +2387,7 @@ crates/ui-egui/src/view_windows.rs:bar_grip components=1
 crates/ui-egui/src/view_windows.rs:window_bar components=2
 crates/ui-egui/src/viewport.rs:BodyDraw::build triangles=2
 crates/ui-egui/src/viewport.rs:EdgeNormalIndex::normals dot=2
+crates/ui-egui/src/viewport.rs:GridPlace::new cross=2,dot=5
 crates/ui-egui/src/viewport.rs:Instances::new triangles=1
 crates/ui-egui/src/viewport.rs:Instances::place_looks triangles=2
 crates/ui-egui/src/viewport.rs:Proj::ray dot=1
@@ -2399,7 +2400,6 @@ crates/ui-egui/src/viewport.rs:bounds_of triangles=1
 crates/ui-egui/src/viewport.rs:box_select triangles=1
 crates/ui-egui/src/viewport.rs:build_block triangles=1
 crates/ui-egui/src/viewport.rs:build_shared_tris triangles=1
-crates/ui-egui/src/viewport.rs:build_sketch_scene cross=2,dot=5
 crates/ui-egui/src/viewport.rs:current_face dot=2
 crates/ui-egui/src/viewport.rs:first_triangle_point triangles=1
 crates/ui-egui/src/viewport.rs:framed_in_paint components=2
@@ -2409,11 +2409,11 @@ crates/ui-egui/src/viewport.rs:lies_on_section cross=1,dot=2,normalized=2
 crates/ui-egui/src/viewport.rs:line_in_view components=2
 crates/ui-egui/src/viewport.rs:look_part triangles=2
 crates/ui-egui/src/viewport.rs:mesh_faces triangles=1
-crates/ui-egui/src/viewport.rs:origin_hidden_by_body dot=1,triangles=1
 crates/ui-egui/src/viewport.rs:paint_lost_sources distance=1
 crates/ui-egui/src/viewport.rs:pick_hits distance=11,dot=6,triangles=1
 crates/ui-egui/src/viewport.rs:plane_face_covers triangles=1
 crates/ui-egui/src/viewport.rs:preview_handle_at distance=1
+crates/ui-egui/src/viewport.rs:ray_covered triangles=1
 crates/ui-egui/src/viewport.rs:ray_segment_closest components=1,dot=5
 crates/ui-egui/src/viewport.rs:reindex_block triangles=1
 crates/ui-egui/src/viewport.rs:rigid_moves_all_points components=33,sqrt=2

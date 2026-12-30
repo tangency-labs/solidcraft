@@ -8212,6 +8212,7 @@ mod tests {
             od: Some(3.0),
             lengths: None,
             section: None,
+            support: None,
             accepted: None,
         });
         let plain = crate::write_design(&doc).unwrap();

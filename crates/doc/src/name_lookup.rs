@@ -1174,9 +1174,22 @@ pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, 
             return None;
         }
     }
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.verified && h.on_point)?;
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.on_point && (h.verified || joins_wall_and_cap(b, h.edge, face, cap)))?;
     solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().filter(|d| *d <= pick_reach(b))?;
     Some(hit)
+}
+
+/// Whether `edge` is the round edge between face `wall` and the face `cap` names but for the
+/// neighbours that name lists. One of them can go by another name now: a hole's wall that a later
+/// version joins into the wall it continues (#11196).
+fn joins_wall_and_cap(b: &ModelBody, edge: usize, wall: usize, cap: &str) -> bool {
+    let Some([one, other]) = b.body.topology().edge_face_pair(edge).map(|pair| pair.map(|f| f as usize)) else { return false };
+    let beside = if one == wall { other } else { one };
+    (one == wall) != (other == wall)
+        && qualified(cap)
+        && naming::names(b).verified(beside)
+        && faces_with_stem(b, naming::strip_piece(cap)).contains(&beside)
+        && solidcraft_kernel::edge_circle(&b.body, edge).is_some()
 }
 
 /// Pre-format-14 round walls were split into numbered halves, including in the

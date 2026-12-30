@@ -1103,10 +1103,18 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
                 out
             })
             .collect();
-        // Where a line meets the tangent line, near the end.
+        let out = (base - tangent).signum();
+        // Where a line meets the tangent line, near the end. A slanted side that runs from the
+        // anchor toward the tangent line and stops short of it (such as a small corner chamfer,
+        // #40695) is not carried on past its far end. One that runs away from the bend (a leg beside
+        // the edge) or a square step is: it says what stands beside the end (see [`SideWay`]).
         let meets = |(p, q): ((f64, f64), (f64, f64))| -> Option<f64> {
             let (ds, dy) = (q.0 - p.0, q.1 - p.1);
             if dy.abs() <= 1e-9 * (ds.abs() + dy.abs()) {
+                return None;
+            }
+            let left = ((p.1 - tangent) * out).min((q.1 - tangent) * out);
+            if ds.abs() > tol && left > tol && left < (base - tangent) * out - tol {
                 return None;
             }
             let s = p.0 + ds * (tangent - p.1) / dy;
@@ -1124,7 +1132,6 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
         // Whether the side from the anchor to `to` has more of the panel past the bend's end beside
         // it: it runs away from the bend, or stops short of the tangent line where the outline's
         // next line, to `then`, runs on past the end along the anchor.
-        let out = (base - tangent).signum();
         let beside_more = |to: (f64, f64), then: Option<(f64, f64)>| {
             (to.1 - base) * out > tol
                 || (to.1 - tangent) * out > tol && then.is_some_and(|then| (then.1 - to.1).abs() <= tol && (to.0 - then.0) * inward > tol)
@@ -7419,6 +7426,19 @@ mod tests {
         let near = |got: Option<(f64, SideWay)>, want: f64| got.is_some_and(|(s, way)| (s - want).abs() < 1e-9 && way == SideWay::Across);
         assert!(near(starts_at_the_cut.0, -3.0) && near(starts_at_the_cut.1, 3.0), "{starts_at_the_cut:?}");
         assert_eq!(starts_at_the_cut, cut_inside);
+
+        // A 2 mm chamfer stops short of the tangent line, on a side that goes on up or along a
+        // shoulder: it is not carried on to x = −4, which is past the sheet (#40695).
+        let chamfered = read(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-2.0, 60.0), (-2.0, 2.0)]);
+        let chamfered_tab = read(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-45.0, 60.0), (-45.0, 2.0), (-2.0, 2.0)]);
+        assert_eq!((chamfered.0, chamfered_tab.0), (None, None));
+        // The side of a leg that runs away from the bend, and a square step short of the tangent
+        // line, still say that the plate has more beside the end (#43001).
+        let leg = read(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-45.0, 60.0), (-45.0, -30.0), (0.0, -30.0)]);
+        let step = read(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (-45.0, 60.0), (-45.0, 2.0), (0.0, 2.0)]);
+        for (what, got) in [("leg", leg.0), ("step", step.0)] {
+            assert!(got.is_some_and(|(s, way)| s.abs() < 1e-9 && way == SideWay::BesideMore), "{what}: {got:?}");
+        }
     }
 
     /// Where a line crosses an outline is read off its curves. A disc of radius 2 round the

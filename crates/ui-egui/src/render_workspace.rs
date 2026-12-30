@@ -4072,6 +4072,8 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             slot: slot.clone(),
             sketch_key: 0,
             sketch_slot: slot.clone(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: app.viewport.hl_key,
             hl_slot: app.viewport.hl_slot.clone(),
             pv_key: 0,

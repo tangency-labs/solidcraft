@@ -541,7 +541,7 @@ pub fn blend_over_holes<O: CarryOnOps>(
     // each face once: its holes are closed together
     let faces = found
         .iter()
-        .filter(|c| !c.on_planes)
+        .filter(|c| !c.on_planes && !c.squared)
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(failed("reading the holes in the flat faces"))?;
