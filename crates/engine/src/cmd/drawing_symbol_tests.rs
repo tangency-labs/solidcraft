@@ -544,12 +544,15 @@ fn a_placed_symbol_is_drawn_where_it_is_placed() {
     assert_eq!(group["items"][0]["width_mm"], json!(0.5), "{group}");
     assert!(group["items"][0].get("pattern").is_none(), "{group}");
     assert!(groups.iter().any(|group| group["kind"] == "drawing_border"));
+    // It is one of the sheet's objects, so the sheet can pick, drag and open it (#32740).
+    let placement = s.drawing("test").unwrap().placed_symbols.iter().next().unwrap().id;
+    let objects = scene["objects"].as_array().unwrap();
+    assert!(objects.iter().any(|o| o["kind"] == "placed_symbol" && o["object"] == json!(ids::encode(placement))), "{scene}");
 
     // A changed definition changes the placement, and deleting the placement takes it off the sheet.
     let hidden = json!([{"stroke": {"line": "hidden", "path": [line([0.0, 0.0], [10.0, 0.0])]}}]);
     run(&mut s, EDIT, json!({"symbol": symbol, "set": {"pieces": hidden}}));
     near(&drawn_lines(&mut s, "Sheet 1"), &[[[60.0, 250.0], [70.0, 250.0]]]);
-    let placement = s.drawing("test").unwrap().placed_symbols.iter().next().unwrap().id;
     run(&mut s, PLACED_DELETE, json!({"placement": ids::encode(placement)}));
     near(&drawn_lines(&mut s, "Sheet 1"), &[]);
 }
