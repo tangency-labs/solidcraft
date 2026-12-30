@@ -26061,12 +26061,11 @@ fn refuse_wall_past_axis(
     regions: &[Region2],
     (o, d): (Vec2, Vec2),
 ) -> Result<()> {
-    let Some(d) = d.normalized() else { return Ok(()) };
+    let Some(d) = cad_geom::sketch::line_direction(o, o + d) else { return Ok(()) };
     // How far past the axis the regions reach: on the side they reach less far on.
     let past_axis = |regions: &[Region2]| {
-        let from = d.cross(o);
-        let past = |r: &Region2| kernel::affine::region_extent_along(r, d.perp(), 1e-9).map(|(lo, hi)| (from - lo).min(hi - from));
-        regions.iter().filter_map(past).fold(0.0, f64::max)
+        let to = |r: &Region2, way: Vec2| kernel::affine::region_reach_behind(r, o, way, 1e-9);
+        regions.iter().filter_map(|r| Some(to(r, d.perp())?.min(to(r, -d.perp())?))).fold(0.0, f64::max)
     };
     let past = past_axis(regions);
     if past <= WALL_AT_AXIS {
@@ -26077,7 +26076,7 @@ fn refuse_wall_past_axis(
         format!("{} {unit}", text.trim_end_matches(unit.as_str()).trim_end())
     };
     let paths = thin_wall_paths(ss, thin, profiles)?;
-    let across: Vec<f64> = paths.iter().flatten().flat_map(|s| s.polyline(1e-3)).map(|p| d.cross(p - o)).collect();
+    let across: Vec<f64> = paths.iter().flatten().flat_map(|s| s.polyline(1e-3)).map(|p| cad_geom::circle_points::off_line(o, d, p)).collect();
     if across.iter().any(|a| *a < -WALL_AT_AXIS) && across.iter().any(|a| *a > WALL_AT_AXIS) {
         return Err(DocError::Invalid("thin wall: its curves cross the revolve axis; draw them on one side of it".into()));
     }
