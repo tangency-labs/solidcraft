@@ -1982,14 +1982,46 @@ fn a_joint_on_a_divided_edge_keeps_the_saved_body() {
     }
 }
 
-/// #42898: `split-faces-kept-0.69.2.sc`, saved by SolidCraft 0.69.2, has two bodies on the outline
-/// (0, -10) (40, -10) (40, 30) (30, 30) (30, 0) (10, 0) (10, 30) (0, 30), of 40 x 40 - 20 x 30 =
-/// 1000 mm²: the sheet `U`, and `V`, the outline extruded 5 mm, with the larger piece of its top
-/// painted. Split Face cut the face of `U` and the top of `V` along a spline across the left arm,
-/// from (0, 15) to (10, 15), whose control points' heights 15, 16, 14, 15 average 15: 10 x 15 =
-/// 150 mm² of the arm lies under it, so the pieces are 10 x 30 - 150 = 150 mm² and 1000 - 150 =
-/// 850 mm². 0.69.2 cut along the spline alone; this version runs it on past its ends and cuts the
-/// right arm too, so both bodies come out differently and are kept as saved.
+/// The sheet `U` and the solid `V` of [`split_faces_kept_as_saved_keep_their_pieces_apart`] on the
+/// outline whose bottom side is at `y = bottom`, each split along a spline across its left arm.
+fn split_outlines(bottom: i32) -> Session {
+    let plane = |z: i32| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let outline = json!({"points": [[0, bottom], [40, bottom], [40, 30], [30, 30], [30, 0], [10, 0], [10, 30], [0, 30]], "closed": true});
+    let wave = json!({"points": [[0, 15], [10.0 / 3.0, 16], [20.0 / 3.0, 14], [10, 15]], "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1]});
+    let mut s = Session::default();
+    for (id, p) in [
+        ("sketch.create", json!({"name": "Outline", "plane": plane(0)})),
+        ("sketch.line", outline.clone()),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch": "Outline", "body_name": "U"})),
+        ("sketch.create", json!({"name": "Wave", "plane": plane(0)})),
+        ("sketch.spline.control_knots", wave.clone()),
+        ("sketch.finish", json!({})),
+        ("surface.extrude", json!({"sketch": "Wave", "curves": ["s1"], "distance": 10, "direction": "symmetric", "body_name": "W"})),
+        ("solid.split_face", json!({"body": "U", "faces": [[20, -5, 0]], "tool": {"body": "W", "point": [5, 15, 0]}})),
+        ("sketch.create", json!({"name": "Outline2", "plane": plane(20)})),
+        ("sketch.line", outline),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Outline2", "distance": 5, "body_name": "V"})),
+        ("sketch.create", json!({"name": "Wave2", "plane": plane(25)})),
+        ("sketch.spline.control_knots", wave),
+        ("sketch.finish", json!({})),
+        ("surface.extrude", json!({"sketch": "Wave2", "curves": ["s1"], "distance": 4, "direction": "symmetric", "body_name": "X"})),
+        ("solid.split_face", json!({"body": "V", "faces": [[20, -5, 25]], "tool": {"body": "X", "point": [5, 15, 25]}})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    s
+}
+
+/// #42898: two bodies on the outline (0, -10) (40, -10) (40, 30) (30, 30) (30, 0) (10, 0) (10, 30)
+/// (0, 30), of 40 x 40 - 20 x 30 = 1000 mm² ([`split_outlines`]): the sheet `U`, and `V`, the
+/// outline extruded 5 mm. Split Face cuts the face of `U` and the top of `V` along a spline across
+/// the left arm, from (0, 15) to (10, 15), whose control points' heights 15, 16, 14, 15 average 15:
+/// 10 x 15 = 150 mm² of the arm lies under it, so the pieces are 10 x 30 - 150 = 150 mm² and
+/// 1000 - 150 = 850 mm². The file's saved model holds these bodies, but its design draws the
+/// outline's bottom side at y = -11 ([`saved_with_bodies_of`]), so both bodies come out differently
+/// when it opens and are kept as saved.
 ///
 /// The kept bodies have the saved ones' faces, edges, vertices and face areas, counted as the
 /// kernel counts them and as Measure does, which counts the pieces of one plane as one face where
@@ -1999,7 +2031,8 @@ fn a_joint_on_a_divided_edge_keeps_the_saved_body() {
 /// 16 vertices, and 1, 3 and 2 more: 11, 27 and 18, counted either way.
 #[test]
 fn split_faces_kept_as_saved_keep_their_pieces_apart() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-faces-kept-0.69.2.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_bodies_of(dir.path(), &split_outlines(-11), &split_outlines(-10), |_| ());
     let (_, saved) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).unwrap();
     let saved = saved.final_state().unwrap();
     let mut s = Session::default();
@@ -2028,6 +2061,7 @@ fn split_faces_kept_as_saved_keep_their_pieces_apart() {
             assert!(is.iter().any(|a| (a - piece).abs() < 1e-6 * piece), "{name}: a piece of {piece} mm² in {is:?}");
         }
     }
+    crate::wait_for_kept_designs();
 }
 
 /// Block 10 x 20 x 30 with a round of `r` along an upright edge, Other a cube of `side`.
