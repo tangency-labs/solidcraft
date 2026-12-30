@@ -186,9 +186,17 @@ impl Brep {
             match measure {
                 Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
                 Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
+                Measure::ToTarget => json!({"edge": edge, "distance": distance, "how": how, "measure": "target"}),
             }
         });
         r.map(|b| (b, note))
+    }
+
+    /// The edge, by its index in SMLib's order, that [`Brep::extend_sheet`] picks at `point`: the one
+    /// nearest it within `tolerance`, on a sheet of one face the first of equal ones in the face's
+    /// loop order. `None` where it is near none.
+    pub fn extend_pick(&self, point: [f64; 3], tolerance: f64) -> Result<Option<usize>> {
+        core::trim::extend_pick(self.core(), point, tolerance)
     }
 
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its

@@ -207,6 +207,10 @@ pub struct ExportStepParams {
     /// and PMI records are the same in each. Default: 1.
     #[serde(default)]
     pub ap242_edition: Option<StepEditionParam>,
+    /// Read the final AP242 file before replacing the destination. Refuse duplicate
+    /// uncertainty names within a context or an inconclusive check. Default: false.
+    #[serde(default)]
+    pub check_uncertainty: Option<bool>,
 }
 
 /// The sketches an exact export writes the curves of.
@@ -299,9 +303,9 @@ impl JsonSchema for StepEditionParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "1 (ISO 10303-242:2014, the default), 3 (2022) or 4 (2025)",
+            "description": "1 (ISO 10303-242:2014, the default), 2 (2020), 3 (2022) or 4 (2025)",
             "type": "integer",
-            "enum": [1, 3, 4]
+            "enum": [1, 2, 3, 4]
         })
     }
 }
@@ -312,9 +316,10 @@ pub(crate) fn step_edition(value: Option<&Value>) -> Result<Option<Ap242Edition>
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_u64() {
             Some(1) => Ok(Some(Ap242Edition::First)),
+            Some(2) => Ok(Some(Ap242Edition::Second)),
             Some(3) => Ok(Some(Ap242Edition::Third)),
             Some(4) => Ok(Some(Ap242Edition::Fourth)),
-            _ => Err(format!("`ap242_edition` must be 1, 3 or 4, not {v}")),
+            _ => Err(format!("`ap242_edition` must be 1, 2, 3 or 4, not {v}")),
         },
     }
 }
@@ -741,8 +746,8 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
-    /// or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
+    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf, scad
+    /// (the design's steps as OpenSCAD code, docs/openscad.md) or json, or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
     #[serde(default)]
@@ -862,6 +867,12 @@ pub struct ExportParams {
     /// stops the pair first. Default: 0.
     #[serde(default)]
     pub follower_margin: Option<f64>,
+    /// OpenUSD physics only: a named joint origin (`joint.origin`) on a part placed in the design
+    /// itself: that part's link is written about the origin's point (an IMU's, so the base's
+    /// velocity is the one it measures), its axes kept; its meshes, mass and joint frames follow,
+    /// so nothing moves in the world. Default: the part's own frame.
+    #[serde(default)]
+    pub base_frame: Option<String>,
     /// OpenUSD physics only: whether an articulation's links collide with each other
     /// (`physxArticulation:enabledSelfCollisions`). Default: not written, the simulator decides.
     #[serde(default)]
@@ -1147,6 +1158,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             follower_margin: None,
             link_names: None,
             self_collision: None,
+            base_frame: None,
             writer: None,
             name: None,
             is_static: None,
@@ -1247,6 +1259,9 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.floating_base = usd_flag("floating_base")?;
         out.physics_scene = usd_flag("physics_scene")?;
         out.self_collision = usd_flag("self_collision")?;
+        out.base_frame = usd_key("base_frame")?
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| refuse("`base_frame` must name a joint origin")))
+            .transpose()?;
         out.couplings =
             usd_key("couplings")?.map(|v| UsdCouplings::deserialize(v).map_err(|_| refuse("`couplings` must be mimic or joints"))).transpose()?;
         out.follower_margin = usd_key("follower_margin")?
@@ -1419,6 +1434,7 @@ pub struct ExportResult {
     pub stamp: Option<super::export_stamp::StampReport>,
     /// STEP with `ap242_edition`: the edition the file declares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<StepEditionParam>")]
     pub ap242_edition: Option<u8>,
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1849,6 +1865,12 @@ pub struct OpenParams {
     /// box is centred on X and Y with its base on Z = 0. Default: false.
     #[serde(default)]
     pub origin: Option<bool>,
+    /// For a file of another kind that SolidCraft reads itself: the units the new design it opens as
+    /// shows lengths in and reads a bare number in; the bodies keep their size. Refused for a
+    /// design, its backup or a drawing, which keep their own, for a file an importer plugin opens,
+    /// and with `split_to_files`. Default: mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_units: Option<super::browser::DesignUnits>,
     /// For a design: saving to its own file is refused (`file.save_as` keeps the changes
     /// elsewhere); `read_only: true` sets a clean already-open tab read-only when reused, or opens
     /// a separate tab if it has unsaved edits. Default: false.
@@ -1968,6 +1990,10 @@ pub struct SvgPlacement {
     pub dpi: Option<f64>,
     /// How far in millimetres simplification may deviate from the outline. Default: 0.
     pub simplify: Option<f64>,
+    /// Mirror left to right about the anchor before turning. Default: false.
+    pub flip_x: Option<bool>,
+    /// Mirror top to bottom about the anchor before turning. Default: false.
+    pub flip_y: Option<bool>,
 }
 
 /// Another SolidCraft that has the design open, from its lock file.
@@ -2178,6 +2204,9 @@ pub struct OpenedDrawing {
     pub features: usize,
     /// How many of them failed to evaluate.
     pub errors: usize,
+    /// Warnings from the drawing importer (for example, unmirrored text letters on a single flip).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2258,6 +2287,13 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
+    /// A STEP file that gives several shapes of a part, naming all but one as alternatives: every
+    /// shape of each such part, and which one its bodies come from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub representations: Vec<super::insert_step::StepRepresentation>,
+    /// Source work instructions from an AP242 Edition 4 text file. See `file.insert_step`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tasks: Vec<super::insert_step::StepTask>,
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
@@ -2395,6 +2431,13 @@ fn recovery_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 pub struct RecoverResult {
     /// The entry opened.
     pub id: String,
+    /// The id the design has from now on: the recovered design took the place of the active one, or
+    /// got a tab of its own (`kept_open`).
+    pub document_id: String,
+    /// The design left open in its own tab because it has unsaved changes, where the recovered one
+    /// would have replaced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_open: Option<crate::schema::new_design::KeptOpen>,
     /// The design's file, or null when it never had one.
     pub path: Option<String>,
     /// The name the entry was saved under.
@@ -2407,6 +2450,9 @@ pub struct RecoverResult {
     /// changed, each with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Where there are no tabs: that the design replaced had unsaved changes, which are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2433,6 +2479,9 @@ pub struct RecoveryDiscardParams {
 pub struct RecoveryDiscardResult {
     /// The ids deleted.
     pub discarded: Vec<String>,
+    /// The ids that are deleted once the batch this is a step of stands. One taken back keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_batch: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2463,6 +2512,15 @@ pub struct ImportCacheClearParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RevertSavedParams {}
+
+/// What `file.revert_saved` replies: what `doc.open` says of the file, and the design's new id.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RevertedDesign {
+    #[serde(flatten)]
+    pub opened: OpenResult,
+    /// The id the design has from now on. The one it had before the revert names no open design.
+    pub document_id: String,
+}
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ImportCacheClearResult {

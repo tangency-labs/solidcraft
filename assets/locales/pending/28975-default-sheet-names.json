@@ -1,0 +1,68 @@
+{
+  "en": {
+    "ui.drawing_sheets.default_name": "Sheet {number}"
+  },
+  "ar": {
+    "ui.drawing_sheets.default_name": "ورقة {number}"
+  },
+  "ca": {
+    "ui.drawing_sheets.default_name": "Full {number}"
+  },
+  "cs": {
+    "ui.drawing_sheets.default_name": "List {number}"
+  },
+  "de": {
+    "ui.drawing_sheets.default_name": "Blatt {number}"
+  },
+  "es": {
+    "ui.drawing_sheets.default_name": "Hoja {number}"
+  },
+  "fi": {
+    "ui.drawing_sheets.default_name": "Arkki {number}"
+  },
+  "fr": {
+    "ui.drawing_sheets.default_name": "Feuille {number}"
+  },
+  "he": {
+    "ui.drawing_sheets.default_name": "גיליון {number}"
+  },
+  "ja": {
+    "ui.drawing_sheets.default_name": "シート{number}"
+  },
+  "ka": {
+    "ui.drawing_sheets.default_name": "ფურცელი {number}"
+  },
+  "ko": {
+    "ui.drawing_sheets.default_name": "시트 {number}"
+  },
+  "lv": {
+    "ui.drawing_sheets.default_name": "Lapa {number}"
+  },
+  "pl": {
+    "ui.drawing_sheets.default_name": "Arkusz {number}"
+  },
+  "pt-BR": {
+    "ui.drawing_sheets.default_name": "Folha {number}"
+  },
+  "ru": {
+    "ui.drawing_sheets.default_name": "Лист {number}"
+  },
+  "sr": {
+    "ui.drawing_sheets.default_name": "Лист {number}"
+  },
+  "tr": {
+    "ui.drawing_sheets.default_name": "Sayfa {number}"
+  },
+  "uk": {
+    "ui.drawing_sheets.default_name": "Аркуш {number}"
+  },
+  "vi": {
+    "ui.drawing_sheets.default_name": "Tờ {number}"
+  },
+  "zh": {
+    "ui.drawing_sheets.default_name": "图纸{number}"
+  },
+  "zh-TW": {
+    "ui.drawing_sheets.default_name": "圖紙{number}"
+  }
+}
