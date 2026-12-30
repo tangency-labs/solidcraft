@@ -431,6 +431,111 @@ fn a_value_that_places_another_part_is_refused() {
     }
 }
 
+/// [`linked`] without its link: the angle of `Turn`, 40 deg, is named `turn` and read by the
+/// parameter `reach`, and the slider `Slide` is made again at `slide` when that is given.
+fn named(reach: &str, slide: Option<&str>) -> Session {
+    let mut s = linked(false);
+    run(&mut s, "joint.delete", json!({"link": 0}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Turn", "name": "turn"}));
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": reach}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    if let Some(slide) = slide {
+        slide_at(&mut s, slide);
+    }
+    s
+}
+
+/// The slider `Slide` made again, at a value it then follows.
+fn slide_at(s: &mut Session, value: &str) {
+    run(s, "joint.delete", json!({"joint": "Slide"}));
+    let at = |o: &str| json!({"occurrence": o, "point": [40, 0, 0], "z": [1, 0, 0]});
+    run(s, "joint.create", json!({"type": "slider", "name": "Slide", "a": at("Base"), "b": at("Slide"), "flip": true, "values": [value]}));
+}
+
+/// A Capture Position that places another part by the value, as a joint's position or as a move,
+/// directly or through a parameter, is refused by its name: the refresh would put the part there.
+#[test]
+fn a_captured_position_that_reads_the_value_is_refused() {
+    for reads in ["turn / 1 deg * 1 mm", "reach"] {
+        for joint in [false, true] {
+            let mut s = named("turn / 1 deg * 1 mm", None);
+            let capture = if joint {
+                let slide = s.doc.assembly.joints.iter().find(|j| j.name == "Slide").unwrap().id;
+                json!({"joints": [{"joint": slide, "values": [0], "exprs": [reads]}]})
+            } else {
+                json!({"moves": [{"occurrence": occ(&s, "Slide"), "translate": [reads, "0", "0"]}]})
+            };
+            run(&mut s, "component.capture_position", capture);
+            let feature = s.doc.features.last().unwrap();
+            let (id, name) = (feature.id, feature.name.clone());
+            // Driven on: the joint's own expression goes, the capture keeps its own.
+            run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 10}));
+            let e = refused(&mut s, json!({"joint": "Turn"}));
+            assert!(e.contains(&format!("read by {name} (")) && e.contains("delete that Capture Position"), "{reads}: {e}");
+            assert!(!joint || e.contains("Slide (distance)"), "{reads}: {e}");
+            // Without the capture nothing reads it.
+            run(&mut s, "timeline.delete", json!({"feature": id}));
+            run(&mut s, "joint.set_zero", json!({"joint": "Turn"}));
+        }
+    }
+}
+
+/// A configuration row that is not active, or a motion study, that gives a parameter the value is
+/// refused when that parameter places a part, and not when it only sizes a feature.
+#[test]
+fn a_configuration_or_a_study_that_places_a_part_by_the_value_is_refused() {
+    for places in [true, false] {
+        let make = || {
+            let mut s = named("60 mm", places.then_some("reach"));
+            if !places {
+                run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "reach", "corner": [100, 0, 0], "body_name": "Belt"}));
+            }
+            s
+        };
+        let reads = "turn / 1 deg * 1 mm";
+        let mut row = make();
+        run(&mut row, "config.configure", json!({"params": ["reach"]}));
+        run(&mut row, "config.row", json!({"name": "Follow", "values": {"param:reach": reads}}));
+        assert_eq!(row.doc.configs.active.as_deref(), Some("Default"));
+        let mut study = make();
+        run(
+            &mut study,
+            "motion.study",
+            json!({"name": "Play", "steps": 10, "keys": [{"joint": "Turn", "points": [[0, 0], [10, 5]]}],
+                "params": [{"step": 5, "name": "reach", "value": reads}]}),
+        );
+        for (mut s, reader) in [(row, "configuration `Follow` (param:reach)"), (study, "motion study `Play` param `reach`")] {
+            if places {
+                let e = refused(&mut s, json!({"joint": "Turn"}));
+                assert!(e.contains(reader) && e.contains("joint Slide (distance)"), "{e}");
+            } else {
+                let at = place(&s, "Dial", Vec3::ZERO);
+                run(&mut s, "joint.set_zero", json!({"joint": "Turn"}));
+                assert!((place(&s, "Dial", Vec3::ZERO) - at).length() < 1e-9, "{reader}");
+            }
+        }
+    }
+}
+
+/// A sketch sized by the value has a driven dimension that places another part: refused.
+#[test]
+fn a_driven_dimension_that_follows_the_value_and_places_a_part_is_refused() {
+    let mut s = named("60 mm", None);
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [240, 30]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "turn / 1 deg * 1 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 30}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut s, "sketch.finish", json!({}));
+    slide_at(&mut s, "diag");
+    let e = refused(&mut s, json!({"joint": "Turn"}));
+    assert!(e.contains("driven dimension diag") && e.contains("joint Slide (distance)"), "{e}");
+    // Placed by something else, the sketch alone rebuilds, which is allowed.
+    slide_at(&mut s, "reach");
+    let r = run(&mut s, "joint.set_zero", json!({"joint": "Turn", "to": 25}));
+    assert_eq!(r["rebuilds"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
 /// A position that has the number already: no expression is rewritten and there is no undo step.
 #[test]
 fn a_zero_where_it_is_already_changes_nothing() {

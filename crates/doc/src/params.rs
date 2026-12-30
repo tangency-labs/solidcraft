@@ -2520,6 +2520,16 @@ impl Document {
         self.collect_param_users(name, false)
     }
 
+    /// The parameters read by `value`, which a configuration row or a motion study gives the
+    /// parameter `target`. A text parameter's names parameters only when it is built from them.
+    pub(crate) fn given_value_references(&self, target: &str, value: &str) -> Vec<String> {
+        match self.text_param(target) {
+            Some(_) if self.builds_text(value) => crate::text_params::references(value),
+            Some(_) => Vec::new(),
+            None => expr::references(value),
+        }
+    }
+
     fn collect_param_users(&self, name: &str, include_targets: bool) -> Vec<ParamUser> {
         let mut out = Vec::new();
         for section in &self.saved_sections {
@@ -2540,15 +2550,8 @@ impl Document {
                 if include_targets && target == name {
                     out.push(ParamUser::Configuration { row: None, column: key.clone() });
                 }
-                // A text column's cell names parameters only when it is built from them.
-                let text = self.text_param(target).is_some();
-                let references = |value: &String| match text {
-                    true if self.builds_text(value) => crate::text_params::references(value),
-                    true => Vec::new(),
-                    false => expr::references(value),
-                };
                 for row in &self.configs.rows {
-                    if row.cells.get(index).is_some_and(|value| references(value).iter().any(|reference| reference == name)) {
+                    if row.cells.get(index).is_some_and(|value| self.given_value_references(target, value).iter().any(|r| r == name)) {
                         out.push(ParamUser::Configuration { row: Some(row.name.clone()), column: key.clone() });
                     }
                 }
@@ -2658,12 +2661,7 @@ impl Document {
         }
         for study in &self.assembly.studies {
             for pk in &study.params {
-                // A text parameter's override names parameters only when it is built from them.
-                let references = match self.text_param(&pk.name) {
-                    Some(_) if self.builds_text(&pk.value) => crate::text_params::references(&pk.value),
-                    Some(_) => Vec::new(),
-                    None => expr::references(&pk.value),
-                };
+                let references = self.given_value_references(&pk.name, &pk.value);
                 if (include_targets && pk.name == name) || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }

@@ -5,7 +5,7 @@
 use serde_json::Value;
 use solidcraft_doc::expr;
 use solidcraft_doc::joints;
-use solidcraft_doc::{CapturedJoint, Document, FeatureKind};
+use solidcraft_doc::{CapturedJoint, Document, FeatureKind, ParamUser};
 
 use super::{active_joint_values, index_of_value, joint_id, reply, resolve, solve_report, value};
 use crate::params::bad;
@@ -34,14 +34,22 @@ pub fn zero_problem(s: &Session, id: u64, index: usize) -> Option<String> {
         ));
     }
     let name = j.value_param(index)?;
-    let mut users = s.doc.param_places_parts(name);
-    users.extend(crate::cmd::parameters::pending_move_users(s, name));
+    let users = s.doc.param_places_parts(name, &|at| crate::cmd::parameters::pending_move_users(s, at));
     if users.is_empty() {
         return None;
     }
-    let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+    let list: Vec<String> = users.iter().map(ParamUser::describe).collect();
+    let saved = |f: &u64| s.doc.feature(*f).is_some_and(|f| matches!(f.kind, FeatureKind::CapturePosition { .. }));
+    // What can go as a whole when its expression can stay with nothing.
+    let mut instead = String::new();
+    if users.iter().any(|u| matches!(u, ParamUser::Feature { feature, .. } if saved(feature))) {
+        instead.push_str(", or delete that Capture Position");
+    }
+    if users.iter().any(|u| matches!(u, ParamUser::Configuration { .. })) {
+        instead.push_str(", or give that configuration, rule or motion study a value of its own");
+    }
     Some(format!(
-        "`{name}`, the {} of joint `{}`, places other parts, which would move with its number: it is read by {}. Take `{name}` out of those expressions first; a motion link (joint.motion_link) follows this joint and keeps its part in place when the zero is set",
+        "`{name}`, the {} of joint `{}`, places other parts, which would move with its number: it is read by {}. Take `{name}` out of those expressions first{instead}; a motion link (joint.motion_link) follows this joint and keeps its part in place when the zero is set",
         j.kind.dofs().get(index).copied().unwrap_or("value"),
         j.name,
         list.join(", ")
@@ -102,7 +110,8 @@ pub(super) fn set_zero(s: &mut Session, p: &Value) -> Result<Value> {
     let sol = resolve(s);
     keep_synced_capture(s, id);
     check_in_range(s, id, cmd)?;
-    // Whatever this command does not know of that places a part by the value: nothing is changed.
+    // The joints are solved on the model as it was, so this finds a part that a joint moves. One
+    // placed by a feature that is still to rebuild is found before, by `zero_problem`.
     if let Some(part) = first_moved(&before, &crate::cmd::motion::positions(s)) {
         return Err(bad(
             cmd,

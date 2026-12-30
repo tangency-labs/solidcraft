@@ -10,10 +10,11 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use super::{Joint, JointKind, MotionLink, coupling_values, joint_values};
+use crate::config::Column;
 use crate::drawing::Drawing;
 use crate::drawing_view::{JointPose, Pose};
 use crate::motion::TraceMotion;
-use crate::{DocError, Document, FeatureKind, ModelState, ParamUser, Result};
+use crate::{DocError, Document, Feature, FeatureKind, ModelState, ParamUser, Result};
 
 /// The number of a joint that takes up a shift of one of its values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,27 +311,83 @@ pub fn zero_refusal(j: &Joint, index: usize) -> Option<String> {
 }
 
 impl Document {
-    /// What reads the parameter `name`, directly or through other parameters, and places a part by
-    /// it: another joint, a motion link, a motion study, a moved or a mirrored occurrence. A shift
-    /// of the number would move that part.
-    pub fn param_places_parts(&self, name: &str) -> Vec<ParamUser> {
+    /// What reads the parameter `name` and places a part by it, so that a shift of the number would
+    /// move that part: another joint, a motion link, a motion study, a moved, mirrored or patterned
+    /// occurrence, a Capture Position. One walk follows the value through all that passes it on:
+    /// other parameters, what any configuration row or motion study gives a parameter, and the
+    /// driven dimensions of sketches; what it went through is listed before the reader it reached.
+    /// A reader that may place a part counts as one that does. `unsaved` gives the readers of a
+    /// parameter that the design does not hold.
+    pub fn param_places_parts(&self, name: &str, unsaved: &dyn Fn(&str) -> Vec<ParamUser>) -> Vec<ParamUser> {
         let mut seen = BTreeSet::from([name.to_string()]);
-        let mut pending = vec![name.to_string()];
-        let mut out = Vec::new();
-        while let Some(at) = pending.pop() {
-            for user in self.param_readers(&at) {
-                match user {
-                    ParamUser::Parameter { name } => {
-                        if seen.insert(name.clone()) {
-                            pending.push(name);
-                        }
-                    }
-                    ParamUser::Joint { .. } | ParamUser::Occurrence { .. } | ParamUser::Mirror { .. } if !out.contains(&user) => out.push(user),
+        let mut pending = vec![(name.to_string(), Vec::<ParamUser>::new())];
+        let mut out: Vec<ParamUser> = Vec::new();
+        while let Some((at, through)) = pending.pop() {
+            let mut places = Vec::new();
+            let mut follow = |next: &str, by: Option<ParamUser>| {
+                if seen.insert(next.to_string()) {
+                    pending.push((next.to_string(), through.iter().cloned().chain(by).collect::<Vec<_>>()));
+                }
+            };
+            for user in self.param_readers(&at).into_iter().chain(unsaved(&at)) {
+                match &user {
+                    ParamUser::Parameter { name } => follow(name, None),
+                    ParamUser::Joint { .. } | ParamUser::Occurrence { .. } | ParamUser::Mirror { .. } => places.push(user),
+                    ParamUser::Feature { feature, .. } if self.feature(*feature).is_some_and(|f| self.places_parts(f)) => places.push(user),
                     _ => {}
+                }
+            }
+            // An input with a name of its own is listed above as that parameter, not as its feature.
+            for f in self.features.iter().filter(|f| self.places_parts(f)) {
+                let listed = places.iter().any(|u| matches!(u, ParamUser::Feature { feature, .. } if *feature == f.id));
+                let named = f.param_names.contains(&at);
+                if !listed && (named || f.kind.expressions().into_iter().any(|e| crate::expr::references(e).contains(&at))) {
+                    places.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: "a part's place".into() });
+                }
+            }
+            // A rule can drive a parameter or suppress a joint or a feature by it.
+            for rule in self.configs.rules.iter().filter(|r| r.parameter_references().contains(&at)) {
+                places.push(ParamUser::Configuration { row: None, column: format!("rule `{}`", rule.name) });
+            }
+            for (i, column) in self.configs.columns.iter().enumerate() {
+                let Column::Param(target) = column else { continue };
+                let reads = |cell: &String| self.given_value_references(target, cell).contains(&at);
+                if let Some(row) = self.configs.rows.iter().find(|row| row.cells.get(i).is_some_and(reads)) {
+                    follow(target, Some(ParamUser::Configuration { row: Some(row.name.clone()), column: self.config_key(column) }));
+                }
+            }
+            for study in &self.assembly.studies {
+                for p in study.params.iter().filter(|p| self.given_value_references(&p.name, &p.value).contains(&at)) {
+                    let column = format!("motion study `{}` param `{}`", study.name, p.name);
+                    follow(&p.name, Some(ParamUser::Configuration { row: None, column }));
+                }
+            }
+            // A feature that rebuilds may change what any later sketch measures.
+            if self.has_driven_params() {
+                let rebuilt = self.features_using_param(&at);
+                for f in self.features.iter().skip_while(|f| !rebuilt.contains(&f.id)) {
+                    let FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
+                    for d in sketch.driven_dimension_params() {
+                        let input = format!("driven dimension {d}");
+                        follow(d, Some(ParamUser::Feature { feature: f.id, name: f.name.clone(), input }));
+                    }
+                }
+            }
+            if !places.is_empty() {
+                for user in through.into_iter().chain(places) {
+                    if !out.contains(&user) {
+                        out.push(user);
+                    }
                 }
             }
         }
         out
+    }
+
+    /// Whether feature `f` places parts itself: a Capture Position or a pattern of components. One
+    /// that is suppressed or rolled back counts, as it can come back.
+    fn places_parts(&self, f: &Feature) -> bool {
+        matches!(f.kind, FeatureKind::CapturePosition { .. }) || (matches!(f.kind, FeatureKind::Pattern { .. }) && self.is_component_pattern(f.id))
     }
 
     /// Lower the number of value `index` of joint `joint` by `by` (radians, mm) with no part
