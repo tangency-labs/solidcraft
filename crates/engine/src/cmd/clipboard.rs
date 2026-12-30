@@ -1069,6 +1069,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.link_faces = f.link_faces.clone();
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
+            // A pasted copy of a Pattern or a Move makes the kind of bodies its original does (#39649).
+            nf.keeps_closed_surfaces = f.keeps_closed_surfaces;
             // And its reading of units (#33773).
             nf.complex_unit_factors = f.complex_unit_factors;
             // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).

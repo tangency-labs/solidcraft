@@ -136,8 +136,15 @@ fn same_as_original(source: &Document, original: &solidcraft_doc::ModelBody, des
     if copied_exactly(&original.body, from, &copy.body, to) {
         return Ok(false);
     }
-    let a = solidcraft_kernel::transform_matrix(&original.body, *from.unwrap_or(&solidcraft_doc::IDENTITY))?;
-    let b = solidcraft_kernel::transform_matrix(&copy.body, *to.unwrap_or(&solidcraft_doc::IDENTITY))?;
+    // An independent base of a closed surface body holds a surface shell where the source has a
+    // solid's record and the model's mark: compared as the surface bodies both are.
+    let (shape, again) = if original.body.is_surface() == copy.body.is_surface() {
+        (std::borrow::Cow::Borrowed(&original.body), std::borrow::Cow::Borrowed(&copy.body))
+    } else {
+        (original.exchange_body()?, copy.exchange_body()?)
+    };
+    let a = solidcraft_kernel::transform_matrix(&shape, *from.unwrap_or(&solidcraft_doc::IDENTITY))?;
+    let b = solidcraft_kernel::transform_matrix(&again, *to.unwrap_or(&solidcraft_doc::IDENTITY))?;
     // The copy holds the very record the source has where it stands: every measure below would
     // agree, and measuring takes most of a large paste. `copy`, not `b`: moving a body by
     // nothing can still round its record.
@@ -922,7 +929,10 @@ fn freeze_body_snapshot(
         return Err(bad(CMD, mesh_error));
     }
     let offset = source.model_body_offset(base).copied().unwrap_or(solidcraft_doc::IDENTITY);
-    let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
+    // A closed surface body is one by the model's mark, which the kernel's record does not hold:
+    // its shell is written as a surface, so the copy is no solid (#39649).
+    let shape = base.exchange_body()?;
+    let geometry = solidcraft_kernel::transform_matrix(&shape, offset)?;
     // Kept as the kernel's own record, face for face: written to STEP and read back, an imported
     // body that needs repair came back as another shape, and a large component took minutes
     // (#35940, #27695).

@@ -6992,6 +6992,19 @@ impl FeatureKind {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
     }
 
+    /// Whether [`Feature::keeps_closed_surfaces`] says what the feature makes of a closed surface
+    /// body: the features that copy bodies, or move them into another component. A Mirror of
+    /// bodies always kept them surface bodies and needs no mark.
+    pub fn marks_kept_surfaces(&self) -> bool {
+        match self {
+            FeatureKind::Pattern { components, .. } => components.is_empty(),
+            FeatureKind::Mirror { bodies, .. } => bodies.is_empty(),
+            FeatureKind::Move { copy, .. } => *copy,
+            FeatureKind::BodyTransfer { .. } => true,
+            _ => false,
+        }
+    }
+
     /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
     /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
@@ -8039,6 +8052,13 @@ pub struct Feature {
     /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed_surface_models: bool,
+    /// A closed surface body this feature copies (Pattern, Mirror, or Move with Copy) or moves into
+    /// another component stays a surface body, as `ModelBody::sheet` marks it, not a solid (#39649).
+    /// Set where the feature is made ([`FeatureKind::marks_kept_surfaces`]); absent (`false`) in
+    /// designs saved before it, which keep the solids those features made, so later cuts and joins
+    /// with them rebuild unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_closed_surfaces: bool,
     /// Read a length or angle unit of an `Import` feature's STEP text whose conversion factor is a
     /// complex instance at its real size (`format/pending/import-complex-unit-factors.rs`, #33773).
     /// Set on new STEP imports, and by Update Links; absent (`false`) in designs saved before it,
@@ -8236,6 +8256,21 @@ impl Feature {
     /// [`Self::set_requested_body_name`] for a body of the material a cut keeps (#29393).
     pub fn set_requested_kept_name(&mut self, slot: usize, name: &str) {
         set_request(&mut self.requested_kept_names, slot, name);
+    }
+
+    /// After an edit of a feature that was `was`: one that copies bodies only since the edit (a
+    /// Move given Copy) keeps closed surface bodies as one made now does; any other keeps its own
+    /// reading ([`Self::keeps_closed_surfaces`]).
+    pub fn mark_kept_surfaces_after_edit(&mut self, was: &FeatureKind) {
+        if self.kind.marks_kept_surfaces() && !was.marks_kept_surfaces() {
+            self.keeps_closed_surfaces = true;
+        }
+    }
+
+    /// Whether the body this feature makes of `source`, by copying or moving it, is a surface body
+    /// whether or not its shells close (`ModelBody::sheet`).
+    pub(crate) fn keeps_as_surface(&self, source: &crate::ModelBody) -> bool {
+        source.sheet && (self.keeps_closed_surfaces || !self.kind.marks_kept_surfaces())
     }
 
     /// The names an edit or a new feature asks for, as requests: without trailing empty slots.
@@ -11716,6 +11751,7 @@ impl Document {
         }
         let id = self.allocate_model_id()?;
         let reads_step = matches!(&kind, FeatureKind::Import { records: None, .. });
+        let keeps_closed_surfaces = kind.marks_kept_surfaces();
         let f = Feature {
             id,
             name,
@@ -11750,6 +11786,7 @@ impl Document {
             network_face_history: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,
+            keeps_closed_surfaces,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
             copy_places: Vec::new(),
