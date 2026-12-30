@@ -279,9 +279,6 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
     let faces: Vec<usize> = if chosen.is_empty() { all_faces.clone() } else { chosen.iter().copied().collect() };
     let on = body.tolerance().max(ON_TARGET_FLOOR);
     let measuring = Target { body, faces: all_faces, open, on };
-    // The port: scx has no Pull maths (main's solidcore-forms `form_cage::pull` and
-    // `form_clearance`), so a pull the arguments allow is refused here, before anything moves.
-    solidcraft_feature_forms::pull::unported().map_err(|e| refuse(e.to_string()))?;
 
     let form = form(s)?;
     let controls = form.control_positions();
