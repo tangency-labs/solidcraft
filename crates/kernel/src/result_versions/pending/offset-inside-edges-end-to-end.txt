@@ -1,1 +1,0 @@
-offset: two inside edges end to end at a corner, a funnel's sloping one and its outlet's upright one, rounded in one fillet: the upright's round ends on both sloping walls (#43921)

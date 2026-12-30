@@ -348,6 +348,25 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             _ => {}
         }
     }
+    // A kept measurement of a body whose maker moves goes with it (#39287): the point picked, which
+    // is where the maker put it, and the component and placement it was picked in.
+    let placed_name = |path: &[u64]| {
+        let last = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id));
+        last.map(|o| o.name.clone()).unwrap_or_default()
+    };
+    for item in doc.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+        let Some(maker) = moved.iter().find(|f| f.id == item.maker) else { continue };
+        let delta = mat_mul(&to_dest, &s.doc.component_transform(maker.component));
+        if let Some(at) = item.at.as_mut().filter(|_| !is_identity(&delta)) {
+            *at = solidcraft_doc::apply_point(&delta, (*at).into()).into();
+        }
+        if item.component == maker.component
+            && let Some(path) = carried_path(&s.doc, &item.path, maker.component, dest)
+        {
+            item.placed = placed_name(&path);
+            (item.component, item.path) = (dest, path);
+        }
+    }
     let sketches: Vec<_> = doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id).collect();
     for sketch in sketches {
         solidcraft_doc::project::capture_missing_sketch_references(doc, sketch, None)?;

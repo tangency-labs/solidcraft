@@ -10,7 +10,7 @@ use cad_values::Vec2;
 use egui::{Color32, Pos2, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{drawing::dimension::ModelEdge, ids::encode};
-use solidcraft_engine::drawing_scene::{self, AutoMarkState};
+use solidcraft_engine::drawing_scene::{self, AutoMarkState, CutState};
 use solidcraft_engine::geom::Seg2Geom;
 use solidcraft_engine::geom::paper::Item;
 
@@ -21,6 +21,8 @@ use crate::SolveApp;
 pub(crate) struct State {
     /// What the last frame drew, in paint order.
     drawn: Arc<[AutoMarkState]>,
+    /// The cutting lines it drew, which are picked before the marks they run over.
+    cuts: Arc<[CutState]>,
     /// The one picked, as the last frame drew it.
     picked: Option<AutoMarkState>,
 }
@@ -65,15 +67,25 @@ fn same(a: &AutoMarkState, b: &AutoMarkState) -> bool {
 
 /// Keep what the frame drew. A pick follows its mark to where the frame drew it, as when its view
 /// moves; one that is no longer drawn goes, and so does one given up for a selection made since.
-pub(super) fn keep(app: &mut SolveApp, drawn: Arc<[AutoMarkState]>) {
+pub(super) fn keep(app: &mut SolveApp, drawn: Arc<[AutoMarkState]>, cuts: Arc<[CutState]>) {
     let selected = app.session.has_selection();
     let state = &mut app.drawing_workspace.page.auto_marks;
     state.picked = state.picked.take().filter(|_| !selected).and_then(|picked| drawn.iter().find(|mark| same(mark, &picked)).cloned());
     state.drawn = drawn;
+    state.cuts = cuts;
 }
 
-/// The automatic mark whose stroke is under paper point `point`, within the page's hover band.
+/// The section view whose cutting line is under paper point `point`, as a click there picks it.
+pub(super) fn cut_at(app: &SolveApp, point: Vec2, on: OnScreen) -> Option<u64> {
+    drawing_scene::cut_at(&app.drawing_workspace.page.auto_marks.cuts, point, HOVER_BAND / on.scale)
+}
+
+/// The automatic mark whose stroke is under paper point `point`, within the page's hover band: none
+/// where a section's cutting line is, which a click there picks, as [`drawing_scene::hit_sheet`] does.
 pub(super) fn at(app: &SolveApp, point: Vec2, on: OnScreen) -> Option<AutoMarkState> {
+    if cut_at(app, point, on).is_some() {
+        return None;
+    }
     let drawn = &app.drawing_workspace.page.auto_marks.drawn;
     drawing_scene::auto_mark_hit(drawn, point, HOVER_BAND / on.scale).and_then(|index| drawn.get(index)).cloned()
 }

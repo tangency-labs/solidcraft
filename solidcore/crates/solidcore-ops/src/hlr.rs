@@ -338,6 +338,21 @@ pub fn prepare_cancellable(
     k::prepare_cancellable(&kernel_body(b, cancel)?, opts, cancel)
 }
 
+/// The body `b` prepared for the silhouettes of `face` alone ([`k::prepare_face`]). `prior` is
+/// what was prepared of the same body with the same options before.
+///
+/// # Errors
+/// As [`prepare`], or a `face` the body does not have.
+pub fn prepare_face(
+    b: &Brep,
+    face: usize,
+    prior: Option<&Prepared>,
+    opts: &Options,
+) -> Result<Prepared, HlrError> {
+    crate::record_check::validate(b).map_err(|_| HlrError::Invalid("portable B-rep"))?;
+    k::prepare_face(&kernel_body(b, &|| false)?, face, prior, opts)
+}
+
 /// [`prepare_cancellable`], or `None` for a freeform face `opts` leaves out
 /// ([`k::prepare_unless_freeform`]).
 ///

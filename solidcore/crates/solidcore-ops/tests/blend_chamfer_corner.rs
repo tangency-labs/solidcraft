@@ -5506,3 +5506,49 @@ fn a_chamfer_wider_than_the_side_beside_it_still_needs_valid_arguments() {
         assert_eq!(b.volume(1e-12).unwrap(), before);
     }
 }
+
+/// One pick whose two rounds each lack a piece of their own: the inside corner of the L, its feet
+/// chamfered 1 and 0.5 (#41764), and the corner between its wall `y = -10` and an arm whose top is
+/// level with the L's for 3 mm and then rises at 45 degrees (#41953). Both pieces are joined on, so
+/// the volumes add up: at `x` from the wall, past 3, the second round's top is `x - 3` higher.
+#[test]
+fn rounds_over_two_foot_chamfers_and_up_a_rising_arm_in_one_pick_are_both_filled() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let arm = prism(
+        &[
+            [-3.0, 0.0],
+            [15.0, 0.0],
+            [15.0, 24.0],
+            [3.0, 12.0],
+            [-3.0, 12.0],
+        ],
+        6.0,
+    );
+    // out from the wall, the profile's height upright
+    arm.transform(&[
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [16.0, -10.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let ell = ell_with_chamfered_feet([1.0; 2], [0.5; 2]);
+    let b = boolean(ell, arm, BooleanOp::Union).unwrap().unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let picked = [[0.0, 0.0, 6.5], [10.0, -10.0, 6.5]].map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &picked, &[3.0, 5.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let level = 12.0 * 25.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    let n = 20_000;
+    let mut risen = 0.0;
+    for i in 0..n {
+        let x = 3.0 + 2.0 * (f64::from(i) + 0.5) / f64::from(n);
+        let out = 5.0 - (25.0 - (5.0 - x) * (5.0 - x)).sqrt();
+        risen += (x - 3.0) * out * 2.0 / f64::from(n);
+    }
+    let want = round_down_to_both(12.0, 3.0, [1.0; 2], [0.5; 2]) + level + risen;
+    let added = b.volume(1e-12).unwrap() - before;
+    assert!((added - want).abs() < 1e-6, "{added} vs {want}");
+}
