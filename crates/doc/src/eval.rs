@@ -28452,6 +28452,16 @@ fn feature_tools_with_constructor(
                 let u0 = flat(c);
                 let far = kernel::farthest_turn_about(&tb.body, origin_w, angle_axis, c)?;
                 let sweep = (far + 0.05).min(std::f64::consts::TAU - 1e-3);
+                // Near the axis both ends of the tool come within the start's tolerance. So a point
+                // nearer by angle to the far end than to the profile counts for no side below: a
+                // piece that only has the far end does not start at the profile.
+                let sides = cad_geom::affine::frame_axes(angle_axis.into(), u0.into());
+                let flat = |q: Vec3| {
+                    let along = |way: [f64; 3]| cad_geom::affine::distance_along(origin_w.into(), way, q.into());
+                    let turned = sides.map(|[back, out]| (-along(back)).det_atan2(along(out)));
+                    let starts = turned.is_some_and(|a| a <= 0.5 * sweep && a >= 0.5 * (sweep - std::f64::consts::TAU));
+                    if starts { flat(q) } else { Vec3::ZERO }
+                };
                 let bodies = revolve(&ss.plane, regions, o, d, sweep)?;
                 let tools = regions.iter().zip(bodies).map(|(r, body)| tool(r, body, None)).collect();
                 let n = ss.plane.normal();
