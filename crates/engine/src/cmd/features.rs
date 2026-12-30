@@ -9299,6 +9299,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // Read a pick before reference edges move it. A point that has no body frame can coincide
     // with an unrelated body's face in the definition state; look at placed geometry instead.
     let picked = if points.is_none() { picked_bodies(s, position) } else { None };
+    // Over an opening no body is under the position. It is then in the active component's frame, so
+    // only a body placed as that component is can be compared with it: any other part can have a
+    // face at the same numbers in its own frame, however far away it stands.
+    let comparable = (points.is_none() && picked.is_none() && crate::frames::placed(s) && (crate::frames::mapped() || at.is_some()))
+        .then(|| bodies_placed_as_active(s, crate::frames::mapped()));
     let can_snap = p.get("direction").is_some_and(|v| !v.is_null()) && (depth.is_some() || p.get("to").is_some());
     let world_position = || {
         if crate::frames::mapped() { solidcraft_doc::apply_point(&s.active_component_frame(), position) } else { position }
@@ -9379,7 +9384,10 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 } else {
                     &named
                 };
-                let st = s.model.state();
+                let mut st = s.model.state();
+                if let Some(names) = comparable.as_ref().filter(|_| scope.is_empty()) {
+                    std::sync::Arc::make_mut(&mut st).bodies.retain(|b| names.contains(&b.name));
+                }
                 let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| {
                     // A mesh body has no faces: name it and the way out, not `direction` (#31200).
                     let why = solidcraft_doc::construct::mesh_pick_refusal(&st, position);
@@ -9646,7 +9654,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             } else if points.is_none()
                 && !off_face
                 && !position_in_component
-                && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
+                && let Some(body) = body_of_other_component_at(s, position, picked.as_deref().or(comparable.as_deref()))
             {
                 // A hole picked on a body of another component (a moved one, shown where it is
                 // placed) cuts that body: the pick is already in that body's frame, and the
@@ -9921,6 +9929,16 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
     let st = s.model.state();
     let body = body_with_face_at(&st, p, |b| picked.is_none_or(|names| names.contains(&b.name)))?;
     (s.doc.model_body_component(body) != s.active_component).then(|| body.name.clone())
+}
+
+/// The bodies shown in the active component's frame (the world's, when the running command's points
+/// are not `mapped` into it): a point in that frame that is on no body's face can be compared with
+/// these alone.
+fn bodies_placed_as_active(s: &Session, mapped: bool) -> Vec<String> {
+    let active = if mapped { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
+    let same = |m: &solidcraft_doc::Mat| m.iter().flatten().zip(active.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+    let names = s.body_frames().iter().filter(|(_, _, m)| same(m)).map(|(_, own, _)| own.clone()).collect();
+    model_bodies_of(s, names).unwrap_or_default()
 }
 
 /// The model body under a vertex, face or edge pick (`{vertex|face|edge: p}`), when the running
