@@ -940,6 +940,8 @@ fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
 fn a_stopped_script_goes_back_over_a_new_design() {
     let (mut app, tx, _, taken) = app_in_a_script(1);
     let ctx = crate::fonts::test_context();
+    // With unsaved changes the new design would open beside it.
+    app.session.mark_saved();
     let new = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}));
     assert_eq!(new["ok"], true, "{new}");
     assert!(app.session.doc.features.is_empty());
@@ -1055,6 +1057,152 @@ fn stop_speaks_only_of_the_script_that_was_running() {
     cancel(&mut app);
     let asked = answered(&mut app, &tx, restore(&json!(1)));
     assert_eq!(asked["waiting"], 1, "an agent program's own request still asks: {asked}");
+}
+
+/// #39667: New chat clears the conversation at once, so it takes the steps of the script it stops
+/// back itself and says so, whether Stop came first or not. What was there before stays, with its
+/// undo history, and nothing the script still asks changes the design.
+#[test]
+fn new_chat_takes_back_the_script_it_stops() {
+    for (steps, stopped_first, said) in [(1, false, "Stopped, 1 step undone"), (3, true, "Stopped, 3 steps undone")] {
+        let (mut app, tx, call, _) = app_in_a_script(0);
+        app.run("solid.box", boxed(200.0)["params"].clone()).unwrap();
+        let depth = app.session.undo.len();
+        call.call.store(2, std::sync::atomic::Ordering::SeqCst);
+        for id in held(&app.session) {
+            app.session.drop_checkpoint(id);
+        }
+        let taken = answered(&mut app, &tx, json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
+        for i in 0..steps {
+            assert_eq!(answered(&mut app, &tx, boxed(20.0 * i as f64))["ok"], true);
+        }
+        assert_eq!(app.session.doc.features.len(), 1 + steps);
+        if stopped_first {
+            cancel(&mut app);
+        }
+        new_chat(&mut app);
+        assert_eq!(app.session.doc.features.len(), 1, "{steps}: the steps are undone");
+        assert_eq!(app.session.undo.len(), depth, "{steps}");
+        assert_eq!(notices(&app), [said]);
+        assert_eq!(app.agent_chat.items.len(), 1, "{steps}: nothing else of the old conversation");
+        assert!(held(&app.session).is_empty(), "{steps}: no checkpoint is left");
+        for late in [restore(&taken), boxed(60.0)] {
+            assert_ne!(answered(&mut app, &tx, late.clone())["ok"], true, "{steps}: {late}");
+        }
+        assert_eq!(app.session.doc.features.len(), 1, "{steps}");
+    }
+}
+
+/// `assistant.reset` takes a script's steps back as New chat does, in a tab behind the one shown too.
+#[test]
+fn assistant_reset_takes_back_the_script_it_stops() {
+    let reset = |app: &mut SolveApp, document: Value| {
+        let query = serde_json::from_value(json!({"document": document})).unwrap();
+        bridge::reset(app, query).unwrap()
+    };
+    let (mut app, _tx, _, _) = app_in_a_script(2);
+    let document = json!(app.session.document_id);
+    reset(&mut app, document);
+    assert!(app.session.doc.features.is_empty());
+    assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+
+    let (mut app, _tx, _, _) = app_in_a_script(2);
+    app.preferences.agent_shared_session = false;
+    let document = json!(app.session.document_id);
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
+    assert_ne!(json!(app.session.document_id), document);
+    reset(&mut app, document);
+    crate::documents::switch(&mut app, 0);
+    assert!(app.session.doc.features.is_empty());
+    assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+
+    // The reply names the design it went back to, not the new one the script had started.
+    let (mut app, tx, _, _) = app_in_a_script(1);
+    let ctx = crate::fonts::test_context();
+    let before = json!(app.session.document_id);
+    // With unsaved changes the new design would open beside it.
+    app.session.mark_saved();
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+    let started = json!(app.session.document_id);
+    assert_ne!(started, before);
+    let reply = reset(&mut app, started);
+    assert_eq!(json!(app.session.document_id), before);
+    assert_eq!((&reply["document"], &reply["document_id"]), (&before, &before));
+
+    // Beside unsaved changes: they are taken back in their own tab, and the new design stays.
+    let (mut app, tx, _, _) = app_in_a_script(1);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+    let started = json!(app.session.document_id);
+    let reply = reset(&mut app, started.clone());
+    assert_eq!((app.docs.count(), &reply["document_id"]), (2, &started));
+    assert_eq!(notices(&app), ["Stopped, 1 step undone"]);
+    crate::documents::switch(&mut app, 0);
+    assert!(app.session.doc.features.is_empty(), "as when the script began");
+}
+
+/// New chat after the user changed the design during the script: that change and the steps stay,
+/// and the new conversation says so. A script that ended by itself stays without a word.
+#[test]
+fn new_chat_leaves_the_steps_when_the_user_changed_the_design() {
+    let (mut app, _tx, _, _) = app_in_a_script(2);
+    app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+    new_chat(&mut app);
+    assert_eq!(app.session.doc.features.len(), 3);
+    assert_eq!(notices(&app), ["Stopped. You changed the design in the meantime, so the steps already done stay in it."]);
+    assert!(held(&app.session).is_empty());
+
+    let (mut app, tx, _, taken) = app_in_a_script(2);
+    let forget = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": taken, "forget": true}});
+    assert_eq!(answered(&mut app, &tx, forget)["ok"], true);
+    new_chat(&mut app);
+    assert_eq!(app.session.doc.features.len(), 2);
+    assert_eq!(notices(&app), Vec::<&str>::new());
+}
+
+/// New chat goes back over a new design the script started, and in the tab the script works on
+/// when another one is shown; that one and its checkpoints stay as they are.
+#[test]
+fn new_chat_takes_back_the_script_in_its_own_design() {
+    let (mut app, tx, _, _) = app_in_a_script(1);
+    let ctx = crate::fonts::test_context();
+    let before = app.session.document_id.clone();
+    // With unsaved changes the new design would open beside it.
+    app.session.mark_saved();
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+    assert_ne!(app.session.document_id, before);
+    new_chat(&mut app);
+    assert_eq!(app.session.document_id, before);
+    assert!(app.session.doc.features.is_empty(), "as when the script began");
+    assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+
+    // Beside unsaved changes: they are taken back in their own tab, and both designs stay open.
+    for shared in [false, true] {
+        let (mut app, tx, _, _) = app_in_a_script(1);
+        app.preferences.agent_shared_session = shared;
+        let before = app.session.document_id.clone();
+        assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}))["ok"], true);
+        let started = app.session.document_id.clone();
+        new_chat(&mut app);
+        assert_eq!((app.docs.count(), &app.session.document_id), (2, &started), "{shared}");
+        assert_eq!(notices(&app), ["Stopped, 1 step undone"], "{shared}");
+        crate::documents::switch(&mut app, 0);
+        assert_eq!(app.session.document_id, before, "{shared}");
+        assert!(app.session.doc.features.is_empty(), "{shared}: as when the script began");
+        assert!(held(&app.session).is_empty(), "{shared}");
+    }
+
+    let (mut app, tx, ctx, _, second) = app_with_two_tabs_in_a_call(true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "edit.checkpoint", "params": {}}))["ok"], true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(20.0))["ok"], true);
+    crate::documents::switch(&mut app, 1);
+    assert_eq!(app.session.document_id, second);
+    let (design, checkpoints) = (app.session.doc.clone(), held(&app.session));
+    new_chat(&mut app);
+    assert!(Arc::ptr_eq(&app.session.doc, &design));
+    assert_eq!(held(&app.session), checkpoints);
+    assert_eq!(notices(&app), ["Stopped, 1 step undone"]);
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.session.doc.features.len(), 1, "the box from before the script");
 }
 
 /// Everything the agent changed in one message undoes as one step, and the conversation offers
@@ -14936,11 +15084,15 @@ fn an_agent_program_asks_before_replacing_unsaved_changes() {
     app.agent_chat.tools_rx = Some(rx);
     send(&mut app, &ctx, "start a new design".into());
     let new_design = json!({"command": "file.new"});
-    // An empty design has nothing to lose.
+    // An empty design has nothing to lose, and a new one opens beside unsaved work.
     assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", new_design.clone())["ok"], true);
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(0.0))["ok"], true);
+    let first = app.session.document_id.clone();
+    let beside = chat_tool(&mut app, &tx, &ctx, "engine.execute", new_design);
+    assert_eq!((&beside["ok"], &beside["result"]["kept_open"]["document_id"]), (&json!(true), &json!(first)), "{beside}");
     assert!(app.agent_chat.held.is_empty());
     assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(0.0))["ok"], true);
-    let reply = ask(&tx, "engine.execute", new_design);
+    let reply = ask(&tx, "engine.execute", json!({"command": "file.revert_saved"}));
     pump_tools(&mut app);
     app.drain_control(&ctx);
     assert_eq!(app.agent_chat.held.len(), 1, "one question");
@@ -14950,4 +15102,30 @@ fn an_agent_program_asks_before_replacing_unsaved_changes() {
     app.drain_control(&ctx);
     assert_eq!(reply.try_recv().unwrap()["ok"], false);
     assert_eq!(app.session.doc.features.len(), 1, "the box is still there");
+}
+
+/// With "follow tabs" off the Assistant's new design opens behind the design shown, and what the
+/// person has not saved there stays in front (#42238). A batch can't turn to a tab behind, so one that
+/// starts with a new design is not run and says what to send instead.
+#[test]
+fn an_assistants_new_design_leaves_unsaved_work_in_front() {
+    let (mut app, tx) = app_in_a_turn();
+    let ctx = crate::fonts::test_context();
+    // Without a question of its own for each new design.
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    let front = app.session.document_id.clone();
+    let new = json!({"command": "file.new", "params": {}});
+    let batch = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": [new]}));
+    assert!(batch["error"].as_str().is_some_and(|e| e.starts_with("not run") && e.contains("on its own")), "{batch}");
+    assert_eq!(app.docs.count(), 1, "{batch}");
+    let reply = chat_tool(&mut app, &tx, &ctx, "engine.execute", new);
+    assert_eq!(reply["result"]["kept_open"]["document_id"], json!(front), "{reply}");
+    assert_ne!(reply["result"]["document_id"], json!(front), "{reply}");
+    assert_eq!((app.docs.count(), &app.session.document_id), (2, &front), "{reply}");
+    assert!(app.session.is_dirty() && app.session.doc.features.len() == 1);
+    // One that can't be recovered leaves no empty tab behind.
+    let failed = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.recover", "params": {"id": "none"}}));
+    assert_eq!((&failed["ok"], app.docs.count(), &app.session.document_id), (&json!(false), 2, &front), "{failed}");
 }

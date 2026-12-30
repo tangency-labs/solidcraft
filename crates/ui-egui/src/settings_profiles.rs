@@ -138,6 +138,7 @@ const PROFILE_KEYS: &[&str] = &[
     "sketch_construction_lines",
     "sketch_exit_view",
     "sketch_face_activates_part",
+    "sketch_infer_constraints",
     "sketch_open_look_at",
     "sketch_recent_snap",
     "sketch_snap_to_visible_grid",
@@ -497,7 +498,7 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
         app.keymap.load(s);
     }
     if let Some(f) = doc.get("favourites").and_then(Value::as_array) {
-        app.sbox.pinned = f.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        app.sbox.pinned = crate::shortcut_box::entries(f.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
     }
     if let Some(t) = doc.get("toolbar") {
         app.toolbar_custom.load(t);

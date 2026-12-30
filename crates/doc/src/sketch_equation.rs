@@ -2,7 +2,7 @@
 //! design's parameters. The formulas are evaluated at evenly spaced values of the curve's
 //! variable; the sketch draws a cubic fit spline through those points. How many points: as many
 //! as it takes for the spline to stay within the curve's tolerance of the formulas, checked
-//! between the points, up to the most a spline takes. When the parameters change, a plane
+//! between the points and over the whole of each stretch ([`stray`]), up to the most a spline takes. When the parameters change, a plane
 //! curve's same number of points is placed again (`Document::apply_equation_values`), before
 //! every solve; so are a 3D curve's, unless they no longer keep it within its tolerance: then
 //! it is fitted again as a new curve is, unless a 3D constraint, a feature or another sketch
@@ -11,8 +11,12 @@
 //! A `z` formula (#12662) gives a 3D curve: the sketch keeps it as a drawn 3D curve (a wire),
 //! whose smooth spline is the centripetal Catmull–Rom curve through the points, so the same
 //! point count and tolerance rule applies to it ([`sample3`], [`fit3`]).
+//!
+//! In cylindrical or spherical coordinates (#35574) the formulas give distances and angles, and
+//! each point is worked out from them ([`position`]).
 
 use cad_geom::det::DetMath;
+use cad_geom::label_place::polar;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -20,10 +24,11 @@ use cad_values::Vec2;
 use cad_values::Vec3;
 use solidcraft_geom::catmull_rom;
 use solidcraft_sketch::{
-    EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3, fit_beziers_mode,
+    Coordinates, EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3,
+    fit_beziers_mode,
 };
 
-use crate::expr::{self, Defaults, Kind, Value};
+use crate::expr::{self, Defaults, Kind, Spread, Value};
 use crate::{DocError, Result};
 
 /// The tolerance a new equation curve gets (mm).
@@ -108,12 +113,20 @@ fn variable_value(eq: &EquationCurve, at: f64, d: Defaults) -> Value {
     }
 }
 
-/// A formula's value (mm) where the variable is `at`. The variable hides a parameter of its name.
-fn formula(vals: &BTreeMap<String, Value>, e: &str, variable: &str, at: Value, d: Defaults) -> Result<f64> {
+/// The value of `eq`'s formula `e`, the one for coordinate `index`, where the variable is `at`: a
+/// length in mm, or an angle in radians. The variable hides a parameter of its name.
+fn coordinate(vals: &BTreeMap<String, Value>, eq: &EquationCurve, index: usize, e: &str, at: Value, d: Defaults) -> Result<f64> {
+    let kind = if eq.coordinates.angles().get(index) == Some(&true) { Kind::Angle } else { Kind::Length };
+    let name = eq.coordinates.names().get(index).copied().unwrap_or_default();
+    formula(vals, e, eq.variable(), at, kind, d).map_err(|e| DocError::Expr(format!("{name}: {e}")))
+}
+
+/// A formula's value (mm, or radians) where the variable is `at`, as `kind`.
+fn formula(vals: &BTreeMap<String, Value>, e: &str, variable: &str, at: Value, kind: Kind, d: Defaults) -> Result<f64> {
     let lookup = |n: &str| {
         if n == variable { Ok(at) } else { vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))) }
     };
-    let v = expr::eval_with_defaults(e, &lookup, d)?.to_kind_in(Kind::Length, d)?;
+    let v = expr::eval_with_defaults(e, &lookup, d)?.to_kind_in(kind, d)?;
     if v.is_finite() && v.abs() < MAX_COORD { Ok(v) } else { Err(DocError::Expr("the curve goes out of range".into())) }
 }
 
@@ -153,10 +166,9 @@ fn range(vals: &BTreeMap<String, Value>, eq: &EquationCurve, d: Defaults) -> Res
 
 /// The curve's point where the variable is `at`.
 fn point_at(vals: &BTreeMap<String, Value>, eq: &EquationCurve, at: f64, d: Defaults) -> Result<Vec2> {
-    let variable = eq.variable();
     let value = variable_value(eq, at, d);
     let x = match &eq.x {
-        Some(e) => formula(vals, e, variable, value, d).map_err(|e| DocError::Expr(format!("x: {e}")))?,
+        Some(e) => coordinate(vals, eq, 0, e, value, d)?,
         // The explicit form: x is the variable, in the design's unit.
         None => {
             let x = at * d.len;
@@ -166,8 +178,26 @@ fn point_at(vals: &BTreeMap<String, Value>, eq: &EquationCurve, at: f64, d: Defa
             x
         }
     };
-    let y = formula(vals, &eq.y, variable, value, d).map_err(|e| DocError::Expr(format!("y: {e}")))?;
-    Ok(Vec2::new(x, y))
+    let y = coordinate(vals, eq, 1, &eq.y, value, d)?;
+    let p = position(eq.coordinates, [x, y, 0.0]);
+    Ok(Vec2::new(p.x, p.y))
+}
+
+/// Where a point with these three coordinates is (mm, angles in radians).
+fn position(coordinates: Coordinates, [a, b, c]: [f64; 3]) -> Vec3 {
+    match coordinates {
+        Coordinates::Cartesian => Vec3::new(a, b, c),
+        Coordinates::Cylindrical => {
+            let across = polar(b, a);
+            Vec3::new(across.x, across.y, c)
+        }
+        // How high, and how far from the z axis; then where about it.
+        Coordinates::Spherical => {
+            let up = polar(b, a);
+            let across = polar(c, up.y);
+            Vec3::new(across.x, across.y, up.x)
+        }
+    }
 }
 
 /// The formulas' points at `count` evenly spaced values of the variable, from start to end.
@@ -244,18 +274,16 @@ fn deviation(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f
     Ok(worst)
 }
 
-/// The curve's 3D point where the variable is `at` (#12662): x(t), y(t) and z(t) in the sketch's
-/// own 3D coordinates.
+/// The curve's 3D point where the variable is `at` (#12662), in the sketch's own 3D coordinates.
 fn point_at3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, at: f64, d: Defaults) -> Result<Vec3> {
     let (Some(x_expr), Some(z_expr)) = (&eq.x, &eq.z) else {
         return Err(DocError::Invalid("a 3D curve takes x(t), y(t) and z(t)".into()));
     };
-    let variable = eq.variable();
     let value = variable_value(eq, at, d);
-    let x = formula(vals, x_expr, variable, value, d).map_err(|e| DocError::Expr(format!("x: {e}")))?;
-    let y = formula(vals, &eq.y, variable, value, d).map_err(|e| DocError::Expr(format!("y: {e}")))?;
-    let z = formula(vals, z_expr, variable, value, d).map_err(|e| DocError::Expr(format!("z: {e}")))?;
-    Ok(Vec3::new(x, y, z))
+    let x = coordinate(vals, eq, 0, x_expr, value, d)?;
+    let y = coordinate(vals, eq, 1, &eq.y, value, d)?;
+    let z = coordinate(vals, eq, 2, z_expr, value, d)?;
+    Ok(position(eq.coordinates, [x, y, z]))
 }
 
 /// The formulas' 3D points at `count` evenly spaced values of the variable, from start to end.
@@ -305,17 +333,22 @@ fn check_samples3(points: &[Vec3], closed: bool) -> Result<()> {
     Ok(())
 }
 
+/// The pieces of the 3D spline through `points`, one between each two of them.
+fn pieces3(points: &[Vec3]) -> Result<Vec<[Vec3; 4]>> {
+    match points {
+        [] | [_] => Ok(Vec::new()),
+        // Two points: a straight curve, its one piece the line between them.
+        [a, b] => Ok(vec![[*a, *a, *b, *b]]),
+        _ => catmull_rom::beziers(points).ok_or_else(|| DocError::Invalid("the 3D curve's spline is not finite".into())),
+    }
+}
+
 /// How far the 3D spline through `points` strays from the formulas: the largest distance from the
 /// formulas' points a quarter, a half and three quarters of the way between two samples to the
 /// spline's piece between them. The drawn curve's spline is the centripetal Catmull–Rom curve
 /// through the points ([`solidcraft_geom::catmull_rom::beziers`]).
 fn deviation3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f64), points: &[Vec3], d: Defaults) -> Result<f64> {
-    let pieces = match points.len() {
-        0 | 1 => return Ok(0.0),
-        // Two points: a straight curve, its one piece the line between them.
-        2 => vec![[points[0], points[0], points[1], points[1]]],
-        _ => catmull_rom::beziers(points).ok_or_else(|| DocError::Invalid("the 3D curve's spline is not finite".into()))?,
-    };
+    let pieces = pieces3(points)?;
     let step = (b - a) / points.len().saturating_sub(1).max(1) as f64;
     let mut worst: f64 = 0.0;
     for (i, piece) in pieces.iter().enumerate() {
@@ -329,17 +362,179 @@ fn deviation3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, 
     Ok(worst)
 }
 
+/// How many places [`stray`] asks the formulas at, at most.
+const MAX_PLACES: usize = 4_000;
+
+/// The narrowest gap [`stray`] looks for in a formula (a root that may be of a number below 0),
+/// as a share of the stretch between two samples. A narrower one draws nothing, and rounding makes
+/// some: `sqrt(x ^ 2 - 2 * x + 1)` is refused beside 1, where it is 0. A formula with no value at
+/// one place is asked this far to each side of it: `sin(x rad) / x` runs smoothly past 0.
+const NARROWEST_GAP: f64 = 1e-6;
+
+/// How near to a place where a formula may have no value [`stray`] takes a value that is off for
+/// rounding, as a share of the stretch between two samples: `(1 - cos(x rad)) / x ^ 2` is a half
+/// beside 0, but 0 where the cosine rounds to 1.
+const NEAR_GAP: f64 = 1e-4;
+
+/// A stretch of a span whose curve is not yet known to be near the spline: at most `bound` away.
+struct Stretch {
+    bound: f64,
+    /// The formulas may be undefined somewhere in it.
+    gaps: bool,
+    span: usize,
+    from: f64,
+    to: f64,
+}
+
+impl Stretch {
+    fn done(&self, tolerance: f64) -> bool {
+        self.bound <= tolerance && !(self.gaps && self.to - self.from > NARROWEST_GAP)
+    }
+}
+
+impl PartialEq for Stretch {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Stretch {}
+impl PartialOrd for Stretch {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Stretch {
+    /// One that may have a gap first, then the one that can stray furthest, then the first along
+    /// the curve.
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.gaps.cmp(&other.gaps).then(self.bound.total_cmp(&other.bound)).then(other.span.cmp(&self.span)).then(other.from.total_cmp(&self.from))
+    }
+}
+
+/// Look for a place where the curve is further than `tolerance` from its spline, however narrow
+/// the bump: the distance there, or the largest found. Samples step over a bump that lies between
+/// them (#10404). Here each stretch of the curve is also bounded: the formulas are worked out over
+/// all of it at once ([`expr::Spread`]), which gives a box the curve cannot leave. A stretch whose
+/// box is all near the spline is done; the one that can stray furthest is halved and asked again.
+/// It ends when nothing is left that could be outside the tolerance, or at [`MAX_PLACES`]: then
+/// only a bump smaller than the boxes left, about a thousandth of the curve's length, is not seen.
+/// The boxes hold the curve's own length too, so an ordinary curve ends there, and that is no
+/// reason to refuse it. A stretch where a formula may be undefined is halved like the others, and
+/// a place where it is undefined refuses the curve, unless it is defined close by on both sides
+/// ([`NARROWEST_GAP`]): it is then asked there instead. Beside such a place ([`NEAR_GAP`]) a value
+/// that is off by less than the curve's own size counts only if the curve strays further out as
+/// well. A pole is off by more than that once the halving comes near it.
+///
+/// `spans`: how many pieces the spline has, one between each two samples. `at` gives the curve's
+/// point at a place of the variable, `within` the box of its points between two and whether it may
+/// have a gap there, and `distance` how far a point is from a piece. `size` is the curve's.
+fn stray<const N: usize>(
+    (a, b): (f64, f64),
+    spans: usize,
+    size: f64,
+    tolerance: f64,
+    at: impl Fn(f64) -> Result<[f64; N]>,
+    within: impl Fn(f64, f64) -> Option<([(f64, f64); N], bool)>,
+    distance: impl Fn(usize, [f64; N]) -> f64,
+) -> Result<f64> {
+    let step = (b - a) / spans.max(1) as f64;
+    let place = |span: usize, k: f64| a + step * (span as f64 + k);
+    let mut worst: f64 = 0.0;
+    let ask = |span: usize, from: f64, to: f64| -> Result<(f64, Stretch)> {
+        let known = within(place(span, from), place(span, to));
+        let gaps = known.is_none_or(|(_, gaps)| gaps);
+        let middle = 0.5 * (from + to);
+        // The one that strays further of the places this far out on both sides, if both have a value.
+        let beside = |out: f64| {
+            let [p, q] = [middle - out, middle + out].map(|k| at(place(span, k.clamp(0.0, 1.0))).ok());
+            let (p, q) = (p?, q?);
+            Some(if distance(span, p) > distance(span, q) { p } else { q })
+        };
+        let mut q = match at(place(span, middle)) {
+            Ok(q) => q,
+            Err(undefined) => beside(NARROWEST_GAP).ok_or(undefined)?,
+        };
+        if (tolerance..=size).contains(&distance(span, q))
+            && within(place(span, middle - NEAR_GAP), place(span, middle + NEAR_GAP)).is_none_or(|(_, gaps)| gaps)
+            && let Some(p) = beside(NEAR_GAP).filter(|p| distance(span, *p) <= tolerance)
+        {
+            q = p;
+        }
+        let here = distance(span, q);
+        let reach = known.map_or(f64::INFINITY, |(sides, _)| {
+            sides.iter().zip(q).map(|((lo, hi), q)| (q - lo).max(hi - q).max(0.0)).fold(0.0, |sum: f64, side| sum.det_hypot(side))
+        });
+        let bound = here + reach;
+        Ok((here, Stretch { bound: if bound.is_nan() { f64::INFINITY } else { bound }, gaps, span, from, to }))
+    };
+    let mut open = std::collections::BinaryHeap::new();
+    let mut left = MAX_PLACES;
+    for span in 0..spans {
+        let (here, stretch) = ask(span, 0.0, 1.0)?;
+        worst = worst.max(here);
+        left = left.saturating_sub(1);
+        if !stretch.done(tolerance) {
+            open.push(stretch);
+        }
+    }
+    while let Some(Stretch { span, from, to, .. }) = open.pop() {
+        let middle = 0.5 * (from + to);
+        // One place outside the tolerance settles it.
+        if left < 2 || worst > tolerance {
+            break;
+        }
+        // No number lies between its ends: every place in it has been asked. A jump that the
+        // formulas make up for themselves (the angle of `atan2` where it turns over, under a
+        // cosine) keeps its box however short the stretch is, and ends here.
+        let t = place(span, middle);
+        if t == place(span, from) || t == place(span, to) {
+            continue;
+        }
+        left -= 2;
+        for (from, to) in [(from, middle), (middle, to)] {
+            let (here, stretch) = ask(span, from, to)?;
+            worst = worst.max(here);
+            if !stretch.done(tolerance) {
+                open.push(stretch);
+            }
+        }
+    }
+    Ok(worst)
+}
+
+/// A formula's values (mm) while the variable is between `from` and `to`, and whether it may be
+/// undefined somewhere there; none where nothing is known of it.
+fn formula_within(vals: &BTreeMap<String, Value>, e: &str, variable: &str, (from, to): (Value, Value), d: Defaults) -> Option<((f64, f64), bool)> {
+    let lookup = |n: &str| {
+        if n == variable {
+            Ok(Spread::between(from, to))
+        } else {
+            vals.get(n).copied().map(Spread::from).ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+        }
+    };
+    let spread = expr::eval_spread(e, &lookup, d).ok()?;
+    let side = |v: Value| v.to_kind_in(Kind::Length, d).ok();
+    Some(((side(spread.lo)?, side(spread.hi)?), spread.gaps))
+}
+
 /// Check an equation's text and tolerance before any evaluation.
 pub fn check(eq: &EquationCurve) -> Result<()> {
-    if let Some(x) = &eq.x {
-        checked_text("x(t)", x)?;
+    let [first, second, third] = eq.coordinates.names().map(|name| format!("{name}(t)"));
+    if eq.x.is_none() && !eq.coordinates.is_cartesian() {
+        return Err(DocError::Invalid("an explicit curve y = f(x) is in cartesian coordinates".into()));
     }
-    checked_text(if eq.x.is_some() { "y(t)" } else { "y(x)" }, &eq.y)?;
+    if eq.z.is_none() && eq.coordinates == Coordinates::Spherical {
+        return Err(DocError::Invalid("spherical coordinates take three formulas: r(t), theta(t) and phi(t)".into()));
+    }
+    if let Some(x) = &eq.x {
+        checked_text(&first, x)?;
+    }
+    checked_text(if eq.x.is_some() { &second } else { "y(x)" }, &eq.y)?;
     if let Some(z) = &eq.z {
         if eq.x.is_none() {
             return Err(DocError::Invalid("an explicit curve y = f(x) is a plane curve: leave out `z`".into()));
         }
-        checked_text("z(t)", z)?;
+        checked_text(&third, z)?;
     }
     checked_text("the start", &eq.start)?;
     checked_text("the end", &eq.end)?;
@@ -371,12 +566,54 @@ pub fn sample(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize, 
     Ok(EquationFit { points, closed, deviation })
 }
 
+/// Whether `eq` was another curve while its plain numbers were in `units`, not in the unit the design has now: its
+/// points are compared, so one made of lengths with a unit is not. One marked with a unit of its own never is.
+pub fn differs_in(vals: &BTreeMap<String, Value>, eq: &EquationCurve, units: &str) -> bool {
+    let points = |eq: &EquationCurve| -> Option<Vec<Vec3>> {
+        let d = curve_defaults(vals, eq);
+        let span = range(vals, eq, d).ok()?;
+        if eq.is_3d() {
+            return samples3(vals, eq, span, FIRST_COUNT, d).ok();
+        }
+        Some(samples(vals, eq, span, FIRST_COUNT, d).ok()?.into_iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect())
+    };
+    let was = EquationCurve { units: eq.units.clone().or_else(|| Some(units.to_string())), ..eq.clone() };
+    match (points(&was), points(eq)) {
+        (Some(was), Some(now)) => was.iter().zip(&now).any(|(a, b)| a.dist(*b) > 1e-9 * extent3(&was).max(1.0)),
+        (was, now) => was.is_some() != now.is_some(),
+    }
+}
+
+/// [`stray`] of a plane curve's spline.
+fn stray_from(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &EquationFit) -> Result<f64> {
+    let d = curve_defaults(vals, eq);
+    let pieces = fit_beziers_mode(&fit.points, fit.closed).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let at = |t: f64| {
+        let q = point_at(vals, eq, t, d).map_err(|e| DocError::Expr(format!("at {} = {}: {e}", eq.variable(), short(t))))?;
+        Ok([q.x, q.y])
+    };
+    let within = |from: f64, to: f64| {
+        let ends = (variable_value(eq, from, d), variable_value(eq, to, d));
+        let (x, x_gaps) = match &eq.x {
+            Some(e) => formula_within(vals, e, eq.variable(), ends, d)?,
+            None => ((from.min(to) * d.len, from.max(to) * d.len), false),
+        };
+        let (y, y_gaps) = formula_within(vals, &eq.y, eq.variable(), ends, d)?;
+        Some(([x, y], x_gaps || y_gaps))
+    };
+    let distance = |i: usize, [x, y]: [f64; 2]| pieces.get(i).map_or(0.0, |piece| bezier_distance(piece, Vec2::new(x, y)));
+    stray(range(vals, eq, d)?, pieces.len(), extent(&fit.points), eq.tolerance, at, within, distance)
+}
+
 /// The points of an equation curve, as few as keep the spline within its tolerance of the
 /// formulas. Refused when even the most points a spline takes are not close enough.
 pub fn fit(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<EquationFit> {
     let mut count = FIRST_COUNT;
     for _ in 0..MAX_ROUNDS {
-        let fit = sample(vals, eq, count, None)?;
+        let mut fit = sample(vals, eq, count, None)?;
+        if fit.deviation <= eq.tolerance {
+            fit.deviation = fit.deviation.max(stray_from(vals, eq, &fit)?);
+        }
         if fit.deviation <= eq.tolerance {
             return Ok(fit);
         }
@@ -421,12 +658,34 @@ pub fn sample3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, count: usize,
     Ok(EquationFit3 { points, closed, deviation })
 }
 
+/// [`stray`] of a 3D curve's spline.
+fn stray_from3(vals: &BTreeMap<String, Value>, eq: &EquationCurve, fit: &EquationFit3) -> Result<f64> {
+    let (Some(x), Some(z)) = (&eq.x, &eq.z) else { return Ok(0.0) };
+    let d = curve_defaults(vals, eq);
+    let pieces = pieces3(&fit.points)?;
+    let at = |t: f64| {
+        let q = point_at3(vals, eq, t, d).map_err(|e| DocError::Expr(format!("at {} = {}: {e}", eq.variable(), short(t))))?;
+        Ok([q.x, q.y, q.z])
+    };
+    let within = |from: f64, to: f64| {
+        let ends = (variable_value(eq, from, d), variable_value(eq, to, d));
+        let side = |e: &str| formula_within(vals, e, eq.variable(), ends, d);
+        let ((x, a), (y, b), (z, c)) = (side(x)?, side(&eq.y)?, side(z)?);
+        Some(([x, y, z], a || b || c))
+    };
+    let distance = |i: usize, [x, y, z]: [f64; 3]| pieces.get(i).map_or(0.0, |piece| bezier_distance3(piece, Vec3::new(x, y, z)));
+    stray(range(vals, eq, d)?, pieces.len(), extent3(&fit.points), eq.tolerance, at, within, distance)
+}
+
 /// The 3D points of an equation curve, as few as keep the spline within its tolerance of the
 /// formulas. Refused when even the most points a spline takes are not close enough.
 pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<EquationFit3> {
     let mut count = FIRST_COUNT;
     for _ in 0..MAX_ROUNDS {
-        let fit = sample3(vals, eq, count, None)?;
+        let mut fit = sample3(vals, eq, count, None)?;
+        if fit.deviation <= eq.tolerance {
+            fit.deviation = fit.deviation.max(stray_from3(vals, eq, &fit)?);
+        }
         if fit.deviation <= eq.tolerance {
             return Ok(fit);
         }
@@ -533,6 +792,7 @@ mod tests {
             variable_unit: VariableUnit::Number,
             radians_trig: false,
             units: None,
+            coordinates: Coordinates::Cartesian,
         }
     }
 
@@ -721,6 +981,116 @@ mod tests {
         assert_eq!(drawn, 3, "the three coarser waves are drawn, the finer ones refused");
     }
 
+    /// A bump narrower than the samples and the places between them was left out: a 2 mm spike came
+    /// in as a flat line, reported 1e-15 mm off it (#10404). Now the curve follows it, or is
+    /// refused as too fine, wherever the bump is and however narrow. The distances are measured on
+    /// the bump itself, which the formulas place.
+    #[test]
+    fn a_narrow_bump_is_followed_or_refused_wherever_it_is() {
+        let vals = BTreeMap::new();
+        let mut drawn = 0;
+        for width in [5.0, 20.0, 60.0, 200.0, 1_000.0, 20_000.0] {
+            for middle in [0.013, 3.1, 5.03, 7.77, 9.9] {
+                let mut e = eq(None, &format!("2 * exp(-((x - {middle}) * {width}) ^ 2)"), "0", "10");
+                e.tolerance = 0.05;
+                let fit = match fit(&vals, &e) {
+                    Ok(fit) => fit,
+                    Err(why) => {
+                        assert!(why.to_string().contains("points stray"), "{why}");
+                        continue;
+                    }
+                };
+                drawn += 1;
+                let pieces = fit_beziers_mode(&fit.points, fit.closed).unwrap();
+                let d = defaults(&vals, false);
+                for k in -30..=30 {
+                    let at = middle + f64::from(k) * 0.1 / width;
+                    if (0.0..=10.0).contains(&at) {
+                        let q = point_at(&vals, &e, at, d).unwrap();
+                        let far = pieces.iter().map(|piece| bezier_distance(piece, q)).fold(f64::INFINITY, f64::min);
+                        assert!(far <= e.tolerance, "{} at {at}: {far} mm off", e.y);
+                    }
+                }
+            }
+        }
+        assert!((5..30).contains(&drawn), "the wide bumps are drawn, the narrow ones refused: {drawn}");
+        // An arc that strayed 0.0106 mm between the places asked, with 36 points and a report of
+        // 0.0099 mm, gets the points it needs.
+        let e = eq(Some("21 * cos(t)"), "14.2 * sin(t)", "0", "202");
+        let arc = fit(&vals, &e).unwrap();
+        let pieces = fit_beziers_mode(&arc.points, arc.closed).unwrap();
+        let d = defaults(&vals, false);
+        for k in 0..=10_000 {
+            let along = f64::from(k) / 10_000.0;
+            let q = point_at(&vals, &e, 202.0 * along, d).unwrap();
+            let under = ((along * pieces.len() as f64) as usize).min(pieces.len() - 1);
+            assert!(bezier_distance(&pieces[under], q) <= DEFAULT_TOLERANCE, "at {}", 202.0 * along);
+        }
+        // The same in space.
+        let e = eq3("t", "2 * exp(-((t - 3.1) * 1000) ^ 2)", "t / 2", "0", "10");
+        assert!(fit3(&vals, &e).unwrap_err().to_string().contains("points stray"));
+    }
+
+    /// A formula with a corner, a step or a gap between the samples: a corner is followed, a step
+    /// and a pole are refused, though every sample is on a straight line.
+    #[test]
+    fn a_corner_a_step_and_a_pole_between_the_samples_are_seen() {
+        let vals = BTreeMap::new();
+        let fits = |y: &str| fit(&vals, &eq(None, y, "0", "10")).map(|f| f.deviation);
+        assert!(fits("max(0, 0.02 - abs(x - 3.1))").unwrap() <= DEFAULT_TOLERANCE);
+        assert!(fits("max(0, 1 - 200 * abs(x - 3.1))").is_err());
+        assert!(fits("if(lt(abs(x - 3.1), 0.0001), 1, 0)").is_err());
+        assert!(fits("1e-9 / (x - 3.1)").is_err());
+        // A bump so narrow that only a few thousand numbers lie in it.
+        assert!(fits("2 * exp(-((x - 3.1) * 1e12) ^ 2)").is_err());
+        // Undefined only within 0.00001 of 3.1, between two samples, with nothing to see beside it.
+        for y in ["0.001 * sqrt((x - 3.1) ^ 2 - 1e-10)", "0 * ln(abs(x - 3.1) - 1e-5)", "0.001 * asin(1.00001 - abs(x - 3.1))"] {
+            assert!(fits(y).is_err(), "{y}");
+        }
+        // Drawn as before: roots that reach 0, also where rounding puts them a hair below, and
+        // jumps in a part of a formula that the rest makes up for.
+        for y in ["0.1 * (sqrt(10 - x) + sqrt(x + 1))", "sqrt(x ^ 2 - 2 * x + 1)", "sin(360 * (x % 1))", "3 * cos(atan2(sin(x * 40), cos(x * 40)))"] {
+            assert!(fits(y).is_ok_and(|off| off <= DEFAULT_TOLERANCE), "{y}: {:?}", fits(y));
+        }
+    }
+
+    /// A formula with no value at one place, and a smooth curve on both sides of it, is drawn:
+    /// `sin(x) / x` runs through 1 at 0, and `(x ^ 2 - 1) / (x - 1)` is the line `x + 1`. The
+    /// halving lands on that place exactly in the first four. In the last three, rounding also gives
+    /// values far off within a hair of it, such as 0 for a half. A pole there is refused, however
+    /// weak it is, and so is no value on one side.
+    #[test]
+    fn a_smooth_curve_with_one_undefined_place_is_drawn() {
+        let vals = BTreeMap::new();
+        let hole = |at: f64, limit: f64, f: fn(f64) -> f64| move |x: f64| if (x - at).abs() < 1e-6 { limit } else { f(x) };
+        let curves: [(&str, &str, &str, &dyn Fn(f64) -> f64); 7] = [
+            ("10 * sin(x rad) / x", "-3", "10", &hole(0.0, 10.0, |x| 10.0 * cad_geom::det::sin(x) / x)),
+            ("10 * sin(x rad) / x", "-5", "20", &hole(0.0, 10.0, |x| 10.0 * cad_geom::det::sin(x) / x)),
+            ("10 * sin(3 * x rad) / x", "-3.1", "8", &hole(0.0, 30.0, |x| 10.0 * cad_geom::det::sin(3.0 * x) / x)),
+            ("(x ^ 2 - 1) / (x - 1)", "0", "10.3", &|x| x + 1.0),
+            ("20 * (1 - cos(x rad)) / x ^ 2", "-3", "10", &hole(0.0, 10.0, |x| 40.0 * cad_geom::det::sin(x / 2.0).det_powi(2) / (x * x))),
+            ("20 * (1 - cos(x rad)) / x ^ 2", "-7.3", "19", &hole(0.0, 10.0, |x| 40.0 * cad_geom::det::sin(x / 2.0).det_powi(2) / (x * x))),
+            ("ln(1 + x) / x", "-0.5", "3", &hole(0.0, 1.0, |x| x.det_ln_1p() / x)),
+        ];
+        for (y, a, b, exact) in curves {
+            let fit = fit(&vals, &eq(None, y, a, b)).unwrap_or_else(|why| panic!("{y} from {a} to {b}: {why}"));
+            assert!(fit.deviation <= DEFAULT_TOLERANCE, "{y}: {}", fit.deviation);
+            let pieces = fit_beziers_mode(&fit.points, fit.closed).unwrap();
+            let (a, b): (f64, f64) = (a.parse().unwrap(), b.parse().unwrap());
+            for k in 0..=1_000 {
+                let along = f64::from(k) / 1_000.0;
+                let x = a + (b - a) * along;
+                let under = ((along * pieces.len() as f64) as usize).min(pieces.len() - 1);
+                let far = bezier_distance(&pieces[under], Vec2::new(x, exact(x)));
+                assert!(far <= DEFAULT_TOLERANCE, "{y} at {x}: {far} mm off");
+            }
+        }
+        for y in ["0.001 / x", "1e-9 / x", "1e-12 / x ^ 2", "x + 0 * sqrt(x - 1e-12)", "x + 0 * ln(-x)"] {
+            assert!(fit(&vals, &eq(None, y, "-3", "10")).is_err(), "{y}");
+        }
+        assert!(fit3(&vals, &eq3("t", "10 * sin(t rad) / t", "t / 2", "-3", "10")).is_ok());
+    }
+
     #[test]
     fn hostile_formulas_and_ranges_are_refused() {
         let vals = BTreeMap::new();
@@ -864,6 +1234,58 @@ mod tests {
         assert_eq!(fit.points.first(), fit.points.last());
         assert!(fit.deviation <= DEFAULT_TOLERANCE);
         assert!(fit.points.iter().all(|p| (p.z - 5.0).abs() < 1e-9), "a flat circle at z = 5");
+    }
+
+    /// Cylindrical and spherical formulas (#35574) draw what the same curve written out in x, y and
+    /// z draws, a plain angle in degrees as in `sin()`.
+    #[test]
+    fn cylindrical_and_spherical_curves_are_the_cartesian_ones_written_out() {
+        let within = |coordinates, eq: EquationCurve| EquationCurve { coordinates, ..eq };
+        let vals = with_a(20.0, Some(25.4));
+        for (polar, written_out) in [
+            (within(Coordinates::Cylindrical, eq3("a", "t", "t / 360", "0", "720")), eq3("a * cos(t)", "a * sin(t)", "t / 360", "0", "720")),
+            (
+                within(Coordinates::Cylindrical, eq3("a - t * 1 mm", "t rad", "a", "0", "6")),
+                eq3("(a - t * 1 mm) * cos(t rad)", "(a - t * 1 mm) * sin(t rad)", "a", "0", "6"),
+            ),
+            (
+                within(Coordinates::Spherical, eq3("a", "t / 4", "2 * t", "0", "720")),
+                eq3("a * sin(t / 4) * cos(2 * t)", "a * sin(t / 4) * sin(2 * t)", "a * cos(t / 4)", "0", "720"),
+            ),
+            (
+                with_radians(within(Coordinates::Spherical, eq3("a", "t / 4", "t", "0", "6"))),
+                eq3("a * sin(t / 4 * 1 rad) * cos(t rad)", "a * sin(t / 4 * 1 rad) * sin(t rad)", "a * cos(t / 4 * 1 rad)", "0", "6"),
+            ),
+        ] {
+            let (got, want) = (sample3(&vals, &polar, 60, None).unwrap(), sample3(&vals, &written_out, 60, None).unwrap());
+            assert_eq!(got.closed, want.closed, "{polar:?}");
+            assert!(got.points.iter().zip(&want.points).all(|(p, q)| p.dist(*q) < 1e-9), "{polar:?}");
+            assert!(fit3(&vals, &polar).unwrap().deviation <= polar.tolerance, "{polar:?}");
+        }
+        // Without z(t) it is a curve on the sketch plane.
+        let spiral = within(Coordinates::Cylindrical, eq(Some("a * t / 360"), "t", "0", "720"));
+        let written_out = eq(Some("a * t / 360 * cos(t)"), "a * t / 360 * sin(t)", "0", "720");
+        let (got, want) = (sample(&vals, &spiral, 40, None).unwrap(), sample(&vals, &written_out, 40, None).unwrap());
+        assert!(got.points.iter().zip(&want.points).all(|(p, q)| p.dist(*q) < 1e-9), "{got:?}");
+        assert!(fit(&vals, &within(Coordinates::Cylindrical, eq(Some("a"), "t", "0", "360"))).unwrap().closed, "a circle");
+    }
+
+    #[test]
+    fn cylindrical_and_spherical_formulas_say_which_one_is_wrong() {
+        let within = |coordinates, eq: EquationCurve| EquationCurve { coordinates, ..eq };
+        let vals = with_a(20.0, None);
+        for (eq, why) in [
+            (within(Coordinates::Spherical, eq3("a", "a", "t", "0", "90")), "theta"),
+            (within(Coordinates::Spherical, eq3("a", "t", "a", "0", "90")), "phi"),
+            (within(Coordinates::Spherical, eq3("10 deg", "t", "t", "0", "90")), "r:"),
+            (within(Coordinates::Cylindrical, eq3("a", "a", "t", "0", "90")), "phi"),
+            (within(Coordinates::Cylindrical, eq3("a", " ", "t", "0", "90")), "phi(t)"),
+            (within(Coordinates::Spherical, eq(Some("a"), "t", "0", "90")), "three formulas"),
+            (within(Coordinates::Cylindrical, eq(None, "x", "0", "90")), "cartesian"),
+        ] {
+            let e = if eq.is_3d() { fit3(&vals, &eq).err() } else { fit(&vals, &eq).err() }.map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(why), "{eq:?}: {e}");
+        }
     }
 
     /// The explicit form is a plane curve: it takes no `z`, which `check` refuses.
