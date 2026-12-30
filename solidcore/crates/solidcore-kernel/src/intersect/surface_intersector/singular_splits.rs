@@ -176,7 +176,7 @@ fn piece_deviation(parent: &Curve, piece: &Curve, deviation: f64, moved: f64) ->
 /// comes closest to the singular point, not the point itself. Every branch through a
 /// branch point solves to the same contact, so all of them are split at one point.
 #[allow(clippy::too_many_arguments)] // the two surfaces, their UV curves and the solver
-fn singular_point(
+pub(super) fn singular_point(
     k: &Kernel,
     tracer: &mut TangentTracer<'_>,
     srf1: &Surface,
@@ -371,7 +371,11 @@ fn null_lines(ca: f64, cb: f64, cc: f64) -> Option<[(f64, f64); 2]> {
 /// parameters. With `Q = A c² + 2 B c s + C s²` on an orthonormal basis `(a, b)` of the
 /// tangent plane, the lines are the real roots of that quadratic, which exist apart when
 /// `B² > A C`; each is taken in the numerically stable form.
-fn branch_lines(k: &Kernel, tracer: &TangentTracer<'_>, x: &[f64; 4]) -> Result<Option<[Vec3; 2]>> {
+pub(super) fn branch_lines(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    x: &[f64; 4],
+) -> Result<Option<[Vec3; 2]>> {
     let [u1, v1, u2, v2] = *x;
     let (Some(e1), Some(e2)) = (tracer.eval(k, 0, u1, v1)?, tracer.eval(k, 1, u2, v2)?) else {
         return Ok(None);
@@ -1076,6 +1080,32 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
         .ok_or_else(|| SolidError::invalid_input(OP, "sample index out of range"))
 }
 
+/// Whether two branches of the crossing part at the near node `x`, at more than [`PARTING`]. Where
+/// two surfaces touch along a curve they are a hair apart all the way, and rounding makes two
+/// lines of its one direction ([`branch_lines`]): nothing to cut a curve at.
+fn branches_part(k: &Kernel, tracer: &TangentTracer<'_>, x: &[f64; 4]) -> Result<bool> {
+    Ok(branch_lines(k, tracer, x)?.is_some_and(|[a, b]| a.cross(b).length() > PARTING))
+}
+
+/// The sine of the angle at which two branches part at a near node ([`branches_part`]), about six
+/// degrees.
+const PARTING: f64 = 0.1;
+
+/// Where a crossing curve passes a near node: a point where the surfaces lie parallel, no more
+/// than the trace's tolerance apart, and two branches of their crossing come together. The curve
+/// passes beside it, not through it, and on which side is settled by a gap under the tolerance.
+pub(crate) struct NearPass {
+    /// The curve, by its place in the curve arrays.
+    pub(super) curve: usize,
+    /// The parameter at which it comes closest.
+    pub(super) t: f64,
+    pub(super) node: TcPt,
+}
+
+/// The sine of the angle between two surfaces' normals under which a curve may be passing a near
+/// node ([`NearPass`]).
+const NEARLY_PARALLEL: f64 = 1.0e-2;
+
 /// `sm_SplitCurvesAtSingularPoints`: splits every crossing or near-tangent B-spline
 /// curve (and its two UV curves) where the surface normals turn parallel inside it:
 /// `s(t) = |n1 x n2|` is sampled 8 times per knot span, each sharp local minimum is
@@ -1117,11 +1147,18 @@ pub(crate) fn split_curves_at_singular_points(
     uv2_curves: &mut Vec<Curve>,
     curve_types: &mut Vec<TsectCurveType>,
     deviations: &mut Vec<f64>,
+    near_passes: &mut Vec<NearPass>,
 ) -> Result<()> {
     const SAMPLES_PER_SPAN: usize = 8;
     let golden = 0.5 * (sqrt(5.0) - 1.0);
     let mut tracer = TangentTracer::new([srf1, srf2], uv_domains, tol_3d, size);
+    // it takes two surfaces for touching when a tenth of its tolerance apart: this one, when the
+    // trace's tolerance apart
+    let mut wider = TangentTracer::new([srf1, srf2], uv_domains, 10.0 * tol_3d, size);
     let reach = node_reach(tol_3d, size);
+    // a curve passes a gap `g` at a distance of about `sqrt(2 g r)`, `r` the radius the surfaces
+    // part with: farther than one that misses the point by the trace's error
+    let near_reach = 10.0 * reach;
 
     let count = curves_3d.len();
     for ii in 0..count {
@@ -1164,6 +1201,10 @@ pub(crate) fn split_curves_at_singular_points(
         let end = c3.evaluate_point(k, at(&ts, ts.len() - 1)?)?;
 
         let mut splits = Vec::new();
+        // how far the near nodes it is split at lie from the surfaces, at most: half their gap,
+        // for a node's point is the mean of the two surfaces' ([`TcPt`])
+        let mut split_off = 0.0_f64;
+        let first_pass = near_passes.len();
         let mut last_split_index = 0; // sample index of the previous split (or the curve start)
         for kk in 1..ss.len().saturating_sub(1) {
             let (s_prev, s_k, s_next) = (at(&ss, kk - 1)?, at(&ss, kk)?, at(&ss, kk + 1)?);
@@ -1212,15 +1253,41 @@ pub(crate) fn split_curves_at_singular_points(
             let rise_after = rise(kk + 1..ss.len());
             // parallel to numerical precision, a true crossing on both sides, away from
             // the curve ends
-            if (0.0..1.0e-6).contains(&s_star)
+            if (0.0..NEARLY_PARALLEL).contains(&s_star)
                 && rise_before > 1.0e-3
                 && rise_after > 1.0e-3
                 && p.distance(start) > 10.0 * tol_3d
                 && p.distance(end) > 10.0 * tol_3d
             {
-                let Some(node) =
-                    singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?
-                else {
+                let mut node = None;
+                if s_star < 1.0e-6 {
+                    node = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?;
+                    if node.is_none() {
+                        // the surfaces miss each other there by no more than the tolerance
+                        let near =
+                            singular_point(k, &mut wider, srf1, srf2, uv1, uv2, t_star, reach)?;
+                        if let Some(near) = near.filter(|near| near.gap <= tol_3d) {
+                            if branches_part(k, &wider, &near.x)? {
+                                split_off = split_off.max(0.5 * near.gap);
+                                node = Some(near);
+                            }
+                        }
+                    }
+                }
+                let Some(node) = node else {
+                    // it passes beside the point where the surfaces are parallel, or they miss
+                    // each other there by more than the solve takes for a contact
+                    let near =
+                        singular_point(k, &mut wider, srf1, srf2, uv1, uv2, t_star, near_reach)?;
+                    if let Some(node) = near {
+                        if node.gap <= tol_3d && branches_part(k, &wider, &node.x)? {
+                            near_passes.push(NearPass {
+                                curve: ii,
+                                t: t_star,
+                                node,
+                            });
+                        }
+                    }
                     continue;
                 };
                 splits.push((t_star, node));
@@ -1411,7 +1478,19 @@ pub(crate) fn split_curves_at_singular_points(
                     piece_deviation(&parent_3, tail_3, deviation, *moved)
                 })
                 .collect();
-            Some((lead_dev, tail_devs?))
+            // the 3D curves end on the node's point, the UV curves on the surfaces' points
+            // beside it: no move of a 3D curve measures that
+            let gapped = |d: f64| {
+                if split_off > 0.0 {
+                    (Ivl::from(d) + Ivl::from(split_off)).hi
+                } else {
+                    d
+                }
+            };
+            Some((
+                gapped(lead_dev),
+                tail_devs?.into_iter().map(gapped).collect::<Vec<_>>(),
+            ))
         });
         let Some((lead_dev, tail_devs)) = devs else {
             if let (Some(c3), Some(uv1), Some(uv2)) = (
@@ -1429,6 +1508,13 @@ pub(crate) fn split_curves_at_singular_points(
             *d = lead_dev;
         }
         for ((tail_3, tail_uv1, tail_uv2, ..), tail_dev) in tails.into_iter().zip(tail_devs) {
+            // the pieces keep the curve's parameters, so a pass goes with the piece it is on
+            let ivl = tail_3.natural_interval();
+            for pass in near_passes.iter_mut().skip(first_pass) {
+                if ivl.min() < pass.t && pass.t < ivl.max() {
+                    pass.curve = curves_3d.len();
+                }
+            }
             curves_3d.push(tail_3);
             uv1_curves.push(tail_uv1);
             uv2_curves.push(tail_uv2);
@@ -1815,6 +1901,7 @@ mod tests {
             &mut uv2_curves,
             &mut curve_types,
             &mut deviations,
+            &mut Vec::new(),
         )
         .unwrap();
 
@@ -1876,6 +1963,7 @@ mod tests {
             &mut uv2_curves,
             &mut curve_types,
             &mut deviations,
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(curves_3d.len(), 2);
@@ -2026,6 +2114,7 @@ mod tests {
             &mut uv2_curves,
             &mut curve_types,
             &mut deviations,
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(curves_3d.len(), 2, "{curve_types:?}");
@@ -2418,6 +2507,7 @@ mod tests {
             &mut uv2_curves,
             &mut curve_types,
             &mut deviations,
+            &mut Vec::new(),
         )
         .unwrap();
         [curves_3d, uv1_curves, uv2_curves, vec![uv1]]
@@ -2538,6 +2628,7 @@ mod tests {
             &mut uv2_curves,
             &mut curve_types,
             &mut deviations,
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(deviations, vec![0.25]);
@@ -2941,6 +3032,7 @@ mod tests {
             &mut uv2_curves,
             &mut curve_types,
             &mut deviations,
+            &mut Vec::new(),
         )
         .unwrap();
         assert!(deviations.iter().all(|&d| d >= 1e-6), "{deviations:?}");
