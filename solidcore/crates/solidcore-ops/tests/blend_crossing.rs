@@ -3167,6 +3167,7 @@ fn two_ribs_feet_start_on_the_edges_their_top_rounds_leave() {
 /// radius 17 along X takes the floor off from below, and the sides, through (9, 9) and (-9, 9),
 /// lean out by `lean` degrees over the floor. The floor runs out to nothing on the bore just
 /// where the wall and the sides end.
+#[allow(clippy::disallowed_methods)] // the test's part, not ops computing geometry
 fn floor_with_knife_tips(lean: f64) -> Body {
     let quarter = std::f64::consts::FRAC_PI_2;
     let boxed = |lo: [f64; 3], size: [f64; 3]| make_box(lo, size).unwrap();
