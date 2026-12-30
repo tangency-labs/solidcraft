@@ -283,7 +283,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); check_uncertainty?: bool (default false: check for repeated uncertainty names in each AP242 context before replacing the file); ap242_edition?: 1|2|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 2 (2020), 3 (2022) or 4 (2025); Edition 2 checks the final model and PMI records before replacing the file) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5727,15 +5727,22 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
 #[derive(Clone, Copy, Default)]
 struct StepDelivery {
     stamp: bool,
-    check_uncertainty: Option<solidcraft_kernel::Ap242Edition>,
+    edition: solidcraft_kernel::Ap242Edition,
+    check_uncertainty: bool,
 }
 
 impl StepDelivery {
     fn write(self, s: &Session, cmd: &str, path: &str, bytes: Vec<u8>, warnings: Vec<String>, proof_notes: Vec<String>) -> Result<Value> {
         let (bytes, stamped) = if self.stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-        if let Some(edition) = self.check_uncertainty {
+        // Use the requested edition. A wrong declaration must not bypass validation.
+        let edition_two = self.edition == solidcraft_kernel::Ap242Edition::Second;
+        if edition_two || self.check_uncertainty {
             let text = std::str::from_utf8(&bytes).map_err(|e| EngineError::Other(e.to_string()))?;
-            solidcraft_kernel::guard("STEP uncertainty check", || solidcraft_kernel::step_check_uncertainty(text, edition))?;
+            if edition_two {
+                solidcraft_kernel::guard("STEP Edition 2 check", || solidcraft_kernel::step_check_edition_two(text, self.check_uncertainty))?;
+            } else {
+                solidcraft_kernel::guard("STEP uncertainty check", || solidcraft_kernel::step_check_uncertainty(text, self.edition))?;
+            }
         }
         write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
     }
@@ -6688,11 +6695,11 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     let written = Written { bodies: &bodies, only_curves, curves };
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::STEP, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let check_uncertainty = match p.get("check_uncertainty") {
-        None | Some(Value::Null | Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => Some(edition),
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
         Some(_) => return Err(bad(cmd, "`check_uncertainty` must be true or false")),
     };
-    let delivery = StepDelivery { stamp, check_uncertainty };
+    let delivery = StepDelivery { stamp, edition, check_uncertainty };
     let pmi = match p.get("pmi") {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
@@ -10239,6 +10246,49 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     #[test]
+    fn edition_two_checks_the_final_records_before_replacing_a_step_delivery() {
+        use solidcraft_kernel::Ap242Edition;
+        use solidcraft_kernel::api::record::step::p21;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let cmd = "file.export_step";
+        let params = json!({"path": path, "stamp": true, "ap242_edition": 2});
+        let reply = s.execute(cmd, &params).unwrap();
+        assert!(reply.get("stamp").is_some());
+        let original = std::fs::read_to_string(&path).unwrap();
+        let ex = p21::parse(&original).unwrap();
+        let (&unit, _) = ex.entities.iter().find(|(_, e)| e.has("LENGTH_UNIT")).unwrap();
+
+        // No opt-in check is set. Failure to read the final file must still
+        // refuse delivery, including on the real command path above.
+        let error = solidcraft_kernel::step_with_memory_to_spare(1, || s.execute(cmd, &params)).unwrap_err().to_string();
+        assert!(error.contains("STEP Edition 2 check") && error.contains("memory"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let delivery = StepDelivery { edition: Ap242Edition::Second, ..StepDelivery::default() };
+        for (extra, expected) in [
+            (format!("#90001=DIMENSIONAL_SIZE(#{unit},'diameter');"), "applies_to"),
+            ("#90001=ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE();".into(), "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"),
+            ("#90001=V4_UUID_ATTRIBUTE();".into(), "V4_UUID_ATTRIBUTE"),
+        ] {
+            let bad = original.replacen("\nDATA;\n", &format!("\nDATA;\n{extra}\n"), 1);
+            let why = delivery.write(&s, cmd, path.to_str().unwrap(), bad.into_bytes(), vec![], vec![]).unwrap_err().to_string();
+            assert!(why.contains("#90001") && why.contains(expected), "{why}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+        let wrong = original.replace("442 3 1 4", "442 4 1 4");
+        let why = delivery.write(&s, cmd, path.to_str().unwrap(), wrong.into_bytes(), vec![], vec![]).unwrap_err().to_string();
+        assert!(why.contains("expected AP242 edition 2"), "{why}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let both = json!({"path": path, "check_uncertainty": true, "ap242_edition": 2});
+        assert_eq!(s.execute(cmd, &both).unwrap()["ap242_edition"], 2);
+    }
+
+    #[test]
     fn uncertainty_check_precedes_replacing_a_step_delivery() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("part.step");
@@ -10263,7 +10313,7 @@ Shape { geometry Box { size 2 2 2 } }",
             #90003=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.E-5),#90004,'size','');\n\
             #90004=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n",
         );
-        let delivery = StepDelivery { stamp: false, check_uncertainty: Some(solidcraft_kernel::Ap242Edition::Fourth) };
+        let delivery = StepDelivery { stamp: false, edition: solidcraft_kernel::Ap242Edition::Fourth, check_uncertainty: true };
         let err = delivery.write(&s, cmd, path.to_str().unwrap(), bad.into_bytes(), vec![], vec![]).unwrap_err().to_string();
         assert!(err.contains("consistent_uncertainty WR1") && err.contains("#90002 and #90003"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);

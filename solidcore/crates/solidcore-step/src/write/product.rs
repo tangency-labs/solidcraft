@@ -1046,6 +1046,29 @@ mod tests {
         ExportBody { name: name.into(), record, color: None, faces: Vec::new(), layer: String::new(), material: None }
     }
 
+    #[test]
+    fn edition_two_checks_a_placed_part_with_paint_material_and_sketch_curves() {
+        let record = box_record();
+        let block = ExportBody {
+            layer: "stock".into(),
+            color: Some(Colour { name: "blue".into(), rgb: [0.0, 0.0, 1.0], opacity: 0.5 }),
+            material: Some(Material { name: "steel".into(), density: 7.85 }),
+            ..body("Block", &record)
+        };
+        let product =
+            |name: &str, bodies, children| ExportProduct { part_number: name.into(), revision: "A".into(), name: name.into(), bodies, children };
+        let root = product("Assembly", vec![], vec![(1, IDENTITY, "First".into())]);
+        let part = product("Stock", vec![block], vec![]);
+        let header = Header { edition: Ap242Edition::Second, ..Header::default() };
+        let file = products_with_curves(&[root, part], &[vec![], vec![sketch_curves("Profile")]], 0, &header).unwrap();
+        for kind in ["NEXT_ASSEMBLY_USAGE_OCCURRENCE", "SURFACE_STYLE_TRANSPARENT", "DERIVED_UNIT_ELEMENT", "GEOMETRIC_CURVE_SET"] {
+            assert!(file.text.contains(kind), "{kind}");
+        }
+        p21::check_edition_two(&file.text).unwrap();
+        let wrong = file.text.replace("DERIVED_UNIT_ELEMENT(", "V4_UUID_ATTRIBUTE(");
+        assert!(p21::check_edition_two(&wrong).unwrap_err().contains("V4_UUID_ATTRIBUTE"));
+    }
+
     /// Each layer is one `PRESENTATION_LAYER_ASSIGNMENT` naming the solids of every body on it, in
     /// any product; a body with no layer is on none, and a blank name is no layer.
     #[test]

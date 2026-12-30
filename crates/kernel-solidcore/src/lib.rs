@@ -788,6 +788,7 @@ pub use step_in::StepNode;
 pub use step_in::StepReading;
 pub use step_in::finish_kept_imports;
 pub use step_in::forget_recent_step_imports;
+pub use step_in::p21::check_edition_two as step_check_edition_two;
 /// The memory a STEP file may need, checked before it is opened to warn about it (#15588).
 pub use step_in::p21::check_memory as step_check_memory;
 pub use step_in::p21::check_uncertainty as step_check_uncertainty;

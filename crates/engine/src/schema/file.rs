@@ -203,8 +203,8 @@ pub struct ExportStepParams {
     /// `false` strips the trailing `:n` suffix to preserve clean base names (#31153). Default: true.
     #[serde(default)]
     pub instance_suffix: Option<bool>,
-    /// The edition of AP242 the file declares, for a receiver that asks for a later one. The model
-    /// and PMI records are the same in each. Default: 1.
+    /// The AP242 edition the receiver needs. Edition 2 checks the final records and
+    /// their reference targets before replacing the file. Default: 1.
     #[serde(default)]
     pub ap242_edition: Option<StepEditionParam>,
     /// Read the final AP242 file before replacing the destination. Refuse duplicate

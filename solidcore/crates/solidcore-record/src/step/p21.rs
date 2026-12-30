@@ -37,6 +37,9 @@ use std::num::IntErrorKind;
 
 use super::short_names::SHORT_NAMES;
 
+mod edition_two;
+pub use edition_two::{check_edition_two, check_edition_two_records};
+
 /// Largest STEP text [`parse`] and [`parse_with`] read. A caller whose user raised the limit
 /// passes its own to [`parse_with_max_bytes`] (SolidCraft's Preferences › General › Largest file
 /// to open, #13329).
@@ -1416,6 +1419,178 @@ fn read_counted(
 mod tests {
     use super::*;
     use std::fmt::Write as _;
+
+    // Small populations isolate a field or relationship. Use a literal declaration,
+    // independent of the writer, and keep the labels and instance numbers stable.
+    fn edition_two_file(records: &str) -> String {
+        format!("ISO-10303-21;HEADER;
+FILE_DESCRIPTION(('size of a bore'),'2;1');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {{ 1 0 10303 442 3 1 4 }}'));
+ENDSEC;DATA;
+#1=APPLICATION_CONTEXT('mechanical');
+#2=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2020,#1);
+#3=PRODUCT_CONTEXT('',#1,'mechanical');
+#4=PRODUCT('part','plate','',(#3));
+#5=PRODUCT_DEFINITION_FORMATION('A','',#4);
+#6=PRODUCT_DEFINITION_CONTEXT('',#1,'design');
+#7=PRODUCT_DEFINITION('design','',#5,#6);
+#8=PRODUCT_DEFINITION_SHAPE('','',#7);
+#9=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#10=SHAPE_ASPECT('bore','',#8,.T.);
+{records}
+ENDSEC;END-ISO-10303-21;")
+    }
+
+    #[test]
+    fn edition_two_honours_cancellation_after_parsing() {
+        struct Stop;
+        impl Progress for Stop {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &str, _: usize, _: usize) {}
+        }
+        let file = parse(&edition_two_file("")).unwrap();
+        let why = check_edition_two_records(&file, Some(&Stop)).unwrap_err();
+        assert!(why.contains("cancelled"), "{why}");
+    }
+
+    #[test]
+    fn edition_two_checks_the_target_even_when_names_and_counts_match() {
+        let good = edition_two_file(
+            "#12=PROPERTY_DEFINITION('validation','',#11);
+             #11=DIMENSIONAL_SIZE(#10,'diameter');",
+        );
+        check_edition_two(&good).unwrap();
+        for (old, new, instance, attribute) in [
+            ("SIZE(#10", "SIZE(#9", "#11 DIMENSIONAL_SIZE", "applies_to"),
+            ("'',#11", "'',#9", "#12 PROPERTY_DEFINITION", "definition"),
+            ("SIZE(#10", "SIZE(#99", "#11 DIMENSIONAL_SIZE", "applies_to"),
+            ("#8,.T.", "#8,.F.", "#11 DIMENSIONAL_SIZE", "WR1"),
+        ] {
+            let why = check_edition_two(&good.replace(old, new)).unwrap_err();
+            assert!(why.contains(instance) && why.contains(attribute), "{why}");
+        }
+    }
+
+    #[test]
+    fn edition_two_size_establishing_a_datum_must_name_itself() {
+        let file = edition_two_file(
+            "#11=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('A','',#8,.T.,#11,'diameter');",
+        );
+        check_edition_two(&file).unwrap();
+        let other_aspect = file.replace("#11,'diameter'", "#10,'diameter'");
+        let why = check_edition_two(&other_aspect).unwrap_err();
+        assert!(
+            why.contains("#11") && why.contains("WR1") && why.contains("#10"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn edition_two_refuses_later_records_and_incomplete_checks() {
+        for name in [
+            "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE",
+            "V4_UUID_ATTRIBUTE",
+        ] {
+            let why = check_edition_two(&edition_two_file(&format!("#17={name}();"))).unwrap_err();
+            assert!(why.contains("#17") && why.contains(name), "{why}");
+        }
+        let good = edition_two_file("");
+        for bad in [
+            good.replace("442 3", "442 4"),
+            good.replace("2020", "2022"),
+            good.replace("#10=", "#9="),
+            good.replace("LENGTH_UNIT()", "V4_UUID_ATTRIBUTE()"),
+            good.replace("NAMED_UNIT(*)", "NAMED_UNIT()"),
+            good.replace("SI_UNIT(.MILLI.,.METRE.)", "SI_UNIT($,.RADIAN.)"),
+            good.replace("PRODUCT_CONTEXT('',#1", "PRODUCT_CONTEXT('',#8"),
+            good.replace("(#3)", "(#3,#9)"),
+            good.replace("(#3)", "()"),
+        ] {
+            assert!(check_edition_two(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn edition_two_follows_the_size_value_and_its_limits_through_partial_records() {
+        let file = edition_two_file(
+            "#11=DIMENSIONAL_SIZE(#10,'diameter');
+             #12=(LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE(12.),#9) REPRESENTATION_ITEM('nominal value'));
+             #13=(LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.05),#9) REPRESENTATION_ITEM('lower limit'));
+             #14=(LENGTH_MEASURE_WITH_UNIT() MEASURE_REPRESENTATION_ITEM() MEASURE_WITH_UNIT(LENGTH_MEASURE(0.10),#9) REPRESENTATION_ITEM('upper limit'));
+             #15=TOLERANCE_VALUE(#13,#14);
+             #16=PLUS_MINUS_TOLERANCE(#15,#11);
+             #17=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#18)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#9)) REPRESENTATION_CONTEXT('',''));
+             #18=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.001),#9,'accuracy','');
+             #19=SHAPE_DIMENSION_REPRESENTATION('',(#12),#17);
+             #20=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#11,#19);",
+        );
+        check_edition_two(&file).unwrap();
+        for (old, new, id) in [
+            ("12.),#9", "12.),#10", "#12"),
+            ("LENGTH_MEASURE(12.)", "PLANE_ANGLE_MEASURE(12.)", "#12"),
+            ("#13,#14", "#13,#9", "#15"),
+            ("(#12),#17", "(#9),#17", "#19"),
+            ("#11,#19", "#11,#17", "#20"),
+        ] {
+            let why = check_edition_two(&file.replace(old, new)).unwrap_err();
+            assert!(why.contains(id), "{why}");
+        }
+    }
+
+    #[test]
+    fn edition_two_checks_datum_compartments_and_tolerance_modifiers() {
+        let file = edition_two_file(
+            "#11=DATUM('A','',#8,.F.,'A');
+             #12=DATUM_REFERENCE_COMPARTMENT('','',#8,.F.,#11,(SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.)));
+             #13=DATUM_SYSTEM('','',#8,.F.,(#12));
+             #14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.02),#9);
+             #15=(GEOMETRIC_TOLERANCE('','',#14,#10) GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE((#13))
+                  GEOMETRIC_TOLERANCE_WITH_MODIFIERS((.LEAST_MATERIAL_REQUIREMENT.)) POSITION_TOLERANCE());
+             #16=TOLERANCE_ZONE_FORM('cylindrical or circular');
+             #17=TOLERANCE_ZONE('','',#8,.F.,(#15),#16);
+             #18=CIRCULAR_RUNOUT_TOLERANCE('','',#14,#10,(#13));",
+        );
+        check_edition_two(&file).unwrap();
+        for (old, new, id) in [
+            ("(#12)", "(#11)", "#13"),
+            ("(#15)", "(#14)", "#17"),
+            ("#14,#10", "#10,#14", "#15"),
+            ("#10,(#13)", "#10,(#11)", "#18"),
+            ("POSITION_TOLERANCE()", "POSITION_TOLERANCE(#10)", "#15"),
+            ("POSITION_TOLERANCE()", "FLATNESS_TOLERANCE()", "#15"),
+        ] {
+            let why = check_edition_two(&file.replace(old, new)).unwrap_err();
+            assert!(why.contains(id), "{why}");
+        }
+    }
+
+    #[test]
+    fn edition_two_checks_geometry_inside_lists_and_complex_records() {
+        let file = edition_two_file(
+            "#11=CARTESIAN_POINT('',(0.,0.,0.));
+             #12=CARTESIAN_POINT('',(1.,0.,0.));
+             #13=(BOUNDED_CURVE() B_SPLINE_CURVE(1,(#11,#12),.UNSPECIFIED.,.F.,.F.)
+                  B_SPLINE_CURVE_WITH_KNOTS((2,2),(0.,1.),.UNSPECIFIED.) CURVE()
+                  GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((1.,1.)) REPRESENTATION_ITEM(''));
+             #14=VERTEX_POINT('',#11);
+             #15=VERTEX_POINT('',#12);
+             #16=EDGE_CURVE('',#14,#15,#13,.T.);
+             #17=ORIENTED_EDGE('',*,*,#16,.T.);",
+        );
+        check_edition_two(&file).unwrap();
+        for (old, new, id) in [
+            ("#11,#12", "#11,#9", "#13"),
+            ("(2,2)", "(2,2.)", "#13"),
+            ("#15,#13", "#15,#12", "#16"),
+            ("*,*,#16", "$,*,#16", "#17"),
+            ("RATIONAL_B_SPLINE_CURVE((1.,1.))", "", "#13"),
+        ] {
+            let why = check_edition_two(&file.replace(old, new)).unwrap_err();
+            assert!(why.contains(id), "{why}");
+        }
+    }
 
     #[test]
     fn common_face_names_use_decoded_labels_and_ignore_oriented_wrappers() {

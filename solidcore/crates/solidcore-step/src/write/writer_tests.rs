@@ -292,3 +292,36 @@ fn permitted_metadata_controls_are_encoded_without_loss() {
     assert_eq!(super::string("B\n2\r3"), "'B\\X2\\000A\\X0\\2\\X2\\000D\\X0\\3'");
     assert_eq!(super::string("PN-12"), "'PN-12'");
 }
+
+/// A transformation inherits two names, one each from representation_item
+/// and functionally_defined_transformation, then the latter's description.
+#[test]
+fn edition_two_replica_keeps_the_operator_axes_in_their_fields() {
+    use crate::geom::{Curve, Transform};
+    use crate::p21;
+    use solidcore_record::step::protocol::Ap242Edition;
+
+    let mut w = Writer::new();
+    let context = w.add("APPLICATION_CONTEXT", &[Param::Str("mechanical".into())]);
+    w.add(
+        "APPLICATION_PROTOCOL_DEFINITION",
+        &[
+            Param::Str("international standard".into()),
+            Param::Str("ap242_managed_model_based_3d_engineering".into()),
+            Param::Int(2020),
+            Param::Ref(context),
+        ],
+    );
+    let x = [1.0, 0.0, 0.0];
+    let transform = Transform { origin: [4.0, 5.0, 6.0], x, y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0], scale: 2.0 };
+    let line = Curve::Line { origin: [0.0; 3], direction: x, magnitude: 1.0 };
+    GeomWriter::new(&mut w).curve(&Curve::Replica { parent: line.into(), transform });
+    let text = w.file("replica.step", &Ap242Edition::Second.schema());
+    p21::check_edition_two(&text).unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let op = ex.entities.values().find(|e| e.name() == "CARTESIAN_TRANSFORMATION_OPERATOR_3D").unwrap();
+    assert_eq!(op.params().len(), 8);
+    assert_eq!(op.params()[6].as_f64(), Some(2.0));
+    let point = ex.get(op.params()[5].as_ref_id().unwrap()).unwrap();
+    assert_eq!(point.params()[1], Param::List(vec![Param::Real(4.0), Param::Real(5.0), Param::Real(6.0)]));
+}
