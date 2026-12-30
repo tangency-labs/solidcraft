@@ -5301,11 +5301,11 @@ mod tests {
         assert!((volume(&shown) - hollow).abs() < 1e-6, "shown as rebuilt: {}", volume(&shown));
     }
 
-    /// The prism of #38276, 8707 mm³ once its check healed it, with a box joined to it that adds
-    /// 125 mm³ (that issue's test works both out). The second session has the design as it is while that
-    /// check still runs, which it does until the part is read again.
+    /// The prism of #38276, 8707 mm³ (that issue's test works it out), with a chamfer on an upright edge of
+    /// its wavy wall. It builds on the part as its check healed it, and is refused on the part as it is read:
+    /// the second session has the design like that, with the check still running.
     #[cfg(feature = "solidcore")]
-    fn joined_to_a_part_its_check_heals() -> (Session, Session) {
+    fn chamfered_part_its_check_heals() -> (Session, Session) {
         let step = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
         let mut doc = solidcraft_doc::Document::new("Holder");
         doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
@@ -5315,13 +5315,14 @@ mod tests {
         });
         healed.settle_import_checks();
         let part = healed.model.state().bodies[0].name.clone();
-        let corner = json!({"length": 10, "width": 5, "height": 5, "corner": [-5, 5, 2], "operation": "join", "targets": [part]});
-        healed.execute("solid.box", &corner).unwrap();
-        assert!((prism_volume(&healed) - 8832.0).abs() < 0.55, "{}", prism_volume(&healed));
+        healed.execute("solid.chamfer", &json!({"body": part, "edges": [[40, 20, 5]], "distance": 2})).unwrap();
+        assert!(prism_volume(&healed) < 8700.0, "{}", prism_volume(&healed));
         let held = solidcraft_kernel::ImportChecks::hold_open_for_tests();
         solidcraft_kernel::forget_recent_step_imports();
         let as_read = Session::opened((*healed.doc).clone(), None);
         assert!(as_read.model.checking_imports(), "its check still runs");
+        assert!(as_read.model.results.iter().any(|r| r.error.is_some()), "refused on the part as it is read");
+        assert!((prism_volume(&as_read) - 8707.0).abs() < 0.55, "{}", prism_volume(&as_read));
         drop(held);
         (healed, as_read)
     }
@@ -5364,7 +5365,8 @@ mod tests {
     #[cfg(feature = "solidcore")]
     #[test]
     fn a_part_healed_after_it_is_read_is_healed_before_the_rebuild_is_compared() {
-        let (mut old, as_read) = joined_to_a_part_its_check_heals();
+        let (mut old, as_read) = chamfered_part_its_check_heals();
+        let healed = prism_volume(&old);
         for (r, read) in old.model.results.iter_mut().zip(&as_read.model.results) {
             r.state = read.state.clone();
             r.error.clone_from(&read.error);
@@ -5372,8 +5374,9 @@ mod tests {
         let mut shown = shown_from_another_build(&old);
         let said = shown.settle_recheck(true);
         let volume = prism_volume(&shown);
-        assert!(!said.is_empty(), "the join is not what was saved: {volume}");
+        assert!(!said.is_empty(), "the chamfer is not what was saved: {volume}");
         assert!(!shown.model.has_pending_import_checks(), "nothing is left to heal");
+        assert!((volume - healed).abs() < 1e-6, "{volume}, with the part healed {healed}");
         end_import_checks(&mut shown);
         assert!((prism_volume(&shown) - volume).abs() < 1e-6, "{volume} became {} after {said:?}", prism_volume(&shown));
     }
@@ -5382,7 +5385,7 @@ mod tests {
     #[cfg(feature = "solidcore")]
     #[test]
     fn a_part_that_heals_to_what_was_saved_is_not_said_to_differ() {
-        let (old, _) = joined_to_a_part_its_check_heals();
+        let (old, _) = chamfered_part_its_check_heals();
         let mut shown = shown_from_another_build(&old);
         let said = shown.settle_recheck(true);
         assert!(said.is_empty(), "{said:?}");
@@ -5396,7 +5399,7 @@ mod tests {
     #[test]
     fn a_rebuild_given_up_while_a_part_is_checked_ends_at_once() {
         use std::time::Duration;
-        let (old, _) = joined_to_a_part_its_check_heals();
+        let (old, _) = chamfered_part_its_check_heals();
         let mut shown = shown_from_another_build(&old);
         let (ended, wait) = std::sync::mpsc::channel();
         shown.on_recheck_end(Arc::new(move || {
