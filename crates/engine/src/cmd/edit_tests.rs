@@ -5191,6 +5191,120 @@ fn select_boundary_tells_holes_by_topology_and_walks_each_loop() {
     assert_eq!((r["selected"].as_u64(), r["loops"].as_u64(), r["holes_left"].as_u64()), (Some(8), Some(2), Some(0)), "{r}");
 }
 
+/// Select the face of `body` at `at`, then its protrusion: how many faces that takes, with the area
+/// they have together.
+fn protrusion(s: &mut Session, body: &str, at: Value) -> std::result::Result<(usize, f64), String> {
+    run(s, "select.set", json!({"items":[{"type":"face","body":body,"point":at}]}));
+    let r = s.execute("select.protrusion", &json!({})).map_err(|e| e.to_string())?;
+    let faces: Vec<usize> = r["faces"].as_array().unwrap().iter().map(|f| f.as_u64().unwrap() as usize).collect();
+    assert_eq!((r["selected"].as_u64(), s.selection.len()), (Some(faces.len() as u64), faces.len()), "{r}");
+    let state = s.world_state().unwrap();
+    let solid = &state.body(body).unwrap().body;
+    Ok((faces.len(), faces.iter().map(|f| solid.face_area(*f).unwrap().unwrap()).sum()))
+}
+
+/// A plate of 60 × 40 × 5 mm.
+fn plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name":"Plate", "length":60, "width":40, "height":5}));
+    s
+}
+
+/// #18101: from any face of a boss or rib its sides and top are selected, with the rounds and
+/// chamfers at its top and foot and the wall of a hole through it, and never the plate or another boss.
+#[test]
+fn select_protrusion_takes_a_boss_with_its_rounds_and_leaves_the_base() {
+    let near = |got: std::result::Result<(usize, f64), String>, faces: usize, area: f64| {
+        let (n, a) = got.unwrap();
+        assert!(n == faces && (a - area).abs() < 1e-6, "{n} faces of {a} mm², not {faces} of {area}");
+    };
+    let mut s = plate();
+    run(&mut s, "solid.cylinder", json!({"base":[15,20,5], "radius":6, "height":10, "operation":"join"}));
+    run(&mut s, "solid.box", json!({"corner":[35,10,5], "length":15, "width":4, "height":8, "operation":"join"}));
+    let history = (s.undo.len(), s.redo.len());
+    for at in [json!([21, 20, 10]), json!([15, 20, 15])] {
+        near(protrusion(&mut s, "Plate", at), 2, std::f64::consts::PI * (2.0 * 6.0 * 10.0 + 36.0));
+    }
+    near(protrusion(&mut s, "Plate", json!([40, 10, 9])), 5, 2.0 * (15.0 + 4.0) * 8.0 + 60.0);
+    assert_eq!(history, (s.undo.len(), s.redo.len()), "selecting is not an undo step");
+    // the face picked stays as it was picked, and `add` keeps what was selected
+    run(&mut s, "select.set", json!({"items":[{"type":"face","body":"Plate","point":[21,20,10]}]}));
+    let picked = s.selection.clone();
+    run(&mut s, "select.protrusion", json!({}));
+    assert!(picked.iter().all(|p| s.selection.contains(p)), "{:?}", s.selection);
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":"Plate"}, {"type":"face","body":"Plate","point":[21,20,10]}]}));
+    assert_eq!(run(&mut s, "select.protrusion", json!({"add":true}))["selected"], 3);
+    for at in [json!([2, 2, 5]), json!([0, 20, 2]), json!([20, 20, 0])] {
+        let error = protrusion(&mut s, "Plate", at).unwrap_err();
+        assert!(error.contains("of the base"), "{error}");
+    }
+
+    // Rounds at the foot and the top, then a hole through boss and plate: the plate stays out.
+    run(&mut s, "solid.fillet", json!({"edges":[[21,20,5]], "radius":2}));
+    run(&mut s, "solid.fillet", json!({"edges":[[21,20,15]], "radius":1}));
+    for at in [json!([21, 20, 12]), json!([15, 20, 15])] {
+        assert_eq!(protrusion(&mut s, "Plate", at).unwrap().0, 4);
+    }
+    run(&mut s, "solid.cylinder", json!({"base":[15,20,-1], "radius":2, "height":20, "operation":"cut"}));
+    assert_eq!(protrusion(&mut s, "Plate", json!([21, 20, 12])).unwrap().0, 5);
+    // The rib with a chamfer round its foot and rounded upright edges.
+    run(&mut s, "solid.chamfer", json!({"edges":[[40,10,5],[40,14,5],[35,12,5],[50,12,5]], "distance":1}));
+    assert_eq!(protrusion(&mut s, "Plate", json!([40, 12, 13])).unwrap().0, 9);
+}
+
+/// A step on a boss belongs to it, from whichever of its faces it is asked for, and so does a hole
+/// that ends in it. A post with more area than its plate is still what stands on the plate.
+#[test]
+fn select_protrusion_takes_steps_and_holes_and_knows_a_large_post_from_its_plate() {
+    let mut s = plate();
+    run(&mut s, "solid.cylinder", json!({"base":[30,20,5], "radius":12, "height":6, "operation":"join"}));
+    run(&mut s, "solid.cylinder", json!({"base":[30,20,11], "radius":6, "height":6, "operation":"join"}));
+    for at in [json!([42, 20, 8]), json!([40, 20, 11]), json!([36, 20, 14])] {
+        assert_eq!(protrusion(&mut s, "Plate", at).unwrap().0, 4);
+    }
+    run(&mut s, "solid.cylinder", json!({"base":[30,20,14], "radius":3, "height":10, "operation":"cut"}));
+    assert_eq!(protrusion(&mut s, "Plate", json!([36, 20, 14])).unwrap().0, 6);
+
+    for round in [false, true] {
+        let mut s = plate();
+        run(&mut s, "solid.cylinder", json!({"base":[30,20,5], "radius":10, "height":300, "operation":"join"}));
+        if round {
+            run(&mut s, "solid.fillet", json!({"edges":[[40,20,5]], "radius":2}));
+        }
+        assert_eq!(protrusion(&mut s, "Plate", json!([40, 20, 100])).unwrap().0, 2 + usize::from(round));
+        let error = protrusion(&mut s, "Plate", json!([2, 2, 5])).unwrap_err();
+        assert!(error.contains("of the base"), "{error}");
+    }
+}
+
+/// Nothing is guessed: a plain block, a hole, a pocket and a rib flush with the plate's side are
+/// refused; a block that stands in a pocket is taken alone.
+#[test]
+fn select_protrusion_refuses_what_does_not_stand_out() {
+    let mut s = plate();
+    assert!(protrusion(&mut s, "Plate", json!([2, 2, 5])).unwrap_err().contains("nothing stands out"));
+    run(&mut s, "solid.box", json!({"corner":[10,10,2], "length":10, "width":10, "height":5, "operation":"cut"}));
+    for at in [json!([10, 15, 4]), json!([15, 15, 2])] {
+        let error = protrusion(&mut s, "Plate", at).unwrap_err();
+        assert!(error.contains("a hole or a pocket"), "{error}");
+    }
+    run(&mut s, "solid.box", json!({"corner":[12,12,2], "length":5, "width":5, "height":6, "operation":"join"}));
+    assert_eq!(protrusion(&mut s, "Plate", json!([14, 14, 8])).unwrap().0, 5);
+    for at in [json!([10, 15, 4]), json!([18.5, 15, 2])] {
+        let error = protrusion(&mut s, "Plate", at).unwrap_err();
+        assert!(error.contains("a hole or a pocket"), "{error}");
+    }
+    // the same pocket with a round post on another in it
+    run(&mut s, "solid.cylinder", json!({"base":[14.5,14.5,8], "radius":1, "height":3, "operation":"join"}));
+    for at in [json!([14, 14, 11]), json!([12, 14, 4])] {
+        assert_eq!(protrusion(&mut s, "Plate", at).unwrap().0, 7);
+    }
+    let mut s = plate();
+    run(&mut s, "solid.box", json!({"corner":[40,0,5], "length":5, "width":10, "height":6, "operation":"join"}));
+    assert!(protrusion(&mut s, "Plate", json!([42, 5, 11])).unwrap_err().contains("shares a side"));
+    assert!(s.execute("select.protrusion", &json!({"faces":[0]})).is_err(), "faces without a body");
+}
+
 /// #19632: `solid.hole` takes length expressions as `position`, but the stored hole keeps them in
 /// `at` and `position` is the evaluated point, so editing `position` with an expression failed
 /// with "expected f64". The edit takes it as the creation command does and the hole follows it.

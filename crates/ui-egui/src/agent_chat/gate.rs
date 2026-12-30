@@ -1413,6 +1413,7 @@ mod tests {
             "select.invert",
             "select.mode",
             "select.parallel_edges",
+            "select.protrusion",
             "select.same_look",
             "select.set",
             "select.sharp_edges",

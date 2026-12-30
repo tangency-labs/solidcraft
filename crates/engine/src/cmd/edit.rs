@@ -302,6 +302,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BOUNDARY_CONTRACT)
         .output(output_schema_for::<crate::schema::select::BoundaryResult>)
         .params("body?: world body name, faces?: face indices of it (default: the selected faces, else the last selected body), holes?: bool, add?: bool → selects the edges that bound exactly one face of the set (exact topology), outer loops only unless holes (a hole: a walk of the faces' inner loops only); a body alone gives its free edges → selected, body, edges, loops, holes_left"),
+    CommandSpec::new("select.protrusion", "Select Protrusion Faces", crate::checked!("select.protrusion", select_protrusion))
+        .icon("select")
+        .noundo()
+        .contract(&PROTRUSION_CONTRACT)
+        .output(output_schema_for::<crate::schema::select::ProtrusionResult>)
+        .params("body?: world body name and faces?: face indices of it, together (default: the selected faces), add?: bool → selects every face of the boss, rib or other shape that stands out there, with what stands on it and the rounds and chamfers at its top and foot, without the base (exact topology) → selected, body, faces"),
     CommandSpec::new("select.clear", "Clear Selection", crate::checked!("select.clear", select_clear))
         .any_part()
         .icon("select")
@@ -381,6 +387,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 const SELECT_SET_CONTRACT: TypedContract<SelectSetParams> = TypedContract::new();
 const SELECT_FILTER_CONTRACT: TypedContract<SelectFilterParams> = TypedContract::new();
 const BOUNDARY_CONTRACT: TypedContract<crate::schema::select::BoundaryParams> = TypedContract::new();
+const PROTRUSION_CONTRACT: TypedContract<crate::schema::select::ProtrusionParams> = TypedContract::new();
 const SELECT_CLEAR_CONTRACT: TypedContract<SelectClearParams> = TypedContract::new();
 const SELECT_ALL_CONTRACT: TypedContract<SelectAllParams> = TypedContract::new();
 const SELECT_INVERT_CONTRACT: TypedContract<SelectInvertParams> = TypedContract::new();
@@ -4785,6 +4792,69 @@ fn select_boundary(s: &mut Session, p: &Value) -> Result<Value> {
     let result =
         crate::schema::select::BoundaryResult { selected, body: name, edges, loops: kept.len(), holes_left: left.len(), param_warnings: Vec::new() };
     reply(CMD, result)
+}
+
+/// `select.protrusion`: every face of the boss or rib the picked faces are of (#18101). See
+/// [`crate::schema::select::ProtrusionParams`].
+fn select_protrusion(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::select_protrusion::Refusal;
+    const CMD: &str = "select.protrusion";
+    let request: crate::schema::select::ProtrusionParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let (name, picked): (String, Vec<usize>) = match (request.body, request.faces) {
+        (Some(body), Some(faces)) => (body, faces),
+        (None, None) => {
+            let selected: Vec<(&String, usize)> = s
+                .selection
+                .iter()
+                .filter_map(|x| match x {
+                    Sel::Face { body, index, .. } => Some((body, *index)),
+                    _ => None,
+                })
+                .collect();
+            let Some((body, _)) = selected.first() else { return Err(bad(CMD, "select a face of the boss or rib, or give body and faces")) };
+            if selected.iter().any(|(other, _)| other != body) {
+                return Err(bad(CMD, "select faces of one body"));
+            }
+            ((*body).clone(), selected.iter().map(|(_, f)| *f).collect())
+        }
+        _ => return Err(bad(CMD, "give body and faces together")),
+    };
+    let state = s.world_state()?;
+    let body = state.body(&name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
+    if body.body.is_mesh() || body.is_surface() {
+        return Err(bad(CMD, format!("`{name}` is not a solid body: a protrusion is found on solid bodies")));
+    }
+    if picked.is_empty() {
+        return Err(bad(CMD, "faces is empty"));
+    }
+    let count = body.body.face_count();
+    if let Some(i) = picked.iter().find(|i| **i >= count) {
+        return Err(bad(CMD, format!("no face {i} of `{name}`")));
+    }
+    let faces = super::select_protrusion::faces(&body.body, &picked)?.map_err(|refusal| {
+        bad(
+            CMD,
+            match refusal {
+                Refusal::OnePiece => {
+                    "nothing stands out here: no edge where the surface turns inward runs all the way round this shape. A boss or rib that shares a side with the rest of the part can't be told apart from it"
+                }
+                Refusal::Base => "this face is of the base: select a face of the boss or rib that stands on it",
+                Refusal::Hollow => "this face is of a hole or a pocket: select a face of a boss or rib",
+            },
+        )
+    })?;
+    drop(state);
+    // A face already selected stays as it was picked (its pick point is part of the selection).
+    let items: Vec<Value> = faces
+        .iter()
+        .map(|f| match s.selection.iter().find(|x| matches!(x, Sel::Face { body, index, .. } if *body == name && index == f)) {
+            Some(kept) => json!(kept),
+            None => json!({"type": "face", "body": name, "index": f}),
+        })
+        .collect();
+    let set = select_set(s, &json!({"items": items, "add": request.add.unwrap_or(false)}))?;
+    let selected = set.get("selected").and_then(Value::as_u64).unwrap_or_default() as usize;
+    reply(CMD, crate::schema::select::ProtrusionResult { selected, body: name, faces, param_warnings: Vec::new() })
 }
 
 /// The closed walks round the boundary of a face set: each boundary edge (one use in the set) is
