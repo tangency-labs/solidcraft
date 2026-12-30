@@ -20,7 +20,7 @@ use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle
 use solidcraft_ui_intent::form::{CardDelete, Quantity};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
+use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, face_sel_shown, profile_indices};
 use crate::selection::{AXES, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PROFILES, SelInput, SelectionExt as _, items, point_value as pt};
 use solidcraft_theme::Tokens;
 
@@ -3129,7 +3129,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
                         st.sketch(sp.sketch.0).and_then(|ss| ss.sketch.point_by_ref(&id).map(|p| ss.plane.to_world(p.pos))).unwrap_or(position.0);
                     if let Some(i) = ins.first_mut() {
                         i.multi = false;
-                        i.items = vec![face_sel(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
+                        // Where the model shows it, as the Hole window's.
+                        i.items = vec![face_sel_shown(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
                     }
                     extra.insert("direction".into(), crate::dialogs::pt_expr(direction));
                     extra.insert("single_point".into(), json!({"point": pt(at), "sketch": sp.sketch.0, "id": id}));
