@@ -46490,6 +46490,123 @@ mod round_into_wall {
         }
     }
 
+    /// SolidCraft #42122: a six-sided recess whose side at x = 0 lies `GAP` = 0.2 from the foot of
+    /// a concave round of radius `R` = 3. The rims on both sides of that side's are rounded by 1
+    /// first, then its own. The last round changes the part only between the recess's two walls
+    /// carried on, `y = +-(3 - 0.6 x)`: main also cut a groove along the whole concave round.
+    ///
+    /// The ball of radius 1 touches the side and, past the flat strip of 0.2, the concave round
+    /// from below: its centre is at x = 1, `R + 1` from the round's axis (x = 0.2, `R` above the
+    /// top), and it touches at `x = 0.2 + 0.8 R / (R + 1) = 0.8`. What is taken is the height
+    /// between the faces and the ball times the width between the walls; with `x = 0.8 t^2` the
+    /// integrand is smooth at the side, where the ball's height has a square root.
+    #[test]
+    fn the_last_rim_of_a_recess_beside_a_concave_round_keeps_that_round() {
+        const GAP: f64 = 0.2;
+        const R: f64 = 3.0;
+        use solidcore_ops::prism::extrude_planar_regions;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        all_fixes();
+        let plate = make_box([-60.0, -16.0, -10.0], [60.0 + GAP + R, 32.0, 10.0]).unwrap();
+        let wall = make_box([GAP + R, -16.0, -10.0], [8.0, 32.0, 30.0]).unwrap();
+        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        let foot = edge_at(&b, [GAP + R, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[R], &[], Corners::Filled).unwrap();
+        let recess = [
+            [0.0, 3.0],
+            [-5.0, 6.0],
+            [-10.0, 3.0],
+            [-10.0, -3.0],
+            [-5.0, -6.0],
+            [0.0, -3.0],
+        ];
+        let segs = (0..6)
+            .map(|i| {
+                let [a, b] =
+                    [recess[i], recess[(i + 1) % 6]].map(|[x, y]: [f64; 2]| Vec2::new(x, y));
+                Seg2::Line { a, b }
+            })
+            .collect();
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let tool = extrude_planar_regions(&Plane::XY, &[outline], -5.0, 5.0).unwrap();
+        let b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let sides = [[-2.5, 4.5, 0.0], [-2.5, -4.5, 0.0]].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Round, &sides, &[1.0; 2], &[], Corners::Filled).unwrap();
+        let before = volume(&b);
+        let last = edge_at(&b, [0.0; 3]);
+        blend(&b, Blend::Round, &[last], &[1.0], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+
+        let n = 200_000_u32;
+        let mut want = 0.0;
+        for i in 0..n {
+            let t = (f64::from(i) + 0.5) / f64::from(n);
+            let x = 0.8 * t * t;
+            let past = (x - GAP).max(0.0);
+            let top = R - (R * R - past * past).sqrt();
+            let centre = R - ((R + 1.0).powi(2) - (1.0 - GAP).powi(2)).sqrt();
+            let ball = centre + (1.0 - (1.0 - x).powi(2)).sqrt();
+            want += (top - ball) * 2.0 * (3.0 - 0.6 * x) * 1.6 * t / f64::from(n);
+        }
+        let got = before - volume(&b);
+        assert!(rel(got, want) < 1e-5, "took {got}, want {want}");
+    }
+
+    /// SolidCraft #42122: a rib with leaning sides below the picked edge, one side of its top
+    /// chamfered. The foot of that side ends at the chamfer and not at an earlier blend's trace
+    /// on the way to the picked edge, so it is not carried on: the round stops on the rib.
+    ///
+    /// The rib stands on the block's face y = 0 with its half width `10 + 0.2 y`, up to `TOP`.
+    /// The round of radius `R` takes the depth `R - sqrt(R^2 - h^2)` off at the height `h` above
+    /// its axis (z = 30 - R), over the whole length but for the rib carried on into the block.
+    /// That is `2 (10 + 0.2 y)` wide below `TOP`, less the chamfer's `h - (TOP - C - 30 + R)`
+    /// square to the side, which is `sqrt(1.04)` times as much along x.
+    #[test]
+    fn a_rim_above_a_rib_with_a_chamfered_side_stops_on_the_rib() {
+        const TOP: f64 = 28.38;
+        const C: f64 = 1.05;
+        const R: f64 = 2.2;
+        use solidcore_ops::prism::extrude_planar_regions;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        all_fixes();
+        let block = make_box([-50.0, 0.0, 0.0], [100.0, 40.0, 30.0]).unwrap();
+        let rib = [[-10.0, 0.0], [-8.0, -10.0], [8.0, -10.0], [10.0, 0.0]];
+        let segs = (0..4)
+            .map(|i| {
+                let [a, b] = [rib[i], rib[(i + 1) % 4]].map(|[x, y]: [f64; 2]| Vec2::new(x, y));
+                Seg2::Line { a, b }
+            })
+            .collect();
+        let outline = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let rib = extrude_planar_regions(&Plane::XY, &[outline], 0.0, TOP).unwrap();
+        let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+        let side = edge_at(&b, [-9.0, -5.0, TOP]);
+        blend(&b, Blend::Chamfer, &[side], &[C], &[], Corners::Filled).unwrap();
+        let before = volume(&b);
+        let rim = edge_at(&b, [0.0, 0.0, 30.0]);
+        blend(&b, Blend::Round, &[rim], &[R], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+
+        let n = 200_000_u32;
+        let up = TOP - 30.0 + R;
+        let mut left = 0.0;
+        for i in 0..n {
+            let h = up * (f64::from(i) + 0.5) / f64::from(n);
+            let depth = R - (R * R - h * h).sqrt();
+            let cut = (h - (up - C)).max(0.0) * 1.04_f64.sqrt();
+            left += ((20.0 - cut) * depth + 0.2 * depth * depth) * up / f64::from(n);
+        }
+        let want = 100.0 * (1.0 - std::f64::consts::FRAC_PI_4) * R * R - left;
+        let got = before - volume(&b);
+        assert!(rel(got, want) < 1e-8, "took {got}, want {want}");
+    }
+
     /// The bore's radius and the ledge's level of [`lune_ledge`].
     const HOLE: f64 = 10.0;
     const LEDGE: f64 = 3.0;
