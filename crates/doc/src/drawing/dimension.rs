@@ -5076,7 +5076,8 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
 /// straight side of a loft's section is a spline there (#39050). The kernel's exact answer, from the
 /// curve's own control points, never its mesh. Every reference that takes a straight edge asks this.
 fn is_straight(b: &ModelBody, e: usize) -> bool {
-    solidcraft_kernel::datum::edge_line(&b.body, e).is_ok()
+    // A body another kernel holds says that its edge is a line, but gives no record for the rest.
+    b.body.edge_exact(e).is_some_and(|e| matches!(e.curve, Curve::Line { .. })) || solidcraft_kernel::datum::edge_line(&b.body, e).is_ok()
 }
 
 /// The two ends of edge `e` of `b`, placed by `frame`, when it is straight ([`is_straight`]):
