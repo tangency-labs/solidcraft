@@ -809,11 +809,12 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::AnnotationPlane { id } => {
             let menu = vec![
                 act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
+                act("ui.editAnnotationPlane", tr!("ui.model_gdt.edit_plane"), "edit").with(json!({ "plane": id })),
                 Item::sep(),
                 act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
             ];
             let items: Vec<PmiRef> = app.session.doc.annotations.plane(*id).map(|p| p.pmi().collect()).unwrap_or_default();
-            crate::named_view_pmi::with_show_in_view(app, menu, 1, &items)
+            crate::named_view_pmi::with_show_in_view(app, menu, 2, &items)
         }
         Target::PlaneDimension { plane, id } => {
             let menu =

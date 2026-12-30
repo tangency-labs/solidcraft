@@ -47,6 +47,7 @@ pub(crate) const FRAME: &str = "annotation.frame.add";
 
 /// The Annotation Plane tool's id: its ribbon button, and the command it runs for a new plane.
 pub(crate) const PLANE: &str = "annotation.plane.add";
+const PLANE_EDIT: &str = "annotation.plane.edit";
 
 /// What the Annotation Plane tool takes: a plane or a planar face, as Create Sketch does.
 const ON: selection::Accept = selection::PLANES | selection::PLANAR_FACES;
@@ -90,8 +91,10 @@ pub struct Tool {
     pub(crate) what: What,
     /// Its fields, as the drawing's editor keeps them.
     pub(crate) fields: Draft,
-    /// The placed one being edited.
+    /// The placed one being edited; for a plane, the plane.
     pub(crate) editing: Option<u64>,
+    /// How far an edited plane lies from what it lies on, as typed.
+    pub(crate) offset: String,
     /// Its plane: None follows the screen until it is placed.
     pub(crate) on: Option<On>,
     /// Where it goes, in mm on its plane: a frame's lower-left corner, a datum box's lower middle.
@@ -107,7 +110,7 @@ pub struct Tool {
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
+        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, offset: String::new(), on: None, at: None, moving: false, clicked: None, component: 0 }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -125,6 +128,9 @@ impl Tool {
 
     /// The command OK runs, which names the window: the add, or the edit of a placed one.
     pub(crate) fn command(&self) -> &'static str {
+        if self.edited_plane().is_some() {
+            return PLANE_EDIT;
+        }
         if self.what != What::Gdt {
             return self.tool();
         }
@@ -142,10 +148,16 @@ impl Tool {
         (self.what != What::Dimension).then(|| self.command())
     }
 
+    /// The annotation plane being edited.
+    fn edited_plane(&self) -> Option<u64> {
+        self.editing.filter(|_| self.what == What::Plane)
+    }
+
     /// The window's title.
     pub(crate) fn title(&self) -> &'static str {
         match self.what {
             What::Dimension => return "ui.model_gdt.dimension_title",
+            What::Plane if self.editing.is_some() => return "cmd.annotation.plane.edit",
             What::Plane => return "ui.model_gdt.plane_title",
             What::Gdt => {}
         }
@@ -297,7 +309,8 @@ fn body_component(app: &SolveApp, body: &str) -> Option<u64> {
 /// annotation on a sub-component's face or edge is that component's); else the chosen plane's;
 /// else the active component's.
 fn component(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> u64 {
-    if let Some(plane) = k.editing.and_then(|id| plane_with(app, id)) {
+    let edited = k.edited_plane().and_then(|id| app.session.doc.annotations.plane(id));
+    if let Some(plane) = edited.or_else(|| k.editing.and_then(|id| plane_with(app, id))) {
         return plane.component;
     }
     let picked = selection::items(inputs, 0).iter().find_map(|sel| match sel {
@@ -348,6 +361,28 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     }
 }
 
+/// Edit annotation plane `id` in Annotation Plane: On picks what it lies on, and with nothing picked it
+/// stays on what it has; Offset is its distance from there.
+pub(crate) fn edit_plane(app: &mut SolveApp, id: u64) {
+    let Some(plane) = app.session.doc.annotations.plane(id) else { return };
+    let mut tool = Tool::new(Kind::Frame);
+    tool.what = What::Plane;
+    tool.editing = Some(id);
+    tool.on = Some(On::Plane(id));
+    tool.component = plane.component;
+    tool.offset = crate::length_input::model(&app.session.doc, solidcraft_engine::plane_offset(&plane.on));
+    if !app.session.selection.is_empty() {
+        let _ = app.run("select.clear", json!({}));
+    }
+    app.start(PLANE);
+    if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, DialogKind::ModelGdt(_))) {
+        for input in &mut d.inputs {
+            input.items.clear();
+        }
+        d.kind = DialogKind::ModelGdt(Box::new(tool));
+    }
+}
+
 /// Delete placed frame or datum `id`, one undo step. A datum's frames stay, and need attention.
 pub(crate) fn delete(app: &mut SolveApp, id: u64) {
     let Some(plane) = plane_with(app, id) else { return };
@@ -366,7 +401,7 @@ pub(crate) fn delete(app: &mut SolveApp, id: u64) {
 /// that frame or datum goes, as a selected item does. True when it took the key.
 pub(crate) fn delete_editing(app: &mut SolveApp, typing: bool) -> bool {
     match editing(app) {
-        Some(id) if !typing => {
+        Some(id) if !typing && plane_with(app, id).is_some() => {
             delete(app, id);
             true
         }
@@ -577,6 +612,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
 /// Annotation Plane's panel: with nothing picked, Plane, chosen from the component's planes and
 /// the views' new ones (following the screen until chosen), and what to do.
 fn plane_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: &[SelInput], component: u64) {
+    if let Some(plane) = k.edited_plane().and_then(|id| app.session.doc.annotations.plane(id)) {
+        let hint = if selection::items(inputs, 0).is_empty() { tr!(app, "ui.model_gdt.keep_plane") } else { tr!(app, "ui.model_gdt.move_plane") };
+        host.show([
+            Field::value("model_gdt_plane", "ui.model_gdt.plane", &plane.name),
+            Field::expr("model_gdt_offset", "ui.offset", &mut k.offset, ""),
+            Field::hint("model_gdt_step", hint),
+        ]);
+        return;
+    }
     if !selection::items(inputs, 0).is_empty() {
         return;
     }
@@ -603,18 +647,34 @@ fn plane_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(
         Some(Sel::Plane { name, feature }) => json!({"plane": Sel::pick_key(name, *feature)}),
         Some(Sel::Face { point, .. }) => json!({"face": [point.x, point.y, point.z]}),
         Some(_) => return Err(tr!(app, "ui.model_gdt.pick_plane").into()),
+        None if k.edited_plane().is_some() => Value::Null,
         None => match on(app, k, inputs).map(|(on, _)| on) {
             Some(On::Plane(_)) => return Ok(Vec::new()),
             Some(On::View(view)) => json!({"view": view}),
             None => return Err(tr!(app, "ui.model_gdt.pick_plane").into()),
         },
     };
+    if let Some(plane) = k.edited_plane() {
+        let mut set = json!({"offset_mm": offset_mm(app, k)?});
+        if !source.is_null() {
+            set["on"] = source;
+        }
+        return Ok(vec![(PLANE_EDIT.to_string(), json!({"plane": plane, "set": set}))]);
+    }
     let mut params = json!({"component": component(app, k, inputs), "on": source});
     // A construction plane picked by its id names the annotation plane as before: by its name.
     if let Some(Sel::Plane { name, feature: Some(_) }) = picked {
         params["name"] = json!(name);
     }
     Ok(vec![(PLANE.to_string(), params)])
+}
+
+/// The distance typed for the edited plane, in mm.
+fn offset_mm(app: &SolveApp, k: &Tool) -> Result<f64, String> {
+    crate::length_input::eval(&app.session.doc, &k.offset, solidcraft_engine::doc::expr::Kind::Length)
+        .ok()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| tr!(app, "ui.model_gdt.offset_length").to_string())
 }
 
 /// The commands OK runs: the new view plane's `annotation.plane.add` when it goes on one (its
@@ -747,6 +807,7 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
             _ => None,
         };
         if (app.session.annotating() || k.what == What::Plane)
+            && k.edited_plane().is_none()
             && plane.is_some()
             && plane != app.session.annotation_plane_active()
             && let Err(why) = app.run("annotation.begin", json!({ "plane": plane }))
@@ -854,10 +915,15 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
 /// The plane Annotation Plane makes or makes active, as it lies now: a picked origin or
 /// construction plane's, else the one chosen. A picked face shows itself picked.
 fn shown_plane(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Plane> {
+    // An edited plane shows where Offset takes it.
+    let edited = k.edited_plane().and_then(|id| app.session.doc.annotations.plane(id)).map(|p| solidcraft_engine::plane_offset(&p.on));
+    let typed = edited.and_then(|_| offset_mm(app, k).ok());
     match selection::items(inputs, 0).first() {
-        Some(Sel::Plane { name, feature }) => crate::dialogs::plane_of_pick(&app.session, name, *feature),
+        Some(Sel::Plane { name, feature }) => {
+            crate::dialogs::plane_of_pick(&app.session, name, *feature).map(|plane| plane.offset(typed.unwrap_or(0.0)))
+        }
         Some(_) => None,
-        None => on(app, k, inputs).map(|(_, plane)| plane),
+        None => on(app, k, inputs).map(|(_, plane)| plane.offset(typed.zip(edited).map_or(0.0, |(to, from)| to - from))),
     }
 }
 
@@ -1273,5 +1339,39 @@ mod tests {
         let made = h.app.session.doc.annotations.planes.last().unwrap();
         assert!(matches!(made.on, solidcraft_engine::doc::annotations::PlaneSource::Face { .. }), "it follows the face");
         assert_eq!(h.app.session.annotation_plane_active(), Some(made.id));
+    }
+
+    /// #36554: Edit Plane opens the tool with the plane's present values; OK sets it back, or lays it
+    /// on what On picked, in one undo step, and makes nothing and enters no mode.
+    #[test]
+    fn edit_plane_sets_a_plane_back_and_lays_it_on_another_face() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let front = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}, "offset_mm": 5})).unwrap()["plane"].as_u64().unwrap();
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::AnnotationPlane { id: front });
+        let item = menu.into_iter().find(|i| i.id == "ui.editAnnotationPlane").unwrap();
+        crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        h.frames(2);
+        let open = |h: &Harness| {
+            let d = h.app.dialog.as_ref().unwrap();
+            let DialogKind::ModelGdt(k) = &d.kind else { panic!("the plane tool opens") };
+            ((**k).clone(), d.inputs.clone())
+        };
+        let (mut k, mut inputs) = open(&h);
+        assert_eq!((k.offset.as_str(), k.command()), ("5 mm", PLANE_EDIT));
+        k.offset = "nothing".into();
+        assert!(commands(&h.app, &k, &inputs).is_err(), "a distance that is none");
+        k.offset = "2 cm".into();
+        assert_eq!(commands(&h.app, &k, &inputs).unwrap(), [(PLANE_EDIT.to_string(), json!({"plane": front, "set": {"offset_mm": 20.0}}))]);
+        let shown = shown_plane(&h.app, &k, &inputs).unwrap();
+        assert!((shown.origin.y.abs() - 20.0).abs() < 1e-9, "the preview shows it there: {shown:?}");
+        let steps = h.app.session.undo.len();
+        run(&mut h.app, &k, &inputs).unwrap();
+        inputs[0].items = vec![face(0.0, 20.0, 15.0)];
+        run(&mut h.app, &k, &inputs).unwrap();
+        assert_eq!((h.app.session.undo.len(), h.app.session.doc.annotations.planes.len()), (steps + 2, 1));
+        let on = &h.app.session.doc.annotations.planes[0].on;
+        assert!(matches!(on, solidcraft_engine::doc::annotations::PlaneSource::Face { offset_mm, .. } if *offset_mm == 20.0), "{on:?}");
+        assert!(!h.app.session.annotating(), "editing a plane doesn't annotate on it");
     }
 }

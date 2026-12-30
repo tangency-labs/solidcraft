@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ui.model_gdt.edit_plane": "تحرير المستوى",
+    "ui.model_gdt.keep_plane": "اختر المستوى أو الوجه المستوي الذي يقع عليه، أو غيّر الإزاحة فقط. تنتقل معه كل التعليقات التوضيحية التي عليه.",
+    "ui.model_gdt.move_plane": "ينقل «موافق» المستوى إلى هناك مع كل التعليقات التوضيحية التي عليه.",
+    "ui.model_gdt.offset_length": "يجب أن تكون الإزاحة طولًا."
+  },
+  "de": {
+    "ui.model_gdt.edit_plane": "Ebene bearbeiten",
+    "ui.model_gdt.keep_plane": "Wählen Sie die Ebene oder ebene Fläche, auf der sie liegen soll, oder ändern Sie nur den Versatz. Alle Anmerkungen darauf gehen mit.",
+    "ui.model_gdt.move_plane": "OK legt die Ebene mit allen Anmerkungen dorthin.",
+    "ui.model_gdt.offset_length": "Der Versatz muss eine Länge sein."
+  },
+  "en": {
+    "ui.model_gdt.edit_plane": "Edit Plane",
+    "ui.model_gdt.keep_plane": "Pick the plane or planar face it is to lie on, or change only Offset. All annotations on it move with it.",
+    "ui.model_gdt.move_plane": "OK moves the plane there, with all annotations on it.",
+    "ui.model_gdt.offset_length": "Offset must be a length."
+  },
+  "he": {
+    "ui.model_gdt.edit_plane": "עריכת מישור",
+    "ui.model_gdt.keep_plane": "בחרו את המישור או הפאה המישורית שעליהם הוא יונח, או שנו רק את ההיסט. כל הביאורים שעליו זזים איתו.",
+    "ui.model_gdt.move_plane": "אישור מעביר לשם את המישור עם כל הביאורים שעליו.",
+    "ui.model_gdt.offset_length": "ההיסט חייב להיות אורך."
+  },
+  "ja": {
+    "ui.model_gdt.edit_plane": "平面を編集",
+    "ui.model_gdt.keep_plane": "配置先の平面または平らな面を選択するか、オフセットだけを変更します。平面上の注記はすべて一緒に移動します。",
+    "ui.model_gdt.move_plane": "OK を押すと、平面が注記ごとそこへ移動します。",
+    "ui.model_gdt.offset_length": "オフセットには長さを入力してください。"
+  },
+  "ko": {
+    "ui.model_gdt.edit_plane": "평면 편집",
+    "ui.model_gdt.keep_plane": "평면이 놓일 평면이나 평평한 면을 선택하거나 간격띄우기만 변경하세요. 평면에 있는 모든 주석이 함께 이동합니다.",
+    "ui.model_gdt.move_plane": "확인을 누르면 평면이 모든 주석과 함께 그곳으로 이동합니다.",
+    "ui.model_gdt.offset_length": "간격띄우기는 길이여야 합니다."
+  },
+  "vi": {
+    "ui.model_gdt.edit_plane": "Chỉnh sửa mặt phẳng",
+    "ui.model_gdt.keep_plane": "Chọn mặt phẳng hoặc mặt phẳng của vật thể để đặt nó lên, hoặc chỉ đổi độ lệch. Mọi chú thích trên đó di chuyển theo.",
+    "ui.model_gdt.move_plane": "OK chuyển mặt phẳng đến đó cùng mọi chú thích trên đó.",
+    "ui.model_gdt.offset_length": "Độ lệch phải là một độ dài."
+  },
+  "zh": {
+    "ui.model_gdt.edit_plane": "编辑平面",
+    "ui.model_gdt.keep_plane": "选择它要位于的平面或平整面，或只更改偏移。其上的所有注释会随之移动。",
+    "ui.model_gdt.move_plane": "确定后，平面及其上的所有注释会移到该处。",
+    "ui.model_gdt.offset_length": "偏移必须是长度。"
+  }
+}

@@ -52,6 +52,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::model_gdt::annotate_on(app, plane);
             }
         }
+        "ui.editAnnotationPlane" => {
+            if let Some(plane) = id_of(p, "plane") {
+                crate::model_gdt::edit_plane(app, plane);
+            }
+        }
         "ui.deleteAnnotationPlane" => {
             if let Some(plane) = id_of(p, "plane")
                 && let Err(why) = app.run("annotation.plane.delete", json!({ "plane": plane }))
