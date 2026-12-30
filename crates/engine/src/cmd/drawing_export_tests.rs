@@ -35,6 +35,29 @@ fn refused(s: &mut Session, p: Value) -> String {
     s.execute(CMD, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"))
 }
 
+#[test]
+fn a_shaded_view_missing_a_chosen_part_refuses_export_before_writing() {
+    let folder = Folder::new("drawing-export-tessellation");
+    for mixed in [true, false] {
+        let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(mixed);
+        for format in ["svg", "dxf", "pdf", "png"] {
+            let path = folder.path(&format!("sheet.{format}"));
+            let why = refused(&mut s, json!({"sheet": ids::encode(sheet), "format": format, "path": path}));
+            assert!(why.contains(&ids::encode(view)) && why.contains("Broken") && why.contains("missing boss boundary"), "{why}");
+            assert!(!std::path::Path::new(&path).exists());
+        }
+    }
+}
+
+#[test]
+fn a_failed_part_hidden_in_the_view_does_not_block_export() {
+    let (mut s, sheet, view) = crate::drawing_scene::tests::shaded_with_failed_part(true);
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"hide_bodies": [{"body": "Broken"}]}}));
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    assert_eq!(reply["views"][0]["status"], "drawn");
+    assert!(reply["svg"].as_str().unwrap().contains("<image"));
+}
+
 /// The scene of sheet `sheet` of the drawing open, built at once.
 fn sheet_scene(s: &Session, sheet: u64) -> solidcraft_geom::paper::Scene {
     let d = s.drawing("test").unwrap().clone();
@@ -3332,6 +3355,38 @@ fn the_same_drawing_made_again_exports_the_same_bytes() {
     let first = export();
     // Each build sorts its two views either way round: twelve all agreeing by chance is 1 in 2048.
     for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
+}
+
+/// The same holds for all that is drawn on the views and the sheet: marks, dimensions, labels, notes
+/// and tables have random ids too.
+#[test]
+fn a_dimensioned_drawing_made_again_exports_the_same_bytes() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            for x in [-15, 0, 15] {
+                run(s, "solid.cylinder", json!({"diameter": 5, "height": 24, "base": [x, 4, -4], "operation": "cut"}));
+            }
+            let top = run(s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 180]}));
+            let line = json!({"kind": "full", "points": [[-30, 4], [30, 4]], "arrows": "right"});
+            run(s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+            run(s, "drawing.auto_center_mark.set", json!({"view": top["view"], "enabled": true}));
+            run(s, "drawing.dimension.from_model", json!({"view": top["view"]}));
+            // The last two fill one box: only what they say tells them apart.
+            for (at, content) in [([60, 60], "ONE"), ([90, 60], "TWO"), ([60, 50], "88"), ([60, 50], "00")] {
+                run(s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": at, "content": content}));
+            }
+            for kind in ["parts_list", "revision"] {
+                run(s, "drawing.table.add", json!({"sheet": sheet, "kind": kind}));
+            }
+        })
+    };
+    let first = export();
+    for kind in ["dimension", "centre_mark", "note", "parts_list", "revision_table"] {
+        assert!(first.contains(&format!("data-kind=\"{kind}\"")), "the sheet has a {kind}");
+    }
+    for _ in 0..3 {
         assert_eq!(export(), first);
     }
 }

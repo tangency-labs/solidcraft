@@ -81,6 +81,67 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
+/// Which sides of a surface that stops short of another it is extended at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortSides {
+    /// Every one that comes to the other: along a line the other is cut on, or down on the other
+    /// itself where the surface cuts it only as far as it reaches.
+    Every,
+    /// The one nearest the other alone.
+    Nearest,
+}
+
+/// What of the other surface is at a [`FurtherSide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OtherThere {
+    /// A line it is cut along: the surface lies on one surface, which cuts with all of itself,
+    /// extended, also where its sides stop short.
+    Cut,
+    /// The other as it was: the surface's faces lie on several surfaces, and it cuts only where it
+    /// reaches.
+    Uncut,
+}
+
+/// A side of a surface besides the one nearest another ([`ShortSides::Nearest`]) that stops short
+/// of the other: what a trim that extends every side made of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FurtherSide {
+    /// Which of the two surfaces it is a side of, as the trim's messages name it (`first`,
+    /// `second`).
+    pub surface: &'static str,
+    /// The middle of the side (of the first, where there are several); `None` where they couldn't
+    /// be told.
+    pub at: Option<Vec3>,
+    /// Why the surface is not extended there; `None` where it is.
+    pub left_short: Option<String>,
+    /// Whether the surface is not extended at its side nearest the other: that side can't be, or
+    /// would come down beside the other and meet nothing, so extended there alone the two don't
+    /// meet.
+    pub nearest_let_go: bool,
+    /// What of the other is there.
+    pub there: OtherThere,
+}
+
+impl FurtherSide {
+    /// What a feature says where the surface is left short at this side: which side and why, and
+    /// where the other is cut there, that the two don't meet. `None` where it is extended.
+    #[must_use]
+    pub fn note(&self) -> Option<String> {
+        let why = self.left_short.as_ref()?;
+        let at = self.at.map_or_else(|| "another side".to_string(), |p| format!("its side at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z));
+        Some(match self.there {
+            OtherThere::Cut => format!(
+                "the {} surface is extended at one side only: {at} stops short of the other too, where the other is cut, but is left short: {why}; \
+                 the other's cut there has no edge to meet",
+                self.surface
+            ),
+            OtherThere::Uncut => {
+                format!("the {} surface is not extended at every side: {at} heads toward the other too, but is left short: {why}", self.surface)
+            }
+        })
+    }
+}
+
 /// Which of an edge's two faces an unequal chamfer's first size is along: the one whose outward
 /// normal, at the middle of the edge, leans most along a direction, or the one sewn from a surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -285,23 +346,45 @@ pub struct ThickWall {
     pub thickness: f64,
     /// The wall asked for.
     pub asked: f64,
+    /// How far in the face had to move for it: the whole wall, or the part of it on that side.
+    pub moved: f64,
+}
+
+impl ThickWall {
+    /// This wall with `more` grown on its other side, as asked: a shell to both sides.
+    #[must_use]
+    pub fn grown_by(self, more: f64) -> Self {
+        Self { thickness: self.thickness + more, asked: self.asked + more, ..self }
+    }
 }
 
 impl std::fmt::Display for ThickWall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // to a hundredth: a place to look at, not a number to model with
         let place = |v: f64| crate::fit::trimmed_mm((v * 100.0).round() / 100.0 + 0.0);
-        let asked = crate::fit::trimmed_mm(self.asked);
+        let (asked, moved) = (crate::fit::trimmed_mm(self.asked), crate::fit::trimmed_mm(self.moved));
         let face = self.face.map_or_else(|| "a face".to_owned(), |i| format!("face {i}"));
         write!(
             f,
-            "the wall under {face} is {:.2} mm thick at ({}, {}, {}), not {asked} mm: that face cannot be moved in by {asked} mm, so the body stays solid under it",
+            "the wall under {face} is {:.2} mm thick at ({}, {}, {}), not {asked} mm: that face cannot be moved in by {moved} mm, so the body stays solid under it",
             self.thickness,
             place(self.at.x),
             place(self.at.y),
             place(self.at.z)
         )
     }
+}
+
+/// Two faces Surface Offset moved through each other (tangency-labs/solidcraft#40106): they share no
+/// edge, so nothing trims their offsets where they cross, and the new sheet passes through itself.
+/// Said with the result, which is built as asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffsetsCross {
+    /// The two faces whose offsets cross, by index in the face order of the body they were picked
+    /// on, ascending.
+    pub faces: [usize; 2],
+    /// A point where the offsets cross.
+    pub at: Vec3,
 }
 
 /// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
@@ -406,6 +489,9 @@ impl std::fmt::Display for OffsetKeptApart {
             "EndpointMismatch" => Some("an edge does not reach its corner"),
             defect if defect.contains("collapsed") => Some("a face closes to nothing there"),
             defect if defect.contains("turns over") => Some("the neighbouring faces' offsets meet past that edge"),
+            defect if defect.contains("runs on past") => {
+                Some("its offset runs through another face's offset and out past that face, so where it ends is not decided")
+            }
             defect if defect.contains("lamina convention") => Some("a corner at a free edge could not be solved"),
             _ => None,
         };
@@ -583,6 +669,17 @@ pub enum TrimKeep<'a> {
     /// The regions the points pick (a region: the pieces that hang together once the tool has
     /// cut the body, each picked by the piece nearest a point).
     Regions(&'a [Vec3]),
+    /// [`TrimKeep::Regions`] at the points `at`, of a body the tool has to cut whole: its corners
+    /// `off` from what is kept. A bounded tool face that parts less (it cuts one of several walls
+    /// through and ends on that wall's rim) is continued to the others. This asks for the
+    /// continuation and promises no more: where the tool misses a wall altogether, that wall comes
+    /// back whole if a point picks it, so the caller checks how far the result reaches.
+    CutOff {
+        /// The points that pick what is kept, on the body itself.
+        at: &'a [Vec3],
+        /// Corners of the body, on it as well.
+        off: &'a [Vec3],
+    },
 }
 
 impl TrimKeep<'_> {
@@ -590,7 +687,7 @@ impl TrimKeep<'_> {
     pub fn points(&self) -> &[Vec3] {
         match self {
             TrimKeep::Side(p) => std::slice::from_ref(p),
-            TrimKeep::Regions(at) => at,
+            TrimKeep::Regions(at) | TrimKeep::CutOff { at, .. } => at,
         }
     }
 }
@@ -670,6 +767,15 @@ pub trait Modelling: Backend {
     /// that does not say gives none.
     fn shell_with_walls(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, Vec<ThickWall>), Self::Error> {
         self.shell(body, open, thickness).map(|made| (made, Vec::new()))
+    }
+    /// The body hollowed with walls of `thickness` grown out of its faces, open at the faces nearest
+    /// `open`. Its history is over the body twice: the walls' outside and what is left of the opened
+    /// faces from the first, the walls' inside, where the faces were, from the second. With each
+    /// place where it left the wall thicker than asked, in a hollow of the body. A kernel without
+    /// such a shell gives none.
+    #[allow(clippy::type_complexity)]
+    fn shell_outward(&self, _body: &Self::Form, _open: &[Vec3], _thickness: f64) -> Result<Option<(Self::Form, Vec<ThickWall>)>, Self::Error> {
+        Ok(None)
     }
     /// A sheet thickened to `thickness`, to both sides when `symmetric`.
     fn thicken(&self, sheet: &Self::Form, thickness: f64, symmetric: bool) -> Result<Self::Form, Self::Error>;
@@ -752,6 +858,15 @@ pub trait Modelling: Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell of 6 to both sides is 3 each way: a wall one half left 5.5 thick is 8.5 with the other
+    /// half, not 6, and its face had to move by 3.
+    #[test]
+    fn a_thick_wall_of_a_shell_to_both_sides_counts_both_halves() {
+        let half = ThickWall { face: Some(4), at: Vec3::new(0.0, 1.0, -3.0), thickness: 5.5, asked: 3.0, moved: 3.0 };
+        let said = half.grown_by(3.0).to_string();
+        assert!(said.starts_with("the wall under face 4 is 8.50 mm thick at (0, 1, -3), not 6 mm: that face cannot be moved in by 3 mm"), "{said}");
+    }
 
     /// The notes for faces the joined offset cannot take as they are (#32959: kept apart, never
     /// refused) say why in the user's words, naming the face or edge, and point at nothing the
