@@ -8356,9 +8356,10 @@ fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
         let why = got.notices.iter().find_map(|n| if let WeldNotice::OtherSideNotBuilt { why } = n { Some(why.clone()) } else { None });
         (beads, why)
     };
-    // the V: 2 wide at its root, 10 at the top, 5 deep; 3 deep it is 10 - 2 * 4 * 3 / 5 = 5.2 wide
-    // at its root
-    let (deep, shallow) = ((2.0 + 10.0) / 2.0 * 5.0 * 100.0, (5.2 + 10.0) / 2.0 * 3.0 * 100.0);
+    // the V: 2 wide at its root, 10 at the top, 5 deep. The plates stand 2 apart, so a depth of 3 fills
+    // the other V from its root on (W412), z 5 to 2, where it is 2 + 2 * 4 * 3 / 5 = 6.8 wide: against the
+    // arrow side's bead, not across the open gap below it
+    let (deep, shallow) = ((2.0 + 10.0) / 2.0 * 5.0 * 100.0, (2.0 + 6.8) / 2.0 * 3.0 * 100.0);
     let near = |got: &[[f64; 3]], want: &[[f64; 3]]| {
         got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() <= 1e-6 * w.max(1.0))
     };
@@ -8366,7 +8367,7 @@ fn an_other_side_read_from_the_arrow_side_s_faces_is_told_not_dropped() {
     assert!(near(&beads, &[[deep, 5.0, 10.0]]), "{beads:?}");
     assert_eq!(why.as_deref(), Some(super::FAR_SIDE_IS_FILLED));
     let (beads, why) = weld(vec![("groove", groove)]);
-    assert!(near(&beads, &[[deep, 5.0, 10.0], [shallow, 0.0, 3.0]]), "{beads:?}");
+    assert!(near(&beads, &[[deep, 5.0, 10.0], [shallow, 2.0, 5.0]]), "{beads:?}");
     assert_eq!(why, None);
 }
 
@@ -8393,7 +8394,7 @@ fn an_other_side_wholly_inside_a_third_part_is_told() {
     assert_eq!(why, None);
     let (beads, volume, why) = weld(&[("web", &web), ("plate", &plate), ("filler", &filler)]);
     assert!(beads == 1 && (volume - 1250.0).abs() < 1e-3, "{beads} beads, {volume}");
-    assert!(why.is_some_and(|why| why.contains("no weld metal is left here")), "the other side is told");
+    assert!(why.as_deref().is_some_and(|why| why.contains("no weld metal is left here")), "the other side is told: {why:?}");
 }
 
 /// An other side's bead that lies wholly in the arrow side's leaves nothing once it is cut back:

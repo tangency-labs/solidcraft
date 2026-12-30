@@ -398,6 +398,40 @@ fn bead_rows_round_a_shaft_are_laid_in_lengths_f089() {
     }
 }
 
+/// The sides of a window or of a notch in the rim are no sides of the face: a row in lengths on half a
+/// shaft keeps its place and its length. The half (radius 40, 100 long) is 40 pi = 125.66 round and open,
+/// so three lengths of 15 every 40 lie at 0 to 15, 40 to 55 and 80 to 95 from a side. The cut-out, 12 wide
+/// in the middle, lies from 56.8 to 68.9 whichever side they start from, between two lengths: it takes
+/// nothing. (The row ran from the cut-out on.)
+#[test]
+fn a_window_or_a_notch_in_half_a_shaft_leaves_the_lengths_where_they_are() {
+    use cad_geom::det::DetMath;
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 40.0, 100.0).unwrap();
+    let away = box_solid(Vec3::new(-41.0, -41.0, -1.0), Vec3::new(0.0, 41.0, 101.0)).unwrap();
+    let half = solidcraft_kernel::boolean(&shaft, &away, BoolOp::Cut).unwrap().unwrap();
+    // a point of the half at mid-height, that far round from its middle
+    let pick = |angle: f64| [40.0 * angle.det_cos(), 40.0 * angle.det_sin(), 50.0];
+    let lay = |part: &Body, at: [f64; 3]| {
+        let row = in_lengths(3, 15.0, 40.0);
+        surfacing_in_lengths(part, &[at], None, &in_rows(2.0, 1), Some(&row), &WeldSettings::default(), Level::C).unwrap()
+    };
+    let cut = |z: [f64; 2]| {
+        let tool = box_solid(Vec3::new(30.0, -6.0, z[0]), Vec3::new(41.0, 6.0, z[1])).unwrap();
+        solidcraft_kernel::boolean(&half, &tool, BoolOp::Cut).unwrap().unwrap()
+    };
+    for at in [pick(1.0), pick(-1.0)] {
+        let whole = lay(&half, at);
+        check(&whole.layers[0], "half a shaft");
+        for (what, part) in [("window", cut([40.0, 60.0])), ("notch", cut([80.0, 101.0]))] {
+            let got = lay(&part, at);
+            check(&got.layers[0], what);
+            assert!(!got.rows[0].closed && (got.rows[0].length - 40.0 * PI).abs() < 1e-6, "{what} {at:?}: {:?}", got.rows);
+            assert_eq!(got.layers[0].lumps().unwrap().len(), 3, "{what} {at:?}");
+            close(volume(&got.layers[0]), volume(&whole.layers[0]), 1e-5, what);
+        }
+    }
+}
+
 /// N1: the shaft of the test above, its rings 20 pi round: a From/To of 5 pi from 17.5 pi on runs 2.5 pi on over the ring's start, in
 /// one piece as much metal as anywhere else (it stopped at the start, half of it), and so do two lengths of 2.5 pi every 5 pi in one
 /// of 7.5 pi, 17.5 to 20 and 22.5 to 25.

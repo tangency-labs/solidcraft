@@ -273,7 +273,8 @@ impl Turned {
     }
 
     /// Where the face starts round the axis and how far it goes on, in radians from the pick: from side
-    /// to side, or all the way round from the pick.
+    /// to side, or all the way round from the pick. Its sides are those of the turn it has nothing in: at
+    /// any other angle one of its edges passes, also over a window in it or a notch in its rim.
     fn sweep(&self, part: &Body, faces: &[usize], widest: f64) -> Result<[f64; 2]> {
         const AROUND: [f64; 2] = [0.0, TAU];
         if self.whole {
@@ -283,22 +284,39 @@ impl Turned {
             let [_, way] = affine::orthonormal_axes(self.axis, sub(p, self.origin))?;
             Ok(affine::signed_unit_angle(self.axis, self.radial, way)?.rem_euclid(TAU))
         };
-        let (mut near, mut far) = (TAU, 0.0_f64);
+        // where the edges along the face lie, and the turn each other edge passes over, on from its start
+        let (mut sides, mut passed) = (Vec::new(), Vec::new());
         for edge in part.rim_edges(faces)? {
-            let Some(line) = part.edge_curve(edge) else { continue };
-            let [t0, t1] = line.interval();
-            let at = |f: f64| line.point(t0 + (t1 - t0) * f);
-            let (Some(p), Some(q)) = (at(0.25), at(0.75)) else { continue };
-            let (p, q) = (angle(p.into())?, angle(q.into())?);
-            if (p - q).abs() * widest <= JOIN {
-                // an edge along the face, not round it: one of its sides
-                (near, far) = (near.min(p), far.max(p));
-            } else if edge_circle(part, edge).is_some_and(|c| (c.angle - TAU).abs() < 1e-9) {
+            if edge_circle(part, edge).is_some_and(|c| (c.angle - TAU).abs() < 1e-9) {
                 // (a rim all the way round, whatever is cut out of the face)
                 return Ok(AROUND);
             }
+            let Some(points) = part.edge_points(edge, JOIN) else { return bad("a face with an edge the kernel cannot follow") };
+            let (mut at, mut span): (Option<f64>, Option<[f64; 2]>) = (None, None);
+            for (_, p) in points {
+                let a = angle(p.into())?;
+                // (the short way on from the point before)
+                let a = at.map_or(a, |b| b + (a - b + PI).rem_euclid(TAU) - PI);
+                at = Some(a);
+                span = Some(span.map_or([a, a], |[lo, hi]| [lo.min(a), hi.max(a)]));
+            }
+            let Some([lo, hi]) = span else { continue };
+            if (hi - lo) * widest <= JOIN {
+                sides.push(((lo + hi) / 2.0).rem_euclid(TAU));
+            } else {
+                passed.push([lo, hi]);
+            }
         }
-        Ok(if far > 0.0 { [far - TAU, near + TAU - far] } else { AROUND })
+        sides.sort_by(f64::total_cmp);
+        let empty = |&[a, b]: &[f64; 2]| {
+            let middle = (a + b) / 2.0;
+            (b - a) * widest > JOIN && !passed.iter().any(|[lo, hi]| (middle - lo).rem_euclid(TAU) <= hi - lo)
+        };
+        let turns: Vec<[f64; 2]> = sides.iter().zip(sides.iter().skip(1)).map(|(&a, &b)| [a, b]).filter(empty).collect();
+        Ok(match (turns.first(), turns.last()) {
+            (Some([near, _]), Some([_, far])) => [far - TAU, near + TAU - far],
+            _ => AROUND,
+        })
     }
 
     /// The stretch of the course the rows cover: the face's own, or with `cut` all of `room`, never
