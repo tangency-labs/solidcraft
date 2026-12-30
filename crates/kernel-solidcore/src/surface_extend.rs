@@ -3989,7 +3989,7 @@ fn whole_seams(piece: Piece, faces: &[usize], split_before: &[[f64; 3]], tol: f6
 /// `faces` and one other face, the faces named by `name`.
 fn split_seams(r: &brep::Brep, name: impl Fn(usize) -> Option<usize>, faces: &[usize]) -> Vec<usize> {
     let mut seam_of = BTreeMap::new();
-    for (pair, edges) in seams(r, name) {
+    for (pair, edges) in named_seams(r, name) {
         if faces.contains(&pair.0) || faces.contains(&pair.1) {
             seam_of.extend(edges.into_iter().filter(|e| r.edges.get(*e).is_some_and(|e| e.uses.len() == 2)).map(|e| (e, pair)));
         }
@@ -4028,7 +4028,7 @@ fn not_as_before(body: &Body, out: &Body, alone: &BTreeMap<usize, Body>) -> Resu
     let history = out.history().ok_or_else(|| failed("bounds", "the faces sewn back can't be told apart"))?;
     let was: Vec<usize> =
         history.faces.iter().map(own_face).collect::<Option<_>>().ok_or_else(|| failed("bounds", "the faces sewn back can't be told apart"))?;
-    let (before, now) = (seams(r, Some), seams(o, |f| was.get(f).copied()));
+    let (before, now) = (named_seams(r, Some), named_seams(o, |f| was.get(f).copied()));
     let tol = on_tolerance(body, out);
     let none = Vec::new();
     // Two faces kept share what they shared, unless the sewing split it or met another edge.
@@ -4084,7 +4084,7 @@ fn open_along_a_seam(body: &Body, out: &Body, was: &[usize], alone: &BTreeMap<us
         let on_f = |e: &brep::Edge| matches!(e.uses.as_slice(), [u] if name(u.face as usize) == Some(f));
         r.edges.iter().enumerate().filter(|(_, e)| on_f(e)).map(|(i, _)| i).collect()
     };
-    let (before, now) = (seams(r, Some), seams(o, |f| was.get(f).copied()));
+    let (before, now) = (named_seams(r, Some), named_seams(o, |f| was.get(f).copied()));
     for group in connected_faces(r) {
         let group: BTreeSet<usize> = group.into_iter().collect();
         for &f in &group {
@@ -4189,13 +4189,13 @@ fn own_face(h: &FaceProv) -> Option<usize> {
 
 /// How many edges of `r` join two different faces.
 fn joining_edges(r: &brep::Brep) -> usize {
-    seams(r, Some).values().map(Vec::len).sum()
+    named_seams(r, Some).values().map(Vec::len).sum()
 }
 
 /// The edges of `r` each two different faces share, the faces named by `name` (one it names none
 /// left out). An edge a face shares with itself (the seam of a closed surface back on its bounds)
 /// joins no two faces and is none.
-fn seams(r: &brep::Brep, name: impl Fn(usize) -> Option<usize>) -> BTreeMap<(usize, usize), Vec<usize>> {
+fn named_seams(r: &brep::Brep, name: impl Fn(usize) -> Option<usize>) -> BTreeMap<(usize, usize), Vec<usize>> {
     let mut pairs: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for (i, e) in r.edges.iter().enumerate() {
         let faces: BTreeSet<usize> = e.uses.iter().filter_map(|u| name(u.face as usize)).collect();
