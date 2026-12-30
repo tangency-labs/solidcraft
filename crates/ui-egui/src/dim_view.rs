@@ -1134,7 +1134,10 @@ struct Placement {
 }
 
 fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
-    let tool = app.tool.as_ref().filter(|t| t.kind == crate::tools::Kind::Dimension && !t.picks.is_empty())?;
+    let tool = app
+        .tool
+        .as_ref()
+        .filter(|t| t.kind == crate::tools::Kind::Dimension && !t.picks.is_empty() && (!t.three_point_angle || t.picks.len() == 3))?;
     let at = tool.hover.as_ref()?.0;
     let radial_diameter = radial_curve_default(app, &tool.picks).and(RADIAL_MODE.with(std::cell::Cell::get));
     let orientation = tool.dimension_orientation;

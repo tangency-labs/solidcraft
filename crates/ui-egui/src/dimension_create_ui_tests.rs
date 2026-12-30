@@ -6836,7 +6836,7 @@ fn default_two_point_dimension_still_pins_text_when_clicking_a_third_point_or_mi
     h.step(&json!({"click": {"world": [20, 30, 0]}})).unwrap();
     h.frames(2);
     assert!(crate::dim_view::editing() && crate::dim_view::live().is_none(), "clicking a third point pins the distance text");
-    assert!(h.app.status.as_ref().is_none_or(|(_, err)| !err), "no error on third point placement: {:?}", h.app.status);
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, err)| !err), "no error on third point placement: {:?}", h.app.status);
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(3);
     let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
@@ -6860,7 +6860,7 @@ fn default_two_point_dimension_still_pins_text_when_clicking_a_third_point_or_mi
     h.step(&json!({"click": {"world": [20, -25, 0]}})).unwrap();
     h.frames(2);
     assert!(crate::dim_view::editing() && crate::dim_view::live().is_none(), "clicking a line midpoint pins the distance text");
-    assert!(h.app.status.as_ref().is_none_or(|(_, err)| !err), "no error on midpoint placement: {:?}", h.app.status);
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, err)| !err), "no error on midpoint placement: {:?}", h.app.status);
 }
 
 /// #10137: preselecting three bare sketch points and starting Sketch Dimension creates an angle
@@ -6928,6 +6928,11 @@ fn three_point_angle_palette_option_picks_three_points_and_drives_angle() {
     h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
     h.frames(2);
     assert!(!crate::dim_view::editing(), "second click holds vertex and waits for third point");
+    // Clicking empty sketch space after two picks must not place a two-point distance dimension.
+    h.step(&json!({"click": {"world": [15, -20, 0]}})).unwrap();
+    h.frames(2);
+    assert!(!crate::dim_view::editing(), "empty-space click after two picks keeps waiting for third point");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(2), "two picks stay held until third point");
     h.step(&json!({"click": {"world": [0, 30, 0]}})).unwrap();
     h.frames(2);
     assert!(crate::dim_view::editing(), "third click opens the live angle draft");
@@ -6944,4 +6949,29 @@ fn three_point_angle_palette_option_picks_three_points_and_drives_angle() {
         })
         .expect("three-point angle constraint created");
     assert!((angle - 45.0).abs() < 1e-4, "expected 45 deg, got {angle}");
+
+    // Clicking a foreign-sketch curve in three-point angle mode must not project it or add an undo step.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[-40, -10], [-40, 20]], "connect": false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.app.cam.target = cad_values::Vec3::new(-20.0, 5.0, 0.0);
+    h.settle();
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(2);
+    crate::dim_view::set_three_point_angle(&mut h.app, true);
+    h.frames(2);
+    let undo_before = h.app.session.undo.len();
+    let curves_before = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().curves.len();
+    h.step(&json!({"click": {"world": [-40, 5, 0]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.undo.len(), undo_before, "foreign curve click adds no undo step in 3-point angle mode");
+    assert_eq!(
+        h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().curves.len(),
+        curves_before,
+        "foreign curve click projects no curve in 3-point angle mode"
+    );
 }

@@ -1236,11 +1236,13 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
         }
         AnglePoints { a, vertex, b, value } => {
             let pv = s.p(vertex);
-            let (la, da) = cad_geom::sketch::apart_along(pv, s.p(a), None);
-            let (lb, db) = cad_geom::sketch::apart_along(pv, s.p(b), None);
+            let da = cad_geom::sketch::line_direction(pv, s.p(a)).unwrap_or(Vec2::X);
+            let db = cad_geom::sketch::line_direction(pv, s.p(b)).unwrap_or(Vec2::X);
             let ang = cad_geom::label_place::direction(db) - cad_geom::label_place::direction(da);
-            let scale = 0.5 * (la + lb);
-            out.push(wrap_angle(ang - value) * scale.max(1e-6));
+            let orig_a = s.sk.point(vertex).zip(s.sk.point(a)).map_or(1.0, |(v, p)| cad_geom::sketch::apart_along(v, p, None).0);
+            let orig_b = s.sk.point(vertex).zip(s.sk.point(b)).map_or(1.0, |(v, p)| cad_geom::sketch::apart_along(v, p, None).0);
+            let scale = (0.5 * (orig_a + orig_b)).max(1.0);
+            out.push(wrap_angle(ang - value) * scale);
         }
         Smooth { a, b } => {
             let Some((pa, pb)) = s.sk.smooth_ends(a, b) else {

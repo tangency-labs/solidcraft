@@ -1025,7 +1025,17 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             // click that only places the text of a dimension being typed projects nothing.
             let joins = typed.is_none_or(|typed| !typed) && tool.picks.len() < max_picks;
             let hit = hit.or_else(|| {
-                let (id, curve) = if joins { project_pick(app, &hits)? } else { return None };
+                let (id, curve) = if joins {
+                    if tool.three_point_angle {
+                        let point_hits: Vec<Hit> =
+                            hits.iter().filter(|h| matches!(h, Hit::Vertex { .. } | Hit::SketchPoint { .. })).cloned().collect();
+                        project_pick(app, &point_hits)?
+                    } else {
+                        project_pick(app, &hits)?
+                    }
+                } else {
+                    return None;
+                };
                 if tool.three_point_angle && curve {
                     return None;
                 }
@@ -1096,6 +1106,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     }
                 }
             } else if !tool.picks.is_empty()
+                && (!tool.three_point_angle || tool.picks.len() == 3)
                 && let Some((at, _)) = crate::sketch_tools::without_cloud_snap(|| sketch_point_at(app, proj, pos))
             {
                 crate::sketch_tools::clear_snap();

@@ -1058,6 +1058,31 @@ fn three_point_angle_dimension_refusals_leave_sketch_unchanged() {
         assert!(s.execute("sketch.dimension", &bad_params).is_err(), "expected refusal for {bad_params}");
     }
     assert_eq!(sketch(&s).constraints.len(), before, "refusals leave sketch constraints unchanged");
+
+    // Short fixed arms must not hide a large angular mismatch under the solver tolerance.
+    let mut s_short = new_sketch();
+    let sa = run(&mut s_short, "sketch.point", json!({"point": [1e-6, 0.0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let sv = run(&mut s_short, "sketch.point", json!({"point": [0.0, 0.0]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    let sb = run(&mut s_short, "sketch.point", json!({"point": [0.0, 1e-6]}))["created"]["points"][0].as_str().unwrap().to_owned();
+    run(&mut s_short, "sketch.constraint.fix", json!({"entities": [sa.clone(), sv.clone(), sb.clone()]}));
+    assert!(
+        s_short.execute("sketch.dimension", &json!({"entities": [sa.clone(), sv.clone(), sb.clone()], "value": "60 deg"})).is_err(),
+        "short fixed arms at 90 deg must refuse a conflicting 60 deg target"
+    );
+    let ok_short = run(&mut s_short, "sketch.dimension", json!({"entities": [sa, sv, sb], "value": "90 deg", "if_redundant": "driven"}));
+    assert!((ok_short["measured"].as_f64().unwrap() - 90.0).abs() < 1e-4, "{ok_short}");
+
+    // A 3D sketch still rejects unsupported three-operand input without adding a constraint.
+    let mut s3d = new_sketch();
+    let line3d = run(&mut s3d, "sketch.line3d", json!({"points": [[0, 0, 10], [20, 0, 10]]}));
+    let pt3d_a = line3d["created"]["points"][0].as_str().unwrap().to_owned();
+    let pt3d_b = line3d["created"]["points"][1].as_str().unwrap().to_owned();
+    let before_3d = sketch(&s3d).wire_constraints.len();
+    assert!(
+        s3d.execute("sketch.dimension", &json!({"entities": [pt3d_a, "xy", pt3d_b]})).is_err(),
+        "3D sketch must refuse three-operand dimension input"
+    );
+    assert_eq!(sketch(&s3d).wire_constraints.len(), before_3d, "refused 3D three-operand call leaves constraints unchanged");
 }
 
 #[test]

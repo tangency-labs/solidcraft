@@ -7826,6 +7826,7 @@ mod workspace_menu_tests {
 
     #[test]
     fn context_menu_enables_sketch_dimension_for_three_selected_points() {
+        use solidcraft_engine::sketch::ConstraintKind;
         let mut h = crate::scenario::Harness::new();
         h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
         let p1 = h.app.run("sketch.point", json!({"point": [30, 0]})).unwrap()["created"]["points"][0].as_str().unwrap().to_owned();
