@@ -1550,6 +1550,41 @@ fn the_faces_of_a_sweep_follow_an_edit_before_it() {
     }
 }
 
+/// A new angle sends the faces again, at the points they were picked at: grown to radius 12 the drum
+/// has no face there, and the lip keeps the name it found its face by. A face picked anew, or the
+/// same place on another body, is named again.
+#[test]
+fn a_new_angle_to_the_faces_keeps_the_faces_an_earlier_change_moved() {
+    let mut s = crate::session();
+    let wire = drum_with_helix(&mut s);
+    // The drum's twin, which has the same face at the picked point.
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Twin"}));
+    lip(&mut s, &wire, "Strip", json!({}), json!({})).unwrap();
+    let id = s.doc.features.last().unwrap().id;
+    let names = |s: &Session| s.doc.feature(id).unwrap().face_names.clone();
+    let named = names(&s);
+    assert!(named.len() == 1 && !named[0].is_empty(), "{named:?}");
+    let turn = |s: &mut Session, body: &str, at: Value, angle: &str| {
+        run(s, "timeline.edit", json!({"feature": id, "set": {"orientation": {"faces": {"faces": [at], "body": body, "angle": angle}}}}));
+        assert_eq!(s.model.result(id).unwrap().error, None, "{angle}");
+    };
+    turn(&mut s, "Twin", json!([-10, 0, 15]), "10 deg");
+    let twins = names(&s);
+    assert!(twins.len() == 1 && !twins[0].is_empty() && twins != named, "another body: {twins:?}");
+    turn(&mut s, "Drum", json!([-10, 0, 15]), "20 deg");
+    assert_eq!(names(&s), named);
+
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12"}));
+    assert_eq!(s.model.result(id).unwrap().error, None);
+    turn(&mut s, "Drum", json!([-10, 0, 15]), "30 deg");
+    assert_eq!(names(&s), named, "the angle alone was changed");
+    // Leaning 30 deg from the normal, it is no longer on the radius: the angle was taken.
+    let [_, (_, points)] = long_edges(&s, "Strip");
+    assert!(points.iter().all(|p| (p.x.det_hypot(p.y) - 11.0).abs() > 1e-3));
+    turn(&mut s, "Drum", json!([-12, 0, 15]), "30 deg");
+    assert_eq!(names(&s), named, "the same face at a point it has now");
+}
+
 /// A block 40 × 40 with its top at z = 0, a bar's 2 × 1 section `Bar` standing on it at the start
 /// of an arc `arc` of radius 10 about the origin, and a line `out` that leaves the block at x = 20
 /// (sketch `Paths`).

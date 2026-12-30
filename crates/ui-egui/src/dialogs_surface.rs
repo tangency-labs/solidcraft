@@ -2520,7 +2520,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     direction.into_iter().collect(),
                     sweep_rails.next().unwrap_or_default(),
                     sweep_rails.next().unwrap_or_default(),
-                    crate::dialogs_sweep::face_sels(s, orientation, frame),
+                    crate::dialogs_sweep::face_sels(s, orientation, frame, face_names),
                 ],
             )
         }

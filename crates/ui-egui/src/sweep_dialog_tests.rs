@@ -169,6 +169,98 @@ fn square_to_faces_picks_the_faces_of_the_path_and_keeps_them_in_an_edit() {
     }
 }
 
+/// A drum of radius `r` (a parameter, 10), one turn of a helix on it (sketch `Helix`), and a 1 mm
+/// square on it where the helix starts (sketch `Lip`); the helix's curve id.
+fn drum(h: &mut Harness) -> String {
+    h.app.run("parameters.add", json!({"name": "r", "expression": "10"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": "r", "height": 40, "body_name": "Drum"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Helix"})).unwrap();
+    let turn =
+        json!({"face": [10, 0, 20], "input": "turns_and_pitch", "turns": 1, "pitch": 10, "start": {"point": [10, 0, 10]}, "end": {"angle": 0}});
+    let made = h.app.run("sketch.helix", turn).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    // The XZ sketch's y runs down world Z.
+    h.app.run("sketch.create", json!({"plane": "XZ", "name": "Lip"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [10, -10], "p1": [11, -11]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    made["wires"][0].as_str().unwrap().to_string()
+}
+
+/// A sweep square to a drum, whose radius then grows from 10 to 12: the point the face was picked
+/// at is inside the drum now. The dialog opens on the face it is, found by its name, and OK keeps
+/// the sweep on it.
+#[test]
+fn editing_a_sweep_square_to_a_face_an_earlier_change_moved_keeps_the_face() {
+    for (command, operation) in [("solid.sweep", Some("new")), ("solid.sweep", Some("join")), ("surface.sweep", None)] {
+        let mut h = Harness::new();
+        let wire = drum(&mut h);
+        let mut params = json!({"sketch": "Lip", "path_sketch": "Helix", "path": [wire], "name": "Swept",
+                                "orientation": {"faces": [[-10, 0, 15]], "body": "Drum", "angle": "5 deg"}});
+        if let Some(operation) = operation {
+            params["operation"] = json!(operation);
+        }
+        h.app.run(command, params).unwrap();
+        h.app.run("parameters.change", json!({"name": "r", "expression": "12"})).unwrap();
+        h.frames(4);
+        let f = h.app.session.doc.find_feature("Swept").unwrap().clone();
+        assert!(h.app.session.model.result(f.id).unwrap().error.is_none(), "{command} {operation:?}");
+        h.app.edit_feature(f.id);
+        h.frames(4);
+        let d = h.app.dialog.as_ref().unwrap();
+        let faces = d.inputs.iter().find(|i| i.label == "Faces").map(|i| i.items.clone()).unwrap_or_default();
+        let [Sel::Face { body, point, .. }] = faces.as_slice() else { panic!("{command} {operation:?}: {faces:?}") };
+        assert_eq!(body, "Drum", "{command} {operation:?}");
+        assert!((cad_geom::det::DetMath::det_hypot(point.x, point.y) - 12.0).abs() < 1e-6, "{command} {operation:?}: {point:?}");
+        h.settle();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{command} {operation:?}: {:?}", h.app.session.log);
+        let now = h.app.session.doc.feature(f.id).unwrap();
+        assert!(h.app.session.model.result(f.id).unwrap().error.is_none(), "{command} {operation:?}");
+        assert_eq!(now.face_names, f.face_names, "{command} {operation:?}");
+        assert_eq!(now.kind.sweep_faces().unwrap().angle, f.kind.sweep_faces().unwrap().angle, "{command} {operation:?}");
+    }
+}
+
+/// Guide rails set the profile's turn, so they can't go with Square to Faces: OK says so and leaves
+/// the dialog open, where it swept along the rails alone with the picked faces dropped.
+#[test]
+fn guide_rails_with_square_to_faces_are_refused() {
+    for command in ["solid.sweep", "surface.sweep"] {
+        let mut h = Harness::new();
+        let sketch = setup(&mut h);
+        h.app.run("solid.box", json!({"corner":[-20,0,0],"length":40,"width":10,"height":40,"body_name":"Block"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XZ","name":"R"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,0],[10,-40]],"ids":["out"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let rail = h.app.session.doc.find_feature("R").unwrap().id;
+        h.app.session.selection.clear();
+        h.step(&json!({"call":"ui.start","params":{"command":command}})).unwrap();
+        h.frames(3);
+        match &mut h.app.dialog.as_mut().unwrap().kind {
+            Kind::Sweep { opts, operation } => (opts.orientation, *operation) = (crate::dialogs_sweep::SQUARE_TO_FACES, 0),
+            Kind::Surface(Surf::Sweep(opts)) => opts.orientation = crate::dialogs_sweep::SQUARE_TO_FACES,
+            other => panic!("{other:?}"),
+        }
+        h.frames(3);
+        let side = crate::dialogs::face_sel_shown_on(&h.app.session, "Block", Vec3::new(5.0, 0.0, 20.0)).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+        d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
+        d.inputs[3].items = vec![Sel::SketchCurve { id: "out".into(), sketch: Some(rail) }];
+        let faces = d.inputs.iter().position(|i| i.label == "Faces").unwrap();
+        d.inputs[faces].items = vec![side];
+        h.frames(2);
+        let before = h.app.session.doc.features.len();
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        let said = h.app.dialog.as_ref().and_then(|d| d.error.clone().or_else(|| h.app.preview.error.clone()));
+        let error = said.unwrap_or_else(|| panic!("{command} took the rails: {:?}", h.app.session.log));
+        assert!(error.contains("guide rails set the profile's turn"), "{command}: {error}");
+        assert_eq!(h.app.session.doc.features.len(), before, "{command}");
+    }
+}
+
 #[test]
 fn a_plain_sweep_from_the_dialog_stores_no_options() {
     let mut h = Harness::new();

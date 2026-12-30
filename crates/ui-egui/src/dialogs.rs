@@ -15203,6 +15203,29 @@ pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: V
     named_refill_in(s, Some(body), name, point, false, true)
 }
 
+/// The face named `name` on `body` only, as a feature that saved it there finds it: `shown` (the saved
+/// point, in the world) is kept while it is on the face, and otherwise becomes a point of the face
+/// clear of its edges, since the command finds the face again by that point.
+pub(crate) fn moved_face_refill(s: &Session, body: &str, name: &str, shown: Vec3) -> Option<Sel> {
+    use solidcraft_engine::doc::{apply_point, mat_inverse, naming};
+
+    if name.is_empty() {
+        return None;
+    }
+    let st = s.model.state();
+    let source = st.body(body)?;
+    let placed = s.doc.body_frames_with_source(&st).into_iter().find(|(_, definition, ..)| definition == source.definition_name());
+    let (own, frame) = match &placed {
+        Some((.., frame)) => (apply_point(&mat_inverse(frame)?, shown), Some(*frame)),
+        None => (shown, None),
+    };
+    let (index, found) = naming::face_pick_on_body(&st, body, name, own)?;
+    let point = if found == own { shown } else { frame.map_or(found, |frame| apply_point(&frame, found)) };
+    let body = placed.map_or_else(|| source.name.clone(), |(world, ..)| world);
+    crate::open_meshing::session_world(s).body(&body)?;
+    Some(Sel::Face { body, index, point })
+}
+
 /// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
 /// on the body it names only, found as the feature finds it and at a point clear of the face's edges:
 /// the command finds the face again by that point. `saved` places the stored `point` where it is shown;
@@ -17642,7 +17665,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             if orientation.faces().is_some() {
                 let mut faces = crate::dialogs_sweep::faces_input();
-                faces.items = crate::dialogs_sweep::face_sels(s, orientation, &frame);
+                faces.items = crate::dialogs_sweep::face_sels(s, orientation, &frame, &f.face_names);
                 d.inputs.insert(targets::own_inputs_end(&d.inputs), faces);
             }
             let items = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();

@@ -935,6 +935,39 @@ pub struct Normal {
     pub bound: f64,
 }
 
+/// What [`Body::faces_in_balls`] is asked: a face, one of its points, and a ball about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceBall {
+    /// The record face.
+    pub face: usize,
+    /// A point on it, in the ball.
+    pub on: [f64; 3],
+    /// The middle of the ball.
+    pub centre: [f64; 3],
+    /// Its radius; 0 to ask for the normal alone.
+    pub radius: f64,
+    /// A line through its middle, as how far it runs either way of it ([`FaceInBall::beside`]).
+    pub line: [f64; 3],
+}
+
+/// What a face is like in a ball ([`Body::faces_in_balls`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceInBall {
+    /// Its outward unit normal at the ball's [`FaceBall::on`], as [`Body::face_normal_at_point`]
+    /// gives it.
+    pub normal: Normal,
+    /// No border of the face is nearer the ball's middle than this; infinite for a face without
+    /// one (a seam is none), and 0 where that is not known.
+    pub room: f64,
+    /// No point of the ball's line ([`FaceBall::line`]) is further from the face's borders than
+    /// this; infinite where they do not run beside it within the ball's radius.
+    pub beside: f64,
+    /// A proved bound of how much the normal turns (radians) between any two points of the face's
+    /// surface in the ball that are joined to [`FaceBall::on`] inside it; `None` where the kernel
+    /// has none (a blend's surface and offsets of one, a pole).
+    pub turn: Option<f64>,
+}
+
 /// The distance between two points, with its proved rounding bound
 /// (`query::api_queries::point_distance`).
 ///
@@ -3020,6 +3053,72 @@ impl Body {
         })?
     }
 
+    /// What the face of each of `balls` is like in it ([`FaceInBall`]), in their order, under one
+    /// lock and one rollback snapshot of the body: the kernel's `query::face_ball`, with each
+    /// face's borders and net made once for all its balls. `None` where the point is off its face
+    /// or has no normal, as in [`Body::face_normals_at_points`].
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an invalid face index, a coordinate that is not finite or a radius
+    /// that is not finite or negative; the kernel's error reading a face; a cancel, or the work
+    /// budget spent (the body is rolled back).
+    pub fn faces_in_balls(
+        &self,
+        order: &Order,
+        balls: &[FaceBall],
+    ) -> Result<Vec<Option<FaceInBall>>> {
+        let asked = balls
+            .iter()
+            .map(|b| {
+                if !(b.radius.is_finite() && b.radius >= 0.0) {
+                    return Err(Error::Argument);
+                }
+                let line = point(b.line)? - Point3::ZERO;
+                Ok((
+                    order::face(order, b.face)?,
+                    point(b.on)?,
+                    point(b.centre)?,
+                    line,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        with_body("faces_in_balls", self, |k, b| {
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            let mut faces = std::collections::BTreeMap::new();
+            let mut out = Vec::with_capacity(balls.len());
+            for (ball, &(f, on, centre, line)) in balls.iter().zip(&asked) {
+                k.check_cancelled("faces_in_balls")?;
+                let (uv, normal) = match face_uv_normal_in_body(k, b, f, on, tol) {
+                    Ok(Some(found)) => found,
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
+                    Ok(None) | Err(_) => {
+                        out.push(None);
+                        continue;
+                    }
+                };
+                let (mut room, mut beside, mut turn) = (f64::INFINITY, f64::INFINITY, Some(0.0));
+                if ball.radius > 0.0 {
+                    let face = match faces.entry(ball.face) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(solidcore::query::face_ball::FaceBall::of(k, b, f)?)
+                        }
+                    };
+                    room = face.room(centre);
+                    beside = face.beside(centre, line, ball.radius);
+                    turn = face.turn(centre, uv, ball.radius)?;
+                }
+                out.push(Some(FaceInBall {
+                    normal,
+                    room,
+                    beside,
+                    turn,
+                }));
+            }
+            Ok(Ok(out))
+        })?
+    }
+
     /// Where faces `a` and `b` cross at `p` (a point where they meet, as an imprint of one by the
     /// other finds it): `p` lies on both faces within `tolerance` ([`Body::point_on_face`]) and
     /// their unit normals there ([`Body::face_normal_at_point`]) are apart by more than the angle
@@ -4291,16 +4390,28 @@ pub(crate) fn face_normal_in_body(
     p: Point3,
     tol: f64,
 ) -> Result<Option<Normal>> {
+    Ok(face_uv_normal_in_body(k, b, f, p, tol)?.map(|(_, normal)| normal))
+}
+
+/// [`face_normal_in_body`] with the point's surface parameters.
+fn face_uv_normal_in_body(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    p: Point3,
+    tol: f64,
+) -> Result<Option<(solidcore::Point2, Normal)>> {
     let within = face_point_tol(k, b, f, tol)?;
     let Some(uv) = q::face_parameters_at_point(k, b, f, p, within).map_err(status)? else {
         return Ok(None);
     };
     let fu = outer_faceuse(b, f).map_err(status)??;
     let n = q::face_normal_at_uv(k, b, f, uv, fu).map_err(status)?;
-    Ok(Some(Normal {
+    let normal = Normal {
         value: array(n.value),
         bound: n.bound,
-    }))
+    };
+    Ok(Some((uv, normal)))
 }
 
 /// First exact containing face, after rejecting points outside the faces' kernel boxes
@@ -5234,6 +5345,90 @@ pub(crate) mod tests {
             for (got, want) in c.from.iter().chain(&c.to).zip(from.iter().chain(&to)) {
                 assert!((got - want).abs() <= 1e-6, "{c:?}");
             }
+        }
+    }
+
+    /// The side of a cylinder of radius 10 from z = 0 to 40, in a ball of radius 2 about (10, 0, 15):
+    /// its borders are the circles, the lower 15 away, and its seam is none. The normals in the
+    /// ball are at most asin(2 / 10) round the axis from the middle's, so 2 asin 0.2 =
+    /// 0.40271584158 apart, which they are at the ball's rim. Off the face there is no answer, and
+    /// a hostile ball is refused.
+    #[test]
+    fn a_face_in_a_ball_tells_its_borders_and_its_turn() {
+        all_fixes();
+        let drum = crate::make_cylinder([0.0; 3], 10.0, 40.0).unwrap();
+        let order = kernel_order(&drum);
+        let side = faces_at(&drum, &order, |p| p[2] > 1.0 && p[2] < 39.0);
+        let [side] = side[..] else { panic!("{side:?}") };
+        for on in [[10.0, 0.0, 15.0], [-10.0, 0.0, 15.0], [0.0, 10.0, 15.0]] {
+            let ball = FaceBall {
+                face: side,
+                on,
+                centre: on,
+                radius: 2.0,
+                line: [0.0; 3],
+            };
+            let point = FaceBall {
+                radius: 0.0,
+                ..ball
+            };
+            let off = FaceBall {
+                on: [on[0], on[1], 45.0],
+                ..ball
+            };
+            let found = drum.faces_in_balls(&order, &[ball, point, off]).unwrap();
+            let [Some(ball), Some(point), None] = found[..] else {
+                panic!("{found:?}")
+            };
+            assert!(ball.room <= 15.0 && ball.room > 14.99, "{ball:?} at {on:?}");
+            let turn = ball.turn.unwrap();
+            assert!((turn - 0.402_715_841_580_661_5).abs() < 1e-9, "{turn}");
+            for i in 0..3 {
+                assert!((ball.normal.value[i] - [on[0] / 10.0, on[1] / 10.0, 0.0][i]).abs() < 1e-9);
+            }
+            assert_eq!((point.normal, point.turn), (ball.normal, Some(0.0)));
+        }
+        // Along the lower circle, 0.1 either way: the tangent's ends are 0.1² / 20 off it.
+        let rim = FaceBall {
+            face: side,
+            on: [10.0, 0.0, 0.0],
+            centre: [10.0, 0.0, 0.0],
+            radius: 0.11,
+            line: [0.0, 0.1, 0.0],
+        };
+        let across = FaceBall {
+            line: [0.0, 0.0, 0.1],
+            radius: 0.05,
+            ..rim
+        };
+        let found = drum.faces_in_balls(&order, &[rim, across]).unwrap();
+        let [Some(rim), Some(across)] = found[..] else {
+            panic!("{found:?}")
+        };
+        assert!(
+            rim.room == 0.0 && rim.beside >= 0.0005 && rim.beside < 0.0025,
+            "{rim:?}"
+        );
+        assert_eq!(across.beside, f64::INFINITY);
+        let bad = |face: usize, on: [f64; 3], radius: f64| {
+            drum.faces_in_balls(
+                &order,
+                &[FaceBall {
+                    face,
+                    on,
+                    centre: on,
+                    radius,
+                    line: [0.0; 3],
+                }],
+            )
+        };
+        for refused in [
+            bad(9, [0.0; 3], 1.0),
+            bad(side, [f64::NAN; 3], 1.0),
+            bad(side, [0.0; 3], -1.0),
+            bad(side, [0.0; 3], f64::INFINITY),
+        ] {
+            assert!(matches!(refused, Err(Error::Argument)), "{refused:?}");
         }
     }
 

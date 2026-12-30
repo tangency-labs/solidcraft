@@ -227,6 +227,121 @@ fn paths_the_faces_do_not_carry_are_refused_with_the_place() {
     }
 }
 
+/// A slot 0.06 wide through the block, from x = 10.02 on, across a path of 40 that is first looked
+/// over every 0.1: no point of that look is over the slot. Half way over it the path is 0.03 from the
+/// top's two halves, three times what is allowed. A slot of 0.018 leaves it 0.009 off, within it.
+#[test]
+fn a_slot_across_the_path_is_found_between_two_checked_points() {
+    let block = box_solid(v(-20.0, -20.0, -20.0), v(20.0, 20.0, 0.0)).unwrap();
+    let path = [line(v(-20.0, 0.0, 0.0), v(20.0, 0.0, 0.0))];
+    let across = |wide: f64| {
+        let slot = box_solid(v(10.02, -30.0, -5.0), v(10.02 + wide, 30.0, 5.0)).unwrap();
+        let cut = crate::boolean(&block, &slot, solidcraft_kernel_api::BoolOp::Cut).unwrap().unwrap();
+        let mut tops = at(&cut, v(-10.0, 0.0, 0.0));
+        tops.extend(at(&cut, v(15.0, 0.0, 0.0)));
+        assert_eq!(tops.len(), 2);
+        sweep_over_faces(&cut, &tops, &path, 0.0)
+    };
+    let e = across(0.06).unwrap_err().to_string();
+    assert!(e.contains("leaves the picked faces: at (10.0") && e.contains("the most allowed is 0.01 mm"), "{e}");
+    assert_eq!(across(0.018).unwrap(), SweepOrientation::Direction(Vec3::Z));
+}
+
+/// Over the rounded edge of a block, radius 2, the normal turns with the path's quarter turn: at
+/// `a` past the start of it, it leans by a / 2.
+#[test]
+fn a_path_over_a_rounded_edge_is_followed() {
+    let block = box_solid(v(-20.0, -20.0, -20.0), v(0.0, 20.0, 0.0)).unwrap();
+    let round = crate::fillet(&block, &[Vec3::ZERO], 2.0).unwrap();
+    let path = [
+        line(v(-10.0, 0.0, 0.0), v(-2.0, 0.0, 0.0)),
+        PathSeg::Arc { a: v(-2.0, 0.0, 0.0), center: v(-2.0, 0.0, -2.0), axis: Vec3::Y, angle: FRAC_PI_2 },
+        line(v(0.0, 0.0, -2.0), v(0.0, 0.0, -10.0)),
+    ];
+    let faces: Vec<usize> =
+        [v(-10.0, 0.0, 0.0), v(-2.0 + 2f64.sqrt(), 0.0, -2.0 + 2f64.sqrt()), v(0.0, 0.0, -10.0)].iter().flat_map(|p| at(&round, *p)).collect();
+    assert_eq!(faces.len(), 3);
+    let SweepOrientation::Stations(runs) = sweep_over_faces(&round, &faces, &path, 0.0).unwrap() else { panic!("it turns") };
+    for s in runs.iter().flatten() {
+        let (sin, cos) = ((s.along - 8.0) / 2.0).clamp(0.0, FRAC_PI_2).det_sin_cos();
+        assert!((s.normal - v(sin, 0.0, cos)).len() < 1e-6, "{s:?}");
+    }
+}
+
+/// Along the very border of a rounding the kernel keeps by its definition, here where it meets the
+/// flat top of a plate with a free-form side, the path has no room to one side for all of its
+/// length. The rounding's normal there is the top's, by itself and with the top picked too.
+#[test]
+fn a_path_along_the_border_of_a_rounding_is_followed() {
+    let corners = (Vec2::ZERO, Vec2::new(30.0, 0.0));
+    let side = Seg2::Cubic { p0: corners.1, p1: Vec2::new(30.0, 25.0), p2: Vec2::new(0.0, 25.0), p3: corners.0 };
+    let region = Region2 { outer: Loop2 { segs: vec![Seg2::Line { a: corners.0, b: corners.1 }, side] }, holes: vec![] };
+    let plate = crate::extrude(&Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y }, &[region], 0.0, 10.0).unwrap().remove(0);
+    // Half way along the cubic: (15, 18.75).
+    let round = crate::fillet(&plate, &[v(15.0, 18.75, 10.0)], 2.0).unwrap();
+    let path = (0..round.edge_count())
+        .filter_map(|e| crate::edge_path(&round, e).ok())
+        .find(|path| {
+            let middle = path.get(path.len() / 2).map(PathSeg::start);
+            middle.is_some_and(|m| (m.z - 10.0).abs() < 1e-4 && m.y > 5.0)
+        })
+        .unwrap();
+    let top = at(&round, v(15.0, 5.0, 10.0));
+    let rounding = at(&round, v(15.0, 16.75 + 2f64.sqrt(), 8.0 + 2f64.sqrt()));
+    assert_eq!((top.len(), rounding.len()), (1, 1));
+    for faces in [rounding.clone(), top.iter().chain(&rounding).copied().collect()] {
+        let found = sweep_over_faces(&round, &faces, &path, 0.0).unwrap();
+        match found {
+            SweepOrientation::Direction(n) => assert!((n - Vec3::Z).len() < 1e-4, "{n:?}"),
+            SweepOrientation::Stations(runs) => assert!(runs.iter().flatten().all(|s| (s.normal - Vec3::Z).len() < 1e-4)),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The sheet z = y·g(x) over x 0…16 and y -5…5, g(x) = 16 h t² (1 - t)² with t how far x is past a
+/// whole number: on the line y = 0 its normal is (0, -g, 1) over its length, square to the line,
+/// upright at x = 0, 1, … 16 and turned by atan h half way between. The knots are the whole
+/// numbers, three times each, and with b = 16 h / 6 the control heights of a span are 0, 0, b, 0, 0.
+fn swaying(h: f64) -> Body {
+    use solidcraft_geom::bspline::NurbsSurface;
+    let mut along = vec![(0.0, 0.0)];
+    let mut knots = vec![0.0; 5];
+    for i in 0..16 {
+        let x = f64::from(i);
+        along.extend([(x + 0.25, 0.0), (x + 0.5, 16.0 * h / 6.0), (x + 0.75, 0.0)]);
+        knots.extend(vec![x + 1.0; if i < 15 { 3 } else { 5 }]);
+    }
+    along.push((16.0, 0.0));
+    let points: Vec<Vec3> = [-5.0, 5.0].into_iter().flat_map(|y| along.iter().map(move |(x, b)| v(*x, y, y * b))).collect();
+    let ones = vec![1.0; points.len()];
+    let net = NurbsSurface::new([4, 1], [knots, vec![0.0, 0.0, 1.0, 1.0]], &points, &ones).unwrap();
+    crate::surfaces::tensor_sheet(&net).unwrap()
+}
+
+/// Along that line the first 17 places a run is asked about are the whole numbers, where the normal
+/// is upright each time. It is no flat face: the section leans by atan 0.2 half way between them.
+#[test]
+fn a_normal_that_sways_between_the_first_stations_is_followed() {
+    let sheet = swaying(0.2);
+    let path = [line(Vec3::ZERO, v(16.0, 0.0, 0.0))];
+    let SweepOrientation::Stations(runs) = sweep_over_faces(&sheet, &[0], &path, 0.0).unwrap() else { panic!("taken for a flat face") };
+    let [stations] = runs.as_slice() else { panic!("{} runs", runs.len()) };
+    let lean = |x: f64| {
+        let t = x - x.floor();
+        (3.2 * (t * (1.0 - t)).det_powi(2)).det_atan()
+    };
+    let up = stations[0].normal.z.signum();
+    let mut most: f64 = 0.0;
+    for s in stations {
+        let leans = -(s.normal.y / s.normal.z).det_atan();
+        assert!((leans - lean(s.along)).abs() < 1e-6 && s.normal.z * up > 0.0, "{leans} at {}", s.along);
+        most = most.max(leans);
+    }
+    assert!((most - 0.2f64.det_atan()).abs() < 1f64.to_radians(), "{most}");
+    assert!(stations.len() > 16 * 20, "{} stations: 22.6 degrees a millimetre", stations.len());
+}
+
 /// Stations and leans that no sweep can take are refused before anything is built.
 #[test]
 fn hostile_options_are_refused() {

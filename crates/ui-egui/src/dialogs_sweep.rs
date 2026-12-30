@@ -99,11 +99,20 @@ pub fn faces_input() -> SelInput {
     SelInput::new(PATH_FACES, FACES, true).chains().tip("ui.sweep_faces_tip").follows_control()
 }
 
-/// The picks of the faces a stored sweep is square to, `frame` as [`SweepOpts::of`] takes it.
-pub fn face_sels(s: &Session, orientation: &SweepOrientation, frame: &Mat) -> Vec<Sel> {
+/// The picks of the faces a stored sweep is square to, `frame` as [`SweepOpts::of`] takes it and
+/// `names` the feature's saved face names: each face as the sweep finds it, by its name, where an
+/// earlier feature may have moved it off the saved point; by the point where it has no name.
+pub fn face_sels(s: &Session, orientation: &SweepOrientation, frame: &Mat, names: &[String]) -> Vec<Sel> {
     let Some(on) = orientation.faces() else { return Vec::new() };
     let world = |p: Vec3| solidcraft_engine::doc::apply_point(frame, p);
-    on.faces.iter().filter_map(|p| crate::dialogs::face_sel_shown_on(s, &on.body.0, world(p.0))).collect()
+    on.faces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let named = names.get(i).and_then(|name| crate::dialogs::moved_face_refill(s, &on.body.0, name, world(p.0)));
+            named.or_else(|| crate::dialogs::face_sel_shown_on(s, &on.body.0, world(p.0)))
+        })
+        .collect()
 }
 
 /// The faces picked for Square to Faces, among a sweep dialog's `inputs`.
@@ -404,8 +413,12 @@ pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) 
 pub fn params(app: &SolveApp, o: &SweepOpts, inputs: &[SelInput], p: &mut Value) -> Result<(), String> {
     let items = |i: usize| inputs.get(i).map_or(&[][..], |input| input.items.as_slice());
     let picked = items(2).first();
-    // Rails set the profile's turn and size: the other options don't apply.
+    // Rails set the profile's turn and size: the other options don't apply. Faces picked for it to
+    // stand square to are not dropped unsaid: they go with the rails, and the sweep refuses the two.
     if rail_params(app, o.rail_fit, &[items(3), items(4)], p)? {
+        if o.orientation == SQUARE_TO_FACES {
+            p["orientation"] = faces_param(picked_faces(inputs), &o.angle_to_faces)?;
+        }
         return Ok(());
     }
     match o.orientation {
