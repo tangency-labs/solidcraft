@@ -102,19 +102,19 @@ fn a_five_sided_boss_on_the_rim_keeps_building_with_its_side_moved_in() {
 /// `offset-corner-on-the-rim-0.69.0.sc`, saved by SolidCraft 0.69.0: the disc under that boss was
 /// given radius 55, its side moved in 4, and the radius then set to 50, where 0.69.0 refused the
 /// Offset Face and kept the boss unmoved: π 50² + 3√3 50² / 2. This build moves the side, so the
-/// design is opened as saved, the rebuild says the body came out differently, and Undo shows it
-/// rebuilt.
+/// design is opened as saved, the rebuild says so and shows the side moved, and Undo shows it as
+/// saved.
 #[test]
-fn a_side_moved_at_the_rim_that_0_69_0_refused_says_it_came_out_differently() {
+fn a_side_moved_at_the_rim_that_0_69_0_refused_is_shown_moved_and_undo_shows_it_as_saved() {
     let saved_volume = std::f64::consts::PI * 2500.0 + 1.5 * 3f64.sqrt() * 2500.0;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-corner-on-the-rim-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut s), saved_volume) < 1e-6, "shown as 0.69.0 saved it at first");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert!(rel(volume(&mut s), saved_volume) < 1e-6, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
+    assert!(rel(volume(&mut s), saved_volume) < 1e-6, "Undo: as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
     let want = moved_in(50.0, 4.0);
     assert!(rel(volume(&mut s), want) < 1e-6, "rebuilt: {} vs {want}", volume(&mut s));
 }
