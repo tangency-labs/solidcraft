@@ -95,6 +95,7 @@ pub mod hardware_callout;
 pub mod hatch;
 pub mod hole_callout;
 pub mod image;
+pub mod joint_types;
 pub mod length_format;
 pub mod line_maths;
 pub mod measure;
