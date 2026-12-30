@@ -87,7 +87,8 @@ impl Icon<'_> {
         icon.paint_over(painter, rect, opacity, fill);
         // The `new_badge` master's circle on its 64 grid, and the gap the `new` icon has around it.
         let unit = rect.width() / 64.0;
-        painter.circle_filled(rect.min + vec2(49.0, 49.5) * unit, 12.1 * unit, fill);
+        let at = |(x, y): (f32, f32)| rect.min + vec2(x * unit, y * unit);
+        painter.circle_filled(at((49.0, 49.5)), 12.1 * unit, fill);
         Icon::Kit("new_badge").paint(painter, rect, opacity);
     }
 }
