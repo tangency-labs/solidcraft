@@ -18969,3 +18969,27 @@ fn copies_of_a_split_face_follow_its_tool_face_when_the_tool_moves() {
         }
     }
 }
+
+/// The spacing or quantity an extent works out is saved too, for when the type is changed back to
+/// Quantity and Pitch. In an inch design a bare extent is in inches there as well.
+#[test]
+fn what_an_extent_works_out_is_saved_in_the_designs_unit() {
+    for distance in ["count_extent", "count_total", "spacing_extent"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 200, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut s, "solid.hole", json!({"position": [10, 20, 10], "diameter": 4, "depth": 6, "name": "H"}));
+        run(&mut s, "document.units", json!({"units": "in"}));
+        let mut params = json!({"features": ["H"], "dir1": [1, 0, 0], "distance1": distance, "extent1": 4, "name": "P"});
+        if distance == "spacing_extent" {
+            params["spacing1"] = json!("1 in");
+        } else {
+            params["count1"] = json!(if distance == "count_total" { 4 } else { 5 });
+        }
+        run(&mut s, "solid.pattern.rectangular", params);
+        run(&mut s, "timeline.edit", json!({"feature": "P", "set": {"pattern.distance1": "count_spacing"}}));
+        // As many 4 mm holes as before, none over another.
+        let holes = if distance == "count_total" { 4.0 } else { 5.0 };
+        let (got, want) = (volume(&mut s), 80000.0 - holes * PI * 4.0 * 6.0);
+        assert!((got - want).abs() < 1e-6, "{distance}: {got}, not {want}");
+    }
+}

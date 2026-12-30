@@ -8045,13 +8045,17 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
     if !used {
         return Ok(direction);
     }
+    // The row is worked out from the values as they are saved: a bare number in the design's unit.
+    let saved = |e: &Expr| -> Expr { s.doc.with_design_unit(e, Kind::Length).into() };
+    let (spacing, extent) = (direction.spacing.as_ref().map(saved), direction.extent.as_ref().map(saved));
+    let spacing_list: Vec<Expr> = direction.spacing_list.iter().map(saved).collect();
     let given = solidcraft_doc::PatternRowValues {
         // The evaluator subtracts the measured seed width from the positive total.
         distance: if distance == PatternDistance::CountTotal { PatternDistance::CountExtent } else { distance },
         count: direction.count.as_deref(),
-        spacing: direction.spacing.as_deref(),
-        extent: direction.extent.as_deref(),
-        spacing_list: &direction.spacing_list,
+        spacing: spacing.as_deref(),
+        extent: extent.as_deref(),
+        spacing_list: &spacing_list,
         copy_at_end: direction.copy_at_end,
     };
     let show = |v| super::sketch_modify::length_shown(&s.doc, v, || format!("{v} mm"));
