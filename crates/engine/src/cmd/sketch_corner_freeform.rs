@@ -96,6 +96,7 @@ pub(super) fn round_freeform_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &st
     }
     refuse_kept_corner(sk, q, [ca, cb], cmd)?;
     refuse_line_relations(sk, [ca, cb], cmd)?;
+    refuse_arc_extent(sk, [ca, cb], cmd)?;
     let Some(pc) = sk.point(q) else { return Ok(None) };
     let side = |c: usize| Side::new(sk, c, q).ok_or_else(|| bad(cmd, format!("`{}` has no shape", id_of(sk, c))));
     let (sa, sb) = (side(ca)?, side(cb)?);
@@ -311,6 +312,10 @@ fn refuse_arc_extent(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()> {
             continue;
         }
         let measures = |k: &ConstraintKind| match *k {
+            ConstraintKind::EqualLineArc { b, .. } => b == c,
+            // A fillet can resize a separate line through Equal. Keep its existing handling
+            // of the arc's own dimensions and points, which only chamfer refuses here.
+            _ if cmd == "sketch.fillet" => false,
             ConstraintKind::ArcLength { c: x, .. } | ConstraintKind::ArcSweep { c: x, .. } | ConstraintKind::PointAlong { c: x, .. } => x == c,
             ConstraintKind::Length { l, .. } | ConstraintKind::Midpoint { l, .. } => l == c,
             ConstraintKind::SlotOverallLength { a, b, .. } => a == c || b == c,
@@ -359,10 +364,7 @@ fn refuse_line_relations(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()
         if !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Line { .. })) {
             continue;
         }
-        let measures = |k: &ConstraintKind| {
-            matches!(*k, ConstraintKind::Equal { a, b } if a == c || b == c) || matches!(*k, ConstraintKind::Midpoint { l, .. } if l == c)
-        };
-        if let Some(k) = sk.constraints.iter().find(|k| measures(&k.kind)) {
+        if let Some(k) = sk.constraints.iter().find(|k| super::sketch_modify::side_relation(&k.kind, c)) {
             let id = id_of(sk, c);
             return Err(bad(
                 cmd,
