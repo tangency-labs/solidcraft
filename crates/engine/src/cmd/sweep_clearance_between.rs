@@ -1500,11 +1500,12 @@ fn reported(body: &Body, chord: f64) -> Option<Reported> {
 
 /// How far triangles asked to stand no more than `chord` off the faces do at most, by the
 /// mesher's `report` on them. `None` where that is not known: a face is missing or was filled in
-/// off its surface, a triangle has a place that could not be measured, or an edge stopped at a
-/// bound with its chords past the tolerance, which are measured in a few places only.
+/// off its surface, a triangle has a place that could not be measured, or a face or an edge was
+/// left past the tolerance. How far its triangles or chords are off is measured in a few places
+/// only, and they may be farther off between those.
 pub(super) fn stands_off(report: &PlanStats, chord: f64) -> Option<f64> {
     let whole = report.unmeshed.is_empty() && report.lenient.is_empty() && report.unsampled_edges.is_empty();
-    let faces = report.over_tolerance.iter().map(|f| (f.sag, f.unmeasured == 0));
+    let faces = report.over_tolerance.iter().map(|f| (f.sag, f.within && f.unmeasured == 0));
     let edges = report.edges_capped.iter().map(|e| (e.sag, e.within));
     let mut off = chord;
     for (sag, told) in faces.chain(edges) {

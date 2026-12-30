@@ -17,7 +17,7 @@
 //! waypoints themselves are [`Waypoint`], apart from it, for whatever else gives or takes a route.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -334,6 +334,11 @@ impl Nearest {
         let at_least = self.at_least.min(other.at_least);
         Nearest { at_least, ..if other.distance < self.distance { other } else { self } }
     }
+
+    /// The same with every pair in it: none comes nearer than `at_least`, also none that has no gap measured.
+    fn with_all(self, at_least: f64) -> Nearest {
+        Nearest { at_least: self.at_least.min(at_least), ..self }
+    }
 }
 
 /// The occurrences that carry `id`: itself and those it is in.
@@ -503,19 +508,12 @@ impl Check {
 
     /// What a reply to this check depends on. `None` where a body's shape has nothing to tell it by.
     fn basis(&self, s: &Session) -> Option<String> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let numbers = |h: &mut std::collections::hash_map::DefaultHasher, m: &Mat| m.iter().flatten().for_each(|v| v.to_bits().hash(h));
+        let mut h = DefaultHasher::new();
         for part in self.parts.iter() {
             part.occurrence.hash(&mut h);
             numbers(&mut h, &mat_mul(&part.parent, &part.own));
         }
-        for leg in &self.legs {
-            numbers(&mut h, &leg.before);
-            numbers(&mut h, &leg.after);
-            // Two turns the other way round end in the same place.
-            leg.length.to_bits().hash(&mut h);
-            format!("{:?}", leg.way).hash(&mut h);
-        }
+        hash_legs(&mut h, &self.legs);
         (self.reverse, self.threshold.to_bits(), self.tolerance.to_bits()).hash(&mut h);
         let bodies: HashMap<&str, _> = self.scene.world.bodies.iter().rev().map(|b| (b.name.as_str(), b)).collect();
         for names in [&self.moving, &self.candidates] {
@@ -525,13 +523,7 @@ impl Check {
                 bodies.get(name.as_str())?.geometry_key()?.hash(&mut h);
             }
         }
-        for (a, b) in &self.excluded.pairs {
-            for side in [a, b] {
-                let mut names: Vec<&String> = side.iter().collect();
-                names.sort();
-                names.hash(&mut h);
-            }
-        }
+        hash_pairs(&mut h, &self.excluded);
         for kept in &self.kept {
             let j = &kept.joint;
             format!("{:?}", (j.id, j.kind, &j.values, &j.limits, &j.exprs, j.flip, j.offset, j.offset_xy, j.angle)).hash(&mut h);
@@ -601,6 +593,7 @@ impl Check {
         }
         let mut sweep = self.sweep(until);
         let mut told: HashSet<(String, String)> = HashSet::new();
+        let mut at_least = f64::INFINITY;
         let order: Vec<usize> = if self.reverse { (0..self.legs.len()).rev().collect() } else { (0..self.legs.len()).collect() };
         for k in order {
             let Some(leg) = self.legs.get(k) else { continue };
@@ -639,7 +632,9 @@ impl Check {
                 reply.blocked_by = played.blocked;
                 break;
             }
+            at_least = at_least.min(played.at_least);
         }
+        reply.min_clearance = reply.min_clearance.map(|least| least.with_all(at_least));
         reply.result = match (&reply.blocked_by, reply.unsettled.is_empty()) {
             (Some(_), _) => Outcome::Blocked,
             (None, true) => Outcome::Free,
@@ -710,6 +705,23 @@ impl Check {
     }
 }
 
+/// The values of a joint and how far from holding they leave it (mm, radians): `None` where it holds. `None` for
+/// both where it cannot be told where the joint is on one of its parts.
+type Found = Option<(Vec<f64>, Option<(f64, f64)>)>;
+
+/// The values of `joint` with `parts` moved in the world by `moved`, looked for from those it has.
+fn values_with((doc, model): (&Document, &ModelState), joint: &Joint, parts: &[Carried], moved: &Mat) -> Found {
+    let goes = |o: u64| above(doc, o).iter().any(|up| parts.iter().any(|part| part.occurrence == *up));
+    let sides = [&joint.a, &joint.b].map(|side| side.occurrence);
+    let placed = sides.map(|o| {
+        let first = if o == 0 { IDENTITY } else { solidcraft_doc::joints::occurrence_world(doc, o) };
+        if goes(o) { mat_mul(moved, &first) } else { first }
+    });
+    let at = |o: u64| placed[usize::from(sides[0] != o)];
+    let (values, off) = values_reaching_poses_at(doc, model, joint, &at)?;
+    Some((values, Some(off).filter(|(mm, turn)| !(*mm <= HELD.0 && *turn <= HELD.1))))
+}
+
 /// How far the joint `kept` lets the parts go on `leg` from `from` towards `to`, and its values at
 /// `to`, both followed from its values `start` at `from`, step by step: an angle goes on from there,
 /// and not from where the design has it. `start` is `None` where it is not known.
@@ -733,23 +745,7 @@ fn allows(
     if let Some(start) = start {
         joint.values = start.to_vec();
     }
-    let ids: HashSet<u64> = leg.parts.iter().map(|part| part.occurrence).collect();
-    let place = |o: u64| solidcraft_doc::joints::occurrence_world(doc, o);
-    let sides = [&kept.joint.a, &kept.joint.b].map(|side| side.occurrence);
-    let first = sides.map(|o| if o == 0 { IDENTITY } else { place(o) });
-    let goes = sides.map(|o| above(doc, o).iter().any(|o| ids.contains(o)));
-    // The joint's values with the parts at `x`, from the ones it has, and how far from holding they
-    // leave it (mm, radians): `None` where it holds.
-    type Found = (Vec<f64>, Option<(f64, f64)>);
-    let values_at = |joint: &Joint, x: f64| -> Result<Option<Found>> {
-        let moved = leg.moved(x)?;
-        let at = |o: u64| {
-            let side = usize::from(sides[0] != o);
-            if goes[side] { mat_mul(&moved, &first[side]) } else { first[side] }
-        };
-        let found = values_reaching_poses_at(doc, model, joint, &at);
-        Ok(found.map(|(values, off)| (values, Some(off).filter(|(mm, turn)| !(*mm <= HELD.0 && *turn <= HELD.1)))))
-    };
+    let values_at = |joint: &Joint, x: f64| -> Result<Found> { Ok(values_with((doc, model), joint, &leg.parts, &leg.moved(x)?)) };
     let name = &kept.named.name;
     let late = || web_time::Instant::now() >= until;
     let ran_out = || (Allows::Unknown(format!("the time ran out before the joint {name} was followed along this leg")), None);
@@ -835,6 +831,72 @@ fn allows(
     Ok((stop.map_or(Allows::All, |(at, why)| Allows::UpTo(at, why)), after))
 }
 
+/// Whether the joint `kept` lets the parts stand where they have been moved by `moved` in the world, however they
+/// came there: [`Allows::UpTo`] 0 where it does not. `start` are its values there with the turns of the way, `None`
+/// where those are not known.
+fn stands((doc, model): (&Document, &ModelState), kept: &Kept, parts: &[Carried], moved: &Mat, start: Option<&[f64]>) -> Allows {
+    let (name, mut joint) = (&kept.named.name, kept.joint.clone());
+    if let Some(start) = start {
+        joint.values = start.to_vec();
+    }
+    let angles = (0..joint.kind.dofs().len()).filter(|&i| joint.kind.is_angle(i)).count();
+    let values = match values_with((doc, model), &joint, parts, moved) {
+        None | Some((_, Some((f64::INFINITY, _)))) => {
+            return Allows::Unknown(format!("where the joint {name} is on one of its parts cannot be told"));
+        }
+        // With more than one angle the values may not have been found though there are some.
+        Some((_, Some(_))) if angles > 1 => return Allows::Unknown(format!("no values of the joint {name} were found that hold the parts there")),
+        Some((_, Some((mm, turn)))) => {
+            let (mm, degrees) = (short(mm), short(turn.to_degrees()));
+            return Allows::UpTo(0.0, format!("the joint {name} does not hold the parts there: they are {mm} mm and {degrees} degrees off it"));
+        }
+        Some((values, None)) => values,
+    };
+    let mut out = Allows::All;
+    for (i, limit) in joint.limits.iter().enumerate() {
+        let Some((lo, hi)) = limit.map(|(a, b)| (a.min(b), a.max(b))) else { continue };
+        let is_angle = joint.kind.is_angle(i);
+        if is_angle && start.is_none() {
+            out = Allows::Unknown(format!(
+                "how far the joint {name} has turned on the way there, and so whether that is within its limits, is not known"
+            ));
+            continue;
+        }
+        let slack = if is_angle { HELD.1 } else { HELD.0 };
+        if values.get(i).is_some_and(|v| *v < lo - slack || *v > hi + slack) {
+            return Allows::UpTo(0.0, format!("the joint {name} would be past its limit"));
+        }
+    }
+    out
+}
+
+/// What a `basis` takes from a placement.
+fn numbers(h: &mut DefaultHasher, m: &Mat) {
+    m.iter().flatten().for_each(|v| v.to_bits().hash(h));
+}
+
+/// What a `basis` takes from the legs of a way.
+fn hash_legs(h: &mut DefaultHasher, legs: &[Planned]) {
+    for leg in legs {
+        numbers(h, &leg.before);
+        numbers(h, &leg.after);
+        // Two turns the other way round end in the same place.
+        leg.length.to_bits().hash(h);
+        format!("{:?}", leg.way).hash(h);
+    }
+}
+
+/// What a `basis` takes from the pairs that are left out.
+fn hash_pairs(h: &mut DefaultHasher, excluded: &Ignore) {
+    for (a, b) in &excluded.pairs {
+        for side in [a, b] {
+            let mut names: Vec<&String> = side.iter().collect();
+            names.sort();
+            names.hash(h);
+        }
+    }
+}
+
 /// The pairs that were left out, in words, each kind after a space.
 fn not_checked(sweep: &Sweep, intended: &[DeclaredPair]) -> String {
     let mut out = String::new();
@@ -898,6 +960,8 @@ struct Played {
     blocked: Option<Block>,
     unsettled: Vec<Unsettled>,
     nearest: Option<Nearest>,
+    /// No pair comes nearer than this on it, also none that has no gap measured. 0: not known.
+    at_least: f64,
     intended: Vec<DeclaredPair>,
     unchecked: Vec<UncheckedPair>,
     measurements: usize,
@@ -982,6 +1046,7 @@ fn play_leg(
     let followed = Followed::of(tried, from, check.threshold)?;
     out.measurements = followed.measurements;
     out.intended = followed.intended;
+    out.at_least = followed.at_least;
     let way = |x: f64| (x - from).abs();
     out.blocked = followed.first.map(|First { a, b, exact, clear_to, at }| {
         let closer = runs_into(&a, &b, check.threshold);
@@ -1006,7 +1071,8 @@ fn play_leg(
     out.unchecked = followed.unchecked.into_iter().filter(|pair| is_open(&pair.a, &pair.b)).collect();
     out.unsettled.sort_by(|p, q| way(p.from).total_cmp(&way(q.from)).then_with(|| (&p.a, &p.b).cmp(&(&q.a, &q.b))));
     // A leg on which the parts are stopped, by a pair or a joint, is none they get through.
-    out.nearest = followed.nearest.filter(|_| out.blocked.is_none()).map(|Near { distance, at_least, a, b, at, from, to, exact }| Nearest {
+    let at_least = followed.at_least;
+    out.nearest = followed.nearest.filter(|_| out.blocked.is_none()).map(|Near { distance, a, b, at, from, to, exact }| Nearest {
         distance,
         at_least,
         a,
@@ -1050,7 +1116,6 @@ struct Open {
 /// The pair that comes nearest, and where.
 struct Near {
     distance: f64,
-    at_least: f64,
     a: String,
     b: String,
     at: f64,
@@ -1067,6 +1132,9 @@ struct Followed {
     too_many: bool,
     unchecked: Vec<UncheckedPair>,
     nearest: Option<Near>,
+    /// No pair comes nearer than this. 0 with one that no gap could be measured of or that was left out, for it may
+    /// be anywhere. Infinite without a pair.
+    at_least: f64,
     intended: Vec<DeclaredPair>,
     measurements: usize,
 }
@@ -1089,22 +1157,28 @@ impl Followed {
         let least = pairs()
             .filter_map(|(pair, gap)| Some((pair, gap, gap.least?)))
             .min_by(|(p, _, (d, ..)), (q, _, (e, ..))| d.total_cmp(e).then_with(|| (&p.a, &p.b).cmp(&(&q.a, &q.b))));
+        let too_many = gaps.left_out.contains(&TOO_MANY_UNKNOWN);
         // A pair left out by its boxes is farther apart than the clearance, and more is known of it only
-        // where the nearest pairs were measured.
-        let left_out = if gaps.left_out.contains(&NEAREST_NOT_MEASURED) { threshold } else { f64::INFINITY };
-        let at_least = gaps.pairs.iter().filter_map(|gap| gap.at_least).fold(left_out, f64::min);
+        // where the nearest pairs were measured. Of one left out for want of a box nothing is.
+        let left_out = match gaps.left_out.contains(&NEAREST_NOT_MEASURED) {
+            _ if too_many => 0.0,
+            true => threshold,
+            false => f64::INFINITY,
+        };
+        let at_least = gaps.pairs.iter().map(|gap| gap.at_least.unwrap_or(0.0)).fold(left_out, f64::min);
         let nearest = least.map(|(pair, gap, (distance, at, near))| {
             // The points are kept in the order of the two names.
             let near = near.map(|[p, q]| if pair.a <= pair.b { [p, q] } else { [q, p] }).map(|two| two.map(|p| [p.x, p.y, p.z]));
             let (a, b) = (pair.a.clone(), pair.b.clone());
-            Near { distance, at_least: at_least.min(distance), a, b, at, from: near.map(|[p, _]| p), to: near.map(|[_, q]| q), exact: gap.exact }
+            Near { distance, a, b, at, from: near.map(|[p, _]| p), to: near.map(|[_, q]| q), exact: gap.exact }
         });
         Ok(Followed {
             first,
             open,
-            too_many: gaps.left_out.contains(&TOO_MANY_UNKNOWN),
+            too_many,
             unchecked: gaps.unchecked,
             nearest,
+            at_least,
             intended: tried.intended,
             measurements: tried.measurements,
         })

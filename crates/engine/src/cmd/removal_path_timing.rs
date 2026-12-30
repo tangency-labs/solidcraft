@@ -16,13 +16,13 @@
 //! what they move are known at those times only: a schedule with one is `sampled` at best.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use cad_geom::rigid_way::Way;
 use serde_json::{Value, json};
 use solidcraft_doc::joints::{Joint, occurrence_world, transform_mismatch};
-use solidcraft_doc::motion::MotionStudy;
+use solidcraft_doc::motion::{MotionStudy, StudyKey};
 use solidcraft_doc::{Document, IDENTITY, Mat, mat_inverse, mat_mul};
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::watch::cancelled;
@@ -32,13 +32,14 @@ use super::super::super::joints::active_joint_values;
 use super::super::super::motion::{drive_with_contact, keyed, resolve_study, study_index, values_at};
 use super::{
     Allows, Carried, Check, First, Followed, HELD, Kept, Leg, Motion, Planned, Reached, Settings, Sweep, TOO_MANY_UNKNOWN, Together, above, against,
-    allows, bad, carry, joint_id, may_leave_the_course, named, not_checked, placement_pose, runs_into, short, sweep_of, tried, why,
+    allows, bad, carry, hash_legs, hash_pairs, joint_id, may_leave_the_course, named, not_checked, placement_pose, runs_into, short, stands,
+    sweep_of, tried, why,
 };
 use crate::schema::motion_analysis::DeclaredPair;
 use crate::schema::motion_timing::{
     Clash, Condition, DEFAULT_SAMPLES, DelayOutcome, DelayTried, FindMotionDelayParams, FoundMotionDelay, Interval, JointAt, MAX_DELAYS, MAX_MOVERS,
-    MAX_SAMPLES, MAX_SCHEDULES, MAX_SECONDS, MIN_LEG_S, MotionTiming, MotionTimingParams, Mover, MoverInfo, MovingLeg, NearestInTime, PartAt,
-    Schedule, ScheduleResult, TimedPose, Timing, TimingOutcome, UnsettledTime,
+    MAX_SAMPLES, MAX_SCHEDULES, MAX_SECONDS, MAX_VALUES, MIN_LEG_S, MotionTiming, MotionTimingParams, Mover, MoverInfo, MovingLeg, NearestInTime,
+    PartAt, Schedule, ScheduleResult, TimedPose, Timing, TimingOutcome, UnsettledTime,
 };
 use crate::schema::removal_path::{LegUnit, MAX_BASIS, MovedPart, NamedJoint};
 use crate::schema::{TypedContract, output_schema_for};
@@ -57,10 +58,10 @@ pub(super) const COMMAND: CommandSpec = CommandSpec::new(CMD, "Check Motion Timi
     .output(output_schema_for::<MotionTiming>)
     .params(
         "movers: [{name, and one of: occurrences: [id|name] with route: [waypoints as inspect.removal_path takes them]; joint: id|name with values: [degrees or mm] (driven to them one after the other from where it is), index?, within?: [lowest, highest] (the travel allowed, besides the joint's limits); study: id|name (played once); durations?: [seconds, one for each leg]}] (1 to 8, each moves by itself; grounded parts are refused); \
-         schedules?: [{name?, timing: [{mover: name, start?: seconds (its delay), after?: name (starts once that one is done), dwell?: [seconds after each leg], durations?: [seconds], park_at?: value (of a joint: held there, not moved; rejected outside its travel), park_after?: legs (of a route: held where these leave it)}]}] (1 to 20 alternatives on one clock each; default: all start at 0); \
+         schedules?: [{name?, timing: [{mover: name, start?: seconds (its delay), after?: name (starts once that one is done), dwell?: [seconds after each leg], durations?: [seconds], park_at?: value (of a joint: held there, not moved; rejected outside its travel), park_after?: legs (of a route: held where these leave it; rejected where a joint does not let it stand there)}]}] (1 to 20 alternatives on one clock each; default: all start at 0); \
          sample_step?: seconds (between two solves, for a motion only the joint solver tells; default a hundredth of the schedule); against?, exclude_pairs?, release?, clearance?, gap_tolerance?, budget_s?: as inspect.removal_path; basis?: string (of an earlier reply: only says whether it still holds) \
          → schedules: [{name, result: free (at every time, between those measured too) | blocked | sampled (clear at the times measured only: not a free way) | undecided | rejected (with rejected: why), duration, \
-         blocked_by: {at (seconds), clear_to, a?, b?, movers: [name], joint?: {id, name}, exact?, reason, pose: {joints: [{id, name, values}], occurrences: [{id, name, moved: {position, axis, angle_deg, matrix}}]}} or null, \
+         blocked_by: {at (seconds), clear_to, a?, b?, movers: [name], joint?: {id, name}, exact?, reason, pose: {at (seconds: clear_to where a joint is in the way), joints: [{id, name, values}], occurrences: [{id, name, moved: {position, axis, angle_deg, matrix}}]}} or null, \
          intervals: [{from, to, moving: [{mover, leg}], result (or not_played), sample_step?, min_clearance?}] (what was checked), min_clearance: {distance, at_least, a, b, at, from?, to?, exact} or null, unsettled: [{from, to, a?, b?, joint?, reason}], unsettled_more?, unchecked?: [{a, b, reason}], \
          conditions?: [{mover, joint?, value?, unit?, reason}] (what has to be held for the result to count; the design is not changed)}]; holds?: bool (with basis); movers: [{name, occurrences: [{id, name}], joint?, kept_joints?, followed: bool}]; released_joints?; intended?; checked; basis; measurements; elapsed_ms. \
          Played on a copy: neither the design nor its undo steps change",
@@ -182,6 +183,14 @@ impl Moves {
         }
     }
 
+    /// The values it drives: of which joint, and which of that.
+    fn drives(&self) -> BTreeSet<(u64, usize)> {
+        match &self.goes {
+            Goes::Study(study) => keyed(study),
+            _ => self.driven().map(|driven| (driven.joint.id, driven.index)).into_iter().collect(),
+        }
+    }
+
     fn solved(&self) -> bool {
         !matches!(self.goes, Goes::Carried { .. })
     }
@@ -209,7 +218,7 @@ impl Moves {
 
     /// The values that joint `i` of `kept` has at `at`, with the turns of the legs before. `None` where it
     /// does not hold or they are not known.
-    fn held_at(&self, set: &Settings, i: usize, kept: &Kept, at: State) -> Result<Option<Vec<f64>>> {
+    fn held_at(&self, set: &Settings, i: usize, kept: &Kept, at: State, until: web_time::Instant) -> Result<Option<Vec<f64>>> {
         let Goes::Carried { parts, legs, .. } = &self.goes else { return Ok(None) };
         let after = |k: usize| self.values.get(k).and_then(|values| values.get(i)?.clone());
         let (k, part) = match at {
@@ -219,8 +228,19 @@ impl Moves {
         };
         let (Some(leg), Some(start)) = (legs.get(k), after(k)) else { return Ok(None) };
         let on = Leg { parts: parts.clone(), before: leg.before, way: leg.way };
-        let until = web_time::Instant::now() + set.budget;
         Ok(allows((&set.doc, &set.model), kept, &on, Some(&start), [0.0, leg.length * part], leg.unit, until)?.1)
+    }
+
+    /// Whether the joints of `kept` let it stay where its route has it after `done` legs. Before the first it is
+    /// where the design has it.
+    fn stays(&self, set: &Settings, done: usize) -> Vec<(NamedJoint, Allows)> {
+        let (Goes::Carried { parts, .. }, Some(moved)) = (&self.goes, self.moved(State::Rests(done)).filter(|_| done > 0)) else {
+            return Vec::new();
+        };
+        let values = self.values.get(done).map(Vec::as_slice).unwrap_or_default();
+        let after = |i: usize| values.get(i).and_then(Option::as_deref);
+        let joints = self.kept.iter().enumerate();
+        joints.map(|(i, kept)| (kept.named.clone(), stands((&set.doc, &set.model), kept, parts, &moved, after(i)))).collect()
     }
 
     /// What its parts have been moved by in the world at `at`, where that is known without a solve.
@@ -594,13 +614,23 @@ fn with_value(doc: &Document, id: u64, index: usize, x: f64) -> Vec<f64> {
 
 /// What `driven` moves by itself, and the way it all goes for each unit of its value, where there is
 /// one: along or about an axis of the joint, as the solver has it at the values `to` and between them.
-fn carried_by(base: &Session, set: &Settings, joint: &Joint, driven: &Driven, to: &[f64]) -> Result<(BTreeSet<u64>, Option<Way>)> {
+/// Nothing where the time runs out before that is known: the schedules say so then.
+fn carried_by(
+    base: &Session,
+    set: &Settings,
+    joint: &Joint,
+    driven: &Driven,
+    to: &[f64],
+    until: web_time::Instant,
+) -> Result<(BTreeSet<u64>, Option<Way>)> {
     let (before, start) = (own(&base.doc), driven.start());
     let mut poses: Vec<(f64, Session)> = Vec::new();
     let mut ids: BTreeSet<u64> = BTreeSet::new();
     let mut follows = !may_leave_the_course(base, &Motion::Joint { id: joint.id });
     // A little way first: it tells what goes along where nothing else is asked for.
-    let nudge = [1.0, -1.0].map(|by| start + by).into_iter().find(|x| driven.allowed(*x));
+    let [lo, hi] = driven.travel;
+    let is_away = |x: &f64| x.is_finite() && (x - start).abs() > SAME_TIME && driven.allowed(*x);
+    let nudge = [start + 1.0, start - 1.0, hi, lo].into_iter().find(is_away);
     let mut last = start;
     let mut at: Vec<f64> = nudge.into_iter().collect();
     for &x in to {
@@ -608,6 +638,9 @@ fn carried_by(base: &Session, set: &Settings, joint: &Joint, driven: &Driven, to
         last = x;
     }
     for x in at {
+        if web_time::Instant::now() >= until {
+            return Ok((BTreeSet::new(), None));
+        }
         let mut t = base.scratch();
         let want = vec![(joint.id, with_value(&base.doc, joint.id, driven.index, driven.kept(x)))];
         match drive(&mut t, &want, &BTreeSet::from([(joint.id, driven.index)])) {
@@ -692,9 +725,9 @@ impl Call {
         let mut together: Vec<usize> = Vec::new();
         for (i, a) in self.movers.iter().enumerate() {
             for (j, b) in self.movers.iter().enumerate().skip(i + 1) {
-                let same = |(a, b): (&Driven, &Driven)| (a.joint.id, a.index) == (b.joint.id, b.index);
-                if a.driven().zip(b.driven()).is_some_and(same) {
-                    return Err(bad(CMD, format!("the movers `{}` and `{}` drive the same joint", a.name, b.name)));
+                if let Some((id, _)) = a.drives().intersection(&b.drives()).next() {
+                    let joint = doc.assembly.joints.iter().find(|j| j.id == *id).map_or("", |j| &j.name);
+                    return Err(bad(CMD, format!("the movers `{}` and `{}` drive the same joint, {joint}", a.name, b.name)));
                 }
                 if !meet(a, b) {
                     continue;
@@ -756,7 +789,7 @@ impl Call {
                         before.done
                     }
                 };
-                match timeline(mover, t, from)? {
+                match timeline(&self.set, mover, t, from)? {
                     Ok(placed) => {
                         if let Some(slot) = out.get_mut(k) {
                             *slot = Some(placed);
@@ -770,14 +803,37 @@ impl Call {
         placed.map(Ok).ok_or_else(|| bad(CMD, "`after` has movers wait for each other in a circle"))
     }
 
-    /// What a reply to `p` depends on. `None` where a body's shape has nothing to tell it by.
+    /// What a reply to `p` depends on. `None` where a body's shape has nothing to tell it by, or where the time
+    /// ran out before it was known what moves.
     fn basis(&self, s: &Session, p: &Value) -> Option<String> {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut h = DefaultHasher::new();
         for (key, value) in p.as_object()? {
             if key != "basis" && key != "budget_s" {
                 (key, value.to_string()).hash(&mut h);
             }
         }
+        // What the names in the call stand for, and the values that its studies take from the design's parameters.
+        for mover in &self.movers {
+            if mover.ids.is_empty() {
+                return None;
+            }
+            mover.ids.hash(&mut h);
+            match &mover.goes {
+                Goes::Carried { legs, .. } => hash_legs(&mut h, legs),
+                Goes::Joint(_) => {}
+                Goes::Study(study) => {
+                    format!("{study:?}").hash(&mut h);
+                    if study.keys.iter().any(StudyKey::has_curves) {
+                        format!("{:?}", self.base.doc.param_values().0).hash(&mut h);
+                    }
+                }
+            }
+            mover.drives().hash(&mut h);
+        }
+        hash_pairs(&mut h, &self.set.excluded);
+        let mut release: Vec<&u64> = self.set.release.iter().collect();
+        release.sort();
+        release.hash(&mut h);
         for o in &self.set.doc.occurrences {
             o.id.hash(&mut h);
             occurrence_world(&self.set.doc, o.id).iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
@@ -869,9 +925,12 @@ fn read_mover(s: &Session, p: &Value, set: &Settings, base: &Session, asked: Mov
             if joint.suppressed || set.release.contains(&id) {
                 return Err(bad(CMD, format!("the joint {} is suppressed or in `release`: it moves nothing", joint.name)));
             }
+            if asked.values.as_ref().is_some_and(|values| values.len() > MAX_VALUES) {
+                return Err(bad(CMD, format!("`values` lists at most {MAX_VALUES}")));
+            }
             let driven = driven(joint, asked.index.unwrap_or(0), asked.values.as_deref().unwrap_or_default(), asked.within)?;
             let to: Vec<f64> = driven.values.iter().skip(1).chain(parked.iter().filter(|x| driven.allowed(**x))).copied().collect();
-            let (ids, way) = carried_by(base, set, joint, &driven, &to)?;
+            let (ids, way) = carried_by(base, set, joint, &driven, &to, until)?;
             let top: Vec<u64> = ids.iter().copied().filter(|&id| !above(&set.doc, id).iter().any(|up| *up != id && ids.contains(up))).collect();
             let named = |id: &u64| set.doc.occurrences.iter().find(|o| o.id == *id).map(|o| MovedPart { id: o.id, name: o.name.clone() });
             let occurrences = top.iter().filter_map(named).collect();
@@ -903,9 +962,14 @@ fn read_mover(s: &Session, p: &Value, set: &Settings, base: &Session, asked: Mov
                 return Err(bad(CMD, format!("the study {} drives the joint {}, which is in `release`", raw.name, j.name)));
             }
             let (before, mut ids, mut solved) = (own(&base.doc), BTreeSet::new(), true);
-            for k in 0..=APPROACH {
+            for step in telling_steps(&study) {
+                if web_time::Instant::now() >= until {
+                    // As in `carried_by`.
+                    (ids, solved) = (BTreeSet::new(), false);
+                    break;
+                }
                 let mut t = base.scratch();
-                let want = values_at(&t, &study, f64::from(study.steps) * k as f64 / APPROACH as f64, CMD)?;
+                let want = values_at(&t, &study, step, CMD)?;
                 // Where it cannot be solved the schedules say why.
                 solved &= not_solved(drive(&mut t, &want, &given).map(|_| ()))?.is_none();
                 ids.extend(changed(&before, &t.doc).into_keys());
@@ -927,6 +991,22 @@ fn read_mover(s: &Session, p: &Value, set: &Settings, base: &Session, asked: Mov
         }
         _ => Err(bad(CMD, "give one of `occurrences` with a `route`, `joint` with its `values`, and `study`")),
     }
+}
+
+/// The steps of `study` that tell what it moves: evenly over the whole of it, and where its keys have a point,
+/// or a formula is half way between two, for what moves between two of those for a short while.
+fn telling_steps(study: &MotionStudy) -> Vec<f64> {
+    let last = f64::from(study.steps);
+    let mut steps: Vec<f64> = (0..=APPROACH).map(|k| last * k as f64 / APPROACH as f64).collect();
+    for key in &study.keys {
+        steps.extend(key.points.iter().map(|(step, _)| *step));
+        let curved = key.points.windows(2).enumerate().filter(|(segment, _)| key.curve(*segment).is_some());
+        steps.extend(curved.filter_map(|(_, two)| Some((two.first()?.0 + two.last()?.0) / 2.0)));
+    }
+    steps.retain(|step| (0.0..=last).contains(step));
+    steps.sort_by(f64::total_cmp);
+    steps.dedup();
+    steps
 }
 
 /// Joints are solved from where the design has its parts, not from where they are only shown.
@@ -981,7 +1061,7 @@ fn legs_of(driven: &Driven, way: Way) -> Result<Vec<Planned>> {
 }
 
 /// When `mover` moves, `from` being when the one it waits for is done. The inner error: it may not.
-fn timeline(mover: &Moves, t: &Timing, from: f64) -> Result<std::result::Result<Timeline, String>> {
+fn timeline(set: &Settings, mover: &Moves, t: &Timing, from: f64) -> Result<std::result::Result<Timeline, String>> {
     let wrong = |message: String| Err(bad(CMD, format!("`timing` of `{}`: {message}", mover.name)));
     let parked = match (t.park_at, t.park_after, &mover.goes) {
         (None, None, _) => None,
@@ -999,6 +1079,12 @@ fn timeline(mover: &Moves, t: &Timing, from: f64) -> Result<std::result::Result<
     if parked.is_some() {
         if t.start.is_some() || t.after.is_some() || t.dwell.is_some() || t.durations.is_some() {
             return wrong("a parked mover does not move: leave out `start`, `after`, `dwell` and `durations`".to_string());
+        }
+        if let Some(State::Rests(done)) = parked {
+            let held = mover.stays(set, done).into_iter().find_map(|(_, allows)| if let Allows::UpTo(_, why) = allows { Some(why) } else { None });
+            if let Some(why) = held {
+                return Ok(Err(format!("`{}` cannot be parked there: {why}. Name it in `release` to take it apart first.", mover.name)));
+            }
         }
         return Ok(Ok(Timeline { legs: Vec::new(), parked, done: 0.0 }));
     }
@@ -1041,6 +1127,13 @@ struct Cut {
     reason: String,
 }
 
+impl Cut {
+    /// The first of two.
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        self.clear_to.total_cmp(&other.clear_to).then(self.at.total_cmp(&other.at))
+    }
+}
+
 impl Call {
     fn mover_names(&self, of: &[usize]) -> Vec<String> {
         of.iter().filter_map(|&k| self.movers.get(k)).map(|m| m.name.clone()).collect()
@@ -1081,16 +1174,12 @@ impl Call {
 
     /// The values that are asked for of the joints that are only solved.
     fn given(&self) -> BTreeSet<(u64, usize)> {
-        let of = |m: &Moves| match &m.goes {
-            Goes::Carried { .. } => BTreeSet::new(),
-            Goes::Joint(driven) => BTreeSet::from([(driven.joint.id, driven.index)]),
-            Goes::Study(study) => keyed(study),
-        };
-        self.movers.iter().flat_map(of).collect()
+        self.movers.iter().filter(|m| m.solved()).flat_map(Moves::drives).collect()
     }
 
-    /// Solves the joints over the clock, each time from the one before, `step` apart at most.
-    fn follow_joints(&self, timelines: &[Timeline], pieces: &[Piece], step: f64, until: web_time::Instant) -> Result<Solved> {
+    /// Solves the joints over the clock, each time from the one before, `step` apart at most, and at `stop`, where
+    /// a route ends before the clock does: the parts they move are looked at beside its own there.
+    fn follow_joints(&self, timelines: &[Timeline], pieces: &[Piece], step: f64, stop: Option<f64>, until: web_time::Instant) -> Result<Solved> {
         let given = self.given();
         let mut out = Solved::default();
         if given.is_empty() {
@@ -1107,6 +1196,10 @@ impl Call {
             times.extend((0..=count).map(|k| if k == count { piece.to } else { piece.from + (piece.to - piece.from) * k as f64 / count as f64 }));
             times.dedup();
         }
+        if let Some(stop) = stop {
+            times.retain(|time| *time < stop);
+            times.push(stop);
+        }
         let before = own(&self.base.doc);
         let mut t = self.base.scratch();
         // To where the clock starts, in steps, so that a closed loop follows as it does afterwards.
@@ -1117,6 +1210,10 @@ impl Call {
         let far = |((_, a), (_, b)): (&(u64, Vec<f64>), &(u64, Vec<f64>))| (0..b.len()).any(|i| value(a, i) != value(b, i));
         if from.iter().zip(&start).any(far) {
             for k in 1..APPROACH {
+                if web_time::Instant::now() >= until {
+                    // Said below, at the first of the times.
+                    break;
+                }
                 let part = k as f64 / APPROACH as f64;
                 let between = |((id, a), (_, b)): (&(u64, Vec<f64>), &(u64, Vec<f64>))| {
                     (*id, (0..b.len()).map(|i| value(a, i) + (value(b, i) - value(a, i)) * part).collect())
@@ -1198,11 +1295,18 @@ impl Call {
         sets
     }
 
-    /// The first time a joint does not let a mover go on, and the stretches where that is not known.
-    fn cut(&self, timelines: &[Timeline], solved: &Solved, unsettled: &mut Vec<UnsettledTime>) -> Option<Cut> {
+    /// The first time a joint does not let a mover go on along its route, and the stretches where that is not known.
+    fn cut(&self, timelines: &[Timeline], duration: f64, unsettled: &mut Vec<UnsettledTime>) -> Option<Cut> {
         let mut cuts: Vec<Cut> = Vec::new();
         for (mover, timeline) in self.movers.iter().zip(timelines) {
             let Goes::Carried { legs, .. } = &mover.goes else { continue };
+            if let Some(State::Rests(done)) = timeline.parked {
+                for (joint, allows) in mover.stays(&self.set, done) {
+                    if let Allows::Unknown(reason) = allows {
+                        unsettled.push(UnsettledTime { from: 0.0, to: duration, a: None, b: None, joint: Some(joint), reason });
+                    }
+                }
+            }
             for ((leg, span), allowed) in legs.iter().zip(&timeline.legs).zip(&mover.allowed) {
                 for (joint, allowed) in allowed {
                     match allowed {
@@ -1224,12 +1328,14 @@ impl Call {
                 }
             }
         }
-        if let Some(ended) = &solved.ended {
-            let of: Vec<usize> = self.movers.iter().enumerate().filter(|(_, m)| m.solved()).map(|(k, _)| k).collect();
-            let (joint, reason) = (ended.joint.clone(), ended.reason.clone());
-            cuts.push(Cut { clear_to: ended.clear_to, at: ended.at, mover: self.mover_names(&of), joint, reason });
-        }
-        cuts.into_iter().min_by(|p, q| p.clear_to.total_cmp(&q.clear_to).then(p.at.total_cmp(&q.at)))
+        cuts.into_iter().min_by(Cut::order)
+    }
+
+    /// Where the solver did not go on, for all that it moves.
+    fn cut_by_solver(&self, ended: &Ended) -> Cut {
+        let of: Vec<usize> = self.movers.iter().enumerate().filter(|(_, m)| m.solved()).map(|(k, _)| k).collect();
+        let (joint, reason) = (ended.joint.clone(), ended.reason.clone());
+        Cut { clear_to: ended.clear_to, at: ended.at, mover: self.mover_names(&of), joint, reason }
     }
 
     /// The conditions a schedule rests on.
@@ -1267,7 +1373,7 @@ impl Call {
     }
 
     /// Where everything is at `t`, the joints that are only solved being solved for it.
-    fn pose(&self, timelines: &[Timeline], solved: &Solved, t: f64) -> Result<TimedPose> {
+    fn pose(&self, timelines: &[Timeline], solved: &Solved, t: f64, until: web_time::Instant) -> Result<TimedPose> {
         let doc = &self.set.doc;
         let mut values: Vec<(u64, Vec<f64>)> = Vec::new();
         let mut parts: Vec<(u64, Mat)> = Vec::new();
@@ -1278,7 +1384,7 @@ impl Call {
                 values.push((driven.joint.id, with_value(doc, driven.joint.id, driven.index, driven.kept(x))));
             }
             for (i, kept) in mover.kept.iter().enumerate() {
-                values.extend(mover.held_at(&self.set, i, kept, at)?.map(|q| (kept.joint.id, q)));
+                values.extend(mover.held_at(&self.set, i, kept, at, until)?.map(|q| (kept.joint.id, q)));
             }
             parts.extend(carried.iter().map(|part| (part.occurrence, moved)));
         }
@@ -1315,7 +1421,7 @@ impl Call {
             let o = doc.occurrences.iter().find(|o| o.id == id)?;
             Some(PartAt { id, name: o.name.clone(), moved: placement_pose(&m) })
         });
-        Ok(TimedPose { joints: joints.collect(), occurrences: occurrences.collect() })
+        Ok(TimedPose { at: t, joints: joints.collect(), occurrences: occurrences.collect() })
     }
 
     /// Plays a schedule up to where something fails.
@@ -1345,13 +1451,14 @@ impl Call {
         result.duration = pieces.last().map_or(0.0, |piece| piece.to);
         result.conditions = self.conditions(&timelines);
         let step = self.sample_step.unwrap_or(result.duration / DEFAULT_SAMPLES as f64).max(MIN_LEG_S / DEFAULT_SAMPLES as f64);
-        let solved = self.follow_joints(&timelines, &pieces, step, until)?;
+        let stopped = self.cut(&timelines, result.duration, &mut result.unsettled);
+        let solved = self.follow_joints(&timelines, &pieces, step, stopped.as_ref().map(|cut| cut.clear_to), until)?;
+        let cut = stopped.into_iter().chain(solved.ended.as_ref().map(|ended| self.cut_by_solver(ended))).min_by(Cut::order);
         let sets = self.sets(&solved);
         let moving: HashSet<&str> = sets.iter().flat_map(|set| &set.bodies).map(String::as_str).collect();
         let still: Vec<String> = self.others.iter().filter(|name| !moving.contains(name.as_str())).cloned().collect();
-        let cut = self.cut(&timelines, &solved, &mut result.unsettled);
         let end = cut.as_ref().map_or(result.duration, |cut| cut.clear_to);
-        let (mut measurements, mut intended) = (0, Vec::new());
+        let (mut measurements, mut intended, mut at_least) = (0, Vec::new(), f64::INFINITY);
         let mut before = TimingOutcome::Free;
         for (k, &piece) in pieces.iter().enumerate() {
             let on: Vec<Option<(usize, Span)>> = timelines.iter().map(|t| t.leg_in(&piece)).collect();
@@ -1401,7 +1508,7 @@ impl Call {
                         joint: None,
                         exact: Some(first.exact),
                         reason: format!("{closer} {when}"),
-                        pose: self.pose(&timelines, &solved, first.at)?,
+                        pose: self.pose(&timelines, &solved, first.at, until)?,
                         a: Some(first.a),
                         b: Some(first.b),
                     });
@@ -1417,16 +1524,16 @@ impl Call {
             before = row.result;
             if row.result != TimingOutcome::Blocked {
                 row.min_clearance = found.nearest.as_ref().map(|n| n.distance);
+                at_least = at_least.min(found.at_least);
                 result.min_clearance = match (result.min_clearance.take(), found.nearest) {
-                    (Some(least), Some(here)) => {
-                        let at_least = least.at_least.min(here.at_least);
-                        Some(NearestInTime { at_least, ..if here.distance < least.distance { here } else { least } })
-                    }
-                    (least, here) => least.or(here),
+                    (Some(least), Some(here)) if here.distance >= least.distance => Some(least),
+                    (least, here) => here.or(least),
                 };
             }
             result.intervals.push(row);
         }
+        // Of every pair of those intervals, also of one that no gap could be measured of.
+        result.min_clearance = result.min_clearance.map(|least| NearestInTime { at_least: at_least.min(least.distance), ..least });
         if let (None, Some(cut)) = (&result.blocked_by, cut) {
             match cut.joint {
                 Some(joint) => {
@@ -1439,7 +1546,7 @@ impl Call {
                         joint: Some(joint),
                         exact: None,
                         reason: cut.reason,
-                        pose: self.pose(&timelines, &solved, cut.clear_to)?,
+                        pose: self.pose(&timelines, &solved, cut.clear_to, until)?,
                     });
                 }
                 None => result.unsettled.push(UnsettledTime {
@@ -1489,7 +1596,7 @@ impl Call {
         first_piece: bool,
         until: web_time::Instant,
     ) -> Result<Found> {
-        let mut out = Found::default();
+        let mut out = Found { at_least: f64::INFINITY, ..Found::default() };
         let seconds = piece.to - piece.from;
         // The sweep goes by how far the fastest mover comes, in mm or degrees, so that what is known to the
         // tolerance is known to it in the design and not in seconds.
@@ -1507,6 +1614,11 @@ impl Call {
         let mut end = if anything { place(part.to) } else { 0.0 };
 
         let samples: Vec<&SolvedAt> = solved.at.iter().filter(|at| at.time >= piece.from && at.time <= part.to).collect();
+        // What only the solver moves is not told to be free, also with nothing beside it.
+        if solver_moves {
+            let apart = samples.windows(2).filter_map(|two| Some(two.last()?.time - two.first()?.time));
+            (out.sampled, out.sample_step) = (true, Some(apart.fold(0.0, f64::max)));
+        }
         let is_moving = |set: &Set| if set.solved { solver_moves } else { set.movers.iter().any(|&k| paces.get(k).is_some_and(Option::is_some)) };
         for (i, set) in sets.iter().enumerate() {
             let moves = is_moving(set);
@@ -1521,6 +1633,7 @@ impl Call {
             let open = |from: f64, to: f64, reason: String| UnsettledTime { from: time(from), to: time(to), a: None, b: None, joint: None, reason };
             if web_time::Instant::now() >= until {
                 out.unsettled.push(open(0.0, end, "the time ran out before this was looked at".to_string()));
+                out.at_least = 0.0;
                 break;
             }
             let mut together = Together::default();
@@ -1535,15 +1648,12 @@ impl Call {
             if solver_moves {
                 together.unfollowed = sets.iter().filter(|set| set.solved).flat_map(|set| set.bodies.iter().cloned()).collect();
             }
-            out.sampled |= solver_moves;
             // A rest is one position.
             let mut positions = if anything { vec![0.0, end] } else { vec![0.0] };
             if solver_moves {
                 positions.extend(together.solved.iter().map(|(x, _)| *x).filter(|x| *x > 0.0 && *x < end));
                 positions.sort_by(f64::total_cmp);
                 positions.dedup();
-                let widest = positions.windows(2).filter_map(|two| Some(time(*two.last()?) - time(*two.first()?))).fold(0.0, f64::max);
-                out.sample_step = out.sample_step.or(Some(widest));
             }
             sweep.moving.clone_from(&set.bodies);
             sweep.candidates = against;
@@ -1558,6 +1668,7 @@ impl Call {
                 Err(_) if cancelled() => return Err(bad(CMD, "cancelled")),
                 Err(e) => {
                     out.unsettled.push(open(0.0, end, format!("this could not be worked out: {}", why(e))));
+                    out.at_least = 0.0;
                     continue;
                 }
             };
@@ -1578,11 +1689,11 @@ impl Call {
                 out.unsettled.push(UnsettledTime { a: Some(stretch.a), b: Some(stretch.b), ..row });
             }
             out.unchecked.extend(followed.unchecked);
+            out.at_least = out.at_least.min(followed.at_least);
             if let Some(near) = followed.nearest {
-                let at_least = out.nearest.as_ref().map_or(near.at_least, |least| least.at_least.min(near.at_least));
                 let here = NearestInTime {
                     distance: near.distance,
-                    at_least,
+                    at_least: followed.at_least,
                     a: near.a,
                     b: near.b,
                     at: time(near.at),
@@ -1591,12 +1702,18 @@ impl Call {
                     exact: near.exact,
                 };
                 out.nearest = match out.nearest.take() {
-                    Some(least) if least.distance <= here.distance => Some(NearestInTime { at_least, ..least }),
+                    Some(least) if least.distance <= here.distance => Some(least),
                     _ => Some(here),
                 };
             }
             if let Some(first) = followed.first {
-                end = first.at;
+                // The sets after this one matter up to there. What the solver moves is where it is known to be only at
+                // its samples, so they are looked at up to the one that comes then.
+                let known = samples.iter().map(|at| place(at.time)).find(|x| *x >= first.at);
+                end = known.filter(|_| solver_moves).unwrap_or(first.at);
+                if out.first.as_ref().is_some_and(|(before, _)| before.at <= time(first.at)) {
+                    continue;
+                }
                 let other = sets.iter().find(|other| other.bodies.contains(&first.b));
                 let mut of = set.movers.clone();
                 of.extend(other.iter().flat_map(|other| &other.movers).filter(|k| !set.movers.contains(k)));
@@ -1623,6 +1740,8 @@ struct Found {
     unsettled: Vec<UnsettledTime>,
     unchecked: Vec<crate::schema::sweep_clearance::UncheckedPair>,
     nearest: Option<NearestInTime>,
+    /// No pair comes nearer than this, also none that has no gap measured. 0: not known.
+    at_least: f64,
     sampled: bool,
     sample_step: Option<f64>,
     intended: Vec<DeclaredPair>,

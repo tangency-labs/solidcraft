@@ -4,6 +4,8 @@ use crate::Session;
 use crate::schema::ParamCheck;
 
 const TIMING: &str = "inspect.motion_timing";
+/// A `budget_s` that is over as the call starts, whatever the clock does: no whole nanosecond.
+const NO_TIME: f64 = f64::MIN_POSITIVE;
 const DELAY: &str = "inspect.find_motion_delay";
 /// `gap_tolerance` when it is left out (mm).
 const TOLERANCE: f64 = 0.01;
@@ -221,6 +223,10 @@ fn a_guard_is_parked_where_its_joint_lets_it() {
         let r = run(&mut s, TIMING, json!({"movers": movers, "schedules": [parked(20.0)]}));
         assert_eq!(only(&r)["result"], wanted, "{r}");
     }
+    // A travel of less than 1 mm still tells what the joint moves.
+    let movers = json!([slide(), {"name": "guard", "joint": "Rail", "within": [0, 0.5]}]);
+    let r = run(&mut s, TIMING, json!({"movers": movers, "schedules": [parked(0.0)]}));
+    assert_eq!((&only(&r)["result"], &r["movers"][1]["occurrences"][0]["name"]), (&json!("free"), &json!("Guard:1")), "{r}");
     let r = refused(&mut s, TIMING, &json!({"movers": [{"name": "guard", "joint": "Rail", "values": [25], "durations": [1]}]}));
     assert!(r.contains("Rail") && r.contains("from 0 to 20"), "{r}");
 }
@@ -330,6 +336,44 @@ fn a_study_plays_on_the_same_clock() {
     // 1.6 s lies between the samples at 1.5 and 2 s.
     assert!(first["blocked_by"]["at"] == 2.0 && first["blocked_by"]["clear_to"] == 1.5, "{r}");
     assert_eq!((&second["result"], &r["movers"][1]["followed"]), (&json!("sampled"), &json!(false)), "{r}");
+    // Nor is it `free` with nothing to run into: the joint is solved at the samples only.
+    let r = run(&mut s, TIMING, json!({"movers": [movers[1]], "against": ["Shield"], "sample_step": 0.5}));
+    assert_eq!((&only(&r)["result"], &only(&r)["intervals"][0]["sample_step"]), (&json!("sampled"), &json!(0.5)), "{r}");
+}
+
+/// A study may move something for a short while only: 10 mm out and back in 2 of its 100 steps, or by a formula in
+/// one of them, whose ends are where the joint rests. One that moves nothing is refused.
+#[test]
+fn a_study_that_moves_for_a_short_while_moves_something() {
+    let mut s = guard_on_a_slider(20.0);
+    let flick = json!({"joint": "Rail", "points": [[0, 0], [1, 10], [2, 0], [100, 0]]});
+    let formula = json!({"joint": "Rail", "points": [[0, 0], [50, 0], [51, 0], [100, 0]], "curves": [null, "40 mm * t * (1 - t)", null]});
+    let still = json!({"joint": "Rail", "points": [[0, 0], [100, 0]]});
+    for (name, key) in [("Flick", flick), ("Formula", formula), ("Still", still)] {
+        run(&mut s, "motion.study", json!({"name": name, "steps": 100, "keys": [key]}));
+    }
+    let call = |study: &str| json!({"movers": [{"name": "guard", "study": study, "durations": [10]}], "sample_step": 0.05});
+    for study in ["Flick", "Formula"] {
+        let r = run(&mut s, TIMING, call(study));
+        assert_eq!(only(&r)["result"], "sampled", "{r}");
+    }
+    assert!(refused(&mut s, TIMING, &call("Still")).contains("moves nothing"));
+}
+
+/// One joint has one value at a time: a study that keys the joint another mover drives would be overruled by it,
+/// or overrule it, so the two are refused, as are two studies of the same joint.
+#[test]
+fn two_movers_do_not_drive_the_same_joint() {
+    let mut s = guard_on_a_slider(20.0);
+    for (name, to) in [("Open", 20), ("Ajar", 5)] {
+        run(&mut s, "motion.study", json!({"name": name, "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, to]]}]}));
+    }
+    let study = |name: &str| json!({"name": name, "study": name, "durations": [4]});
+    let driven = json!({"name": "guard", "joint": "Rail", "values": [20], "durations": [4]});
+    for movers in [json!([driven, study("Open")]), json!([study("Open"), driven]), json!([study("Open"), study("Ajar")])] {
+        let r = refused(&mut s, TIMING, &json!({"movers": movers}));
+        assert!(r.contains("drive the same joint") && r.contains("Rail") && r.contains("`Open`"), "{r}");
+    }
 }
 
 /// A route has to keep to the joints of its parts: the slide on a rail that ends after 6 mm is stopped there,
@@ -348,6 +392,72 @@ fn a_joint_that_ends_stops_its_mover_in_time() {
     assert_eq!(results(one), ["blocked", "not_played", "not_played"], "{r}");
     let r = run(&mut s, TIMING, json!({"movers": [slide(), guard()], "schedules": schedules, "release": ["Track"]}));
     assert_eq!((&only(&r)["result"], &r["released_joints"][0]["name"]), (&json!("free"), &json!("Track")), "{r}");
+}
+
+/// Parts are parked only where their joints let them be. On a rail that ends after 6 mm the slide is not parked
+/// after 20 mm, nor beside the rail; before its first leg, or with the joint taken apart, it is. A hinge with a
+/// travel of 270 degrees is not left at 300. Taken off the hinge, turned and put back, how far that has turned is
+/// not known, so neither is whether it may stand there.
+#[test]
+fn parts_are_parked_where_their_joints_let_them() {
+    let at = [-10, 0, 1];
+    let parked = |route: Value, after: usize, release: Value| {
+        let legs = route.as_array().unwrap().len();
+        let movers = json!([{"name": "slide", "occurrences": ["Slide"], "route": route, "durations": vec![1; legs]}]);
+        json!({"movers": movers, "release": release, "schedules": [{"timing": [{"mover": "slide", "park_after": after}]}]})
+    };
+    let mut s = crossing();
+    joined(&mut s, "slider", "Track", ["Base", "Slide"], json!({"point": at, "z": [1, 0, 0]}));
+    run(&mut s, "joint.limits", json!({"joint": "Track", "min": 0, "max": 6}));
+    let (along, beside) = (json!([{"move": [20, 0, 0]}]), json!([{"move": [0, 5, 0]}]));
+    for (route, after, release, wanted) in [
+        (&along, 1, json!([]), "rejected"),
+        (&beside, 1, json!([]), "rejected"),
+        (&along, 0, json!([]), "free"),
+        (&along, 1, json!(["Track"]), "free"),
+    ] {
+        let r = run(&mut s, TIMING, parked(route.clone(), after, release));
+        assert_eq!(only(&r)["result"], wanted, "{r}");
+        assert_eq!(only(&r)["rejected"].as_str().is_some_and(|why| why.contains("Track")), wanted == "rejected", "{r}");
+    }
+    let mut s = crossing();
+    joined(&mut s, "revolute", "Hinge", ["Base", "Slide"], json!({"point": at, "z": [0, 0, 1]}));
+    run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": 0, "max": 270}));
+    let turn = |by: i32| json!({"turn": by, "axis": [0, 0, 1], "pivot": at});
+    let turned = json!([turn(200), turn(100)]);
+    let off_and_on = json!([{"move": [0, 0, 5]}, turn(90), {"move": [0, 0, -5]}]);
+    for (route, after, wanted) in [(&turned, 1, "free"), (&turned, 2, "rejected"), (&off_and_on, 1, "rejected"), (&off_and_on, 3, "undecided")] {
+        let r = run(&mut s, TIMING, parked(route.clone(), after, json!([])));
+        assert_eq!(only(&r)["result"], wanted, "{after}: {r}");
+        assert_eq!(only(&r)["unsettled"][0]["joint"]["name"] == "Hinge", wanted == "undecided", "{r}");
+    }
+}
+
+/// A slide that a rail ends after 1.2 s, and a guard that a motion link ties to another part, solved every second.
+/// The guard goes through the slide's way at 40 mm/s: at 1 s its middle is at y = 1.5, beside the front of the
+/// slide, which is 0.1 mm short of it then, and it is 7 mm past when the slide's front has gone over there. Where
+/// the slide stops the guard is where it is at that time, and not where it was at 1 s.
+#[test]
+fn a_stop_between_two_samples_has_everything_where_it_is_then() {
+    let mut s = crate::session();
+    part(&mut s, "Base", "Plate", [40.0, 40.0, 2.0], [0.0, 0.0, -12.0]);
+    part(&mut s, "Slide", "Block", [2.0; 3], [-10.0, 0.0, 1.0]);
+    part(&mut s, "Guard", "Shield", [2.0; 3], [-2.9, -38.5, 1.0]);
+    part(&mut s, "Follower", "Flag", [2.0; 3], [15.0, -38.5, 1.0]);
+    for (name, part, x, y, z) in
+        [("Track", "Slide", -10.0, 0.0, [1, 0, 0]), ("Rail", "Guard", -2.9, -38.5, [0, 1, 0]), ("Second", "Follower", 15.0, -38.5, [0, 1, 0])]
+    {
+        joined(&mut s, "slider", name, ["Base", part], json!({"point": [x, y, 1], "z": z}));
+    }
+    run(&mut s, "joint.limits", json!({"joint": "Track", "min": 0, "max": 6}));
+    run(&mut s, "joint.motion_link", json!({"a": "Rail", "b": "Second", "ratio": 1}));
+    let movers = json!([slide(), {"name": "guard", "joint": "Rail", "values": [80], "durations": [2]}]);
+    let r = run(&mut s, TIMING, json!({"movers": movers, "sample_step": 1}));
+    let clash = &only(&r)["blocked_by"];
+    assert_eq!((&clash["joint"]["name"], &clash["b"], &r["movers"][1]["followed"]), (&json!("Track"), &Value::Null, &json!(false)), "{r}");
+    assert!(near(&clash["at"], 1.2, 1e-3), "{r}");
+    let guard = clash["pose"]["joints"].as_array().unwrap().iter().find(|j| j["name"] == "Rail").unwrap();
+    assert!(near(&guard["values"][0], 48.0, 0.05), "{r}");
 }
 
 /// What a hinge has turned by on one leg of a route counts on the next: with a travel of 270 degrees a part
@@ -462,6 +572,9 @@ fn a_loop_that_locks_is_told() {
     let clash = &driven["blocked_by"];
     assert_eq!((&driven["result"], &clash["joint"]["name"]), (&json!("blocked"), &json!("Drive")), "{r}");
     assert!(clash["clear_to"] == 1.5 && clash["at"] == 1.75, "{r}");
+    // At 1.75 s there is no pose to give: the one at 1.5 s is, with its time. The crank has turned by 22.5 degrees.
+    let crank = clash["pose"]["joints"].as_array().unwrap().iter().find(|j| j["name"] == "Drive").unwrap();
+    assert!(clash["pose"]["at"] == 1.5 && near(&crank["values"][0], 22.5, 1e-6), "{r}");
     assert!(parked["result"] == "blocked" || parked["result"] == "undecided", "{r}");
     assert_eq!(parked["intervals"][0]["result"], "not_played", "{r}");
 }
@@ -502,7 +615,7 @@ fn a_search_finds_when_the_guard_may_start() {
     let r = run(&mut s, DELAY, json!({"movers": [slide(), guard()], "delayed": "guard", "to": 0.6, "step": 0.3}));
     assert_eq!((&r["result"], &r["earliest"], &r["schedule"]), (&json!("undecided"), &Value::Null, &Value::Null), "{r}");
     assert!(r["checked"].as_str().unwrap().contains("not a proof"), "{r}");
-    let r = run(&mut s, DELAY, json!({"movers": [slide(), guard()], "delayed": "guard", "to": 1, "step": 0.1, "budget_s": 1e-6}));
+    let r = run(&mut s, DELAY, json!({"movers": [slide(), guard()], "delayed": "guard", "to": 1, "step": 0.1, "budget_s": NO_TIME}));
     assert_eq!((&r["result"], &r["not_tried"], &r["tried"]), (&json!("undecided"), &json!(11), &json!([])), "{r}");
     assert_eq!(before, (s.doc.to_json(), s.undo.len()));
 }
@@ -512,15 +625,59 @@ fn a_search_finds_when_the_guard_may_start() {
 fn a_schedule_that_the_time_does_not_reach_is_undecided() {
     let mut s = crossing();
     let schedules = json!([{"timing": [{"mover": "guard", "after": "slide"}]}]);
-    let r = run(&mut s, TIMING, json!({"movers": [slide(), guard()], "schedules": schedules, "budget_s": 1e-6}));
+    let r = run(&mut s, TIMING, json!({"movers": [slide(), guard()], "schedules": schedules, "budget_s": NO_TIME}));
     let one = only(&r);
     assert_eq!((&one["result"], results(one)), (&json!("undecided"), vec!["undecided", "undecided"]), "{r}");
     assert!(one["unsettled"][0]["reason"].as_str().unwrap().contains("time ran out"), "{r}");
     // The same where the joints are solved.
     let mut s = guard_on_a_slider(20.0);
     run(&mut s, "motion.study", json!({"name": "Open", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 0], [10, 20]]}]}));
-    let r = run(&mut s, TIMING, json!({"movers": [{"name": "guard", "study": "Open", "durations": [4]}], "budget_s": 1e-6}));
+    let r = run(&mut s, TIMING, json!({"movers": [{"name": "guard", "study": "Open", "durations": [4]}], "budget_s": NO_TIME}));
     assert_eq!(only(&r)["result"], "undecided", "{r}");
+}
+
+/// The time counts from the start of the call: once it has run out no joint is solved any more, neither to find
+/// what a mover carries nor on the way to where the clock starts. How often a call asks whether it is cancelled
+/// tells how much it did: a hundred values take it no more than one.
+#[test]
+fn no_joint_is_solved_once_the_time_is_out() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl solidcraft_kernel::watch::Watch for Count {
+        fn cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let mut s = guard_on_a_slider(20.0);
+    let mut asked = |id: &str, legs: u32| {
+        let values: Vec<u32> = (0..legs).map(|k| 1 + k % 2).collect();
+        let guard = json!({"name": "guard", "joint": "Rail", "values": values, "durations": vec![1; legs as usize]});
+        let mut p = json!({"movers": [slide(), guard], "budget_s": NO_TIME});
+        if id == DELAY {
+            p["delayed"] = json!("slide");
+            p["to"] = json!(1);
+            p["step"] = json!(0.5);
+        }
+        let count = Arc::new(Count::default());
+        let r = solidcraft_kernel::watch::watching(count.clone(), || s.execute(id, &p)).unwrap();
+        let result = if id == DELAY { &r["result"] } else { &only(&r)["result"] };
+        assert_eq!(result, "undecided", "{r}");
+        // What moves is not known then, so neither is what the reply rests on.
+        assert!(r["basis"].is_null(), "{r}");
+        count.0.load(Ordering::Relaxed)
+    };
+    for id in [TIMING, DELAY] {
+        let (one, many) = (asked(id, 1), asked(id, 100));
+        assert!(many <= one + 5, "{id}: {one} for one value, {many} for a hundred");
+    }
+    // Nor for more values than a call may list.
+    let guard = json!({"name": "guard", "joint": "Rail", "values": vec![1; 101], "durations": vec![1; 101]});
+    let r = refused(&mut s, TIMING, &json!({"movers": [guard]}));
+    assert!(r.contains("`values`") && r.contains("100"), "{r}");
 }
 
 #[test]
@@ -578,6 +735,42 @@ fn a_reply_holds_until_the_timing_or_a_joint_changes() {
     assert_eq!(holds(&mut again, call.clone()), true);
     run(&mut again, "occurrence.move", json!({"occurrence": "Slide", "translate": [0, 1, 0]}));
     assert_eq!(holds(&mut again, call), false);
+}
+
+/// What a study does may follow a parameter of the design, by the value of a key or by a formula between two: with
+/// another value the study is another motion, and the reply to the one before no longer holds. So it is where a
+/// name in the call now stands for something else.
+#[test]
+fn a_reply_ends_with_a_parameter_it_depends_on() {
+    let mut s = guard_on_a_slider(20.0);
+    run(&mut s, "parameters.add", json!({"name": "travel", "expression": "10 mm"}));
+    let key = |name: &str, key: Value| json!({"name": name, "steps": 10, "keys": [key]});
+    run(&mut s, "motion.study", key("By value", json!({"joint": "Rail", "points": [[0, 0], [10, "travel"]]})));
+    run(&mut s, "motion.study", key("By formula", json!({"joint": "Rail", "points": [[0, 0], [10, 0]], "curves": ["travel * 4 * t * (1 - t)"]})));
+    let call = |study: &str| json!({"movers": [{"name": "guard", "study": study, "durations": [4]}], "sample_step": 1});
+    let basis = |s: &mut Session, call: &Value| run(s, TIMING, call.clone())["basis"].clone();
+    let holds = |s: &mut Session, call: &Value, basis: &Value| {
+        let mut call = call.clone();
+        call["basis"] = basis.clone();
+        run(s, TIMING, call)["holds"].clone()
+    };
+    for study in ["By value", "By formula"] {
+        let call = call(study);
+        let before = basis(&mut s, &call);
+        assert!(before.is_string(), "{study}");
+        run(&mut s, "parameters.change", json!({"name": "travel", "expression": "15 mm"}));
+        assert_eq!(holds(&mut s, &call, &before), false, "{study}");
+        run(&mut s, "parameters.change", json!({"name": "travel", "expression": "10 mm"}));
+        assert_eq!(holds(&mut s, &call, &before), true, "{study}");
+    }
+    // The two names change places: the call has the other cube go now.
+    let mut s = crossing();
+    let call = json!({"movers": [slide()]});
+    let before = basis(&mut s, &call);
+    for (from, to) in [("Slide", "Other"), ("Guard", "Slide"), ("Other", "Guard")] {
+        run(&mut s, "component.rename", json!({"component": from, "name": to}));
+    }
+    assert_eq!(holds(&mut s, &call, &before), false);
 }
 
 /// Adds a mesh body of the box `ends` in a component of its own, and gives its name.

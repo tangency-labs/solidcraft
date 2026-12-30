@@ -392,8 +392,8 @@ pub struct Unsettled {
 pub struct Nearest {
     /// The least gap measured, in mm.
     pub distance: f64,
-    /// No pair comes nearer than this on these legs, in mm: within `gap_tolerance` of `distance`
-    /// where the search came to an end.
+    /// No pair that was checked comes nearer than this on these legs, in mm: within `gap_tolerance` of
+    /// `distance` where the search came to an end, and 0 with a pair that could not be measured.
     pub at_least: f64,
     /// The body that moves, and the one it comes near to.
     pub a: String,

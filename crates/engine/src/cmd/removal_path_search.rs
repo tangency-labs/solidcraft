@@ -59,6 +59,8 @@ struct Place {
     /// The legs to it, by their places in the list of choices.
     by: Vec<usize>,
     least: Option<Nearest>,
+    /// No pair comes nearer than this on those legs, also none that has no gap measured.
+    at_least: f64,
     /// The pairs declared intended that those legs were not checked for.
     intended: Arc<Vec<DeclaredPair>>,
 }
@@ -131,7 +133,7 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
     let turns = turns_matter(&check);
     let values = check.values_at_start(until)?;
     let mut reached: HashSet<Vec<i64>> = [place(&IDENTITY, &check, &values)].into();
-    let start = Place { moved: IDENTITY, values, by: Vec::new(), least: None, intended: Arc::default() };
+    let start = Place { moved: IDENTITY, values, by: Vec::new(), least: None, at_least: f64::INFINITY, intended: Arc::default() };
     let mut from: VecDeque<Place> = VecDeque::new();
     let mut found = None;
     if goal.holds(&carried, &IDENTITY) {
@@ -179,7 +181,8 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
                 (least, here) => least.or(here),
             };
             let by = at.by.iter().copied().chain([k]).collect();
-            let next = Place { moved: leg.after, values: played.values, by, least, intended: with_new(&at.intended, played.intended) };
+            let at_least = at.at_least.min(played.at_least);
+            let next = Place { moved: leg.after, values: played.values, by, least, at_least, intended: with_new(&at.intended, played.intended) };
             reached.insert(to);
             if goal.holds(&carried, &next.moved) {
                 found = Some(next);
@@ -214,7 +217,7 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundRem
         result: if found.is_some() { SearchOutcome::Found } else { SearchOutcome::Undecided },
         occurrences: check.moved.clone(),
         route,
-        min_clearance: found.and_then(|route| route.least),
+        min_clearance: found.and_then(|route| Some(route.least?.with_all(route.at_least))),
         legs_checked: checked,
         legs_blocked: blocked,
         legs_unsettled: unsettled,

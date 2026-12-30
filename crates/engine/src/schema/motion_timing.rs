@@ -126,7 +126,7 @@ pub struct Timing {
     #[serde(default)]
     pub park_at: Option<f64>,
     /// Of parts with a route: they are parked where this many legs leave them, 0 for where the
-    /// design has them, and do not move.
+    /// design has them, and do not move. Where a joint does not let them stand there it is rejected.
     #[serde(default)]
     #[schemars(range(max = MAX_WAYPOINTS))]
     pub park_after: Option<usize>,
@@ -244,7 +244,8 @@ pub struct MotionTiming {
     /// What the reply rests on, in words.
     pub checked: String,
     /// What the reply depends on, to give back as `basis`: the call, the shapes and places of the parts
-    /// and the joints. `null` where that cannot be told: check again then.
+    /// and the joints, and the parameters its studies follow. `null` where that cannot be told: check again
+    /// then.
     pub basis: Option<String>,
     /// How many gaps were measured.
     pub measurements: usize,
@@ -352,15 +353,17 @@ pub struct Clash {
     pub exact: Option<bool>,
     /// What fails, in words.
     pub reason: String,
-    /// Where everything is at `at`.
+    /// Where everything is at `at`; where a joint is in the way, at `clear_to`, for nothing is known past that.
     pub pose: TimedPose,
 }
 
 /// Where the movers are at one time, to be shown or played again.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct TimedPose {
+    /// The time, in seconds.
+    pub at: f64,
     /// The joints whose values are other than the design's or that are driven, as `joint.drive` takes
-    /// them, and those a route has to keep to.
+    /// them, and those a route has to keep to, but for one that the time ran out for.
     pub joints: Vec<JointAt>,
     /// The parts that are elsewhere than the design has them.
     pub occurrences: Vec<PartAt>,
@@ -417,8 +420,8 @@ pub struct MovingLeg {
 pub struct NearestInTime {
     /// The least gap measured, in mm.
     pub distance: f64,
-    /// No pair comes nearer than this in the time that was checked, in mm. 0 where that is not known, as
-    /// between two samples.
+    /// No pair that was checked comes nearer than this in the intervals that nothing fails in, in mm. 0
+    /// where that is not known, as between two samples or with a pair that could not be measured.
     pub at_least: f64,
     pub a: String,
     pub b: String,

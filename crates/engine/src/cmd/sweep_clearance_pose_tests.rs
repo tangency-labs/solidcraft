@@ -435,6 +435,47 @@ fn a_leg_that_cannot_be_worked_out_is_told_and_the_others_are_played() {
     }
 }
 
+/// Nothing comes nearer than `at_least`, and that is of every pair, one too that no gap could be measured
+/// of. The cube `Head` starts 10 mm beside `Post` and goes over the scan of a floor, 5 mm above it. Its way
+/// is free, as the boxes show, also where there is no room for the floor's triangles. The 10 mm are then the
+/// least gap measured, but not known to be the least there is. The same where the two go side by side and
+/// only `Post` has the floor to look out for, which it passes 10 mm beside and 5 mm above.
+#[test]
+fn the_least_room_counts_a_pair_that_could_not_be_measured() {
+    let mut s = Session::default();
+    insert_floor(&mut s, "least");
+    let floor = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+    for (component, x, y) in [("Head", 20, 0), ("Post", 20, 20)] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": component}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, y, 5], "body_name": component}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let route = json!([{"move": [-40, 0, 0]}]);
+    let mover = |name: &str| json!({"name": name, "occurrences": [name], "route": route, "durations": [1]});
+    let calls = [
+        ("inspect.removal_path", 5.0, json!({"occurrences": ["Head"], "route": route})),
+        ("inspect.find_removal_path", 5.0, json!({"occurrences": ["Head"], "legs": route, "out": [-1, 0, 0]})),
+        ("inspect.motion_timing", 5.0, json!({"movers": [mover("Head")]})),
+        ("inspect.motion_timing", 10.0, json!({"movers": [mover("Head"), mover("Post")], "exclude_pairs": [["Head", floor]]})),
+    ];
+    let mut least = |id: &str, p: &Value| {
+        let r = run(&mut s, id, p.clone());
+        let of = if id == "inspect.motion_timing" { &r["schedules"][0] } else { &r };
+        assert!(of["result"] == "free" || of["result"] == "found", "{r}");
+        ["distance", "at_least"].map(|key| of["min_clearance"][key].as_f64().unwrap())
+    };
+    for (id, gap, p) in &calls {
+        let [distance, at_least] = least(id, p);
+        assert!((distance - gap).abs() < 1e-6 && (gap - 0.02..=distance).contains(&at_least), "{id} {p}: {distance} {at_least}");
+        let limits = pose_counts::MeshLimitGuard::set(Some((0, 0)), None);
+        let [distance, at_least] = least(id, p);
+        drop(limits);
+        assert!((distance - 10.0).abs() < 1e-6, "{id} {p}: {distance}");
+        assert_eq!(at_least, 0.0, "{id} {p}");
+    }
+}
+
 /// Three cubes (z 5 to 15) slide over the scan of a floor (z 0) and pass 5 mm above it. With no room for
 /// more than the triangles of the pair at hand, the others are let go and made again, and the answer is
 /// the same. A pair whose own triangles there is no room for, by one byte, is not measured, and neither
@@ -523,7 +564,8 @@ fn a_mesh_too_large_for_its_pair_is_told_by_its_number_of_triangles() {
     };
     let measured = |a: &solidcraft_doc::ModelBody, b: &solidcraft_doc::ModelBody, room: usize| {
         let _limits = pose_counts::MeshLimitGuard::set(Some((usize::MAX, room)), None);
-        (pose_counts::take_mesh_bytes(), pose_counts::take_triangles());
+        pose_counts::take_mesh_bytes();
+        pose_counts::take_triangles();
         let seen = between::seen_on_triangles(a, b, 0.1, None);
         let gap = if let Seen::Gap(g) = seen { Some(g.distance) } else { None };
         assert_eq!(gap.is_none(), matches!(seen, Seen::Unchecked));
@@ -679,9 +721,9 @@ fn meshes_that_meet_overlap_for_sure_only_where_a_shared_point_is_found() {
     assert_eq!(sure(&open, None), Some(false));
 }
 
-/// How far triangles asked for 0.01 mm stand off the faces is what the mesher reports: that, or
-/// the 0.04 mm it reached on a face or an edge it could not bring nearer. Where the report does
-/// not say how far, it is not known, and the body is not measured.
+/// Triangles asked for 0.01 mm stand that far off the faces at most where the mesher reports no face
+/// or edge past it. Of one past it the report tells only how far it is off in a few places, so it is
+/// not known, and the body is not measured.
 #[test]
 fn triangles_stand_off_the_faces_by_what_the_mesher_reports() {
     use solidcraft_kernel::api::mesh_export::{Cap, CappedEdge, EdgeCap, OverTolerance, RefusedFace};
@@ -690,9 +732,9 @@ fn triangles_stand_off_the_faces_by_what_the_mesher_reports() {
     assert_eq!(of(whole.clone()), Some(0.01));
     let face = |sag: f64, unmeasured: usize| OverTolerance { face: 1, sag, unmeasured, tol: 0.01, within: sag <= 0.01, caps: vec![Cap::Refine] };
     let faces = |list: &[OverTolerance]| solidcraft_kernel::PlanStats { over_tolerance: list.to_vec(), ..whole.clone() };
-    assert_eq!(of(faces(&[face(0.04, 0), face(0.002, 0)])), Some(0.04));
+    assert_eq!(of(faces(&[face(0.04, 0), face(0.002, 0)])), None, "measured at the middles of its triangles and their sides only");
     assert_eq!(of(faces(&[face(0.002, 0)])), Some(0.01));
-    assert_eq!(of(faces(&[face(0.04, 0), face(0.002, 3)])), None, "three places have no point of the surface");
+    assert_eq!(of(faces(&[face(0.002, 3)])), None, "three places have no point of the surface");
     assert_eq!(of(faces(&[face(f64::NAN, 0)])), None);
     // An edge's chords are measured in a few places: within the tolerance they are as any edge's,
     // past it they may lie farther off in between.

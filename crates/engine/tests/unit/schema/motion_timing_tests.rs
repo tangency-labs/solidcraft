@@ -43,7 +43,7 @@ fn schedules() -> [serde_json::Value; 2] {
         "blocked_by": {
             "at": 1.6, "clear_to": 1.59, "a": "Block", "b": "Shield", "movers": ["slide", "guard"], "joint": {"id": 1, "name": "Rail"},
             "exact": true, "reason": "Block runs into Shield after 1.59 s",
-            "pose": {"joints": [{"id": 1, "name": "Rail", "values": [8.0]}], "occurrences": [{"id": 2, "name": "Slide:1", "moved": moved}]}
+            "pose": {"at": 1.6, "joints": [{"id": 1, "name": "Rail", "values": [8.0]}], "occurrences": [{"id": 2, "name": "Slide:1", "moved": moved}]}
         },
         "intervals": [{"from": 0.0, "to": 4.0, "moving": [{"mover": "slide", "leg": 1}], "result": "sampled", "sample_step": 0.1, "min_clearance": 1.0}],
         "min_clearance": {"distance": 2.0, "at_least": 0.0, "a": "Block", "b": "Shield", "at": 1.0, "from": [0.0, 0.0, 0.0], "to": [1.0, 0.0, 0.0], "exact": true},
