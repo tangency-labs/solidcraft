@@ -620,7 +620,7 @@ fn both_sides(
         Err(e) => Ok(Err(e)),
     })?;
     let parts = match sliced.into_iter().collect::<Result<Vec<_>>>() {
-        Ok(parts) => <[Option<Brep>; 2]>::try_from(parts),
+        Ok(parts) => <[Option<Sliced>; 2]>::try_from(parts),
         Err(e) => return Ok(Err(e)),
     };
     let Ok([Some(back), Some(front)]) = parts else {
