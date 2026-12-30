@@ -1754,6 +1754,8 @@ impl Snapshot {
         let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
         // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
         let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
+        // The user's own finishes are edited in the Finish list, not this dialog.
+        let own_finishes = std::mem::take(&mut app.preferences.own_finishes);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
         let library_recent = std::mem::take(&mut app.preferences.library_recent);
         app.preferences = self.prefs;
@@ -1773,6 +1775,7 @@ impl Snapshot {
         app.preferences.my_library_folder = my_library_folder;
         app.preferences.thread_sizes = thread_sizes;
         app.preferences.revision_drawn_last = revision_drawn_last;
+        app.preferences.own_finishes = own_finishes;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
         app.plugin_themes.signature = None;
@@ -1870,6 +1873,7 @@ impl Snapshot {
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
             held.thread_sizes.clone_from(&app.preferences.thread_sizes);
             held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
+            held.own_finishes.clone_from(&app.preferences.own_finishes);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
             held == app.preferences
@@ -1958,6 +1962,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
     prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
     prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
+    prefs.own_finishes.clone_from(&app.preferences.own_finishes);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
     let mut shortcut_box = app.sbox.prefs();
@@ -4873,6 +4878,7 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         p.library_favorites = p.library_favorites.into_iter().filter(|id| Picks::keeps(id)).take(MAX_FAVORITES).collect();
         p.library_recent = p.library_recent.into_iter().filter(|id| Picks::keeps(id)).take(MAX_RECENT).collect();
     }
+    p.own_finishes = crate::finish_field::kept(p.own_finishes);
     if !p.joint_rotation_coarse.is_finite() || !(0.001..=180.0).contains(&p.joint_rotation_coarse) {
         p.joint_rotation_coarse = 10.0;
     }
@@ -5201,6 +5207,19 @@ fn prepare_preferences(
                 value.as_array().filter(|rows| rows.len() <= cap).ok_or_else(|| format!("`{key}` must be an array of at most {cap} entry ids"))?;
             if let Some(i) = rows.iter().position(|row| !row.as_str().is_some_and(Picks::keeps)) {
                 return Err(format!("`{key}[{i}]` must be a library entry id, `<library id>/<entry id>`"));
+            }
+        }
+    }
+    if let Some(value) = p.get("own_finishes") {
+        use crate::finish_field::{MAX_OWN, MAX_OWN_CHARS, keeps};
+        let rows = value.as_array().filter(|rows| rows.len() <= MAX_OWN);
+        let rows = rows.ok_or_else(|| format!("`own_finishes` must be an array of at most {MAX_OWN} finishes"))?;
+        for (i, row) in rows.iter().enumerate() {
+            if !row.as_str().is_some_and(keeps) {
+                return Err(format!("`own_finishes[{i}]` must be one line of text, at most {MAX_OWN_CHARS} characters, with no space around it"));
+            }
+            if rows.iter().take(i).any(|before| before == row) {
+                return Err(format!("`own_finishes[{i}]` is in the list twice"));
             }
         }
     }
@@ -9336,6 +9355,28 @@ mod tests {
         let built_in_row = solidcraft_engine::io::library::PlaceRow { place: solidcraft_engine::io::library::Place::BuiltIn, read_only: true };
         app.preferences.library_places.push(built_in_row);
         super::set(&mut app, &json!({"length_decimals": 3})).unwrap();
+    }
+
+    /// #36066: the user's own finishes are saved and read back in their order and survive every page
+    /// reset. An entry the list can't hold is dropped alone on load; `ui.prefs` refuses it instead.
+    #[test]
+    fn own_finishes_survive_a_save_page_resets_and_an_entry_that_does_not_read() {
+        use serde_json::json;
+        let p = super::lenient(&json!({"length_decimals": 4, "own_finishes": ["ZINGAGE", 5, "", "BRUT", "ZINGAGE", null]}));
+        assert_eq!(p.length_decimals, 4);
+        assert_eq!(p.own_finishes, ["ZINGAGE", "BRUT"]);
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"own_finishes": ["ZINGAGE", "BRUT"]})).unwrap();
+        for bad in [json!("BRUT"), json!([5]), json!([" BRUT"]), json!(["BRUT", "BRUT"]), json!(vec!["x"; 65])] {
+            assert!(super::set(&mut app, &json!({"own_finishes": bad})).unwrap_err().contains("own_finishes"), "{bad}");
+        }
+        for page in 0..super::PAGES.len() {
+            super::reset_preferences(&mut app.preferences, page);
+        }
+        let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        other.load_prefs(&app.prefs());
+        assert_eq!(other.preferences.own_finishes, ["ZINGAGE", "BRUT"]);
     }
 
     /// The starred and recent library entries are saved and read back and survive every page reset.
