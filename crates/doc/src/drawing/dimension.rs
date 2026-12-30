@@ -93,6 +93,7 @@
 use cad_geom::circle_points;
 use cad_geom::det::DetMath;
 use cad_geom::line_pair::{NoFoot, foot, parallel_foot};
+use cad_geom::loop_lines::same_way;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -102,6 +103,7 @@ use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured,
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
+use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -444,6 +446,10 @@ pub struct Dimension {
     /// drawing's height ([`super::Drawing::text_height`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
+    /// How its text sits, when it sets its own; otherwise as the drawing's standard sets it
+    /// ([`TextDirection::of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_direction: Option<TextDirection>,
     /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
     /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
     /// always a decimal.
@@ -628,6 +634,11 @@ pub enum DimensionKind {
         edge: ModelEdge,
         #[serde(default, skip_serializing_if = "is_false")]
         diameter: bool,
+        /// A diameter shown as a linear dimension along this way: its extension lines from the
+        /// circle's two sides, its line between them. `None`: a leader from the rim, as a radius is.
+        /// Never `Aligned`, as a circle has no segment to align with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linear: Option<LinearDirection>,
     },
     /// A pitch circle's radius, or with `diameter` its diameter: the drawing's centre circle
     /// `circle` on the same view, by its id, so it follows the holes the circle goes through. Lost
@@ -827,7 +838,73 @@ pub fn check_centre_angle(a: &AngleLine, b: &AngleLine) -> Result<()> {
     Ok(())
 }
 
+impl LinearDirection {
+    /// The way that measures the same way across the model, once the view it is on is seen as `to` takes
+    /// its directions: a level or upright one stays one where the view's axes only swap or turn round, and
+    /// is along a direction of its own on a section whose cutting line is slanted.
+    fn carried(self, to: impl Fn(Vec2) -> Vec2) -> LinearDirection {
+        let way = match self {
+            LinearDirection::Aligned => return self,
+            LinearDirection::Horizontal => Vec2::X,
+            LinearDirection::Vertical => Vec2::Y,
+            LinearDirection::Along(along) => return LinearDirection::Along(to(along)),
+        };
+        let way = to(way);
+        let level = |c: f64| c.abs() <= solidcraft_geom::EPS;
+        match (level(way.x), level(way.y)) {
+            (_, true) => LinearDirection::Horizontal,
+            (true, _) => LinearDirection::Vertical,
+            _ => LinearDirection::Along(way),
+        }
+    }
+}
+
+impl Dimension {
+    /// Keeps it on the same part of its view's picture, once the view is seen as `to` takes its
+    /// directions: the way it measures, so its number stays, the side its line is on and its text's place.
+    /// An `aligned` line runs as its points do, which the drawing alone doesn't know: its side is a level
+    /// line's.
+    pub(super) fn carry(&mut self, to: impl Fn(Vec2) -> Vec2) {
+        if let TextPlace::At(at) = &mut self.text {
+            *at = to((*at).into()).into();
+        }
+        let Some(direction) = self.kind.direction_mut() else { return };
+        let was = *direction;
+        *direction = was.carried(&to);
+        let line = |way: LinearDirection, seen: Vec2| LineCoords::forward(way, seen).map(|line| line.normal);
+        let sides = line(was, Vec2::X).zip(line(*direction, to(Vec2::X)));
+        if self.offset_mm != 0.0 && sides.is_some_and(|(was, now)| !same_way(to(was), now)) {
+            self.offset_mm = -self.offset_mm;
+        }
+    }
+}
+
 impl DimensionKind {
+    /// The way its line runs, wherever a kind saves one.
+    fn direction_mut(&mut self) -> Option<&mut LinearDirection> {
+        match self {
+            DimensionKind::Linear { direction, .. }
+            | DimensionKind::Length { direction, .. }
+            | DimensionKind::Chain { direction, .. }
+            | DimensionKind::Baseline { direction, .. }
+            | DimensionKind::Ordinate { direction, .. }
+            | DimensionKind::Silhouettes { direction, .. }
+            | DimensionKind::Faces { direction, .. }
+            | DimensionKind::Centres { direction, .. }
+            | DimensionKind::FlatDistance { direction, .. }
+            | DimensionKind::FlatLength { direction, .. } => Some(direction),
+            DimensionKind::Radial { linear, .. } => linear.as_mut(),
+            DimensionKind::Angle { .. }
+            | DimensionKind::CentreAngle { .. }
+            | DimensionKind::Pitch { .. }
+            | DimensionKind::Cylinder { .. }
+            | DimensionKind::Sphere { .. }
+            | DimensionKind::Cone { .. }
+            | DimensionKind::Torus { .. }
+            | DimensionKind::FlatRadial { .. } => None,
+        }
+    }
+
     /// The direction it measures along, for a kind that has one.
     #[must_use]
     pub fn direction(&self) -> Option<LinearDirection> {
@@ -939,6 +1016,29 @@ pub enum TextPlace {
     Centred,
 }
 
+/// How a dimension's text sits on paper: aligned with and above an unbroken dimension line
+/// (ISO 129-1), or horizontal inside a broken dimension line (unidirectional, ASME Y14.5-2018 §1.7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextDirection {
+    /// Aligned with, and above, an unbroken dimension line (ISO 129-1).
+    Aligned,
+    /// Horizontal, reading from the bottom of the sheet, inside a broken dimension line
+    /// (ASME Y14.5-2018 §1.7.1).
+    Unidirectional,
+}
+
+impl TextDirection {
+    /// The dimension text direction for `drawing`: unidirectional under ASME Y14.5-2018 §1.7.1,
+    /// aligned above an unbroken line under ISO 129-1.
+    pub fn of(drawing: &Drawing) -> TextDirection {
+        match drawing.gdt_standard_in_use() {
+            Standard::AsmeY14_5_2018 => TextDirection::Unidirectional,
+            Standard::Iso1101_2017Iso5459_2024 => TextDirection::Aligned,
+        }
+    }
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -1034,7 +1134,15 @@ impl Drawing {
                 check_arm(a)?;
                 check_arm(b)?;
             }
-            DimensionKind::Radial { edge, .. } => check_edge(edge)?,
+            DimensionKind::Radial { edge, diameter, linear } => {
+                check_edge(edge)?;
+                if let Some(way) = linear {
+                    require(*diameter, || "a radius is never shown as a linear dimension: only a diameter is".into())?;
+                    let aligned = || "a linear diameter runs horizontal, vertical or along a way: a circle has no segment to align with".into();
+                    require(*way != LinearDirection::Aligned, aligned)?;
+                    check_direction(*way, Reading::Projected)?;
+                }
+            }
             // A circle deleted since is no fault: the dimension is lost until an undo brings it back.
             DimensionKind::Pitch { circle, .. } => {
                 let elsewhere = self.centre_circle(*circle).is_some_and(|c| c.view != d.view);
@@ -2310,7 +2418,7 @@ impl Document {
             }
             let Ok(edge) = self.edge_reference(model, &pick(*e), path) else { continue };
             if lookup.whole_arc(&edge, basis).is_ok() {
-                return Some(DimensionKind::Radial { edge, diameter: true });
+                return Some(DimensionKind::Radial { edge, diameter: true, linear: None });
             }
         }
         None
@@ -3734,7 +3842,7 @@ impl<'a> Lookup<'a> {
                 let points = vec![a[0], a[1], b[0], b[1]];
                 Ok(Found::new(Measured { value, ..between }, points, exact_a && exact_b))
             }
-            DimensionKind::Radial { edge, diameter } => {
+            DimensionKind::Radial { edge, diameter, .. } => {
                 let (radius, points, exact) = self.whole_arc(edge, basis)?;
                 let value = if *diameter { 2.0 * radius } else { radius };
                 let measured = Measured { value, foreshortened: false };
@@ -3893,8 +4001,8 @@ impl<'a> Lookup<'a> {
         Ok(match end {
             CentreEnd::Mark(id) => {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| no_longer("centre mark", *id))?;
-                let (_, [centre, ..], exact) = self.whole_arc(&mark.edge, basis)?;
-                Ended::At { at: centre, in_3d: true, exact }
+                let circle = self.mark_circle(&mark.edge, basis)?;
+                Ended::At { at: circle.centre, in_3d: true, exact: circle.exact }
             }
             CentreEnd::LineEnd { line: id, end } => {
                 let line = drawing.centre_line(*id).ok_or_else(|| no_longer("centre line", *id))?;
@@ -3926,10 +4034,11 @@ impl<'a> Lookup<'a> {
 
     /// How far end `end` of a dimension between centres on view `view`, measured at `at`, is drawn along
     /// its extension line, square to the measuring direction (`across`, on the view's axes): a mark's
-    /// arm there (its circle's radius and the arm's overshoots), a centre line's overshoot past its own
-    /// end, or a centre line's whole drawn length. None for a model point or edge, a pitch circle,
-    /// and a mark whose arms are off the view's axes (along an edge, or on a turned view). Overshoots
-    /// are paper millimetres, read in model millimetres through the view's scale.
+    /// arm there (to its circle's rim as the view draws it, and the arm's overshoots), a centre line's
+    /// overshoot past its own end, or a centre line's whole drawn length. None for a model point or
+    /// edge, a pitch circle, and a mark whose arms are off the view's axes (along an edge, or on a
+    /// turned view). Overshoots are paper millimetres, read in model millimetres through the view's
+    /// scale.
     fn centre_reach(&mut self, drawing: &Drawing, view: u64, end: &CentreEnd, at: Vec3, across: Option<Vec2>, basis: &Plane) -> Option<[Vec3; 2]> {
         let factor = drawing.resolve_view(view).ok()?.scale.value.factor();
         let model = |paper: f64| (factor > 0.0).then(|| paper / factor);
@@ -3942,12 +4051,12 @@ impl<'a> Lookup<'a> {
                     return None;
                 }
                 let [plus_x, plus_y, minus_x, minus_y] = mark.ends();
-                let (axis, plus, minus) = match (across.x.abs() <= 1e-5, across.y.abs() <= 1e-5) {
-                    (true, false) => (basis.y, plus_y, minus_y),
-                    (false, true) => (basis.x, plus_x, minus_x),
+                let [rim_x, rim_y] = self.mark_circle(&mark.edge, basis).ok()?.projected_radii;
+                let (axis, radius, plus, minus) = match (across.x.abs() <= 1e-5, across.y.abs() <= 1e-5) {
+                    (true, false) => (basis.y, rim_y, plus_y, minus_y),
+                    (false, true) => (basis.x, rim_x, plus_x, minus_x),
                     _ => return None,
                 };
-                let (radius, _, _) = self.whole_arc(&mark.edge, basis).ok()?;
                 Some([at - axis * (radius + model(minus)?), at + axis * (radius + model(plus)?)])
             }
             CentreEnd::LineEnd { line: id, end } => {

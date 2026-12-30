@@ -1243,7 +1243,7 @@ impl Model {
                 && let Some(out) = records.as_object_mut()
             {
                 let (vals, _) = evaluation_values(doc);
-                let ctx = context_digest(doc, &vals) ^ validation_digest(self.validation()) ^ heal_digest(self.heals()) ^ self.certify_at;
+                let ctx = context_digest(doc, &vals) ^ validation_digest(self.validation()) ^ heal_digest(self.heals()) ^ self.build_at;
                 let digest = doc_evaluation_digest(doc, &vals, &self.import_digests, ctx, self.results.iter().map(|r| r.fingerprint));
                 out.insert("doc_fingerprint".into(), json!(hex(digest)));
             }
@@ -2513,7 +2513,12 @@ impl Model {
         Self::adopt_with(doc, saved, fingerprints_match, final_only, true)
     }
 
+    /// [`Model::adopt`] on the design's kernel ([`Document::runs_on`]).
     fn adopt_with(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool, evaluate_missing: bool) -> Result<Model> {
+        doc.runs_on.run(|| Self::adopt_on_its_kernel(doc, saved, fingerprints_match, final_only, evaluate_missing))
+    }
+
+    fn adopt_on_its_kernel(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool, evaluate_missing: bool) -> Result<Model> {
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -2616,9 +2621,9 @@ impl Model {
         }
         let marker = doc.marker.unwrap_or(usize::MAX);
         let constructions = super::construction_indices(doc);
-        let certify = certify_digest(kernel::rigor::for_design(doc.certify_geometry));
-        let ctx = context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
-        let shared = shared_context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        let build = build_digest(kernel::rigor::for_design(doc.certify_geometry));
+        let ctx = context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ build;
+        let shared = shared_context_digest(doc, &vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ build;
         let origin_frames = states.first().map(|s| s.origin_frames.clone()).unwrap_or_default();
         let empty = Arc::new(ModelState { origin_frames, ..ModelState::default() });
         let mut before = empty.clone();
@@ -2867,7 +2872,7 @@ impl Model {
             empty,
             import_digests,
             context: ctx,
-            certify_at: super::certify_digest(kernel::rigor::for_design(doc.certify_geometry)),
+            build_at: build,
             frame_bodies,
             validation,
             heal_off: !heal,

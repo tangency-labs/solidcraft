@@ -480,7 +480,7 @@ impl ModelBody {
         // check here: only features that never cut this way record it (`takes_unchecked_build`).
         let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (recipe, bop == BoolOp::Cut, &self.name, validation.id(), certify_digest(kernel::rigor::rigor())).hash(&mut h);
+            (recipe, bop == BoolOp::Cut, &self.name, validation.id(), build_digest(kernel::rigor::rigor())).hash(&mut h);
             h.finish()
         });
         let known = key.and_then(|k| self.cuts.lock().ok().and_then(|cuts| cuts.iter().find(|c| c.key == k).cloned()));
@@ -1472,12 +1472,12 @@ impl ModelBody {
                 return None;
             }
             let body = self.clone();
-            let started = kernel::kernel_thread("plan-mesh").spawn(move || {
+            let started = kernel::kernel_thread("plan-mesh").spawn(kernel::held_kernel::carrying(move || {
                 let _ = body.plan_mesh_at(q);
                 if let Ok(mut warming) = WARMING.lock() {
                     warming.retain(|k| *k != key);
                 }
-            });
+            }));
             if started.is_ok() {
                 warming.push(key);
                 return None;
@@ -5758,11 +5758,11 @@ pub struct Model {
     /// The context an import was read in by the last `evaluate`, without the design's components
     /// ([`shared_context_digest`]).
     shared_context: u64,
-    /// The Certify geometry digest of the results now held ([`certify_digest`]). A feature's
+    /// The rigor and kernel digest of the results now held ([`build_digest`]). A feature's
     /// fingerprint does not include it. Other changes to [`context`] stay on the cache key and
     /// on the features that read them; dropping every result when those change rebuilds bodies
     /// whose inputs did not change.
-    certify_at: u64,
+    build_at: u64,
     /// The last active result of each feature hidden by the history marker, with its document
     /// context and reached-component digest. These share the existing states, so rolling back does
     /// not surrender them to the bounded cache. A result leaves this map when its feature is active
@@ -8706,12 +8706,25 @@ fn feature_rigor(doc: &Document, _f: &Feature) -> kernel::rigor::Rigor {
 /// when certified (how every evaluation before the setting certified, so its results and saved
 /// caches stand), so a result built with the proofs is never taken for one built without them,
 /// nor the reverse.
-pub(crate) fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
+fn certify_digest(rigor: kernel::rigor::Rigor) -> u64 {
     if rigor == kernel::rigor::Rigor::Certified {
         return 0;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ("certify geometry", "off").hash(&mut h);
+    h.finish()
+}
+
+/// What makes this thread's bodies, for the context digest: the rigor ([`certify_digest`]) and,
+/// when it is not solidcore alone, the kernel asked for them (the design's own or the program's,
+/// [`crate::kernel_stamp::KernelKey`]). A result of one kernel is never taken for another's.
+pub(crate) fn build_digest(rigor: kernel::rigor::Rigor) -> u64 {
+    let made_by = crate::kernel_stamp::KernelKey::here();
+    if made_by.is_solidcore() {
+        return certify_digest(rigor);
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("kernel route", certify_digest(rigor), made_by).hash(&mut h);
     h.finish()
 }
 
@@ -14486,10 +14499,11 @@ impl Model {
 
     /// Re-evaluate the document, reusing results up to the first changed feature. The kernel
     /// work runs at the rigor of the design's "Certify geometry" ([`Document::certify_geometry`],
-    /// as the application's policy reads it: [`kernel::rigor::for_design`]).
+    /// as the application's policy reads it: [`kernel::rigor::for_design`]), on the design's kernel
+    /// ([`Document::runs_on`]).
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
-        kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        doc.runs_on.run(|| kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor)));
         // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
         // keeps what it had for the next one.
         let results = &self.results;
@@ -14513,7 +14527,8 @@ impl Model {
         self.import_digests.last.extend(from.last_imports());
     }
 
-    /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
+    /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at, on
+    /// the design's kernel.
     fn evaluate_at(&mut self, doc: &Document, rigor: kernel::rigor::Rigor) {
         // A model that only shows another build's state is replaced, never evaluated.
         if self.shown_only {
@@ -14580,9 +14595,9 @@ impl Model {
         // read once: the context, the fingerprints and the model's record agree
         let heal = kernel::heals_tolerance_defects();
         self.heal_off = !heal;
-        let certify = certify_digest(rigor);
-        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
-        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ certify;
+        let build = build_digest(rigor);
+        let base_ctx = context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ build;
+        let base_shared_ctx = shared_context_digest(doc, &base_vals) ^ validation_digest(validation) ^ heal_digest(heal) ^ build;
         // The context the results already on the model were built at, before this pass replaces it.
         // A feature rolled behind the history marker keeps that context with its result.
         let previous_context = self.context;
@@ -14596,13 +14611,14 @@ impl Model {
         let mut held_synced = false;
         self.context = base_ctx;
         self.shared_context = base_shared_ctx;
-        // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
-        // changes would keep a fast blend's unchecked faces once it is on, and would skip naming
-        // them when it is turned off. A model that has not been evaluated yet has nothing to reuse.
-        if !self.results.is_empty() && self.certify_at != certify {
+        // Certify geometry and the kernel are not part of a feature's fingerprint. Reusing the
+        // results after either changes would keep a fast blend's unchecked faces once it is on,
+        // skip naming them when it is turned off, and mix two kernels' bodies in one design. A
+        // model that has not been evaluated yet has nothing to reuse.
+        if !self.results.is_empty() && self.build_at != build {
             reuse = false;
         }
-        self.certify_at = certify;
+        self.build_at = build;
         // Components are stamped on bodies as they are built; kept results built before the design
         // recorded a body elsewhere do not stand.
         let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
@@ -14776,7 +14792,7 @@ impl Model {
                 }
                 let eval_doc: &Document = stepper.as_ref().map_or(doc, CaptureStepper::doc);
                 let step_eval = if has_driven {
-                    let pass = validation_digest(validation) ^ heal_digest(heal) ^ certify;
+                    let pass = validation_digest(validation) ^ heal_digest(heal) ^ build;
                     Some(DrivenStep::at(&mut driven_step, eval_doc, i, &state, &param_defs, &driven_meta, pass))
                 } else {
                     None
@@ -22374,9 +22390,7 @@ pub(crate) fn blend_edges_on(
         let unmoved = moved_since == Some(false) && !placed;
         let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
         let at_pick = |name: &str, found: Option<usize>| {
-            let m = mb.mesh();
-            crate::name_lookup::retied_edge(mb, &m, name, found, p)
-                .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
+            crate::name_lookup::retied_edge(mb, name, found, p).or_else(|| crate::name_lookup::renumbered_positional_edge(mb, name, found, p, dir))
         };
         let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, n, p).ok()) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
@@ -22392,7 +22406,7 @@ pub(crate) fn blend_edges_on(
                 // #38673: a face saved by a number no face has now. The pick lies on an edge that
                 // fits the rest of the reference, but a pattern respaced since can have put another
                 // copy's edge there, and nothing saved tells: the feature says so.
-                if named.filter(|_| unmoved).and_then(|n| crate::name_lookup::renumbered_feature_edge(mb, &mb.mesh(), n, p, dir)).is_some() {
+                if named.filter(|_| unmoved).and_then(|n| crate::name_lookup::renumbered_feature_edge(mb, n, p, dir)).is_some() {
                     out.push((i, p));
                     notes.push(crate::name_lookup::edge_found_by_geometry(stored));
                     continue;
@@ -33274,6 +33288,146 @@ fn pattern_transforms(
     source_pattern_transforms(doc, vals, st, component, p, PatternSources { seed, ..Default::default() })
 }
 
+/// The path of a Pattern on Path as its build reads it, and where the original sits along it.
+struct PatternCourse {
+    /// The path's curves, end to end, in the pattern's component.
+    segs: Vec<kernel::PathSeg>,
+    /// The normal of the plane the path lies in, which the copies turn about.
+    normal: Vec3,
+    /// How long the path is.
+    total: f64,
+    /// How far along it the original sits.
+    from: f64,
+    /// `from` is where the original's bodies or features sit, so the copies carry on straight past
+    /// an open path's ends.
+    measured: bool,
+    /// The path's ends meet, so the copies can go round it.
+    closed: bool,
+}
+
+impl PatternCourse {
+    /// `d` mm along the path, brought back onto it on a closed one.
+    fn station(&self, d: f64) -> f64 {
+        if self.closed { wrap_along(d, self.total) } else { d }
+    }
+
+    /// The point of the path `d` mm along it, and how the path has turned there.
+    fn place(&self, d: f64) -> (Vec3, crate::Mat) {
+        if self.measured && !self.closed {
+            path_station_beyond(&self.segs, d, self.total, self.normal)
+        } else {
+            path_station(&self.segs, d, self.normal)
+        }
+    }
+}
+
+/// The path of the Pattern on Path `p` ([`PatternCourse`]).
+fn pattern_course(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    p: &crate::PatternKind,
+    sources: &PatternSources<'_>,
+) -> Result<PatternCourse> {
+    let crate::PatternKind::Path { path_sketch, path, path_body, path_edges, flip, orient, start, start_fraction, from_seed, .. } = p else {
+        return Err(DocError::Invalid("the pattern has no path".into()));
+    };
+    let PatternSources { features, bodies, placements, seed, path_names, copier, .. } = *sources;
+    // The path is a chain of a body's edges (#16084), from its end nearest the first
+    // point, or the curves of a sketch; free-form curves are measured along their
+    // polylines. Copies turn about the normal of the plane the path lies in.
+    let (mut segs, normal) = match path_body {
+        Some(body) => {
+            let (start, _) = pattern_path_start(doc, st, component, body, path_edges, path_names);
+            let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, path_names, start, None)?);
+            let normal = kernel::path_plane_normal(&segs, 1e-6);
+            if *orient && normal.is_none() {
+                return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
+            }
+            (segs, normal.unwrap_or(Vec3::Z))
+        }
+        None => {
+            let ps = require_sketch(doc, st, path_sketch.0, "path sketch")?;
+            let mapped = path_in_frame(doc, ps, component)?;
+            let ps = mapped.as_ref();
+            let segs = kernel::PathSeg::flattened(&path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?);
+            // A 3D sketch's curves lie in the plane they were drawn in, not the sketch's.
+            // A path that leaves every plane keeps the sketch's normal, as it always has.
+            let in_3d = path.iter().any(|id| ps.sketch.wire_index(id).is_some());
+            let own = if in_3d { kernel::path_plane_normal(&segs, 1e-6) } else { None };
+            (segs, own.unwrap_or_else(|| ps.plane.normal()))
+        }
+    };
+    if *flip {
+        segs = segs.iter().rev().map(reverse_seg).collect();
+    }
+    let total: f64 = segs.iter().map(seg_len).sum();
+    // Where the original sits along the path: the start point, a distance or a fraction
+    // of the path's length (so it keeps its place as the path changes).
+    let mut from = match (start_fraction, start) {
+        (Some(f), _) => {
+            let f = val(vals, f, Kind::Unitless)?;
+            if !(0.0..=1.0).contains(&f) {
+                return Err(DocError::Invalid("the start point must be 0…1 of the path's length".into()));
+            }
+            Some(f * total)
+        }
+        (None, Some(s)) => {
+            let s = val(vals, s, Kind::Length)?;
+            if !s.is_finite() || s < -1e-6 || s > total * (1.0 + 1e-5) + 1e-6 {
+                let end = length_shown(doc, total, || format!("{total:.3} mm"));
+                return Err(DocError::Invalid(format!("the start point must lie on the path (0…{end})")));
+            }
+            Some(s.clamp(0.0, total))
+        }
+        (None, None) => None,
+    };
+    // No start point: a pattern made now measures from where the bodies sit on the path
+    // (#22097). One saved before still measures bodies from the path's start. A pattern
+    // of features measures from where those features sit either way: `from_seed` only
+    // recorded the body rule, and a feature has no body to sit on the path (#18476).
+    let mut measured = false;
+    // No centre (a fillet or a chamfer, or a seed that does not build) keeps the old
+    // measurement from the path's start.
+    let feature_at = if from.is_none() && bodies.is_empty() && !features.is_empty() && seed.is_none() {
+        pattern_seed_center(doc, vals, st, component, features, bodies, placements, copier).ok().filter(|p| p.is_finite())
+    } else {
+        None
+    };
+    if from.is_none() && (*from_seed || feature_at.is_some()) {
+        let at = seed.or_else(|| path_pattern_seed(doc, st, component, bodies, placements)).or(feature_at).filter(|p| p.is_finite());
+        if let Some(at) = at {
+            from = Some(nearest_along(&segs, at));
+            measured = true;
+        }
+    }
+    let from = from.unwrap_or(0.0);
+    let closed = chain_closed(&segs, total);
+    Ok(PatternCourse { segs, normal, total, from, measured, closed })
+}
+
+/// The axis of the circular pattern `p` as its build reads it: a point on it and its direction.
+fn pattern_axis(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, p: &crate::PatternKind) -> Result<(Vec3, Vec3)> {
+    let crate::PatternKind::Circular { origin, axis, axis_ref, axis_feature, .. } = p else {
+        return Err(DocError::Invalid("the pattern has no axis".into()));
+    };
+    // On an edge or round face: about it as it is now; on a construction axis: where it is;
+    // else through its origin, whose expressions follow the parameters (#10852).
+    Ok(match (axis_ref, axis_feature) {
+        (Some(g), _) => crate::construct::model_axis_in(Some(doc), &*construction_state(doc, st, component)?, g, component)?,
+        (None, Some(feature)) => construction_axis_in(Some(doc), st, *feature, component)?,
+        (None, None) => {
+            let [x, y, z] = origin;
+            let o = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
+            if ![o.x, o.y, o.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) {
+                return Err(DocError::Invalid("the pattern's axis origin is out of range".into()));
+            }
+            (o, axis.0)
+        }
+    })
+}
+
 fn source_pattern_transforms(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -33284,7 +33438,7 @@ fn source_pattern_transforms(
 ) -> Result<Vec<Mat>> {
     let resolved = pattern_total_extent(doc, vals, st, component, &sources, p)?;
     let p = &resolved;
-    let PatternSources { features, bodies, placements, seed, path_names, copier, closed_path } = sources;
+    let PatternSources { features, bodies, placements, copier, closed_path, .. } = sources;
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
@@ -33381,96 +33535,11 @@ fn source_pattern_transforms(
                 }
             }
         }
-        crate::PatternKind::Path {
-            path_sketch,
-            path,
-            path_body,
-            path_edges,
-            count: c,
-            spacing,
-            extent,
-            flip,
-            orient,
-            start,
-            start_fraction,
-            follow_frame,
-            from_seed,
-            even_spacing,
-            straight_spacing,
-            ..
-        } => {
+        crate::PatternKind::Path { count: c, spacing, extent, orient, follow_frame, even_spacing, straight_spacing, .. } => {
             let n = count(c)?;
             let d = val(vals, spacing, Kind::Length)?;
-            // The path is a chain of a body's edges (#16084), from its end nearest the first
-            // point, or the curves of a sketch; free-form curves are measured along their
-            // polylines. Copies turn about the normal of the plane the path lies in.
-            let (mut segs, normal) = match path_body {
-                Some(body) => {
-                    let (start, _) = pattern_path_start(doc, st, component, body, path_edges, path_names);
-                    let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, path_names, start, None)?);
-                    let normal = kernel::path_plane_normal(&segs, 1e-6);
-                    if *orient && normal.is_none() {
-                        return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
-                    }
-                    (segs, normal.unwrap_or(Vec3::Z))
-                }
-                None => {
-                    let ps = require_sketch(doc, st, path_sketch.0, "path sketch")?;
-                    let mapped = path_in_frame(doc, ps, component)?;
-                    let ps = mapped.as_ref();
-                    let segs = kernel::PathSeg::flattened(&path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?);
-                    // A 3D sketch's curves lie in the plane they were drawn in, not the sketch's.
-                    // A path that leaves every plane keeps the sketch's normal, as it always has.
-                    let in_3d = path.iter().any(|id| ps.sketch.wire_index(id).is_some());
-                    let own = if in_3d { kernel::path_plane_normal(&segs, 1e-6) } else { None };
-                    (segs, own.unwrap_or_else(|| ps.plane.normal()))
-                }
-            };
-            if *flip {
-                segs = segs.iter().rev().map(reverse_seg).collect();
-            }
-            let total: f64 = segs.iter().map(seg_len).sum();
-            // Where the original sits along the path: the start point, a distance or a fraction
-            // of the path's length (so it keeps its place as the path changes).
-            let mut from = match (start_fraction, start) {
-                (Some(f), _) => {
-                    let f = val(vals, f, Kind::Unitless)?;
-                    if !(0.0..=1.0).contains(&f) {
-                        return Err(DocError::Invalid("the start point must be 0…1 of the path's length".into()));
-                    }
-                    Some(f * total)
-                }
-                (None, Some(s)) => {
-                    let s = val(vals, s, Kind::Length)?;
-                    if !s.is_finite() || s < -1e-6 || s > total * (1.0 + 1e-5) + 1e-6 {
-                        let end = length_shown(doc, total, || format!("{total:.3} mm"));
-                        return Err(DocError::Invalid(format!("the start point must lie on the path (0…{end})")));
-                    }
-                    Some(s.clamp(0.0, total))
-                }
-                (None, None) => None,
-            };
-            // No start point: a pattern made now measures from where the bodies sit on the path
-            // (#22097). One saved before still measures bodies from the path's start. A pattern
-            // of features measures from where those features sit either way: `from_seed` only
-            // recorded the body rule, and a feature has no body to sit on the path (#18476).
-            let mut measured = false;
-            // No centre (a fillet or a chamfer, or a seed that does not build) keeps the old
-            // measurement from the path's start.
-            let feature_at = if from.is_none() && bodies.is_empty() && !features.is_empty() && seed.is_none() {
-                pattern_seed_center(doc, vals, st, component, features, bodies, placements, copier).ok().filter(|p| p.is_finite())
-            } else {
-                None
-            };
-            if from.is_none() && (*from_seed || feature_at.is_some()) {
-                let at = seed.or_else(|| path_pattern_seed(doc, st, component, bodies, placements)).or(feature_at).filter(|p| p.is_finite());
-                if let Some(at) = at {
-                    from = Some(nearest_along(&segs, at));
-                    measured = true;
-                }
-            }
-            let from = from.unwrap_or(0.0);
-            let closed = chain_closed(&segs, total);
+            let course = pattern_course(doc, vals, st, component, p, &sources)?;
+            let PatternCourse { ref segs, normal, total, from, measured, closed } = course;
             // Refused for any count, a single instance too: even spacing spreads over the path
             // after the start point, and there is none.
             if *even_spacing && !closed && total - from <= 1e-9 {
@@ -33512,8 +33581,8 @@ fn source_pattern_transforms(
                     return Err(DocError::Invalid(format!("the instances run past the start of the path ({} long)", path_long())));
                 }
             }
-            let station = |d: f64| if closed { wrap_along(d, total) } else { d };
-            let place = |d: f64| if measured && !closed { path_station_beyond(&segs, d, total, normal) } else { path_station(&segs, d, normal) };
+            let station = |d: f64| course.station(d);
+            let place = |d: f64| course.place(d);
             let from = station(from);
             let (p0, r0) = place(from);
             if closed
@@ -33528,7 +33597,7 @@ fn source_pattern_transforms(
                 // plane the path lies in, which for a 3D sketch's path is not the sketch's plane.
                 // A path that leaves every plane has no one axis for them to turn about.
                 let normal = if *orient {
-                    kernel::path_plane_normal(&segs, 1e-6).ok_or_else(|| {
+                    kernel::path_plane_normal(segs, 1e-6).ok_or_else(|| {
                         DocError::Invalid("copies spaced by a straight line turn with the path only along a path in one plane".into())
                     })?
                 } else {
@@ -33539,7 +33608,7 @@ fn source_pattern_transforms(
                 let end = (!closed && !measured).then_some(total);
                 out.extend(straight_spaced_copies(
                     &|d| place(station(d)).0,
-                    &|d| path_tangent(&segs, station(d)),
+                    &|d| path_tangent(segs, station(d)),
                     normal,
                     *orient,
                     from,
@@ -33559,7 +33628,7 @@ fn source_pattern_transforms(
                     // A pattern saved before the frame: the signed turn of the tangent about the
                     // sketch's normal only.
                     (true, false) => {
-                        let (t0, tk) = (path_tangent(&segs, from), path_tangent(&segs, at));
+                        let (t0, tk) = (path_tangent(segs, from), path_tangent(segs, at));
                         let mut m = rotation(p0, normal, t0.cross(tk).dot(normal).det_atan2(t0.dot(tk)));
                         let dv = pk - p0;
                         m[3][0] += dv.x;
@@ -33570,21 +33639,8 @@ fn source_pattern_transforms(
                 });
             }
         }
-        crate::PatternKind::Circular { origin, axis, count: c, angle, alignment, reversed, axis_ref, axis_feature, .. } => {
-            // On an edge or round face: about it as it is now; on a construction axis: where it is;
-            // else through its origin, whose expressions follow the parameters (#10852).
-            let (origin, axis) = match (axis_ref, axis_feature) {
-                (Some(g), _) => crate::construct::model_axis_in(Some(doc), &*construction_state(doc, st, component)?, g, component)?,
-                (None, Some(feature)) => construction_axis_in(Some(doc), st, *feature, component)?,
-                (None, None) => {
-                    let [x, y, z] = origin;
-                    let o = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
-                    if ![o.x, o.y, o.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) {
-                        return Err(DocError::Invalid("the pattern's axis origin is out of range".into()));
-                    }
-                    (o, axis.0)
-                }
-            };
+        crate::PatternKind::Circular { count: c, angle, alignment, reversed, .. } => {
+            let (origin, axis) = pattern_axis(doc, vals, st, component, p)?;
             let n = count(c)?;
             let total = val(vals, angle, Kind::Angle)?;
             let step = circular_step(total, n);
@@ -36407,12 +36463,15 @@ pub use copy_places::copy_places_to_keep;
 #[path = "eval_pattern_faces.rs"]
 mod pattern_faces;
 pub(crate) use pattern_faces::takes_face_of;
+#[path = "eval_pattern_guide.rs"]
+mod pattern_guide;
 #[path = "eval_pattern_markers.rs"]
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
 mod pattern_members;
 #[path = "eval_pattern_overlap.rs"]
 mod pattern_overlap;
+pub use pattern_guide::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_within};
 pub use pattern_members::{pattern_member_catalogue, pattern_member_catalogue_at};
 
 fn pattern_source_at_faces(
@@ -42959,6 +43018,28 @@ fn merged_pieces_resolved(doc: &Document, st: &ModelState, f: &Feature) -> Optio
 /// Evaluate one feature into its scratch state; the caller commits it only after validation.
 #[allow(clippy::too_many_arguments)]
 fn eval_feature(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    import_report: &mut Option<Arc<kernel::ImportReport>>,
+    repair: &mut Option<Arc<kernel::RepairReport>>,
+    heal: bool,
+    prepared_meshes: Option<&PreparedMeshImport>,
+    prepared_import: Option<&parallel::PreparedImport>,
+    previous_import: Option<(&ImportLayout, &FeatureResult)>,
+    history: &ReplayHistory<'_>,
+    sources: Option<&SourceStates>,
+) -> Result<()> {
+    let before = crate::kernel_stamp::BodiesBefore::of(&st.bodies);
+    eval_feature_on_any(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)?;
+    before.none_changed_hands(f, &st.bodies)
+}
+
+/// [`eval_feature`], whichever kernel its bodies are of.
+#[allow(clippy::too_many_arguments)]
+fn eval_feature_on_any(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     f: &Feature,

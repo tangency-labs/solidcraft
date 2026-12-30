@@ -3848,6 +3848,12 @@ impl Body {
         self.mesh.is_some()
     }
 
+    /// [`Body::require_brep`]'s refusal of a mesh body, reading no record of a body another kernel
+    /// holds: for operations that kernel makes.
+    pub(crate) fn refuse_mesh(&self, what: &str) -> Result<()> {
+        if self.is_mesh() { self.require_brep(what) } else { Ok(()) }
+    }
+
     /// Error for operations that need a B-rep.
     #[track_caller]
     pub fn require_brep(&self, what: &str) -> Result<()> {
