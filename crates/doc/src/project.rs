@@ -8784,7 +8784,7 @@ mod projection_cache_tests {
             // A direction written with a real minus is the same direction (#40331).
             let along = |dir: &str| {
                 let src = LinkSource::Iso { body: "B".into(), at: Vec3::new(10., 0., 10.), dir: dir.into() };
-                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false)
+                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false, false)
                     .unwrap()
                     .wires
             };
