@@ -3330,13 +3330,41 @@ pub(crate) fn paint_sketch(
     let sketch = &preview.sketch;
     // An Insert SVG/DXF drawing's preview is imported at the sketch's origin and put down where
     // the window has it, so its curves and its points move together and stay what OK adds.
+    // On a single-axis flip, text keeps unmirrored glyph shapes at the mirrored text anchor.
+    let single_flip = place.is_some_and(|p| p.flip_x != p.flip_y);
+    let text_anchor = |link_id: Option<&str>| -> Option<cad_values::Vec2> {
+        let link = sketch.sketch.link(link_id?)?;
+        if link.kind != solidcraft_engine::sketch::LinkKind::Text {
+            return None;
+        }
+        match link.source {
+            solidcraft_engine::sketch::LinkSource::Text { at, .. } => Some(at),
+            _ => None,
+        }
+    };
     let placed: Option<Box<dyn Fn(cad_values::Seg2) -> cad_values::Seg2>> =
         place.map(|p| Box::new(move |seg| crate::dialogs_insert_drawing::placed_seg(seg, p)) as Box<dyn Fn(_) -> _>);
+    let mut text_point_anchors = std::collections::HashMap::new();
     for index in &preview.curves {
-        crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
+        let anchor = single_flip.then(|| sketch.sketch.curves.get(*index).and_then(|c| text_anchor(c.link.as_deref()))).flatten();
+        if let (Some(p), Some(anchor)) = (place, anchor) {
+            if let Some(curve) = sketch.sketch.curves.get(*index) {
+                for pid in curve.kind.point_ids() {
+                    text_point_anchors.entry(pid).or_insert(anchor);
+                }
+            }
+            let text_placed = move |seg| crate::dialogs_insert_drawing::placed_text_seg(seg, anchor, p);
+            crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, Some(&text_placed));
+        } else {
+            crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
+        }
     }
     for index in &preview.points {
-        let point = sketch.sketch.point(*index).map(|q| place.map_or(q, |p| crate::dialogs_insert_drawing::placed(q, p)));
+        let point = sketch.sketch.point(*index).map(|q| match (place, text_point_anchors.get(index)) {
+            (Some(p), Some(&anchor)) => crate::dialogs_insert_drawing::placed_text_point(q, anchor, p),
+            (Some(p), None) => crate::dialogs_insert_drawing::placed(q, p),
+            (None, _) => q,
+        });
         if let Some(screen) = point.and_then(|q| proj.to_screen(sketch.plane.to_world(q))) {
             painter.circle_filled(screen, 3.0, stroke.color);
         }

@@ -296,6 +296,9 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         return;
     }
     let step = run_frame(app, params, d.step);
+    // The bodies' boxes of this step come from the drag's motion. Asked for first by the picking
+    // or the camera, they would be worked out from every moved mesh again.
+    crate::viewport::follow_drag(app);
     if let Some(d) = app.viewport.occurrence_drag.as_mut() {
         d.step = step;
     }

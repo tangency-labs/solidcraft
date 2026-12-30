@@ -85,6 +85,9 @@ impl Movable {
 pub(crate) struct Placing {
     movable: std::sync::OnceLock<Movable>,
     identity: std::sync::OnceLock<std::sync::Arc<crate::history::History>>,
+    /// The record last asked for [`crate::placement::near_origin`], with its answer: the placed
+    /// copies of a part are all placed from the same record.
+    near: std::sync::Mutex<Option<(std::sync::Weak<Brep>, bool)>>,
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`crate::rigor::Rigor::Fast`] and has not proved ([`Body::unchecked_faces`]); empty: every
     /// face is proved, as every body was before the setting. Kept here, on the application's
@@ -95,6 +98,20 @@ pub(crate) struct Placing {
 }
 
 impl Placing {
+    /// [`crate::placement::near_origin`] of `source`, walked once for each record asked.
+    fn near_origin(&self, source: &std::sync::Arc<Brep>) -> bool {
+        let this = std::sync::Arc::downgrade(source);
+        let mut kept = self.near.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((record, near)) = kept.as_ref()
+            && record.ptr_eq(&this)
+        {
+            return *near;
+        }
+        let near = crate::placement::near_origin(source);
+        *kept = Some((this, near));
+        near
+    }
+
     /// A record's placing, nothing worked out yet, its faces `fast` unchecked.
     pub(crate) fn unchecked(fast: Vec<usize>) -> Placing {
         Placing { fast, ..Placing::default() }
@@ -3853,7 +3870,7 @@ impl Body {
         let motion = crate::placement::Rigid::of_matrix(&matrix).filter(|m| movable.by(m))?;
         // Past the ceiling the copy is moved now, so `validate_built` refuses it. A lazy record
         // would store the vertex before that check. `source` is the unmoved record.
-        if !crate::placement::within_coordinate_ceiling(&source, &motion) {
+        if !(motion.is_short() && self.placing.near_origin(&source)) && !crate::placement::within_coordinate_ceiling(&source, &motion) {
             return None;
         }
         Some(Body {
@@ -4488,12 +4505,24 @@ impl Body {
     /// gives the plan it made at [`display_tolerance`] before, the same allocation, rather than
     /// planning again. A plan at any other tolerance is made each time, as before.
     pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_kernel_api::TessPlan>> {
+        self.plan_is_solidcores()?;
         self.made_plan(t).map(MadePlan::into_data)
+    }
+
+    /// Refuses the display plan of a body another kernel holds, or of a placed copy that shows
+    /// one: it is drawn from its triangles ([`Body::mesh`]).
+    fn plan_is_solidcores(&self) -> Result<()> {
+        let shown = self.display_of.as_deref().and_then(|(shared, _)| shared.original.held_body());
+        match self.held_body().or(shown) {
+            Some(h) => Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend()))),
+            None => Ok(()),
+        }
     }
 
     /// [`Body::mesh_plan_shared`] and its mesh ([`Body::mesh_of`]), the plan copied into plain
     /// data once: for a plan made to be drawn at once (a finer refinement).
     pub fn mesh_plan_and_mesh(&self, t: &MeshTolerance) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        self.plan_is_solidcores()?;
         let made = self.made_plan(t)?;
         let mesh = self.mesh_of_made(&made)?;
         Ok((MadePlan::into_data(made), mesh))
@@ -4548,10 +4577,10 @@ impl Body {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
         }
-        // A body another kernel holds is drawn from its own triangles ([`Body::mesh`]): the plan
-        // is solidcore's, made of the record.
-        if let Some(h) = self.held_body() {
-            return Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend())));
+        // A body another kernel holds comes here when that kernel gives no triangles: the plan
+        // is made of its record, and refused with why when there is none.
+        if self.held_body().is_some() {
+            self.require_brep("the mesh of a body whose kernel gives no triangles")?;
         }
         Ok(())
     }

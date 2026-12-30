@@ -81,6 +81,13 @@ macro_rules! unpaged_preferences {
             /// The settings of the last new Hole applied while `hole_remember` was on, without geometry
             /// references, for the next new Hole. Set by the app; no page reset discards it.
             hole_last: crate::hole_presets::LastHole = crate::hole_presets::LastHole::default();
+            /// A Single hole's pick near a sketch point that lies off the picked face (a sketch on
+            /// another plane, a projected circle centre) takes the point, where it lands on the face
+            /// along the face's normal, and the hole follows it (#34771). A mode of the Hole tool, set
+            /// in the Options of its dialog and kept for the next time, across restarts too; no
+            /// Preferences page shows or resets it. Off by default: such a pick stays where it was
+            /// clicked.
+            hole_off_face_points: bool = false;
             /// Personal Hole parameter combinations, shared by every design in this profile.
             /// No page reset discards this user-authored library.
             hole_presets: crate::hole_presets::Library = crate::hole_presets::Library::default();

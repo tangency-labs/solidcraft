@@ -1348,7 +1348,7 @@ fn step_pmi_default(app: &SolveApp) -> bool {
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
-const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
+const STEP_EDITIONS: [u8; 4] = [1, 2, 3, 4];
 
 /// Opens the options dialog `kind` of an export with extension `ext`, unless a file operation is in
 /// progress.
@@ -4843,7 +4843,7 @@ mod header_report_tests {
     }
 
     /// #36562: STEP options › AP242 edition: as it starts the file is the one the plain STEP… row
-    /// writes; Edition 3 or 4 is what the file then declares, with or without the other options.
+    /// writes. Choosing Edition 2, 3 or 4 sets the declaration with or without the other options.
     #[test]
     fn step_options_choose_the_edition_the_file_declares() {
         let mut h = crate::scenario::Harness::new();
@@ -4873,7 +4873,11 @@ mod header_report_tests {
         let plain = export(&mut h, "file.export_step", None);
         assert!(plain.contains("{ 1 0 10303 442 1 1 4 }"));
         assert_eq!(export(&mut h, "export_step_options", None), plain);
-        for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
+        for (edition, declared) in [
+            ("step_export.edition_2", "{ 1 0 10303 442 3 1 4 }"),
+            ("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"),
+            ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }"),
+        ] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
         }
