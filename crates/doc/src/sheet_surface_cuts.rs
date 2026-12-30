@@ -3804,7 +3804,7 @@ impl Slots {
     /// One the panel still runs on past stays as it is, however the cut runs into it: the bend cuts
     /// it, and in the outline too it would be there twice once a later flange moves that outline.
     ///
-    /// A cut that runs at a slant to the bend is left without the slot. A flange on such an end takes
+    /// A cut that reaches the slot and runs at a slant to the bend is left without it. A flange on such an end takes
     /// its set-back from the bend beside it, not from the sheet's corner (#42768), so with nothing
     /// past the cut in its way it would be built too short.
     fn gone_with(&self, gone: &[Region2], of: Option<usize>, tol: f64) -> std::result::Result<Vec<&Region2>, String> {
@@ -3812,15 +3812,28 @@ impl Slots {
             let on = |side: &Seg2, p: Vec2| solidcraft_kernel::affine::segment_distance(side, p).is_some_and(|d| d <= tol * 10.0);
             self.sides.iter().any(|side| on(side, a) && on(side, b))
         };
-        let own: Vec<(Vec2, Vec2)> = (gone.iter().flat_map(|g| g.loops().flat_map(|l| l.segs.clone()).collect::<Vec<_>>()))
-            .filter_map(|s| if let Seg2::Line { a, b } = s { Some((a, b)) } else { None })
-            .filter(|(a, b)| a.dist(*b) > tol * 100.0 && !old(*a, *b))
+        let own: Vec<Vec<(Vec2, Vec2)>> = gone
+            .iter()
+            .map(|g| {
+                (g.loops().flat_map(|l| l.segs.clone()))
+                    .filter_map(|s| if let Seg2::Line { a, b } = s { Some((a, b)) } else { None })
+                    .filter(|(a, b)| a.dist(*b) > tol * 100.0 && !old(*a, *b))
+                    .collect()
+            })
             .collect();
         let flat = |v: Vec2| [v.x, v.y, 0.0];
-        let slanted = |along: Vec2| own.iter().any(|(a, b)| !cad_geom::vector::square_or_parallel_to_any(flat(*b - *a), &[flat(along)], 1e-6));
+        let slanted = |slot: &Slot| {
+            let around: Vec<Seg2> = slot.past.iter().chain([&slot.region]).flat_map(|r| r.outer.segs.clone()).collect();
+            // What the cut took elsewhere has no say, whichever way its edges run. Where it can't be
+            // told, it has.
+            gone.iter().zip(&own).any(|(g, own)| {
+                own.iter().any(|(a, b)| !cad_geom::vector::square_or_parallel_to_any(flat(*b - *a), &[flat(slot.along)], 1e-6))
+                    && reaches(g, &around, tol * 10.0).unwrap_or(true)
+            })
+        };
         let mut out = Vec::new();
         for slot in self.slots.iter().filter(|slot| of.is_none_or(|p| p == slot.panel) && !slot.past.is_empty()) {
-            if slanted(slot.along) {
+            if slanted(slot) {
                 continue;
             }
             let mut past = slot.past.clone();
