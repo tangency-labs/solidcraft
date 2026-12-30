@@ -1,21 +1,24 @@
 //! 3-2-1 scan datum alignment (`scan.align`, #14353): align an imported point cloud or mesh
 //! occurrence(s) by defining a primary plane, an in-plane secondary direction, and a projected
 //! origin, mapping that right-handed frame rigidly (`det = +1`) onto the model origin or a
-//! chosen target frame.
+//! chosen target frame. Or by pairs of matching points on the scan and a fixed reference
+//! (#14354), which are brought as near to each other as one rigid move can.
 //!
 //! All fitting, residual, projection, orthonormal frame, and rigid matrix math lives in
-//! `solidcraft_feature_mesh_fit::scan_frame` and is invoked through `solidcraft_feature_mesh_fit::ops::scan_align`.
+//! `solidcraft_feature_mesh_fit::scan_frame` and is invoked through `solidcraft_feature_mesh_fit::ops::scan_align`;
+//! the fit of the pairs lives in `cad_geom::pair_fit`, behind `ops::scan_pairs`.
 
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::joints::AxisRef;
 use solidcraft_doc::{IDENTITY, Mat, mat_inverse, mat_mul};
 use solidcraft_feature_mesh_fit::ops::scan_align::{DEFAULT_TOL, DirectionInput, Frame3D, PlaneInput, compose_column_major, solve_alignment};
+use solidcraft_feature_mesh_fit::ops::scan_pairs::{DEFAULT_PAIR_TOL, PairResidual, align_pairs};
 use solidcraft_geom::PlaneGeom;
 
 use super::CommandSpec;
 use crate::params::{bad, direction3, vec3};
-use crate::schema::scan_align::{ScanAlignParams, ScanAlignResult, ScanFrameInfo, ScanOriginInfo, ScanPlaneFitInfo};
+use crate::schema::scan_align::{ScanAlignParams, ScanAlignResult, ScanFrameInfo, ScanOriginInfo, ScanPairInfo, ScanPlaneFitInfo};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -23,6 +26,9 @@ const ALIGN_CONTRACT: TypedContract<ScanAlignParams> = TypedContract::new();
 
 /// Maximum number of plane sample points accepted in one command call.
 const MAX_PLANE_POINTS: usize = 100_000;
+
+/// The most pairs of points one call takes. Someone picks each by hand.
+const MAX_PAIRS: usize = 1_000;
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
     "scan.align",
@@ -35,14 +41,15 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .output(output_schema_for::<ScanAlignResult>)
 .params(
     "cloud?: point cloud id or name | occurrence?/occurrences?/path?/paths?: mesh occurrence(s) to align (give cloud or occurrences, not both); \
+     then either pairs: [{scan: [x,y,z], fixed: [x,y,z]}, ...] (three or more places picked on the scan and on a reference that stays; moves the scan rigidly so that all pairs fit best) or plane, direction and origin. \
      plane: {points: [[x,y,z], ...]} (>= 3 noncollinear samples) | XY|XZ|YZ | construction plane name | {origin, normal} | {face: [x,y,z]}; \
      direction: {from: [x,y,z], to: [x,y,z]} | {vector: [x,y,z]} | X|Y|Z|-X|-Y|-Z | construction axis name or id (projected into primary plane); \
      origin: [x,y,z] | \"origin\" | {points: [[x,y,z], ...]} (the average of the points; points spread evenly round a hole or ring give its middle) (projected onto primary plane); \
      target?: \"world\" (default) | XY|XZ|YZ | construction plane name | {origin, x_axis, z_axis}; \
-     flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6); \
+     flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6; with pairs 0.1, how far a pair may stay apart); \
      preview?: bool (compute fit residuals and transform without modifying the document); \
      capture?: bool (occurrences, default true); move_grounded?: bool (occurrences, default false) \
-     → preview, target_kind, moved_names, plane (rms_residual_mm, max_abs_residual_mm, is_planar), origin (raw_origin, projected_origin, off_plane_distance_mm), source_frame, target_frame, world_transform, world_matrix, determinant, orthogonality_error",
+     → preview, target_kind, moved_names, plane (rms_residual_mm, max_abs_residual_mm, is_planar), origin (raw_origin, projected_origin, off_plane_distance_mm), source_frame, target_frame, or with pairs: pairs (distance_mm, rms_without_mm, distance_without_mm), rms_mm, max_mm, tolerance_mm, turn_deg, within_tolerance, check (numbers of the pairs to look at again, from 1), note; world_transform, world_matrix, determinant, orthogonality_error",
 )];
 
 fn opt_bool(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
@@ -317,6 +324,108 @@ fn reject_shared_definition_overlap(doc: &solidcraft_doc::Document, paths: &[Vec
     Ok(())
 }
 
+/// A rigid move by itself, before it is known what it moves.
+fn moved_by(world_move: Mat, determinant: f64, orthogonality_error: f64) -> ScanAlignResult {
+    ScanAlignResult {
+        preview: false,
+        target_kind: String::new(),
+        cloud: None,
+        occurrences: Vec::new(),
+        paths: Vec::new(),
+        moved_names: Vec::new(),
+        shared: Vec::new(),
+        pending: None,
+        plane: None,
+        origin: None,
+        source_frame: None,
+        target_frame: None,
+        pairs: Vec::new(),
+        rms_mm: None,
+        max_mm: None,
+        tolerance_mm: None,
+        turn_deg: None,
+        within_tolerance: None,
+        check: None,
+        note: None,
+        world_transform: world_move,
+        world_matrix: matrix_rows_4x4(&world_move),
+        composed_transform: None,
+        composed_matrix: None,
+        determinant,
+        orthogonality_error,
+        param_warnings: Vec::new(),
+    }
+}
+
+/// The move that puts the plane, direction and origin of the scan on the target frame.
+fn solve_datums(s: &Session, p: &Value, flip_normal: bool, flip_direction: bool, tol: f64, cmd: &str) -> Result<ScanAlignResult> {
+    let given = |key: &str| p.get(key).filter(|v| !v.is_null()).ok_or_else(|| bad(cmd, format!("`{key}` is required (or give `pairs`)")));
+    let resolved_plane = resolve_plane(s, given("plane")?, cmd)?;
+    let direction = resolve_direction(s, given("direction")?, cmd)?;
+    let raw_origin = parse_origin(given("origin")?, cmd)?;
+    let target_frame = resolve_target_frame(s, p.get("target"), tol, cmd)?;
+
+    let plane_input = match &resolved_plane {
+        ResolvedPlane::Points(pts) => PlaneInput::Points(pts),
+        ResolvedPlane::Explicit { origin, normal } => PlaneInput::Explicit { origin: *origin, normal: *normal },
+    };
+    let sol =
+        solve_alignment(plane_input, direction, raw_origin, flip_normal, flip_direction, target_frame, tol).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(ScanAlignResult {
+        plane: Some(ScanPlaneFitInfo {
+            origin: sol.plane.origin,
+            normal: sol.plane.normal,
+            sample_count: sol.plane.sample_count,
+            rms_residual_mm: sol.plane.rms_residual,
+            max_abs_residual_mm: sol.plane.max_abs_residual,
+            is_planar: sol.plane.is_planar,
+        }),
+        origin: Some(ScanOriginInfo {
+            raw_origin: sol.origin.raw_origin,
+            projected_origin: sol.origin.projected_origin,
+            off_plane_distance_mm: sol.origin.off_plane_distance,
+        }),
+        source_frame: Some(to_frame_info(sol.source)),
+        target_frame: Some(to_frame_info(sol.target)),
+        ..moved_by(sol.column_major, sol.determinant, sol.orthogonality_error)
+    })
+}
+
+/// The move that puts the scan's points of `pairs` as near as they go to the reference's (#14354).
+fn solve_pairs(p: &Value, pairs: &Value, tol: f64, cmd: &str) -> Result<ScanAlignResult> {
+    let datum = ["plane", "direction", "origin", "target", "flip_normal", "flip_direction"];
+    if let Some(key) = datum.into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null() && *v != Value::Bool(false))) {
+        return Err(bad(cmd, format!("give `pairs` or `{key}`, not both: the pairs alone place the scan")));
+    }
+    let list = pairs.as_array().ok_or_else(|| bad(cmd, "`pairs` must be a list of {scan: [x, y, z], fixed: [x, y, z]}"))?;
+    if list.len() > MAX_PAIRS {
+        return Err(bad(cmd, format!("`pairs` has {} pairs, more than the {MAX_PAIRS} it takes", list.len())));
+    }
+    let mut points = Vec::with_capacity(list.len());
+    for (k, pair) in list.iter().enumerate() {
+        let side = |key: &str| {
+            let label = format!("pairs[{k}].{key}");
+            pair.get(key).ok_or_else(|| bad(cmd, format!("`{label}` is missing"))).and_then(|v| parse_point(v, &label, cmd))
+        };
+        points.push((side("scan")?, side("fixed")?));
+    }
+    let fit = align_pairs(&points, tol).map_err(|why| bad(cmd, format!("`pairs`: {why}")))?;
+    let info = |r: &PairResidual| ScanPairInfo { distance_mm: r.distance, rms_without_mm: r.rms_without, distance_without_mm: r.distance_without };
+    Ok(ScanAlignResult {
+        pairs: fit.pairs.iter().map(info).collect(),
+        rms_mm: Some(fit.rms),
+        max_mm: Some(fit.max),
+        tolerance_mm: Some(tol),
+        turn_deg: Some(fit.turn_deg),
+        within_tolerance: Some(fit.within_tolerance),
+        check: Some(fit.check.iter().map(|k| k + 1).collect()),
+        note: (points.len() == 3).then(|| {
+            "Three pairs can't show which of them is off. A fourth lets each pair be compared with the others. Add one to check your picks.".into()
+        }),
+        ..moved_by(fit.column_major, fit.determinant, fit.orthogonality_error)
+    })
+}
+
 fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<(AlignPlan, ScanAlignResult)> {
     let cmd = "scan.align";
     let has_cloud = p.get("cloud").is_some_and(|v| !v.is_null());
@@ -333,32 +442,22 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
     let preview = preview_override.unwrap_or(opt_bool(p, "preview", false, cmd)?);
     let capture = opt_bool(p, "capture", true, cmd)?;
     let move_grounded = opt_bool(p, "move_grounded", false, cmd)?;
+    let given_pairs = p.get("pairs").filter(|v| !v.is_null());
     let tol = match p.get("tolerance") {
-        None | Some(Value::Null) => DEFAULT_TOL,
+        None | Some(Value::Null) => given_pairs.map_or(DEFAULT_TOL, |_| DEFAULT_PAIR_TOL),
         Some(v) => v
             .as_f64()
             .filter(|x| x.is_finite() && *x > 0.0 && *x <= 1e3)
             .ok_or_else(|| bad(cmd, "`tolerance` must be a finite number in (0, 1000] mm"))?,
     };
 
-    let plane_val = p.get("plane").ok_or_else(|| bad(cmd, "`plane` is required"))?;
-    let dir_val = p.get("direction").ok_or_else(|| bad(cmd, "`direction` is required"))?;
-    let origin_val = p.get("origin").ok_or_else(|| bad(cmd, "`origin` is required"))?;
-
-    let resolved_plane = resolve_plane(s, plane_val, cmd)?;
-    let direction = resolve_direction(s, dir_val, cmd)?;
-    let raw_origin = parse_origin(origin_val, cmd)?;
-    let target_frame = resolve_target_frame(s, p.get("target"), tol, cmd)?;
-
-    let plane_input = match &resolved_plane {
-        ResolvedPlane::Points(pts) => PlaneInput::Points(pts),
-        ResolvedPlane::Explicit { origin, normal } => PlaneInput::Explicit { origin: *origin, normal: *normal },
+    let solved = match given_pairs {
+        Some(pairs) => solve_pairs(p, pairs, tol, cmd)?,
+        None => solve_datums(s, p, flip_normal, flip_direction, tol, cmd)?,
     };
-    let sol =
-        solve_alignment(plane_input, direction, raw_origin, flip_normal, flip_direction, target_frame, tol).map_err(|e| bad(cmd, e.to_string()))?;
-
-    let world_move: Mat = sol.column_major;
-    let world_matrix = matrix_rows_4x4(&world_move);
+    // What both kinds of target report alike.
+    let solved = ScanAlignResult { preview, ..solved };
+    let world_move: Mat = solved.world_transform;
 
     if has_cloud {
         let idx = super::point_cloud::find(s, p, cmd)?;
@@ -371,36 +470,12 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
         }
         let composed_rows = matrix_rows_4x4(&composed);
         let result = ScanAlignResult {
-            preview,
             target_kind: "cloud".into(),
             cloud: Some(cloud_id),
-            occurrences: Vec::new(),
-            paths: Vec::new(),
             moved_names: vec![cloud_name],
-            shared: Vec::new(),
-            pending: None,
-            plane: ScanPlaneFitInfo {
-                origin: sol.plane.origin,
-                normal: sol.plane.normal,
-                sample_count: sol.plane.sample_count,
-                rms_residual_mm: sol.plane.rms_residual,
-                max_abs_residual_mm: sol.plane.max_abs_residual,
-                is_planar: sol.plane.is_planar,
-            },
-            origin: ScanOriginInfo {
-                raw_origin: sol.origin.raw_origin,
-                projected_origin: sol.origin.projected_origin,
-                off_plane_distance_mm: sol.origin.off_plane_distance,
-            },
-            source_frame: to_frame_info(sol.source),
-            target_frame: to_frame_info(sol.target),
-            world_transform: world_move,
-            world_matrix,
             composed_transform: Some(composed),
             composed_matrix: Some(composed_rows),
-            determinant: sol.determinant,
-            orthogonality_error: sol.orthogonality_error,
-            param_warnings: Vec::new(),
+            ..solved
         };
         return Ok((AlignPlan::Cloud { idx, composed }, result));
     }
@@ -450,38 +525,8 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
     let moved: Vec<u64> = updates.iter().map(|(id, _)| *id).collect();
     let shared: Vec<Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).cloned().collect();
 
-    let result = ScanAlignResult {
-        preview,
-        target_kind: "occurrences".into(),
-        cloud: None,
-        occurrences: moved,
-        paths,
-        moved_names,
-        shared,
-        pending: Some(!capture),
-        plane: ScanPlaneFitInfo {
-            origin: sol.plane.origin,
-            normal: sol.plane.normal,
-            sample_count: sol.plane.sample_count,
-            rms_residual_mm: sol.plane.rms_residual,
-            max_abs_residual_mm: sol.plane.max_abs_residual,
-            is_planar: sol.plane.is_planar,
-        },
-        origin: ScanOriginInfo {
-            raw_origin: sol.origin.raw_origin,
-            projected_origin: sol.origin.projected_origin,
-            off_plane_distance_mm: sol.origin.off_plane_distance,
-        },
-        source_frame: to_frame_info(sol.source),
-        target_frame: to_frame_info(sol.target),
-        world_transform: world_move,
-        world_matrix,
-        composed_transform: None,
-        composed_matrix: None,
-        determinant: sol.determinant,
-        orthogonality_error: sol.orthogonality_error,
-        param_warnings: Vec::new(),
-    };
+    let result =
+        ScanAlignResult { target_kind: "occurrences".into(), occurrences: moved, paths, moved_names, shared, pending: Some(!capture), ..solved };
     Ok((AlignPlan::Occurrences { updates, capture, world_move }, result))
 }
 
@@ -949,6 +994,128 @@ mod tests {
             }),
         );
         assert!((ok["determinant"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// The issue's example (#14354): a 40 × 24 × 10 mm part, and its scan turned by 30° about Z and
+    /// moved by (100, 50, 20).
+    const PAIR_FIXED: [[f64; 3]; 4] = [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [40.0, 24.0, 0.0], [0.0, 0.0, 10.0]];
+    const PAIR_SCAN: [[f64; 3]; 4] = [[100.0, 50.0, 20.0], [134.641, 70.0, 20.0], [122.641, 90.785, 20.0], [100.0, 50.0, 30.0]];
+
+    fn point_pairs(scan: &[[f64; 3]], fixed: &[[f64; 3]]) -> Value {
+        scan.iter().zip(fixed).map(|(scan, fixed)| json!({"scan": scan, "fixed": fixed})).collect()
+    }
+
+    fn numbers(v: &Value, key: &str) -> Vec<f64> {
+        v["pairs"].as_array().unwrap().iter().map(|p| p[key].as_f64().unwrap()).collect()
+    }
+
+    #[test]
+    fn pairs_of_points_place_a_cloud_and_show_the_wrong_pair() {
+        let mut s = Session::default();
+        let vec = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+        let id = add_synthetic_cloud(&mut s, &PAIR_SCAN.map(vec));
+        // Another cloud is the reference, which stays as it is.
+        let reference = add_synthetic_cloud(&mut s, &PAIR_FIXED.map(vec));
+        let before = s.doc.clone();
+
+        let mut off = PAIR_SCAN;
+        off[2][0] += 1.0;
+        let r = run(&mut s, "scan.align", json!({"cloud": id, "preview": true, "pairs": point_pairs(&off, &PAIR_FIXED)}));
+        assert_eq!(s.doc, before, "a preview changes nothing");
+        let near = |got: Vec<f64>, want: [f64; 4]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{got:?} against {want:?}");
+        near(numbers(&r, "distance_mm"), [0.198, 0.399, 0.441, 0.181]);
+        near(numbers(&r, "rms_without_mm"), [0.349, 0.231, 0.0, 0.355]);
+        near(numbers(&r, "distance_without_mm"), [0.310, 0.673, 1.0, 0.276]);
+        assert!((r["rms_mm"].as_f64().unwrap() - 0.326).abs() < 1e-3, "{r}");
+        assert_eq!((&r["check"], &r["within_tolerance"]), (&json!([3]), &json!(false)), "{r}");
+        assert!(r.get("plane").is_none() && r.get("source_frame").is_none(), "{r}");
+
+        // The right pairs, on a cloud that has a placement already.
+        run(&mut s, "scan.align", json!({"cloud": id, "plane": "XY", "direction": "Y", "origin": [100, 50, 20]}));
+        let placed = s.doc.point_clouds[0].clone();
+        let now: Vec<[f64; 3]> = (0..4).map(|i| placed.world_point(i).unwrap()).map(|p| [p.x, p.y, p.z]).collect();
+        let r = run(&mut s, "scan.align", json!({"cloud": id, "pairs": point_pairs(&now, &PAIR_FIXED)}));
+        assert_eq!((&r["check"], &r["within_tolerance"], &r["preview"]), (&json!([]), &json!(true), &json!(false)), "{r}");
+        assert!((r["determinant"].as_f64().unwrap() - 1.0).abs() < 1e-12, "{r}");
+        for (i, want) in PAIR_FIXED.into_iter().enumerate() {
+            let got = s.doc.point_clouds[0].world_point(i).unwrap();
+            assert!(got.dist(vec(want)) < 1e-3, "point {i} is at {got:?}");
+        }
+        assert_eq!(s.doc.point_clouds[0].points, placed.points, "the samples stay as they are");
+        let fixed = s.doc.point_clouds.iter().find(|c| c.id == reference).unwrap();
+        assert_eq!(fixed, &before.point_clouds[1], "the reference stays as it is");
+        let aligned = s.doc.point_clouds[0].transform;
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.point_clouds[0].transform, placed.transform);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.point_clouds[0].transform, aligned);
+        let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+        assert_eq!(reopened.point_clouds[0].transform, aligned);
+    }
+
+    #[test]
+    fn pairs_that_place_nothing_are_refused_without_a_change() {
+        let mut s = Session::default();
+        let id = add_synthetic_cloud(&mut s, &PAIR_SCAN.map(|[x, y, z]| Vec3::new(x, y, z)));
+        let before = s.doc.clone();
+        let ask = |pairs: Value| json!({"cloud": id, "pairs": pairs});
+        let line = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]];
+        let mut both = ask(point_pairs(&PAIR_SCAN, &PAIR_FIXED));
+        both["plane"] = json!("XY");
+        for (params, says) in [
+            (ask(json!([])), "third point away from the line"),
+            (ask(point_pairs(&PAIR_SCAN[..2], &PAIR_FIXED[..2])), "third point away from the line"),
+            (ask(point_pairs(&PAIR_SCAN[..3], &line)), "reference are nearly on one line"),
+            (ask(point_pairs(&line, &PAIR_FIXED[..3])), "scan are nearly on one line"),
+            (ask(point_pairs(&[[1.0, 2.0, 3.0]; 3], &PAIR_FIXED[..3])), "all at one place"),
+            (ask(point_pairs(&[[1e308, 0.0, 0.0], [-1e308, 0.0, 0.0], [0.0, 1e308, 0.0]], &PAIR_FIXED[..3])), "pairs[0].scan"),
+            (ask(json!([{"scan": [0, 0, 0]}, {"scan": [1, 0, 0]}, {"scan": [0, 1, 0]}])), "fixed"),
+            (ask(json!([{"scan": [0, 0], "fixed": [0, 0, 0]}])), "pairs[0].scan"),
+            (both, "`plane`"),
+        ] {
+            let e = s.execute("scan.align", &params).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(says), "{params}: {e}");
+        }
+        assert_eq!(s.doc, before);
+
+        // A mirrored scan is never mirrored back: the distances say that it doesn't fit.
+        let mirrored = PAIR_SCAN.map(|[x, y, z]| [-x, y, z]);
+        let r = run(&mut s, "scan.align", json!({"cloud": id, "preview": true, "pairs": point_pairs(&mirrored, &PAIR_FIXED)}));
+        assert!((r["determinant"].as_f64().unwrap() - 1.0).abs() < 1e-12 && r["rms_mm"].as_f64().unwrap() > 1.0, "{r}");
+        assert_eq!(r["within_tolerance"], false);
+        // Three pairs in one plane place it, with a word on what they can't show.
+        let r = run(&mut s, "scan.align", json!({"cloud": id, "preview": true, "pairs": point_pairs(&PAIR_SCAN[..3], &PAIR_FIXED[..3])}));
+        assert!(r["note"].as_str().unwrap().contains("can't show which") && r["pairs"][0].get("rms_without_mm").is_none(), "{r}");
+    }
+
+    /// A part inside a turned and moved subassembly lands on the reference, and only it moves.
+    #[test]
+    fn pairs_of_points_place_a_nested_part() {
+        let mut s = Session::default();
+        let sub = run(&mut s, "component.create", json!({"name": "Fixture"}));
+        let (sub_occ, sub_comp) = (sub["occurrence"].as_u64().unwrap(), sub["component"].as_u64().unwrap());
+        run(&mut s, "component.activate", json!({"component": sub_comp}));
+        let child = run(&mut s, "component.create", json!({"name": "Scan"}));
+        let child_occ = child["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        for occ in [sub_occ, child_occ] {
+            run(&mut s, "occurrence.ground", json!({"occurrence": occ, "grounded": false}));
+        }
+        run(&mut s, "occurrence.move", json!({"occurrence": sub_occ, "translate": [100, -40, 25], "axis": [0, 0, 1], "angle": "90 deg"}));
+        let parent = s.occurrence_placement(&[sub_occ]).unwrap().world;
+        let world = |s: &Session, [x, y, z]: [f64; 3]| {
+            let m = s.occurrence_placement(&[sub_occ, child_occ]).unwrap().world;
+            solidcraft_doc::apply_point(&m, Vec3::new(x, y, z))
+        };
+        let now = PAIR_FIXED.map(|p| world(&s, p)).map(|p| [p.x, p.y, p.z]);
+        let to = [[5.0, 5.0, 5.0], [5.0, 45.0, 5.0], [5.0, 45.0, 29.0], [15.0, 5.0, 5.0]];
+        let r = run(&mut s, "scan.align", json!({"path": [sub_occ, child_occ], "pairs": point_pairs(&now, &to)}));
+        assert_eq!(r["occurrences"], json!([child_occ]));
+        for (p, [x, y, z]) in PAIR_FIXED.into_iter().zip(to) {
+            let got = world(&s, p);
+            assert!(got.dist(Vec3::new(x, y, z)) < 1e-9, "{p:?} is at {got:?}");
+        }
+        assert_eq!(s.occurrence_placement(&[sub_occ]).unwrap().world, parent);
     }
 
     #[test]
