@@ -65,7 +65,8 @@ fn reopens_the_same() {
 /// The file states 1e-7 mm, and the large rim's gap from its trim is 4.9995e-8 mm, nearer to half
 /// of that than any proof rounds. 0.75.0 took 13 s to read it and left the rim the file's
 /// tolerance. This build proves the gap to within a hundredth of 1e-7 mm and gives the rim twice
-/// the bound (`exchange-edge-gap-closed-at-its-cutoff.txt`): at most 2e-9 mm more than the file's.
+/// the bound (`exchange-edge-gap-closed-at-its-cutoff.txt`) and the 1e-9 mm of room every proved
+/// gap has (#42762): at most 2 (5e-8 + 1e-9 + 1e-9) = 1.04e-7 mm, 4e-9 mm more than the file's.
 /// The other two edges keep theirs.
 ///
 /// Opened, the design is shown as saved and then rebuilt from its STEP file: nothing is said, and
@@ -96,6 +97,6 @@ fn the_cone_reopens_the_same() {
     }
     assert_eq!(saved.2, [1e-7; 3]);
     let raised: Vec<f64> = rebuilt.2.iter().copied().filter(|t| *t != 1e-7).collect();
-    assert!(raised.len() <= 1 && raised.iter().all(|t| (1e-7..=1.02e-7).contains(t)), "{:?}", rebuilt.2);
+    assert!(raised.len() <= 1 && raised.iter().all(|t| (1e-7..=1.04e-7).contains(t)), "{:?}", rebuilt.2);
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }

@@ -16510,8 +16510,9 @@ fn a_cross_hole_s_spline_rims_are_read_without_healing_its_faces() {
 /// circle, which is the polynomial through `cos πs` and `sin πs` at nine interior places, with
 /// their values and slopes at the ends: 4.1e-8 mm off at radius 1200.
 /// The pcurve is fitted to 5e-8 mm, and its largest gap, 4.9995e-8 mm, is nearer to that than the
-/// roundings of a proof at 1200 mm, some 1e-11 mm. So the large rim's tolerance is twice a bound a
-/// rounding past it, still the file's 1e-7 mm to a thousandth; the other edges keep the file's.
+/// roundings of a proof at 1200 mm, some 1e-11 mm. So the large rim's tolerance is twice a bound
+/// within a hundredth of the file's 1e-7 mm of it, and the 1e-9 mm of room every proved gap has
+/// (#42762): at most 2 (5e-8 + 1e-9 + 1e-9) = 1.04e-7 mm. The other edges keep the file's.
 /// The work is the kernel's own count of its checks for a stop, the same on every machine. The
 /// section at each height is a circle whose radius runs evenly from one to the other, so the
 /// volume is `π h (R² + R r + r²) / 3`.
@@ -16574,7 +16575,7 @@ fn an_oblique_cone_s_rims_are_proved_on_its_spline_face_without_bisecting_them()
     let mut tolerances: Vec<f64> = s.brep.edges.iter().map(|e| e.tolerance).collect();
     tolerances.sort_by(f64::total_cmp);
     assert_eq!(tolerances[..2], [1e-7; 2], "the file's");
-    assert!((1e-7..=1.001e-7).contains(&tolerances[2]), "{tolerances:?}");
+    assert!((1e-7..=1.04e-7).contains(&tolerances[2]), "{tolerances:?}");
     let (volume, report) = volume_and_check(&s);
     let whole = PI * height * (big * big + big * small + small * small) / 3.0;
     assert!((volume - whole).abs() < 1e-9 * whole, "{volume} vs {whole}");
