@@ -258,6 +258,12 @@ fn no_edge_answers_to(faces: &Names, wanted: &str) -> bool {
     splits.peek().is_some() && splits.all(|sides| sides.iter().any(|side| no_face_answers_to(faces, side)))
 }
 
+/// The same for the corner `name` of the faces `wanted`: the body has none that could answer to
+/// one of them. Never for a numbered face.
+fn no_corner_answers_to(faces: &Names, name: &str, wanted: &[String]) -> bool {
+    !name.contains(":face:") && wanted.iter().any(|part| no_face_answers_to(faces, part))
+}
+
 /// The one edge builds before named `wanted` (without its number), where a face it separates had
 /// a name another face has now ([`crate::history_names::Names`] keeps it for edge names only):
 /// the two names together still say which edge it was, when exactly one edge's faces had them.
@@ -1294,8 +1300,8 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     locate_vertex_as(b, name, near, true)
 }
 
-/// [`locate_vertex`]; `skip`: without comparing the corners of a body that has no face for one of
-/// the faces the name lists ([`no_face_answers_to`]). The answer is the same either way.
+/// [`locate_vertex`]; `skip`: without comparing the corners of a body the name cannot be
+/// on ([`no_corner_answers_to`]). The answer is the same either way.
 fn locate_vertex_as(b: &ModelBody, name: &str, near: Vec3, skip: bool) -> Result<VertexHit, String> {
     let today = with_own_cap_names(b, name, near);
     let name = today.as_deref().unwrap_or(name);
@@ -1323,7 +1329,7 @@ fn locate_vertex_as(b: &ModelBody, name: &str, near: Vec3, skip: bool) -> Result
         return hit(v);
     }
     let (wanted, numbered) = parse_vertex_wanted(name);
-    if skip && !name.contains(":face:") && wanted.iter().any(|part| no_face_answers_to(&faces, part)) {
+    if skip && no_corner_answers_to(&faces, name, &wanted) {
         return Err(format!("vertex `{name}` no longer exists"));
     }
     let wanted_parsed: Vec<(String, Option<crate::persistent_name::FaceName>)> =

@@ -351,11 +351,7 @@ fn same_either_way(b: &ModelBody, name: &str, near: Vec3, corner: bool) -> bool 
 /// Whether the name `name` is left out of `b` without a look at its edges or corners.
 fn left_out(b: &ModelBody, name: &str, corner: bool) -> bool {
     let faces = naming::names(b);
-    if corner {
-        !name.contains(":face:") && parse_vertex_wanted(name).0.iter().any(|part| no_face_answers_to(&faces, part))
-    } else {
-        no_edge_answers_to(&faces, strip_edge_number(name))
-    }
+    if corner { no_corner_answers_to(&faces, name, &parse_vertex_wanted(name).0) } else { no_edge_answers_to(&faces, strip_edge_number(name)) }
 }
 
 /// `name` as builds before wrote it, its blends and inner walls with a colon.
@@ -394,7 +390,7 @@ fn edges_and_corners_are_found_as_when_no_body_is_left_out() {
         serde_json::json!({"type": "move", "bodies": ["Merged"], "copy": true, "translate": ["0", "40", "0"]}),
         block("Halved", [0., 200., 0.], ["20", "10", "10"], "new_body"),
         serde_json::json!({"type": "split", "body": "Halved",
-            "plane": {"type": "custom", "plane": {"origin": [10., 0., 0.], "x": [0., 1., 0.], "y": [0., 0., 1.]}}}),
+            "plane": {"type": "custom", "plane": {"origin": [10., 0., 0.], "x_dir": [0., 1., 0.], "y_dir": [0., 0., 1.]}}}),
     ];
     let mut doc = crate::Document::new("every kind of body");
     let mut bodies: Vec<ModelBody> = Vec::new();
