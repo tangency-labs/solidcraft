@@ -764,7 +764,7 @@ fn call_with_copy(
             };
             in_place(Slot { order: None, ..s }, r)
         }
-        // One face moved by a distance that runs along a direction (#40206).
+        // One face moved by a distance that runs along a direction or an edge (#40206).
         "offset_sheet_along" => {
             let s = copy_for_edit(&first()?)?;
             let end = |key: &str| f64s(&p[key]).ok_or_else(|| bad(key));
@@ -774,9 +774,18 @@ fn call_with_copy(
                 .ok_or_else(|| bad("at"))?;
             let smooth = p["smooth"].as_bool().ok_or_else(|| bad("smooth"))?;
             let stations = Stations::new(&at, smooth).map_err(|_| bad("at"))?;
-            let r = distance_along(stations, end("from")?, end("to")?)
-                .and_then(|along| offset_face_along(&s.body, &along));
-            in_place(Slot { order: None, ..s }, r)
+            let along = if p["guide"].is_null() {
+                distance_along(stations, end("from")?, end("to")?)
+            } else {
+                let spans: Vec<Vec<[f64; 4]>> =
+                    serde_json::from_value(p["guide"].clone()).map_err(|_| bad("guide"))?;
+                s.body.to_record().and_then(|(_, order)| {
+                    let along = s.body.distance_by(&order, &[0], &spans, stations)?;
+                    along.map_err(|_| solidcore_ops::Error::Argument)
+                })
+            };
+            let r = along.and_then(|along| offset_face_along(&s.body, &along));
+            in_place(Slot { order: None, ..s }, r.map(|_| ()))
         }
         "transform_face" => {
             if ins.len() != 1 {

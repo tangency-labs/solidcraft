@@ -115,7 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces) | {along: [x,y,z] (a direction)|{edge: [x,y,z]} (a straight edge)|{sketch, curve} (a line)|{axis: name}, at: [[position, expr]…] (2…64 distances: position 0 is where the picked faces begin along the direction, 1 where they end; the first at 0, the last at 1), smooth?: bool (default false: the distance changes evenly from each to the next; true: smoothly through three or more)} (a distance that changes: each point moves along its normal by the distance at its position. A flat face stays flat, a cylinder or cone along whose axis it changes becomes a cone, each exactly, any other face a spline within the body's tolerance. Faces that meet smoothly stay joined, and a warning gives the angle where they then meet at one; across a sharp edge they come apart, with a warning. Refused with the place where the surface would fold over or pass through itself); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). By one distance every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces) | {along: [x,y,z] (a direction)|{edge: [x,y,z]} (a straight edge's direction, or a curved edge the distance follows)|{sketch, curve} (a line)|{axis: name}, at: [[position, expr]…] (2…64 distances: position 0 is where the picked faces begin along the direction, 1 where they end; along a curved edge a point's position is that of the edge's point nearest it, as a share of the edge's length, and past the edge's ends the distance stays as it is there; a closed edge takes the same distance first and last; the first at 0, the last at 1), smooth?: bool (default false: the distance changes evenly from each to the next; true: smoothly through three or more)} (a distance that changes: each point moves along its normal by the distance at its position. A flat face stays flat, a cylinder or cone along whose axis it changes becomes a cone, each exactly, any other face a spline within the body's tolerance. Faces that meet smoothly stay joined, and a warning gives the angle where they then meet at one; across a sharp edge they come apart, with a warning. Refused with the place where the surface would fold over or pass through itself, and where a face has a point with no one nearest point on the curved edge); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). By one distance every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -11310,7 +11310,8 @@ mod tests {
 
     /// The direction can be a picked straight edge or a sketch line, found again at each rebuild
     /// (#40206): the block's 40 long edge along x, and a line drawn along x. Made 80 long, the top still
-    /// goes from 2 at one end to 4 at the other: 20 √(80² + 2²). A round edge gives no direction.
+    /// goes from 2 at one end to 4 at the other: 20 √(80² + 2²). A closed rim ends where it starts, so
+    /// it takes no two distances there.
     #[cfg(feature = "solidcore")]
     #[test]
     fn an_offset_distance_that_changes_follows_a_picked_edge_or_line() {
@@ -11333,8 +11334,48 @@ mod tests {
         }
         let before = s.doc.features.len();
         let said = s.execute("surface.offset", &offset(json!({"edge": [210, 0, 30]}), "Round")).unwrap_err().to_string();
-        assert!(said.contains("the offset distance direction"), "{said}");
+        assert!(said.contains("the edge the distance changes along is closed"), "{said}");
         assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// A distance that changes along a curved edge (#40206): the wall of a block 40 × 20 × 10 round its
+    /// one rounded corner of radius r, moved out by 1 to w along the round's top edge. The flat
+    /// sides past the edge's ends move by the one distance there and keep their areas,
+    /// 10 (40 - r) and 10 (20 - r). The round winds from the radius a = r + 1 to b = r + w over a
+    /// quarter turn, k = (w - 1) / (π / 2) a radian: 10 ∫ √(ρ² + k²) dθ, which is
+    /// 10 [ρ √(ρ² + k²) + k² asinh(ρ / k)] / 2k from a to b. The same after a save and open, with
+    /// the edge found again on another radius, and with another distance.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn an_offset_distance_that_changes_follows_a_curved_edge() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "r", "expression": "5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "4 mm"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "solid.fillet", json!({"body": "Block", "edges": [[40, 20, 5]], "radius": "r"}));
+        let on_arc = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let distance = json!({"along": {"edge": [35.0 + on_arc, 15.0 + on_arc, 10]}, "at": [[0, 1], [1, "w"]]});
+        run(
+            &mut s,
+            "surface.offset",
+            json!({"body": "Block", "faces": [[20, 20, 5]], "chain": true, "distance": distance, "name": "Off", "body_name": "Off"}),
+        );
+        let is = |s: &Session, r: f64, w: f64| {
+            let k = (w - 1.0) / std::f64::consts::FRAC_PI_2;
+            let upto = |at: f64| (at * (at * at + k * k).sqrt() + k * k * (at / k).det_asinh()) / (2.0 * k);
+            let (got, want) = (exact_area(s, "Off"), 10.0 * (60.0 - 2.0 * r + upto(r + w) - upto(r + 1.0)));
+            assert!((got - want).abs() < 1e-2, "r {r}, w {w}: {got} for {want}");
+            assert_eq!(s.world_state().unwrap().body("Off").unwrap().body.face_count(), 3);
+        };
+        is(&s, 5.0, 4.0);
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        is(&cold, 5.0, 4.0);
+        for s in [&mut s, &mut cold] {
+            run(s, "parameters.change", json!({"name": "r", "expression": "8 mm"}));
+            is(s, 8.0, 4.0);
+            run(s, "parameters.change", json!({"name": "w", "expression": "3 mm"}));
+            is(s, 8.0, 3.0);
+        }
     }
 
     /// In a part that is moved and turned a quarter about z, the direction is taken as the part is

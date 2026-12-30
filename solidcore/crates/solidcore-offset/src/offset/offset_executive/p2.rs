@@ -1751,6 +1751,37 @@ pub(super) struct TrimmedFace<'a> {
 }
 
 impl<'a> TrimmedFace<'a> {
+    /// The part of `uv_box` that holds the trims, its sides at that box's own where they are within
+    /// rounding.
+    pub(super) fn hull(&self, uv_box: [f64; 4]) -> [f64; 4] {
+        let Some([a, b, c, d]) = self
+            .trims
+            .iter()
+            .copied()
+            .reduce(|[a, b, c, d], [u0, u1, v0, v1]| [a.min(u0), b.max(u1), c.min(v0), d.max(v1)])
+        else {
+            return uv_box;
+        };
+        let [u0, u1, v0, v1] = uv_box;
+        // the trims' boxes are widened by a 1e-9th of the size
+        let slack = 2e-9 * (u1 - u0).abs().max((v1 - v0).abs());
+        let low = |x: f64, side: f64| {
+            if x <= side + slack {
+                side
+            } else {
+                x + 0.5 * slack
+            }
+        };
+        let high = |x: f64, side: f64| {
+            if x >= side - slack {
+                side
+            } else {
+                x - 0.5 * slack
+            }
+        };
+        [low(a, u0), high(b, u1), low(c, v0), high(d, v1)]
+    }
+
     /// `Ok(None)` where the face cannot be bounded so: a loop's trims
     /// ([`crate::query::r#loop::trim_boxes`], in boxes a 512th of the parameter box across), an
     /// edge's curve ([`crate::query::r#loop::edge_curve_boxes`]), or a tolerance or domain that

@@ -159,6 +159,15 @@ impl Stations {
         ))
     }
 
+    /// The ends and coefficients ([`Stations::piece`]) of the stretch that holds the position `t`.
+    ///
+    /// # Errors
+    ///
+    /// None for stations [`Stations::new`] made.
+    pub(super) fn piece_at(&self, t: f64) -> Result<([f64; 2], [f64; 4])> {
+        self.piece(self.stretch(t))
+    }
+
     /// The distance at the position `t`; before 0 and past 1 the one at that end.
     ///
     /// # Errors
@@ -166,7 +175,7 @@ impl Stations {
     /// None for stations [`Stations::new`] made.
     pub fn at(&self, t: f64) -> Result<f64> {
         let t = t.clamp(0.0, 1.0);
-        let ([t0, t1], c) = self.piece(self.stretch(t))?;
+        let ([t0, t1], c) = self.piece_at(t)?;
         let s = (t - t0) / (t1 - t0);
         Ok(c.iter().rev().fold(0.0, |acc, &c| acc.mul_add(s, c)))
     }
@@ -314,7 +323,7 @@ impl DistanceAlong {
             let held = self.stations.at(middle)?;
             return Law::new(self.from, self.gradient, [held, 0.0, 0.0, 0.0]);
         }
-        let ([t0, t1], coefficients) = self.stations.piece(self.stations.stretch(middle))?;
+        let ([t0, t1], coefficients) = self.stations.piece_at(middle)?;
         Law::new(
             self.from + self.run * t0,
             self.gradient * (1.0 / (t1 - t0)),

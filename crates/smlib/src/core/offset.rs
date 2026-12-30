@@ -294,13 +294,21 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
     Ok(w)
 }
 
+/// Why an edge gives no one distance at a point of a face, and the point
+/// ([`solidcore_ops::offset_along::offset_face_along`]).
+pub type OffsetUnclear = (solidcore_ops::offset_along::Unclear, [f64; 3]);
+
 /// The one face of a sheet moved along its normal by the distance `along` gives at each point
-/// ([`solidcore_ops::offset_along::offset_face_along`]). The copy is changed, not `body`.
-pub(crate) fn offset_sheet_along(body: &Body, along: &solidcore_ops::offset_along::DistanceAlong) -> Result<Body> {
+/// ([`solidcore_ops::offset_along::offset_face_along`]), or where that distance is not told. The
+/// copy is changed, not `body`.
+pub(crate) fn offset_sheet_along(body: &Body, along: &solidcore_ops::offset_along::Course) -> Result<std::result::Result<Body, OffsetUnclear>> {
     const CALL: &str = "smlib_offset_sheet_along";
     let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset_along::offset_face_along(&w, along))?;
-    Ok(w)
+    let unclear = ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset_along::offset_face_along(&w, along))?;
+    Ok(match unclear {
+        Some(place) => Err(place),
+        None => Ok(w),
+    })
 }
 
 /// The faces of a sheet moved by `distance` along their normals as one sheet

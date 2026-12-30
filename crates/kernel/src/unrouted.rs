@@ -465,6 +465,11 @@ pub fn offset_surface_along(
     solidcraft_kernel_solidcore::offset_surface_along(body, faces, along, tolerance, corners)
 }
 
+/// [`solidcraft_kernel_solidcore::edge_guide`], which only reads `body`.
+pub fn edge_guide(body: &Body, edge: usize) -> Result<Vec<Vec<[f64; 4]>>> {
+    solidcraft_kernel_solidcore::edge_guide(body, edge)
+}
+
 /// [`solidcraft_kernel_solidcore::offset_marks`], which only reads `body`.
 pub fn offset_marks(body: &Body, faces: &[usize], along: &OffsetAlong, near: Vec3) -> Result<Vec<OffsetMark>> {
     solidcraft_kernel_solidcore::offset_marks(body, faces, along, near)

@@ -2509,6 +2509,14 @@ pub fn offset_surface_with(
     refused("offset")
 }
 
+/// The curve of edge `edge` of `body` for a distance to run along.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn edge_guide(_body: &Body, _edge: usize) -> Result<Vec<Vec<[f64; 4]>>> {
+    refused("offset")
+}
+
 /// Where on the faces `faces` of `body` the distances of `along` are taken.
 ///
 /// # Errors

@@ -1224,7 +1224,8 @@ pub enum ScaleAbout {
 pub enum RibGrowth {
     /// Unitless components in the feature's frame. Only their ratio matters.
     Vector { dir: Dir },
-    /// A picked straight edge, sketch line or axis, resolved again at each rebuild.
+    /// A picked straight edge, sketch line or axis, resolved again at each rebuild. For an
+    /// offset's distance the edge may be curved.
     Reference { line: ObjectRef },
 }
 
@@ -1232,11 +1233,12 @@ pub enum RibGrowth {
 /// where they begin along `along`, and those of `then` on from there.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct OffsetChange {
-    /// The direction the distance runs along: a vector, or a picked straight edge, sketch line or
-    /// axis.
+    /// What the distance runs along: a direction, given by a vector or a picked straight edge,
+    /// sketch line or axis, or a picked curved edge, whose nearest point says a point's position.
     pub along: RibGrowth,
     /// The further distances, each with its position: past 0, where the picked faces begin along
-    /// the direction, each past the one before it, the last at 1, where they end.
+    /// the direction or the curved edge begins, each past the one before it, the last at 1, where
+    /// they end or it does.
     #[walk(length = |i: usize, n: usize| if i + 1 == n { "End distance" } else { "Middle distance" })]
     pub then: Vec<(f64, Expr)>,
     /// With distances in between: the distance changes smoothly through them, and not evenly from

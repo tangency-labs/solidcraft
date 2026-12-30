@@ -36,4 +36,5 @@ pub mod mitres;
 
 pub use solidcore_kernel::offset::construction::bernstein;
 pub use solidcore_kernel::offset::construction::distance_along;
+pub use solidcore_kernel::offset::construction::distance_by_guide;
 pub use solidcore_kernel::offset::construction::sheets;

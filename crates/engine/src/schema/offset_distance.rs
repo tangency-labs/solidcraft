@@ -1,6 +1,7 @@
 //! Offset Surface's distance that changes along the faces (#40206), as the command takes it where
 //! it takes one length: `{"along": direction, "at": [[position, length], …], "smooth": bool}`. The
-//! position runs from 0, where the picked faces begin along the direction, to 1, where they end.
+//! position runs from 0, where the picked faces begin along the direction, to 1, where they end;
+//! along a curved edge from 0 at its start to 1 at its end.
 //!
 //! The contract and the handler read it by the one [`changing_distance`], so both say the same; a
 //! feature saves it as [`solidcraft_doc::OffsetChange`].
@@ -22,7 +23,7 @@ const MOST: usize = solidcraft_kernel::OffsetAlong::MOST;
 /// A distance that changes, as given.
 #[derive(Debug)]
 pub(crate) struct ChangingDistance<'a> {
-    /// The direction, a vector or a reference, for the handler to read.
+    /// The direction, a vector or a reference, or a curved edge, for the handler to read.
     pub along: &'a Value,
     /// Each position with its distance: from 0 to 1, each past the one before it.
     pub at: Vec<(f64, Expr)>,
@@ -74,14 +75,14 @@ pub(crate) fn changing_distance_schema(generator: &mut SchemaGenerator) -> Schem
     let length = generator.subschema_for::<LengthExpr>();
     json_schema!({
         "type": "object",
-        "description": "A distance that changes along the faces: each point moves along its normal by the distance at its position along a direction.",
+        "description": "A distance that changes along the faces: each point moves along its normal by the distance at its position along a direction or a curved edge.",
         "properties": {
             "along": {
-                "description": "The direction: a nonzero [x,y,z] vector, {axis: name}, {edge: [x,y,z]} on a straight edge, or {sketch, curve} naming a line.",
+                "description": "The direction: a nonzero [x,y,z] vector, {axis: name}, {edge: [x,y,z]} on a straight edge, or {sketch, curve} naming a line. With {edge: [x,y,z]} on a curved edge the distance follows that edge: each point has the position of the edge's point nearest it.",
                 "allOf": [along]
             },
             "at": {
-                "description": "Each position with the distance there: 0 where the picked faces begin along the direction, 1 where they end. The first is at 0, the last at 1, each past the one before it.",
+                "description": "Each position with the distance there: 0 where the picked faces begin along the direction, 1 where they end; along a curved edge the share of its length, held past its ends. The first is at 0, the last at 1, each past the one before it.",
                 "type": "array",
                 "items": {"type": "array", "prefixItems": [{"type": "number", "minimum": 0, "maximum": 1}, length], "minItems": 2, "maxItems": 2},
                 "minItems": 2,

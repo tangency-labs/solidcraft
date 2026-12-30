@@ -332,17 +332,29 @@ pub enum OffsetCorners {
 }
 
 /// A Surface Offset distance that changes along the faces (tangency-labs/solidcraft#40206): each
-/// point moves along its normal by the distance at its position, 0 where the picked faces begin
-/// along `along` and 1 where they end.
+/// point moves along its normal by the distance at its position on `along`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OffsetAlong {
-    /// The direction the distance runs along; its length says nothing.
-    pub along: Vec3,
+    /// What the distance runs along.
+    pub along: OffsetPath,
     /// Each position with the distance there, in mm: from 0 to 1, each past the one before it.
     pub at: Vec<[f64; 2]>,
     /// Through three or more positions the distance changes smoothly, never past the two values
     /// it runs between; otherwise evenly from each to the next.
     pub smooth: bool,
+}
+
+/// What a changing Surface Offset distance runs along ([`OffsetAlong`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum OffsetPath {
+    /// A direction; its length says nothing. The position is 0 where the picked faces begin along
+    /// it and 1 where they end.
+    Direction(Vec3),
+    /// A curved edge, as the kernel reads one (`edge_guide`): spans end to end, each its control
+    /// points `(x w, y w, z w, w)`. The position of a point is that of the edge's point nearest
+    /// it, as a share of the edge's length, 0 where the edge begins and 1 where it ends; past its
+    /// ends the distance stays.
+    Edge(Vec<Vec<[f64; 4]>>),
 }
 
 impl OffsetAlong {

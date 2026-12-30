@@ -1540,6 +1540,20 @@ pub fn straight_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
     straight_line(doc, vals, st, g).map(|(_, d)| d)
 }
 
+/// The curve of the edge `g` picks ([`kernel::edge_guide`]) where that edge is not straight;
+/// `None` for a straight one, for any other reference and for an edge that is not found, which
+/// [`straight_direction`] reads or refuses.
+pub(crate) fn curved_edge(st: &ModelState, g: &GeoRef) -> Result<Option<Vec<Vec<[f64; 4]>>>> {
+    let GeoRef::Edge { at, name } = g else { return Ok(None) };
+    match supporting_edge(st, *at, name) {
+        Ok((b, i)) if kernel::datum::edge_line(&b.body, i).is_err() => {}
+        _ => return Ok(None),
+    }
+    // the edge itself, whose own ends count, not another piece of its curve
+    let (b, i, _) = edge_pick(st, *at, name)?;
+    Ok(Some(kernel::edge_guide(&b.body, i)?))
+}
+
 /// [`straight_direction`], with a point on the line.
 pub fn straight_line(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     let ctx = Ctx { doc, vals, st, depth: 0, component: 0 };

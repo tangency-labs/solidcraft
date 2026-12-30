@@ -16,6 +16,9 @@
 //! a groove's mouth); that is asked of the result
 //! ([`crate::query::self_intersection::find_face_self_crossing`]).
 //!
+//! [`offset_face_by_guide`] does the same for a distance that runs along a curved edge
+//! ([`DistanceByGuide`]), and says where that edge has no one nearest point for the face.
+//!
 //! Deviations: no upstream counterpart.
 
 use super::p2::TrimmedFace;
@@ -31,9 +34,10 @@ use crate::nurbs::geom::Rectangle;
 use crate::nurbs::knots::Side;
 use crate::nurbs::srf_basic::Surface as Nurb;
 use crate::nurbs::srf_tool::p1::extract_patch;
+use crate::offset::construction::distance_by_guide::{DistanceByGuide, Unclear};
 use crate::offset::construction::sheets::{
-    certified_offset_along, certify_regular_along, check_reach, exact_offset_along, FaceRegion,
-    Law, Regularity,
+    certified_offset_along, certified_offset_guided, certify_regular_along, check_reach,
+    exact_offset_along, prove_guided, FaceRegion, Law, Proved, Regularity, WholeBox,
 };
 use crate::surface::implicit::Implicit;
 use crate::surface::recognise::analytic_of;
@@ -68,14 +72,7 @@ pub fn offset_face_along(
 ) -> Result<Brep> {
     kernel.check_cancelled(OP)?;
     let tol = original.tolerance();
-    let domain = face2::uv_domain(original, face)?;
-    let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
-    let surface = original
-        .face(face)?
-        .surface
-        .as_ref()
-        .ok_or_else(|| refused(OffsetFailure::FaceHasNoSurface { face }))?;
-    let base = base_over(kernel, surface, uv_box)?;
+    let (domain, uv_box, surface, base) = on_base(kernel, original, face)?;
     check_reach(law.reach(&base)?, tol)?;
     certify(kernel, original, face, &base, law, uv_box)?;
 
@@ -95,6 +92,99 @@ pub fn offset_face_along(
         Surface::from(BSplineSurface::from_gw_nurb(&net.surface))
     };
     on_surface(kernel, original, face, moved, &domain)
+}
+
+/// What [`offset_face_by_guide`] makes of a face.
+#[derive(Debug)]
+pub enum Guided {
+    /// The face moved, as a new one-face sheet.
+    Moved(Box<Brep>),
+    /// The guide has no one nearest point for the point `at` of the face, or its centre of
+    /// curvature is there, so the distance there is not told or has no bound on its slope.
+    Unclear {
+        /// Which of the two.
+        why: Unclear,
+        /// The point.
+        at: [f64; 3],
+    },
+}
+
+/// The face `face` of `original` moved along its surface's normal by the distance `course` gives
+/// at each of its points, as [`offset_face_along`] moves it by a law's. The face lies between two
+/// of the course's planes ([`DistanceByGuide::planes`]): a caller cuts it there first. The new
+/// surface is within the body's tolerance of the offset by the distance as the certificate reads
+/// it, whose own gap from the guide's distance is measured
+/// ([`crate::offset::construction::sheets::Guided`]).
+///
+/// # Errors
+///
+/// Those of [`offset_face_along`]; [`OffsetFailure::NotCertified`] too for a face that reaches
+/// past its two planes.
+pub fn offset_face_by_guide(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    face: FaceId,
+    course: &DistanceByGuide,
+) -> Result<Guided> {
+    kernel.check_cancelled(OP)?;
+    let tol = original.tolerance();
+    let farthest = course.stations().largest();
+    check_reach(farthest, tol)?;
+    let (_, whole, surface, _) = on_base(kernel, original, face)?;
+    // Only the part of the surface the face is on: past it the distance can jump, half way round a
+    // closed surface from the edge at the latest.
+    let trimmed = TrimmedFace::of(kernel, original, face, whole)?;
+    let uv_box = trimmed.as_ref().map_or(whole, |t| t.hull(whole));
+    let base = base_over(kernel, surface, uv_box)?;
+    let region = trimmed.as_ref().map_or(&WholeBox as &dyn FaceRegion, |t| t);
+    match prove_guided(kernel, &base, course, uv_box, region, tol)? {
+        Proved::Regular(guided) => {
+            let net = certified_offset_guided(kernel, &base, &guided, tol)?;
+            let moved = Surface::from(BSplineSurface::from_gw_nurb(&net.surface));
+            let [u0, u1, v0, v1] = uv_box;
+            let domain = Extent2d::from_bounds(u0, v0, u1, v1);
+            let made = on_surface(kernel, original, face, moved, &domain)?;
+            Ok(Guided::Moved(Box::new(made)))
+        }
+        Proved::Constant(d) => {
+            let law = Law::new(Vec3::ZERO, Vec3::Z, [d, 0.0, 0.0, 0.0])?;
+            let made = offset_face_along(kernel, original, face, &law)?;
+            Ok(Guided::Moved(Box::new(made)))
+        }
+        Proved::Unclear { why, at } => Ok(Guided::Unclear { why, at }),
+        Proved::Folds {
+            distance,
+            largest,
+            at,
+        } => Err(refused(OffsetFailure::Folds {
+            face,
+            distance,
+            largest,
+            at,
+        })),
+        Proved::NotCertified => Err(refused(OffsetFailure::NotCertified {
+            face,
+            distance: farthest,
+        })),
+    }
+}
+
+/// `face`'s parameter domain, the same as a box `[u0, u1, v0, v1]`, its surface, and that
+/// surface's NURBS form over the box.
+fn on_base<'b>(
+    kernel: &Kernel,
+    original: &'b Brep,
+    face: FaceId,
+) -> Result<(Extent2d, [f64; 4], &'b Surface, Nurb)> {
+    let domain = face2::uv_domain(original, face)?;
+    let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+    let surface = original
+        .face(face)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| refused(OffsetFailure::FaceHasNoSurface { face }))?;
+    let base = base_over(kernel, surface, uv_box)?;
+    Ok((domain, uv_box, surface, base))
 }
 
 /// `surface`'s NURBS form over the box `[u0, u1, v0, v1]`, or the whole of it where the box is

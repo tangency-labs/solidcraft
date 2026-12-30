@@ -21,7 +21,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::offset_along::DistanceAlong;
+use solidcore_ops::offset_along::Course;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
@@ -3145,7 +3145,7 @@ fn as_offsets(result: Body, h: Option<History>, c: &Canonical, offsets: &Offsets
 /// edge they share move alike in both. The faces are first cut where the distance's course changes,
 /// so the result's history is over the first body returned, `body` with those cuts; the list says
 /// which face of `body` each of its faces is.
-pub(crate) fn offset_faces_along(body: &Body, picked: &[usize], along: &DistanceAlong, tolerance: f64) -> Result<(Body, Vec<usize>, Body)> {
+pub(crate) fn offset_faces_along(body: &Body, picked: &[usize], along: &Course, tolerance: f64) -> Result<(Body, Vec<usize>, Body)> {
     let (cut, source) = cut_at_stations(body, picked, along)?;
     let wanted: BTreeSet<usize> = picked.iter().copied().collect();
     let pieces: Vec<usize> = source.iter().enumerate().filter(|(_, f)| wanted.contains(f)).map(|(piece, _)| piece).collect();
@@ -3174,18 +3174,25 @@ pub(crate) fn offset_faces_along(body: &Body, picked: &[usize], along: &Distance
 
 /// `body` with its faces `picked` cut at each plane where the distance's course `along` changes,
 /// and which face of `body` each face is.
-fn cut_at_stations(body: &Body, picked: &[usize], along: &DistanceAlong) -> Result<(Body, Vec<usize>)> {
+fn cut_at_stations(body: &Body, picked: &[usize], along: &Course) -> Result<(Body, Vec<usize>)> {
     let mut source: Vec<usize> = (0..body.face_count()).collect();
     let mut cut = body.clone();
     let wanted: BTreeSet<usize> = picked.iter().copied().collect();
     let form = body.ops_body_result("offset", || KernelError::Invalid("a mesh body has no faces to offset".into()))?;
     let (ops, order) = &*form;
     let cuts = ops.cuts_along(order, picked, along).map_err(|e| crate::body::ops_failure("offset: where the distance changes", e))?;
-    let square = along.direction();
-    for cut_at in cuts {
-        let plane = Plane::from_normal(cut_at.into(), Vec3::new(square.x, square.y, square.z))
-            .ok_or_else(|| failed("offset: the distance's direction has no length"))?;
-        let faces: Vec<usize> = source.iter().enumerate().filter(|(_, f)| wanted.contains(f)).map(|(piece, _)| piece).collect();
+    for at in cuts {
+        let plane = Plane::from_normal(at.at.into(), at.normal).ok_or_else(|| failed("offset: the distance's direction has no length"))?;
+        let mut faces: Vec<usize> = source.iter().enumerate().filter(|(_, f)| wanted.contains(f)).map(|(piece, _)| piece).collect();
+        if matches!(along, Course::Guided(_)) {
+            // a plane square to an edge often holds a face's own border, or misses it
+            let form = cut.ops_body_result("offset", || KernelError::Invalid("a mesh body has no faces to offset".into()))?;
+            let (ops, order) = &*form;
+            faces = ops.faces_across(order, &faces, &at).map_err(|e| crate::body::ops_failure("offset: where the distance changes", e))?;
+            if faces.is_empty() {
+                continue;
+            }
+        }
         if let Some((split, from)) = crate::splitface::split_if_crossed(&cut, &faces, &crate::splitface::SplitTool::Plane(plane))? {
             source =
                 from.iter().map(|f| source.get(*f).copied().ok_or_else(|| failed("offset: a cut face with no source"))).collect::<Result<_>>()?;
@@ -6485,17 +6492,35 @@ mod imp {
     }
 
     /// [`offset_face`] by the distance `along` gives at each point.
-    pub(super) fn offset_face_along(body: &Body, f: usize, along: &super::DistanceAlong) -> Result<(Brep, Vec<usize>)> {
-        moved_face(body, f, |sheet| sheet.offset_sheet_along(along).map_err(|e| along_refused(along, e)))
+    pub(super) fn offset_face_along(body: &Body, f: usize, along: &super::Course) -> Result<(Brep, Vec<usize>)> {
+        moved_face(body, f, |sheet| {
+            sheet.offset_sheet_along(along).map_err(|e| along_refused(along, e))?.map_err(|(why, at)| KernelError::Invalid(unclear(why, at)))
+        })
+    }
+
+    /// Why the edge a distance changes along gives none at the point `at` of a face, in the user's
+    /// words.
+    fn unclear(why: solidcore_ops::offset_along::Unclear, at: [f64; 3]) -> String {
+        let at = crate::surface_offset::place(at);
+        match why {
+            solidcore_ops::offset_along::Unclear::Jumps => format!(
+                "offset: near {at} two places of the edge the distance changes along are as near as each other, so the distance would jump there; pick an \
+                 edge nearer the face, or fewer faces"
+            ),
+            solidcore_ops::offset_along::Unclear::Bends => format!(
+                "offset: near {at} the face reaches the centre of the curve of the edge the distance changes along, where the distance has no one value; \
+                 pick an edge nearer the face, or fewer faces"
+            ),
+        }
     }
 
     /// The refusal of a face's offset by the changing distance `along`: where it folds, the place,
     /// the distance there and the face's radius of curvature on that side. Anything else stays the
     /// kernel's own error.
-    fn along_refused(along: &super::DistanceAlong, e: solidcraft_smlib::Error) -> KernelError {
+    fn along_refused(along: &super::Course, e: solidcraft_smlib::Error) -> KernelError {
         let words = match &e {
             solidcraft_smlib::Error::WallFolds { largest: Some(radius), at: Some(at) } if radius.is_finite() && *radius > 0.0 => {
-                along.at((*at).into()).ok().map(|d| {
+                along.at(*at).ok().map(|d| {
                     format!(
                         "offset: at {} the distance is {} mm and the face's radius of curvature on that side is {} mm, so the offset would fold over \
                          itself; keep the distance there below that radius",

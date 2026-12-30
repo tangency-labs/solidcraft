@@ -95,9 +95,11 @@ use super::bernstein::{
 
 const OP: &str = "offset::construction::sheets";
 
+mod guided;
 mod revolution;
 mod varying;
 
+pub use guided::{certified_offset_guided, prove_guided, Guided, Proved};
 pub use varying::{
     certified_offset_along, certify_regular_along, exact_offset_along, Law, LAW_DEGREE,
 };
@@ -4164,7 +4166,8 @@ fn offset_net(
             .max(RELAX_AFTER_MIN)
     };
     let (allowed_u, allowed_v) = (allowed(&sub), allowed(&svb));
-    for _round in 0..MAX_ROUNDS {
+    let rounds = distance.rounds();
+    for _round in 0..rounds {
         k.check_cancelled(OP)?;
         if budgeted && (extra_u.len() > allowed_u || extra_v.len() > allowed_v) {
             return Ok(None);
@@ -4324,7 +4327,7 @@ fn offset_net(
     }
     Err(SolidError::NotConverged {
         operation: OP,
-        iterations: u32::try_from(MAX_ROUNDS).unwrap_or(u32::MAX),
+        iterations: u32::try_from(rounds).unwrap_or(u32::MAX),
     })
 }
 
@@ -5526,7 +5529,8 @@ pub enum Place {
 }
 
 /// The whole parameter box is the face ([`certify_regular`]).
-struct WholeBox;
+#[derive(Debug, Clone, Copy)]
+pub struct WholeBox;
 
 impl FaceRegion for WholeBox {
     fn place(&self, _: [f64; 4], _: &Reach) -> Place {
@@ -5744,7 +5748,7 @@ fn certify_regular_giving_up(
                 // (a changing distance's forms are not made again from a net moved to its own
                 // middle, which no longer holds its place along the direction)
                 let mut local_net =
-                    if forms.pole_factored || matches!(distance, Distance::Along(..)) {
+                    if forms.pole_factored || !matches!(distance, Distance::Constant(_)) {
                         None
                     } else {
                         Some(own_frame(span)?)
@@ -5998,11 +6002,11 @@ fn certify_regular_giving_up(
         Distance::Constant(d) => d,
         // the distance changes from point to point, so the least radius of the face says nothing
         // of where it is too large: the fold's own point and its radius are named
-        Distance::Along(law, _) => {
+        Distance::Along(..) | Distance::Guided(_) => {
             let at = net
                 .as_ref()
                 .and_then(|n| surface_point(n, fold[0], fold[1]));
-            let side = at.map_or(0.0, |[x, y, z]| law.at(Vec3::new(x, y, z)).signum());
+            let side = at.map_or(0.0, |[x, y, z]| distance.at(Vec3::new(x, y, z)).signum());
             let largest = wall_at(&region, side, fold);
             return Ok(if largest.is_finite() {
                 Regularity::Folds { largest, at }

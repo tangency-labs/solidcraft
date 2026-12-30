@@ -1792,7 +1792,7 @@ pub(super) fn eval(
                 let (mb, picked) = offset_faces_picked(st, body, &faces, *chain)?;
                 // The same distance everywhere, as expressions can come to, is the one it is.
                 if let Some(changing) = changing.as_ref().filter(|_| then.iter().any(|[_, next]| *next != d)) {
-                    let along = offset_direction(doc, vals, st, f.component, &changing.along)?;
+                    let along = offset_path(doc, vals, st, f.component, &changing.along)?;
                     let at = std::iter::once([0.0, d]).chain(then).collect();
                     let along = kernel::OffsetAlong { along, at, smooth: changing.smooth };
                     let (moved, kept_apart, seams) = kernel::offset_surface_along(&mb.body, &picked, &along, tol, corners)?;
@@ -4926,20 +4926,35 @@ pub(super) fn offset_marks(doc: &Document, vals: &BTreeMap<String, Value>, st: &
     let faces: Vec<Vec3> = crate::plain(faces).into_iter().map(|p| where_shown(placed.as_ref(), p)).collect();
     from_shown(doc, st, f, *shown_pick, |st| {
         let (mb, picked) = offset_faces_picked(st, body, &faces, *chain)?;
-        let along = offset_direction(doc, vals, st, f.component, &changing.along)?;
+        let along = offset_path(doc, vals, st, f.component, &changing.along)?;
         let Some(near) = faces.first() else { return Ok(Vec::new()) };
         Ok(kernel::offset_marks(&mb.body, &picked, &kernel::OffsetAlong { along, at, smooth: changing.smooth }, *near)?)
     })
 }
 
-/// The direction Surface Offset's distance changes in (#40206), in the frame of `component`.
-fn offset_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, along: &crate::RibGrowth) -> Result<Vec3> {
-    match along {
+/// What Surface Offset's distance changes along (#40206): a direction in the frame of `component`,
+/// or a curved edge.
+fn offset_path(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    along: &crate::RibGrowth,
+) -> Result<kernel::OffsetPath> {
+    let direction = match along {
         crate::RibGrowth::Vector { dir } => {
             crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid("the direction the offset distance changes in must be nonzero".into()))
         }
-        crate::RibGrowth::Reference { line } => super::more::line_direction(doc, vals, st, component, line, "offset distance"),
-    }
+        crate::RibGrowth::Reference { line } => {
+            let curved = crate::construct::curved_edge(st, &line.0)
+                .map_err(|e| DocError::Invalid(format!("reselect the edge the offset distance changes along: {e}")))?;
+            if let Some(spans) = curved {
+                return Ok(kernel::OffsetPath::Edge(spans));
+            }
+            super::more::line_direction(doc, vals, st, component, line, "offset distance")
+        }
+    };
+    direction.map(kernel::OffsetPath::Direction)
 }
 
 /// What Surface Offset says of the edges across which the faces a changing distance made of `body`'s

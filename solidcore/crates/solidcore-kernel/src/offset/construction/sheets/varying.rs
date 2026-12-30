@@ -20,11 +20,13 @@
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
+use super::guided::{Guided, GUIDED_ROUNDS};
 use super::{
     box_middle, certified_offset, certify_regular_giving_up, error_forms_for_patch, invalid,
     moved_by, offset_net, positive, proved_fold, restrict_patch, rounded_up, surface_point,
     Bernstein2, Binomials, Bounded, CertifiedOffset, Derivatives, ErrorForms, FaceRegion, Judge,
     Nurbs, Patch, PatchProof, Piece, Regularity, RegularityForms, WholeBox, MAX_FEW_STEP_BOXES,
+    MAX_ROUNDS,
 };
 use crate::error::Result;
 use crate::kernel::Kernel;
@@ -179,10 +181,10 @@ impl Law {
 }
 
 /// [`Law::on`]: `d = delta / w^m` on a patch of weight `w` (`None`: 1).
-struct OnPatch {
-    delta: Bounded,
-    w: Option<Bounded>,
-    m: usize,
+pub(super) struct OnPatch {
+    pub(super) delta: Bounded,
+    pub(super) w: Option<Bounded>,
+    pub(super) m: usize,
 }
 
 /// `w^n`, `None` where it is 1.
@@ -215,14 +217,25 @@ pub(super) enum Distance<'a> {
     Constant(f64),
     /// By a law's, at most the second number in size over the base.
     Along(&'a Law, f64),
+    /// By the distance along a curved guide.
+    Guided(&'a Guided<'a>),
 }
 
 impl Distance<'_> {
+    /// The most refinement rounds of its net.
+    pub(super) fn rounds(&self) -> usize {
+        match self {
+            Distance::Constant(_) | Distance::Along(..) => MAX_ROUNDS,
+            Distance::Guided(_) => GUIDED_ROUNDS,
+        }
+    }
+
     /// The distance at the base's point `x`.
     pub(super) fn at(&self, x: Vec3) -> f64 {
         match self {
             Distance::Constant(d) => *d,
             Distance::Along(law, _) => law.at(x),
+            Distance::Guided(guided) => guided.at(x),
         }
     }
 
@@ -231,6 +244,7 @@ impl Distance<'_> {
     pub(super) fn reach(&self) -> f64 {
         match self {
             Distance::Constant(d) | Distance::Along(_, d) => *d,
+            Distance::Guided(guided) => guided.reach(),
         }
     }
 
@@ -248,7 +262,21 @@ impl Distance<'_> {
         match self {
             Distance::Constant(d) => super::patch_proof(spatch, sub, gpatch, *d, tol, b, mid),
             Distance::Along(law, _) => {
-                AlongForms::new(spatch, sub, gpatch, law, b)?.proof(tol, b, mid)
+                let on = law.on(&restrict_patch(spatch, sub), b)?;
+                AlongForms::new(spatch, sub, gpatch, on, b)?.proof(tol, b, mid)
+            }
+            Distance::Guided(guided) => {
+                if guided.is_off(sub) {
+                    // no point of the face: whatever the net is there, the face is not
+                    return Ok(PatchProof {
+                        bound: 0.0,
+                        splits: [None, None],
+                        whole: 0.0,
+                        quarters: None,
+                    });
+                }
+                let on = guided.on(&restrict_patch(spatch, sub), b)?;
+                AlongForms::new(spatch, sub, gpatch, on, b)?.proof(tol, b, mid)
             }
         }
     }
@@ -257,8 +285,8 @@ impl Distance<'_> {
     pub(super) fn folds_at(&self, net: &Nurbs, u: f64, v: f64) -> bool {
         match self {
             Distance::Constant(d) => proved_fold(net, *d, u, v),
-            Distance::Along(law, _) => surface_point(net, u, v)
-                .is_some_and(|[x, y, z]| proved_fold(net, law.at(Vec3::new(x, y, z)), u, v)),
+            Distance::Along(..) | Distance::Guided(_) => surface_point(net, u, v)
+                .is_some_and(|[x, y, z]| proved_fold(net, self.at(Vec3::new(x, y, z)), u, v)),
         }
     }
 
@@ -266,7 +294,14 @@ impl Distance<'_> {
     pub(super) fn regularity_forms(&self, patch: &Patch, b: &Binomials) -> Result<RegularityForms> {
         match self {
             Distance::Constant(d) => RegularityForms::new(patch, *d, b),
-            Distance::Along(law, _) => regularity_forms(patch, law, b),
+            Distance::Along(law, _) => {
+                regularity_forms(&RegularityForms::new(patch, 1.0, b)?, law.on(patch, b)?, b)
+            }
+            Distance::Guided(guided) => regularity_forms(
+                &RegularityForms::new(patch, 1.0, b)?,
+                guided.on(patch, b)?,
+                b,
+            ),
         }
     }
 }
@@ -301,7 +336,7 @@ impl AlongForms {
         spatch: &Patch,
         sub: [f64; 4],
         gpatch: &Patch,
-        law: &Law,
+        on: OnPatch,
         b: &Binomials,
     ) -> Result<Self> {
         if gpatch.w.is_some() {
@@ -309,7 +344,7 @@ impl AlongForms {
         }
         // built for a distance of 1: the forms read here hold no distance, only its sign
         let ErrorForms { t, x2, side, .. } = error_forms_for_patch(spatch, sub, gpatch, 1.0, b)?;
-        let OnPatch { delta, w, m } = law.on(&restrict_patch(spatch, sub), b)?;
+        let OnPatch { delta, w, m } = on;
         Ok(Self {
             t,
             x2,
@@ -490,9 +525,12 @@ impl AlongForms {
 /// d^2 k > 0` and `2 L X^3 - d h > 0`, `X = sqrt(x2)`. With `d = delta / w^m` both are cleared
 /// of the weight by `w^(2m) > 0`: `q0 = w^(2m) L x2^2 + delta^2 k`, `q1 = w^m delta h` and
 /// `w^(2m) L` in the trace, a form of the same kind, which the same certificate reads.
-fn regularity_forms(patch: &Patch, law: &Law, b: &Binomials) -> Result<RegularityForms> {
-    let one = RegularityForms::new(patch, 1.0, b)?;
-    let OnPatch { delta, w, m } = law.on(patch, b)?;
+pub(super) fn regularity_forms(
+    one: &RegularityForms,
+    on: OnPatch,
+    b: &Binomials,
+) -> Result<RegularityForms> {
+    let OnPatch { delta, w, m } = on;
     let x4 = times(&one.x2.mul(&one.x2, b)?, one.trace.as_ref(), b)?;
     let bend = one.q0.sub(&x4, b)?;
     let wm = power(w.as_ref(), m, b)?;
@@ -510,7 +548,7 @@ fn regularity_forms(patch: &Patch, law: &Law, b: &Binomials) -> Result<Regularit
     Ok(RegularityForms {
         q0,
         q1,
-        x2: one.x2,
+        x2: one.x2.clone(),
         pole_factored: one.pole_factored,
         trace,
     })
