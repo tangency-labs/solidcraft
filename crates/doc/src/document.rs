@@ -4797,6 +4797,10 @@ pub enum FeatureKind {
         /// extension reads them into those frames.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         picks_on_bodies: bool,
+        /// The sheet has no source-anchored rim. Its numbered picks are already settled
+        /// (#40131) and opening it needs no intermediate state.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        numbered_edges: bool,
     },
     /// A blend surface bridging two picked edge chains of two bodies (`surface.blend`): each end
     /// repeats the surface it leaves up to its requested continuity, with the fullness `bulge`.
@@ -6130,6 +6134,38 @@ impl ComponentNameSplit {
             Some(right)
         } else {
             None
+        }
+    }
+}
+
+/// The saved visual style of a body that overrides the 3D view's style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyVisualStyle {
+    ShadedWithEdges,
+    Shaded,
+    Wireframe,
+    ShadedWithHiddenEdges,
+}
+
+impl BodyVisualStyle {
+    /// The index used by the viewport's visual style menu.
+    pub fn index(self) -> u8 {
+        match self {
+            Self::ShadedWithEdges => 0,
+            Self::Shaded => 1,
+            Self::Wireframe => 2,
+            Self::ShadedWithHiddenEdges => 3,
+        }
+    }
+
+    /// The style name used by commands and the saved design.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ShadedWithEdges => "shaded_with_edges",
+            Self::Shaded => "shaded",
+            Self::Wireframe => "wireframe",
+            Self::ShadedWithHiddenEdges => "shaded_with_hidden_edges",
         }
     }
 }
@@ -9040,8 +9076,8 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(serialize_with = "crate::format::serialize_features", deserialize_with = "crate::format::deserialize_features")]
-    pub features: Vec<Feature>,
+    #[serde(serialize_with = "crate::format::serialize_features")]
+    pub features: crate::Features,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<usize>,
@@ -9064,7 +9100,7 @@ pub struct Document {
     pub deleted_feature_names: std::collections::BTreeMap<u64, String>,
     /// Components below the root, as a tree (by parent).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub components: Vec<Component>,
+    pub components: crate::Components,
     /// Next automatic colour sequence number; deletions never rewind it.
     #[serde(default)]
     pub next_component_color_index: u64,
@@ -9141,6 +9177,9 @@ pub struct Document {
     /// What a body looks like to a simulator, by body name; a body not listed is `Auto`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub collision_shapes: std::collections::BTreeMap<String, CollisionShape>,
+    /// Visual style overrides by body name. Unlisted bodies follow the 3D view's style.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub body_visual_styles: std::collections::BTreeMap<String, BodyVisualStyle>,
     /// Bodies drawn without their edge lines (by body name), whatever the visual style: an
     /// overlay such as a thin label on a plate. Every other body draws them as the style says.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -9703,7 +9742,7 @@ fn default_format() -> String {
 }
 /// A placed body's name (`KB (K:2)`, or `"KB"@occ[3/7]` when that would be ambiguous) with its
 /// source body renamed by `renames`; `None` when `name` is not a placement of a renamed body.
-fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>) -> Option<String> {
+pub(crate) fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>) -> Option<String> {
     if name.ends_with(')') {
         // A source or occurrence name may hold " (" itself: the source is the renamed prefix.
         for (at, _) in name.match_indices(" (") {
@@ -9890,13 +9929,13 @@ impl Document {
             params: Vec::new(),
             text_params: Vec::new(),
             user_parameter_groups: Default::default(),
-            features: Vec::new(),
+            features: crate::Features::default(),
             marker: None,
             next_id: 1,
             reserved_body_names: Default::default(),
             first_box_picks: Default::default(),
             deleted_feature_names: Default::default(),
-            components: Vec::new(),
+            components: crate::Components::default(),
             next_component_color_index: 0,
             occurrences: Vec::new(),
             assembly: Default::default(),
@@ -9913,6 +9952,7 @@ impl Document {
             materials: Default::default(),
             file_materials: Default::default(),
             collision_shapes: Default::default(),
+            body_visual_styles: Default::default(),
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
             massless_bodies: Default::default(),
@@ -10034,6 +10074,7 @@ impl Document {
         remap_body_map(&mut self.materials, pairs);
         remap_body_map(&mut self.file_materials, pairs);
         remap_body_map(&mut self.collision_shapes, pairs);
+        remap_body_map(&mut self.body_visual_styles, pairs);
         remap_body_set(&mut self.edgeless_bodies, pairs);
         remap_body_set(&mut self.triangle_edge_bodies, pairs);
         remap_body_set(&mut self.massless_bodies, pairs);
@@ -10368,6 +10409,10 @@ impl Document {
         {
             return None;
         }
+        // Everything names are read from is the same, as at each step of a drag.
+        if self.features.shared_with(&previous.features) && self.params == previous.params && self.text_params == previous.text_params {
+            return None;
+        }
         // Borrowed names: every command that changes the design asks, and most rename nothing.
         fn names(d: &Document) -> std::collections::BTreeSet<&str> {
             let stored = d.params.iter().map(|p| p.name.as_str()).chain(d.text_params.iter().map(|p| p.name.as_str()));
@@ -10458,6 +10503,7 @@ impl Document {
             print_faces,
             plugin_screens,
             collision_shapes,
+            body_visual_styles,
             edgeless_bodies,
             triangle_edge_bodies,
             massless_bodies,
@@ -10555,6 +10601,7 @@ impl Document {
             && *print_faces == other.print_faces
             && *plugin_screens == other.plugin_screens
             && *collision_shapes == other.collision_shapes
+            && *body_visual_styles == other.body_visual_styles
             && *edgeless_bodies == other.edgeless_bodies
             && *triangle_edge_bodies == other.triangle_edge_bodies
             && *massless_bodies == other.massless_bodies
