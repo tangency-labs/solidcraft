@@ -26,7 +26,6 @@ use solidcraft_doc::sheet::BendWords;
 use solidcraft_doc::{MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, ids};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
-use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::{Aabb2, EPS};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_render::VisualStyle;
@@ -1504,8 +1503,8 @@ pub(crate) struct ViewOnSheet {
     pub centre: Vec2,
     /// Its sheet's size, in paper mm.
     pub size: Vec2,
-    /// The line group its lines and records are drawn in.
-    pub line_group: LineGroup,
+    /// What its lines and records are drawn with: its line group and line weights.
+    pub line_group: solidcraft_geom::paper::line::Pens,
     /// Its turn on its sheet, in degrees anticlockwise: what is laid out on its own axes turns by it.
     pub rotation: f64,
 }
@@ -1538,7 +1537,7 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
         return Err(NOT_DRAWN);
     };
     let breaks = d.view(id).ok_or(NOT_DRAWN)?.break_map(view.scale.value).map_err(|_| NOT_DRAWN)?;
-    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation, breaks })
+    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.pens(), rotation: view.rotation, breaks })
 }
 
 /// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.

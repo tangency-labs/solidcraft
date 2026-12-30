@@ -1861,6 +1861,12 @@ pub struct OpenParams {
     /// box is centred on X and Y with its base on Z = 0. Default: false.
     #[serde(default)]
     pub origin: Option<bool>,
+    /// For a file of another kind that SolidCraft reads itself: the units the new design it opens as
+    /// shows lengths in and reads a bare number in; the bodies keep their size. Refused for a
+    /// design, its backup or a drawing, which keep their own, for a file an importer plugin opens,
+    /// and with `split_to_files`. Default: mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_units: Option<super::browser::DesignUnits>,
     /// For a design: saving to its own file is refused (`file.save_as` keeps the changes
     /// elsewhere); `read_only: true` sets a clean already-open tab read-only when reused, or opens
     /// a separate tab if it has unsaved edits. Default: false.
@@ -2281,6 +2287,9 @@ pub struct OpenedFile {
     /// shape of each such part, and which one its bodies come from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub representations: Vec<super::insert_step::StepRepresentation>,
+    /// Source work instructions from an AP242 Edition 4 text file. See `file.insert_step`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tasks: Vec<super::insert_step::StepTask>,
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,

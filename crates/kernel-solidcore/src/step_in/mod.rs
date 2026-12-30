@@ -15,6 +15,7 @@ mod parallel;
 mod pmi;
 pub mod records;
 mod store;
+mod tasks;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -28,7 +29,7 @@ pub use checks::HealedBody;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
-pub use pmi::{ReadPmi, step_read_pmi};
+pub use pmi::{ReadPmi, step_read_callout_text, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
@@ -381,6 +382,7 @@ struct Reader {
     /// has read an angle so far) and the entities looked at for one.
     angle_notes: HashMap<u64, (Option<String>, HashSet<u64>)>,
     warnings: BTreeMap<String, Noted>,
+    tasks: tasks::Index,
     /// Representation → its items and context.
     reps: HashMap<u64, (Vec<u64>, Option<u64>)>,
     /// Plain representation relationships (same product, no placement).
@@ -543,6 +545,7 @@ impl Reader {
             units: HashMap::new(),
             angle_notes: HashMap::new(),
             warnings: BTreeMap::new(),
+            tasks: tasks::Index::default(),
             reps: HashMap::new(),
             rep_links: HashMap::new(),
             pd_reps: HashMap::new(),
@@ -679,6 +682,7 @@ impl Reader {
             }
             let p = e.params();
             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
+            self.tasks.observe(id, e);
             match e.name() {
                 "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" | "PROPERTY_DEFINITION" => {
                     if let Some(d) = rf(2) {
@@ -3324,9 +3328,23 @@ impl LiveReading {
         if let Some(first) = ex.duplicates.first() {
             rd.warn(format!("{} entity ids are defined twice (first #{first}); the first definitions were used", ex.duplicates.len()));
         }
-        if let Some(warning) = solidcore_record::step::protocol::declared(&ex.schemas).warning {
+        let declared = solidcore_record::step::protocol::declared(&ex.schemas);
+        if let Some(warning) = declared.warning {
             rd.warn(warning);
         }
+        let step_tasks = match std::mem::take(&mut rd.tasks).read(&ex, declared.protocol) {
+            Ok(records) => {
+                let broken = records.iter().filter(|r| !r.issues.is_empty()).count();
+                if broken > 0 {
+                    rd.warn(format!("STEP work instructions: {broken} records have unresolved links or conditions (see step_tasks)"));
+                }
+                records
+            }
+            Err(reason) => {
+                rd.warn(format!("STEP work instructions omitted: {reason}"));
+                Vec::new()
+            }
+        };
         // Curves on their own are left out: the import takes solids and surfaces only.
         let free = free_curves::find(&ex, rd.reps.values().map(|(items, _)| items.as_slice()));
         let note = free.as_ref().map(|free| format!("{} not imported: curves that belong to no face or edge can't be imported yet", free.counted()));
@@ -3393,6 +3411,7 @@ impl LiveReading {
             warnings,
             report,
             representations,
+            step_tasks,
             schema: ex.schemas.join(", "),
             system: ex.originating_system.clone(),
             preprocessor: ex.preprocessor.clone(),
