@@ -2066,6 +2066,13 @@ fn a_rib_window_keeps_the_picks_of_both_sources() {
     assert_eq!(source(&mut h, false), [("Curves", 0)]);
     assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "curves are asked for");
     assert_eq!(source(&mut h, true), [("Face", 1), ("ui.rib_start_point", 0), ("Direction", 1)]);
+    // The Source row stays first for both, with the picks under it.
+    for face in [false, true] {
+        source(&mut h, face);
+        let rows = crate::scenario::handles("dialog:row:");
+        let y = |name: &str| rows.iter().find(|(n, _)| n == &format!("dialog:row:{name}")).unwrap_or_else(|| panic!("{name}: {rows:?}")).1.y;
+        assert!(y("prefs.source") < y(if face { "Face" } else { "Curves" }), "{face}: {rows:?}");
+    }
     // Without a direction nothing is made.
     let d = h.app.dialog.as_mut().unwrap();
     clear_input(d, 2);

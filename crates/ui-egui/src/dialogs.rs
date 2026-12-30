@@ -1915,7 +1915,7 @@ impl Dialog {
                     height: length_default(s, "5"),
                     reverse: false,
                 },
-                vec![SelInput::new("Curves", CURVES, true)],
+                vec![rib_curves_input(id == "solid.web")],
             ),
             "solid.replace_face" => Dialog::new(
                 Kind::ReplaceFace,
@@ -16060,6 +16060,12 @@ fn rib_line_pick(s: &Session, line: &solidcraft_engine::doc::construct::GeoRef) 
     }
 }
 
+/// The curves a rib or web is drawn from. Those of a rib stand under its Source, which a web has not.
+fn rib_curves_input(web: bool) -> SelInput {
+    let input = SelInput::new("Curves", CURVES, true);
+    if web { input } else { input.follows_control() }
+}
+
 /// Show the picks of the rib's source: its curves, or its face, point and direction. The picks of
 /// the other one are kept while the dialog is open.
 pub(crate) fn rib_source_inputs(d: &mut Dialog) {
@@ -16088,7 +16094,7 @@ pub(crate) fn rib_source_inputs(d: &mut Dialog) {
             face(mode_drafts, inputs, active);
             mode_drafts.pick(inputs, active, "Curves", CURVES, false);
         } else {
-            mode_drafts.pick_as(inputs, active, "Curves", || SelInput::new("Curves", CURVES, true), true);
+            mode_drafts.pick_as(inputs, active, "Curves", || rib_curves_input(false), true);
             face(mode_drafts, inputs, active);
         }
     }
