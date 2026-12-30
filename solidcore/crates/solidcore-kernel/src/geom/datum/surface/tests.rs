@@ -275,7 +275,7 @@ fn a_plane_touches_two_cylinders_on_the_picked_sides() {
             "{q:?}"
         );
         assert!(
-            (((q.x - 10.0).powi(2) + q.y * q.y).sqrt() - 3.0).abs() < 1e-12,
+            (((q.x - 10.0) * (q.x - 10.0) + q.y * q.y).sqrt() - 3.0).abs() < 1e-12,
             "{q:?}"
         );
         // Its sides find it again when `b` has moved past the pick: the normal turns with the
