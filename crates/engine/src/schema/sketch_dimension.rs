@@ -229,6 +229,11 @@ pub struct SketchDimensionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ToleranceParam")]
     pub tolerance: Option<ToleranceParam>,
+    /// On an annotation plane: the named views the new dimension joins, by name. Default: none, also
+    /// not the one that shows now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>")]
+    pub views: Option<Vec<String>>,
 }
 
 fn entities_required(schema: &mut Schema) {
@@ -284,6 +289,10 @@ impl SketchDimensionParams {
         // handler, which looks the sketch up first (see `DimensionEntities::read`).
         let sketch = typed::<SketchTarget>(o, "sketch")?;
         let tolerance = typed::<ToleranceParam>(o, "tolerance")?;
+        let views = match given(o, "views") {
+            Some(v) => Some(Vec::<String>::deserialize(v).map_err(|_| "`views` must list named views by name".to_string())?),
+            None => None,
+        };
         let (mut value, mut scale_sketch, mut scale_about_origin, mut if_redundant) = (None, None, None, None);
         // A driven dimension measures: it has no value to read, nothing to scale and nothing it
         // could be redundant with.
@@ -310,6 +319,7 @@ impl SketchDimensionParams {
             far,
             if_redundant,
             tolerance,
+            views,
         })
     }
 }

@@ -15,7 +15,7 @@ use super::canvas::CanvasPlane;
 use super::check::{located, whole};
 use super::types::{CameraParam, FeatureCommon, LengthExpr, feature_common, present};
 use crate::browser_find::{Kind, MAX_PATTERN_CHARS, Pattern, Search};
-use crate::view_pmi::KeptPmi;
+use crate::view_pmi::{KeptPmi, PmiPick};
 
 /// Repair a part the modelling kernel refuses, or an open part that should be a solid: faces
 /// SMLib refuses on their own are rebuilt on their own surfaces (geometry unchanged), free edges
@@ -1986,6 +1986,101 @@ pub struct ViewDeleted {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Which PMI `view.pmi.add` and `view.pmi.remove` take, as the handler reads it.
+#[derive(Clone, Debug, PartialEq)]
+struct PmiPicks;
+
+impl PmiPicks {
+    fn read<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PmiPick>, D::Error> {
+        let items = Vec::<Value>::deserialize(d)?;
+        if items.is_empty() || items.len() > crate::view_pmi::MAX_ITEMS {
+            return Err(D::Error::custom(whole(format!("`items` must list 1 to {} items", crate::view_pmi::MAX_ITEMS))));
+        }
+        let read = |(i, item)| PmiPick::read(item).map_err(|why| D::Error::custom(whole(format!("`items[{i}]` {why}"))));
+        items.into_iter().enumerate().map(read).collect()
+    }
+}
+
+impl JsonSchema for PmiPicks {
+    fn schema_name() -> Cow<'static, str> {
+        "PmiPicks".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "PMI items as annotation.list gives them, {plane: id} for all PMI on an annotation plane, or {kind} for all of a kind.",
+            "type": "array",
+            "items": {"anyOf": [
+                generator.subschema_for::<PmiItem>(),
+                {"type": "object", "properties": {"plane": {"type": "integer", "minimum": 0}}, "required": ["plane"], "additionalProperties": false},
+                {"type": "object", "properties": {"kind": {"enum": ["datum", "frame", "dimension"]}}, "required": ["kind"], "additionalProperties": false}
+            ]},
+            "minItems": 1,
+            "maxItems": crate::view_pmi::MAX_ITEMS
+        })
+    }
+}
+
+/// The names of the design's own named views, one or more.
+fn view_names<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let names = Vec::<String>::deserialize(d)?;
+    if names.is_empty() {
+        return Err(D::Error::custom(whole("`views` must name at least one view")));
+    }
+    Ok(names)
+}
+
+/// Show PMI in named views too. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ViewPmiAddParams {
+    /// The design's named views, by name.
+    #[serde(deserialize_with = "view_names")]
+    #[schemars(length(min = 1))]
+    pub views: Vec<String>,
+    /// What they show from now on, beside what they have.
+    #[serde(deserialize_with = "PmiPicks::read")]
+    #[schemars(with = "PmiPicks")]
+    pub items: Vec<PmiPick>,
+}
+
+/// Take PMI out of named views. The items stay in the design. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct ViewPmiRemoveParams {
+    /// The design's named views, by name; each keeps PMI.
+    #[serde(deserialize_with = "view_names")]
+    #[schemars(length(min = 1))]
+    pub views: Vec<String>,
+    /// What they no longer show, also items the design no longer has.
+    #[serde(deserialize_with = "PmiPicks::read")]
+    #[schemars(with = "PmiPicks")]
+    pub items: Vec<PmiPick>,
+}
+
+/// What `view.pmi.add` and `view.pmi.remove` return.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewPmiChanged {
+    /// How many entries were added or taken out, over all the views; 0 when nothing changed.
+    pub changed: usize,
+    /// The views named, with the PMI each keeps now.
+    pub views: Vec<ViewPmiKept>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A named view and the PMI it keeps.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewPmiKept {
+    /// The view's name.
+    pub view: String,
+    /// The items, deleted ones included.
+    #[schemars(with = "Vec<PmiItem>")]
+    pub pmi: Vec<PmiRef>,
 }
 
 /// Set the size a construction plane is drawn at. Display only: the plane itself does not

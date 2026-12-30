@@ -2298,6 +2298,64 @@ fn named_views_save_restore_rename_and_delete() {
     assert!(app.cam_anim.is_some());
 }
 
+/// #36554: Show in View in the menu of a PMI item and of an annotation plane ticks the views that show
+/// it. Taking it out of a view keeps it in the design; what no view shows is listed after the views.
+#[test]
+fn show_in_view_ticks_the_views_that_show_an_item() {
+    let mut app = sample_app();
+    app.run("solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [200, 200, 0], "body_name": "Block"})).unwrap();
+    let plane = app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let mut datum = |x: i32| {
+        let params = json!({"plane": plane, "controls": {"face": [x, 205, 5]}, "at": [x, -10]});
+        app.run("annotation.datum.add", params).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (datum(200), datum(220));
+    let (on_a, on_b, on_plane) = (Target::Annotation { id: a }, Target::Annotation { id: b }, Target::AnnotationPlane { id: plane });
+    let ticks = |app: &SolveApp, target: &Target| -> Vec<(String, Option<bool>)> {
+        let menu = find(&context_menu::items(app, target), "Show in View");
+        menu.children.iter().filter(|i| !i.is_sep()).map(|i| (i.label.clone(), i.checked)).collect()
+    };
+    let tick = |app: &mut SolveApp, target: &Target, view: &str| {
+        let entry = find(&find(&context_menu::items(app, target), "Show in View").children, view);
+        context_menu::run_item(app, &entry, pos2(0.0, 0.0));
+        app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default()
+    };
+    let kept = |app: &SolveApp, view: usize| app.session.doc.named_views[view].pmi.as_ref().map(Vec::len);
+
+    // A design without views still has the entry: it makes one that shows just this item.
+    assert_eq!(ticks(&app, &on_a), [("New Named View".to_string(), None)]);
+    assert!(crate::named_view_pmi::in_no_view(&app).is_empty(), "nothing is left out while no view keeps PMI");
+    let steps = app.session.undo.len();
+    tick(&mut app, &on_a, "New Named View");
+    assert_eq!((kept(&app, 0), app.session.undo.len()), (Some(1), steps + 1));
+    assert_eq!(crate::named_view_pmi::in_no_view(&app).len(), 1, "the other datum is in no view");
+
+    // A camera-only view says what a tick does, then shows only what it is given.
+    act(&mut app, &Target::NamedViews, "New Named View");
+    let entry = find(&find(&context_menu::items(&app, &on_b), "Show in View").children, "Named View2");
+    assert!(entry.tip.is_some() && entry.keep_open, "several views can be ticked in one go");
+    assert!(tick(&mut app, &on_b, "Named View2").contains("now shows only"));
+    assert_eq!(kept(&app, 1), Some(1));
+    assert_eq!(tick(&mut app, &on_b, "Named View1"), "Added to view Named View1");
+    assert_eq!(ticks(&app, &on_plane)[..2], [("Named View1".to_string(), Some(true)), ("Named View2".to_string(), Some(false))]);
+    assert_eq!(ticks(&app, &on_b)[1].1, Some(true));
+    tick(&mut app, &on_plane, "Named View2");
+    assert_eq!(kept(&app, 1), Some(2), "the plane's tick adds what is missing");
+    assert!(crate::named_view_pmi::in_no_view(&app).is_empty());
+
+    // Out of one view, still in the other and in the design.
+    assert!(tick(&mut app, &on_a, "Named View1").contains("It stays in the design"));
+    assert_eq!((kept(&app, 0), kept(&app, 1)), (Some(1), Some(2)));
+    assert!(app.session.doc.annotations.datum(a).is_some());
+    // The row under a view: Remove from View, also once the item is deleted.
+    let row = Target::ViewPmi { view: "Named View2".into(), item: solidcraft_engine::doc::annotations::PmiRef::Datum { id: a } };
+    find(&context_menu::items(&app, &row), "Show in View");
+    app.run("annotation.datum.delete", json!({"datum": a})).unwrap();
+    assert_eq!(context_menu::items(&app, &row).len(), 1, "a deleted item can only be taken out");
+    act(&mut app, &row, "Remove from View");
+    assert_eq!(kept(&app, 1), Some(1));
+}
+
 /// #36554: a saved view's menu makes it keep the PMI that shows. Restoring it shows that PMI again and
 /// says what is deleted by now; Update to Current View takes what shows then.
 #[test]

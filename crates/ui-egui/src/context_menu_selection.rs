@@ -45,6 +45,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::model_gdt::delete(app, id);
             }
         }
+        "ui.showInView" => crate::named_view_pmi::set(app, p),
+        "ui.showInNewView" => crate::named_view_pmi::new_view(app, p),
         "ui.annotateOnPlane" => {
             if let Some(plane) = id_of(p, "plane") {
                 crate::model_gdt::annotate_on(app, plane);

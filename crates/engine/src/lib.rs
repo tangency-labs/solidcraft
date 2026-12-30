@@ -126,6 +126,7 @@ pub use cmd::motion_warm::{WarmStart, study_step_copy, warm_start_after};
 pub use cmd::named_view_camera;
 pub use cmd::normalize_command_id;
 pub use cmd::parameter_completions;
+pub use cmd::plane_dimension_text;
 pub use cmd::resolve_design_links;
 pub use cmd::save_all_skip_reason;
 pub use cmd::scan_align::preview_align as preview_scan_align;
@@ -2225,6 +2226,8 @@ pub struct Session {
     /// moves its viewport there and takes it; headless renders keep using it until a standard
     /// view is chosen.
     pub camera: Option<solidcraft_viewport::Camera>,
+    /// The name of the view behind [`Session::shown_view`] (view state, not saved).
+    pub shown_view: Option<String>,
     /// The host viewport's up axis, used for camera requests in world coordinates.
     pub view_up_axis: solidcraft_viewport::UpAxis,
     /// The explicit render camera set by `render.camera.set`, `render.camera.fit`, or
@@ -3327,6 +3330,7 @@ impl Session {
             opened_import: None,
             visibility,
             camera: None,
+            shown_view: None,
             view_up_axis: Default::default(),
             render_camera: None,
             render_viewport: None,
@@ -7640,6 +7644,7 @@ impl Session {
             replacements: 0,
             visibility: self.visibility.clone(),
             camera: self.camera,
+            shown_view: self.shown_view.clone(),
             view_up_axis: self.view_up_axis,
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
@@ -7937,6 +7942,7 @@ impl Session {
             replacements: 0,
             visibility: Default::default(),
             camera: None,
+            shown_view: None,
             view_up_axis: Default::default(),
             render_camera: None,
             render_viewport: None,

@@ -111,6 +111,8 @@ struct Worked {
     /// The ones drawn.
     shown: Arc<Vec<Placed>>,
     planes: Arc<Vec<PlaneView>>,
+    /// Each dimension's text and whether what it measures is lost, for the rows that name it.
+    dimensions: Vec<(PmiRef, String, bool)>,
 }
 
 thread_local! {
@@ -139,6 +141,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
     let mut all = Vec::new();
     let mut planes = Vec::new();
+    let mut dimensions = Vec::new();
     for plane in &doc.annotations.planes {
         // A face's plane is kept as found on the model; a plane on a construction plane or a view
         // is in its component's frame.
@@ -187,10 +190,16 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         for f in &plane.frames {
             add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard)), f.at, &f.controls);
         }
+        for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+            let (read, dimension) = now.as_ref().and_then(|n| n.dimension(plane, &c.id)).unwrap_or((&plane.sketch, c));
+            let text = solidcraft_engine::plane_dimension_text(read, dimension, &doc.units);
+            let lost = plane_lost || now.as_ref().is_some_and(|n| n.is_lost(&c.id));
+            dimensions.push((PmiRef::Dimension { plane: plane.id, id: c.id.clone() }, text, lost));
+        }
         planes.push(PlaneView { id: plane.id, plane: frame, lost: plane_lost, now });
     }
     let shown = Arc::new(all.iter().filter(|p| p.shown).cloned().collect());
-    let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes) });
+    let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes), dimensions });
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
     worked
 }
@@ -826,6 +835,21 @@ fn frame_label(f: &solidcraft_engine::doc::annotations::ModelFrame, standard: gd
     let cells = f.frame(standard).compartments().unwrap_or_default();
     let rest = cells.get(1..).unwrap_or_default().join(" | ").replace('Ⓜ', " (M)").replace('Ⓛ', " (L)").replace('Ⓟ', " (P)");
     format!("{} {rest}", crate::drawing_workspace::gdt::name(f.characteristic))
+}
+
+/// What a row calls `item`, and whether what it references is lost. None: the design has no such item.
+pub(crate) fn pmi_label(app: &SolveApp, item: &PmiRef) -> Option<(String, bool)> {
+    let doc = &app.session.doc;
+    let worked = worked(app);
+    let lost = |id: u64| worked.all.iter().any(|p| p.id == id && p.lost);
+    match item {
+        PmiRef::Datum { id } => doc.annotations.datum(*id).map(|(_, d)| (format!("[{}]", d.letters), lost(*id))),
+        PmiRef::Frame { id } => {
+            let (plane, frame) = doc.annotations.frame(*id)?;
+            Some((frame_label(frame, doc.annotations.standard_in_use(plane.component, &doc.units)), lost(*id)))
+        }
+        PmiRef::Dimension { .. } => worked.dimensions.iter().find(|(d, ..)| d == item).map(|(_, text, lost)| (text.clone(), *lost)),
+    }
 }
 
 /// The dimensions of every shown annotation plane (RFC 0025: they are sketch dimensions), drawn as

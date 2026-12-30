@@ -15,7 +15,7 @@
 use std::cell::LazyCell;
 
 use serde_json::Value;
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, PmiRef, check_name, is_size_dimension};
 use solidcraft_doc::drawing::dimension::{EdgePick, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
@@ -34,6 +34,7 @@ use crate::schema::annotation::{
 };
 use crate::schema::drawing_gdt::{DatumRefParam, standard_word};
 use crate::schema::{TypedContract, output_schema_for};
+use crate::view_pmi::PmiPick;
 use crate::{EngineError, Result, Session};
 
 #[path = "annotation_import.rs"]
@@ -85,7 +86,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
         .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
-        .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
+        .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; views?: [named views the frame joins, by name] (default none); dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
     CommandSpec::new(FRAME_EDIT, "Edit Model Feature Control Frame", crate::checked!("annotation.frame.edit", frame_edit))
         .icon("edit").contract(&FRAME_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("frame: id; set: {controls?, at?, characteristic?, tolerance_mm?, diameter?, material?, projected_height_mm? (0 removes it), datums?}; dry_run? → what changed. The frame after the change keeps the add rules. One undo step if changed."),
@@ -97,7 +98,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("frame: id → the saved record, its text, the faces and edges it references by persistent name, its status (a lost reference reads lost and is kept) and why it needs attention. Read-only."),
     CommandSpec::new(DATUM_ADD, "Add Model Datum Feature", crate::checked!("annotation.datum.add", datum_add))
         .at("SOLID", "INSPECT").icon("drawing_datum").contract(&DATUM_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
-        .params("plane: id; controls (as annotation.frame.add); at: [x, y] the middle of the box's lower side, mm on the plane; letters?: one or two capitals without I, O and Q, not used in the component (default: the next free letter); dry_run? → the datum feature. One undo step."),
+        .params("plane: id; controls (as annotation.frame.add); at: [x, y] the middle of the box's lower side, mm on the plane; letters?: one or two capitals without I, O and Q, not used in the component (default: the next free letter); views?: [named views the datum joins, by name] (default none); dry_run? → the datum feature. One undo step."),
     CommandSpec::new(DATUM_EDIT, "Edit Model Datum Feature", crate::checked!("annotation.datum.edit", datum_edit))
         .icon("edit").contract(&DATUM_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("datum: id; set: {controls?, at?, letters?}; dry_run? → what changed, and needs_attention: the frames that name its old letters, which no datum has now. Frames are never changed by it. One undo step if changed."),
@@ -359,6 +360,7 @@ fn plane_of(s: &Session, id: u64, cmd: &str) -> Result<AnnotationPlane> {
 
 fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: FrameAddParams = crate::schema::read(FRAME_ADD, p)?;
+    crate::view_pmi::named(s, &request.views).map_err(|e| bad(FRAME_ADD, e))?;
     let plane = plane_of(s, request.plane, FRAME_ADD)?;
     let controls = read_controls(s, &s.doc, &plane, &request.controls, FRAME_ADD)?;
     let zone = Zone {
@@ -381,6 +383,7 @@ fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.doc_mut().allocate_id()?;
     s.doc_mut().annotations = probe;
+    crate::view_pmi::add(s, &request.views, &[PmiPick::Item(PmiRef::Frame { id })]).map_err(|e| bad(FRAME_ADD, e))?;
     json(frame_reply(s, &s.doc.annotations, id)?)
 }
 
@@ -549,6 +552,7 @@ fn check_free_letters(s: &Session, component: u64, letters: &str, except: Option
 
 fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DatumAddParams = crate::schema::read(DATUM_ADD, p)?;
+    crate::view_pmi::named(s, &request.views).map_err(|e| bad(DATUM_ADD, e))?;
     let plane = plane_of(s, request.plane, DATUM_ADD)?;
     let controls = read_controls(s, &s.doc, &plane, &request.controls, DATUM_ADD)?;
     let letters = match request.letters {
@@ -568,6 +572,7 @@ fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.doc_mut().allocate_id()?;
     s.doc_mut().annotations = probe;
+    crate::view_pmi::add(s, &request.views, &[PmiPick::Item(PmiRef::Datum { id })]).map_err(|e| bad(DATUM_ADD, e))?;
     json(datum_reply(s, &s.doc.annotations, id)?)
 }
 
@@ -907,6 +912,13 @@ fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
         _ => link.face_name.clone(),
     }?;
     Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: Vec::new() }).filter(|r| !r.name.is_empty())
+}
+
+/// The text of dimension `c`, an annotation plane's, measured in `sketch` as it is, in a design in
+/// `units`: as `annotation.list` gives it.
+pub fn plane_dimension_text(sketch: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint, units: &str) -> String {
+    let scale = solidcraft_doc::display_units::unit_scale(units).0;
+    solidcraft_sketch::measure_dimension(sketch, &c.kind).map(|v| dimension_text(c, v, scale)).unwrap_or_default()
 }
 
 /// A plane dimension's text: its measured number (in the design's length unit, `scale` per mm, as the

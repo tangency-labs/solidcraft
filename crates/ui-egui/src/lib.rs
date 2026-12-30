@@ -352,6 +352,7 @@ pub mod mouse_gesture;
 #[cfg(test)]
 mod split_face_dialog_tests;
 use solidcraft_ui_kit::nav_bar;
+mod named_view_pmi;
 pub(crate) mod navigation;
 pub use solidcraft_ui_kit::navigation_bar;
 #[cfg(test)]

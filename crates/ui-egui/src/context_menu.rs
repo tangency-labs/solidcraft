@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     Sel,
-    doc::{FeatureKind, ModelBody},
+    doc::{FeatureKind, ModelBody, annotations::PmiRef},
 };
 
 use crate::SolveApp;
@@ -232,6 +232,13 @@ pub enum Target {
     AnnotationPlane {
         id: u64,
     },
+    /// A PMI item's row under a named view in the Browser (#36554).
+    ViewPmi {
+        view: String,
+        item: PmiRef,
+    },
+    /// The Browser's Not in a View row (#36554).
+    PmiInNoView,
     /// An annotation plane's dimension, at its text on the model (RFC 0025; #29110).
     PlaneDimension {
         plane: u64,
@@ -790,19 +797,31 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
         Target::Viewport => viewport_items(app),
-        Target::Annotation { id } => vec![
-            act("ui.editAnnotation", tr!("ui.model_gdt.edit"), "edit").with(json!({ "annotation": id })),
-            Item::sep(),
-            act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
-        ],
-        Target::AnnotationPlane { id } => vec![
-            act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
-            Item::sep(),
-            act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
-        ],
-        Target::PlaneDimension { plane, id } => {
-            vec![act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }))]
+        Target::Annotation { id } => {
+            let menu = vec![
+                act("ui.editAnnotation", tr!("ui.model_gdt.edit"), "edit").with(json!({ "annotation": id })),
+                Item::sep(),
+                act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
+            ];
+            let item = if app.session.doc.annotations.datum(*id).is_some() { PmiRef::Datum { id: *id } } else { PmiRef::Frame { id: *id } };
+            crate::named_view_pmi::with_show_in_view(app, menu, 1, &[item])
         }
+        Target::AnnotationPlane { id } => {
+            let menu = vec![
+                act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
+                Item::sep(),
+                act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
+            ];
+            let items: Vec<PmiRef> = app.session.doc.annotations.plane(*id).map(|p| p.pmi().collect()).unwrap_or_default();
+            crate::named_view_pmi::with_show_in_view(app, menu, 1, &items)
+        }
+        Target::PlaneDimension { plane, id } => {
+            let menu =
+                vec![Item::sep(), act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }))];
+            crate::named_view_pmi::with_show_in_view(app, menu, 0, &[PmiRef::Dimension { plane: *plane, id: id.clone() }])
+        }
+        Target::ViewPmi { view, item } => crate::named_view_pmi::row_items(app, view, item),
+        Target::PmiInNoView => crate::named_view_pmi::show_in_view(app, &crate::named_view_pmi::in_no_view(app)).into_iter().collect(),
         Target::Note { id } => vec![
             act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),
             act("ui.hideNote", "Hide", "eye").with(json!({ "note": id })),
@@ -4293,6 +4312,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
             doc.annotations.planes.iter().any(|p| p.frames.iter().any(|f| f.id == *id) || p.datums.iter().any(|d| d.id == *id))
         }
         Target::AnnotationPlane { id } => doc.annotations.plane(*id).is_some(),
+        Target::ViewPmi { view, item } => crate::named_view_pmi::listed(app, view, item),
+        Target::PmiInNoView => !crate::named_view_pmi::in_no_view(app).is_empty(),
         Target::PlaneDimension { plane, id } => doc.annotations.plane(*plane).is_some_and(|p| p.sketch.constraints.iter().any(|c| &c.id == id)),
         Target::SketchGroup { sketch, group } => doc.sketch(*sketch).is_ok_and(|sk| sk.groups.iter().any(|b| &b.id == group)),
         // Construction geometry, as the browser's Construction folder lists it.

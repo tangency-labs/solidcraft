@@ -102,6 +102,10 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::dialogs_frame::remove_picked(app) {
         return;
     }
+    // A PMI item's row under a named view goes out of that view, and stays in the design (#36554).
+    if crate::named_view_pmi::remove_picked(app) {
+        return;
+    }
     // A selected weld (its bead clicked in the view, or its row in the Welds folder) goes whole.
     if crate::browser::delete_selected_weld(app) {
         return;

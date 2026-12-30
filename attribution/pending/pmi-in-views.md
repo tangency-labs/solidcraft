@@ -1,0 +1,1 @@
+| assets/locales/pending/pmi-in-views.json | SolidCraft contributors | Original Show in View menu entries, messages and command names for the PMI of named views, and their translations | MIT OR Apache-2.0 |

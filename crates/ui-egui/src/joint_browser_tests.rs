@@ -2079,6 +2079,62 @@ fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
     assert_eq!(h.app.session.doc.annotations.planes.len(), 1, "undo brings the plane back");
 }
 
+/// #36554: a named view opens to the PMI it shows, a deleted item is said, Delete on a row takes the
+/// item out of the view only, and Not in a View lists the rest.
+#[test]
+fn a_named_view_lists_its_pmi_and_delete_takes_it_out_of_the_view() {
+    use solidcraft_engine::doc::annotations::PmiRef;
+    let click = |h: &mut Harness, handle: &str, button: &str| {
+        let at = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("no {handle}"));
+        h.step(&json!({"click": [at.x, at.y], "button": button})).unwrap();
+        h.frames(3);
+    };
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let mut datum = |x: i32| {
+        let params = json!({"plane": plane, "controls": {"face": [x, 20, 5]}, "at": [x, -10]});
+        h.app.run("annotation.datum.add", params).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (datum(0), datum(80));
+    let entities = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+    h.app.run("sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]})).unwrap();
+    let camera = json!({"target": [40, 20, 15], "yaw": 0.0, "pitch": 0.0, "distance": 200});
+    let items = json!([{"kind": "datum", "id": a}, {"kind": "datum", "id": b}]);
+    h.app.run("view.save", json!({"name": "Hole", "camera": camera, "pmi": items})).unwrap();
+    // Only the rows under the views carry these names.
+    crate::browser::toggle_fold(&mut h.app, "c0/annotations", crate::browser::rows_start_open(&h.app));
+    h.app.tree.open_row("namedviews");
+    h.app.tree.expanded.insert("namedviews".into());
+    h.frames(3);
+    let shown = |name: &str| crate::scenario::handle_at(&format!("row:{name}")).is_some();
+    assert!(shown("Hole") && !shown("[A]"), "a view starts closed");
+    h.app.tree.expanded.extend(["view:Hole".to_string(), "view_pmi:none".to_string()]);
+    h.frames(3);
+    assert!(shown("[A]") && shown("[B]") && shown("Not in a View") && shown("30"), "the dimension is in no view");
+
+    click(&mut h, "row:[B]", "right");
+    assert_eq!(h.app.menu.target, Target::ViewPmi { view: "Hole".into(), item: PmiRef::Datum { id: b } });
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    click(&mut h, "row:30", "right");
+    assert!(matches!(h.app.menu.target, Target::PlaneDimension { .. }), "{:?}", h.app.menu.target);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+
+    click(&mut h, "row:[A]", "left");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.named_views[0].pmi, Some(vec![PmiRef::Datum { id: b }]));
+    assert_eq!((h.app.session.doc.annotations.datum(a).is_some(), h.app.session.undo.len()), (true, steps + 1), "it stays in the design");
+    h.app.run("annotation.datum.delete", json!({"datum": b})).unwrap();
+    h.frames(3);
+    assert!(shown("No longer in the design"));
+}
+
 /// RFC 0025 §4.1: a note written in Annotate mode lies on the mode's plane: it is listed under the
 /// plane, not in Notes; hiding the plane hides it; deleting the plane deletes it, one undo step.
 #[test]

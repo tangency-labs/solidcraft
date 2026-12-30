@@ -470,6 +470,9 @@ pub struct TreeState {
     picked_folder: Option<FolderPick>,
     /// The saved view whose row was clicked last, for F2; it lasts as a folder pick does.
     picked_view: Option<String>,
+    /// The PMI row under a saved view that was clicked last (view, item), for Delete; it lasts as a
+    /// folder pick does.
+    pub(crate) picked_view_pmi: Option<(String, PmiRef)>,
     /// Canvases picked in the tree.
     pub picked_canvases: Vec<ObjectId>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
@@ -677,6 +680,7 @@ impl TreeState {
     pub(crate) fn clear_folder_pick(&mut self) {
         self.picked_folder = None;
         self.picked_view = None;
+        self.picked_view_pmi = None;
     }
 
     /// Open a row. A placement's row is noted open in `expanded` as well, because it starts
@@ -3889,21 +3893,40 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         let view_key = format!("stdview:{view}");
         let r = node_row(rows, Spec { key: &view_key, ..Default::default() }, Row { depth: depth + 1, icon: "home", label, ..Default::default() });
         if r.double {
-            app.animate_view(view);
+            restore_view(app, label);
         }
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::NamedView { name: label.to_string() }));
         }
     }
-    let names: Vec<String> = app.session.doc.named_views.iter().map(|v| v.name.clone()).collect();
-    for name in names {
+    // A view that keeps PMI opens to its items and says how many; the one restored last is marked, as
+    // the active annotation plane is: new PMI joins it.
+    let joined = crate::named_view_pmi::joined(app);
+    let views: Vec<(String, Option<usize>)> = app.session.doc.named_views.iter().map(|v| (v.name.clone(), v.pmi.as_ref().map(Vec::len))).collect();
+    for (name, pmi) in views {
         let view_key = format!("view:{name}");
+        let (current, folds) = (joined.as_ref() == Some(&name), pmi.is_some_and(|n| n > 0) && !app.tree.search.on());
+        let view_open = folds && is_open(app, &view_key, false);
+        let count = pmi.map(|n| n.to_string()).unwrap_or_default();
         let r = node_row(
             rows,
             Spec { key: &view_key, item: true, class: class::VIEW, ..Default::default() },
-            Row { depth: depth + 1, icon: "perspective", label: &name, name: true, rename: true, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                fold: folds.then_some(view_open),
+                icon: "perspective",
+                label: &name,
+                name: true,
+                rename: true,
+                selected: current,
+                count: &count,
+                tip: current.then(|| tr!("ui.view_pmi_current_tip")),
+                ..Default::default()
+            },
         );
-        if r.slow_rename {
+        if r.fold {
+            toggle(app, &view_key, false);
+        } else if r.slow_rename {
             start_inline_rename(app, crate::context_menu::RenameWhat::View(name.clone()), r.name_at());
         } else if r.double {
             restore_view(app, &name);
@@ -3911,10 +3934,14 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
             app.tree.picked_view = Some(name.clone());
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
+        if view_open {
+            crate::named_view_pmi::view_rows(app, rows, &name, depth + 2, acts);
+        }
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::NamedView { name }));
         }
     }
+    crate::named_view_pmi::loose_rows(app, rows, depth + 1, acts);
 }
 
 /// The Named Selections folder (#18716): each selection kept in the design, with buttons that
@@ -4137,6 +4164,8 @@ pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
 pub fn restore_view(app: &mut SolveApp, name: &str) {
     if let Some((_, v)) = STANDARD_VIEWS.iter().find(|(l, _)| *l == name) {
         app.animate_view(v);
+        // No saved view shows now, so new PMI joins none.
+        app.session.shown_view = None;
         return;
     }
     apply_view(app, json!({ "view": name }));
@@ -4171,7 +4200,9 @@ pub fn save_view(app: &mut SolveApp, name: Option<&str>) -> Option<String> {
     let r = app.run("view.save", params).ok()?;
     app.tree.collapsed.remove("namedviews");
     app.tree.expanded.insert("namedviews".into());
-    r.get("view").and_then(Value::as_str).map(str::to_string)
+    // What shows now is this view.
+    app.session.shown_view = r.get("view").and_then(Value::as_str).map(str::to_string);
+    app.session.shown_view.clone()
 }
 
 /// The menu of a named view.

@@ -26,7 +26,7 @@ use crate::schema::browser::{
     Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
     PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
     RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplied, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams,
-    ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewPmiShown, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams,
+    ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewPmiAddParams, ViewPmiChanged, ViewPmiKept, ViewPmiRemoveParams, ViewPmiShown, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams,
     ViewSaved, ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -54,6 +54,8 @@ const REDEFINE_SKETCH_CONTRACT: TypedContract<RedefineSketchParams> = TypedContr
 const VIEW_SAVE_CONTRACT: TypedContract<ViewSaveParams> = TypedContract::new();
 const VIEW_RENAME_CONTRACT: TypedContract<ViewRenameParams> = TypedContract::new();
 const VIEW_DELETE_CONTRACT: TypedContract<ViewDeleteParams> = TypedContract::new();
+const VIEW_PMI_ADD_CONTRACT: TypedContract<ViewPmiAddParams> = TypedContract::new();
+const VIEW_PMI_REMOVE_CONTRACT: TypedContract<ViewPmiRemoveParams> = TypedContract::new();
 const VIEW_LIST_CONTRACT: TypedContract<ViewListParams> = TypedContract::new();
 const VIEW_APPLY_CONTRACT: TypedContract<ViewApplyParams> = TypedContract::new();
 const VIEW_SET_HOME_CONTRACT: TypedContract<ViewSetHomeParams> = TypedContract::new();
@@ -139,6 +141,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_DELETE_CONTRACT)
         .output(output_schema_for::<ViewDeleted>)
         .params("view: name"),
+    CommandSpec::new("view.pmi.add", "Show PMI in View", crate::checked!("view.pmi.add", view_pmi_add))
+        .icon("eye")
+        .doc_only()
+        .contract(&VIEW_PMI_ADD_CONTRACT)
+        .output(output_schema_for::<ViewPmiChanged>)
+        .params("views: [named views, by name]; items: [{kind: datum|frame, id} | {kind: dimension, plane, id} (as annotation.list gives them) | {plane: id} (all PMI on an annotation plane) | {kind: datum|frame|dimension} (all of a kind)] → changed, views. The views show these items too, by reference: one item can be in any number of views. A view that kept its camera only shows these items and no other PMI from now on. An item a view has already changes nothing. One undo step if changed."),
+    CommandSpec::new("view.pmi.remove", "Take PMI out of View", crate::checked!("view.pmi.remove", view_pmi_remove))
+        .icon("eye")
+        .doc_only()
+        .contract(&VIEW_PMI_REMOVE_CONTRACT)
+        .output(output_schema_for::<ViewPmiChanged>)
+        .params("views, items (as view.pmi.add; items the design no longer has too) → changed, views. The items stay in the design and in its other views; a view that loses its last item shows no PMI. One undo step if changed."),
     CommandSpec::new("view.set_home", "Set Current View as Home", crate::checked!("view.set_home", view_set_home))
         .icon("home")
         .contract(&VIEW_SET_HOME_CONTRACT)
@@ -3202,7 +3216,7 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
     if (saved || pmi) && str_(p, "view").is_none() {
         return Err(bad(cmd, format!("`{}` goes with `view`, a named view's name", if saved { "saved" } else { "pmi" })));
     }
-    let mut kept = None;
+    let (mut kept, mut shown) = (None, None);
     let cam = match (str_(p, "view"), p.get("camera")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `view` or `camera`, not both")),
         (None, None) => return Err(bad(cmd, "`view` (a name) or `camera` is required")),
@@ -3233,6 +3247,7 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {
                     let v = s.doc.named_views.iter().find(|v| v.name == name).ok_or_else(|| bad(cmd, format!("no named view `{name}`")))?;
                     kept = v.pmi.clone().filter(|_| pmi);
+                    shown = Some(v.name.clone());
                     camera_of(v).in_frame(s.doc.view_frame)
                 }
             },
@@ -3242,6 +3257,9 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, camera_problem(&cam)));
     }
     s.camera = Some(cam);
+    if pmi {
+        s.shown_view = shown;
+    }
     let pmi = kept.map(|kept| {
         let missing = crate::view_pmi::restore(s, &kept);
         ViewPmiShown { shown: kept.len() - missing.len(), missing }
@@ -3279,7 +3297,10 @@ fn view_rename(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("another view is called `{name}`")));
     }
     if let Some(v) = s.doc_mut().named_views.get_mut(i) {
-        v.name = name.to_string();
+        let old = std::mem::replace(&mut v.name, name.to_string());
+        if s.shown_view.as_ref() == Some(&old) {
+            s.shown_view = Some(name.to_string());
+        }
     }
     let warning = standard_view_name_warning(name);
     reply(cmd, ViewRenamed { view: name.to_string(), warning, param_warnings: Vec::new() })
@@ -3289,7 +3310,30 @@ fn view_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.delete";
     let i = view_index(s, p, cmd)?;
     let v = s.doc_mut().named_views.remove(i);
+    if s.shown_view.as_ref() == Some(&v.name) {
+        s.shown_view = None;
+    }
     reply(cmd, ViewDeleted { deleted: v.name, param_warnings: Vec::new() })
+}
+
+fn view_pmi_add(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "view.pmi.add";
+    let ViewPmiAddParams { views, items } = crate::schema::read(cmd, p)?;
+    let changed = crate::view_pmi::add(s, &views, &items).map_err(|e| bad(cmd, e))?;
+    view_pmi_changed(s, cmd, &views, changed)
+}
+
+fn view_pmi_remove(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "view.pmi.remove";
+    let ViewPmiRemoveParams { views, items } = crate::schema::read(cmd, p)?;
+    let changed = crate::view_pmi::remove(s, &views, &items).map_err(|e| bad(cmd, e))?;
+    view_pmi_changed(s, cmd, &views, changed)
+}
+
+fn view_pmi_changed(s: &Session, cmd: &str, views: &[String], changed: usize) -> Result<Value> {
+    let named = s.doc.named_views.iter().filter(|v| views.contains(&v.name));
+    let views = named.map(|v| ViewPmiKept { view: v.name.clone(), pmi: v.pmi.clone().unwrap_or_default() }).collect();
+    reply(cmd, ViewPmiChanged { changed, views, param_warnings: Vec::new() })
 }
 
 fn view_list(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -8082,6 +8126,141 @@ mod tests {
         assert_eq!(pmi_shown(&s), json!([frame]));
         contents(&mut s, "datums", true);
         assert_eq!(pmi_shown(&s).as_array().map(Vec::len), Some(10_004));
+    }
+
+    fn view_pmi(s: &Session, view: &str) -> Value {
+        json!(s.doc.named_views.iter().find(|v| v.name == view).unwrap().pmi)
+    }
+
+    /// #36554: one datum added to three views and taken out of one again, by item, by plane and by
+    /// kind. The item is never deleted, each change is one undo step and none when nothing changes.
+    #[test]
+    fn pmi_is_added_to_views_and_taken_out_without_deleting_it() {
+        let (mut s, [a, frame, dimension, b]) = pmi_session();
+        let (front, top) = (s.doc.annotations.planes[0].id, s.doc.annotations.planes[1].id);
+        for view in ["Front", "Side"] {
+            run(&mut s, "view.save", json!({"name": view, "camera": PMI_CAMERA(), "pmi": [frame]}));
+        }
+        run(&mut s, "view.save", json!({"name": "Camera", "camera": PMI_CAMERA()}));
+        let before = s.doc.annotations.clone();
+        let steps = s.undo.len();
+        let added = run(&mut s, "view.pmi.add", json!({"views": ["Front", "Side", "Camera", "Front"], "items": [a, a]}));
+        assert_eq!(added["changed"], 3);
+        assert_eq!(added["views"][1], json!({"view": "Side", "pmi": [frame, a]}));
+        assert_eq!(view_pmi(&s, "Camera"), json!([a]), "a view that kept its camera only shows this item from now on");
+        assert_eq!(s.undo.len(), steps + 1);
+        assert_eq!(run(&mut s, "view.pmi.add", json!({"views": ["Front"], "items": [a]}))["changed"], 0);
+        assert_eq!(s.undo.len(), steps + 1, "no step when the view has it");
+
+        assert_eq!(run(&mut s, "view.pmi.remove", json!({"views": ["Side"], "items": [a, b]}))["changed"], 1);
+        assert_eq!((view_pmi(&s, "Side"), view_pmi(&s, "Front")), (json!([frame]), json!([frame, a])));
+        assert_eq!(run(&mut s, "view.pmi.remove", json!({"views": ["Side"], "items": [a]}))["changed"], 0);
+        run(&mut s, "view.delete", json!({"view": "Front"}));
+        assert_eq!(s.doc.annotations, before, "taking it out and deleting a view delete no PMI");
+        for _ in 0..3 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!((view_pmi(&s, "Front"), view_pmi(&s, "Camera")), (json!([frame]), Value::Null));
+
+        // By plane and by kind.
+        run(&mut s, "view.pmi.add", json!({"views": ["Front", "Side"], "items": [{"plane": top}, {"kind": "dimension"}]}));
+        assert_eq!(view_pmi(&s, "Front"), json!([frame, dimension, b]));
+        run(&mut s, "view.pmi.remove", json!({"views": ["Front"], "items": [{"plane": front}]}));
+        run(&mut s, "view.pmi.remove", json!({"views": ["Side"], "items": [{"kind": "frame"}, {"kind": "datum"}]}));
+        assert_eq!((view_pmi(&s, "Front"), view_pmi(&s, "Side")), (json!([b]), json!([dimension])));
+        run(&mut s, "view.pmi.remove", json!({"views": ["Side"], "items": [dimension]}));
+        assert_eq!(view_pmi(&s, "Side"), json!([]), "it still keeps PMI: none");
+
+        // An item that is deleted can be taken out, and not be added.
+        run(&mut s, "annotation.datum.delete", json!({"datum": b["id"]}));
+        assert_eq!(run(&mut s, "view.pmi.remove", json!({"views": ["Front"], "items": [b]}))["changed"], 1);
+        let empty = run(&mut s, "annotation.plane.add", json!({"on": {"view": "left"}}))["plane"].clone();
+        let (doc, steps) = (s.doc.clone(), s.undo.len());
+        for (command, params, why) in [
+            ("view.pmi.add", json!({"views": ["Front"], "items": [a, b]}), "the design has no datum"),
+            ("view.pmi.add", json!({"views": ["Front", "Nope"], "items": [a]}), "no named view `Nope`"),
+            ("view.pmi.add", json!({"views": ["Front"], "items": [{"plane": 4_000_000}]}), "no annotation plane 4000000"),
+            ("view.pmi.add", json!({"views": ["Front"], "items": [{"plane": empty}]}), "has no PMI"),
+            ("view.pmi.add", json!({"views": [], "items": [a]}), "at least one view"),
+            ("view.pmi.add", json!({"views": ["Front"], "items": []}), "`items` must list 1 to"),
+            ("view.pmi.add", json!({"views": ["Front"], "items": [a, {"kind": "note"}]}), "`items[1]` must be a PMI item"),
+            ("view.pmi.remove", json!({"views": ["Front", "Camera"], "items": [a]}), "keeps its camera only"),
+        ] {
+            let said = s.execute(command, &params).unwrap_err().to_string();
+            assert!(said.contains(why), "{command} {params}: {said}");
+        }
+        assert_eq!((&s.doc, s.undo.len()), (&doc, steps), "a refused call changes nothing");
+    }
+
+    /// The view restored last with its PMI shows a change to it at once; another view's change leaves
+    /// the screen alone, and so does what a person hid by hand. Undo takes the view and the eyes back.
+    #[test]
+    fn the_view_that_shows_follows_its_pmi() {
+        let (mut s, [a, frame, dimension, b]) = pmi_session();
+        assert!(s.shown_view().is_none());
+        run(&mut s, "view.save", json!({"name": "Hole", "camera": PMI_CAMERA(), "pmi": [a, dimension]}));
+        run(&mut s, "view.save", json!({"name": "Datums", "camera": PMI_CAMERA(), "pmi": [a, b]}));
+        run(&mut s, "view.save", json!({"name": "Camera", "camera": PMI_CAMERA()}));
+        run(&mut s, "view.apply", json!({"view": "Hole"}));
+        assert!(s.shown_view().is_none(), "the camera alone shows no view's PMI");
+        run(&mut s, "view.apply", json!({"view": "Hole", "pmi": true}));
+        run(&mut s, "view.pmi.add", json!({"views": ["Datums"], "items": [frame]}));
+        assert_eq!(pmi_shown(&s), json!([a, dimension]), "another view's change");
+        run(&mut s, "browser.visibility", json!({"tree_folders": [format!("c0/annotations/datums/{}", a["id"])], "visible": false}));
+        run(&mut s, "view.pmi.add", json!({"views": ["Hole"], "items": [frame, b]}));
+        assert_eq!(pmi_shown(&s), json!([frame, dimension, b]), "the datum hidden by hand stays hidden");
+        run(&mut s, "view.pmi.remove", json!({"views": ["Hole"], "items": [frame]}));
+        assert_eq!(pmi_shown(&s), json!([dimension, b]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((pmi_shown(&s), view_pmi(&s, "Hole")), (json!([frame, dimension, b]), json!([a, dimension, frame, b])));
+
+        run(&mut s, "view.rename", json!({"view": "Hole", "name": "Bore"}));
+        assert_eq!(s.shown_view().map(|v| v.name.as_str()), Some("Bore"));
+        run(&mut s, "view.apply", json!({"view": "Camera", "pmi": true}));
+        assert_eq!(s.shown_view().map(|v| v.pmi.is_some()), Some(false));
+        run(&mut s, "view.pmi.add", json!({"views": ["Camera"], "items": [a]}));
+        assert_eq!(pmi_shown(&s), json!([a]), "it shows only what it is given");
+        run(&mut s, "view.delete", json!({"view": "Camera"}));
+        assert!(s.shown_view().is_none());
+        run(&mut s, "view.apply", json!({"view": "Bore", "pmi": true}));
+        run(&mut s, "view.apply", json!({"view": "top", "pmi": true}));
+        assert!(s.shown_view().is_none(), "a standard view keeps no PMI");
+    }
+
+    /// A new frame, datum or dimension joins the views named in `views`, in its own undo step, and no
+    /// other, also when a view shows its PMI now.
+    #[test]
+    fn new_pmi_joins_only_the_views_it_names() {
+        let (mut s, [a, ..]) = pmi_session();
+        let front = s.doc.annotations.planes[0].id;
+        for view in ["One", "Two"] {
+            run(&mut s, "view.save", json!({"name": view, "camera": PMI_CAMERA(), "pmi": [a]}));
+        }
+        run(&mut s, "view.apply", json!({"view": "One", "pmi": true}));
+        let datum = |at: i32| json!({"plane": front, "controls": {"face": [0, 20, 5]}, "at": [at, 40]});
+        let frame = json!({"plane": front, "controls": {"face": [10, 0, 5]}, "at": [90, 40], "characteristic": "flatness", "tolerance_mm": 0.2});
+        let corners = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+        let height = json!({"sketch": front, "entities": corners, "type": "vertical", "text_at": [-20, 15]});
+        run(&mut s, "annotation.datum.add", datum(-30));
+        assert_eq!((view_pmi(&s, "One"), view_pmi(&s, "Two")), (json!([a]), json!([a])), "a script's item joins no view by itself");
+        for (command, params) in [("annotation.datum.add", datum(-50)), ("annotation.frame.add", frame), ("sketch.dimension", height)] {
+            let steps = s.undo.len();
+            let mut with = params.clone();
+            with["views"] = json!(["Two"]);
+            run(&mut s, command, with.clone());
+            assert_eq!(s.undo.len(), steps + 1, "{command}: the item and its view are one step");
+            assert_eq!((view_pmi(&s, "One"), view_pmi(&s, "Two").as_array().map(Vec::len)), (json!([a]), Some(2)), "{command}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(view_pmi(&s, "Two"), json!([a]), "{command}");
+            with["views"] = json!(["Two", "Nope"]);
+            let (doc, said) = (s.doc.clone(), s.execute(command, &with).unwrap_err().to_string());
+            assert!(said.contains("no named view `Nope`"), "{command}: {said}");
+            assert_eq!(s.doc, doc, "{command}: refused, no item is left");
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+        let said = s.execute("sketch.dimension", &json!({"entities": ["l1"], "views": ["Two"]})).unwrap_err().to_string();
+        assert!(said.contains("on an annotation plane"), "{said}");
     }
 
     /// The PMI a view keeps is saved, opened, renamed and updated with it. A view without it, as every

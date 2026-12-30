@@ -6,10 +6,10 @@
 //! person would with `browser.visibility` and `annotation.plane.edit`: saved with the design and undone
 //! in one step.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
-use solidcraft_doc::annotations::PmiRef;
+use solidcraft_doc::annotations::{AnnotationPlane, PmiRef};
 
 use crate::Session;
 
@@ -55,6 +55,13 @@ pub(crate) fn keys_of_kind(s: &Session, key: &str) -> Option<Vec<String>> {
 }
 
 impl Session {
+    /// The named view restored last with its PMI, until another one is. It is a matter of this session
+    /// and not saved with the design; turning the model does not end it.
+    pub fn shown_view(&self) -> Option<&solidcraft_doc::NamedView> {
+        let name = self.shown_view.as_ref()?;
+        self.doc.named_views.iter().find(|v| v.name == *name)
+    }
+
     /// Whether the Browser's eyes show `item`, on an annotation plane of component `component`:
     /// the Annotations folder's, its kind's and its own. The plane has an eye of its own.
     pub fn pmi_item_shown(&self, component: u64, item: &PmiRef) -> bool {
@@ -74,6 +81,53 @@ pub enum KeptPmi {
     Shown,
     /// These items.
     Items(Vec<PmiRef>),
+}
+
+/// What `view.pmi.add` and `view.pmi.remove` take in `items`: one item, or several by what they have in
+/// common.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PmiPick {
+    Item(PmiRef),
+    /// Everything on an annotation plane.
+    Plane(u64),
+    /// Every item of a kind: `datum`, `frame` or `dimension`.
+    Kind(&'static str),
+}
+
+const KINDS: [&str; 3] = ["datum", "frame", "dimension"];
+
+impl PmiPick {
+    /// Reads `{kind: "datum", id: 5}`, `{plane: 3}` or `{kind: "datum"}`.
+    pub(crate) fn read(value: Value) -> Result<PmiPick, String> {
+        let alone = value.as_object().filter(|o| o.len() == 1);
+        if let Some(plane) = alone.and_then(|o| o.get("plane")).and_then(Value::as_u64) {
+            return Ok(PmiPick::Plane(plane));
+        }
+        if let Some(kind) = alone.and_then(|o| o.get("kind")).and_then(Value::as_str)
+            && let Some(kind) = KINDS.into_iter().find(|k| *k == kind)
+        {
+            return Ok(PmiPick::Kind(kind));
+        }
+        serde_json::from_value(value)
+            .map(PmiPick::Item)
+            .map_err(|e| format!("must be a PMI item such as {{\"kind\": \"datum\", \"id\": 5}}, {{\"plane\": 3}} or {{\"kind\": \"datum\"}} ({e})"))
+    }
+
+    /// Whether it takes `item`, which is on annotation plane `on` (None: the design no longer has it).
+    fn takes(&self, on: Option<u64>, item: &PmiRef) -> bool {
+        match self {
+            PmiPick::Item(one) => one == item,
+            PmiPick::Plane(id) => on == Some(*id) || matches!(item, PmiRef::Dimension { plane, .. } if plane == id),
+            PmiPick::Kind(kind) => {
+                *kind
+                    == match item {
+                        PmiRef::Datum { .. } => "datum",
+                        PmiRef::Frame { .. } => "frame",
+                        PmiRef::Dimension { .. } => "dimension",
+                    }
+            }
+        }
+    }
 }
 
 /// The most items a call may list.
@@ -107,13 +161,118 @@ pub(crate) fn keep(s: &Session, asked: KeptPmi) -> Result<Option<Vec<PmiRef>>, S
             let mut seen = HashSet::new();
             let items: Vec<PmiRef> = items.into_iter().filter(|item| seen.insert(item.clone())).collect();
             match items.iter().find(|item| !there.contains(item)) {
-                Some(PmiRef::Datum { id }) => Err(format!("`pmi`: the design has no datum {id}")),
-                Some(PmiRef::Frame { id }) => Err(format!("`pmi`: the design has no feature control frame {id}")),
-                Some(PmiRef::Dimension { plane, id }) => Err(format!("`pmi`: annotation plane {plane} has no dimension `{id}`")),
+                Some(item) => Err(format!("`pmi`: {}", not_there(item))),
                 None => Ok(Some(items)),
             }
         }
     }
+}
+
+/// Why an item the design does not have is refused.
+fn not_there(item: &PmiRef) -> String {
+    match item {
+        PmiRef::Datum { id } => format!("the design has no datum {id}"),
+        PmiRef::Frame { id } => format!("the design has no feature control frame {id}"),
+        PmiRef::Dimension { plane, id } => format!("annotation plane {plane} has no dimension `{id}`"),
+    }
+}
+
+/// The places of the named views called `names` in the design, each once; or the first name no view has.
+pub(crate) fn named(s: &Session, names: &[String]) -> Result<Vec<usize>, String> {
+    let mut found = Vec::new();
+    for name in names {
+        let i = s.doc.named_views.iter().position(|v| v.name == *name).ok_or_else(|| format!("no named view `{name}`"))?;
+        if !found.contains(&i) {
+            found.push(i);
+        }
+    }
+    Ok(found)
+}
+
+/// The design's items that `picks` take, each once, in the order of the planes; or why one takes none.
+fn picked(s: &Session, picks: &[PmiPick]) -> Result<Vec<PmiRef>, String> {
+    let planes = &s.doc.annotations.planes;
+    let there: Vec<(u64, PmiRef)> = planes.iter().flat_map(|p| p.pmi().map(|item| (p.id, item))).collect();
+    for pick in picks {
+        if there.iter().any(|(on, item)| pick.takes(Some(*on), item)) {
+            continue;
+        }
+        return Err(match pick {
+            PmiPick::Item(item) => not_there(item),
+            PmiPick::Plane(id) if s.doc.annotations.plane(*id).is_none() => format!("no annotation plane {id}"),
+            PmiPick::Plane(id) => format!("annotation plane {id} has no PMI"),
+            PmiPick::Kind(kind) => format!("the design has no {kind}"),
+        });
+    }
+    Ok(there.into_iter().filter(|(on, item)| picks.iter().any(|pick| pick.takes(Some(*on), item))).map(|(_, item)| item).collect())
+}
+
+/// Adds the items `picks` take to the views called `names`, and says how many entries that makes. A
+/// view that kept its camera only shows these items, and only them, from now on. The view that shows
+/// now shows them at once.
+pub(crate) fn add(s: &mut Session, names: &[String], picks: &[PmiPick]) -> Result<usize, String> {
+    let views = named(s, names)?;
+    let items = picked(s, picks)?;
+    let mut added = 0;
+    for i in &views {
+        let Some(view) = s.doc.named_views.get(*i) else { continue };
+        let kept: HashSet<&PmiRef> = view.pmi.iter().flatten().collect();
+        let new: Vec<PmiRef> = items.iter().filter(|item| !kept.contains(item)).cloned().collect();
+        if new.is_empty() {
+            continue;
+        }
+        added += new.len();
+        let first = view.pmi.is_none();
+        let shows = s.shown_view().is_some_and(|v| v.name == view.name);
+        if let Some(view) = s.doc_mut().named_views.get_mut(*i) {
+            view.pmi.get_or_insert_default().extend(new.iter().cloned());
+        }
+        if shows {
+            // What a person hid or showed by hand since stays so.
+            let mut now = if first { Vec::new() } else { keep(s, KeptPmi::Shown)?.unwrap_or_default() };
+            now.extend(new);
+            restore(s, &now);
+        }
+    }
+    Ok(added)
+}
+
+/// Takes the items `picks` take out of the views called `names`, and says how many entries went. The
+/// items stay in the design. The view that shows now hides them at once.
+pub(crate) fn remove(s: &mut Session, names: &[String], picks: &[PmiPick]) -> Result<usize, String> {
+    let views = named(s, names)?;
+    let on: HashMap<PmiRef, &AnnotationPlane> = s.doc.annotations.planes.iter().flat_map(|p| p.pmi().map(move |item| (item, p))).collect();
+    let mut removed = 0;
+    let (mut left, mut hidden) = (Vec::new(), Vec::new());
+    for i in views {
+        let Some(view) = s.doc.named_views.get(i) else { continue };
+        let Some(kept) = &view.pmi else {
+            return Err(format!("view `{}` keeps its camera only and has no PMI to take out", view.name));
+        };
+        let (gone, stay): (Vec<PmiRef>, Vec<PmiRef>) =
+            kept.iter().cloned().partition(|item| picks.iter().any(|pick| pick.takes(on.get(item).map(|p| p.id), item)));
+        if gone.is_empty() {
+            continue;
+        }
+        removed += gone.len();
+        if s.shown_view().is_some_and(|v| v.name == view.name) {
+            hidden.extend(gone.iter().filter_map(|item| on.get(item).map(|p| item_key(p.component, item))));
+        }
+        left.push((i, stay));
+    }
+    if left.is_empty() {
+        return Ok(0);
+    }
+    let doc = s.doc_mut();
+    for (i, stay) in left {
+        if let Some(view) = doc.named_views.get_mut(i) {
+            view.pmi = Some(stay);
+        }
+    }
+    let folders = &mut s.visibility.hidden_folders;
+    hidden.retain(|key| !folders.contains(key));
+    folders.extend(hidden);
+    Ok(removed)
 }
 
 /// Shows the design's PMI that is in `kept` and hides the rest; the items of `kept` the design no

@@ -702,6 +702,9 @@ fn dimension_commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<V
 /// add is refused, that plane goes again.
 pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(), String> {
     let commands = commands(app, k, inputs)?;
+    // A new frame, datum or dimension joins the view that was restored last (#36554).
+    let joined = crate::named_view_pmi::joined(app);
+    let mut joins = false;
     let undo = std::mem::take(&mut app.session.undo);
     let mut made = None;
     let mut result = Ok(());
@@ -711,6 +714,12 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
             if params.get(key).is_some_and(Value::is_null) {
                 params[key] = json!(made);
             }
+        }
+        if let Some(view) = &joined
+            && matches!(command.as_str(), DATUM | FRAME | DIMENSION)
+        {
+            params["views"] = json!([view]);
+            joins = true;
         }
         match app.run(&command, params) {
             Ok(reply) if command == "annotation.plane.add" => made = reply["plane"].as_u64(),
@@ -743,6 +752,9 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
             && let Err(why) = app.run("annotation.begin", json!({ "plane": plane }))
         {
             app.set_status(why, true);
+        }
+        if let Some(view) = joined.filter(|_| joins) {
+            app.set_localized_status(tr!("ui.view_pmi_added", view = &view), false);
         }
     }
     result
@@ -996,6 +1008,43 @@ mod tests {
         let edit_item = crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "ui.editAnnotation").unwrap();
         crate::context_menu::run_item(&mut h.app, &edit_item, egui::Pos2::ZERO);
         assert_eq!(editing(&h.app), Some(datum), "the menu's Edit opens the tool on it");
+    }
+
+    /// #36554: what the tools make joins the view restored last, in its own undo step, and the message
+    /// says so. A view that keeps its camera only, or a standard one, is joined by nothing.
+    #[test]
+    fn new_pmi_joins_the_view_restored_last() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        let camera = json!({"target": [40, 20, 15], "yaw": 0.4, "pitch": 0.3, "distance": 200});
+        h.app.run("view.save", json!({"name": "Bore", "camera": camera, "pmi": []})).unwrap();
+        h.app.run("view.save", json!({"name": "Side", "camera": camera})).unwrap();
+        let place = |h: &mut Harness, x: f64| {
+            let (mut k, mut inputs) = tool(h, DATUM);
+            inputs[0].items = vec![face(x, 0.0, 15.0)];
+            k.on = Some(On::View("front"));
+            k.at = Some([x, -10.0]);
+            let steps = h.app.session.undo.len();
+            run(&mut h.app, &k, &inputs).unwrap();
+            assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step, its view included");
+            h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default()
+        };
+        let kept = |h: &Harness| h.app.session.doc.named_views.iter().map(|v| v.pmi.as_ref().map(Vec::len)).collect::<Vec<_>>();
+        place(&mut h, 10.0);
+        assert_eq!(kept(&h), [Some(0), None], "no view was restored");
+        crate::browser::restore_saved_view(&mut h.app, "Bore");
+        assert_eq!(place(&mut h, 20.0), "Added to view Bore");
+        assert_eq!(kept(&h), [Some(1), None]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!((kept(&h), h.app.session.doc.annotations.datums_of(0).count()), (vec![Some(0), None], 1));
+        h.app.cam.yaw += 0.3;
+        place(&mut h, 30.0);
+        assert_eq!(kept(&h), [Some(1), None], "turning the model does not leave the view");
+        for leave in ["Side", "Top"] {
+            crate::browser::restore_view(&mut h.app, leave);
+            place(&mut h, 40.0);
+            assert_eq!(kept(&h), [Some(1), None], "{leave}");
+        }
     }
 
     /// In Annotate mode, the Dimension command dimensions on a plane: the edge picked, the text

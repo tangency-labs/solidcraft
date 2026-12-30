@@ -139,6 +139,9 @@ pub struct FrameAddParams {
     /// plane's component.
     #[serde(default)]
     pub datums: Vec<DatumRefParam>,
+    /// The named views the new frame joins, by name (default: none, also not the one that shows now).
+    #[serde(default)]
+    pub views: Vec<String>,
     /// Check and answer without adding.
     #[serde(default)]
     pub dry_run: bool,
@@ -191,6 +194,9 @@ pub struct DatumAddParams {
     /// One or two capitals without I, O and Q, not used in the component (default: the next free).
     #[serde(default)]
     pub letters: Option<String>,
+    /// The named views the new datum joins, by name (default: none, also not the one that shows now).
+    #[serde(default)]
+    pub views: Vec<String>,
     #[serde(default)]
     pub dry_run: bool,
 }
