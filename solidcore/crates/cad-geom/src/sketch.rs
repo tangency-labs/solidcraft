@@ -1452,6 +1452,27 @@ pub fn along_arc(centre: Vec2, (start, end): (Vec2, Vec2), ccw: bool, at: Vec2) 
     (sweep > 0.0).then(|| swept(at) / sweep)
 }
 
+/// The centre that puts both `a` and `b` on one circle, for an arc from `a` anticlockwise to `b`
+/// about `centre` whose end lies off the circle through its start: `centre` moved along the chord.
+/// `centre` itself when the two radii differ by no more than `same` or by more than `reach`, or
+/// the chord is no longer than `reach`. Up to half a turn the moved arc stays within the radii's
+/// difference of the given one; past half a turn that does not hold for a short chord, so
+/// `centre` stays when it would move more than twice the difference.
+pub fn arc_centre_through(centre: Vec2, (a, b): (Vec2, Vec2), same: f64, reach: f64) -> Vec2 {
+    let (u, v, run) = (a - centre, b - centre, b - a);
+    let (from, to, chord) = (len2d(u), len2d(v), len2d(run));
+    let off = to - from;
+    if !(off.abs() > same && off.abs() <= reach) || chord <= reach {
+        return centre;
+    }
+    let along = (to * to - from * from) / (2.0 * chord);
+    let past_half = u.x * v.y - u.y * v.x < 0.0;
+    if past_half && along.abs() > 2.0 * off.abs() {
+        return centre;
+    }
+    centre + run * (along / chord)
+}
+
 /// The middles of a box's cells, `along` of them its longer way and `across` its shorter.
 pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2> {
     let d = hi - lo;
@@ -2558,6 +2579,30 @@ mod tests {
         assert_eq!(
             radius_using_up_line([v(1.0, 1.0), v(1.0, 1.0)], [Some((v(0.0, 0.0), 1.0)), None]),
             None
+        );
+    }
+
+    /// A half turn of radius 20 whose end lies 0.03 inside: the centre moves until both ends are
+    /// as far from it. An exact arc, a gap past `reach`, and nearly a full turn keep their centre.
+    #[test]
+    fn an_arc_whose_end_is_off_its_circle_gets_a_centre_through_both_ends() {
+        let v = Vec2::new;
+        let c = v(0.0, 0.0);
+        let ends = (v(20.0, 0.0), v(-19.97, 0.0));
+        let moved = arc_centre_through(c, ends, 1e-6, 0.1);
+        assert!((len2d(ends.0 - moved) - len2d(ends.1 - moved)).abs() < 1e-12);
+        assert!((moved.x - 0.015).abs() < 1e-12 && moved.y == 0.0);
+        assert_eq!(
+            arc_centre_through(c, (v(20.0, 0.0), v(-20.0, 0.0)), 1e-6, 0.1),
+            c
+        );
+        assert_eq!(
+            arc_centre_through(c, (v(20.0, 0.0), v(-19.0, 0.0)), 1e-6, 0.1),
+            c
+        );
+        assert_eq!(
+            arc_centre_through(c, (v(20.0, 0.0), v(19.95, -0.5)), 1e-6, 0.1),
+            c
         );
     }
 }

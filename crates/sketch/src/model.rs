@@ -1057,23 +1057,9 @@ const ARC_END_REACH: f64 = 0.1;
 
 /// The centre an arc from `a` to `b` round `c` is built about. A sketch whose constraints don't
 /// hold can keep `b` off the circle through `a`. The next curve starts at `b`, so the outline would
-/// be open there (#33175). The centre then moves along the chord until both ends are as far from
-/// it. A solved sketch holds the two radii equal and keeps its centre.
+/// be open there (#33175). A solved sketch holds the two radii equal and keeps its centre.
 fn center_through(c: Vec2, a: Vec2, b: Vec2) -> Vec2 {
-    let off = c.dist(b) - c.dist(a);
-    let chord = a.dist(b);
-    if !(off.abs() > crate::CONSISTENT && off.abs() <= ARC_END_REACH) || chord <= ARC_END_REACH {
-        return c;
-    }
-    let along = (c.dist(b) * c.dist(b) - c.dist(a) * c.dist(a)) / (2.0 * chord);
-    // Up to half a turn, the moved arc stays within the gap of the drawn one. Past half a turn,
-    // a chord short beside the radius would move the far side of the arc much more than that.
-    let (u, v) = (a - c, b - c);
-    let past_half = u.x * v.y - u.y * v.x < 0.0;
-    if past_half && along.abs() > 2.0 * off.abs() {
-        return c;
-    }
-    c + (b - a) * (along / chord)
+    cad_geom::sketch::arc_centre_through(c, (a, b), crate::CONSISTENT, ARC_END_REACH)
 }
 
 /// How a sketch is shown and drawn in (the Sketch Palette options kept with the sketch). Every
