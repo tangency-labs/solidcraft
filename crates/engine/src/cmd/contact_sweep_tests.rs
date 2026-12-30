@@ -2637,3 +2637,138 @@ fn a_part_pressed_into_what_it_rests_on_measures_its_rest_once() {
         assert_eq!(super::counts::take_rests(), 1);
     }
 }
+
+/// A bar on a hinge at the origin, about z, on a grounded base, a rib (20 to 250 along x, 2 wide)
+/// fillet-welded onto the bar's top, and a grounded post (5 x 30, its near face at y = 200) that the
+/// rib reaches and the bar does not. Contact sets are on, with none made.
+fn rib_welded_to_a_hinged_bar() -> Session {
+    let mut s = Session::default();
+    for (name, corner, size) in [
+        ("Base", [-150.0, -150.0, -5.0], [300, 300, 5]),
+        ("Bar", [-5.0, -5.0, 0.0], [70, 10, 8]),
+        ("Rib", [20.0, -1.0, 8.0], [230, 2, 20]),
+        ("Post", [-2.5, 200.0, 0.0], [5, 30, 40]),
+    ] {
+        part(&mut s, name, &[("solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": name}))]);
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for name in ["Base:1", "Post:1"] {
+        run(&mut s, "occurrence.ground", json!({"occurrence": name, "grounded": true}));
+    }
+    let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Base:1", "b": "Bar:1", "at": at, "name": "Joint"}));
+    fillet_weld(&mut s, ("Bar", [0.0, 0.0, 1.0], [35.0, -3.0, 8.0]), ("Rib", [0.0, -1.0, 0.0], [35.0, -1.0, 18.0]));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    s
+}
+
+/// A fillet weld between two faces, each given by its body, its normal and a point on it.
+fn fillet_weld(s: &mut Session, a: (&str, [f64; 3], [f64; 3]), b: (&str, [f64; 3], [f64; 3])) {
+    let world = s.world_state().unwrap();
+    let face = |(name, n, p): (&str, [f64; 3], [f64; 3])| {
+        let body = &world.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [face(a), face(b)];
+    run(s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 1}, "picks": {"line": line}}));
+}
+
+/// Where the point `p` of `name`, as built, is now.
+fn now_at(s: &Session, name: &str, p: [f64; 3]) -> Vec3 {
+    apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occurrence(s, name)), p.into())
+}
+
+/// The angle at which the rib's leading side, 1 off its middle line, meets the post's near edge at
+/// (2.5, 200): 88.997 deg.
+fn rib_meets_post() -> f64 {
+    200_f64.det_atan2(2.5) - (1.0 / 200_f64.det_hypot(2.5)).det_asin()
+}
+
+/// #43799: with contact sets on, a part welded to the one a drive or a drag turns goes with it.
+#[test]
+fn a_welded_part_goes_with_a_driven_or_dragged_one_with_contact_sets_on() {
+    let turned = Vec3::new(125.0, 125.0 * 3_f64.sqrt(), 18.0);
+    let mut s = rib_welded_to_a_hinged_bar();
+    let (angle, stopped) = drive(&mut s, json!("60 deg"));
+    assert!(!stopped && (angle - 60_f64.to_radians()).abs() < 1e-9, "{angle}");
+    let end = now_at(&s, "Rib", [250.0, 0.0, 18.0]);
+    assert!((end - turned).len() < 1e-6, "driven: {end:?}");
+
+    let mut s = rib_welded_to_a_hinged_bar();
+    let to = [32.5, 32.5 * 3_f64.sqrt(), 4.0];
+    let reply = run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": to}));
+    assert!(reply["error_mm"].as_f64().unwrap() < 1e-3, "{reply}");
+    let end = now_at(&s, "Rib", [250.0, 0.0, 18.0]);
+    assert!((end - turned).len() < 1e-2, "dragged: {end:?}");
+}
+
+/// The welded rib and the post in a contact set: a drive or a drag of the bar stops where the rib
+/// meets the post. A full turn, which would bring the rib back to where it started, stops there too.
+#[test]
+fn a_part_welded_to_a_driven_one_stops_it_at_its_contact() {
+    let want = rib_meets_post();
+    assert!((want.to_degrees() - 88.997_4).abs() < 1e-4, "{}", want.to_degrees());
+    for to in ["90 deg", "360 deg"] {
+        let mut s = rib_welded_to_a_hinged_bar();
+        run(&mut s, "contact.create", json!({"occurrences": ["Rib:1", "Post:1"]}));
+        let (angle, stopped) = drive(&mut s, json!(to));
+        let gap = (want - angle) * 200.0;
+        assert!(stopped && gap > -1e-6 && gap < 2e-3, "to {to}: {} deg, {gap} mm short", angle.to_degrees());
+    }
+    let mut s = rib_welded_to_a_hinged_bar();
+    run(&mut s, "contact.create", json!({"occurrences": ["Rib:1", "Post:1"]}));
+    let to = [-32.5, 32.5 * 3_f64.sqrt(), 4.0];
+    let reply = run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 4], "point": to}));
+    assert!(reply["stopped_by_contact"].is_object(), "{reply}");
+    let angle = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    let gap = (want - angle) * 200.0;
+    assert!(gap > -1e-6 && gap < 2e-3, "dragged: {} deg, {gap} mm short", angle.to_degrees());
+}
+
+/// A bar also welded to the grounded base is held: a drive leaves every part where it leaves it with
+/// contact sets off, which is where it was.
+#[test]
+fn a_bar_welded_to_the_ground_is_held_with_contact_sets_on_as_with_them_off() {
+    let mut ends = Vec::new();
+    for enabled in [false, true] {
+        let mut s = rib_welded_to_a_hinged_bar();
+        fillet_weld(&mut s, ("Base", [0.0, 0.0, 1.0], [35.0, -20.0, 0.0]), ("Bar", [0.0, -1.0, 0.0], [35.0, -5.0, 4.0]));
+        run(&mut s, "contact.enable_sets", json!({"enabled": enabled}));
+        let reply = s.execute("joint.drive", &json!({"joint": "Joint", "value": "60 deg"})).map_err(|e| e.to_string());
+        let (bar, rib) = (now_at(&s, "Bar", [65.0, 0.0, 4.0]), now_at(&s, "Rib", [250.0, 0.0, 18.0]));
+        assert!((bar - Vec3::new(65.0, 0.0, 4.0)).len() < 1e-6, "sets {enabled}: {bar:?} {reply:?}");
+        assert!((rib - Vec3::new(250.0, 0.0, 18.0)).len() < 1e-6, "sets {enabled}: {rib:?} {reply:?}");
+        ends.push(reply.map(|r| r["moved"].clone()));
+    }
+    assert_eq!(ends[0], ends[1]);
+}
+
+/// Two boxes welded to each other 5 m from the hinge, joined to nothing, grounded or not, ask a turn of
+/// the bar for no more positions than the design without them, and leave it where it was.
+#[test]
+fn a_welded_pair_far_away_does_not_slow_a_drive() {
+    let turn = |pair: Option<bool>| {
+        let mut s = rib_welded_to_a_hinged_bar();
+        if let Some(grounded) = pair {
+            for (name, z) in [("Foot", 5000.0), ("Block", 5010.0)] {
+                let size = if name == "Foot" { 40.0 } else { 10.0 };
+                let corner = [5000.0 - size / 2.0, 5000.0 - size / 2.0, z];
+                part(&mut s, name, &[("solid.box", json!({"corner": corner, "length": size, "width": size, "height": 10, "body_name": name}))]);
+                run(&mut s, "component.activate", json!({"component": 0}));
+                run(&mut s, "occurrence.ground", json!({"occurrence": format!("{name}:1"), "grounded": grounded}));
+            }
+            fillet_weld(&mut s, ("Foot", [0.0, 0.0, 1.0], [5000.0, 4990.0, 5010.0]), ("Block", [0.0, -1.0, 0.0], [5000.0, 4995.0, 5015.0]));
+            assert_eq!(s.doc.weld_joints(&s.model.state(), &[]).len(), 2, "the rib's and the pair's");
+        }
+        run(&mut s, "contact.enable_all", json!({}));
+        let (checked, even, reply) = checks_of(&mut s, "Joint", 60.0);
+        (checked, even, reply["values"].clone(), reply["stopped_by_contact"].clone())
+    };
+    let alone = turn(None);
+    assert!(alone.3.is_null() && alone.0 > 0, "{alone:?}");
+    for grounded in [true, false] {
+        assert_eq!(turn(Some(grounded)), alone, "grounded: {grounded}");
+    }
+}

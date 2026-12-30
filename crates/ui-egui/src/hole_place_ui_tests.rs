@@ -919,8 +919,8 @@ fn a_new_hole_opens_with_the_last_hole_s_settings_when_its_option_is_on() {
     // nothing picked yet.
     h.step(&json!({"start": "solid.hole"})).unwrap();
     h.frames(2);
-    let at = h.widget("Remember the last hole's settings").expect("a new Hole has the option");
-    h.step(&json!({"click": at})).unwrap();
+    // Scrolled to first: the Options can lie below what the dialog shows.
+    h.step(&json!({"widget": "Remember the last hole's settings"})).unwrap();
     assert!(h.app.preferences.hole_remember, "the option is on");
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
     assert!(h.app.preferences.hole_remember, "and stays on after Cancel");
