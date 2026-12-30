@@ -262,8 +262,11 @@ one smooth function. That function is no polynomial of the parameters. On each p
 certificate above reads the polynomial of degree 5 each way through its values at the
 Chebyshev-Lobatto points instead, with twice its largest measured gap from the function as an error
 of its coefficients. **The net's gap from the surface moved by that polynomial is proved; the
-polynomial's gap from the distance is measured, not proved.** The surface off the trimmed face is not
-judged, since it can reach over the curve's centre of curvature where the face does not.
+polynomial's gap from the distance is measured, not proved.** The surface is taken over the box round
+the face's trims only, and off the trims it is not judged, since it can reach over the curve's medial
+axis or centre of curvature where the face does not. A face whose edges have no
+curves in its parameters yet (a plane a blend cut back) gets them first; one whose trims cannot be
+bounded is refused, not taken for its whole surface.
 
 **Passing through itself.** A regular offset can still cross itself far from any fold, as the two
 sides of a neck do. `find_face_self_crossing` (`query/self_intersection.rs`) cuts the moved face where
@@ -1818,7 +1821,7 @@ local operation.
 | part | tests |
 |---|---|
 | S1: certified offset, regularity, collapse | `offset/construction/sheets.rs` tests (`parabola_folds_past_its_apex_radius`, `rational_cylinder_folds_inside_its_radius`, `a_round_offset_by_its_radius_is_proved_to_collapse`) |
-| the distance that changes (§3.3) | `offset/construction/sheets/varying.rs` and `offset/construction/distance_along.rs` tests; along an edge the tests beside `distance_by_guide.rs` and `sheets/guided.rs`; `crates/solidcore-ops/src/offset_along.rs` tests (`a_flat_tilts_and_a_cylinder_becomes_a_cone`, `a_neck_narrower_than_twice_the_distance_passes_through_itself`, `a_distance_runs_round_a_wall_along_its_edge`, `a_spline_face_follows_its_spline_edge`, `a_disc_along_its_rim_is_refused_at_its_centre`) |
+| the distance that changes (§3.3) | `offset/construction/sheets/varying.rs` and `offset/construction/distance_along.rs` tests; along an edge the tests beside `distance_by_guide.rs` and `sheets/guided.rs`; `crates/solidcore-ops/src/offset_along.rs` tests (`a_flat_tilts_and_a_cylinder_becomes_a_cone`, `a_neck_narrower_than_twice_the_distance_passes_through_itself`, `a_distance_runs_round_a_wall_along_its_edge`, `a_spline_face_follows_its_spline_edge`, `a_flat_cut_back_to_a_round_keeps_the_distance_at_its_end`, `a_disc_along_its_rim_is_refused_at_its_centre`) |
 | S1 in the shell | `tests/issue_2350_shell_offset_construction.rs` (`parabola_thickens_to_its_certified_offset`, `parabola_fold_is_refused_naming_its_apex_radius`, `analytic_shells_keep_their_closed_forms`) |
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr669_exact_conic_rounds.rs` (`the_offset_of_a_conic_round_is_the_round_of_the_moved_radius`, `the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |

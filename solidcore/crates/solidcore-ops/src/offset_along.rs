@@ -785,6 +785,78 @@ mod tests {
         }
     }
 
+    /// A flat beside the start of a round of radius 10, cut from a larger flat that reached under
+    /// the round (as a fillet leaves it): it is wholly past the start of the round's edge, so it moves
+    /// by the one distance there and keeps its `15 x 20`, whatever its surface has beyond.
+    #[test]
+    fn a_flat_cut_back_to_a_round_keeps_the_distance_at_its_end() {
+        let round = round_wall();
+        let spans = {
+            let order = round.to_record().unwrap().1;
+            let w = 10.0 * core::f64::consts::FRAC_1_SQRT_2;
+            let on = |e: &usize| {
+                let near = round.closest_to_point(&order, &[], &[*e], [w, w, 20.0]);
+                near.unwrap().unwrap().distance < 1e-6
+            };
+            let edge = (0..order.edges.len()).find(on).unwrap();
+            round.guide_spans(&order, edge).unwrap()
+        };
+        // the flat's part at `t` of the way it runs: 15 up to the round and 10 on, under it
+        let flat = |axis: usize| {
+            let at = |t: f64, z: f64| {
+                if axis == 0 {
+                    [10.0, t, z]
+                } else {
+                    [t, 10.0, z]
+                }
+            };
+            let ends = vec![0.0, 0.0, 1.0, 1.0];
+            let surface = Surface::Spline {
+                u_knots: ends.clone(),
+                v_knots: ends,
+                points: vec![
+                    vec![at(-15.0, 0.0), at(-15.0, 20.0)],
+                    vec![at(10.0, 0.0), at(10.0, 20.0)],
+                ],
+            };
+            let (record, _) = sheet_from_surface(&surface).unwrap();
+            let (whole, order) = Body::from_record(&record, true).unwrap();
+            let tool = Tool {
+                surface: Surface::Plane {
+                    origin: [0.0; 3],
+                    u_axis: [0.0, 0.0, 1.0],
+                    v_axis: if axis == 0 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    },
+                },
+                domain: [[-50.0, 50.0], [-50.0, 50.0]],
+            };
+            let (cut, _) = split_faces(&whole, &order, &[0], &[tool]).unwrap().unwrap();
+            let order = cut.to_record().unwrap().1;
+            let on = |f: &usize| {
+                let near = cut.closest_to_point(&order, &[*f], &[], at(5.0, 10.0));
+                near.unwrap().unwrap().distance < 1e-6
+            };
+            let drop = (0..order.faces.len()).find(on).unwrap();
+            crate::trim::remove_faces(&cut, &order, &[drop]).unwrap()
+        };
+        for axis in [0, 1] {
+            let b = flat(axis);
+            let order = b.to_record().unwrap().1;
+            let stations = Stations::new(&[[0.0, 1.0], [1.0, 4.0]], false).unwrap();
+            let course = b
+                .distance_by(&order, &[0], &spans, stations)
+                .unwrap()
+                .unwrap();
+            assert_eq!(offset_face_along(&b, &course).unwrap(), None);
+            sound(&b);
+            let area = b.area(1e-9).unwrap();
+            assert!((area - 300.0).abs() < 1e-6, "{axis}: {area}");
+        }
+    }
+
     /// Along a spline face's own spline edge, `z = x^2 / 60` at `y = 0`: at 121 points the
     /// distance is `1 + 3 s`, `s` the share of the arc length `15 (t sqrt(1 + t^2) + asinh t)`,
     /// `t = X / 30`, up to the edge's point `X` nearest the point, the root of

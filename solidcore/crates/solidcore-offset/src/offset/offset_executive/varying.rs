@@ -37,7 +37,7 @@ use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::construction::distance_by_guide::{DistanceByGuide, Unclear};
 use crate::offset::construction::sheets::{
     certified_offset_along, certified_offset_guided, certify_regular_along, check_reach,
-    exact_offset_along, prove_guided, FaceRegion, Law, Proved, Regularity, WholeBox,
+    exact_offset_along, prove_guided, FaceRegion, Law, Proved, Regularity,
 };
 use crate::surface::implicit::Implicit;
 use crate::surface::recognise::analytic_of;
@@ -130,14 +130,22 @@ pub fn offset_face_by_guide(
     let tol = original.tolerance();
     let farthest = course.stations().largest();
     check_reach(farthest, tol)?;
-    let (_, whole, surface, _) = on_base(kernel, original, face)?;
-    // Only the part of the surface the face is on: past it the distance can jump, half way round a
-    // closed surface from the edge at the latest.
-    let trimmed = TrimmedFace::of(kernel, original, face, whole)?;
-    let uv_box = trimmed.as_ref().map_or(whole, |t| t.hull(whole));
-    let base = base_over(kernel, surface, uv_box)?;
-    let region = trimmed.as_ref().map_or(&WholeBox as &dyn FaceRegion, |t| t);
-    match prove_guided(kernel, &base, course, uv_box, region, tol)? {
+    let refusal = || {
+        refused(OffsetFailure::NotCertified {
+            face,
+            distance: farthest,
+        })
+    };
+    let (proved, uv_box, base) = match prove_on(kernel, original, face, course, tol)? {
+        Some(found) => found,
+        // The kernel makes an edge's curve in the face's parameters when it is first asked for,
+        // so a face a blend has just cut back has none yet to tell where on its surface it is.
+        None => {
+            face2::create_curves_from_face(kernel, original, face, OrientType::Same, false, true)?;
+            prove_on(kernel, original, face, course, tol)?.ok_or_else(refusal)?
+        }
+    };
+    match proved {
         Proved::Regular(guided) => {
             let net = certified_offset_guided(kernel, &base, &guided, tol)?;
             let moved = Surface::from(BSplineSurface::from_gw_nurb(&net.surface));
@@ -162,11 +170,29 @@ pub fn offset_face_by_guide(
             largest,
             at,
         })),
-        Proved::NotCertified => Err(refused(OffsetFailure::NotCertified {
-            face,
-            distance: farthest,
-        })),
+        Proved::NotCertified => Err(refusal()),
     }
+}
+
+/// [`prove_guided`] of `face`, with the box `[u0, u1, v0, v1]` round its trims and the surface over
+/// it: past the face the distance can jump, half way round a closed surface from the edge at the
+/// latest. `None` where the trims cannot be bounded.
+#[allow(clippy::type_complexity)]
+fn prove_on<'c>(
+    kernel: &Kernel,
+    brep: &Brep,
+    face: FaceId,
+    course: &'c DistanceByGuide,
+    tol: f64,
+) -> Result<Option<(Proved<'c>, [f64; 4], Nurb)>> {
+    let (_, whole, surface, _) = on_base(kernel, brep, face)?;
+    let Some(trimmed) = TrimmedFace::of(kernel, brep, face, whole)? else {
+        return Ok(None);
+    };
+    let uv_box = trimmed.hull(whole);
+    let base = base_over(kernel, surface, uv_box)?;
+    let proved = prove_guided(kernel, &base, course, uv_box, &trimmed, tol)?;
+    Ok(Some((proved, uv_box, base)))
 }
 
 /// `face`'s parameter domain, the same as a box `[u0, u1, v0, v1]`, its surface, and that

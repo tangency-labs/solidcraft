@@ -5962,7 +5962,7 @@ fn offset_surface_dialog_takes_a_distance_that_changes() {
     assert_eq!(d.primary().unwrap().0, "ui.offset_start_distance", "the box on the canvas says which one it is");
     d.extra.insert("end_distance".into(), json!("4 mm"));
     d.extra.insert("mid".into(), json!([[0.75, "3 mm"], [0.25, "5 mm"]]));
-    assert!(apply_commands(&app, &d).unwrap_err().contains("direction"), "no direction yet");
+    assert!(apply_commands(&app, &d).unwrap_err().contains("changes along"), "no direction yet");
     let along = edge(&app, Vec3::new(20.0, 0.0, 10.0));
     let mut active = 0;
     let accept = crate::selection::AXES | crate::selection::EDGES | crate::selection::SKETCH_LINES;
@@ -5996,6 +5996,52 @@ fn offset_surface_dialog_takes_a_distance_that_changes() {
     app.session.execute(&id, &p).unwrap();
     let area = app.session.model.state().bodies.last().unwrap().mesh().measure().area;
     assert!((area - 800.0).abs() < 1e-6, "{area}");
+}
+
+/// Offset Surface's changing distance along a round edge (#40206): the dialog takes it as it takes
+/// a straight one, and an edit has it picked again. The side of a block 40 × 20 × 10 with its
+/// front corner rounded by 5, moved out by 2 where the round's top edge starts to 4 where it ends:
+/// the flats, 10 high, keep their lengths 35 and 15, and the round winds from the radius 7 to 9,
+/// k = 2 / (π / 2) a radian: [r √(r² + k²) + k² asinh(r / k)] / 2k between the two.
+#[test]
+fn offset_surface_dialog_takes_a_round_edge_to_change_along() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}},
+        {"command": "solid.fillet", "params": {"body": "Block", "edges": [[40, 0, 5]], "radius": 5}}
+    ]));
+    let on_round = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut d = start(&mut app, vec![], "surface.offset");
+    d.inputs[0].items = vec![face(&app, Vec3::new(20.0, 0.0, 5.0))];
+    if let Kind::Surface(crate::dialogs_surface::Surf::Offset { distance, chain }) = &mut d.kind {
+        *distance = "2 mm".into();
+        *chain = true;
+    }
+    d.extra.insert("changing".into(), json!(true));
+    d.extra.insert("end_distance".into(), json!("4 mm"));
+    let mut active = 0;
+    let accept = crate::selection::AXES | crate::selection::EDGES | crate::selection::SKETCH_LINES;
+    crate::dialogs::set_object_accepting(&mut d.inputs, &mut active, "Direction", accept, true);
+    let round = edge(&app, Vec3::new(35.0 + on_round, 5.0 - on_round, 10.0));
+    d.inputs[1].items = vec![round.clone()];
+    let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
+    app.session.execute(&id, &p).unwrap();
+    let k = 2.0 / std::f64::consts::FRAC_PI_2;
+    let upto = |r: f64| (r * (r * r + k * k).sqrt() + k * k * (r / k).det_asinh()) / (2.0 * k);
+    let want = 10.0 * (35.0 + 15.0 + upto(9.0) - upto(7.0));
+    let area = |app: &SolveApp| {
+        let st = app.session.model.state();
+        let body = &st.bodies.last().unwrap().body;
+        (0..body.face_count()).map(|f| body.face_area(f).unwrap().unwrap()).sum::<f64>()
+    };
+    assert!((area(&app) - want).abs() < 1e-2, "{} for {want}", area(&app));
+
+    let fid = app.session.doc.features.last().unwrap().id;
+    let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
+    let same = |a: &Sel, b: &Sel| matches!((a, b), (Sel::Edge { index: a, .. }, Sel::Edge { index: b, .. }) if a == b);
+    assert!(matches!(back.inputs[1].items.as_slice(), [pick] if same(pick, &round)), "{:?}", back.inputs[1].items);
+    let (id, p) = apply_commands(&app, &back).unwrap().remove(0);
+    app.session.execute(&id, &p).unwrap();
+    assert!((area(&app) - want).abs() < 1e-2, "{} for {want}", area(&app));
 }
 
 #[test]

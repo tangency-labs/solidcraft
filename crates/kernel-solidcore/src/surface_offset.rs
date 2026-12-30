@@ -794,6 +794,29 @@ mod tests {
         }
     }
 
+    /// The flats a fillet of radius 5 cut back on a block 40 × 20 × 10 (#40206), by the fillet's own
+    /// edge, on either side and at each of its ends: past the edge's end they move by the one
+    /// distance there, so they keep their 35 × 10 and 15 × 10. All three as [`winding`] gives the round.
+    #[test]
+    fn flats_beside_a_fillet_keep_the_distance_at_its_end() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let b = crate::fillet(&block, &[Vec3::new(40.0, 20.0, 5.0)], 5.0).unwrap();
+        let (long, short) = (face_at(&b, Vec3::new(20.0, 20.0, 5.0)), face_at(&b, Vec3::new(40.0, 10.0, 5.0)));
+        let on_round = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let round = face_at(&b, Vec3::new(35.0 + on_round, 15.0 + on_round, 5.0));
+        let wound = 10.0 * winding(6.0, 9.0, std::f64::consts::FRAC_PI_2);
+        for z in [0.0, 10.0] {
+            let spans = curved_edges_at(&b, z).remove(0);
+            let along = OffsetAlong { along: OffsetPath::Edge(spans), at: vec![[0.0, 1.0], [1.0, 4.0]], smooth: false };
+            for (faces, want) in [(vec![long], 350.0), (vec![short], 150.0), (vec![long, round, short], 500.0 + wound)] {
+                let (out, notes, _) = offset_surface_along(&b, &faces, &along, 0.01, OffsetCorners::Extended).unwrap();
+                assert_eq!((out.face_count(), notes.len()), (faces.len(), 0));
+                let area = exact_area(&out);
+                assert!((area - want).abs() < 1e-2, "{faces:?} at {z}: {area} for {want}");
+            }
+        }
+    }
+
     /// Round a whole cylinder by its rim (#40206), a closed edge: by 1 where it starts, 4 half way
     /// round and 1 again the side, 30 high, winds from the radius 11 to 14 and back. It turns by
     /// twice atan(k / 11) where it starts and atan(k / 14) half way round, k = 3 / π; the larger is

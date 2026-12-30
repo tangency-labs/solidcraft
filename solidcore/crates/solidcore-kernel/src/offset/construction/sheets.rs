@@ -5529,8 +5529,7 @@ pub enum Place {
 }
 
 /// The whole parameter box is the face ([`certify_regular`]).
-#[derive(Debug, Clone, Copy)]
-pub struct WholeBox;
+struct WholeBox;
 
 impl FaceRegion for WholeBox {
     fn place(&self, _: [f64; 4], _: &Reach) -> Place {
