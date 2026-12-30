@@ -1,4 +1,5 @@
 //! Certificates are producer identities, never a nearest-surface selection.
+use crate::lineage::ThinWallRoles;
 use crate::{DocError, Document, FeatureKind, ModelBody, Result, SolvedSketch};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -69,12 +70,21 @@ pub(crate) fn cap_key(outer: &[String], holes: &[Vec<String>]) -> String {
     }
     format!("{:x}", hash.finalize())
 }
-fn exact_region_signature(curves: &ExactSketchCurves, region: &cad_values::Region2) -> Option<solidcraft_kernel::CapSignature> {
+fn exact_region_signature(
+    curves: &ExactSketchCurves,
+    region: &cad_values::Region2,
+    roles: Option<&ThinWallRoles>,
+) -> Option<solidcraft_kernel::CapSignature> {
     if region.outer.segs.len() + region.holes.iter().map(|hole| hole.segs.len()).sum::<usize>() > 4096 || region.holes.len() > 128 {
         return None;
     }
     let signature = |outline: &cad_values::Loop2| {
-        let mut ids = outline.segs.iter().map(|segment| curves.find(segment)).collect::<Option<Vec<_>>>()?;
+        let mut ids = Vec::with_capacity(outline.segs.len());
+        for segment in &outline.segs {
+            // A line the move cut a long corner off with is nobody's side: the ones beside it say which cap this is.
+            let drawn = ThinWallRoles::drawn_of(roles, segment);
+            ids.extend(drawn.iter().map(|piece| curves.find(piece)).collect::<Option<Vec<_>>>()?);
+        }
         ids.sort();
         ids.dedup();
         Some(ids)
@@ -86,8 +96,17 @@ fn exact_region_signature(curves: &ExactSketchCurves, region: &cad_values::Regio
 }
 
 /// Charge all source-curve comparisons before matching; over-budget tools stay usable but uncertified.
+/// The sides of a profile moved by a Profile Offset (`roles`) stand for the curves they were drawn as,
+/// so a cap keeps its signature when an offset is added, changed or taken away, also where the move cuts
+/// a sharp corner off. Finding them is charged too: for each side the list of them is read here and once
+/// more for its signature, and each piece it was moved from is a comparison with every curve.
 type CapBindings = Vec<Vec<Option<solidcraft_kernel::CapSignature>>>;
-pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_kernel::Body], budget: usize) -> Option<CapBindings> {
+pub(crate) fn extrude_cap_bindings(
+    sketch: &SolvedSketch,
+    bodies: &[solidcraft_kernel::Body],
+    budget: usize,
+    roles: Option<&ThinWallRoles>,
+) -> Option<CapBindings> {
     use solidcraft_kernel::FaceSource;
     if sketch.sketch.curves.len() > 2000 {
         return None;
@@ -100,17 +119,21 @@ pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_k
             if faces > 50_000 {
                 return None;
             }
-            let segments = match source {
-                Some(FaceSource::ExtrudeSide { .. }) => 1,
-                Some(FaceSource::ExtrudeCap { region, .. }) => {
-                    region.outer.segs.len().checked_add(region.holes.iter().map(|hole| hole.segs.len()).sum::<usize>())?
-                }
-                _ => 0,
+            let (side, cap) = match source {
+                Some(FaceSource::ExtrudeSide { segment, .. }) => (Some(segment), None),
+                Some(FaceSource::ExtrudeCap { region, .. }) => (None, Some(region)),
+                _ => (None, None),
             };
-            comparisons = comparisons.checked_add(segments.checked_mul(sketch.sketch.curves.len())?)?;
-            if comparisons > budget {
-                return None;
-            }
+            let segments = || side.into_iter().chain(cap.into_iter().flat_map(|r| r.outer.segs.iter().chain(r.holes.iter().flat_map(|h| &h.segs))));
+            let mut charge = |work: usize| {
+                comparisons = comparisons.checked_add(work)?;
+                (comparisons <= budget).then_some(())
+            };
+            let count = segments().count();
+            let moved = roles.and_then(|roles| roles.moved.as_ref());
+            charge(count.checked_mul(moved.map_or(0, |moved| 2 * moved.len()))?)?;
+            let pieces = moved.map_or(count, |moved| segments().map(|s| crate::lineage::drawn_pieces(moved, s).count()).sum());
+            charge(pieces.checked_mul(sketch.sketch.curves.len())?)?;
         }
     }
     let curves = ExactSketchCurves::new(sketch);
@@ -123,7 +146,7 @@ pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_k
             let signature = if let Some(FaceSource::ExtrudeCap { region, high, .. }) = source {
                 let signature = match &cached {
                     Some((previous, signature)) if *previous == region => signature.clone(),
-                    _ => exact_region_signature(&curves, region),
+                    _ => exact_region_signature(&curves, region, roles),
                 };
                 cached = Some((region, signature.clone()));
                 if let Some((outer, holes)) = &signature {
@@ -447,6 +470,11 @@ impl<'a> ExactSketchCurves<'a> {
         Self { segments, free_form, chords: false }
     }
 
+    /// Whether [`Self::find_free_form`] can find any curve.
+    pub(crate) fn has_free_form(&self) -> bool {
+        !self.free_form.is_empty()
+    }
+
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
     /// whole piece of, or a trimmed part of a cubic span, either way round. A segment
     /// two curves share stays ambiguous.
@@ -538,6 +566,11 @@ impl ExactSketchCurves<'_> {
                 ids.iter().zip(before).map(|(id, before)| id.is_some() && id == before).collect()
             })
             .collect()
+    }
+
+    /// Whether there is no curve to match at all: a sketch of more than 2,000 curves has none here.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.segments.is_empty() && self.free_form.is_empty()
     }
 
     /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
@@ -1334,7 +1367,7 @@ mod tests {
         doc.appearances.faces.push(crate::appearance::FaceLook {
             body: "Block".into(),
             point: Vec3::new(5.0, 5.0, 10.0),
-            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None, origin: None },
+            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None, emissive: None, origin: None },
             name: Some("F1:+z".into()),
             strict_name: false,
             certificate: Some(FaceCertificate::Box { axis: 2, high: true }),
