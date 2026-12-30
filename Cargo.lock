@@ -6885,6 +6885,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-image-orientation",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-profile",
  "solidcraft-render",
  "solidcraft-sketch",
@@ -6978,6 +6979,7 @@ dependencies = [
 name = "solidcraft-engine-app"
 version = "0.77.0"
 dependencies = [
+ "serde_json",
  "solidcraft-engine",
  "solidcraft-engine-cam",
 ]
@@ -7608,6 +7610,7 @@ dependencies = [
  "solidcraft-gpu",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-kernel-probe",
  "solidcraft-look",
  "solidcraft-space-mouse",
  "solidcraft-theme",
