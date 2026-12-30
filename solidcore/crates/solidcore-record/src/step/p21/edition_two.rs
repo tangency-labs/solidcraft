@@ -34,7 +34,7 @@ pub fn check_edition_two_records(
     }
     let mut protocol = false;
     for (i, (&id, entity)) in file.entities.iter().enumerate() {
-        if i.is_multiple_of(1024) && watch.is_some_and(|w| w.cancelled()) {
+        if i.is_multiple_of(1024) && watch.is_some_and(super::Progress::cancelled) {
             return Err("AP242 edition 2 record check cancelled".into());
         }
         if entity.is_complex() && !supported_complex(entity) {
@@ -147,7 +147,7 @@ impl Field {
         match (self, value) {
             (Text, Param::Str(_))
             | (Integer, Param::Int(_))
-            | (Absent, Param::Null)
+            | (Absent | Self::Modifiers, Param::Null)
             | (Derived, Param::Derived) => Ok(()),
             (Real, Param::Real(x)) if x.is_finite() => Ok(()),
             (Positive, Param::Real(x)) if x.is_finite() && *x > 0.0 => Ok(()),
@@ -179,7 +179,6 @@ impl Field {
                     .ok_or_else(|| format!("empty {kind}"))
                     .and_then(|v| inner.check(v, file))
             }
-            (Self::Modifiers, Param::Null) => Ok(()),
             (Self::Modifiers, _) => List(
                 &Typed("SIMPLE_DATUM_REFERENCE_MODIFIER", &MATERIAL),
                 1,

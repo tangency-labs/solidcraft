@@ -4235,6 +4235,38 @@ fn a_surface_models_closed_shell_beside_a_sheet_is_a_solid_of_its_own() {
 }
 
 #[test]
+fn uncertainty_expands_a_shared_model_once_per_context() {
+    use solidcore_record::step::uncertainty::Finding;
+    use std::fmt::Write as _;
+
+    // Both shells are closed. Expanding this model always yields just #110,
+    // so the multiple-body guard alone would not avoid rescanning the shells.
+    let mut text = format!(
+        "{HEAD}#100=CLOSED_SHELL('',());#101=CLOSED_SHELL('',());\
+         #110=SHELL_BASED_SURFACE_MODEL('',(#100,#101));#111=MANIFOLD_SOLID_BREP('',#101);"
+    );
+    for rep in 200..232 {
+        write!(text, "#{rep}=SHAPE_REPRESENTATION('',(#110,#110),#20);").unwrap();
+    }
+    text += "#232=SHAPE_REPRESENTATION('',(#110),#21);#233=SHAPE_REPRESENTATION('',(#110,#111),#22);";
+    text += TAIL;
+    let mut rd = Reader::new(Arc::new(p21::parse(&text).unwrap()), 1);
+    rd.index();
+    let findings = (20..=23).map(|id| Finding { context: Some(id), detail: id.to_string() }).collect();
+    let mut expanded = Vec::new();
+    rd.note_uncertainties(findings, |ex, item| {
+        expanded.push(item);
+        solidcore_step::topology::items(ex, item)
+    });
+    expanded.sort_unstable();
+    assert_eq!(expanded, [110, 110, 110, 111]);
+    assert_eq!(rd.warnings["20"].item, Some(110));
+    assert_eq!(rd.warnings["21"].item, Some(110));
+    assert_eq!(rd.warnings["22"].item, None, "two distinct bodies");
+    assert_eq!(rd.warnings["23"].item, None, "no representation");
+}
+
+#[test]
 fn uncertainty_shared_by_a_solid_and_a_sheet_stays_on_the_file() {
     let text = solid_beside_sheet_step()
         .replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", &crate::Ap242Edition::Fourth.schema())
@@ -7687,6 +7719,17 @@ fn uncertainty_check_stops_when_the_last_reading_callback_cancels() {
     assert_eq!(watch.last.lock().unwrap().0, "reading");
     assert!(error.to_string().contains("cancelled"), "{error}");
     crate::step_check_uncertainty(&text, edition).unwrap();
+}
+
+#[test]
+fn uncertainty_cancellation_discards_the_import_before_conversion() {
+    let text = boxes_step(1, "cancel uncertainty on import");
+    let watch = Arc::new(TestWatch { cancel_after: 1, reports: Default::default(), last: std::sync::Mutex::new(("", 0, 0)) });
+    let err = crate::watch::watching(watch.clone(), || step_import_shared(&text).map(|_| ())).unwrap_err();
+    assert!(err.to_string().contains("STEP uncertainty check cancelled"), "{err}");
+    assert_eq!(watch.last.lock().unwrap().0, "reading");
+    assert!(recent(text_key(&pinned_text(&text), None), crate::heals_tolerance_defects()).is_none());
+    assert_eq!(step_import_shared(&text).unwrap().bodies.len(), 1);
 }
 
 #[test]

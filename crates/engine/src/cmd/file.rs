@@ -10289,6 +10289,60 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     #[test]
+    fn cancelling_the_uncertainty_scan_keeps_the_previous_step_delivery() {
+        use solidcraft_kernel::Ap242Edition;
+        use solidcraft_kernel::watch::{Watch, watching};
+        use std::fmt::Write as _;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Stop {
+            reading: AtomicBool,
+            polls: AtomicUsize,
+            allow: usize,
+        }
+        impl Watch for Stop {
+            fn progress(&self, stage: &'static str, _: usize, _: usize) {
+                if stage == "reading" {
+                    self.reading.store(true, Ordering::Relaxed);
+                }
+            }
+            fn cancelled(&self) -> bool {
+                self.reading.load(Ordering::Relaxed) && self.polls.fetch_add(1, Ordering::Relaxed) >= self.allow
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        std::fs::write(&path, b"previous").unwrap();
+        let s = Session::default();
+        // 1100 entities give one parser callback. Allow both Edition 2 record
+        // polls when applicable, then stop at the second uncertainty poll.
+        for (edition, allow) in [(Ap242Edition::Fourth, 1), (Ap242Edition::Second, 3)] {
+            let mut text = format!(
+                "ISO-10303-21;HEADER;FILE_SCHEMA(('{}'));ENDSEC;DATA;\
+                 #1=APPLICATION_CONTEXT('');#2=APPLICATION_PROTOCOL_DEFINITION('','ap242_managed_model_based_3d_engineering',{},#1);",
+                edition.schema(),
+                edition.year()
+            );
+            for id in 3..=1100 {
+                write!(text, "#{id}=CARTESIAN_POINT('',(0.,0.,0.));").unwrap();
+            }
+            text += "ENDSEC;END-ISO-10303-21;";
+            if edition == Ap242Edition::Second {
+                solidcraft_kernel::step_check_edition_two(&text, true).unwrap();
+            } else {
+                solidcraft_kernel::step_check_uncertainty(&text, edition).unwrap();
+            }
+            let delivery = StepDelivery { stamp: false, edition, check_uncertainty: true };
+            let watch = std::sync::Arc::new(Stop { reading: AtomicBool::new(false), polls: AtomicUsize::new(0), allow });
+            let result = watching(watch, || delivery.write(&s, "file.export_step", path.to_str().unwrap(), text.into_bytes(), vec![], vec![]));
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("STEP uncertainty check cancelled"), "{err}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        }
+    }
+
+    #[test]
     fn uncertainty_check_precedes_replacing_a_step_delivery() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("part.step");

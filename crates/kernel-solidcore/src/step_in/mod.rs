@@ -1008,19 +1008,27 @@ impl Reader {
 
     /// Attach the part and its placement paths only when the context identifies
     /// one body directly. Shared or unused contexts remain file findings.
-    fn note_uncertainties(&mut self, findings: Vec<solidcore_record::step::uncertainty::Finding>) {
+    fn note_uncertainties(
+        &mut self,
+        findings: Vec<solidcore_record::step::uncertainty::Finding>,
+        mut expand: impl FnMut(&Exchange, u64) -> Vec<u64>,
+    ) {
         if findings.is_empty() {
             return;
         }
         let mut owners: HashMap<u64, BTreeSet<u64>> = findings.iter().filter_map(|f| f.context).map(|id| (id, BTreeSet::new())).collect();
+        // Many representations may share a model. Inspect its shells once per affected
+        // context, while still counting every distinct body that the model expands into.
+        let mut expanded = HashSet::new();
         for (&rep, (items, context)) in &self.reps {
-            let Some(bodies) = context.and_then(|id| owners.get_mut(&id)) else { continue };
+            let Some(id) = *context else { continue };
+            let Some(bodies) = owners.get_mut(&id) else { continue };
             if bodies.len() > 1 {
                 continue;
             }
             // A single surface model can plan both a solid and a sheet.
             let direct = items.iter().copied().filter(|&item| self.ex.get(item).is_some_and(|e| body_item(rep, e.name())));
-            for piece in direct.flat_map(|item| solidcore_step::topology::items(&self.ex, item)) {
+            for piece in direct.filter(|&item| expanded.insert((id, item))).flat_map(|item| expand(&self.ex, item)) {
                 bodies.insert(piece);
                 if bodies.len() > 1 {
                     break;
@@ -3151,14 +3159,14 @@ impl LiveReading {
         // Read the original sets, before a single distance is chosen for geometry.
         let declared = solidcore_record::step::protocol::declared(&ex.schemas);
         let uncertainty = if matches!(declared.protocol, solidcore_record::step::protocol::Protocol::Ap242(Some(_))) {
-            solidcore_record::step::uncertainty::check(&ex)
+            p21::uncertainty_findings(&ex, cancelled)?
         } else {
             Vec::new()
         };
         rd.closed_surface_models = mode.read.closed_surface_models;
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
-        rd.note_uncertainties(uncertainty);
+        rd.note_uncertainties(uncertainty, solidcore_step::topology::items);
         // The figures the file states for its parts are about whole parts: a read of one body
         // occurrence does not check them.
         if body_index.is_none() {

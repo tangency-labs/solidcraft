@@ -405,6 +405,51 @@ mod tests {
         assert_eq!(unit_factor(&ex, 6), None);
     }
 
+    #[test]
+    fn uncertainty_polls_inside_one_set_and_discards_partial_findings() {
+        use crate::step::uncertainty::{check, check_with};
+
+        // The first two names collide before the first full batch. All the
+        // others differ, so the findings limit cannot end the scan early.
+        let mut data = String::new();
+        let mut ids = Vec::new();
+        for id in 2..=1025 {
+            ids.push(format!("#{id}"));
+            let name = id.max(3);
+            write!(
+                data,
+                "#{id}=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.),#1026,'n{name}','');"
+            )
+            .unwrap();
+        }
+        let mut ex = parse(&format!(
+            "#1=GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT('','',({}));{data}\
+             #1026=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));",
+            ids.join(",")
+        ));
+        ex.schemas = vec![crate::step::protocol::Ap242Edition::Second.schema()];
+        let notes = check(&ex);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].detail.contains("#2 and #3"));
+
+        // Entry, two full batches (1026 entities + 1024 members), exit.
+        // A stop at any one of them must suppress even a completed finding.
+        for stop in 1..=5 {
+            let mut polls = 0;
+            let result = check_with(&ex, || {
+                polls += 1;
+                if polls == stop { Err("stop") } else { Ok(()) }
+            });
+            if stop <= 4 {
+                assert_eq!(result, Err("stop"));
+                assert_eq!(polls, stop);
+            } else {
+                assert_eq!(result.unwrap(), notes);
+                assert_eq!(polls, 4);
+            }
+        }
+    }
+
     /// WR1 counts equal names in one SET, regardless of magnitude or unit.
     /// The two instances have different dimensions and share no attributes
     /// except the decoded name in the negative case.

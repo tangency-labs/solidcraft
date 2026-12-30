@@ -46,7 +46,7 @@ pub fn parse(text: &str) -> Result<Exchange, String> {
 /// # Errors
 /// The exchange cannot be checked, declares another edition or fails WR1.
 pub fn check_uncertainty(text: &str, expected: crate::Ap242Edition) -> crate::Result<()> {
-    checked_export(text, expected, "STEP uncertainty check", |ex, _| uncertainty_names(ex))
+    checked_export(text, expected, "STEP uncertainty check", uncertainty_names)
 }
 
 /// Check Edition 2 records after all PMI and header edits. When requested,
@@ -58,14 +58,20 @@ pub fn check_edition_two(text: &str, check_uncertainty: bool) -> crate::Result<(
     checked_export(text, crate::Ap242Edition::Second, "STEP Edition 2 check", |ex, watch| {
         solidcore_step::p21::check_edition_two_records(ex, watch).map_err(crate::KernelError::Failed)?;
         if check_uncertainty {
-            uncertainty_names(ex)?;
+            uncertainty_names(ex, watch)?;
         }
         Ok(())
     })
 }
 
-fn uncertainty_names(ex: &Exchange) -> crate::Result<()> {
-    let notes = solidcore_record::step::uncertainty::check(ex);
+pub(super) fn uncertainty_findings(ex: &Exchange, cancelled: impl Fn() -> bool) -> crate::Result<Vec<solidcore_record::step::uncertainty::Finding>> {
+    solidcore_record::step::uncertainty::check_with(ex, || {
+        if cancelled() { Err(crate::watch::cancelled_error("STEP uncertainty check")) } else { Ok(()) }
+    })
+}
+
+fn uncertainty_names(ex: &Exchange, watch: Option<&dyn solidcore_step::p21::Progress>) -> crate::Result<()> {
+    let notes = uncertainty_findings(ex, || watch.is_some_and(|w| w.cancelled()))?;
     if !notes.is_empty() {
         return Err(crate::KernelError::Failed(notes.into_iter().map(|note| note.detail).collect::<Vec<_>>().join("\n")));
     }
