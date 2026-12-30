@@ -6740,6 +6740,190 @@ fn a_solid_with_a_void() {
     }
 }
 
+/// A reader that makes no trims.
+struct NoTrims;
+impl Trims for NoTrims {
+    fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        Err("no trims".into())
+    }
+}
+
+/// A file in millimetres or inches, with the same source coordinates in either unit.
+fn void_file(mut w: W, solid: u64, inch: bool) -> p21::Exchange {
+    if !inch {
+        return w.file(&[solid]);
+    }
+    let mm = w.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    let factor = w.add(format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#{mm})"));
+    let length = w.add(format!("(CONVERSION_BASED_UNIT('INCH',#{factor})LENGTH_UNIT()NAMED_UNIT(*))"));
+    let angle = w.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
+    let context =
+        w.add(format!("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length},#{angle}))REPRESENTATION_CONTEXT('',''))"));
+    w.add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#{context})"));
+    parse(&w.s)
+}
+
+fn box_void(w: &mut W, lo: V, hi: V) -> u64 {
+    let faces = box_faces(w, lo, hi, BoxStyle::default(), &mut |_, _| Vec::new());
+    let shell = closed_shell(w, &faces);
+    w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"))
+}
+
+fn block_with_voids(boxes: &[(V, V)], inch: bool) -> (p21::Exchange, u64) {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [-5.0; 3], [5.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &faces);
+    let voids: Vec<_> = boxes.iter().map(|&(lo, hi)| box_void(&mut w, lo, hi)).collect();
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},({}))", list(&voids)));
+    (void_file(w, solid, inch), solid)
+}
+
+#[test]
+fn a_void_proved_outside_its_outer_shell_is_left_out_with_a_note() {
+    for inch in [false, true] {
+        let scale: f64 = if inch { 25.4 } else { 1.0 };
+        for (lo, hi, outside) in [([-1.0; 3], [1.0; 3], false), ([8.0, -1.0, -1.0], [10.0, 1.0, 1.0], true)] {
+            let (ex, _) = block_with_voids(&[(lo, hi)], inch);
+            let s = one_solid(&ex);
+            let (volume, check) = volume_and_check(&s);
+            // A 10³ block less a 2³ cavity only when the cavity lies inside it.
+            let expected = (if outside { 1000.0 } else { 992.0 }) * det::powi(scale, 3);
+            assert!((volume - expected).abs() < 1e-6 * det::powi(scale, 3), "{volume} != {expected}");
+            assert!(check.is_valid(), "{check}");
+            assert_eq!(s.brep.shells.len(), if outside { 1 } else { 2 });
+            assert_eq!(s.brep.faces.len(), if outside { 6 } else { 12 });
+            assert_eq!(s.notes.iter().any(|n| n.contains("void shell lies wholly outside")), outside, "{:?}", s.notes);
+            if outside {
+                // the block's own faces, as the file numbers them (written before any void)
+                let (whole, _) = block_with_voids(&[([-1.0; 3], [1.0; 3])], inch);
+                let block: HashSet<u64> = one_solid(&whole).face_origin.iter().copied().take(6).collect();
+                assert_eq!(s.face_origin.len(), 6);
+                assert_eq!(s.face_origin.iter().copied().collect::<HashSet<u64>>(), block);
+                assert_eq!(s.edge_origin.len(), s.brep.edges.len());
+                assert!(!s.enclosing_shell_first);
+                assert!(s.notes.iter().any(|n| n.starts_with("6 faces not imported:")), "{:?}", s.notes);
+            }
+        }
+    }
+}
+
+#[test]
+fn touching_and_wall_crossing_voids_are_kept_as_written() {
+    for inch in [false, true] {
+        let scale: f64 = if inch { 25.4 } else { 1.0 };
+        // Nested/touching, straddling, and an exterior shell touching the wall at x=5.
+        for (lo, hi) in [([3.0, -1.0, -1.0], [5.0, 1.0, 1.0]), ([4.0, -1.0, -1.0], [6.0, 1.0, 1.0]), ([5.0, -1.0, -1.0], [7.0, 1.0, 1.0])] {
+            let (ex, _) = block_with_voids(&[(lo, hi)], inch);
+            let s = one_solid(&ex);
+            assert_eq!(s.brep.shells.len(), 2);
+            assert_eq!(s.brep.faces.len(), 12);
+            assert!(s.notes.is_empty(), "{:?}", s.notes);
+            // Preserve today's signed shell sum, 10³ - 2³ = 992 source units³.
+            // Crossing/touching shells are deliberately not claimed to be valid cavities.
+            let volume: f64 = (0..2).map(|shell| crate::kernel::shell_volume_estimate(&s.brep, shell).unwrap().0).sum();
+            assert!((volume - 992.0 * det::powi(scale, 3)).abs() < 1e-6 * det::powi(scale, 3), "{volume}");
+        }
+    }
+}
+
+#[test]
+fn leaving_out_one_exterior_void_keeps_the_interior_void() {
+    for inch in [false, true] {
+        let scale: f64 = if inch { 25.4 } else { 1.0 };
+        let (ex, _) = block_with_voids(&[([8.0, -1.0, -1.0], [10.0, 1.0, 1.0]), ([-1.0; 3], [1.0; 3])], inch);
+        let s = one_solid(&ex);
+        assert_eq!(s.brep.shells.len(), 2);
+        assert_eq!(s.brep.faces.len(), 12);
+        assert!(s.enclosing_shell_first);
+        // The block's and the second void's faces as the file numbers them, none of the first's.
+        let (both, _) = block_with_voids(&[([2.0, -1.0, -1.0], [4.0, 1.0, 1.0]), ([-1.0; 3], [1.0; 3])], inch);
+        let origins = one_solid(&both).face_origin;
+        let kept: HashSet<u64> = origins.iter().take(6).chain(origins.iter().skip(12)).copied().collect();
+        assert_eq!(s.face_origin.iter().copied().collect::<HashSet<u64>>(), kept);
+        let (volume, check) = volume_and_check(&s);
+        // Only the interior 2³ cavity removes material from the 10³ block.
+        assert!((volume - 992.0 * det::powi(scale, 3)).abs() < 1e-6 * det::powi(scale, 3), "{volume}");
+        assert!(check.is_valid(), "{check}");
+    }
+}
+
+#[test]
+fn a_void_inside_a_cylinders_box_but_outside_its_surface_is_left_out() {
+    for inch in [false, true] {
+        let scale: f64 = if inch { 25.4 } else { 1.0 };
+        let mut w = W::default();
+        let c = cylinder(&mut w, [0.0; 2], 5.0, [-5.0, 5.0]);
+        let wall = side(&mut w, &c, true);
+        let caps: Vec<_> = c
+            .circles
+            .into_iter()
+            .zip([-5.0, 5.0])
+            .zip([false, true])
+            .map(|((circle, z), forward)| {
+                let edge = w.oe(circle, forward);
+                let bound = w.bound(&[edge], true, true);
+                let plane = w.plane([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+                w.face(&[bound], plane, forward)
+            })
+            .collect();
+        let outer = closed_shell(&mut w, &[caps[0], wall, caps[1]]);
+        // All corners lie in [-5,5]³ but x²+y² >= 4²+4² = 32 > 5².
+        let void = box_void(&mut w, [4.0, 4.0, -0.05], [4.1, 4.1, 0.05]);
+        let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+        let ex = void_file(w, solid, inch);
+        if !inch {
+            // The same round surface written only as a spline has no exact escape ray
+            // in the record query. Even with clearance, an undecided ray must keep it.
+            let mut uncertain = read_solid_as_sheets(&ex, solid, units::Context::default(), &NoTrims).unwrap();
+            for face in &mut uncertain.brep.faces {
+                if matches!(face.surface, BSurface::Cylinder { .. }) {
+                    face.surface = face.nurbs.as_deref().cloned().unwrap();
+                }
+            }
+            assert!(crate::kernel::outside_voids(&uncertain.brep).is_empty());
+        }
+        let before = crate::kernel::void_probes();
+        let s = one_solid(&ex);
+        assert!(crate::kernel::void_probes() > before, "the shell boxes overlap: exact queries are needed");
+        assert_eq!(s.brep.shells.len(), 1);
+        assert!(s.notes.iter().any(|n| n.contains("void shell lies wholly outside")), "{:?}", s.notes);
+        let (volume, check) = volume_and_check(&s);
+        // The exterior cube removes no material: pi * 5² * 10 = 250 pi.
+        let expected = 250.0 * std::f64::consts::PI * det::powi(scale, 3);
+        assert!((volume - expected).abs() < 1e-6 * det::powi(scale, 3), "{volume} != {expected}");
+        assert!(check.is_valid(), "{check}");
+    }
+}
+
+#[test]
+fn hundreds_of_disjoint_void_boxes_need_no_face_probes() {
+    let boxes: Vec<_> = (0..256)
+        .map(|i| {
+            let x = 8.0 + 3.0 * f64::from(i);
+            ([x, -1.0, -1.0], [x + 2.0, 1.0, 1.0])
+        })
+        .collect();
+    let (ex, _) = block_with_voids(&boxes, false);
+    let before = crate::kernel::void_probes();
+    let s = one_solid(&ex);
+    assert_eq!(crate::kernel::void_probes() - before, 0, "disjoint boxes decide before rays or face distances");
+    assert_eq!(s.brep.shells.len(), 1);
+    assert_eq!(s.brep.faces.len(), 6);
+    // None of these 256 exterior cubes removes material: 10³ = 1000 mm³.
+    assert!((volume_of(&s) - 1000.0).abs() < 1e-6);
+}
+
+#[test]
+fn an_open_outer_shell_keeps_an_exterior_void() {
+    let (ex, item) = block_with_voids(&[([8.0, -1.0, -1.0], [10.0, 1.0, 1.0])], false);
+    let face = item_shells(&ex, item).unwrap().0[0];
+    let face = shell_faces(&ex, face).unwrap().0[0];
+    let s = read_solid_without(&ex, item, units::Context::default(), &NoTrims, &HashSet::from([face])).unwrap();
+    assert_eq!(s.brep.shells.len(), 2);
+    assert_eq!(s.brep.faces.len(), 11);
+    assert!(!s.notes.iter().any(|n| n.contains("void shell lies wholly outside")), "{:?}", s.notes);
+}
+
 /// A six-shell solid, as a user's part with five voids is: the outer shell out and every void
 /// into its cavity, each side put there by the volume estimate, so the read runs no certified
 /// enclosure at all and still declares the file's shell order.
