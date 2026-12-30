@@ -700,6 +700,9 @@ pub(crate) struct ThinWallRoles {
     /// `wall:<curve>:left` or `:right` as a line's or an arc's offset is. Empty for walls that
     /// keep a face per piece (saved before whole curves), whose pieces stay unnamed.
     pub owners: Vec<(cad_values::Seg2, usize, bool)>,
+    /// The arcs of the wall's outline that round its ends and corners, with the role of the face
+    /// each makes. Empty for square ends and mitred corners.
+    pub rounds: Vec<(cad_values::Seg2, String)>,
 }
 
 impl<'a> ProfileRoles<'a> {
@@ -728,6 +731,9 @@ impl<'a> ProfileRoles<'a> {
             match self.thin {
                 // A thin wall's side beside its curve (the other side may lie on it).
                 Some(thin) if drawn.is_empty() => {
+                    if let Some((_, role)) = thin.rounds.iter().find(|(s, _)| s == *segment) {
+                        return vec![role.clone()];
+                    }
                     let mut found = curves.find_offset(segment, &thin.curves, thin.distances);
                     if found.is_empty()
                         && let Some((_, k, left)) = thin.owners.iter().find(|(s, _, _)| s == *segment)

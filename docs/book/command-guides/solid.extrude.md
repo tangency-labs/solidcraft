@@ -27,6 +27,8 @@ body. For example, a rectangle extruded 20 mm becomes a rectangular block.
 | Operation | **New Body** makes a separate piece; **Join** adds material; **Cut** removes it; **Intersect** keeps only the overlap. | Choose the intended result explicitly when the automatic preview is not what you want. |
 | Target bodies | Chooses which existing bodies take part in a join, cut or intersection. | Several bodies lie in the extrusion's path. |
 | Thin Extrude | Builds walls along curves; thickness and side control where the material lies. Two-sided walls can have different thicknesses. | Make ribs, walls or rings without drawing both wall boundaries. |
+| Wall Ends | With Thin Extrude, ends an open wall **Square** at the end of its path, or **Round** with a half circle over its thickness. A round end reaches half the thickness past the path. | Slots and tracks with round ends. A closed path has no ends to choose. |
+| Wall Corners | With Thin Extrude, turns the outer side of the wall's corners to a sharp **Mitre** or a **Round** arc. The ends stay as they are. | Soften the outside of a bent wall without adding a fillet to the sketch. |
 
 #### Try it: a 20 mm block
 

@@ -110,6 +110,8 @@ fn schemas_and_the_key_check_agree() {
             "to_offset",
             "to_offset2",
             "touching",
+            "wall_corners",
+            "wall_ends",
             "whole_curves",
         ],
     );

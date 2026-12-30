@@ -153,6 +153,7 @@ fn the_thin_rows_are_translated() {
     let cases = [
         ("ja", "薄肉押し出し", "壁の位置", "外側の厚さ"),
         ("de", "Dünnwandig extrudieren", "Wandlage", "Dicke außen"),
+        ("de", "Dünnwandig extrudieren", "Wandenden", "Wandecken"),
         ("uk", "Тонке видавлювання", "Розташування стінки", "Товщина назовні"),
     ];
     for (lang, thin, location, outside) in cases {
@@ -249,4 +250,72 @@ fn an_outline_wall_of_every_area_stays_every_area_when_edited() {
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
     assert_eq!(h.app.session.doc.find_feature("Wall").unwrap().kind, before);
+}
+
+/// #36496: the Extrude window chooses a thin wall's free ends and its corners apart. An L of 30 and
+/// 20, 2 thick and 10 high, covers 50 x 2; two round ends add a disk of radius 1, and a round
+/// corner takes a 1 x 1 square for a quarter of one. Editing shows the choices and keeps them.
+#[test]
+fn the_window_rounds_a_walls_ends_and_corners_apart() {
+    use solidcraft_engine::doc::{WallCorners, WallEnds};
+    use std::f64::consts::PI;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Path"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0],[30,20]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app
+        .run(
+            "solid.extrude",
+            json!({"sketch":"Path","thin":true,"thickness":"2 mm","distance":"10 mm","name":"Wall","wall_ends":"round","wall_corners":"round"}),
+        )
+        .unwrap();
+    h.frames(4);
+    let check = |h: &Harness, ends, corners, at: &str| {
+        let FeatureKind::Extrude { thin: Some(thin), .. } = &h.app.session.doc.find_feature("Wall").unwrap().kind else { panic!("{at}: not thin") };
+        assert_eq!((thin.ends, thin.corners), (ends, corners), "{at}");
+        let area = 100.0 + if ends == WallEnds::Round { PI } else { 0.0 } + if corners == WallCorners::Round { PI / 4.0 - 1.0 } else { 0.0 };
+        assert!((volume(h) - area * 10.0).abs() < 1e-6, "{at}: {} for {area}", volume(h));
+    };
+    // Opened and confirmed unchanged, it stays as it is.
+    let before = h.app.session.doc.find_feature("Wall").unwrap().kind.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+    h.frames(8);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(h.app.session.doc.find_feature("Wall").unwrap().kind, before);
+    check(&h, WallEnds::Round, WallCorners::Round, "unchanged");
+    // Each choice alone, both ways; no step picks an entry the other row shows as its value.
+    for (row, now, next, ends, corners) in [
+        ("Wall Ends", "Round", "Square", WallEnds::Square, WallCorners::Round),
+        ("Wall Corners", "Round", "Mitre", WallEnds::Square, WallCorners::Mitre),
+        ("Wall Corners", "Mitre", "Round", WallEnds::Square, WallCorners::Round),
+        ("Wall Corners", "Round", "Mitre", WallEnds::Square, WallCorners::Mitre),
+        ("Wall Ends", "Square", "Round", WallEnds::Round, WallCorners::Mitre),
+    ] {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+        h.frames(8);
+        h.step(&json!({"widget":now,"near":row})).unwrap();
+        h.frames(2);
+        h.step(&json!({ "widget": next })).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        check(&h, ends, corners, &format!("{row}: {now} to {next}"));
+    }
+}
+
+/// #36496: the outline of an area is closed, so a wall along it is offered its corners only.
+#[test]
+fn a_wall_along_an_areas_outline_offers_no_ends() {
+    let mut h = Harness::new();
+    let sketch = rectangle(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    h.frames(3);
+    assert!(h.widget("Wall Corners").is_none(), "only a thin wall has corners to choose");
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Wall Corners").is_some());
+    assert!(h.widget("Wall Ends").is_none());
 }

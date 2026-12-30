@@ -4,6 +4,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
 pub use solidcraft_kernel::SharedRecords;
 use solidcraft_sketch::Sketch;
+pub use solidcraft_sketch::{WallCorners, WallEnds, WallShape};
 
 use crate::construct::{AxisDef, GeoRef, PointDef};
 use crate::expr::{self, Expr, Kind};
@@ -1044,6 +1045,34 @@ pub struct ThinWall {
     /// the wall's sides. False for a wall along picked curves, and for walls saved before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outline: bool,
+    /// How the wall ends where nothing meets it (#36496); walls saved before end square. A closed
+    /// path has no such end.
+    #[serde(default, skip_serializing_if = "WallEnds::is_square")]
+    pub ends: WallEnds,
+    /// How the wall turns the outer side of its corners (#36496); walls saved before are mitred.
+    #[serde(default, skip_serializing_if = "WallCorners::is_mitre")]
+    pub corners: WallCorners,
+}
+
+impl ThinWall {
+    /// The wall's section and what it does at its ends and corners, its lengths read by `length`:
+    /// what `solidcraft_sketch::thin_wall_profile` builds, for any feature that takes a thin profile.
+    pub fn shape(&self, length: impl Fn(&Expr) -> Result<f64>) -> Result<WallShape> {
+        let t = length(&self.thickness)?;
+        let (inside, outside) = match self.side {
+            ThinSide::Center => (t / 2.0, t / 2.0),
+            ThinSide::Inside => (t, 0.0),
+            ThinSide::Outside => (0.0, t),
+            ThinSide::TwoSides => {
+                let e = self.thickness2.as_ref().ok_or_else(|| DocError::Invalid("a two-sided thin wall needs `thickness2`".into()))?;
+                (t, length(e)?)
+            }
+        };
+        if !(inside >= 0.0 && outside >= 0.0 && inside + outside > 0.0) {
+            return Err(DocError::Invalid("the wall thickness must be positive".into()));
+        }
+        Ok(WallShape { inside, outside, ends: self.ends, corners: self.corners })
+    }
 }
 
 /// One curve of a sweep's path: a curve of the feature's `path_sketch`, saved as its id alone,

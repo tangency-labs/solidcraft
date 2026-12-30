@@ -298,8 +298,13 @@ picked profile stands for the curves around it (its outline and its holes). The 
 outside, or on both sides with two thicknesses (`side`: `center`, `inside`, `outside`,
 `two_sides` with `thickness2`). A closed loop's inside is the area it encloses; an open chain's
 is the side it bends toward (the inside of a U), and a straight line's is the left of its first
-curve as drawn. Curves that meet end to end are one chain whose corners are mitred; walls that
-cross or meet (a ring and a cross, a honeycomb) become one piece. Every extent, operation and target of an extrude applies, and a taper
+curve as drawn. Curves that meet end to end are one chain; walls that
+cross or meet (a ring and a cross, a honeycomb) become one piece. A wall's free ends are square or
+round (Wall Ends, `wall_ends`: `square`, `round`), and the outer side of its corners is mitred or
+round (Wall Corners, `wall_corners`: `mitre`, `round`), each chosen on its own. A round end is a half
+circle over the thickness, so it reaches half the thickness past the end of the curve: a wall 4 mm
+thick along a 30 mm line is 34 mm long. A round corner is an arc about the corner, as far from it
+as the wall lies on that side; the inner side stays sharp. A closed path has no free ends. Every extent, operation and target of an extrude applies, and a taper
 for walls of straight lines or of whole circles. A wall thicker than the
 radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
 within 0.0001 mm.
