@@ -2075,23 +2075,30 @@ fn patched_area(wall: &Pair, patches: &[&Pair], sag: f64, slack: f64) -> Option<
 }
 
 /// The share of a flat pair that thinner walls on one of its faces cover together for the pair to
-/// be taken as one across a hollow, whose walls they are: half. Under that (the skin over a small
-/// void in a plate), which of them the part is made of is a decision.
-const HOLLOW_SHARE: f64 = 0.5;
+/// be taken as one across a hollow, whose walls they are: two thirds, as in a square tube whose
+/// walls are a sixth of its width. Under that (the skin over a void in a plate with a wide rim),
+/// which of them the part is made of is a decision.
+const HOLLOW_SHARE: f64 = 2.0 / 3.0;
 
 /// The area (mm²) where flat pair `wall` hides a hollow from `across`, a thicker flat pair on one of
 /// its faces that it shares a region with: going in from that face, the wall ends before the other
-/// face of `across` is reached. A pocket open on that side is no hollow: `across` is filled over
-/// there, and its other face is not. `None` where there is none, or it cannot be read.
+/// face of `across` is reached, with nothing but a hollow behind it. Where either is filled over
+/// there is none: the material goes on from the wall's (the foot of a pad), or the other face of
+/// `across` is missing (a pocket open on that side). `None` where there is none, or it cannot be
+/// read.
 fn hollow_behind(wall: &Pair, across: &Pair, tol: f64, sag: f64, slack: f64) -> Option<f64> {
     let flat = |p: &Pair| p.draft == 0.0 && p.round.is_none();
     let blocked = wall.marks.iter().any(|(mark, _)| matches!(mark, Mark::FaceBlock(_) | Mark::EdgeBlock(_)));
-    if !flat(wall) || !flat(across) || blocked || wall.thickness >= across.thickness - tol {
+    // Filled over, but not where: nothing of it is known to be a hollow.
+    let unread = |p: &Pair| p.filled_over > 0.0 && p.filled.is_empty();
+    if !flat(wall) || !flat(across) || blocked || unread(wall) || unread(across) || wall.thickness >= across.thickness - tol {
         return None;
     }
     let mut on = planar_regions_boolean(&in_frame(wall, &across.frame, sag)?, &across.shared, BoolOp::Intersect, slack).ok()?;
-    if !on.is_empty() && !across.filled.is_empty() {
-        on = planar_regions_boolean(&on, &across.filled, BoolOp::Cut, slack).ok()?;
+    for filled in [&regions_in_frame(&wall.filled, &wall.frame, &across.frame, sag)?, &across.filled] {
+        if !on.is_empty() && !filled.is_empty() {
+            on = planar_regions_boolean(&on, filled, BoolOp::Cut, slack).ok()?;
+        }
     }
     let area: f64 = on.iter().map(|r| r.area()).sum();
     (area > 0.0).then_some(area)
@@ -2234,6 +2241,8 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
         }
     }
     for ((across, _), round_it) in hollows {
+        // Going in from one point of the face, the first hollow lies behind one wall only, and
+        // where that is filled over it is not counted: the areas add up.
         let hidden: f64 = round_it.iter().map(|(_, area, _)| area).sum();
         if pairs.get(across).is_some_and(|p| hidden >= p.overlap_area * HOLLOW_SHARE * (1.0 - 1e-6)) {
             for (wall, _, said) in round_it {
@@ -2343,7 +2352,12 @@ fn rim_of(body: &Body, q: &Query, face: usize, flat: Option<&Flat>, pairs: &[Pai
 
 /// What `q` shares, read in `to`'s coordinates; `None` when it has a curved edge.
 fn in_frame(q: &Pair, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
-    let (from, to) = (frame_of(&q.frame), frame_of(to));
+    regions_in_frame(&q.shared, &q.frame, to, sag)
+}
+
+/// `regions`, in `from`'s coordinates, in `to`'s: curved edges on chords within `sag`.
+fn regions_in_frame(regions: &[Region2], from: &Plane, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
+    let (from, to) = (frame_of(from), frame_of(to));
     // A straight segment by its start; a curved one by its points within `sag` (each segment's
     // last point is the next one's first).
     let map = |lp: &Loop2| -> Option<Loop2> {
@@ -2365,7 +2379,7 @@ fn in_frame(q: &Pair, to: &Plane, sag: f64) -> Option<Vec<Region2>> {
         }
         (pts.len() >= 3).then(|| Loop2::polygon(&pts))
     };
-    q.shared
+    regions
         .iter()
         .map(|r| {
             let outer = map(&r.outer)?.ccw();
