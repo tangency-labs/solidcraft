@@ -9097,6 +9097,59 @@ mod glass_tests {
         }
     }
 
+    /// A selected profile's fill is drawn twice (#36849): most of it behind the bodies (`trans`) and a
+    /// quarter of it through them (`xray`). With nothing in front, the two make the whole colour; under a
+    /// body, only the quarter shows. Skipped without a GPU.
+    #[test]
+    fn a_fill_drawn_behind_and_through_is_faint_only_under_a_body() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], add: fn(&mut GpuScene, [f32; 3], PaletteIndex)| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for p in [at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0), at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)] {
+                add(sc, p, c);
+            }
+        };
+        // The eye looks down from +z: the face the profile lies on at z 0, and a body over it at z 10.
+        let model = |cover: bool| {
+            let mut sc = GpuScene::default();
+            for z in if cover { [0.0, 10.0].as_slice() } else { &[0.0] } {
+                square(&mut sc, *z, [128, 128, 128, 255], |sc, p, c| sc.tri(p, [0.0, 0.0, 1.0], c));
+            }
+            sc
+        };
+        // The whole fill drawn once, over everything.
+        let once = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [26, 84, 167, 255], |sc, p, c| sc.xray_tri(p, [0.0, 0.0, 1.0], c));
+            Some(sc)
+        };
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [26, 84, 167, 255], |sc, p, c| sc.trans_tri(p, [0.0, 0.0, 1.0], c));
+            square(&mut sc, 0.1, [26, 84, 167, 64], |sc, p, c| sc.xray_tri(p, [0.0, 0.0, 1.0], c));
+            Some(sc)
+        };
+        for oit in [false, true] {
+            let pixel = |cover: bool, highlight: Option<GpuScene>| {
+                let layers = [highlight, None];
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(cover), GpuScene::default(), layers, oit, 1, [0.0; 4])
+            };
+            let [Some(whole), Some(open), Some(covered), Some(body)] =
+                [pixel(false, once()), pixel(false, pick()), pixel(true, pick()), pixel(true, None)]
+            else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            assert!(whole[0].abs_diff(body[0]) > 40, "the fill and the body differ: {whole:?}, {body:?}");
+            for i in 0..3 {
+                let [whole, open, covered, body] = [whole, open, covered, body].map(|p| f64::from(p[i]));
+                assert!((open - whole).abs() <= 2.0, "whole in the open (oit {oit}, channel {i}): {open}, expected {whole}");
+                let quarter = body + (whole - body) * 64.0 / 255.0;
+                assert!((covered - quarter).abs() <= 2.0, "faint under a body (oit {oit}, channel {i}): {covered}, expected {quarter}");
+            }
+        }
+    }
+
     /// The sketch an Extrude grows from, drawn on top (its lines in `overlay`), stays over the
     /// preview of the extrude while its profile is picked and x-rayed: the preview's faces drawn
     /// again over the pick came after the sketch's lines and covered them, so the sketch went as

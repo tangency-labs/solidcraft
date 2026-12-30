@@ -19,6 +19,7 @@ use crate::schema::inspect::{
     SpacingPattern,
 };
 use crate::{Result, Sel, Session};
+use cad_geom::round_reach::{Reach, on_arc};
 use solidcraft_kernel::PathSeg;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 use solidcraft_kernel::curves::{EllipseClosest, EllipseTarget};
@@ -890,9 +891,55 @@ fn body_farthest_from_plane(body: &solidcraft_kernel::Body, point: Vec3, normal:
 }
 
 /// How short of a full turn a round item without an arc's ends may be and still be measured
-/// against an ellipse as its whole circle: rounding only. [`Shape::full`]'s 1e-3 rad would let an
+/// as its whole circle: rounding only. [`Shape::full`]'s 1e-3 rad would let an
 /// arc whose missing piece is where the circle comes nearest read the whole circle's distance.
 const WHOLE_CIRCLE_SLACK: f64 = 1e-9;
+
+/// How far (mm) from a face or an edge a point worked out on its whole circle, cylinder or plane may
+/// lie and still be on it: the rounding of a body's stored numbers.
+const ON_ITEM: f64 = 1e-6;
+
+/// Whether `p`, a point of the circle, cylinder or plane that `item`, picked as `sel`, is part of,
+/// is a point of the item: an arc and a face end, and a cylinder's wall can be slotted or drilled
+/// where the whole one comes nearest. Body faces and edges are asked of the kernel, as they are trimmed.
+fn on_item(st: &solidcraft_doc::ModelState, sel: &Sel, item: &Item, p: Vec3) -> bool {
+    let near = |body: &str, to: solidcraft_kernel::Members<'_>| {
+        let b = st.body(body)?;
+        solidcraft_kernel::point_closest(p, &b.body, to).ok().flatten().map(|c| c.distance <= ON_ITEM)
+    };
+    match (&item.exact, item.shape) {
+        (_, Shape::Round { angle, planar: true, .. }) if angle >= std::f64::consts::TAU - WHOLE_CIRCLE_SLACK => true,
+        (Some(Exact::Arc { center, axis, start, angle, .. }), _) => on_arc(*center, *axis, *start, *angle, p),
+        (Some(Exact::Faces { body, faces }), Shape::Round { .. } | Shape::Plane { .. }) => {
+            // A mesh body's triangles are its geometry.
+            near(body, solidcraft_kernel::Members::Faces(faces)).unwrap_or_else(|| {
+                let point = TriangleSet::new(&Mesh { positions: vec![p; 3], triangles: vec![[0, 1, 2]], ..Mesh::default() });
+                triangle_set(item).closest(&point, ON_ITEM).is_some()
+            })
+        }
+        (Some(Exact::Edges { body, edges }), Shape::Round { .. }) => {
+            // A mesh body's edge is drawn inside its circle: all of the circle counts if it closes.
+            near(body, solidcraft_kernel::Members::Edges(edges)).unwrap_or_else(|| match &item.geo {
+                Geo::Points(drawn) => drawn.first().zip(drawn.last()).is_some_and(|(a, z)| a.dist(*z) <= ON_ITEM),
+                Geo::Tris(_) => false,
+            })
+        }
+        (None, Shape::Plane { .. }) => match sel {
+            Sel::Profile { sketch, index } => st.sketch(*sketch).and_then(|ss| Some((ss, ss.profiles.get(*index)?))).is_some_and(|(ss, pr)| {
+                let on_outline = |pts: Vec<cad_values::Vec2>| {
+                    let mut pts: Vec<Vec3> = pts.into_iter().map(|q| ss.plane.to_world(q)).collect();
+                    pts.extend(pts.first().copied());
+                    polyline_dist(&pts, p) <= ON_ITEM
+                };
+                pr.region.contains(ss.plane.to_local(p)) || pr.region.loops().any(|l| on_outline(l.polyline(1e-3).iter().copied().collect()))
+            }),
+            // A datum plane runs on for ever.
+            _ => true,
+        },
+        // Points, and lines and edges measured between their ends.
+        _ => true,
+    }
+}
 
 /// What a sketch ellipse or spline is measured against exactly, short of a body: a point, a
 /// straight line, a sketch arc, a whole planar circle, a datum plane or another ellipse. `None` for
@@ -1440,24 +1487,43 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         let far = farthest(&a.geo, &b.geo);
         let c = centre(&a.shape, &b.shape);
         // An exact closest or farthest distance stands only where the mesh agrees with it to
-        // within its chord error (a bounded face can end before the exact value's point).
+        // within its chord error and its two points lie on the items: a bounded face, an arc or a
+        // slotted wall can end before the exact value's point.
         let radii = [a.shape, b.shape].iter().map(|x| if let Shape::Round { radius, .. } = x { *radius } else { 0.0 }).sum::<f64>();
         let slack = radii * 0.05 + 1e-6;
-        let mut min = near.map(|(p, q)| p.dist(q));
-        if let (Some(exact), Some(m)) = (c.and_then(|c| c.min), min)
-            && (m - exact).abs() <= slack
-        {
-            min = Some(exact);
+        let lie_on = |r: &Reach| {
+            let mut ends = [(a, 0, r.from), (b, 1, r.to)];
+            // A profile's own outline first: that asks nothing of the kernel.
+            if matches!(sels.get(1), Some(Sel::Profile { .. })) {
+                ends.reverse();
+            }
+            ends.into_iter().all(|(item, i, p)| sels.get(i).is_some_and(|sel| on_item(&world, sel, item, p)))
+        };
+        let bounded = |item: &Item, i: usize| matches!(item.shape, Shape::Plane { .. }) && !unbounded(i);
+        let ends = bounded(a, 0) || bounded(b, 1);
+        // Its points come with it: the mesh's lie beside them on its chords, and their distances
+        // along the axes would not be those of the length shown (#41441). Where the two are as near
+        // in many places, the one beside the mesh's points is on both if the first isn't.
+        let settled = |(p, q): (Vec3, Vec3), exact: Option<Reach>, nearest: bool| -> Option<(Vec3, Vec3)> {
+            let exact = exact.filter(|e| (p.dist(q) - e.distance()).abs() <= slack)?;
+            let plane = [a.shape, b.shape].iter().any(|x| matches!(x, Shape::Plane { .. }));
+            let first = if plane { exact.level_with(p) } else { exact };
+            // The points of a wall and a sketch profile beside it lie at one of the profile's levels.
+            let slides = exact.run.is_some_and(|(_, [back, on])| on > back);
+            let levels: Vec<Vec3> = [a, b].into_iter().filter(|x| slides && x.exact.is_none() && ends).flat_map(|x| points_of(&x.geo)).collect();
+            let found = [first, exact.beside(p)].into_iter().chain(levels.into_iter().map(|l| exact.level_with(l))).find(lie_on)?;
+            // A face's farthest point is one of its corners, seldom the one straight across, and a
+            // small tilt can make another pair the nearest: the mesh's stands where it is better.
+            let sure = found.certain && (nearest || !ends);
+            let better = if nearest { found.distance() <= p.dist(q) } else { found.distance() >= p.dist(q) };
+            (sure || better).then_some((found.from, found.to))
+        };
+        if let Some(mesh) = near {
+            let (p, q) = settled(mesh, c.and_then(|c| c.min), true).unwrap_or(mesh);
+            out.set_closest(p.dist(q), p, q);
         }
-        let mut max = far.map(|(p, q)| p.dist(q));
-        if let (Some(exact), Some(m)) = (c.and_then(|c| c.max), max)
-            && (m - exact).abs() <= slack
-        {
-            max = Some(exact);
-        }
-        if let (Some((p, q)), Some(d)) = (near, min) {
-            out.set_closest(d, p, q);
-        }
+        let far = far.map(|mesh| settled(mesh, c.and_then(|c| c.max), false).unwrap_or(mesh));
+        let max = far.map(|(p, q)| p.dist(q));
         // Edges, faces and vertices of B-rep bodies come nearest where their exact curves and
         // surfaces do, not where the display mesh's chords and triangles do (#17823). Where the
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
@@ -1512,6 +1578,9 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             .or_else(|| datum(b, a).map(|(d, p, q, exact)| (d, q, p, exact)))
             .filter(|(d, p, q, _)| d.is_finite() && p.is_finite() && q.is_finite())
         {
+            // A whole circle or cylinder that stands beside the plane: exactly its nearest point.
+            let exactly = if exact { None } else { settled((p, q), c.and_then(|c| c.min), true) };
+            let (d, p, q, exact) = exactly.map_or((d, p, q, exact), |(p, q)| (p.dist(q), p, q, true));
             out.set_closest(d, p, q);
             if exact {
                 out.closest_exact = None;
@@ -1575,7 +1644,11 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             _ => None,
         };
         let (far, max) = match off_datum {
-            Some((d, p, q)) => (Some((p, q)), Some(d)),
+            Some((d, p, q)) => {
+                let exact = c.filter(|_| is_plane(0) || is_plane(1)).and_then(|c| c.max);
+                let exactly = settled((p, q), exact, false);
+                (exactly.or(Some((p, q))), Some(exactly.map_or(d, |(p, q)| p.dist(q))))
+            }
             None if is_axis(0) || is_axis(1) => (None, None),
             // A point is farthest from a B-rep body where the body's exact edges and faces are,
             // not the vertices of its display mesh (#34560).
