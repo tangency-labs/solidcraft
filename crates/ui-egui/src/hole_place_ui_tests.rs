@@ -714,7 +714,7 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
         rows.push((block, On::Opening, true, false));
     }
     assert_eq!(rows.len(), 27);
-    for row in rows {
+    let check = |row: (usize, On, bool, bool)| {
         let (block, on, named, placed_first) = row;
         let mut h = Harness::new();
         h.app.set_origin_shown(false);
@@ -734,9 +734,6 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         h.app.run("occurrence.move", json!({"occurrence": decoy, "translate": [300, 0, 0]})).unwrap();
         let base = part(&mut h, "Base", slab("Block", 10.0, 0.0));
-        if on == On::Opening {
-            h.app.run("solid.hole", json!({"position": [22, 13, 10], "diameter": 3, "depth": 5, "name": "Bore"})).unwrap();
-        }
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         let lid = match on {
             On::Lid(way) => Some((part(&mut h, "Lid", slab("LidBody", 5.0, 10.0)), way)),
@@ -747,12 +744,16 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
         let before = placed_first.then(|| place_all(&mut h));
         h.app.run("component.activate", json!({"component": if lid.is_some() { "root" } else { "Base" }})).unwrap();
         let at = before.as_ref().map_or(own, |(block, _)| apply_point(block, own));
-        let mut hole =
-            json!({"position": [at.x, at.y, at.z], "direction": [0, 0, -1], "diameter": 6, "depth": if lid.is_some() { 10 } else { 4 }, "name": "H"});
+        let mut hole = json!({"position": [at.x, at.y, at.z], "diameter": 6, "depth": if lid.is_some() { 10 } else { 4 }, "name": "H"});
         if named {
             hole["participants"] = json!(["Block"]);
         }
         let id = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+        if on == On::Opening {
+            // An opening made since at the hole's place, by a feature before it.
+            h.app.run("solid.hole", json!({"position": [22, 13, 0], "diameter": 3, "depth": 10, "name": "Bore"})).unwrap();
+            h.app.run("timeline.reorder", json!({"feature": "Bore", "before": "H"})).unwrap();
+        }
         let (block_at, lid_at) = before.unwrap_or_else(|| place_all(&mut h));
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         h.settle();
@@ -797,7 +798,17 @@ fn editing_a_hole_keeps_its_place_however_its_parts_stand() {
         for ((name, before), (_, after)) in stood.iter().zip(others(&h)) {
             assert!((before - after).abs() < 1e-6, "{row:?}: {name} is left alone");
         }
-    }
+    };
+    // Every row is tried, so one run names all that fail.
+    let failed: Vec<String> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let why = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(row))).err()?;
+            let text = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(ToString::to_string));
+            Some(format!("{row:?}: {}", text.unwrap_or_default()))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{} of 27 rows:\n{}", failed.len(), failed.join("\n"));
 }
 
 /// Single holes on two faces with the depth typed as `ScrewDepth = 5`: OK runs one command per
