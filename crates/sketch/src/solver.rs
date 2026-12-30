@@ -3176,7 +3176,7 @@ pub fn solve_after_edit(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
 /// geometry restoration are identical at every analysis level.
 pub fn solve_after_edit_with_analysis(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[Vec2]>, analysis: Analysis) -> SolveReport {
     // Its continuation and step tries repeat runs of one another ([`lm_memo`]).
-    lm_memo::scope(|| solve_after_edit_now(sk, old, stored, analysis))
+    lm_memo::scope(|| crate::ellipse_axes::solve_keeping_centres(sk, |sk| solve_after_edit_now(sk, old, stored, analysis)))
 }
 
 /// [`solve_after_edit_with_analysis`] remembering nothing, and the same remembering runs of

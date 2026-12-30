@@ -926,6 +926,69 @@ fn an_arc_takes_a_typed_diameter_as_its_size() {
     assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })), "a diameter stands in for the radius");
 }
 
+/// The points of the sketch's one ellipse: its centre and its major end, and every point there is.
+fn ellipse_points(s: &Session) -> ([solidcraft_kernel::api::record::Vec2; 2], Vec<solidcraft_kernel::api::record::Vec2>) {
+    let sk = sketch(s);
+    let ends = sk.curves.iter().find_map(|c| if let solidcraft_sketch::CurveKind::Ellipse { c, m, .. } = c.kind { Some([c, m]) } else { None });
+    (ends.unwrap().map(|p| sk.point(p).unwrap()), sk.points.iter().map(|p| p.pos).collect())
+}
+
+/// An ellipse with a size by a parameter keeps its centre and gets the size asked for when the
+/// parameter changes: with its axes, whichever sizes the parameter drives, and back (#44794).
+#[test]
+fn an_ellipse_sized_by_a_parameter_keeps_its_centre() {
+    use solidcraft_kernel::api::record::Vec2;
+    // The centre, the half axes in the direction (3, 4)/5 or along X, whether the parameter drives the
+    // minor radius too, and what it changes to.
+    for (centre, a, b, slanted, both, change) in [
+        ([0.0, 0.0], 5.0, 3.0, false, true, 1.0),
+        ([0.0, 0.0], 14.0, 9.0, false, true, 2.5),
+        ([20.0, 11.0], 14.0, 9.0, false, false, 2.5),
+        ([-7.0, 4.0], 14.0, 9.0, false, true, -2.5),
+        ([20.0, 11.0], 10.0, 4.0, true, true, 15.0),
+    ] {
+        let what = format!("{centre:?} {a} x {b} {slanted} {both} {change}");
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"fit","expression":"0 mm"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        let along = if slanted { Vec2::new(0.6, 0.8) } else { Vec2::new(1.0, 0.0) };
+        let major =
+            json!([format!("{} mm + {} * fit", centre[0] + along.x * a, along.x), format!("{} mm + {} * fit", centre[1] + along.y * a, along.y),]);
+        let minor = if both { json!(format!("{b} mm + fit")) } else { json!(b) };
+        run(&mut s, "sketch.ellipse", json!({"center":centre,"major":major,"minor_radius":minor}));
+        let c = Vec2::new(centre[0], centre[1]);
+        for fit in [change, 0.0, change * 0.5] {
+            let out = run(&mut s, "parameters.change", json!({"name":"fit","expression":format!("{fit} mm")}));
+            assert_eq!(out["errors"], json!([]), "{what}");
+            let ([centre, end], points) = ellipse_points(&s);
+            let (u, v) = (along * (a + fit), Vec2::new(-along.y, along.x) * (b + if both { fit } else { 0.0 }));
+            assert!(centre.dist(c) < 1e-6 && end.dist(c + u) < 1e-6, "{what} at {fit}: {centre:?} {end:?}");
+            for want in [c - u, c + v, c - v] {
+                assert!(points.iter().any(|p| p.dist(want) < 1e-6), "{what} at {fit}: no axis end at {want:?} in {points:?}");
+            }
+        }
+    }
+}
+
+/// An ellipse whose half axis has a length of its own moves with its major end, as before: the
+/// centre can't stay (#44794).
+#[test]
+fn an_ellipse_with_a_dimensioned_half_axis_follows_its_major_end() {
+    use solidcraft_kernel::api::record::Vec2;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"fit","expression":"0 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":["14 mm + fit",0],"minor_radius":9}));
+    let sk = sketch(&s);
+    let solidcraft_sketch::CurveKind::Ellipse { c, m, .. } = sk.curves[0].kind else { panic!("an ellipse") };
+    let (c, m) = (sk.points[c].id.clone(), sk.points[m].id.clone());
+    run(&mut s, "sketch.dimension", json!({"entities":[c, m],"value":14}));
+    assert_eq!(run(&mut s, "parameters.change", json!({"name":"fit","expression":"2 mm"}))["errors"], json!([]));
+    let ([centre, end], _) = ellipse_points(&s);
+    close(centre.dist(end), 14.0);
+    assert!(end.dist(Vec2::new(16.0, 0.0)) < 1e-6 && centre.x > 1.0, "{centre:?} {end:?}");
+}
+
 /// A straight slot's ends, a polygon's centre and a two-point circle's ends take a coordinate typed
 /// as an expression, as a line's ends and a rectangle's corners do: the shape is drawn there and
 /// follows the parameter when it changes (#29886).
