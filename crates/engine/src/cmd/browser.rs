@@ -4315,6 +4315,9 @@ fn apply_feature_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
+    // The same renames with the feature that made each body: what kept measurements are found by.
+    let maker = |old: &str| st.body(old).map_or(fid, |b| b.feature);
+    let mut measured: Vec<(u64, String, String)> = pairs.iter().map(|(old, new)| (maker(old), old.clone(), new.clone())).collect();
     let mut remapped_inactive: Vec<u64> = Vec::new();
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         let mut piece_renames: BTreeMap<String, String> = BTreeMap::new();
@@ -4361,6 +4364,7 @@ fn apply_feature_body_renames(
             for (orig, final_name) in before.iter().zip(&f.body_names) {
                 if orig != final_name {
                     renamed_copies.push((orig.clone(), final_name.clone()));
+                    measured.push((f.id, orig.clone(), final_name.clone()));
                     piece_renames.entry(orig.clone()).or_insert_with(|| final_name.clone());
                 }
             }
@@ -4401,6 +4405,7 @@ fn apply_feature_body_renames(
     }
     d.rename_body_keys_batch(pairs);
     d.rename_body_keys_batch(&renamed_copies);
+    d.rename_measured_bodies(&measured);
     if !d.canvases.is_empty() {
         d.rename_canvas_bodies_batch(pairs, st);
     }
