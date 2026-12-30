@@ -8019,6 +8019,7 @@ dependencies = [
 name = "solidcraft-math"
 version = "0.77.0"
 dependencies = [
+ "libm",
  "scx-num",
  "scx-profile",
  "serde",

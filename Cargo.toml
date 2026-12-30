@@ -108,6 +108,8 @@ solidcraft-bookmarks = { path = "crates/bookmarks" }
 # solidcore subtree (solidcore/, the kernel SolidCraft used before scx) so its mirror builds on its
 # own (docs/design/kernel-layer.md §3, "The neutral crate"). The one crate of that tree still used.
 cad-values = { path = "solidcore/crates/cad-values" }
+# Main's `sin`, `cos` and `hypot`, to list sketch regions of one size in its order (decision 258).
+libm = "0.2.16"
 # scx prototype (branch scx-prototype): the scx kernel (brett19/scx), a sibling checkout at ../scx.
 # Not pinned: the prototype tracks scx main.
 scx-num = { path = "../scx/crates/scx-num" }

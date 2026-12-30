@@ -11906,6 +11906,228 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(features[n - 1]["profiles"], json!({"type": "indices", "indices": [2]}));
     }
 
+    /// Which lobe is at each place after the lens, for two crossed ellipses (half axes 40 and 20)
+    /// about these centres.
+    type Lobes = [([f64; 2], [&'static str; 4]); 5];
+
+    /// Two ellipses about one centre make a lens, place 0, and four lobes of one area, which are at
+    /// other places depending on who saved the design. Each lobe picked by its place is the one it
+    /// was when saved (APP-196, behaviour decision 258). Which one that was was read off the body
+    /// each release extrudes; for the test builds on scx it is the order their loops are found in.
+    #[test]
+    fn a_lobe_picked_by_its_place_is_the_one_it_was_when_saved() {
+        const UNTIL_0_61: Lobes = [
+            ([0.0, 0.0], ["+y", "-x", "-y", "+x"]),
+            ([1.0, 0.0], ["+x", "+y", "-x", "-y"]),
+            ([100.0, 70.0], ["+x", "-y", "-x", "+y"]),
+            ([-35.0, 12.0], ["+x", "+y", "-y", "-x"]),
+            ([137.31, -52.77], ["+x", "-y", "+y", "-x"]),
+        ];
+        const SINCE_0_62: Lobes = [
+            ([0.0, 0.0], ["-x", "-y", "+x", "+y"]),
+            ([1.0, 0.0], ["-y", "+y", "-x", "+x"]),
+            ([100.0, 70.0], ["-x", "+x", "+y", "-y"]),
+            ([-35.0, 12.0], ["-y", "+y", "-x", "+x"]),
+            ([137.31, -52.77], ["+y", "-y", "+x", "-x"]),
+        ];
+        const TEST_BUILDS: Lobes = {
+            const BY_LOOP: [&str; 4] = ["+y", "-x", "-y", "+x"];
+            [([0.0, 0.0], BY_LOOP), ([1.0, 0.0], BY_LOOP), ([100.0, 70.0], BY_LOOP), ([-35.0, 12.0], BY_LOOP), ([137.31, -52.77], BY_LOOP)]
+        };
+        let now = solidcraft_doc::format::pending_names();
+        let without = |names: &[&str]| -> Value { now.iter().filter(|n| !names.contains(&n.as_str())).cloned().collect::<Vec<_>>().into() };
+        let format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT);
+        let saved_by = [
+            ("0.60.2", "solidcraft/88".to_string(), json!(["model-cache-surface-kind-and-sketch-frames", "step-node-occurrence-names"]), UNTIL_0_61),
+            ("0.61.0", "solidcraft/88".into(), Value::Null, UNTIL_0_61),
+            ("0.62.0", "solidcraft/89".into(), Value::Null, SINCE_0_62),
+            ("0.64.0", "solidcraft/91".into(), Value::Null, SINCE_0_62),
+            ("0.76.0", "solidcraft/105".into(), Value::Null, SINCE_0_62),
+            ("0.77.0", "solidcraft/107".into(), Value::Null, SINCE_0_62),
+            ("a build of main after 0.77.0", format.clone(), without(&["tied-profile-order", "tied-profiles-largest-first"]), SINCE_0_62),
+            ("a test build on scx", format.clone(), without(&["tied-profiles-largest-first"]), TEST_BUILDS),
+            ("this build", format, without(&[]), SINCE_0_62),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lobe.sc");
+        for (by, format, pending, lobes) in saved_by {
+            for (o, sides) in lobes {
+                let mut s = Session::default();
+                s.execute("sketch.create", &json!({"plane": "XY", "name": "E"})).unwrap();
+                s.execute("sketch.ellipse", &json!({"center": o, "major": [o[0], o[1] + 40.0], "minor_radius": 20})).unwrap();
+                s.execute("sketch.ellipse", &json!({"center": o, "major": [o[0] + 40.0, o[1]], "minor_radius": 20})).unwrap();
+                s.execute("sketch.finish", &json!({})).unwrap();
+                s.execute("solid.extrude", &json!({"sketch": "E", "profiles": [0], "distance": 5})).unwrap();
+                let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+                file["format"] = json!(format);
+                file.as_object_mut().unwrap().remove("format_pending");
+                if !pending.is_null() {
+                    file["format_pending"] = pending.clone();
+                }
+                for (place, side) in (1..).zip(sides) {
+                    file["features"].as_array_mut().unwrap().last_mut().unwrap()["profiles"] = json!({"type": "indices", "indices": [place]});
+                    std::fs::write(&path, file.to_string()).unwrap();
+                    let mut opened = Session::default();
+                    opened.execute("doc.open", &json!({"path": path})).unwrap();
+                    let lobe = opened.model.state().bodies[0].body.clone();
+                    let c = solidcraft_kernel::measure(&lobe).unwrap().centroid;
+                    let d = (c.x - o[0], c.y - o[1]);
+                    let is = if d.0.abs() > d.1.abs() {
+                        if d.0 > 0.0 { "+x" } else { "-x" }
+                    } else if d.1 > 0.0 {
+                        "+y"
+                    } else {
+                        "-y"
+                    };
+                    assert_eq!(is, side, "saved by {by}, about {o:?}, place {place}: the lobe's middle is {d:?} from the centre");
+                    // Saved again by this build, it stays that lobe.
+                    if place == 1 {
+                        std::fs::write(&path, opened.doc.to_json()).unwrap();
+                        let mut again = Session::default();
+                        again.execute("doc.open", &json!({"path": path})).unwrap();
+                        let c2 = solidcraft_kernel::measure(&again.model.state().bodies[0].body.clone()).unwrap().centroid;
+                        assert!((c2.x - c.x).abs() < 1e-6 && (c2.y - c.y).abs() < 1e-6, "saved by {by}, opened again: {c2:?}, not {c:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A design by a release of format `format` that extrudes the region at `place` of a sketch: a
+    /// circle of radius `big` about the origin and one of radius `small` about each of `centres`.
+    fn rim_design(big: f64, small: f64, centres: &[[f64; 2]], place: usize, format: u32) -> Value {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "R"})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": big})).unwrap();
+        for c in centres {
+            s.execute("sketch.circle.center", &json!({"center": c, "radius": small})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "R", "profiles": [place], "distance": 5})).unwrap();
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format"] = json!(format!("solidcraft/{format}"));
+        file.as_object_mut().unwrap().remove("format_pending");
+        file["features"].as_array_mut().unwrap().last_mut().unwrap()["profiles"] = json!({"type": "indices", "indices": [place]});
+        file
+    }
+
+    /// Circles on the rim of a larger one, cut by it into pieces of one size. Until 0.63.0 the
+    /// system's maths library decided their order, and the design does not say which that was. A
+    /// piece picked by its place is the one 0.62.0 had there on Linux (the middles were read off
+    /// what it extrudes), and the feature says to check it where 0.64.0's own library gives another
+    /// piece, at the piece picked; where both give the same one, nothing is said (APP-196).
+    #[test]
+    fn a_region_that_the_maths_libraries_place_differently_is_said_to_be_checked() {
+        use solidcraft_math::det::DetMath as _;
+        let six = [[105.0, 147.0], [-105.0, 147.0], [105.0, -147.0], [-105.0, -147.0], [147.0, 105.0], [-147.0, 105.0]];
+        let other = [[46.0, 176.0], [-46.0, 176.0], [46.0, -176.0], [-46.0, -176.0], [176.0, 46.0], [-176.0, 46.0]];
+        let words = "Extrude1 picks a region by its number, and several regions here have the same size. Check that it's the right one.";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rim.sc");
+        let open = |file: String| {
+            std::fs::write(&path, file).unwrap();
+            let mut s = Session::default();
+            s.execute("doc.open", &json!({"path": path})).unwrap();
+            s
+        };
+        let cases: [(f64, f64, &[[f64; 2]], u32, usize, [f64; 2], bool); 6] = [
+            (181.0, 8.6, &six, 89, 7, [105.0, -147.0], true),
+            (181.0, 8.6, &six, 90, 8, [-105.0, 147.0], true),
+            (181.0, 8.6, &six, 91, 7, [-105.0, 147.0], false),
+            (182.0, 4.2, &other, 89, 1, [176.0, 46.0], false),
+            (182.0, 4.2, &other, 90, 9, [46.0, -176.0], false),
+            (182.0, 4.2, &other, 91, 4, [46.0, 176.0], false),
+        ];
+        for (big, small, centres, format, place, on, told) in cases {
+            let case = format!("format {format}, radius {big}, place {place}");
+            let s = open(rim_design(big, small, centres, place, format).to_string());
+            let c = solidcraft_kernel::measure(&s.model.state().bodies[0].body.clone()).unwrap().centroid;
+            assert!((c.x - on[0]).det_hypot(c.y - on[1]) < small, "{case}: the piece is at ({}, {}), not at {on:?}", c.x, c.y);
+            let r = s.model.results.last().unwrap();
+            assert_eq!(r.warning.as_deref(), told.then_some(words), "{case}");
+            let at = r.location.as_ref().and_then(|l| l.point);
+            assert_eq!(at.is_some(), told, "{case}: {at:?}");
+            if let Some([x, y, z]) = at {
+                // Inside the piece: in the small circle, and on the piece's own side of the rim.
+                assert!((x - on[0]).det_hypot(y - on[1]) < small && z.abs() < 1e-9, "{case}: {at:?}");
+                assert_eq!(x.det_hypot(y) > big, c.x.det_hypot(c.y) > big, "{case}: {at:?}");
+                // Saved again, its place is today's, and nothing is left to check.
+                let again = open(s.doc.to_json());
+                let c2 = solidcraft_kernel::measure(&again.model.state().bodies[0].body.clone()).unwrap().centroid;
+                assert!((c2.x - c.x).det_hypot(c2.y - c.y) < 1e-6, "{case}, opened again");
+                assert_eq!(again.model.results.last().unwrap().warning, None, "{case}, opened again");
+            }
+        }
+    }
+
+    /// An outline that crosses itself in the origin gives two triangles that touch there, one of
+    /// them larger by 2^-22 in each direction, which is well within the tolerance that calls two
+    /// areas one size. One Extrude makes a body of each and names them in the order the regions are
+    /// listed in, largest first, so Body2 is the smaller triangle, whichever side it is on. A
+    /// design without saved bodies that moves Body2 up by 50 moves that one (APP-196).
+    #[test]
+    fn the_second_body_of_two_regions_of_one_size_is_the_smaller_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crossed.sc");
+        let more = 1.0 + 2.0_f64.powi(-22);
+        // The half that is larger, and the lowest corner of the other one, 50 up.
+        for (left, right, corner) in [(1.0, more, [-8.0, -4.0, 50.0]), (more, 1.0, [0.0, -4.0, 50.0])] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "X"})).unwrap();
+            let outline = [[-8.0 * left, -4.0 * left], [8.0 * right, 4.0 * right], [8.0 * right, -4.0 * right], [-8.0 * left, 4.0 * left]];
+            s.execute("sketch.line", &json!({"points": outline, "closed": true})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": "X", "distance": 2})).unwrap();
+            s.execute("solid.move", &json!({"bodies": ["Body2"], "translate": [0, 0, 50]})).unwrap();
+            for format in [88, 89, 90, 91, 98, 107] {
+                let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+                file["format"] = json!(format!("solidcraft/{format}"));
+                file.as_object_mut().unwrap().remove("format_pending");
+                std::fs::write(&path, file.to_string()).unwrap();
+                let mut opened = Session::default();
+                opened.execute("doc.open", &json!({"path": path})).unwrap();
+                let state = opened.model.state();
+                assert_eq!(state.bodies.len(), 2, "format {format}, left {left}, right {right}");
+                let moved = solidcraft_kernel::measure(&state.body("Body2").unwrap().body.clone()).unwrap().bbox.min;
+                let off = (moved.x - corner[0]).abs().max((moved.y - corner[1]).abs()).max((moved.z - corner[2]).abs());
+                assert!(off < 1e-9, "format {format}, left {left}, right {right}: Body2 is at {moved:?}, not at {corner:?}");
+            }
+        }
+    }
+
+    /// Three diameters cut a disc into six sectors, two and two of one area. A design from before
+    /// 0.62.0 (format 36) turns the second of them a whole turn about one of the diameters. That
+    /// sector lies between the first two diameters, on the side where 0.61.0 built it; the one
+    /// across the centre gives the same volume with its middle on the other side (APP-196).
+    /// The sector covers the polar angles `from` to `to` about the axis, so its solid measures
+    /// 2/3 pi r^3 (cos from - cos to), and its middle lies along the axis by its first moment,
+    /// pi/4 r^4 (cos^2 from - cos^2 to), over that.
+    #[test]
+    fn an_older_revolve_of_a_sector_picked_by_place_stays_on_its_side() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolve-360-join-other-axis.sc");
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let body = s.model.state().bodies[0].body.clone();
+        let m = solidcraft_kernel::measure(&body).unwrap();
+        // The far ends of the diameters `l1` and `l2`, and the start of `l3`, the axis.
+        let r = 12.5_f64;
+        let unit = |x: f64, y: f64| (x / r, y / r);
+        let (l1, l2, axis) = (
+            unit(12.499_375_046_871_092, 0.124_993_750_468_775_91),
+            unit(0.123_756_310_495_097_79, 12.499_387_360_011_395),
+            unit(9.304_772_414_970_133, -8.346_928_195_786_212),
+        );
+        let along = |d: (f64, f64)| d.0 * axis.0 + d.1 * axis.1;
+        let (from, to) = (along(l1), along(l2));
+        let pi = std::f64::consts::PI;
+        let volume = 2.0 / 3.0 * pi * r.powi(3) * (from - to);
+        let middle = pi / 4.0 * r.powi(4) * (from * from - to * to) / volume;
+        assert!((m.volume - volume).abs() < 1e-6 * volume, "volume {}, want {volume}", m.volume);
+        assert!(middle > 0.3, "the two sides are told apart: {middle}");
+        let got = along((m.centroid.x, m.centroid.y));
+        assert!((got - middle).abs() < 1e-6, "the middle is {got} along the axis, want {middle}");
+    }
+
     /// An older design holding a name with a number in it (`#2`, as a numbered reference's) is
     /// evaluated as it is read, to rewrite its numbered references to today's numbers (`format/pending/exact-piece-numbers.rs`). `doc.open` and
     /// the window's stepped open take that evaluation as the design's, so opening it builds each

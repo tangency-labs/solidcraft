@@ -12,7 +12,7 @@
 
 use crate::drawn_twice::{Drawings, LeaveOut};
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
+use solidcraft_math::det::{DetMath, rounding_as_main};
 use solidcraft_values::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2, Vec3, wire::Arr};
 use std::collections::HashSet;
 use std::f64::consts::{PI, TAU};
@@ -176,6 +176,55 @@ pub struct Profile {
     hull: OnceLock<Option<Aabb2>>,
     #[serde(skip)]
     outline: OnceLock<RegionOutline>,
+    /// What places it in the sketch's list beside its size ([`listed`]).
+    #[serde(skip)]
+    listing: Listing,
+}
+
+/// What decides between two profiles of one size which the sketch lists first.
+#[derive(Clone, Debug, Default)]
+struct Listing {
+    /// Where the profile's loop came among the loops the search found: whole circles in sketch
+    /// order, then the traced faces by their first edge.
+    loop_place: usize,
+    /// The region found again with the rounding of SolidCraft's main ([`as_main_finds`]), only to
+    /// compare its area. `None` where no other profile of its first curve is of its size.
+    as_main: Option<Arc<Region2>>,
+}
+
+/// An order sketches listed their profiles in: by the first outer curve in sketch order, then
+/// largest first. The orders differ in profiles of one size, where the last digits of the areas
+/// decide, or did not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListOrder {
+    /// By the areas as `sums` and `rounding` give them; loop order where they are equal.
+    Areas { sums: AreaSums, rounding: Rounding },
+    /// Areas the same within the sketch's tolerance in loop order: the test builds on scx from
+    /// 2026-12-17 until APP-196.
+    TiesByLoop,
+}
+
+impl ListOrder {
+    /// The order of today, SolidCraft's since 0.64.0 ([`find_profiles`]).
+    pub const TODAY: Self = Self::Areas { sums: AreaSums::AboutFirstPoint, rounding: Rounding::Main };
+}
+
+/// The point a loop's area is summed about, which decides its last digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaSums {
+    /// Until 0.61.0.
+    AboutOrigin,
+    /// The loop's first point, since #29898.
+    AboutFirstPoint,
+}
+
+/// The `sin`, `cos`, `atan2` and `hypot` the crossings of the curves and the areas are found with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rounding {
+    /// SolidCraft's main since 0.64.0 ([`solidcraft_math::det::rounding_as_main`]).
+    Main,
+    /// Correctly rounded: the nearest to the C libraries of the systems, which decided until 0.63.0.
+    Correct,
 }
 
 impl Profile {
@@ -198,6 +247,22 @@ impl Profile {
             complete_holes: None,
             hull: OnceLock::new(),
             outline: OnceLock::new(),
+            listing: Listing::default(),
+        }
+    }
+
+    /// Its area to compare with another's of the same size, as `sums` and `rounding` give it.
+    fn compared_area(&self, sums: AreaSums, rounding: Rounding) -> f64 {
+        let area = |region: &Region2| match sums {
+            AreaSums::AboutFirstPoint => region.area(),
+            AreaSums::AboutOrigin => {
+                let of = |l: &Loop2| l.segs.iter().map(|s| s.area_term()).sum::<f64>().abs();
+                of(&region.outer) - region.holes.iter().map(of).sum::<f64>()
+            }
+        };
+        match (rounding, &self.listing.as_main) {
+            (Rounding::Main, Some(region)) => rounding_as_main(|| area(region)),
+            _ => area(&self.region),
         }
     }
 
@@ -2448,18 +2513,23 @@ fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cach
         .iter()
         .map(|group| {
             if !cached {
-                return Arc::new(island_drawn_once(sk, group, max_edges));
+                return Arc::new(island_searched(sk, group, max_edges));
             }
             let key = fingerprint(sk, group, max_edges);
             if let Some(hit) = island_cache::get(key) {
                 return hit;
             }
-            let island = Arc::new(island_drawn_once(sk, group, max_edges));
+            let island = Arc::new(island_searched(sk, group, max_edges));
             island_cache::put(key, &island, since);
             island
         })
         .collect();
     ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), profiles: assemble(sk, &found) }
+}
+
+/// [`island_drawn_once`], keeping what it was searched from.
+fn island_searched(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
+    Island { searched: (curves.to_vec(), max_edges), ..island_drawn_once(sk, curves, max_edges) }
 }
 
 /// How the walk round the regions turns where pieces of several free-form curves meet.
@@ -2534,6 +2604,25 @@ struct Island {
     whole: bool,
     /// Whether an edge was left out because it leads nowhere.
     loose: bool,
+    /// The curves it was searched from, and how many edges at most ([`island_loops`]).
+    searched: (Vec<usize>, usize),
+    /// Its loops as main finds them ([`Island::as_main_finds`]), by [`IslandLoop::key`].
+    as_main: OnceLock<LoopsByKey>,
+}
+
+type LoopsByKey = std::collections::HashMap<(u8, usize, usize), Loop2>;
+
+impl Island {
+    /// The island's loops found a second time with the rounding of SolidCraft's main, only for
+    /// their areas to be compared ([`Listing`]): the corners the curves are cut at and the arcs
+    /// between them decide the last digits. Nothing is built from them.
+    fn as_main_finds(&self, sk: &Sketch) -> &LoopsByKey {
+        self.as_main.get_or_init(|| {
+            let (curves, max_edges) = &self.searched;
+            let again = rounding_as_main(|| island_drawn_once(sk, curves, *max_edges));
+            again.loops.into_iter().map(|l| (l.key, l.lp)).collect()
+        })
+    }
 }
 
 struct IslandLoop {
@@ -3970,7 +4059,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         }
         break whole;
     };
-    Island { loops, incomplete, whole, loose }
+    Island { loops, incomplete, whole, loose, searched: (curves.to_vec(), max_edges), as_main: OnceLock::new() }
 }
 
 /// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
@@ -4347,7 +4436,7 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
     let oriented_sources = |srcs: &[LoopSegSource], reverse: bool| -> Vec<LoopSegSource> {
         if reverse { srcs.iter().rev().map(LoopSegSource::reversed).collect() } else { srcs.to_vec() }
     };
-    let out: Vec<Profile> = loops
+    let mut out: Vec<Profile> = loops
         .iter()
         .enumerate()
         .map(|(i, (l, ids, _, complete_outer))| {
@@ -4384,52 +4473,84 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
                 complete_holes,
                 hull: OnceLock::new(),
                 outline: OnceLock::new(),
+                listing: Listing { loop_place: i, as_main: None },
             }
         })
         .collect();
-    in_list_order(sk, out)
-}
-
-/// The sketch's profiles, found in loop order, in the order the sketch lists them: by the first of
-/// their outer curves in sketch order, then largest first.
-fn in_list_order(sk: &Sketch, out: Vec<Profile>) -> Vec<Profile> {
-    let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
-    let first_curve = |p: &Profile| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX);
-    // Largest first for each first curve. Areas the same within the sketch's tolerance keep the
-    // loop order above (the order of each traced face's first edge): two lobes cut from the same
-    // curves are often mirror images, and the rounding in their areas must not decide which is
-    // listed first, as it did (a design picks profiles by their place in this list; #29898
-    // changed that rounding and so the order of such lobes, PF5292).
-    let mut keyed: Vec<(usize, usize, f64, Profile)> =
-        out.into_iter().enumerate().map(|(pos, p)| (first_curve(&p), pos, outer_length(&p.region.outer), p)).collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.3.area.total_cmp(&a.3.area)));
-    let mut start = 0;
-    while start < keyed.len() {
-        let mut end = start + 1;
-        while let (Some(a), Some(b)) = (keyed.get(end - 1), keyed.get(end)) {
-            if a.0 != b.0 || !areas_tie(a.3.area, b.3.area, a.2.max(b.2)) {
-                break;
+    // Of profiles of one size the last digits of the areas decide which is listed first, and designs
+    // pick by that place. They have to be main's digits, so those profiles alone, and only for the
+    // comparison, are found again with main's rounding (decision 258).
+    let as_main = |i: usize| -> Option<Loop2> {
+        let ((k, _), l) = all.get(i)?;
+        islands.get(*k)?.as_main_finds(sk).get(&l.key).cloned()
+    };
+    for tied in of_one_size(sk, &out) {
+        let regions: Option<Vec<Region2>> = tied
+            .iter()
+            .map(|&i| {
+                let outer = as_main(i)?;
+                let holes = kids_of.get(i)?.iter().map(|&k| as_main(k)).collect::<Option<Vec<_>>>()?;
+                Some(rounding_as_main(|| Region2 { outer: outer.ccw(), holes: holes.iter().map(|h| h.ccw().reversed()).collect() }))
+            })
+            .collect();
+        // Where main's rounding finds other loops, the areas as they are decide.
+        for (i, region) in tied.iter().zip(regions.into_iter().flatten()) {
+            if let Some(p) = out.get_mut(*i) {
+                p.listing.as_main = Some(Arc::new(region));
             }
-            end += 1;
         }
-        if let Some(run) = keyed.get_mut(start..end) {
-            run.sort_by_key(|x| x.1);
-        }
-        start = end;
     }
-    keyed.into_iter().map(|x| x.3).collect()
+    let order = listed(sk, &out, ListOrder::TODAY);
+    let mut out: Vec<Option<Profile>> = out.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| out.get_mut(i)?.take()).collect()
 }
 
-/// The length of a loop: the `size` the sketch's tolerance `1e-7 * (1 + size)` scales with.
-fn outer_length(l: &Loop2) -> f64 {
-    l.segs.iter().map(Seg2::length).sum()
+/// The first of a profile's outer curves in sketch order, for each of `profiles`.
+fn first_curves(sk: &Sketch, profiles: &[Profile]) -> Vec<usize> {
+    let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    profiles.iter().map(|p| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX)).collect()
 }
 
-/// Whether two areas are the same within the sketch's tolerance, `1e-7 * (1 + size)` of length
-/// for loops of length up to `size`, taken over that length: as [`without_repeated_loops`] tells
-/// a repeated loop by its area.
-fn areas_tie(a: f64, b: f64, size: f64) -> bool {
-    (a - b).abs() <= 1e-7 * (1.0 + size) * (1.0 + size)
+/// The runs of two or more `profiles` with one first curve and one area within the sketch's
+/// tolerance, `1e-7 * (1 + length)` taken over that length; each by its places in `profiles`.
+fn of_one_size(sk: &Sketch, profiles: &[Profile]) -> Vec<Vec<usize>> {
+    let mut sized: Vec<(usize, f64, usize)> =
+        first_curves(sk, profiles).into_iter().zip(profiles).enumerate().map(|(i, (first, p))| (first, p.area, i)).collect();
+    sized.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let near = |a: &(usize, f64, usize), b: &(usize, f64, usize)| {
+        let outline = |i: usize| profiles.get(i).map_or(0.0, |p| p.region.outer.segs.iter().map(Seg2::length).sum::<f64>());
+        a.0 == b.0 && {
+            let size = 1.0 + outline(a.2).max(outline(b.2));
+            (a.1 - b.1).abs() <= 1e-7 * size * size
+        }
+    };
+    sized.chunk_by(near).filter(|run| run.len() > 1).map(|run| run.iter().map(|x| x.2).collect()).collect()
+}
+
+/// The places in `profiles` (a sketch's own, whole list) in the order `order` lists them.
+pub fn listed(sk: &Sketch, profiles: &[Profile], order: ListOrder) -> Vec<usize> {
+    let (sums, rounding) = match order {
+        ListOrder::Areas { sums, rounding } => (sums, rounding),
+        ListOrder::TiesByLoop => (AreaSums::AboutFirstPoint, Rounding::Correct),
+    };
+    let by_loop = |i: usize| profiles.get(i).map_or(0, |p| p.listing.loop_place);
+    let mut keyed: Vec<(usize, f64, usize)> =
+        first_curves(sk, profiles).into_iter().zip(profiles).enumerate().map(|(i, (first, p))| (first, p.compared_area(sums, rounding), i)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(by_loop(a.2).cmp(&by_loop(b.2))));
+    let mut places: Vec<usize> = keyed.into_iter().map(|x| x.2).collect();
+    if order == ListOrder::TiesByLoop {
+        for mut run in of_one_size(sk, profiles) {
+            let mut at: Vec<usize> = places.iter().enumerate().filter(|(_, i)| run.contains(i)).map(|(at, _)| at).collect();
+            at.sort_unstable();
+            run.sort_by_key(|&i| by_loop(i));
+            for (at, i) in at.into_iter().zip(run) {
+                if let Some(place) = places.get_mut(at) {
+                    *place = i;
+                }
+            }
+        }
+    }
+    places
 }
 
 #[cfg(test)]
@@ -4449,7 +4570,7 @@ fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<
         .iter()
         .map(|&k| {
             let l = loop_of(k)?;
-            let size = outer_length(l);
+            let size: f64 = l.segs.iter().map(Seg2::length).sum();
             let outer = l.ccw();
             // Every point `same_region` measures on it, grown by twice its tolerance.
             let reach = solidcraft_math::sketch::segs_reach(&outer.segs, 2.0 * (1e-7 * (1.0 + size))).map(|(min, max)| Aabb2 { min, max });
@@ -4468,7 +4589,7 @@ fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<
         let Some(Some((rk, size, reach))) = loops.get(n) else { continue };
         let tol = 1e-7 * (1.0 + size);
         let ak = areas.get(n).copied().unwrap_or(0.0);
-        let close = |aj: f64| areas_tie(ak, aj, *size);
+        let close = |aj: f64| (ak - aj).abs() <= tol * (1.0 + size);
         // The loops just before this one in area order that are as large within the tolerance:
         // positions `lo..n`. With finite areas the ones that are not form a prefix.
         let before = areas.get(..n).unwrap_or(&[]);
@@ -6919,10 +7040,11 @@ mod tests {
                     complete_holes,
                     hull: OnceLock::new(),
                     outline: OnceLock::new(),
+                    listing: Listing { loop_place: i, as_main: None },
                 }
             })
             .collect();
-        in_list_order(sk, out)
+        listed(sk, &out, ListOrder::TODAY).into_iter().map(|i| out[i].clone()).collect()
     }
 
     /// Reference O(N^2) `without_repeats` matching the original linear scan verbatim.
@@ -7081,6 +7203,8 @@ mod tests {
                 incomplete: false,
                 whole: true,
                 loose: false,
+                searched: (Vec::new(), 0),
+                as_main: OnceLock::new(),
             }));
             curve_seq += 1;
             cid
@@ -7132,7 +7256,14 @@ mod tests {
         let mut with_nan = islands.clone();
         let mut nan_loop = IslandLoop::new(rect_loop(500.0, 0.0, 510.0, 10.0), vec!["nan".into()], 0, None, (1, curve_seq, 0));
         nan_loop.area = f64::NAN;
-        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true, loose: false }));
+        with_nan.push(Arc::new(Island {
+            loops: vec![nan_loop],
+            incomplete: false,
+            whole: true,
+            loose: false,
+            searched: (Vec::new(), 0),
+            as_main: OnceLock::new(),
+        }));
         assert_same(&assemble(&sk, &with_nan), &assemble_naive(&sk, &with_nan));
     }
 
@@ -8172,7 +8303,7 @@ mod tests {
         fn island_of(weight: usize) -> Arc<Island> {
             let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
             let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
-            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false })
+            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false, searched: (Vec::new(), 0), as_main: OnceLock::new() })
         }
 
         /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in
@@ -8327,40 +8458,93 @@ mod tests {
         }
     }
 
-    /// Two ellipses crossed at right angles about one centre (major 40, minor 20) cut the lens
-    /// where they overlap and four lobes of one area. The lens is listed first, the larger; the
-    /// lobes after it in one order wherever the drawing is: rounding in their areas, which
-    /// changes with the distance from the origin, never decides it (PF5292).
+    /// Six circles on the rim of a larger one, each cut by it into a piece inside and one outside:
+    /// all six inside pieces are of one size, and all outside ones. They are listed as SolidCraft
+    /// lists them (APP-196): the middles were read off what 0.60.2, and 0.64.0 and 0.77.0, extrude
+    /// for each place. 0.60.2 rounded with the system's C library, the nearest to correct rounding.
     #[test]
-    fn the_lobes_of_two_crossed_ellipses_are_listed_in_one_order_wherever_they_are() {
-        let lobes_at = |o: Vec2| {
+    fn the_pieces_of_circles_on_a_rim_are_listed_as_solidcraft_lists_them() {
+        let mut sk = Sketch::new();
+        for (x, y, r) in [
+            (0.0, 0.0, 182.0),
+            (46.0, 176.0, 4.2),
+            (-46.0, 176.0, 4.2),
+            (46.0, -176.0, 4.2),
+            (-46.0, -176.0, 4.2),
+            (176.0, 46.0, 4.2),
+            (-176.0, 46.0, 4.2),
+        ] {
+            let c = sk.add_point(Vec2::new(x, y), None).unwrap();
+            sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+        }
+        let profiles = find_profiles(&sk);
+        let middles = |order: ListOrder| -> Vec<Vec2> { listed(&sk, &profiles, order).iter().skip(1).map(|&i| profiles[i].centroid).collect() };
+        let (ax, ay, bx, by) = (45.94, 174.45, 46.07, 177.59);
+        let since_0_64_0 =
+            [(ay, ax), (-ax, ay), (ax, -ay), (ax, ay), (-ax, -ay), (-ay, ax), (-bx, by), (by, bx), (bx, -by), (bx, by), (-by, bx), (-bx, -by)];
+        let of_0_60_2 =
+            [(ax, ay), (ay, ax), (-ax, ay), (-ax, -ay), (-ay, ax), (ax, -ay), (bx, -by), (-by, bx), (by, bx), (-bx, by), (-bx, -by), (bx, by)];
+        assert_eq!(listed(&sk, &profiles, ListOrder::TODAY), (0..13).collect::<Vec<_>>());
+        for (order, want) in
+            [(ListOrder::TODAY, since_0_64_0), (ListOrder::Areas { sums: AreaSums::AboutOrigin, rounding: Rounding::Correct }, of_0_60_2)]
+        {
+            let got = middles(order);
+            assert_eq!(got.len(), want.len(), "{order:?}");
+            for (place, (m, (x, y))) in got.iter().zip(want).enumerate() {
+                assert!(m.dist(Vec2::new(x, y)) < 0.05, "{order:?}, place {}: {m:?}, not ({x}, {y})", place + 1);
+            }
+        }
+        // Only the areas compared are main's: what is built is the search's own.
+        for p in &profiles {
+            assert_eq!(p.area.to_bits(), p.region.area().to_bits());
+        }
+        assert!(profiles[1..].iter().all(|p| p.listing.as_main.is_some()));
+        assert!(profiles[0].listing.as_main.is_none());
+    }
+
+    /// Two ellipses crossed at right angles about one centre (half axes 40 and 20) cut the lens
+    /// where they overlap and four lobes of one area. The lens is listed first, the larger; the
+    /// lobes after it as SolidCraft lists them since 0.62.0, by the rounding of their areas, so a
+    /// pick by place saved there takes the same lobe here (APP-196). The sides were read off the
+    /// lobes that 0.62.0, 0.64.0, 0.76.0 and 0.77.0 extrude, which all agree.
+    #[test]
+    fn the_lobes_of_two_crossed_ellipses_are_listed_as_solidcraft_lists_them() {
+        for (o, want) in [
+            ([0.0, 0.0], ["-x", "-y", "+x", "+y"]),
+            ([1.0, 0.0], ["-y", "+y", "-x", "+x"]),
+            ([100.0, 70.0], ["-x", "+x", "+y", "-y"]),
+            ([-35.0, 12.0], ["-y", "+y", "-x", "+x"]),
+            ([137.31, -52.77], ["+y", "-y", "+x", "-x"]),
+        ] {
+            let o = Vec2::new(o[0], o[1]);
             let mut sk = Sketch::new();
             for m in [Vec2::new(0.0, 40.0), Vec2::new(40.0, 0.0)] {
                 let c = sk.add_point(o, None).unwrap();
                 let m = sk.add_point(o + m, None).unwrap();
                 sk.add_curve(CurveKind::Ellipse { c, m, r: 20.0 }, None).unwrap();
             }
-            find_profiles(&sk)
-        };
-        let order = |o: Vec2| -> Vec<(i64, i64)> {
-            let profiles = lobes_at(o);
+            let profiles = find_profiles(&sk);
             assert_eq!(profiles.len(), 5, "at {o:?}");
             // Centres are of the loops drawn to 1e-3.
             assert!((profiles[0].centroid - o).length() < 1e-3, "at {o:?}: the lens first, centre {:?}", profiles[0].centroid - o);
-            let lobe = profiles[1].area;
-            for p in &profiles[1..] {
-                assert!((p.area - lobe).abs() < 1e-6 * lobe, "at {o:?}: lobe areas {} and {lobe}", p.area);
-            }
-            assert!(profiles[0].area > lobe, "at {o:?}: lens {} lobe {lobe}", profiles[0].area);
-            // Each lobe by the side of the centre it lies on.
-            profiles[1..].iter().map(|p| ((p.centroid.x - o.x).round() as i64 / 10, (p.centroid.y - o.y).round() as i64 / 10)).collect()
-        };
-        let here = order(Vec2::ZERO);
-        // +y, -x, -y, +x: the order of the traced faces' first edges, as before #29898.
-        assert_eq!(here, [(0, 2), (-2, 0), (0, -2), (2, 0)]);
-        for far in [1e3, 1e5, 1e6] {
-            assert_eq!(order(Vec2::new(far, 0.7 * far)), here, "{far}");
-            assert_eq!(order(Vec2::new(-0.3 * far, far)), here, "{far}");
+            let sides: Vec<&str> = profiles[1..]
+                .iter()
+                .map(|p| {
+                    let d = p.centroid - o;
+                    if d.x.abs() > d.y.abs() {
+                        if d.x > 0.0 { "+x" } else { "-x" }
+                    } else if d.y > 0.0 {
+                        "+y"
+                    } else {
+                        "-y"
+                    }
+                })
+                .collect();
+            assert_eq!(sides, want, "at {o:?}");
+            // The loops themselves are found in one order wherever the drawing is.
+            let mut by_loop: Vec<(usize, &str)> = profiles[1..].iter().map(|p| p.listing.loop_place).zip(sides).collect();
+            by_loop.sort_unstable();
+            assert_eq!(by_loop.iter().map(|l| l.1).collect::<Vec<_>>(), ["+y", "-x", "-y", "+x"], "at {o:?}");
         }
     }
 

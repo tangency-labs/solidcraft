@@ -3309,7 +3309,7 @@ impl Session {
         validation: solidcraft_kernel::Validation,
         adopt: fn(&Document, &solidcraft_doc::SavedModel) -> solidcraft_doc::Result<solidcraft_doc::Model>,
     ) -> std::result::Result<Self, Box<Document>> {
-        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || !doc.faces_renumbered.is_empty() {
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || !doc.faces_renumbered.is_empty() || !doc.regions_to_check.is_empty() {
             return Err(Box::new(doc));
         }
         solidcraft_io::vfs::install_checks();
@@ -10175,6 +10175,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         // Read by an open alone, when it compares its rebuild with the saved model.
         midsurface_facing_unsaid: _,
+        // Said beside a feature's result, never an input.
+        regions_to_check: _,
         copied_bodies: _,
         body_name_log: _,
         param_name_log: _,

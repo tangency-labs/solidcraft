@@ -70,7 +70,9 @@ impl Family {
 ///
 /// 1: Delete Face no longer takes a face along that keeps a closed rim (decision 245), and an inside
 /// round past both of its legs is refused (decision 256).
-const OWN: u32 = 1;
+/// 2: regions of one area are listed in another order, and the bodies made of them named by it
+/// (decision 258).
+const OWN: u32 = 2;
 
 /// This build's number for `family`: the first eight hex digits of scx's results epoch, plus [`OWN`].
 #[must_use]

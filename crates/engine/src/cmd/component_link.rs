@@ -3227,7 +3227,8 @@ fn evaluate_parsed_design(
     EVALUATED.with(|n| n.set(n.get() + 1));
     // The evaluation cache serializes the repaired document, so retain the notes from
     // the source bytes before adopting its cached document.
-    let mut load_warnings: Vec<String> = doc.load_warnings.iter().map(|note| format!("{}: {note}", doc.name)).collect();
+    let mut load_warnings: Vec<String> =
+        doc.load_warnings.iter().cloned().chain(doc.regions_to_check_said()).map(|note| format!("{}: {note}", doc.name)).collect();
     let file = source.file();
     let store = if reuse && saved.is_none() && configuration.is_none() && doc.links.is_empty() {
         file.and_then(|f| linked_evaluation(f, bytes))

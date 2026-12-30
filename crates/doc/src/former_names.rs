@@ -58,6 +58,8 @@ struct Reading {
     drawings: Vec<Drawing>,
     /// What to say of references that must be picked again.
     warnings: Vec<String>,
+    /// [`Document::regions_to_check`] of the design.
+    regions_to_check: crate::RegionsToCheck,
     /// A step has already brought every reference to today's numbers.
     followed: bool,
     /// The format number the design was saved with.
@@ -75,11 +77,34 @@ thread_local! {
 /// Run `upgrade` with `drawings` in reach of its steps, which rewrite the references they hold in
 /// the same step as the design's own. Gives the drawings back, and what to say of references to
 /// pick again.
-pub(crate) fn with_drawings<T>(drawings: Vec<Drawing>, upgrade: impl FnOnce() -> crate::Result<T>) -> crate::Result<(T, Vec<Drawing>, Vec<String>)> {
+pub(crate) fn with_drawings<T>(drawings: Vec<Drawing>, upgrade: impl FnOnce() -> crate::Result<T>) -> crate::Result<(T, Vec<Drawing>, ToSay)> {
     READING.with(|r| *r.borrow_mut() = Reading { drawings, ..Reading::default() });
     let done = upgrade();
     let reading = READING.with(RefCell::take);
-    done.map(|done| (done, reading.drawings, reading.warnings))
+    done.map(|done| (done, reading.drawings, ToSay { warnings: reading.warnings, regions_to_check: reading.regions_to_check }))
+}
+
+/// What the steps of an upgrade leave to say about the design.
+#[derive(Default)]
+pub(crate) struct ToSay {
+    /// Of references that must be picked again.
+    pub(crate) warnings: Vec<String>,
+    /// See [`Document::regions_to_check`].
+    pub(crate) regions_to_check: crate::RegionsToCheck,
+}
+
+impl ToSay {
+    pub(crate) fn say(self, d: &mut Document) {
+        d.load_warnings.extend(self.warnings);
+        d.regions_to_check = self.regions_to_check;
+    }
+}
+
+/// Notes that `feature` of the design being read picks the regions at the places `at` of `sketch`
+/// for want of knowing better ([`Document::regions_to_check`]). Said again, it is the same note:
+/// a step may follow the picks of one design twice ([`crate::format::typed_for_upgrade`]).
+pub(crate) fn check_regions(feature: u64, sketch: u64, at: impl IntoIterator<Item = usize>) {
+    READING.with(|r| r.borrow_mut().regions_to_check.entry(feature).or_default().extend(at.into_iter().map(|place| (sketch, place))));
 }
 
 /// Says that the design being read was saved with format number `version` and the pending changes `applied`.

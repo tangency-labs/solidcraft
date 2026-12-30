@@ -3980,11 +3980,11 @@ impl UpgradeEvaluation {
     pub(crate) fn upgrading_drawings<T>(
         drawings: Vec<crate::drawing::Drawing>,
         upgrade: impl FnOnce() -> crate::Result<T>,
-    ) -> crate::Result<(UpgradeEvaluation, T, Vec<crate::drawing::Drawing>, Vec<String>)> {
+    ) -> crate::Result<(UpgradeEvaluation, T, Vec<crate::drawing::Drawing>, crate::former_names::ToSay)> {
         UPGRADE_EVALUATION.with(|slot| slot.borrow_mut().take());
         let done = crate::former_names::with_drawings(drawings, upgrade);
         let made = UPGRADE_EVALUATION.with(|slot| slot.borrow_mut().take());
-        done.map(|(told, drawings, warnings)| (UpgradeEvaluation(Arc::new(std::sync::Mutex::new(made))), told, drawings, warnings))
+        done.map(|(told, drawings, to_say)| (UpgradeEvaluation(Arc::new(std::sync::Mutex::new(made))), told, drawings, to_say))
     }
 
     /// Hand `model`'s results on from a format step to the document being read
@@ -15825,6 +15825,9 @@ impl Model {
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }
+                // Not in the cached result: how the design was opened says it, not what was built.
+                let (warning, location) =
+                    if error.is_none() { doc.with_regions_to_check(f, &before, warning, location) } else { (warning, location) };
                 // Not in the cached result: its notes follow the sketches as they are now (`renote`
                 // below).
                 reuse &= error.is_some() == unkept_error;
