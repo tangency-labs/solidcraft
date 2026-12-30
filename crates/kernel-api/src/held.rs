@@ -1637,7 +1637,8 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// kernel can't build the loft asked for (connectors beside three rails, say); `None` only
     /// where it doesn't follow a setting that keeps an older design's shape
     /// (`homogeneous_spacing`, `control_point_ends`, [`crate::RailFit::LeaningWarp`]) or takes no
-    /// such lofts at all: the router runs solidcore's.
+    /// such lofts at all: the router runs solidcore's. A setting this kernel doesn't follow is never
+    /// ignored: it gives an error or `None`.
     fn loft_shaped(
         &self,
         _sections: &[(crate::Plane, crate::Loop2)],
@@ -1651,7 +1652,9 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
 
     /// [`HeldKernel::loft_regions`] whose shape is set, `joins` and `shape` as in
     /// [`HeldKernel::loft_shaped`], the segments of a region numbered outer loop then holes.
-    /// `None`: the router runs solidcore's.
+    /// An error where this kernel can't build the loft asked for, `None` as
+    /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
+    /// error or `None`.
     fn loft_regions_shaped(
         &self,
         _sections: &[(crate::Plane, crate::Region2)],
@@ -1664,8 +1667,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// [`HeldKernel::loft_sheet`] whose shape is set: `joins` has a list for each section, as
     /// [`HeldKernel::loft_shaped`] reads its own. `faced`: the walls face out of the region closed
     /// sections bound, and along an open section's direction crossed with its plane's normal; off,
-    /// each along its surface's own normal, as designs saved before `faced` have it. `None`: the
-    /// router runs solidcore's.
+    /// each along its surface's own normal, as designs saved before `faced` have it.
+    /// An error where this kernel can't build the loft asked for, `None` as
+    /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
+    /// error or `None`.
     fn loft_sheet_shaped(
         &self,
         _sections: &[(crate::Plane, Vec<crate::Seg2>)],
@@ -1682,8 +1687,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// their section square to its plane, each with the continuity `shape` gives it (one at least
     /// is above G0). `crown` (-0.9 to 3) says how fast each end leaves: 0 at the speed of the
     /// straight way to the next section. Of `shape` only `continuity`, `homogeneous_spacing`,
-    /// `control_point_ends` and `steady_halves` count here: the rest is as by default. `None`: the
-    /// router runs solidcore's.
+    /// `control_point_ends` and `steady_halves` count here: the rest is as by default.
+    /// An error where this kernel can't build the loft asked for, `None` as
+    /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
+    /// error or `None`.
     fn loft_sheet_square_ends(
         &self,
         _sections: &[(crate::Plane, Vec<crate::Seg2>)],
@@ -1713,7 +1720,10 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// [`HeldKernel::loft_sheet_shaped`] through sections that need not be planar, along rails or
     /// paired by connectors (`guides`). A section in space is one curve for each piece of its path,
     /// whatever `joins` says of it. `homogeneous_spacing` and `steady_halves` as in
-    /// [`crate::op_values::LoftShape`]. `None`: the router runs solidcore's.
+    /// [`crate::op_values::LoftShape`].
+    /// An error where this kernel can't build the loft asked for, `None` as
+    /// [`HeldKernel::loft_shaped`] says; a setting it doesn't follow is never ignored: it gives an
+    /// error or `None`.
     fn loft_sheet_space(
         &self,
         _sections: &[crate::op_values::SpaceLoftSection],
