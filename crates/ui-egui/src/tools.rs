@@ -23,6 +23,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_left",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.roll_right",
+            reason: "turns the view one step and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "assembly.clash_review.save_check",
             reason: "checks every body with the values given and saves what it found",
         })
