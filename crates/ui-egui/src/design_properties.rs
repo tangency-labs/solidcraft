@@ -261,7 +261,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let label = crate::bom_panel::field_label(key);
                 let Some(field) = d.fields.get_mut(i) else { continue };
                 if key == FINISH {
-                    ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "part_properties", field, ui_kit::scrollable_text_field));
+                    ui_kit::row(ui, label, |ui| {
+                        crate::finish_field::editor(ui, "part_properties", field, &mut app.preferences.own_finishes, ui_kit::scrollable_text_field)
+                    });
                 } else {
                     ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
                 }
@@ -280,7 +282,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 if key == DESCRIPTION {
                     ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
                 } else if key == FINISH {
-                    ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field, ui_kit::scrollable_text_field));
+                    ui_kit::row(ui, label, |ui| {
+                        crate::finish_field::editor(ui, "design_properties", field, &mut app.preferences.own_finishes, ui_kit::scrollable_text_field)
+                    });
                 } else {
                     ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
                 }
@@ -1757,6 +1761,71 @@ mod tests {
         assert_eq!(draft.changes().get("finish"), Some(&json!(stored)));
         h.step(&json!({"widget": "OK"})).unwrap();
         assert_eq!(h.app.session.doc.metadata.text("finish"), Some(stored.as_str()));
+    }
+
+    /// #36066: a finish typed in the field joins the user's own list, at the top of the Finish menu
+    /// of every design, where it is moved and removed. The list stays open meanwhile.
+    #[test]
+    fn a_users_own_finishes_are_added_moved_and_removed_in_the_list() {
+        let click = |h: &mut Harness, handle: &str| {
+            h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+            h.frames(2);
+        };
+        let open_list = |h: &mut Harness| {
+            h.step(&json!({"widget": "Choose"})).unwrap();
+            h.frames(2);
+        };
+        let own = |h: &Harness| h.app.preferences.own_finishes.clone();
+        let mut h = Harness::new();
+        h.step(&json!({"start": "document.metadata"})).unwrap();
+        h.frames(2);
+        open_list(&mut h);
+        click(&mut h, "finish:own_add");
+        assert!(own(&h).is_empty(), "nothing typed, nothing to add");
+        h.step(&json!({"key": "Escape"})).unwrap();
+
+        for typed in ["BRUT", " ZINGAGE ", "ZINGAGE", "PEINT. RAL9001", "Mill finish"] {
+            let field = solidcraft_ui_registry::rect_of("dialog:widget:Finish").unwrap().center();
+            h.step(&json!({"click": [field.x, field.y]})).unwrap();
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": typed})).unwrap();
+            h.frames(2);
+            open_list(&mut h);
+            click(&mut h, "finish:own_add");
+            assert!(h.widget("Powder coat, RAL 9005, matt").is_some(), "the list stays open");
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.frames(2);
+        }
+        assert_eq!(own(&h), ["BRUT", "ZINGAGE", "PEINT. RAL9001"], "each once, and no common finish");
+
+        open_list(&mut h);
+        click(&mut h, "finish:own_up:2");
+        assert_eq!(own(&h), ["BRUT", "PEINT. RAL9001", "ZINGAGE"]);
+        click(&mut h, "finish:own_down:0");
+        assert_eq!(own(&h), ["PEINT. RAL9001", "BRUT", "ZINGAGE"]);
+        click(&mut h, "finish:own_up:0");
+        click(&mut h, "finish:own_down:2");
+        assert_eq!(own(&h), ["PEINT. RAL9001", "BRUT", "ZINGAGE"], "the ends stay");
+        click(&mut h, "finish:own_remove:1");
+        assert_eq!(own(&h), ["PEINT. RAL9001", "ZINGAGE"]);
+
+        // A pick fills the field in, and is the design's finish once OK is pressed.
+        click(&mut h, "dialog:Finish:ZINGAGE");
+        assert!(h.widget("Powder coat, RAL 9005, matt").is_none(), "a pick closes the list");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.text("finish"), Some("ZINGAGE"));
+        assert_eq!(h.app.session.undo.len(), 1, "the list itself is the user's, not the design's");
+
+        // A right-to-left finish is listed in display order, like the common ones, and stored as typed.
+        let hebrew = "ציפוי אבץ כחול";
+        h.app.preferences.own_finishes.push(hebrew.into());
+        h.step(&json!({"start": "document.metadata"})).unwrap();
+        h.frames(2);
+        open_list(&mut h);
+        assert!(h.widget(&solidcraft_ui_text::bidi::visual(hebrew)).is_some());
+        click(&mut h, &format!("dialog:Finish:{hebrew}"));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.text("finish"), Some(hebrew));
     }
 
     /// #12218: an inertia cell reads as its entry and value; a row whose label does not name each
