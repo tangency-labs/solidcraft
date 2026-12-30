@@ -3343,7 +3343,7 @@ fn witness(
         let Some(q) = on_face? else {
             continue;
         };
-        let Some(located) = ignored(p1::classify_point_editing_disabled(
+        let Some(located) = ignored(p1::classify_point_unedited(
             opposite_k,
             &query,
             opposite,
@@ -3408,7 +3408,7 @@ fn strip_region(
         return Ok(witness.region);
     }
     let query = BrepQuery::of_brep(opposite);
-    let located = ignored(p1::classify_point_editing_disabled(
+    let located = ignored(p1::classify_point_unedited(
         opposite_k,
         &query,
         opposite,
@@ -3927,7 +3927,7 @@ fn classify_remaining(
                 // says nothing about the side the face lies on, and a ray fired from it
                 // along an edge of that boundary (lying in its coplanar faces) can miss its
                 // start and report the region beyond.
-                let located = ignored(p1::classify_point_editing_disabled(
+                let located = ignored(p1::classify_point_unedited(
                     opposite_k,
                     &query,
                     opposite,
@@ -5773,6 +5773,13 @@ fn manifold_boolean_transformed(
                 .other
                 .as_deref()
                 .map(|k| k.caches.origin_shift_scale.replace(shift_scale));
+            // (#40674) and where that frame's origin lies in the model
+            let back = inverse_shift.map_or([0.0; 3], |xfm| xfm.origin().to_array());
+            let back_primary = kernels.primary.caches.origin_shift_back.replace(back);
+            let back_other = kernels
+                .other
+                .as_deref()
+                .map(|k| k.caches.origin_shift_back.replace(back));
             let out = manifold_boolean_translated(
                 kernels,
                 primary,
@@ -5788,6 +5795,10 @@ fn manifold_boolean_transformed(
             kernels.primary.caches.origin_shift_scale.set(prev_primary);
             if let (Some(k), Some(prev)) = (kernels.other.as_deref(), prev_other) {
                 k.caches.origin_shift_scale.set(prev);
+            }
+            kernels.primary.caches.origin_shift_back.set(back_primary);
+            if let (Some(k), Some(back)) = (kernels.other.as_deref(), back_other) {
+                k.caches.origin_shift_back.set(back);
             }
             out
         },

@@ -203,6 +203,8 @@ const NO_READ_BACK: &[&str] = &[];
 /// `thin_plate_spline_round.step` 1.0166965944475413e-4 -> 1.0164963260401626e-4,
 /// `thread_crest_band.step` 7.33824834479552e-5 -> 7.332980942880122e-5 and
 /// `torus_ring_flat_one_loop.step` 2.5115022963742735e-4 -> 2.512526447711912e-4.
+/// The same four move with #42762, which gives such an edge 1e-9 mm of room over its proved gap.
+/// Measured the same way, again only line #8 differs, and each number is 2e-9 higher.
 /// The gap between an edge and its pcurve is now also measured in the middle of each of a spline's
 /// knot spans, where the kernel does not prove it (#42078). Measured as the exports' text just
 /// before and just after, three rows move, in line #8 alone, the uncertainty, which is the widest
@@ -218,6 +220,13 @@ const NO_READ_BACK: &[&str] = &[];
 /// the edge's tolerance stays the file's 2e-5 mm. Worked out from the exported text alone,
 /// at 20,001 equal parameters, the circle was up to 9.68e-5 mm from its face with 65 points and is
 /// up to 9.66e-6 mm from it with 201 (4.14e-2 mm with the row's plain straight line).
+///
+/// Three of the four above move again with #41474, which also bounds such an edge's gap from the first
+/// point of each of its pieces. Measured from exports of `main` and of the change on it, only line #8
+/// differs, the uncertainty, which is the widest edge tolerance, and each number is smaller:
+/// `thin_plate_spline_round.step` 0.00010165163260401627 -> 0.0001016516319878198,
+/// `thread_crest_band.step` 7.333180942880123e-5 -> 7.333180937727364e-5 and
+/// `torus_ring_flat_one_loop.step` 0.00025125464477119115 -> 0.00025125464476862826.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -278,7 +287,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "5b50e1879221c959"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
-    ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "1b02925e83a3c728"),
+    ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "4dfddae543204a57"),
     ("tests/step-regressions/block_edge_off_its_face.step", "ec77aad46e4d67cd"),
     ("tests/step-regressions/block_hole_two_half_arc_rims.step", "7f4a648928f0c5a8"),
     ("tests/step-regressions/block_hole_two_half_arc_rims_reversed.step", "ff13e4841fd6b528"),
@@ -313,13 +322,13 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),
     ("tests/step-regressions/swept_tube_last_wall.step", "859cd35314121f80"),
-    ("tests/step-regressions/thin_plate_spline_round.step", "e2c2aff6472564c0"),
-    ("tests/step-regressions/thread_crest_band.step", "df602fc71da1ab8b"),
+    ("tests/step-regressions/thin_plate_spline_round.step", "3ef3d510dd105771"),
+    ("tests/step-regressions/thread_crest_band.step", "97a4347aabcb072c"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "e5d0198ee2d623fa"),
     ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
     ("tests/step-regressions/torus_patch_and_rest.step", "5e60327182b61bc7"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6193a62e16430f82"),
-    ("tests/step-regressions/torus_ring_flat_one_loop.step", "3d7070cb53c4fd33"),
+    ("tests/step-regressions/torus_ring_flat_one_loop.step", "293ba4dc4efc5ca2"),
     ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "7849cb9448066ed5"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "755d089ebdf2a70c"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
@@ -419,7 +428,7 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     // `2f95767146353f33`, while `DIGESTS` pins the live Linux digest, which the importer's changes since then moved.
     if name == "tests/step-regressions/thread_crest_band.step" {
         assert_eq!(digest(&bytes), "2f95767146353f33", "{name}: fixed input export changed");
-        return Some("df602fc71da1ab8b".to_string());
+        return Some("97a4347aabcb072c".to_string());
     }
     Some(digest(&bytes))
 }
