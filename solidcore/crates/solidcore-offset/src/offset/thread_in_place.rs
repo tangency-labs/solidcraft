@@ -601,6 +601,12 @@ impl<'a> Thread<'a> {
         }))
     }
 
+    /// The farthest a new edge may lie from a face beside it: an edge's tolerance is at least twice
+    /// that ([`set_uv_trim_curve`]), and none may grow ([`apply`]).
+    fn most_gap(&self) -> f64 {
+        self.tolerance / 2.0
+    }
+
     /// The one curve in which the chain's flank and end meet between the lands, and whether the
     /// flank's profile runs inwards. Its ends are the corners.
     fn end_curve(&self, k: &Kernel, chain: &Chain) -> Result<Option<(bool, SurfaceIntersection)>> {
@@ -627,7 +633,7 @@ impl<'a> Thread<'a> {
             source,
             net,
             &net.natural_uv_domain_with_nurb(k)?,
-            [lift, self.tolerance],
+            [lift, self.most_gap()],
             true,
         )?;
         Ok(section.map(|section| (from > to, section)))
@@ -834,8 +840,8 @@ impl<'a> Thread<'a> {
             return Ok(None);
         }
         // (a net's own distance from its definition counts, and grows with the thread and with each
-        // move: one that leaves no room under a quarter of the tolerance is held to the whole)
-        for most in [self.tolerance / 4.0, self.tolerance] {
+        // move: one that leaves no room under a quarter of the tolerance is held to the most there is)
+        for most in [self.tolerance / 4.0, self.most_gap()] {
             let section = flank.surface.offset_screw_cylinder_section(
                 k,
                 &flank.domain(flank.p, [from, to]),
