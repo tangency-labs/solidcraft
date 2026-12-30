@@ -911,7 +911,7 @@ fn a_plane_moves_with_its_annotations_and_is_not_tilted_when_a_dimension_would_c
     assert_eq!(edit(&mut s, json!({"on": {"view": "right"}})), json!(["on"]));
     assert_eq!(s.doc.annotations.planes[0].datums[0].id, datum.as_u64().unwrap());
     assert!((at(&s)[0]).abs() < 1e-9 && (at(&s)[1] + 10.0).abs() < 1e-9, "{:?}", at(&s));
-    s.undo().unwrap();
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!(at(&s), [10.0, -10.0]);
 
     let corners = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [80, 0, 0], "body": "Box"}]);
@@ -933,11 +933,11 @@ fn a_plane_moves_with_its_annotations_and_is_not_tilted_when_a_dimension_would_c
     assert_eq!(crate::plane_offset(&s.doc.annotations.planes[0].on), 20.0);
     assert_eq!(texts(&mut s), values);
     assert_eq!(s.doc.named_views, views);
-    s.undo().unwrap();
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!(edit(&mut s, json!({"offset_mm": 0})), json!(["on"]));
     assert_eq!(s.doc.annotations.planes[0].on, before.planes[0].on);
-    s.undo().unwrap();
-    s.undo().unwrap();
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.annotations, before);
 
     // From the right the plane sees no width, and the hole's rim edge on: refused, both named.
@@ -995,7 +995,7 @@ fn a_datum_and_a_frame_move_to_another_plane_and_stay_what_they_are() {
     let list = run(&mut s, "annotation.list", json!({"plane": front}));
     assert!(list["items"].as_array().unwrap().iter().all(|i| i["status"] == "ok"), "{list}");
     assert_eq!(run(&mut s, "annotation.move", json!({"items": [datum_a], "plane": front}))["moved"], json!([]));
-    s.undo().unwrap();
+    run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.annotations, before);
 
     // A plane belongs to one component.
