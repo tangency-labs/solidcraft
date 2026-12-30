@@ -1,0 +1,32 @@
+{
+  "es": {
+    "cmd.annotation.graphics.read": "Revisar texto PMI dibujado",
+    "cmd.annotation.zone.save_check": "Guardar comprobación de planitud",
+    "cmd.drawing_sketch_line_weight": "Grosor de línea del boceto",
+    "cmd.occurrence_rename": "Renombrar instancia",
+    "diagnostic.shell_metal_over_opening": "hay metal sobre la abertura cerca de {point}; la dirección Dentro mantiene la abertura libre",
+    "file.open.no_chooser": "No se puede abrir ninguna ventana de archivos: el servicio de archivos del escritorio (xdg-desktop-portal) no está en marcha y zenity no está instalado. Instala uno de los dos e inténtalo de nuevo.",
+    "prefs.default_units_for_imports": "Abrir STEP y otros archivos en las unidades de los diseños nuevos",
+    "prefs.default_units_for_imports_tip": "Un archivo STEP, de malla, DXF u otro que abras se convierte en un diseño en las unidades de los diseños nuevos. Desactivado: se convierte en un diseño en mm. Las piezas conservan su tamaño en ambos casos. No se aplica a los archivos que abre un complemento de importación, ni a los STEP abiertos con Guardar como archivos separados.",
+    "scale.to_size": "A tamaño",
+    "ui.auto_constrain_stopped": "AutoConstrain llegó a su límite antes de probarlo todo (grados de libertad restantes: {count}). Ejecútalo de nuevo para continuar",
+    "ui.components_from_bodies_history": "Llevar el historial",
+    "ui.components_from_bodies_history_hint": "Las operaciones y los bocetos que construyeron cada cuerpo pasan también a su componente. El historial del que depende otra cosa se queda donde está, y un mensaje explica por qué.",
+    "ui.copy_move": "Copiar/Mover",
+    "ui.drawing_select_other.centre_circle": "Círculo central",
+    "ui.drawing_select_other.symbol": "Símbolo",
+    "ui.drawing_settings.layer_centre": "Líneas de centro",
+    "ui.drawing_settings.layer_dimension": "Cotas y notas",
+    "ui.drawing_settings.layer_hatching": "Sombreado de corte",
+    "ui.drawing_settings.layer_hidden": "Aristas ocultas",
+    "ui.drawing_settings.layer_section_line": "Líneas de sección",
+    "ui.drawing_settings.layer_section_outline": "Contornos de corte",
+    "ui.drawing_settings.layer_sketch": "Líneas de boceto",
+    "ui.drawing_settings.layer_tangent": "Aristas tangentes",
+    "ui.drawing_settings.layer_visible": "Aristas visibles",
+    "ui.drawing_settings.line_weight_hint": "{width} (grupo de línea)",
+    "ui.drawing_settings.line_weights": "Grosores de línea",
+    "ui.drawing_settings.line_weights_help": "Un grosor para cada tipo de línea, en mm o pulgadas (0.014 in), dibujado en la hoja y en toda exportación. Deja uno vacío para usar el del grupo de línea. Los contornos de corte solo se dibujan con un grosor propio. Una plantilla los conserva.",
+    "ui.end_plate.flip": "Girar 180°"
+  }
+}
