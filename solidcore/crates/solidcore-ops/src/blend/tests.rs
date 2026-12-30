@@ -977,9 +977,12 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
     for r in [0.5, 1.0] {
         let out = part.copy().unwrap();
         blend(&out, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
-        assert!(left_sharp(&part, &[foot], &out).unwrap(), "{r}");
-        assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
-        assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
+        assert!(left_sharp(&part, &[foot], &out).unwrap().is_some(), "{r}");
+        assert!(
+            left_sharp(&part, &[top, foot], &out).unwrap().is_some(),
+            "{r}"
+        );
+        assert!(left_sharp(&part, &[top], &out).unwrap().is_none(), "{r}");
     }
 }
 
@@ -1077,6 +1080,35 @@ fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
         width < asked && (asked - 1.5).abs() < 1e-9,
         "{width} of {asked}"
     );
+}
+
+/// A box's top front edge, from (0, 0, 10) to (20, 0, 10), against another box with an edge
+/// from (10, -5, 10) to (10, 5, 10): the two cross at each other's middle, and neither runs
+/// along the other. Against the box itself the edge is named, by its place among those asked.
+#[test]
+fn an_edge_crossing_a_picked_edge_at_its_middle_does_not_leave_it_sharp() {
+    let part = crate::make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let across = crate::make_box([10.0, -5.0, 5.0], [20.0, 10.0, 5.0]).unwrap();
+    let [back, front] = [10.0, 0.0].map(|y| {
+        measure_body("box_edge", &part, |k, b| {
+            let q = Vec3::new(5.0, y, 10.0);
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    assert_eq!(left_sharp(&part, &[front], &across).unwrap(), None);
+    assert_eq!(
+        left_sharp(&part, &[back, front], &part.copy().unwrap()).unwrap(),
+        Some(0)
+    );
+    assert_eq!(left_sharp(&part, &[front], &part).unwrap(), Some(0));
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are

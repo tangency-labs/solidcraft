@@ -8153,7 +8153,8 @@ fn blend_routes(
                     });
                 }
                 // a foot left open and the step not built at this size (one of its blends
-                // too large, or none left of one built without the walls): too large, and no
+                // too large, or none left of one built without the walls), or a picked edge
+                // left sharp by the walls given back: too large, and no
                 // size named (the kernel's refusal says no size fits, or estimates one for
                 // the face without its narrowing)
                 Ok(Some(round_into_wall::IntoWalls::TooLarge { at, why })) => {
@@ -9531,7 +9532,7 @@ fn sides_in_turns(
         return Ok(None);
     };
     // the last word: a chain is rounded whole or not at all
-    if left_sharp(body, &places, &out)? {
+    if left_sharp(body, &places, &out)?.is_some() {
         return Ok(None);
     }
     if !body.take_from_unchanged(&out, seen) {
@@ -9544,16 +9545,32 @@ fn sides_in_turns(
     }))
 }
 
-/// Whether a sharp edge of `out` still runs along one of the edges of `body` at `places` in its
-/// edge list: that edge did not get its round, or not along its whole length. A round takes an
-/// outside edge off the surface and buries an inside one, so no point of a rounded edge is left
-/// on a crease; an edge a neighbouring round consumed leaves none either. A piece left sharp
-/// lies on its edge, so it holds the edge's middle or has its own middle on the edge.
+/// Which of the edges of `body` at `places` in its edge list, as the first one's place in
+/// `places`, a sharp edge of `out` still runs along: that edge did not get its blend, or not
+/// along its whole length. A blend takes an outside edge off the surface and buries an inside
+/// one, so no point of a blended edge is left on a crease; an edge a neighbouring blend consumed
+/// leaves none either. A piece left sharp lies on its edge, so it holds the edge's middle or has
+/// its own middle on the edge, and a quarter point of one of the two lies on the other: an edge
+/// that only crosses there is none.
 ///
 /// # Errors
-/// The kernel's, reading the copies and dropping the middles onto the edges.
-fn left_sharp(body: &Body, places: &[usize], out: &Body) -> Result<bool> {
-    // each asked edge's middle
+/// The kernel's, reading the copies and dropping the points onto the edges.
+fn left_sharp(body: &Body, places: &[usize], out: &Body) -> Result<Option<usize>> {
+    left_sharp_before(body, places, out, |_, _| false)
+}
+
+/// [`left_sharp`], but a piece whose ends and middle all lie past the end of its edge's blend does
+/// not count: `past` says so of a point and of the edge at that place in `places`.
+///
+/// # Errors
+/// Those of [`left_sharp`].
+fn left_sharp_before(
+    body: &Body,
+    places: &[usize],
+    out: &Body,
+    past: impl Fn(usize, Vec3) -> bool,
+) -> Result<Option<usize>> {
+    // each asked edge's inner points
     let asked = measure_body("blend_left_sharp", body, |k, b| {
         let native = b.edge_list().to_vec();
         let mut asked = Vec::new();
@@ -9561,36 +9578,45 @@ fn left_sharp(body: &Body, places: &[usize], out: &Body) -> Result<bool> {
             let Some(&e) = native.get(p) else {
                 return Ok(Err(Error::Exception));
             };
-            asked.push(middle_of(k, b, e)?);
+            asked.push((e, inner_points(k, b, e)?));
         }
         Ok(Ok::<_, Error>(asked))
     })??;
-    // the result's edges through an asked edge's middle, and every result edge's own middle
-    let (through, middles) = measure_body("blend_left_sharp", out, |k, b| {
-        let (mut through, mut middles) = (Vec::new(), Vec::new());
-        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
-            for &m in &asked {
-                if runs_through(k, b, e, m)? {
-                    through.push(i);
-                    break;
-                }
+    // each of the result's edges: its inner points, and for each asked edge whether it holds
+    // that edge's middle and a quarter point of it
+    let theirs = measure_body("blend_left_sharp", out, |k, b| {
+        let mut theirs = Vec::new();
+        for e in b.edge_list().to_vec() {
+            // (an edge without a curve lies along none)
+            if edge::curve(b, e)?.is_none() {
+                theirs.push(None);
+                continue;
             }
-            middles.push(middle_of(k, b, e)?);
+            let mut holds = Vec::new();
+            for (_, [first, middle, last]) in &asked {
+                let through = runs_through(k, b, e, *middle)?;
+                holds.push((
+                    through,
+                    through && (runs_through(k, b, e, *first)? || runs_through(k, b, e, *last)?),
+                ));
+            }
+            theirs.push(Some((inner_points(k, b, e)?, holds)));
         }
-        Ok(Ok::<_, Error>((through, middles)))
+        Ok(Ok::<_, Error>(theirs))
     })??;
-    // and those whose own middle is on an asked edge
+    // those along each asked edge
     let along = measure_body("blend_left_sharp", body, |k, b| {
-        let native = b.edge_list().to_vec();
-        let mut along = through;
-        for (i, &m) in middles.iter().enumerate() {
-            for &p in places {
-                let Some(&e) = native.get(p) else {
-                    return Ok(Err(Error::Exception));
-                };
-                if runs_through(k, b, e, m)? {
+        let mut along = vec![Vec::new(); asked.len()];
+        for (i, theirs) in theirs.iter().enumerate() {
+            let Some(([first, middle, last], holds)) = theirs else {
+                continue;
+            };
+            let (first, middle, last) = (*first, *middle, *last);
+            for ((&(e, _), &(through, more)), along) in asked.iter().zip(holds).zip(&mut along) {
+                if (through || runs_through(k, b, e, middle)?)
+                    && (more || runs_through(k, b, e, first)? || runs_through(k, b, e, last)?)
+                {
                     along.push(i);
-                    break;
                 }
             }
         }
@@ -9598,20 +9624,64 @@ fn left_sharp(body: &Body, places: &[usize], out: &Body) -> Result<bool> {
     })??;
     measure_body("blend_left_sharp", out, |k, b| {
         let native = b.edge_list().to_vec();
-        for &i in &along {
-            let Some(&e) = native.get(i) else {
-                return Ok(Err(Error::Exception));
-            };
-            // an edge not proved smooth counts as sharp
-            if !matches!(
-                solidcore::query::tangent_edge::tangent_all_along(k, b, e, TURN_OVER_ANGLE)?,
-                Some(solidcore::query::tangent_edge::Tangency::Tangent)
-            ) {
-                return Ok(Ok::<_, Error>(true));
+        for (asked, along) in along.iter().enumerate() {
+            for &i in along {
+                let Some(&e) = native.get(i) else {
+                    return Ok(Err(Error::Exception));
+                };
+                // an edge not proved smooth counts as sharp, one whose faces cannot be read
+                // there (an edge use without a pcurve, after a boolean) too
+                if !matches!(
+                    solidcore::query::tangent_edge::tangent_all_along(k, b, e, TURN_OVER_ANGLE),
+                    Ok(Some(solidcore::query::tangent_edge::Tangency::Tangent))
+                ) && !past_all_along(k, b, e, |p| past(asked, p))?
+                {
+                    return Ok(Ok::<_, Error>(Some(asked)));
+                }
             }
         }
-        Ok(Ok(false))
+        Ok(Ok(None))
     })?
+}
+
+/// Whether `past` holds at both ends and the middle of `e`, an edge with a curve.
+fn past_all_along(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    past: impl Fn(Vec3) -> bool,
+) -> solidcore::Result<bool> {
+    let interval = edge::interval(b, e)?;
+    let curve =
+        edge::curve(b, e)?.ok_or_else(|| SolidError::null_pointer("ops::blend::past_all_along"))?;
+    let middle = half_way(interval.min(), interval.max());
+    for t in [interval.min(), middle, interval.max()] {
+        if !past(curve.evaluate_point(k, t)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The points a quarter, half and three quarters of the way along `e`'s interval, each with the
+/// edge's tolerance.
+fn inner_points(k: &Kernel, b: &Brep, e: EdgeId) -> solidcore::Result<[(Vec3, f64); 3]> {
+    let interval = edge::interval(b, e)?;
+    let curve =
+        edge::curve(b, e)?.ok_or_else(|| SolidError::null_pointer("ops::blend::inner_points"))?;
+    let (middle, tolerance) = middle_of(k, b, e)?;
+    let half = half_way(interval.min(), interval.max());
+    Ok([
+        (
+            curve.evaluate_point(k, half_way(interval.min(), half))?,
+            tolerance,
+        ),
+        (middle, tolerance),
+        (
+            curve.evaluate_point(k, half_way(half, interval.max()))?,
+            tolerance,
+        ),
+    ])
 }
 
 /// The point half way along `e`'s interval, with the edge's tolerance.
