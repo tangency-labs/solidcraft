@@ -216,7 +216,10 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
     }
     // (rods picked with a curved joint: each weld lays the lengths on its own joints, as one of several joints does)
     if lengths && let Some(built) = super::one_by_one::beside_rounds(s, parts, task, curved) {
-        return built;
+        return built.map(|(mut built, start)| {
+            super::lying::left_told(s, parts, &mut built);
+            (built, start)
+        });
     }
     // (no editor open: what one would keep, kept for this build)
     let own = WeldEdit::with_curved(curved).next_task();

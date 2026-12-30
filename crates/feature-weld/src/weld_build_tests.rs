@@ -7717,11 +7717,11 @@ fn a_from_to_is_laid_on_a_rod_and_the_curved_joint_picked_with_it_w919b() {
     assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })), "{what}");
 }
 
-/// A round rod standing on a plate along a wall that stands there too, the three picked with From 0 To 20: every pick names one
-/// of the joints on the plate, so the weld of those is the whole weld again. It was split so without end, and the stack ran
-/// over. Whatever is not laid is told.
+/// A round rod standing on a plate along a wall that stands there too, the three picked together: it has its bead along the wall,
+/// and with From 0 To 20 one 20 long at an end of that joint. Every pick names a joint on the plate, so with From/To the weld of
+/// those was the whole weld again, taken apart without end till the stack ran over.
 #[test]
-fn a_from_to_on_a_rod_standing_along_a_wall_on_one_plate_comes_to_an_end() {
+fn a_rod_standing_along_a_wall_on_one_plate_is_welded_to_both_also_from_to() {
     let rod = solidcraft_kernel::cylinder([0.0, 0.0, 0.0].into(), UP.into(), 10.0, 60.0).unwrap();
     let wall = block([10.0, -40.0, 0.0], [18.0, 40.0, 60.0]);
     let plate = block([-40.0, -60.0, -8.0], [40.0, 60.0, 0.0]);
@@ -7730,14 +7730,16 @@ fn a_from_to_on_a_rod_standing_along_a_wall_on_one_plate_comes_to_an_end() {
         face_pick_at(&wall, "wall", [10.0, 25.0, 30.0]),
         face_pick_at(&plate, "plate", [-20.0, -25.0, 0.0]),
     ];
-    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| (s.face, s.extent) = ("flat".into(), Some([0.0, 20.0])));
-    let got = build_weld(&s, &[("rod", &rod), ("wall", &wall), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
-    let what = format!("{} bodies, {:?}", got.bodies.len(), got.notices);
-    let told = |n: &WeldNotice| {
-        matches!(n, WeldNotice::PicksSkipped { .. } | WeldNotice::JointsTooNarrow { .. })
-            || matches!(n, WeldNotice::Curved(why) if why.contains("round part"))
-    };
-    assert!(!got.bodies.is_empty() && (got.bodies.len() >= 3 || got.notices.iter().any(told)), "{what}");
+    let mut s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let parts = [("rod", &rod), ("wall", &wall), ("plate", &plate)];
+    // (clear of the beads on the plate, 5 high)
+    let along_wall = |got: &super::BuiltWeld| [10.0, 30.0, 50.0].map(|z| [-13.5, 13.5].iter().any(|&y| holds(got, [9.7, y, z])));
+    let whole = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(along_wall(&whole), [true; 3], "{} bodies, {:?}", whole.bodies.len(), whole.notices);
+    s.extent = Some([0.0, 20.0]);
+    let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let [low, middle, high] = along_wall(&got);
+    assert!(low != high && !middle, "{low} {middle} {high}, {} bodies, {:?}", got.bodies.len(), got.notices);
 }
 
 /// W919b: rods of diameter 20 along y 0 and -60 on a plate that ends right at the first's side, y 10, z5 on both sides: the first

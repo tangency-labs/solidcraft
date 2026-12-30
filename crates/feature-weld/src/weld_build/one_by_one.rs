@@ -115,6 +115,32 @@ pub(super) fn mended(
     Ok((built, start))
 }
 
+thread_local! {
+    static IN_PIECES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While open, the welds [`beside_rounds`] made of one are laid with their From/To and lengths, on this thread. None of them is
+/// taken apart again: the others may have every pick of the whole weld (a rod along a wall, both on one plate).
+struct InPieces;
+
+impl InPieces {
+    fn start() -> Self {
+        IN_PIECES.set(true);
+        InPieces
+    }
+}
+
+impl Drop for InPieces {
+    fn drop(&mut self) {
+        IN_PIECES.set(false);
+    }
+}
+
+/// Whether a weld is laid that [`beside_rounds`] took out of another: what is left out is told of that one.
+pub(super) fn in_pieces() -> bool {
+    IN_PIECES.get()
+}
+
 /// The fillet `s` on joints along round parts picked with others whose builder drops them ([`lying::split`]): the others as one
 /// weld, each round part's joints as another, each with the From/To and lengths of `s` along its own joints. `None` for every
 /// other weld. What does not build is told with its reason, and refused where nothing does.
@@ -124,9 +150,15 @@ pub(super) fn beside_rounds(
     task: Option<&WeldTask>,
     curved: bool,
 ) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    if in_pieces() {
+        return None;
+    }
     let (rest, rounds) = lying::split(s, parts)?;
     let count = picked(&rest, "line", parts).map_or(1, |line| fillet_joints(&line, parts).0.len());
     let in_lengths = s.extent.is_some() || s.spans.is_some();
+    // (nor is it kept by the open panel as the whole weld's, whose picks it may have)
+    let task = task.filter(|_| !in_lengths);
+    let _pieces = in_lengths.then(InPieces::start);
     let lay = |one: &WeldSettings, task: Option<&WeldTask>| {
         if in_lengths { lengths::build(one, parts, task, curved) } else { mended(build_any(one, parts, task, curved), one, parts, curved) }
     };

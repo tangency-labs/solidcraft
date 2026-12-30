@@ -4582,6 +4582,57 @@ fn a_saved_design_opens_with_its_beads_w520() {
     assert!(told(&other).is_some() && held(&other, 360.0) != theirs, "built here");
 }
 
+/// A bead kept as another version saved it (throat 4, this version's is 3), the design saved again while an exploded view shows
+/// the stem 50 mm up: the file has that bead where the design has the parts, and opened again it is still told as the saved one.
+#[test]
+fn a_bead_kept_as_saved_is_kept_by_a_save_in_an_exploded_view() {
+    use serde_json::json;
+    let welded = |throat: u32| {
+        let mut s = Session::default();
+        for (name, size, corner) in [("Plate", [200, 60, 8], [-100, -30, -8]), ("Stem", [100, 8, 40], [-50, -4, 0])] {
+            s.execute("component.create", &json!({"name":name,"activate":true})).unwrap();
+            let p = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new"});
+            s.execute("solid.box", &p).unwrap();
+            s.execute("component.activate", &json!({"component":0})).unwrap();
+        }
+        let world = s.world_state().unwrap();
+        let stem = world.bodies.iter().find(|b| b.body.exact_bounds().unwrap().max.z > 30.0).unwrap();
+        let (edge, _) = stem.body.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
+        let picks = json!({"line":[{"body":stem.name,"index":edge,"edge":[0,-4,0]}]});
+        s.execute("weld.create", &json!({"weld_type":"fillet","face":"flat","size":{"a":throat},"picks":picks})).unwrap();
+        assert_eq!(s.weld_beads().len(), 1);
+        s
+    };
+    let open = |of: &Session, beads: Vec<SavedBeads>, current: bool| {
+        let file = of.model.saved_if_checked(&of.doc).unwrap().with_weld_beads(beads);
+        let opened = Session::opened((*of.doc).clone(), None);
+        opened.take_saved_beads(&file, current);
+        opened
+    };
+    let volume = |beads: &[SavedBeads]| beads[0].bodies[0].volume_at(1e-9).unwrap();
+    let (s, older) = (welded(3), welded(4));
+    let mut theirs = older.beads_to_save();
+    theirs[0].weld = s.doc.welds[0].id;
+    let wanted = volume(&theirs);
+    assert!(wanted > volume(&s.beads_to_save()) + 1.0);
+
+    let mut opened = open(&s, theirs, false);
+    let _ = opened.weld_beads();
+    let lifted = opened.doc.occurrences.last().unwrap().id;
+    opened.execute("explode.create", &json!({"name":"Apart","moves":[{"occurrence":lifted,"translate":[0,0,50]}]})).unwrap();
+    opened.execute("explode.show", &json!({"view":"Apart"})).unwrap();
+    assert!(!opened.exploded.is_empty() && opened.weld_beads().is_empty());
+    let kept = opened.beads_to_save();
+    assert!(kept.len() == 1 && kept[0].as_saved && (volume(&kept) - wanted).abs() < 1e-6);
+    assert!(kept[0].bodies[0].exact_bounds().unwrap().max.z < 10.0);
+
+    let mut again = open(&opened, kept, true);
+    let _ = again.weld_beads();
+    assert!((volume(&again.beads_to_save()) - wanted).abs() < 1e-6);
+    let told = again.execute("weld.status", &json!({})).unwrap().to_string();
+    assert!(told.contains("came out differently"), "{told}");
+}
+
 /// A bead another version saved that this one builds differently goes through the check of the saved bodies: it stays as
 /// it was saved, which is said, and Use Rebuilt Body shows the rebuilt one. Along a web 40 long a flat fillet of throat 3
 /// is 3 x 3 x 40 = 360 mm3; the file holds one of throat 4, 640 mm3. Saved before or after the two are compared, the

@@ -443,10 +443,6 @@ mod tests {
         assert!(same && past_end.is_some() == past, "{extent:?} {past_end:?}, not {want:?}");
     }
 
-    /// Along x from 0 to 100, limits at 30 and 70: the weld lies between them whichever is From, each
-    /// offset at its own; one alone runs to the end, or as long as typed, or from the start typed. A plane
-    /// at 130 is past the end: the weld ends at 100, told; from there nothing is left. One the path runs
-    /// beside is never met.
     /// A From/To a design cannot keep is refused where it is measured: saved, its file would not open again.
     #[test]
     fn a_limit_past_the_longest_from_to_is_refused() {
@@ -456,6 +452,10 @@ mod tests {
         assert!(whole(110_000.0).unwrap_err().to_string().contains("100000 mm"));
     }
 
+    /// Along x from 0 to 100, limits at 30 and 70: the weld lies between them whichever is From, each
+    /// offset at its own; one alone runs to the end, or as long as typed, or from the start typed. A plane
+    /// at 130 is past the end: the weld ends at 100, told; from there nothing is left. One the path runs
+    /// beside is never met.
     #[test]
     fn a_weld_lies_between_its_limits_on_an_open_path() {
         let path = [(0.0, [0.0; 3]), (100.0, [100.0, 0.0, 0.0])];

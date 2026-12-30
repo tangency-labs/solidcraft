@@ -2000,7 +2000,9 @@ fn build_as_set(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&
             None => one_by_one::mended(build_any(settings, parts, task, curved), settings, parts, curved)?,
         },
     };
-    lying::left_told(settings, parts, &mut built);
+    if !one_by_one::in_pieces() {
+        lying::left_told(settings, parts, &mut built);
+    }
     lying::side_left_told(settings, parts, &mut built);
     if settings.weld_type == "fillet" {
         // (deep penetration's fused roots lie inside the parts on purpose)
