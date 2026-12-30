@@ -367,6 +367,7 @@ pub use offset::shell;
 pub use offset::thicken;
 pub use offset::thicken_closed;
 pub use order::Order;
+pub use solidcore::mesh_cut;
 pub use solidcore::mesh_reduce::ReducedMesh;
 pub use step_assembly::placed_bodies;
 pub use step_assembly::PlacedBody;
@@ -387,6 +388,27 @@ pub fn reduce_mesh(
         cancel::is_cancelled,
     )
     .map_err(error::status)
+}
+
+/// Cut a mesh with the plane given by its origin and normal, under the current cooperative
+/// cancellation context, and with a `fill` cap the loops of the cut on every side kept.
+pub fn cut_mesh(
+    source: mesh_cut::Source<'_>,
+    [origin, normal]: [[f64; 3]; 2],
+    keep: mesh_cut::Keep,
+    limit: usize,
+    fill: Option<impl mesh_cut::cap::Fill>,
+) -> Result<(mesh_cut::Cut, mesh_cut::cap::Capped)> {
+    let stop = cancel::is_cancelled;
+    let mut cut =
+        mesh_cut::cut(source, origin, normal, keep, limit, stop).map_err(error::status)?;
+    let capped = match fill {
+        Some(fill) => {
+            mesh_cut::cap::cap(&mut cut, normal, limit, stop, fill).map_err(error::status)?
+        }
+        None => mesh_cut::cap::Capped::default(),
+    };
+    Ok((cut, capped))
 }
 
 #[cfg(test)]

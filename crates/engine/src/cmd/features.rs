@@ -9269,8 +9269,15 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
 fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.split_body";
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
-    if s.model.state().body(&body).is_none() {
-        return Err(bad(cmd, format!("no body `{body}`")));
+    match s.model.state().body(&body) {
+        None => return Err(bad(cmd, format!("no body `{body}`"))),
+        Some(b) if b.body.is_mesh() => {
+            return Err(bad(
+                cmd,
+                format!("`{body}` is a mesh body and has no exact faces to split: use Cut Mesh (`mesh.cut`) to cut it with a plane"),
+            ));
+        }
+        Some(_) => {}
     }
     let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     let trim_piece = p.get("trim_piece").filter(|piece| !piece.is_null());

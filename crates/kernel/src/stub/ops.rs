@@ -1154,6 +1154,14 @@ pub fn reduce_mesh_with_cleanup(_body: &Body, _target: usize) -> Result<(Body, u
     refused("reduce mesh")
 }
 
+/// Cut a mesh body with the plane through `origin` across `normal`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cut_mesh(_body: &Body, _origin: Vec3, _normal: Vec3, _keep: crate::MeshCutKeep, _cap: bool) -> Result<crate::MeshCut<Body>> {
+    refused("cut mesh")
+}
+
 /// Whether B-rep bodies `a` and `b` are apart: their exact boxes, each grown by twice its
 /// record's tolerance (as `union_apart` takes them), do not meet. Never for a mesh body. The
 /// way to skip work on bodies that cannot meet: a mesh's box is not the body's.

@@ -306,7 +306,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.tab_slot" => &[("tab_plates", Body), ("slot_plates", Body), ("participants", Body)],
         "sketch.create" | "sketch.redefine" => &[("plane", HerePlane)],
         // Its planes are sketched as `sketch.create`'s, and measured against the body first.
-        "mesh.section_stack" => &[("plane", HerePlane)],
+        "mesh.section_stack" | "mesh.cut" => &[("plane", HerePlane)],
         // Exact face capture reads world picks in `sketch_face::capture_with` (#27739).
         "canvas.decal" => &[("at", Make)],
         "canvas.insert" => &[("plane", HerePlane), ("at", Make)],
@@ -2372,7 +2372,7 @@ fn map_local_with_input(
     if id == "solid.mirror" && params.get("plane").and_then(|plane| plane.get("face")).is_some() {
         return None;
     }
-    if matches!(id, "sketch.create" | "sketch.redefine" | "mesh.section_stack")
+    if matches!(id, "sketch.create" | "sketch.redefine" | "mesh.section_stack" | "mesh.cut")
         && (params.get("plane").and_then(|plane| plane.get("face")).is_some() || params.get("frame").and_then(Value::as_str) == Some("component"))
     {
         return None;

@@ -238,6 +238,7 @@ material	false
 measure	false
 merge_lines	false
 mesh_body	false
+mesh_cut	false
 mesh_export	false
 mesh_import	false
 mesh_reduce	false

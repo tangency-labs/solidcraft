@@ -1204,6 +1204,29 @@ impl MeshInputs {
         Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
     }
 
+    /// The inputs of `piece`, the side of `source` whose name has the slot `side`, cut by the plane
+    /// `(origin, normal)` in the source's frame, with or without `cap`, placed by `offset`.
+    pub(crate) fn of_cut(
+        source: &crate::ModelBody,
+        (origin, normal): (Vec3, Vec3),
+        (side, cap): (usize, bool),
+        offset: Option<&crate::Mat>,
+        piece: &Body,
+    ) -> Option<MeshInputs> {
+        use sha2::{Digest, Sha256};
+        let (_, source) = MeshInputs::of_body(source)?;
+        let mut hash = Sha256::new();
+        hash.update(b"solidcraft-mesh-cut-inputs-v1");
+        hash.update(source.as_bytes());
+        for value in [origin, normal].iter().flat_map(|v| [v.x, v.y, v.z]).chain(offset.into_iter().flatten().flatten().copied()) {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        hash.update((side as u64).to_le_bytes());
+        hash.update([u8::from(cap)]);
+        let (positions, triangles) = piece.triangle_mesh()?;
+        Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
+    }
+
     /// Whether the kernel worked out the mesh of `body`, and the digest of what it came from: the
     /// mesh itself where nothing did.
     fn of_body(body: &crate::ModelBody) -> Option<(bool, String)> {

@@ -2833,6 +2833,8 @@ pub struct ModelState {
     pub(crate) mating: BTreeMap<u64, Arc<crate::end_plate_mating::MatingReport>>,
     /// The output body names and piece selectors made by a plane trim preview, by feature id.
     pub plane_trim_pieces: BTreeMap<u64, Vec<(String, PlaneTrimPiece)>>,
+    /// What each Cut Mesh found (by feature id), for its result and its preview.
+    pub mesh_cuts: BTreeMap<u64, Arc<crate::mesh_cut::MeshCutReport>>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
     /// feature id), so the session keeps the names stored for their copies in their places
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
@@ -3075,6 +3077,7 @@ impl ModelState {
             living_hinges,
             mating,
             plane_trim_pieces,
+            mesh_cuts,
             grown,
         } = self;
         ModelState {
@@ -3125,6 +3128,7 @@ impl ModelState {
             living_hinges: living_hinges.clone(),
             mating: mating.clone(),
             plane_trim_pieces: plane_trim_pieces.clone(),
+            mesh_cuts: mesh_cuts.clone(),
             grown: grown.clone(),
         }
     }
@@ -10126,6 +10130,11 @@ impl Feature {
             FeatureKind::MeshReduce { body, .. } => {
                 bodies(with_overlapping_bodies(st, named(std::slice::from_ref(&body.0))?, |mesh| more::exact_box(&mesh.body).map(mesh_naming_box))?)
             }
+            // So does Cut Mesh, whose results lie in its source's box. By a face, or a plane built on
+            // the model, it reads that body too.
+            FeatureKind::MeshCut { body, plane, .. } if fixed_plane(plane) => {
+                bodies(with_overlapping_bodies(st, named(std::slice::from_ref(&body.0))?, |mesh| more::exact_box(&mesh.body).map(mesh_naming_box))?)
+            }
             FeatureKind::Thread { face, additional_faces, target_bodies, up_to, .. } => {
                 if additional_faces.len() >= 1024 {
                     return None;
@@ -10388,6 +10397,7 @@ struct ModelChange {
     /// An Endplate Connector's mating faces.
     mating: Option<Arc<crate::end_plate_mating::MatingReport>>,
     plane_trim_pieces: Option<Vec<(String, PlaneTrimPiece)>>,
+    mesh_cut: Option<Arc<crate::mesh_cut::MeshCutReport>>,
     /// The piece a Split Body gave the body's name.
     name_kept_by: Option<Vec<(u64, String)>>,
     /// A body Pattern's sources it left out.
@@ -10765,6 +10775,7 @@ fn local_geometric_naming(f: &Feature) -> bool {
             | FeatureKind::Combine { .. }
             | FeatureKind::MeshImport { .. }
             | FeatureKind::MeshReduce { .. }
+            | FeatureKind::MeshCut { .. }
     )
 }
 
@@ -10959,6 +10970,7 @@ impl ModelState {
             && others_same(&self.living_hinges, &before.living_hinges, feature)
             && others_same(&self.mating, &before.mating, feature)
             && others_same(&self.plane_trim_pieces, &before.plane_trim_pieces, feature)
+            && others_same(&self.mesh_cuts, &before.mesh_cuts, feature)
             && others_same(&self.name_kept_by, &before.name_kept_by, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.moved, &before.moved, feature)
@@ -11044,6 +11056,7 @@ impl ModelState {
             living_hinge: self.living_hinges.get(&feature).cloned(),
             mating: self.mating.get(&feature).cloned(),
             plane_trim_pieces: self.plane_trim_pieces.get(&feature).cloned(),
+            mesh_cut: self.mesh_cuts.get(&feature).cloned(),
             name_kept_by: self.name_kept_by.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             moved: self.moved.get(&feature).cloned(),
@@ -11217,6 +11230,10 @@ impl ModelState {
         next.plane_trim_pieces.remove(&feature);
         if let Some(pieces) = &change.plane_trim_pieces {
             next.plane_trim_pieces.insert(feature, pieces.clone());
+        }
+        next.mesh_cuts.remove(&feature);
+        if let Some(report) = &change.mesh_cut {
+            next.mesh_cuts.insert(feature, report.clone());
         }
         next.name_kept_by.remove(&feature);
         if let Some(kept_by) = &change.name_kept_by {
@@ -11941,7 +11958,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
-    if let FeatureKind::Mirror { plane, .. } = &f.kind
+    if let FeatureKind::Mirror { plane, .. } | FeatureKind::MeshCut { plane, .. } = &f.kind
         && let Some(anchor) = crate::face_anchor::plane_face_anchor(plane)
     {
         hash_captured_face_anchor(doc, f.component, anchor, st, &mut h);
@@ -12220,6 +12237,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             // The shared read loop below never runs for picked placements, so the datum frames
             // fold in here, each relative to the reading component, as `reads.paths` does.
             return mirror_placements_digest(doc, f, st, plane, placements, bodies) ^ datum_paths_digest(doc, f, &datums, components);
+        }
+        FeatureKind::MeshCut { body, plane, .. } => {
+            reads.placed_body(st, body);
+            reads.all |= plane_reads_geometry(plane);
+            if let Some(st) = st {
+                // Where the mesh stands in its component, and the stored places of the results.
+                if let Some(offset) = st.body(body).and_then(|body| doc.model_body_offset(body)) {
+                    hash_placement(offset, &mut h);
+                }
+                for (slot, side) in crate::mesh_cut::SIDES {
+                    let name = copy_body_name(st, f, slot, &format!("{body} {side}"));
+                    serde_json::to_string(&doc.body_offsets.get(&name)).unwrap_or_default().hash(&mut h);
+                }
+            } else {
+                reads.all = true;
+            }
         }
         FeatureKind::MeshReduce { body, .. } => {
             reads.placed_body(st, body);
@@ -17797,7 +17830,7 @@ fn joined_name_places(st: &ModelState, f: &Feature, sources: usize, made: usize)
     layout.made_slots.clone()
 }
 
-fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> String {
+pub(crate) fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> String {
     let base = f.body_names.get(k).filter(|name| !name.trim().is_empty()).map(String::as_str).unwrap_or(source);
     unique_body_name(state, base)
 }
@@ -46204,6 +46237,9 @@ fn eval_feature_kind(
             st.bodies.push(reduced);
             Ok(())
         }
+        FeatureKind::MeshCut { body, plane, flip, keep, cap } => {
+            crate::mesh_cut::evaluate(doc, vals, f, st, warning, (body, plane), (*flip, *keep, *cap))
+        }
         FeatureKind::Repair { body, gap, patch_holes } => {
             let gap = val(vals, gap, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -47078,7 +47114,7 @@ fn unique_body_name(st: &ModelState, base: &str) -> String {
 /// it, other components' bodies where they are placed. In the root, every placement of a
 /// component (its pasted instances too) is there, where the design has it: the viewport shows
 /// the same, but for the copies a flexible occurrence of a linked subassembly has in a pose.
-fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
+pub(crate) fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
     if comp == 0 && !doc.occurrences.is_empty() {
         // Where the design has each body: what is built on it must not depend on the pose a
         // flexible subassembly stands in (`Document::placements_as_designed`).
@@ -47256,7 +47292,7 @@ fn plane_is_fixed(plane: &PlaneRef) -> bool {
 
 /// Whether resolving `plane` reads the model's bodies or sketches (a face, edges, points),
 /// rather than only the origin planes, numbers and construction planes.
-fn plane_reads_geometry(plane: &PlaneRef) -> bool {
+pub(crate) fn plane_reads_geometry(plane: &PlaneRef) -> bool {
     match plane {
         PlaneRef::Origin { .. } | PlaneRef::Custom { .. } | PlaneRef::Datum { .. } | PlaneRef::Placed { .. } | PlaneRef::Construction { .. } => false,
         PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => true,
@@ -48311,6 +48347,7 @@ fn world_state_placed(
         body_counter: st.body_counter,
         feature_bodies: st.feature_bodies.clone(),
         plane_trim_pieces: st.plane_trim_pieces.clone(),
+        mesh_cuts: st.mesh_cuts.clone(),
         ..Default::default()
     };
     // A body moved in from another component keeps its place (its offset).

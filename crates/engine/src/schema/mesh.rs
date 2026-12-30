@@ -151,6 +151,128 @@ pub struct MeshSectionStackResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Which sides of its plane `mesh.cut` keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshCutSides {
+    /// The side the plane faces.
+    Positive,
+    /// The other side.
+    Negative,
+    /// Both, each as a mesh body of its own.
+    Both,
+}
+
+/// Cut a mesh body with a plane into one or two new mesh bodies. The triangles the plane crosses are
+/// divided; all others, their colours and the mesh's own openings stay as they are. The mesh body
+/// itself stays too. A plane that misses the mesh, or only touches it, is refused.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshCutParams {
+    /// Mesh body name; omitted or blank uses the selected body. The name a further placement of its
+    /// component gives it cuts the mesh as it stands there.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The plane to cut with, as `sketch.create` takes it: XY, XZ or YZ (also Top, Front, Right), a
+    /// construction plane's name or id, a picked planar face `{face: [x, y, z], body?, index?,
+    /// path?, fixed?}`, or an explicit plane `{origin?, x_dir, y_dir}` in mm.
+    pub plane: SketchPlane,
+    /// The plane faces the other way, so the positive and the negative side change places. Default: false.
+    #[serde(default)]
+    pub flip: Option<bool>,
+    /// The sides to keep. Default: both.
+    #[serde(default)]
+    pub keep: Option<MeshCutSides>,
+    /// Fill the closed loops of the cut with flat triangles. A loop inside another one, such as a
+    /// hole's, stays open. A contour that can't be filled is left open and listed in `open`; openings
+    /// the mesh had before are never filled. Default: false.
+    #[serde(default)]
+    pub cap: Option<bool>,
+    /// Timeline feature name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The name of the one body made, or of the positive side.
+    #[serde(default)]
+    pub body_name: Option<String>,
+    /// The names of the bodies made: the positive side's, then the negative side's.
+    #[serde(default)]
+    pub body_names: Option<StringList>,
+    /// Existing participating bodies.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+}
+
+/// A side `mesh.cut` kept.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshCutPiece {
+    /// The mesh body made.
+    pub body: String,
+    /// How many triangles it has.
+    pub triangles: usize,
+}
+
+/// Why a contour of a cut can't be capped.
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshCutReason {
+    /// It ends at an opening of the mesh.
+    Chain,
+    /// It ends where the cut branches: more than two triangles meet there.
+    Branch,
+    /// It runs along triangles that face opposite ways.
+    Winding,
+    /// It is a hole, and the outline round it is not closed.
+    Hole,
+    /// It touches or crosses itself or another one, so what is inside is not certain.
+    Unclear,
+}
+
+impl From<solidcraft_kernel::MeshCutOpen> for MeshCutReason {
+    fn from(open: solidcraft_kernel::MeshCutOpen) -> Self {
+        use solidcraft_kernel::MeshCutOpen as Open;
+        match open {
+            Open::Chain => Self::Chain,
+            Open::Branch => Self::Branch,
+            Open::Winding => Self::Winding,
+            Open::Hole => Self::Hole,
+            Open::Unclear => Self::Unclear,
+        }
+    }
+}
+
+/// A contour of the cut that can't be capped.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshCutOpenContour {
+    /// Whether it is a closed loop.
+    pub closed: bool,
+    /// How many points it has.
+    pub points: usize,
+    /// Why it can't be capped.
+    pub reason: Option<MeshCutReason>,
+}
+
+/// What `mesh.cut` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshCutResult {
+    #[serde(flatten)]
+    pub feature: super::features::FeatureResult,
+    /// The side the plane faces, when kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positive: Option<MeshCutPiece>,
+    /// The other side, when kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative: Option<MeshCutPiece>,
+    /// How many triangles the mesh body cut has.
+    pub source_triangles: usize,
+    /// How many closed loops the cut has.
+    pub loops: usize,
+    /// The contours that can't be capped, with why. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<MeshCutOpenContour>,
+    /// How many triangles fill the cut on each side.
+    pub cap_triangles: usize,
+}
+
 /// Create a reduced mesh in the source body's component, leaving the source unchanged.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

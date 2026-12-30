@@ -517,6 +517,19 @@ exactly one of `percentage` or `triangle_count`, an optional `replace_source`, a
 `name` for the history feature. Without `replace_source` the reply's `created_bodies` names the reduced copy; with it the reduced
 mesh keeps the source's name.
 
+Use **Surface → Mesh → Cut Mesh**, or **Cut Mesh** in a mesh body's menu, to cut a mesh body with a
+plane. Pick the mesh body and an origin plane, a construction plane or a planar face. **Keep** says
+which sides become new mesh bodies: both, or only the positive side (the one the arrow points to) or
+the negative side. **Flip plane** turns the plane round. **Fill the cut** closes each loop of the
+cut with flat triangles; a loop inside another one, such as a bore, stays open, and so do the
+openings the mesh already had. The preview shows the loops, the triangles added and how many there
+are, and names the contours that cannot be filled, with why: they end at an opening of the mesh or
+where the cut branches, touch or cross a loop, or run along triangles that face opposite ways. Only
+the triangles the plane crosses are divided. The mesh body itself stays, and the cut is one feature
+in the history whose plane and sides can be edited. A plane that misses the mesh is refused. Scripts
+call `mesh.cut` with `body`, `plane`, and optionally `keep` (`positive`, `negative` or `both`),
+`flip` and `cap`. **Split Body** is for solids.
+
 The **Mesh** section also contains **Convert Mesh**, **Insert Mesh**, and **Save As Mesh**.
 To restore the previous Surface toolbar, enable **Use legacy Surface toolbar** in Layout preferences.
 Mesh panel customizations are kept but hidden while the legacy toolbar is enabled.

@@ -139,6 +139,42 @@ pub type Result<T> = std::result::Result<T, TessError>;
 /// A planar fill for display: its vertices and its counter-clockwise triangles.
 pub type PlanarFill = (Vec<[f64; 2]>, Vec<[u32; 3]>);
 
+/// The points of closed planar `loops`, one after another, and each loop's range of them.
+type PlanarLoops = (Vec<[f64; 2]>, Vec<std::ops::Range<usize>>);
+
+fn planar_loops(loops: &[Vec<[f64; 2]>]) -> Result<PlanarLoops> {
+    if loops.is_empty() {
+        return Err(TessError::Invalid(
+            "a planar region needs an outer boundary".into(),
+        ));
+    }
+    let mut points = Vec::new();
+    let mut ranges = Vec::new();
+    for boundary in loops {
+        let boundary = if boundary.first() == boundary.last() && boundary.len() > 1 {
+            boundary
+                .get(..boundary.len() - 1)
+                .ok_or_else(|| TessError::Invalid("invalid planar boundary".into()))?
+        } else {
+            boundary.as_slice()
+        };
+        if boundary.len() < 3 || boundary.iter().flatten().any(|value| !value.is_finite()) {
+            return Err(TessError::Invalid(
+                "a planar boundary needs at least three finite points".into(),
+            ));
+        }
+        let start = points.len();
+        if boundary.len() > 500_000 - start {
+            return Err(TessError::Invalid(
+                "planar boundary exceeds the point limit".into(),
+            ));
+        }
+        points.extend_from_slice(boundary);
+        ranges.push(start..points.len());
+    }
+    Ok((points, ranges))
+}
+
 /// Triangulate closed planar boundary loops for display, preserving their holes.
 /// The first loop is the outer boundary; remaining loops are holes. The returned
 /// vertices are in the same coordinates as the input.
@@ -146,36 +182,25 @@ pub type PlanarFill = (Vec<[f64; 2]>, Vec<[u32; 3]>);
 /// A boundary with fewer than three finite points, more points than the limit, or loops the
 /// triangulator cannot fill.
 pub fn triangulate_planar(loops: &[Vec<[f64; 2]>]) -> Result<PlanarFill> {
+    fill_planar(loops, mesher::cdt::triangulate_clipped)
+}
+
+/// Triangulate the region closed planar `loops` bound, for a mesh that must close along them. The
+/// vertices are the loops' points in their order: none is added, moved or left out. Which side of
+/// a loop a triangle is on is read from the loops' sides it lies between, never from its own
+/// place, so a triangle as thin as rounding between points in a row is on the right side too.
+/// # Errors
+/// As [`triangulate_planar`], and loops that cross themselves or each other.
+pub fn triangulate_loops(loops: &[Vec<[f64; 2]>]) -> Result<PlanarFill> {
+    fill_planar(loops, mesher::cdt::triangulate)
+}
+
+type Triangulator =
+    fn(&[[f64; 2]], &[std::ops::Range<usize>], mesher::cdt::Fill) -> Option<PlanarFill>;
+
+fn fill_planar(loops: &[Vec<[f64; 2]>], triangulator: Triangulator) -> Result<PlanarFill> {
     par::guard("planar triangulation", || {
-        if loops.is_empty() {
-            return Err(TessError::Invalid(
-                "a planar region needs an outer boundary".into(),
-            ));
-        }
-        let mut points = Vec::new();
-        let mut ranges = Vec::new();
-        for boundary in loops {
-            let boundary = if boundary.first() == boundary.last() && boundary.len() > 1 {
-                boundary
-                    .get(..boundary.len() - 1)
-                    .ok_or_else(|| TessError::Invalid("invalid planar boundary".into()))?
-            } else {
-                boundary.as_slice()
-            };
-            if boundary.len() < 3 || boundary.iter().flatten().any(|value| !value.is_finite()) {
-                return Err(TessError::Invalid(
-                    "a planar boundary needs at least three finite points".into(),
-                ));
-            }
-            let start = points.len();
-            if boundary.len() > 500_000 - start {
-                return Err(TessError::Invalid(
-                    "planar boundary exceeds the point limit".into(),
-                ));
-            }
-            points.extend_from_slice(boundary);
-            ranges.push(start..points.len());
-        }
+        let (mut points, ranges) = planar_loops(loops)?;
         let fill = mesher::cdt::Fill {
             seeds: &[],
             refine: None,
@@ -183,10 +208,9 @@ pub fn triangulate_planar(loops: &[Vec<[f64; 2]>]) -> Result<PlanarFill> {
             lenient: false,
             flat: None,
         };
-        let (extra, triangles) = mesher::cdt::triangulate_clipped(&points, &ranges, fill)
-            .ok_or_else(|| {
-                TessError::Invalid("planar boundaries could not be triangulated".into())
-            })?;
+        let (extra, triangles) = triangulator(&points, &ranges, fill).ok_or_else(|| {
+            TessError::Invalid("planar boundaries could not be triangulated".into())
+        })?;
         points.extend(extra);
         Ok((points, triangles))
     })
@@ -299,6 +323,49 @@ mod reexport_tests {
             })
             .sum();
         assert!((area - 90.0).abs() < 1e-9, "{area}");
+    }
+
+    /// Two circles of chords, each chord with points on it, as a plane cuts them from a fine round
+    /// mesh: in a row but for rounding, so between them lie triangles thinner than their own
+    /// middle can be told apart from the loop. Each side of a loop has one triangle, on the inside.
+    #[test]
+    fn loops_with_points_in_a_row_are_filled_up_to_every_side() {
+        let circle = |radius: f64| {
+            let corner = |i: usize| {
+                let (sin, cos) = cad_geom::det::sin_cos(std::f64::consts::TAU * i as f64 / 400.0);
+                [radius * cos, radius * sin].map(|x| f64::from(x as f32))
+            };
+            (0..400)
+                .flat_map(|i| {
+                    let ([ax, ay], [bx, by]) = (corner(i), corner(i + 1));
+                    [0.0, 0.37, 0.71].map(|t| [ax + (bx - ax) * t, ay + (by - ay) * t])
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut hole = circle(25.0);
+        hole.reverse();
+        let loops = [circle(55.0), hole];
+        let (points, triangles) = crate::triangulate_loops(&loops).unwrap();
+        assert_eq!(points, loops.concat());
+        // As many triangles as points where there is one hole, and none twice.
+        assert_eq!(triangles.len(), points.len());
+        let sides: std::collections::HashSet<_> = triangles
+            .iter()
+            .flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)])
+            .collect();
+        assert_eq!(sides.len(), 3 * triangles.len());
+        for (first, count) in [(0, 1200), (1200, 1200)] {
+            for i in 0..count {
+                let (a, b) = (first + i, first + (i + 1) % count);
+                assert!(
+                    sides.contains(&(a, b)) && !sides.contains(&(b, a)),
+                    "side {i}"
+                );
+            }
+        }
+        // Loops that cross bound no region.
+        let square = |x: f64| vec![[x, x], [x + 4.0, x], [x + 4.0, x + 4.0], [x, x + 4.0]];
+        assert!(crate::triangulate_loops(&[square(0.0), square(2.0)]).is_err());
     }
 
     /// A plan's surfaces, read through this crate's names alone.

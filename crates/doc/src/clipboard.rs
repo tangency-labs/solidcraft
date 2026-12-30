@@ -905,6 +905,7 @@ impl crate::Feature {
             | K::ConstructionPlane { plane }
             | K::SplitFace { plane, .. }
             | K::Mirror { plane, .. }
+            | K::MeshCut { plane, .. }
             | K::SurfaceTrim { plane, .. } => checked_plane(plane, 0)?,
             K::Draft { neutral, .. } => checked_plane(neutral, 0)?,
             K::PartingDraft { plane, .. } => checked_plane(plane, 0)?,
@@ -1103,6 +1104,7 @@ impl crate::Feature {
             | K::ConstructionPlane { plane }
             | K::SplitFace { plane, .. }
             | K::Mirror { plane, .. }
+            | K::MeshCut { plane, .. }
             | K::SurfaceTrim { plane, .. } => remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
             K::Draft { neutral, .. } => remap_plane(neutral, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
             K::PartingDraft { plane, .. } => remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,

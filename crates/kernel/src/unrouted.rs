@@ -553,6 +553,12 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     solidcraft_kernel_solidcore::reduce_mesh(body, target)
 }
 
+/// [`solidcraft_kernel_solidcore::cut_mesh`], marking the Exchange operation's family used.
+pub fn cut_mesh(body: &Body, origin: Vec3, normal: Vec3, keep: crate::MeshCutKeep, cap: bool) -> Result<crate::MeshCut<Body>> {
+    let _ = which(OpKind::Exchange);
+    solidcraft_kernel_solidcore::cut_mesh(body, origin, normal, keep, cap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

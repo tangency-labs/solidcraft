@@ -188,7 +188,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "SURFACE",
         panel: "MESH",
         promoted: 2,
-        ids: &["mesh.reduce", "mesh.convert", "mesh.section_stack", "file.insert_mesh", "file.save_mesh"],
+        ids: &["mesh.reduce", "mesh.convert", "mesh.cut", "mesh.section_stack", "file.insert_mesh", "file.save_mesh"],
     },
     // Assemble mode (#28099): Start opens its own tab, as Create Sketch opens SKETCH.
     Section { tab: "ASSEMBLE", panel: "ASSEMBLE MODE", promoted: 1, ids: &["assemble.begin"] },

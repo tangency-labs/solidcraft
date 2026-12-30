@@ -591,6 +591,7 @@ pub use measure::reach_past;
 pub use measure::reaches_past_plane;
 pub use measure::turn_to_parallel;
 pub use meshbody::MAX_TRIANGLES;
+pub use meshbody::cut_mesh;
 pub use meshbody::mesh_body;
 pub use meshbody::mesh_body_with_fan_diagonals;
 pub use meshbody::mesh_body_with_normals;

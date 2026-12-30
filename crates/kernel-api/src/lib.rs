@@ -81,6 +81,7 @@ pub mod kernel_case;
 pub mod lines;
 pub mod look;
 pub mod measure;
+pub mod mesh_cut;
 pub mod mesh_export;
 pub mod mesh_fit;
 pub mod modelling;
@@ -138,6 +139,7 @@ pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh
 pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
+pub use mesh_cut::{MeshCut, MeshCutKeep, MeshCutOpen, MeshCutRim};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
     Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, FirstFace, FurtherSide, Modelling,

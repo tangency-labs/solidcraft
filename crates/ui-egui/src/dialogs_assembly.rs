@@ -4624,6 +4624,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
             built.bounds = crate::preview::state_bounds(&before);
         }
         built.centrelines = centrelines;
+        crate::dialogs_mesh_cut::note(&mut built, &preview.shown_doc, &preview);
         built
     }))
 }

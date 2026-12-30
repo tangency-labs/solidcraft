@@ -1832,6 +1832,7 @@ impl SavedModel {
                 tab_slots: BTreeMap::new(),
                 mating: BTreeMap::new(),
                 plane_trim_pieces: BTreeMap::new(),
+                mesh_cuts: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.
@@ -3112,7 +3113,9 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
             val(vals, gap, Kind::Length).is_ok_and(|gap| crate::frame::trim_offsets(to, gap)).then_some(Family::Offset)
         }
         // Meshes read and remade, and parts repaired: bodies built from records.
-        FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::Repair { .. } => Some(Family::Exchange),
+        FeatureKind::MeshConvert { .. } | FeatureKind::MeshReduce { .. } | FeatureKind::MeshCut { .. } | FeatureKind::Repair { .. } => {
+            Some(Family::Exchange)
+        },
         _ => None,
     }
 }
