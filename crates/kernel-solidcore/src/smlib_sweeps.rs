@@ -4469,6 +4469,48 @@ mod imp {
             }
         }
 
+        /// Its walls meet where they are equally far from both sides of the path, so its volume is
+        /// known from the plane alone: at each level across the section, toward the arc's centre,
+        /// the wall is as long as the line and the arc beside the path up to where those two cross.
+        #[test]
+        fn a_round_tube_corner_has_the_volume_of_its_walls_up_to_where_they_cross() {
+            for (r, radius, corner, turn) in [(2.0, 20.0, 30.0, 60.0), (3.0, 12.0, 15.0, 80.0), (4.0, 30.0, 50.0, 40.0)] {
+                let what = format!("r {r}, arc {radius}, {corner} deg, turn {turn}");
+                let (plane, pieces, path) = kinked_tube(r, radius, corner, turn);
+                let leads = [4.0 * r; 2];
+                assert!(round_cuts(&path[..1], &path[1..], r, leads, [0.0; 2]).is_some(), "{what}: the cut is known");
+                let body = sweep(&plane, &pieces, &path, false).unwrap();
+                assert_eq!(body.face_count(), 4, "{what}");
+                let (t, turned) = (corner.to_radians(), turn.to_radians());
+                let length = |level: f64| {
+                    let (out, up) = (radius - level, radius * t.det_cos() - level);
+                    let across = (out * out - up * up).sqrt();
+                    let ahead = up.det_atan2(across) - (0.5 * std::f64::consts::PI - t);
+                    80.0 + across - radius * t.det_sin() + out * (turned + ahead)
+                };
+                // Simpson's rule over the section, level = r sin(a): its chord there is 2 r cos(a).
+                let n = 200_u32;
+                let step = std::f64::consts::PI / f64::from(n);
+                let sum: f64 = (0..=n)
+                    .map(|i| {
+                        let a = f64::from(i) * step - 0.5 * std::f64::consts::PI;
+                        let weight = if i == 0 || i == n {
+                            1.0
+                        } else if i % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                        let chord = r * a.det_cos();
+                        weight * 2.0 * chord * chord * length(r * a.det_sin())
+                    })
+                    .sum();
+                let volume = sum * step / 3.0;
+                let got = crate::measure(&body).unwrap().volume;
+                assert!((got - volume).abs() < 1e-6 * volume, "{what}: {got} for {volume}");
+            }
+        }
+
         #[test]
         fn a_stopped_round_tube_sweep_passes_the_stop_on() {
             let (plane, pieces, path) = kinked_tube(6.0, 15.0, 45.0, 45.0);
