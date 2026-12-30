@@ -1261,6 +1261,47 @@ fn escape_during_a_pull_puts_the_size_back_and_keeps_the_window() {
     assert!(h.app.dialog.is_none());
 }
 
+/// Letting go of an arrow and Esc in one frame, as a slow frame has them, count in their order:
+/// Esc first takes the pull back and the window stays; Esc after a pull that has ended closes the
+/// window, as in a frame of its own. With the value's box in the view, which has the keyboard, and
+/// without.
+#[test]
+fn letting_go_and_escape_in_one_frame_count_in_their_order() {
+    let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    for boxes in [true, false] {
+        let mut h = sized("solid.box", &[("length", "40"), ("width", "30"), ("height", "20")]);
+        h.app.preferences.value_boxes_in_view = boxes;
+        h.settle();
+        let (from, to) = pull_points(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 30.0]);
+        let up = egui::Event::PointerButton {
+            pos: egui::pos2(to[0] as f32, to[1] as f32),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let pull = |h: &mut Harness| {
+            pointer(h, from, None);
+            pointer(h, from, Some(true));
+            pointer(h, to, None);
+            assert!((mm(h, "height") - 30.0).abs() < 1e-9, "boxes {boxes}: {}", size_text(h, "height"));
+        };
+        pull(&mut h);
+        h.frame_with(vec![key(true), up.clone()]);
+        h.frame_with(vec![key(false)]);
+        h.settle();
+        assert!(h.app.dialog.is_some(), "boxes {boxes}: Esc met the pull and the window stays");
+        assert_eq!(size_text(&h, "height"), "20", "boxes {boxes}");
+        // The arrow is free again.
+        pull(&mut h);
+        h.frame_with(vec![up, key(true)]);
+        assert_eq!(h.app.dialog.as_ref().map(|_| mm(&h, "height")), Some(30.0), "boxes {boxes}: the pull had ended");
+        h.frame_with(vec![key(false)]);
+        h.settle();
+        assert!(h.app.dialog.is_none(), "boxes {boxes}: Esc after it closes the window");
+        assert!(h.app.session.doc.features.is_empty());
+    }
+}
+
 /// Of every shape: Esc puts the size back, and what is pulled then goes with one Undo.
 #[test]
 fn every_shapes_pull_goes_back_with_escape_and_its_window_with_one_undo() {
@@ -1491,18 +1532,20 @@ const COIL_PLACED: &str =
 const WEDGE: &str = r#"{"length": 40, "width": 30, "height": 20, "top_x_min": 10, "top_x_max": 40, "top_z_min": 4, "top_z_max": 8}"#;
 
 /// Where walls lie close together no arrow covers another: each is taken at its tip and moves its
-/// own size alone.
+/// own size alone, with the arrows at their usual size and at their largest (Preferences, Drag arrow
+/// size).
 #[test]
 fn every_arrow_of_a_small_shape_can_be_taken() {
-    for (cmd, count, fields) in SMALL {
+    for ((cmd, count, fields), scale) in SMALL.into_iter().flat_map(|shape| [(shape, 1.0), (shape, 2.0)]) {
         let mut h = sized(cmd, fields);
+        h.app.preferences.drag_arrow_scale = scale;
         h.call("ui.camera", json!({"distance": 400}));
         h.settle();
         let names = arrows(&mut h);
-        assert_eq!(names.len(), count, "{cmd}: {names:?}");
+        assert_eq!(names.len(), count, "{cmd} at {scale}: {names:?}");
         let tip = |name: &str| crate::scenario::handle_at(&format!("size:{name}")).expect("the arrow");
         for (i, a) in names.iter().enumerate() {
-            assert!(names[..i].iter().all(|b| tip(a).distance(tip(b)) > 16.0), "{cmd}: {a} at {:?} of {names:?}", tip(a));
+            assert!(names[..i].iter().all(|b| tip(a).distance(tip(b)) > 16.0 * scale), "{cmd} at {scale}: {a} at {:?} of {names:?}", tip(a));
         }
         for name in names {
             let before: Vec<String> = fields.iter().map(|(key, _)| size_text(&h, key)).collect();
@@ -1517,11 +1560,11 @@ fn every_arrow_of_a_small_shape_can_be_taken() {
                     set_size(&mut h, key, text);
                 }
                 h.settle();
-                assert!(changed.iter().all(|key| *key == name), "{cmd}: {name} changed {changed:?}");
+                assert!(changed.iter().all(|key| *key == name), "{cmd} at {scale}: {name} changed {changed:?}");
                 if !changed.is_empty() {
                     break;
                 }
-                assert!(by[1] < 0.0, "{cmd}: {name} did not follow");
+                assert!(by[1] < 0.0, "{cmd} at {scale}: {name} did not follow");
             }
         }
     }

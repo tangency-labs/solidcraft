@@ -17,8 +17,8 @@ use solidcraft_kernel::{Body, KernelError};
 
 use super::CommandSpec;
 use super::joints::{
-    apply_solution, apply_solution_in_place, cannot_move, drive_solution, drive_solution_on, effective_values, joint_id, link_sets, occurrence_id,
-    value,
+    apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on,
+    effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
 };
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
@@ -158,7 +158,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<StudyExported>)
-        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed)"),
+        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed), warnings?: [string] (samples a contact or a closed loop holds short of the keys, and samples that ask for a value beyond a joint's limits: a CSV file does not say)"),
     CommandSpec::new("motion.export_animation", "Export Motion Animation", crate::checked!("motion.export_animation", animation::export))
         .icon("export")
         .noundo()
@@ -785,8 +785,10 @@ fn drive_with_contact_within(
             }
             doc
         });
-    let (state, held_contents) = (s.model.state(), baseline.rigid_group_joints());
-    let prepared = std::cell::RefCell::new(if s.doc.assembly.contact_enabled {
+    // The rigid joints of its rigid groups and its welds are made once for the drive too.
+    let state = s.model.state();
+    let held_contents = if baseline.assembly.contact_enabled { baseline.held_joints(&state) } else { Vec::new() };
+    let prepared = std::cell::RefCell::new(if baseline.assembly.contact_enabled {
         joints::Prepared::new(laid_on.as_ref().unwrap_or(&*baseline), &state, &held_contents)
     } else {
         None
@@ -798,12 +800,15 @@ fn drive_with_contact_within(
     // The design the last position on that layout was placed in: one the session alone holds is
     // put back to `baseline` in place, not copied from it again.
     let placed_in = PlacedIn::default();
-    let trial = |s: &mut Session, t: f64, held: &joints::Held, blocked: &BTreeSet<u64>, prepared: Option<&mut joints::Prepared>| {
+    let trial = |s: &mut Session, t: f64, held: &joints::Held, blocked: &BTreeSet<u64>, prepared: Option<&mut joints::Prepared>, cams: &CamTables| {
         // Trial order must not affect free anchors or linked joint placements.
         if prepared.is_some() && placed_in.again(&mut s.doc) {
             put_back(s.doc_mut(), &baseline);
         } else {
             s.doc = baseline.clone();
+        }
+        if !cams.is_empty() {
+            set_recoupled(s.doc_mut(), cams.clone().into_iter().collect());
         }
         let mut stored = Vec::with_capacity(want.len());
         if blocked.len() < want.len() {
@@ -830,11 +835,16 @@ fn drive_with_contact_within(
         }
     };
     let mut check_connections = apply;
-    let mut set = |s: &mut Session, t: f64| {
+    let mut place = |s: &mut Session, t: f64, cams: &CamTables| {
         s.pending_moves.clone_from(&moves0.0);
         s.exploded.clone_from(&moves0.1);
         s.pending_move_records.clone_from(&moves0.2);
-        let mut sol = trial(s, t, &held, &blocked, prepared.borrow_mut().as_mut());
+        // A layout has the tables the drive started with.
+        let mut sol = if cams.is_empty() {
+            trial(s, t, &held, &blocked, prepared.borrow_mut().as_mut(), cams)
+        } else {
+            trial(s, t, &held, &blocked, None, cams)
+        };
         // Leaving out only the placements would let the next rebuild apply the refused
         // values (#30841). All contact and loop trials use the same joint graph.
         if std::mem::take(&mut check_connections) && !sol.ungrounded.is_empty() {
@@ -845,12 +855,12 @@ fn drive_with_contact_within(
                 // The layout dropped the expressions of values no longer driven: every position
                 // is solved in full.
                 *prepared.borrow_mut() = None;
-                sol = trial(s, t, &held, &blocked, None);
+                sol = trial(s, t, &held, &blocked, None, cams);
             }
         }
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
-        let on_layout = prepared.borrow().is_some();
+        let on_layout = cams.is_empty() && prepared.borrow().is_some();
         if on_layout {
             apply_solution_in_place(s, &sol);
         } else {
@@ -860,6 +870,26 @@ fn drive_with_contact_within(
         super::component::mirror::follow_in_drive(s);
         if on_layout {
             placed_in.placed(&s.doc);
+        }
+        sol
+    };
+    // A position that moves the part a cam turns on is placed again from the start, with the cam's
+    // table for where the part stands there: the follower goes with it, and contacts see it so.
+    let seats = cam_seats(&s.doc);
+    let mut set = |s: &mut Session, t: f64| {
+        let (mut seats, mut cams) = (seats.clone(), CamTables::new());
+        let mut sol = place(s, t, &cams);
+        for _ in 0..cam_rounds(&seats) {
+            let behind = cams_left_behind(&s.doc, &s.model.state(), &mut seats);
+            if behind.is_empty() {
+                break;
+            }
+            cams.extend(behind);
+            sol = place(s, t, &cams);
+        }
+        // Of the design where these tables fit, so parts moved back later count as moved.
+        if !cams.is_empty() {
+            s.cam_tables_recorded();
         }
         sol
     };
@@ -1197,6 +1227,9 @@ fn stretch(cache: &contact_sweep::ContactGeometry, path: &[&[Mat]], values: &[&[
     let arc = if half > 1e-9 { half / half.det_sin() } else { 1.0 };
     cache.stretch_share(path, arc, spacings).max(turn / contact_sweep::STRETCH_TURN)
 }
+
+/// Cam tables (`MotionLink::lift`, with the link's ratio) by the index of their link.
+type CamTables = BTreeMap<usize, (f64, Vec<f64>)>;
 
 /// The design a drive placed its last position in. It is held weakly: while it is remembered, no
 /// other design can take its address, so a design at that address is that design.
@@ -2082,6 +2115,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rows = Vec::new();
     let mut unmoved = Vec::new();
     let mut left_out = false;
+    // The first sample a contact or a closed loop held short of the keys, with why, and how many
+    // were: a CSV file has no column that says it.
+    let mut held: Option<(f64, String)> = None;
+    let mut held_samples = 0;
+    // The samples that ask a keyed value for more than its limits allow, per (joint, index): how
+    // many, and the first. Judged sample by sample, since a configuration or a parameter key
+    // changes the keys and the limits partway.
+    let mut limited: BTreeMap<(u64, usize), (usize, String)> = BTreeMap::new();
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -2089,6 +2130,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             m = resolve_study(&t, &raw, cmd)?;
         }
         let want = values_at(&t, &m, step, cmd)?;
+        for (id, index) in keyed(&m) {
+            let Some(joint) = t.doc.assembly.joints.iter().find(|j| j.id == id && !j.suppressed) else { continue };
+            let Some(value) = want.iter().find(|(j, _)| *j == id).and_then(|(_, q)| q.get(index)) else { continue };
+            let Some(past) = super::limit_warnings::beyond(joint, index, *value) else { continue };
+            let said =
+                || format!("joint `{}` ({}), the first at step {}: {}", joint.name, past.name, (step * 1000.0).round() / 1000.0, past.phrase());
+            limited.entry((id, index)).or_insert_with(|| (0, said())).0 += 1;
+        }
         let (r, sol) = drive_with_contact(&mut t, &want, &keyed(&m))?;
         // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
         // `motion.play` names them: their samples stand still, and the reply says why.
@@ -2096,6 +2145,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             unmoved = unmoved_joints(&t, &sol, &keyed(&m));
         }
         let r = drive_report(cmd, r)?;
+        let why = match (&r.stopped_by_contact, &r.stopped_by_loop) {
+            (Some(c), _) => Some(format!("`{}` and `{}` touch", c.a, c.b)),
+            (None, Some(l)) => Some(format!("the closed loop of joint `{}` cannot close further", l.joint)),
+            (None, None) => None,
+        };
+        if let Some(why) = why {
+            held_samples += 1;
+            held.get_or_insert((step, why));
+        }
         rows.push(StudySample {
             step,
             stopped_by_contact: r.stopped_by_contact,
@@ -2107,10 +2165,21 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             },
         });
     }
-    let warnings: Vec<String> = left_out
+    let mut warnings: Vec<String> = left_out
         .then(|| "the assembly has too many placements to list: further placements of its repeated parts have no row".to_string())
         .into_iter()
         .collect();
+    if let Some((step, why)) = held {
+        warnings.push(format!(
+            "{held_samples} of {samples} samples stop short of the study's keys, the first at step {}: {why}",
+            (step * 1000.0).round() / 1000.0
+        ));
+    }
+    warnings.extend(
+        limited
+            .into_values()
+            .map(|(n, said)| format!("{n} of {samples} samples ask for a value beyond the limits of {said}; it is held at the limit")),
+    );
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
         let count = rows.len();
         let text = if path.to_ascii_lowercase().ends_with(".csv") {

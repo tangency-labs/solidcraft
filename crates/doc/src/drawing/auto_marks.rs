@@ -1,15 +1,24 @@
 //! Candidate geometry for automatic centre marks. This does not draw marks or decide which
 //! features belong together: callers must first establish that the arcs are on the same rim.
+//! A drawing's rule for them ([`AutoCentres`]) says which kinds and sizes its views draw, and
+//! whether new views start with them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
 use crate::kernel::PlanarPiece;
+use cad_geom::circle_points::arc_cover;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+use solidcraft_feature_drawing::round_axes::{EdgeShape, NotGiven, RoundBody, RoundEdge, round_axis, side_on_axes};
 use solidcraft_geom::prelude::*;
+use solidcraft_sketch::LinkGeom;
 
 use super::dimension::{Lookup, ModelEdge, Status, check_edge, edge_candidates};
-use super::view::MAX_MARK_EXCLUSIONS;
+use super::view::{AutoMarks, MAX_MARK_EXCLUSIONS};
+use super::{Drawing, require};
 use crate::name_lookup::BodyEdges;
+use crate::project::{exact_face_section, exact_face_sections};
 use crate::{DocError, Document, MAX_PLACEMENT_DEPTH, Model, ModelBody, Result};
 
 /// Maximum number of arc pieces considered for one candidate rim.
@@ -180,6 +189,32 @@ pub fn circular_edges(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<V
     Ok(out)
 }
 
+/// The circle in which `plane` cuts each of `faces` of one placed body, by face, in the plane's
+/// coordinates: its centre and radius, read from the face's own surface and trims, so a countersink's
+/// wall gives its radius at that height. A face cut in an arc gives the arc's circle, and one cut in
+/// several circles the largest. A flat face, one the plane misses or cuts in no circle, and one whose
+/// cut the kernel can't make have none.
+pub fn circles_across(body: &ModelBody, plane: &Plane, faces: &BTreeSet<u32>) -> Result<BTreeMap<u32, (Vec2, f64)>> {
+    let walls: Vec<u32> = faces.iter().copied().filter(|face| body.body.planar_face(*face as usize).is_none()).collect();
+    let mut out = BTreeMap::new();
+    for (face, cut) in walls.iter().zip(exact_face_sections(body, plane, &walls)?) {
+        // One face that can't be cut fails them all, so each is then asked by itself.
+        let cut = match cut {
+            Some(cut) => cut,
+            None => exact_face_section(body, plane, *face)?.unwrap_or_default(),
+        };
+        let circles = cut.iter().filter_map(|curve| match *curve {
+            LinkGeom::Circle(center, radius) => Some((center, radius)),
+            LinkGeom::Arc { c, a, .. } => Some((c, a.dist(c))),
+            _ => None,
+        });
+        if let Some(largest) = circles.max_by(|a, b| a.1.total_cmp(&b.1)) {
+            out.insert(*face, largest);
+        }
+    }
+    Ok(out)
+}
+
 /// What an automatic scan of `body` (placed through `path`) on a view through `basis` refuses: a
 /// hostile path, a mesh body, a basis that isn't finite and orthonormal.
 fn check_scan(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<()> {
@@ -212,18 +247,43 @@ pub struct LineCandidate {
     pub exact: bool,
 }
 
+/// A body as the scan for round features asks it ([`RoundBody`]), whichever kernel holds it.
+struct Asked<'a>(&'a solidcraft_kernel::Body);
+
+impl RoundBody for Asked<'_> {
+    fn face_count(&self) -> usize {
+        self.0.face_count()
+    }
+    fn tolerance(&self) -> f64 {
+        self.0.tolerance()
+    }
+    fn axis(&self, face: usize) -> std::result::Result<Option<(Vec3, Vec3)>, NotGiven> {
+        self.0.face_exact(face).map(|exact| round_axis(&exact.surface)).ok_or(NotGiven)
+    }
+    fn face_edges(&self, face: usize) -> std::result::Result<Vec<u32>, NotGiven> {
+        let loops = self.0.topology().face_edge_loops(face).ok_or(NotGiven)?;
+        Ok(loops.into_iter().flatten().map(|(edge, _)| edge).collect())
+    }
+    fn edge(&self, edge: u32) -> std::result::Result<RoundEdge, NotGiven> {
+        let index = usize::try_from(edge).map_err(|_| NotGiven)?;
+        let [start, end] = self.0.topology().edge_vertices(index).ok_or(NotGiven)?;
+        let point = |vertex: u32| usize::try_from(vertex).ok().and_then(|v| self.0.vertex_point(v)).ok_or(NotGiven);
+        let shape = EdgeShape::of(&self.0.edge_exact(index).ok_or(NotGiven)?);
+        Ok(RoundEdge { ends: [point(start)?, point(end)?], shape })
+    }
+}
+
 /// The centre lines of one placed body's round features (its cylinder and cone faces on one axis,
 /// more than half a turn round it) that the view through `basis` sees from the side, read from the
-/// body's record ([`solidcraft_feature_drawing::round_axes`]); arguments as [`circular_edges`]'s.
+/// body's own faces and edges ([`solidcraft_feature_drawing::round_axes`]); arguments as [`circular_edges`]'s.
 /// A line whose rims have no name is still drawn and cannot be excluded.
 pub fn axis_lines(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<LineCandidate>> {
     check_scan(body, path, basis)?;
-    let axes = solidcraft_feature_drawing::round_axes::side_on_axes(body.body.try_record()?, basis.normal())
-        .map_err(|e| DocError::Invalid(e.to_string()))?;
+    let axes = side_on_axes(&Asked(&body.body), basis.normal()).map_err(|e| DocError::Invalid(e.to_string()))?;
     if axes.is_empty() {
         return Ok(Vec::new());
     }
-    // The record's edge indices are the mesh's, as `circular_edges` reads them.
+    // The body's edge indices are the mesh's, as `circular_edges` reads them.
     let named = BodyEdges::new(body);
     let mut out = Vec::with_capacity(axes.len());
     for axis in axes {
@@ -717,6 +777,32 @@ fn group_by_root<'a, T>(items: &'a [T], parents: &mut [usize]) -> Vec<Vec<&'a T>
 /// The largest rim determines the paper size. Tolerances are provisional pending issue #9462's
 /// interface decision. Invalid or excessively large input is refused rather than guessed.
 pub fn group_candidates(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
+    group(edges, None)
+}
+
+/// The marks at the centres of arcs short of a whole circle that are no hole's and cover at least
+/// `least` radians of it together ([`cad_geom::circle_points::arc_cover`]): a fillet's quarter
+/// arc, a slot's end. Grouped as [`group_candidates`] groups rims, so a fillet's front and back
+/// arcs, which share its face, are one mark. Whole rims and holes are [`group_candidates`]'s, never
+/// these. A `least` that isn't 0 to a full turn is refused.
+pub fn arc_candidates(edges: &[CircularEdge], least: f64) -> Result<Vec<MarkCandidate>> {
+    if !(0.0..=TAU).contains(&least) {
+        return Err(DocError::Invalid("an automatic centre mark's arc limit is 0 to a full turn".into()));
+    }
+    group(edges, Some(least))
+}
+
+/// Which of `marks` are round holes', in their order: those with a rim among `edges` that runs
+/// round a hole the kernel reads ([`CircularEdge::bore`]).
+pub fn hole_marks(marks: &[MarkCandidate], edges: &[CircularEdge]) -> Vec<bool> {
+    let key = |edge: &ModelEdge| (edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone());
+    let bored: std::collections::BTreeSet<_> = edges.iter().filter(|edge| edge.bore.is_some()).map(|edge| key(&edge.edge)).collect();
+    marks.iter().map(|mark| mark.sources.iter().any(|source| bored.contains(&key(source)))).collect()
+}
+
+/// [`group_candidates`] when `arcs_from` is none: whole rims and holes. With `Some(least)`, the
+/// rims of no hole that are short of whole and cover at least `least` radians instead.
+fn group(edges: &[CircularEdge], arcs_from: Option<f64>) -> Result<Vec<MarkCandidate>> {
     if edges.len() > MAX_GROUP_EDGES {
         return Err(DocError::Invalid(format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
     }
@@ -761,7 +847,15 @@ pub fn group_candidates(edges: &[CircularEdge]) -> Result<Vec<MarkCandidate>> {
         // the same circle of the same face, so it is that hole's rim too.
         let mut bores = members.iter().filter_map(|edge| edge.bore);
         let one_bore = bores.next().is_some_and(|bore| bores.all(|other| other == bore));
-        if !one_bore && !full_rim(&spans, RIM_GAP_RADIANS) {
+        let whole = one_bore || full_rim(&spans, RIM_GAP_RADIANS);
+        let kept = match arcs_from {
+            None => whole,
+            // An arc: no hole's, short of whole, covering enough of its circle.
+            Some(least) => {
+                !whole && members.iter().all(|edge| edge.bore.is_none()) && arc_cover(&spans).is_some_and(|cover| cover + RIM_GAP_RADIANS >= least)
+            }
+        };
+        if !kept {
             continue;
         }
         let mut sources: Vec<_> = members.iter().map(|edge| edge.edge.clone()).collect();
@@ -870,18 +964,7 @@ struct Centre {
 /// The spacing's refusal of input this function has already checked.
 pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Result<BoltCircles> {
     use solidcraft_feature_holes::ops::hole_spacing::{MAX_ITEMS, Pattern, spacing, tolerance};
-    type Owner = Option<(String, u64, Vec<u64>)>;
     let axis: [f64; 3] = basis.normal().into();
-    let mut owners = std::collections::BTreeMap::<Owner, Vec<(usize, [f64; 3])>>::new();
-    for (index, mark) in marks.iter().enumerate() {
-        let world: [f64; 3] = basis.to_world(mark.center).into();
-        if !mark.center.is_finite() || !mark.radius.is_finite() || mark.radius <= 0.0 || world.iter().any(|x| !x.is_finite() || x.abs() > BOLT_LIMIT)
-        {
-            continue;
-        }
-        let owner = mark.sources.first().map(|edge| (edge.body.clone(), edge.origin_feature, edge.path.clone()));
-        owners.entry(owner).or_default().push((index, world));
-    }
     let run = |items: &[&Centre]| -> Result<Spaced> {
         let items: Vec<([f64; 3], [f64; 3])> = items.iter().map(|c| (c.world, axis)).collect();
         let found = spacing(&items).map_err(|e| DocError::Invalid(format!("bolt circle: {e}")))?;
@@ -889,46 +972,13 @@ pub fn bolt_circles(marks: &[MarkCandidate], basis: &Plane) -> Result<BoltCircle
         Ok(Spaced { circle: circle.map(|c| (c.centre, c.diameter)), even: found.even })
     };
     let mut out = BoltCircles::default();
-    for (owner, members) in owners {
-        let body = owner.as_ref().map(|(name, _, path)| (name.clone(), path.clone()));
-        let mut extent = 0.0f64;
-        for (i, (a, _)) in members.iter().enumerate() {
-            for (b, _) in members.iter().skip(i + 1) {
-                if let (Some(a), Some(b)) = (marks.get(*a), marks.get(*b)) {
-                    extent = extent.max(a.center.dist(b.center));
-                }
-            }
-        }
-        // The spacing's tolerance for any of these centres is at most this (it never falls as the
-        // size grows, and no set of them is wider than twice the widest pair here, whatever the
-        // rounding between the view's and the world's coordinates), so centres left apart are
-        // never one place to it.
-        let tol = tolerance(2.0 * extent);
-        let mut centres: Vec<Centre> = Vec::new();
-        for (index, world) in members {
-            let Some(mark) = marks.get(index) else { continue };
-            match centres.iter_mut().find(|c| c.at.dist(mark.center) <= tol) {
-                Some(c) => {
-                    c.radius = c.radius.min(mark.radius);
-                    c.marks.push(index);
-                }
-                None => centres.push(Centre { at: mark.center, world, radius: mark.radius, marks: vec![index] }),
-            }
-        }
+    for BodyCentres { body, centres, tol } in body_centres(marks, basis) {
         if centres.len() < 3 {
             out.absent.push(NoBoltCircle { body, holes: centres.len(), why: FEWER_THAN_THREE });
             continue;
         }
         // The proposers: each size's hole centres, then all of them.
-        let mut sized: Vec<&Centre> = centres.iter().collect();
-        sized.sort_by(|a, b| a.radius.total_cmp(&b.radius));
-        let mut proposers: Vec<Vec<&Centre>> = Vec::new();
-        for c in sized {
-            match proposers.last_mut() {
-                Some(class) if class.first().is_some_and(|first| close_length(first.radius, c.radius)) => class.push(c),
-                _ => proposers.push(vec![c]),
-            }
-        }
+        let mut proposers = by_size(&centres);
         if proposers.len() > 1 {
             proposers.push(centres.iter().collect());
         }
@@ -1003,11 +1053,305 @@ struct Spaced {
     even: bool,
 }
 
+/// One placed body's hole centres in a view ([`body_centres`]).
+struct BodyCentres {
+    /// The body's name and its occurrence path; `None` for marks that name no source.
+    body: Option<(String, Vec<u64>)>,
+    centres: Vec<Centre>,
+    /// How far apart two of its centres may be and still be one place, or off a line or a circle.
+    tol: f64,
+}
+
+/// The hole centres of each placed body among `marks` in `basis`, read for bolt circles and hole
+/// grids: a mark that isn't finite, has no size or lies beyond the world's limits is left out, and
+/// the marks on one centre in the view fold to one hole centre, of the smallest radius among them.
+fn body_centres(marks: &[MarkCandidate], basis: &Plane) -> Vec<BodyCentres> {
+    use solidcraft_feature_holes::ops::hole_spacing::tolerance;
+    type Owner = Option<(String, u64, Vec<u64>)>;
+    let mut owners = std::collections::BTreeMap::<Owner, Vec<(usize, [f64; 3])>>::new();
+    for (index, mark) in marks.iter().enumerate() {
+        let world: [f64; 3] = basis.to_world(mark.center).into();
+        if !mark.center.is_finite() || !mark.radius.is_finite() || mark.radius <= 0.0 || world.iter().any(|x| !x.is_finite() || x.abs() > BOLT_LIMIT)
+        {
+            continue;
+        }
+        let owner = mark.sources.first().map(|edge| (edge.body.clone(), edge.origin_feature, edge.path.clone()));
+        owners.entry(owner).or_default().push((index, world));
+    }
+    let mut out = Vec::new();
+    for (owner, members) in owners {
+        let body = owner.as_ref().map(|(name, _, path)| (name.clone(), path.clone()));
+        let mut extent = 0.0f64;
+        for (i, (a, _)) in members.iter().enumerate() {
+            for (b, _) in members.iter().skip(i + 1) {
+                if let (Some(a), Some(b)) = (marks.get(*a), marks.get(*b)) {
+                    extent = extent.max(a.center.dist(b.center));
+                }
+            }
+        }
+        // The spacing's tolerance for any of these centres is at most this (it never falls as the
+        // size grows, and no set of them is wider than twice the widest pair here, whatever the
+        // rounding between the view's and the world's coordinates), so centres left apart are
+        // never one place to it.
+        let tol = tolerance(2.0 * extent);
+        let mut centres: Vec<Centre> = Vec::new();
+        for (index, world) in members {
+            let Some(mark) = marks.get(index) else { continue };
+            match centres.iter_mut().find(|c| c.at.dist(mark.center) <= tol) {
+                Some(c) => {
+                    c.radius = c.radius.min(mark.radius);
+                    c.marks.push(index);
+                }
+                None => centres.push(Centre { at: mark.center, world, radius: mark.radius, marks: vec![index] }),
+            }
+        }
+        out.push(BodyCentres { body, centres, tol });
+    }
+    out
+}
+
+/// `centres` in classes of one size, smallest first.
+fn by_size(centres: &[Centre]) -> Vec<Vec<&Centre>> {
+    let mut sized: Vec<&Centre> = centres.iter().collect();
+    sized.sort_by(|a, b| a.radius.total_cmp(&b.radius));
+    let mut classes: Vec<Vec<&Centre>> = Vec::new();
+    for c in sized {
+        match classes.last_mut() {
+            Some(class) if class.first().is_some_and(|first| close_length(first.radius, c.radius)) => class.push(c),
+            _ => classes.push(vec![c]),
+        }
+    }
+    classes
+}
+
+/// A centre line through one row or one column of a hole grid ([`grid_lines`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridLine {
+    /// Its ends: the centres of the first and the last hole on it, in the view's plane.
+    pub ends: [Vec2; 2],
+    /// The radius of the hole at each end, in model millimetres: the smallest rim on its centre.
+    pub radii: [f64; 2],
+    /// The marks on it, by their index in the marks given, ascending. It is drawn while any one of
+    /// them is, as a bolt circle is.
+    pub holes: Vec<usize>,
+}
+
+/// The centre lines of the hole grids among `marks`, all the marks of one view in `basis` before
+/// any is excluded: one through each row and each column of holes laid out as a full rectangular
+/// grid, or along a row of three or more evenly spaced ([`cad_geom::circle_points::hole_grid`]).
+///
+/// Each placed body is read on its own, its marks on one centre folded as [`bolt_circles`] folds
+/// them. All of the body's hole centres are tried as one grid first, so a counterbored hole or
+/// rows of alternating sizes keep theirs; when they make none, the hole centres of each size are
+/// tried on their own, so a grid of small holes round a large one still gets its lines. A place
+/// missing, a stagger, a scatter or a ring make none. Two bodies with the same line in the view
+/// (two plates bolted together) draw it once.
+pub fn grid_lines(marks: &[MarkCandidate], basis: &Plane) -> Vec<GridLine> {
+    use cad_geom::circle_points::hole_grid;
+    let mut out: Vec<GridLine> = Vec::new();
+    for BodyCentres { centres, tol, .. } in body_centres(marks, basis) {
+        let all: Vec<&Centre> = centres.iter().collect();
+        let points = |class: &[&Centre]| class.iter().map(|c| c.at).collect::<Vec<_>>();
+        let grids: Vec<(Vec<&Centre>, _)> = match hole_grid(&points(&all), tol) {
+            Some(grid) => vec![(all, grid)],
+            None => by_size(&centres).into_iter().filter_map(|class| hole_grid(&points(&class), tol).map(|grid| (class, grid))).collect(),
+        };
+        for (class, grid) in grids {
+            for (ends, on) in grid.lines() {
+                let on: Vec<&Centre> = on.iter().filter_map(|k| class.get(*k).copied()).collect();
+                let (Some(first), Some(last)) = (on.first(), on.last()) else { continue };
+                let radii = [first.radius, last.radius];
+                let mut holes: Vec<usize> = on.iter().flat_map(|c| c.marks.iter().copied()).collect();
+                holes.sort_unstable();
+                // Bodies with this line in the view (two plates bolted together) share it.
+                let same = |line: &GridLine| {
+                    let [a, b] = line.ends;
+                    (a.dist(ends[0]) <= tol && b.dist(ends[1]) <= tol) || (a.dist(ends[1]) <= tol && b.dist(ends[0]) <= tol)
+                };
+                match out.iter_mut().find(|line| same(line)) {
+                    Some(line) => {
+                        line.holes.extend(holes);
+                        line.holes.sort_unstable();
+                        line.holes.dedup();
+                    }
+                    None => out.push(GridLine { ends, radii, holes }),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The largest radius limit a drawing's automatic centre marks take, in model millimetres.
+pub const MAX_RADIUS_LIMIT_MM: f64 = 1.0e6;
+
+/// Which automatic centre marks and lines a view draws: the kinds, and the sizes of the marks seen
+/// face on. A view sets its own ([`AutoMarks::kinds`]), or follows its parent's, then the drawing's
+/// ([`Drawing::auto_kinds`]). [`AutoKinds::DEFAULT`] is what every view drew before it had any.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoKinds {
+    /// Marks on round holes seen face on: rims that run round a hole the kernel reads.
+    pub holes: bool,
+    /// Marks on the other round edges seen face on (bosses, shaft ends, revolved parts) and on
+    /// arcs ([`AutoKinds::min_arc_deg`]).
+    pub rounds: bool,
+    /// Centre lines along the round features seen from the side.
+    pub axes: bool,
+    /// Bolt circles through holes laid evenly round one circle.
+    pub bolt_circles: bool,
+    /// Centre lines through each row and column of holes laid out as a full rectangular grid,
+    /// and along a row of three or more evenly spaced ([`grid_lines`]). Off unless a drawing or a
+    /// view turns them on, so every view draws what it drew before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub patterns: bool,
+    /// The smallest radius a mark is drawn for, in model millimetres.
+    pub min_radius_mm: f64,
+    /// The largest radius a mark is drawn for, in model millimetres; none: no upper limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_radius_mm: Option<f64>,
+    /// How much of its circle, in degrees, an arc that isn't a hole's covers to get a mark at its
+    /// centre: 90 takes a fillet's quarter arc, 180 a slot's end, 360 whole circles only.
+    pub min_arc_deg: f64,
+}
+
+impl Default for AutoKinds {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl AutoKinds {
+    /// What a view with no kinds of its own, its parents' or its drawing's draws, as every view did
+    /// before: every kind but hole grids' lines, any radius, whole circles only.
+    pub const DEFAULT: Self = Self {
+        holes: true,
+        rounds: true,
+        axes: true,
+        bolt_circles: true,
+        patterns: false,
+        min_radius_mm: 0.0,
+        max_radius_mm: None,
+        min_arc_deg: 360.0,
+    };
+
+    fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
+    }
+
+    /// Whether a mark seen face on, of `radius` model millimetres, is drawn: a round hole's when
+    /// `hole`. A radius at a limit is within it.
+    pub fn keeps_mark(&self, radius: f64, hole: bool) -> bool {
+        let within = |limit: f64, inside: bool| inside || close_length(radius, limit);
+        (if hole { self.holes } else { self.rounds })
+            && within(self.min_radius_mm, radius >= self.min_radius_mm)
+            && self.max_radius_mm.is_none_or(|max| within(max, radius <= max))
+    }
+
+    /// The least an arc that isn't a hole's covers to get a mark, in radians ([`arc_candidates`]).
+    /// None when only whole circles get one, or when marks on round edges are off.
+    pub fn min_arc(&self) -> Option<f64> {
+        (self.rounds && self.min_arc_deg < 360.0).then(|| self.min_arc_deg.to_radians())
+    }
+
+    /// Refuses limits out of range: radii 0 to [`MAX_RADIUS_LIMIT_MM`], the largest above 0 and not
+    /// below the smallest, and an arc of 0 to 360 degrees.
+    pub fn check(&self) -> Result<()> {
+        let radius = |r: f64| r.is_finite() && (0.0..=MAX_RADIUS_LIMIT_MM).contains(&r);
+        let largest = |max: f64| radius(max) && max > 0.0 && max >= self.min_radius_mm;
+        require(radius(self.min_radius_mm) && self.max_radius_mm.is_none_or(largest), || {
+            format!("automatic centre mark radius limits are 0 to {MAX_RADIUS_LIMIT_MM} mm, the largest above 0 and not below the smallest")
+        })?;
+        let arc = self.min_arc_deg;
+        require(arc.is_finite() && (0.0..=360.0).contains(&arc), || "automatic centre mark arc limit is 0 to 360 degrees".into())
+    }
+}
+
+/// A drawing's rule for automatic centre marks ([`Drawing::auto_centres`]): the kinds its views
+/// draw unless they or their parents set their own, and whether new views start with them. Each
+/// view turns its marks on or off itself, and its hidden marks are its own ([`AutoMarks`]).
+/// [`AutoCentres::DEFAULT`] is what every drawing drew before it had a rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoCentres {
+    /// New views start with automatic marks: a base view with them on, a view made from another
+    /// as its parent has them. Off: every new view starts without them.
+    pub new_views: bool,
+    /// The kinds and sizes its views draw unless they or their parents set their own.
+    #[serde(skip_serializing_if = "AutoKinds::is_default")]
+    pub kinds: AutoKinds,
+}
+
+impl AutoCentres {
+    /// What a drawing with no rule of its own draws, as every drawing did before: every kind, any
+    /// radius, whole circles only, and new views without automatic marks.
+    pub const DEFAULT: Self = Self { new_views: false, kinds: AutoKinds::DEFAULT };
+}
+
+impl Drawing {
+    /// Its rule for automatic centre marks: its own, else [`AutoCentres::DEFAULT`].
+    pub fn auto_centres(&self) -> AutoCentres {
+        self.auto_centres.unwrap_or(AutoCentres::DEFAULT)
+    }
+
+    /// Sets its rule for automatic centre marks. The default is kept as none, so a drawing set back
+    /// to it saves as before.
+    pub fn set_auto_centres(&mut self, rule: AutoCentres) {
+        self.auto_centres = (rule != AutoCentres::DEFAULT).then_some(rule);
+    }
+
+    /// The kinds view `id` takes from itself or its parents: its own ([`AutoMarks::kinds`]), else
+    /// those of its nearest parent that sets any. None when none of them does, and for a view the
+    /// drawing doesn't have. Read live, so a view follows a change to its parent's.
+    pub fn inherited_kinds(&self, id: u64) -> Option<AutoKinds> {
+        let mut view = self.view(id)?;
+        // A chain is at most MAX_VIEW_DEPTH views; the bound also ends a loop a damaged file could make.
+        for _ in 0..=super::view::MAX_VIEW_DEPTH {
+            if let Some(kinds) = view.centre_marks.as_ref().and_then(|rule| rule.kinds) {
+                return Some(kinds);
+            }
+            view = self.view(view.kind.parent()?)?;
+        }
+        None
+    }
+
+    /// The kinds and sizes of automatic marks view `id` draws: its own or its parents'
+    /// ([`Drawing::inherited_kinds`]), else the drawing's ([`Drawing::auto_centres`]).
+    pub fn auto_kinds(&self, id: u64) -> AutoKinds {
+        self.inherited_kinds(id).unwrap_or(self.auto_centres().kinds)
+    }
+
+    /// The automatic marks view `id` starts with as it is made: none unless the drawing's rule
+    /// starts new views with them ([`AutoCentres::new_views`]); then a base view's are on, and a
+    /// view made from another has them as its parent does. Either way with no hidden marks: those
+    /// stay each view's own. Read once, when the view is made, so no saved view ever changes; the
+    /// engine leaves out a view whose marks can't be read (another design, a flat pattern).
+    pub fn auto_marks_for_new(&self, id: u64) -> Option<AutoMarks> {
+        if !self.auto_centres().new_views {
+            return None;
+        }
+        let on = match self.view(id)?.kind.parent() {
+            None => true,
+            Some(parent) => self.view(parent)?.centre_marks.is_some(),
+        };
+        on.then(AutoMarks::default)
+    }
+
+    pub(super) fn check_auto_centres(&self) -> Result<()> {
+        let Some(rule) = &self.auto_centres else { return Ok(()) };
+        rule.kinds.check().map_err(|e| DocError::Invalid(format!("the drawing's {e}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
     use std::hint::black_box;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    use solidcraft_kernel::api::{BackendError, BackendId, EdgeExact, Exported, FaceExact, HeldBody, HeldCurve, HeldMesh, HeldTopology};
 
     use super::*;
 
@@ -1434,6 +1778,68 @@ mod tests {
         edges
     }
 
+    /// Arcs short of a whole circle get a mark at their centre when they cover at least the limit
+    /// (#32487): a fillet's front and back quarter arcs, which share its face, are one mark at 90
+    /// degrees and none at 120; a slot's half circle is one at either. Whole rims and holes (a hole
+    /// a keyway interrupts too) are never arcs, and a limit outside 0 to a full turn is refused.
+    #[test]
+    fn arc_candidates_keep_partial_rims_from_the_arc_limit() {
+        let mut edges = Vec::new();
+        let (corner, slot) = (Vec2::new(10.0, 10.0), Vec2::new(50.0, 50.0));
+        push_edge(&mut edges, "Plate", 1, &[], "fillet_front", &[0, 5], corner, 10.0, 0.0, vec![(PI, PI / 2.0)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "fillet_back", &[1, 5], corner, 10.0, -20.0, vec![(PI, PI / 2.0)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "slot_end", &[0, 6], slot, 4.0, 0.0, vec![(-PI / 2.0, PI)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "rim", &[0, 7], Vec2::new(80.0, 20.0), 3.0, 0.0, vec![(0.0, TAU)], true, None);
+        push_edge(&mut edges, "Plate", 1, &[], "keyway", &[0, 8], Vec2::new(80.0, 80.0), 6.0, 0.0, vec![(0.4, TAU - 0.8)], true, Some(0));
+        let found = |marks: Vec<MarkCandidate>| marks.into_iter().map(|m| (m.center, m.radius, m.sources.len())).collect::<Vec<_>>();
+        assert_eq!(found(arc_candidates(&edges, PI / 2.0).unwrap()), vec![(corner, 10.0, 2), (slot, 4.0, 1)], "the fillet once, and the slot's end");
+        assert_eq!(found(arc_candidates(&edges, 120f64.to_radians()).unwrap()), vec![(slot, 4.0, 1)]);
+        assert!(arc_candidates(&edges, TAU).unwrap().is_empty(), "nothing short of whole covers a full turn");
+        assert_eq!(group_candidates(&edges).unwrap().len(), 2, "the rim and the keyed hole stay whole-rim marks");
+        for bad in [-0.1, TAU + 0.1, f64::NAN] {
+            assert!(arc_candidates(&edges, bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Which marks a view's kinds keep (#32487). The default keeps every one, as before. The kinds
+    /// tell holes from other round edges by the kernel's bores. A radius at a limit is within it.
+    /// Arcs are read only when the kinds take them and take round edges.
+    #[test]
+    fn marks_are_kept_by_kind_and_radius() {
+        let mut edges = Vec::new();
+        push_edge(&mut edges, "Plate", 1, &[], "hole", &[0, 5], Vec2::new(0.0, 0.0), 3.0, 0.0, vec![(0.0, TAU)], true, Some(0));
+        push_edge(&mut edges, "Plate", 1, &[], "boss", &[0, 6], Vec2::new(40.0, 0.0), 8.0, 0.0, vec![(0.0, TAU)], true, None);
+        let marks = group_candidates(&edges).unwrap();
+        let kinds: Vec<(f64, bool)> = marks.iter().map(|m| m.radius).zip(hole_marks(&marks, &edges)).collect();
+        assert_eq!(kinds, vec![(8.0, false), (3.0, true)], "the boss, then the hole");
+        let kept = |rule: AutoKinds| kinds.iter().filter(|(r, hole)| rule.keeps_mark(*r, *hole)).map(|(r, _)| *r).collect::<Vec<_>>();
+        assert_eq!(kept(AutoKinds::DEFAULT), vec![8.0, 3.0], "every mark, as before");
+        assert_eq!(kept(AutoKinds { holes: false, ..AutoKinds::DEFAULT }), vec![8.0]);
+        assert_eq!(kept(AutoKinds { rounds: false, ..AutoKinds::DEFAULT }), vec![3.0]);
+        let exactly = AutoKinds { min_radius_mm: 3.0, max_radius_mm: Some(3.0), ..AutoKinds::DEFAULT };
+        assert_eq!(kept(exactly), vec![3.0], "a limit holds its own radius");
+        assert_eq!(kept(AutoKinds { min_radius_mm: 3.0 + 1e-6, ..AutoKinds::DEFAULT }), vec![8.0]);
+        assert_eq!(kept(AutoKinds { max_radius_mm: Some(7.999), ..AutoKinds::DEFAULT }), vec![3.0]);
+        assert!(!AutoKinds::DEFAULT.keeps_mark(f64::NAN, true));
+        assert_eq!(AutoKinds::DEFAULT.min_arc(), None, "whole circles only");
+        let quarter = AutoKinds { min_arc_deg: 90.0, ..AutoKinds::DEFAULT };
+        assert!(quarter.min_arc().is_some_and(|least| (least - PI / 2.0).abs() < 1e-12));
+        assert_eq!(AutoKinds { rounds: false, ..quarter }.min_arc(), None, "no arcs without round edges");
+        assert!(AutoKinds::DEFAULT.check().is_ok() && quarter.check().is_ok());
+        for bad in [
+            AutoKinds { min_radius_mm: -1.0, ..AutoKinds::DEFAULT },
+            AutoKinds { min_radius_mm: f64::NAN, ..AutoKinds::DEFAULT },
+            AutoKinds { max_radius_mm: Some(0.0), ..AutoKinds::DEFAULT },
+            AutoKinds { max_radius_mm: Some(MAX_RADIUS_LIMIT_MM + 1.0), ..AutoKinds::DEFAULT },
+            AutoKinds { min_radius_mm: 5.0, max_radius_mm: Some(4.0), ..AutoKinds::DEFAULT },
+            AutoKinds { min_arc_deg: -1.0, ..AutoKinds::DEFAULT },
+            AutoKinds { min_arc_deg: 361.0, ..AutoKinds::DEFAULT },
+            AutoKinds { min_arc_deg: f64::INFINITY, ..AutoKinds::DEFAULT },
+        ] {
+            assert!(bad.check().unwrap_err().to_string().contains("automatic centre mark"), "{bad:?}");
+        }
+    }
+
     #[test]
     #[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
     fn bench_drawing_auto_marks_group_candidates_scaling() {
@@ -1465,5 +1871,192 @@ mod tests {
                 "bench_drawing_auto_marks_group_candidates_scaling E={edge_count} iters={ITERS} total_ms={total_ms:.3} per_iter_ms={per_iter_ms:.3} groups={last_groups} checksum={checksum:#018x}"
             );
         }
+    }
+
+    /// A body in a kernel that answers for its faces, edges, vertices and mesh, and gives no record. It
+    /// gives no curve for the edge `without`.
+    #[derive(Debug)]
+    struct NoRecord {
+        body: solidcraft_kernel::Body,
+        topology: HeldTopology,
+        without: Option<usize>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    /// An edge's exact curve, as [`NoRecord`] gives it.
+    #[derive(Debug)]
+    struct Exact(EdgeExact);
+
+    impl HeldCurve for Exact {
+        fn interval(&self) -> [f64; 2] {
+            self.0.interval
+        }
+        fn point(&self, _t: f64) -> Option<[f64; 3]> {
+            None
+        }
+        fn tangent(&self, _t: f64) -> Option<[f64; 3]> {
+            None
+        }
+        fn exact(&self) -> Option<EdgeExact> {
+            Some(self.0.clone())
+        }
+    }
+
+    impl HeldBody for NoRecord {
+        fn backend(&self) -> BackendId {
+            BackendId("no record")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            Err(BackendError::Failed("this kernel gives no record".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn tolerance(&self) -> Option<f64> {
+            Some(self.body.tolerance())
+        }
+        fn topology(&self) -> Option<std::result::Result<HeldTopology, BackendError>> {
+            Some(Ok(self.topology.clone()))
+        }
+        fn face_exact(&self, face: u64) -> Option<std::result::Result<FaceExact, BackendError>> {
+            self.body.face_exact(usize::try_from(face).ok()?).map(Ok)
+        }
+        fn edge_curve(&self, edge: u64) -> Option<std::result::Result<Box<dyn HeldCurve>, BackendError>> {
+            let edge = usize::try_from(edge).ok().filter(|e| Some(*e) != self.without)?;
+            Some(Ok(Box::new(Exact(self.body.edge_exact(edge)?))))
+        }
+        fn vertex_point(&self, vertex: u64) -> Option<std::result::Result<[f64; 3], BackendError>> {
+            self.body.vertex_point(usize::try_from(vertex).ok()?).map(|p| Ok(p.into()))
+        }
+        fn tessellate(&self, chord: f64, _angle: Option<f64>) -> Option<std::result::Result<HeldMesh, BackendError>> {
+            let mesh = self.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?;
+            Some(Ok(HeldMesh {
+                positions: mesh.positions.into_iter().map(Into::into).collect(),
+                normals: mesh.normals.into_iter().map(Into::into).collect(),
+                triangles: mesh.triangles,
+                tri_face: mesh.tri_face.into_iter().map(u64::from).collect(),
+                edges: mesh.edges.into_iter().map(|line| line.into_iter().map(Into::into).collect()).collect(),
+                edge_faces: mesh.edge_faces.iter().map(|faces| faces.iter().map(|&f| u64::from(f)).collect()).collect(),
+                edge_ids: self.topology.edges.iter().map(|edge| edge.id).collect(),
+                ..HeldMesh::default()
+            }))
+        }
+    }
+
+    /// `body` held by [`NoRecord`], and how often its record was asked for.
+    fn without_record(body: &solidcraft_kernel::Body, without: Option<usize>) -> (solidcraft_kernel::Body, Arc<AtomicUsize>) {
+        let topology = solidcraft_kernel::api::topology::of_record(body.try_record().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let held = NoRecord { body: body.clone(), topology, without, asked: asked.clone() };
+        (solidcraft_kernel::Body::held(Arc::new(held)), asked)
+    }
+
+    /// The centre lines of `body`, its faces named by their numbers, seen along -Y.
+    fn lines_from_the_front(body: &solidcraft_kernel::Body) -> Result<Vec<LineCandidate>> {
+        let mut b = ModelBody::new("Part".into(), body.clone(), 1);
+        b.names = crate::naming::NameCell::known(Arc::new((0..body.face_count()).map(|i| format!("F1:face:{i}")).collect()));
+        axis_lines(&b, &[], &Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z })
+    }
+
+    /// A shaft of `radius` along Z from `from` to `to`.
+    fn shaft(radius: f64, from: f64, to: f64) -> solidcraft_kernel::Body {
+        solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, from), Vec3::Z, radius, to - from).unwrap()
+    }
+
+    fn made(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, op: solidcraft_kernel::BoolOp) -> solidcraft_kernel::Body {
+        solidcraft_kernel::boolean(a, b, op).unwrap().unwrap()
+    }
+
+    /// Bodies with round features, and for each feature the two ends of its axis, how far past them its
+    /// line may go, and how many rims name it.
+    #[allow(clippy::type_complexity)]
+    fn round_bodies() -> Vec<(&'static str, solidcraft_kernel::Body, Vec<([Vec3; 2], f64, usize)>)> {
+        use solidcraft_kernel::BoolOp::{Cut, Union};
+        let up = |to: f64| [Vec3::ZERO, Vec3::new(0.0, 0.0, to)];
+        let section = cad_values::Loop2::polygon(&[Vec2::ZERO, Vec2::new(4.0, 0.0), Vec2::new(1.0, 6.0), Vec2::new(0.0, 6.0)]);
+        let region = cad_values::Region2 { outer: section, holes: vec![] };
+        let cone = solidcraft_kernel::revolve(&Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, &[region], Vec2::ZERO, Vec2::Y, TAU);
+        let beside = solidcraft_kernel::box_solid(Vec3::new(3.0, -10.0, -1.0), Vec3::new(12.0, 10.0, 9.0)).unwrap();
+        // Everything above the plane z = x + 10.
+        let above = solidcraft_kernel::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 60.0)).unwrap();
+        let above = solidcraft_kernel::transform(&above, Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::Y, -PI / 4.0).unwrap();
+        let across = solidcraft_kernel::cylinder(Vec3::new(-20.0, 0.0, 20.0), Vec3::X, 4.0, 40.0).unwrap();
+        let hole = [Vec3::new(-10.0, 0.0, 20.0), Vec3::new(10.0, 0.0, 20.0)];
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        vec![
+            ("a cylinder", shaft(5.0, 0.0, 8.0), vec![(up(8.0), 0.0, 2)]),
+            ("a cone", cone.unwrap().pop().unwrap(), vec![(up(6.0), 0.0, 2)]),
+            ("a stepped shaft", made(&shaft(5.0, 0.0, 8.0), &shaft(3.0, 8.0, 20.0), Union), vec![(up(20.0), 0.0, 4)]),
+            // Its two rims are arcs of 254 degrees.
+            ("a shaft with a flat", made(&shaft(5.0, 0.0, 8.0), &beside, Cut), vec![(up(8.0), 0.0, 2)]),
+            // An ellipse from z = 5 to z = 15 ends it, which isn't a rim.
+            ("a shaft cut at a slant", made(&shaft(5.0, 0.0, 20.0), &above, Cut), vec![(up(15.0), 0.0, 1)]),
+            // The hole ends on the shaft's own wall, on free-form curves: a line to the hull of their points.
+            ("a shaft with a cross hole", made(&shaft(10.0, 0.0, 40.0), &across, Cut), vec![(up(40.0), 0.0, 2), (hole, 0.5, 0)]),
+            ("a block", block, vec![]),
+        ]
+    }
+
+    /// `lines` run along `want`, in any order and either way.
+    fn assert_lines(what: &str, lines: &[LineCandidate], want: &[([Vec3; 2], f64, usize)]) {
+        assert_eq!(lines.len(), want.len(), "{what}: {lines:?}");
+        for ([a, b], over, rims) in want {
+            let way = (*b - *a).normalized().unwrap();
+            let runs = |line: &&LineCandidate| {
+                let [p, q] = line.ends;
+                let [p, q] = if (q - p).dot(way) > 0.0 { [p, q] } else { [q, p] };
+                let (before, after) = ((*a - p).dot(way), (q - *b).dot(way));
+                let straight = [(p, a), (q, b)].iter().all(|(end, at)| (*end - **at).cross(way).len() < 1e-9);
+                straight && [before, after].iter().all(|past| (-1e-9..=over + 1e-9).contains(past)) && line.indices.len() == *rims
+            };
+            assert_eq!(lines.iter().filter(runs).count(), 1, "{what}: {a:?} to {b:?} in {lines:?}");
+        }
+    }
+
+    /// Each round feature seen from the side has its centre line, from end to end: a cylinder, a cone, a
+    /// step, a shaft whose rims are arcs, one that ends on an ellipse and a hole that ends on free-form
+    /// curves. A block has none.
+    #[test]
+    fn a_round_feature_has_its_centre_line_from_end_to_end() {
+        for (what, body, want) in round_bodies() {
+            assert_lines(what, &lines_from_the_front(&body).unwrap(), &want);
+        }
+        let mesh = shaft(5.0, 0.0, 8.0).mesh(&solidcraft_kernel::MeshTolerance::chord(0.1)).unwrap();
+        let mesh = solidcraft_kernel::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
+        assert!(mesh.is_mesh());
+        assert!(lines_from_the_front(&mesh).unwrap_err().to_string().contains("mesh body"));
+    }
+
+    /// A body whose kernel gives no record (#42580) has the centre lines the same body has in solidcore:
+    /// the same ends to the last bit, rims, names and order. Its record isn't asked for.
+    #[test]
+    fn a_body_whose_kernel_gives_no_record_has_the_same_centre_lines() {
+        for (what, body, want) in round_bodies() {
+            let (held, asked) = without_record(&body, None);
+            let lines = lines_from_the_front(&held).unwrap();
+            assert_lines(what, &lines, &want);
+            let ours = lines_from_the_front(&body).unwrap();
+            assert_eq!(lines, ours, "{what}");
+            let bits = |lines: &[LineCandidate]| lines.iter().map(|l| l.ends.map(|p| [p.x, p.y, p.z].map(f64::to_bits))).collect::<Vec<_>>();
+            assert_eq!(bits(&lines), bits(&ours), "{what}");
+            assert_eq!(asked.load(Ordering::Relaxed), 0, "{what}: its record was asked for");
+        }
+    }
+
+    /// A round feature with an edge its kernel gives no curve for has no centre line, rather than one that
+    /// may end short of it. The other features keep theirs.
+    #[test]
+    fn a_feature_with_an_edge_its_kernel_does_not_give_has_no_centre_line() {
+        let pin = solidcraft_kernel::cylinder(Vec3::new(3.0, 0.0, 20.0), Vec3::X, 3.0, 12.0).unwrap();
+        let body = made(&shaft(5.0, 0.0, 40.0), &pin, solidcraft_kernel::BoolOp::Union);
+        let shaft_line = ([Vec3::ZERO, Vec3::new(0.0, 0.0, 40.0)], 0.0, 2);
+        // The pin's wall starts on the shaft's: 4 from its axis at y = 3, 5 at y = 0.
+        let pin_line = ([Vec3::new(4.0, 0.0, 20.0), Vec3::new(15.0, 0.0, 20.0)], 0.5, 1);
+        let ours = lines_from_the_front(&body).unwrap();
+        assert_lines("both", &ours, &[shaft_line, pin_line]);
+        let rim = ours.iter().find(|line| line.indices.len() == 1).unwrap().indices[0];
+        let (held, _) = without_record(&body, Some(rim));
+        assert_lines("without the pin's end", &lines_from_the_front(&held).unwrap(), &[shaft_line]);
     }
 }

@@ -207,7 +207,7 @@ fn linked_cosmetic_threads_keep_their_bodies_placements_and_saved_records() {
     let f = renumbered.feature_mut(feature).unwrap();
     assert_eq!(f.body_names.len(), 2);
     f.body_names.reverse();
-    f.link_faces.reverse();
+    std::sync::Arc::make_mut(&mut f.link_faces).reverse();
     f.link_threads.reverse();
     fn reverse_indices(nodes: &mut [solidcraft_doc::kernel::StepNode]) {
         for node in nodes {
@@ -1598,6 +1598,224 @@ fn linked_split_face_strips_keep_distinct_colours_through_link_reopen_update_and
     let _ = std::fs::remove_dir_all(dir);
 }
 
+const PART_NUMBER_EXPRESSION: &str = "part_number_expression";
+
+/// An assembly that links a design per name in `parts`, each with the part number `<name>-1`. The
+/// links of `old` are as an earlier version saved them: they hold the expression of a part number,
+/// which this assembly's `span` works out (UNIT-3000).
+fn assembly_with_old_links(dir: &Path, parts: &[&str], old: &[&str]) -> Session {
+    let mut s = Session::default();
+    for name in parts {
+        let file = dir.join(format!("{name}.solidcraft"));
+        let mut part = properties_part(&file, "Steel", None, [12, 34, 56]);
+        run(&mut part, "document.metadata.set", json!({"values": {"part_number": format!("{name}-1")}}));
+        run(&mut part, "file.save", json!({}));
+        run(&mut s, "component.insert_design", json!({"path": file, "name": name}));
+    }
+    for name in old {
+        let c = component_named(&s, name);
+        let doc = s.doc_mut();
+        let expression = json!("'UNIT-' + number(span, 0)");
+        doc.links.get_mut(&c).unwrap().inherited_metadata.0.insert(PART_NUMBER_EXPRESSION.into(), expression.clone());
+        doc.components.iter_mut().find(|x| x.id == c).unwrap().metadata.0.insert(PART_NUMBER_EXPRESSION.into(), expression);
+    }
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    s
+}
+
+fn component_named(s: &Session, name: &str) -> u64 {
+    s.doc.components.iter().find(|c| c.name == name).unwrap().id
+}
+
+fn part_number(s: &Session, name: &str) -> Option<String> {
+    part_property(s, component_named(s, name), "part_number")
+}
+
+/// An import no reader takes.
+fn unreadable_import() -> solidcraft_doc::FeatureKind {
+    solidcraft_doc::FeatureKind::Import {
+        file: "broken.step".into(),
+        step: "not a step file".into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    }
+}
+
+/// Save the design `name` that `s` links with a feature that fails to build. The link counts as
+/// having last read this file, so opening the assembly reads it again.
+fn make_unreadable(s: &mut Session, dir: &Path, name: &str) {
+    let file = dir.join(format!("{name}.solidcraft"));
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file}));
+    part.doc_mut().add_feature(unreadable_import(), Some("Lost")).unwrap();
+    part.refresh();
+    run(&mut part, "file.save", json!({}));
+    let c = component_named(s, name);
+    s.doc_mut().links.get_mut(&c).unwrap().file_sha256 = super::file_sha256(&file, None, false);
+}
+
+fn open_warnings(reply: &Value) -> Vec<&str> {
+    reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// Opening reads an old link again, and the update then fails for the bodies of another link: the
+/// design is as it was saved, a warning names that link, and every open tries again. Update Links,
+/// which reads the broken link again too, brings both up to date and can be undone.
+#[test]
+fn an_open_whose_old_links_cannot_be_settled_leaves_the_design_as_saved_and_names_the_link() {
+    let dir = folder("old-links-restore");
+    let mut s = assembly_with_old_links(&dir, &["Good", "Broken"], &["Good"]);
+    let broken = s.doc.links[&component_named(&s, "Broken")].feature;
+    s.doc_mut().feature_mut(broken).unwrap().kind = unreadable_import();
+    s.refresh();
+    let why = s.model.result(broken).unwrap().error.clone().expect("the import fails");
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    for _ in 0..2 {
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+        let warnings = open_warnings(&reply);
+        let said: Vec<_> = warnings.iter().filter(|w| w.contains("Update Links")).collect();
+        assert_eq!(said.len(), 1, "{warnings:?}");
+        assert!(said[0].contains(&format!("Broken: {why}")) && !said[0].contains("Good: "), "{warnings:?}");
+        assert_eq!(part_number(&opened, "Good").as_deref(), Some("UNIT-3000"), "as it was saved");
+        let good = &opened.doc.links[&component_named(&opened, "Good")];
+        assert!(good.inherited_metadata.get(PART_NUMBER_EXPRESSION).is_some(), "the link is still an old one");
+        assert!(!opened.is_dirty() && opened.undo.is_empty());
+        assert_eq!(opened.model.state().bodies.iter().filter(|b| b.feature == good.feature).count(), 1);
+
+        run(&mut opened, "component.update_links", json!({}));
+        assert_eq!(part_number(&opened, "Good").as_deref(), Some("Good-1"));
+        assert_eq!(opened.model.result(broken).unwrap().error, None, "its bodies are read again");
+        run(&mut opened, "edit.undo", json!({}));
+        assert_eq!(part_number(&opened, "Good").as_deref(), Some("UNIT-3000"));
+        assert!(!opened.is_dirty(), "undo is back at the design as opened");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Old links whose own designs can't be read are each named in one warning; the one that can be
+/// read is settled, as Update Links settles it, and nothing is left to save or undo.
+#[test]
+fn an_open_names_every_old_link_it_cannot_read_and_settles_the_others() {
+    let dir = folder("old-links-unread");
+    let all = ["Good", "BadOne", "BadTwo"];
+    let mut s = assembly_with_old_links(&dir, &all, &all);
+    for name in ["BadOne", "BadTwo"] {
+        make_unreadable(&mut s, &dir, name);
+    }
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+    let warnings = open_warnings(&reply);
+    let said: Vec<_> = warnings.iter().filter(|w| w.contains("Update Links")).collect();
+    assert_eq!(said.len(), 1, "{warnings:?}");
+    assert!(said[0].contains("BadOne: ") && said[0].contains("BadTwo: ") && !said[0].contains("Good: "), "{warnings:?}");
+    let numbers = all.map(|name| part_number(&opened, name).unwrap());
+    assert_eq!(numbers, ["Good-1", "UNIT-3000", "UNIT-3000"]);
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An old link whose design can't be read and another link whose stored bodies can't be built are
+/// both named, and a link that is both only once, with why its design can't be read. Update Links
+/// reads the broken link's design again, and names the ones that are left.
+#[test]
+fn unread_links_are_named_beside_a_link_whose_bodies_cannot_be_built() {
+    let dir = folder("old-links-unread-and-broken");
+    let mut s = assembly_with_old_links(&dir, &["Good", "BadOne", "Both", "Broken"], &["Good", "BadOne", "Both"]);
+    for name in ["BadOne", "Both"] {
+        make_unreadable(&mut s, &dir, name);
+    }
+    for name in ["Both", "Broken"] {
+        let feature = s.doc.links[&component_named(&s, name)].feature;
+        s.doc_mut().feature_mut(feature).unwrap().kind = unreadable_import();
+    }
+    s.refresh();
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+    let warnings = open_warnings(&reply);
+    let said = warnings.iter().find(|w| w.contains("Update Links")).expect("a warning");
+    let named = |text: &str| ["Good: ", "BadOne: ", "Both: ", "Broken: "].map(|name| text.matches(name).count());
+    assert_eq!(named(said), [0, 1, 1, 1], "{said}");
+    assert_eq!(said.matches("fix it before linking it").count(), 2, "{said}");
+    assert!(!said.contains("(+"), "{said}");
+    assert_eq!(part_number(&opened, "Good").as_deref(), Some("UNIT-3000"), "as it was saved");
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+
+    let error = opened.execute("component.update_links", &json!({})).unwrap_err().to_string();
+    assert_eq!(named(&error), [0, 1, 1, 0], "{error}");
+    assert_eq!(part_number(&opened, "Good").as_deref(), Some("UNIT-3000"), "a refused update changes nothing");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// When none of many old links can be read, the warning names the first five and counts the rest,
+/// and the design is as it was saved.
+#[test]
+fn an_open_that_can_read_none_of_its_old_links_names_a_few() {
+    let dir = folder("old-links-none-read");
+    let all = ["P1", "P2", "P3", "P4", "P5", "P6"];
+    let mut s = assembly_with_old_links(&dir, &all, &all);
+    for name in all {
+        make_unreadable(&mut s, &dir, name);
+    }
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+    let warnings = open_warnings(&reply);
+    let said: Vec<_> = warnings.iter().filter(|w| w.contains("Update Links")).collect();
+    assert_eq!(said.len(), 1, "{warnings:?}");
+    assert!(said[0].contains("P1: ") && said[0].contains("P5: ") && !said[0].contains("P6: "), "{warnings:?}");
+    assert!(said[0].ends_with("(+1)"), "{warnings:?}");
+    for name in all {
+        assert_eq!(part_number(&opened, name).as_deref(), Some("UNIT-3000"), "{name}");
+    }
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Opening may leave an unsaved change of its own (a body kept as an earlier version saved it).
+/// Settling the old links after that must not pass it off as saved.
+#[test]
+fn settling_old_links_leaves_an_unsaved_change_unsaved() {
+    let dir = folder("old-links-unsaved");
+    let mut s = assembly_with_old_links(&dir, &["Good"], &["Good"]);
+    run(&mut s, "file.save", json!({"path": dir.join("assembly.solidcraft"), "linked_bodies": true}));
+    assert!(!s.is_dirty());
+    run(&mut s, "parameters.add", json!({"name": "unsaved", "expression": "5 mm"}));
+    assert!(s.is_dirty());
+    assert_eq!(super::settle_old_links(&mut s), None);
+    assert_eq!(part_number(&s, "Good").as_deref(), Some("Good-1"), "the link is settled");
+    assert!(s.is_dirty(), "the parameter is still not saved");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With every old link read, opening settles them and has nothing to say.
+#[test]
+fn an_open_that_settles_its_old_links_gives_no_warning() {
+    let dir = folder("old-links-settled");
+    let mut s = assembly_with_old_links(&dir, &["Good"], &["Good"]);
+    assert_eq!(part_number(&s, "Good").as_deref(), Some("UNIT-3000"), "the old state");
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+    assert_eq!(open_warnings(&reply), Vec::<&str>::new());
+    assert_eq!(part_number(&opened, "Good").as_deref(), Some("Good-1"));
+    assert!(!opened.is_dirty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn unchanged_linked_face_overrides_do_not_reorder_assignments_or_report_updates() {
     use solidcraft_doc::appearance::{FaceLook, Look};
@@ -1920,6 +2138,161 @@ fn an_older_link_records_the_mass_of_a_body_removed_in_the_assembly() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A saved design of a 1 cm³ body of density 1, given 0.25 kg with `body.mass`.
+fn part_given_a_mass(path: &Path) -> Session {
+    let mut part = properties_part(path, "Unit", Some(1.0), [12, 34, 56]);
+    give_mass(&mut part, json!(0.25));
+    part
+}
+
+fn give_mass(part: &mut Session, mass: Value) {
+    run(part, "body.mass", json!({"body": "Cube", "mass": mass}));
+    run(part, "file.save", json!({}));
+}
+
+/// A body given a mass (`body.mass`) in its own design weighs it in an assembly that links the
+/// design, for both ways to link and through an assembly that is linked itself.
+#[test]
+fn a_body_given_a_mass_weighs_it_where_its_design_is_linked() {
+    let dir = folder("given-mass");
+    let file = dir.join("part.solidcraft");
+    part_given_a_mass(&file);
+    for structure in [false, true] {
+        let path = dir.join(format!("middle-{structure}.solidcraft"));
+        let mut middle = Session::default();
+        let c = run(&mut middle, "component.insert_design", json!({"path": file, "structure": structure}))["component"].as_u64().unwrap();
+        assert!((mass_g(&mut middle, c) - 250.0).abs() < 1e-6, "structure {structure}");
+        run(&mut middle, "file.save", json!({"path": path}));
+
+        let mut top = Session::default();
+        run(&mut top, "component.insert_design", json!({"path": path, "structure": structure}));
+        let r = run(&mut top, "assembly.mass_properties", json!({"every_placement": true}));
+        let kg: f64 = r["occurrences"].as_array().unwrap().iter().filter_map(|o| o["mass"]["mass_kg"].as_f64()).sum();
+        assert!((kg - 0.25).abs() < 1e-9, "structure {structure}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Update Links takes a mass the linked design changed, cleared or gave again, as one undo step,
+/// until `body.mass` sets the body in the assembly, also to the mass it already has or to none.
+#[test]
+fn update_links_follows_a_given_mass_until_the_assembly_sets_its_own() {
+    let dir = folder("given-mass-update");
+    let file = dir.join("part.solidcraft");
+    let mut part = part_given_a_mass(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    for (mass, grams) in [(json!(0.5), 500.0), (Value::Null, 1.0), (json!(0.25), 250.0)] {
+        give_mass(&mut part, mass.clone());
+        let r = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(r["updated"].as_array().unwrap().len(), 1, "{mass}: {r}");
+        assert!((mass_g(&mut s, c) - grams).abs() < 1e-6, "{mass}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!((mass_g(&mut s, c) - 1.0).abs() < 1e-6, "one undo step");
+    run(&mut s, "edit.redo", json!({}));
+
+    // The first choice says what the design says now; undone, it is no choice.
+    run(&mut s, "body.mass", json!({"body": "Cube", "mass": 0.25}));
+    run(&mut s, "edit.undo", json!({}));
+    give_mass(&mut part, json!(0.5));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 500.0).abs() < 1e-6, "follows the design after the undo");
+
+    let linked = dir.join("linked.solidcraft");
+    run(&mut s, "file.save", json!({"path": linked}));
+    let choices = [
+        (json!({"body": "Cube", "mass": 0.5}), 500.0),
+        (json!({"body": "Cube", "mass": 2.0}), 2000.0),
+        (json!({"body": "Cube", "mass": null}), 1.0),
+        (json!({"body": "Cube", "include": false}), 0.0),
+    ];
+    for (n, (choice, grams)) in choices.into_iter().enumerate() {
+        give_mass(&mut part, json!(0.5));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": linked}));
+        run(&mut s, "body.mass", choice.clone());
+        let assembly = dir.join(format!("assembly-{n}.solidcraft"));
+        run(&mut s, "file.save", json!({"path": assembly}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": assembly}));
+        // Twice: what the first update records must not undo the choice at the next one.
+        for mass in [json!(0.75), Value::Null, json!(0.5)] {
+            give_mass(&mut part, mass.clone());
+            run(&mut reopened, "component.update_links", json!({}));
+            assert!((mass_g(&mut reopened, c) - grams).abs() < 1e-6, "{choice} stays when the design says {mass}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A link saved before links took masses reads them from an unchanged file at the next Update
+/// Links, once, and keeps a mass given in the assembly; a body removed there is recorded too.
+#[test]
+fn an_older_link_takes_a_given_mass_and_keeps_the_assemblys_own() {
+    let dir = folder("given-mass-legacy");
+    let file = dir.join("part.solidcraft");
+    part_given_a_mass(&file);
+    let recorded = |s: &Session, c: u64| {
+        let inherited = &s.doc.links[&c].inherited;
+        !inherited.is_empty() && inherited.iter().all(solidcraft_doc::LinkedBodyProperties::is_recorded)
+    };
+    for (here, grams) in [(None, 250.0), (Some(2.0), 2000.0)] {
+        let mut s = Session::default();
+        let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        // As an earlier version saved it.
+        let doc = s.doc_mut();
+        doc.links.get_mut(&c).unwrap().inherited.iter_mut().for_each(|body| body.given_mass = None);
+        doc.body_masses = here.map(|kg| ("Cube".to_string(), kg)).into_iter().collect();
+        for _ in 0..2 {
+            run(&mut s, "component.update_links", json!({}));
+            assert!((mass_g(&mut s, c) - grams).abs() < 1e-6, "{here:?}");
+            assert!(recorded(&s, c), "{here:?}");
+        }
+        let last = run(&mut s, "component.update_links", json!({}));
+        assert!(last["updated"].as_array().unwrap().is_empty(), "nothing more to take: {last}");
+    }
+
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.remove", json!({"bodies": ["Cube"]}));
+    s.doc_mut().links.get_mut(&c).unwrap().inherited.iter_mut().for_each(|body| body.given_mass = None);
+    run(&mut s, "component.update_links", json!({}));
+    assert!(recorded(&s, c), "a body removed in the assembly");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Opening an older assembly can read a link again, with no undo step (`settle_old_links`): that
+/// leaves what the assembly weighs to Update Links.
+#[test]
+fn opening_an_older_assembly_leaves_a_given_mass_to_update_links() {
+    const EXPRESSION: &str = "part_number_expression";
+    let dir = folder("given-mass-open");
+    let file = dir.join("part.solidcraft");
+    part_given_a_mass(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    // As an earlier version saved it: no mass taken, and the part's expression still on the link.
+    let expression = json!("'UNIT-' + number(span, 0)");
+    let doc = s.doc_mut();
+    doc.body_masses.clear();
+    let link = doc.links.get_mut(&c).unwrap();
+    link.inherited.iter_mut().for_each(|body| body.given_mass = None);
+    link.inherited_metadata.0.insert(EXPRESSION.into(), expression.clone());
+    doc.components.iter_mut().find(|x| x.id == c).unwrap().metadata.0.insert(EXPRESSION.into(), expression);
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": assembly}));
+    assert!(opened.doc.links[&c].inherited_metadata.get(EXPRESSION).is_none(), "the link was read again");
+    assert!((mass_g(&mut opened, c) - 1.0).abs() < 1e-6, "weighs what it was saved with");
+    run(&mut opened, "component.update_links", json!({}));
+    assert!((mass_g(&mut opened, c) - 250.0).abs() < 1e-6, "Update Links takes it from the same file");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn numbered_part(path: &Path, values: Value) -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
@@ -2232,7 +2605,12 @@ fn relink_keeps_joint_definitions_and_reports_solver_diagnostics() {
     // A deliberately lost named face exercises the ordinary solver diagnostics, without
     // requiring relink to guess which face of a different design was intended.
     let joint = s.doc_mut().assembly.joints.first_mut().unwrap();
-    joint.b.snap = solidcraft_doc::joints::Snap::FaceCenter { pick: cad_values::Vec3::ZERO, face: Some("no-such-linked-face".to_string()), x: None };
+    joint.b.snap = solidcraft_doc::joints::Snap::FaceCenter {
+        pick: cad_values::Vec3::ZERO,
+        face: Some("no-such-linked-face".to_string()),
+        x: None,
+        mesh_centre: false,
+    };
     s.refresh();
     let result = run(&mut s, "component.relink", json!({"component": component, "path": replacement}));
     assert!(result["joint_errors"].as_array().unwrap().iter().any(|e| e["name"] == "Seat"));
@@ -7123,4 +7501,88 @@ fn accept_computed_remaps_control_nets_across_cycle_relink() {
     assert_eq!(s.control_net_face_count(), 1, "control net must remain active on renamed body");
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A linked body follows its design from a given mass to left out of the mass and back; once the
+/// assembly has set either one, it keeps that whichever way the design changes.
+#[test]
+fn update_links_follows_a_body_between_a_given_mass_and_left_out() {
+    let dir = folder("mass-given-or-left-out");
+    let file = dir.join("part.solidcraft");
+    let mut part = part_given_a_mass(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let mut design_says = |choice: Value| {
+        run(&mut part, "body.mass", choice);
+        run(&mut part, "file.save", json!({}));
+    };
+    assert!((mass_g(&mut s, c) - 250.0).abs() < 1e-6, "as inserted");
+    design_says(json!({"body": "Cube", "include": false}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!(mass_g(&mut s, c).abs() < 1e-9, "left out as in the part");
+    assert_eq!(s.doc.body_mass("Cube"), None, "a body left out holds no mass");
+    design_says(json!({"body": "Cube", "mass": 0.5}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 500.0).abs() < 1e-6, "given a mass again in the part");
+
+    run(&mut s, "body.mass", json!({"body": "Cube", "include": false}));
+    design_says(json!({"body": "Cube", "mass": 0.75}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!(mass_g(&mut s, c).abs() < 1e-9, "left out by the assembly's own choice");
+    run(&mut s, "body.mass", json!({"body": "Cube", "mass": 0.1}));
+    design_says(json!({"body": "Cube", "include": false}));
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 100.0).abs() < 1e-6, "weighs what the assembly gave it");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The copies of a linked body follow its design's mass as the body does, copies of copies too;
+/// one that was given another mass, or left out, in the assembly keeps that.
+#[test]
+fn update_links_passes_a_given_mass_on_to_the_copies() {
+    let dir = folder("given-mass-copies");
+    let file = dir.join("part.solidcraft");
+    let mut part = part_given_a_mass(&file);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": 5, "spacing1": 30}));
+    let copies = made(&s, &pattern);
+    let [first, second, own, left_out] = &copies[..] else { panic!("{copies:?}") };
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": [first], "plane": "XZ"}));
+    let mirrored = made(&s, &mirror);
+    let [of_copy] = &mirrored[..] else { panic!("{mirrored:?}") };
+    let following: [&str; 4] = ["Cube", first, second, of_copy];
+    for name in following {
+        assert_eq!(s.doc.body_mass(name), Some(0.25), "{name} as made");
+    }
+    run(&mut s, "body.mass", json!({"body": own, "mass": 2.0}));
+    run(&mut s, "body.mass", json!({"body": left_out, "include": false}));
+
+    let choices = [
+        (json!({"body": "Cube", "mass": 0.5}), Some(0.5), true),
+        (json!({"body": "Cube", "mass": null}), None, true),
+        (json!({"body": "Cube", "mass": 0.75}), Some(0.75), true),
+        (json!({"body": "Cube", "include": false}), None, false),
+        (json!({"body": "Cube", "mass": 0.25}), Some(0.25), true),
+    ];
+    for (choice, mass, counted) in choices {
+        run(&mut part, "body.mass", choice.clone());
+        run(&mut part, "file.save", json!({}));
+        run(&mut s, "component.update_links", json!({}));
+        for name in following {
+            assert_eq!((s.doc.body_mass(name), s.doc.adds_mass(name)), (mass, counted), "{name} after {choice}");
+        }
+        assert_eq!(s.doc.body_mass(own), Some(2.0), "its own mass stays after {choice}");
+        // Once the part leaves its body out too, this copy says the same and follows from there.
+        if mass != Some(0.25) {
+            assert!(!s.doc.adds_mass(left_out), "left out stays after {choice}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The names of the bodies the feature of `reply` made.
+fn made(s: &Session, reply: &Value) -> Vec<String> {
+    let id = reply["feature"].as_u64().unwrap();
+    s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect()
 }
