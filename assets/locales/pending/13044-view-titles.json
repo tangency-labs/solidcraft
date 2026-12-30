@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ui.drawing_panel.view_title": "العنوان",
+    "ui.drawing_settings.view_labels": "تسميات المساقط",
+    "ui.drawing_settings.labels_above": "أعلاه",
+    "ui.drawing_settings.labels_below": "أسفله"
+  },
+  "de": {
+    "ui.drawing_panel.view_title": "Titel",
+    "ui.drawing_settings.view_labels": "Ansichtsbeschriftungen",
+    "ui.drawing_settings.labels_above": "Darüber",
+    "ui.drawing_settings.labels_below": "Darunter"
+  },
+  "en": {
+    "ui.drawing_panel.view_title": "Title",
+    "ui.drawing_settings.view_labels": "View labels",
+    "ui.drawing_settings.labels_above": "Above",
+    "ui.drawing_settings.labels_below": "Below"
+  },
+  "he": {
+    "ui.drawing_panel.view_title": "כותרת",
+    "ui.drawing_settings.view_labels": "תוויות מבטים",
+    "ui.drawing_settings.labels_above": "מעל",
+    "ui.drawing_settings.labels_below": "מתחת"
+  },
+  "ja": {
+    "ui.drawing_panel.view_title": "タイトル",
+    "ui.drawing_settings.view_labels": "ビューのラベル",
+    "ui.drawing_settings.labels_above": "上",
+    "ui.drawing_settings.labels_below": "下"
+  },
+  "ko": {
+    "ui.drawing_panel.view_title": "제목",
+    "ui.drawing_settings.view_labels": "뷰 레이블",
+    "ui.drawing_settings.labels_above": "위",
+    "ui.drawing_settings.labels_below": "아래"
+  },
+  "vi": {
+    "ui.drawing_panel.view_title": "Tiêu đề",
+    "ui.drawing_settings.view_labels": "Nhãn hình chiếu",
+    "ui.drawing_settings.labels_above": "Phía trên",
+    "ui.drawing_settings.labels_below": "Phía dưới"
+  },
+  "zh": {
+    "ui.drawing_panel.view_title": "标题",
+    "ui.drawing_settings.view_labels": "视图标签",
+    "ui.drawing_settings.labels_above": "上方",
+    "ui.drawing_settings.labels_below": "下方"
+  }
+}

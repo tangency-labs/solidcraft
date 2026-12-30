@@ -199,11 +199,13 @@ pub const SCALE_WORDS: &str = "drawing.paper.view_label.scale";
 
 /// A view's label (#13044): its letter, which a section line, a detail's circle or a note names the
 /// view by, and what it prints. Made when the view is given its letter, then typed over; drawn while
-/// the view needs it ([`View::needs_letter`]) and it is `shown`, above the view unless moved.
+/// the view needs it ([`View::needs_letter`]) and it is `shown`, above the view unless moved (below
+/// it when the drawing says so, [`LabelSide`]). A view that needs no letter may still have one as its
+/// title ([`ViewLabel::title`]): a label with no letter, which prints the view's name and scale.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewLabel {
-    /// One to [`MAX_LETTERS`] capitals A to Z.
+    /// One to [`MAX_LETTERS`] capitals A to Z; empty for a title ([`ViewLabel::is_title`]).
     pub letter: String,
     /// What it prints before its letter, [`VIEW_WORDS`] when made; empty: the letter alone.
     pub words: PaperText,
@@ -225,9 +227,14 @@ pub struct ViewLabel {
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub shown: bool,
     /// Where its middle sits from its view's centre, in paper millimetres, so it moves with the view;
-    /// none: above the view.
+    /// none: on its drawing's side of the view ([`LabelSide`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<[f64; 2]>,
+    /// Whether it began as a title ([`ViewLabel::title`]): placed apart, its view takes a letter
+    /// ([`Drawing::give_letter`]), and lined up again it gives the letter up and is a title again. A
+    /// label made with its letter keeps it, hidden, while its view is lined up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub titled: bool,
 }
 
 impl ViewLabel {
@@ -243,6 +250,7 @@ impl ViewLabel {
             show_scale: true,
             shown: true,
             offset: None,
+            titled: false,
         }
     }
 
@@ -251,6 +259,34 @@ impl ViewLabel {
     /// drawing's views, whose words it saved in English. That step's output never changes.
     pub fn new(letter: String) -> ViewLabel {
         ViewLabel { words: PaperText::typed(SAVED_VIEW_WORDS), scale_words: PaperText::typed("SCALE"), ..ViewLabel::given(letter) }
+    }
+
+    /// A title for a view that needs no letter (a base view, or one in its projection place): a label
+    /// with no letter, taking none from the drawing's sequence, which prints the view's name, and its
+    /// scale when that isn't its sheet's.
+    pub fn title() -> ViewLabel {
+        ViewLabel { show_letter: false, titled: true, ..ViewLabel::given(String::new()) }
+    }
+
+    /// Whether it is a title ([`ViewLabel::title`]): it has no letter.
+    pub fn is_title(&self) -> bool {
+        self.letter.is_empty()
+    }
+}
+
+/// Which side of their views a drawing puts the labels that aren't moved by hand: above, as ISO
+/// 128-30 places a view's letter (the default), or below, as many drafting offices title a view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelSide {
+    #[default]
+    Above,
+    Below,
+}
+
+impl LabelSide {
+    pub fn is_default(&self) -> bool {
+        *self == LabelSide::default()
     }
 }
 
@@ -884,10 +920,10 @@ impl View {
     /// What its label calls it: its words and letter (`VIEW B`), its words as `words(text)` prints
     /// them (built-in ones in the drawing's language). A section is named by its cutting line, so its
     /// letter reads twice about a dash (`B-B`, #26386): the words a made label carries are not its name
-    /// and read as none, and words of its own read before it. None without a label. The sheet label and
-    /// every list that names the view read this, so they agree (#28975).
+    /// and read as none, and words of its own read before it. None without a label, or with a title,
+    /// which has no letter. The sheet label and every list that names the view read this, so they agree (#28975).
     pub fn called(&self, words: &dyn Fn(&PaperText) -> Cow<'_, str>) -> Option<String> {
-        let label = self.label.as_ref()?;
+        let label = self.label.as_ref().filter(|label| !label.is_title())?;
         let section = matches!(self.kind, ViewKind::Section { .. });
         // The words every made label has: the message now, the string itself in a drawing saved before.
         let made = label.words.message() == Some(VIEW_WORDS) || label.words.typed_text() == Some(SAVED_VIEW_WORDS);
@@ -1192,6 +1228,12 @@ impl Drawing {
         self.cut_only(id) == Some(CutOnly::Revolved)
     }
 
+    /// Whether `view` draws its label, when that is shown: it needs its letter ([`Self::needs_letter`]),
+    /// or it needs none and is given a title ([`ViewLabel::title`]).
+    pub fn draws_label(&self, view: &View) -> bool {
+        self.needs_letter(view) || view.label.as_ref().is_some_and(ViewLabel::is_title)
+    }
+
     /// Whether `view`'s label names it ([`View::needs_letter`]): never a revolved section, which sits at
     /// its cutting line, so there is nothing to find by a letter.
     pub fn needs_letter(&self, view: &View) -> bool {
@@ -1286,8 +1328,12 @@ impl Drawing {
         let name = view.name.len() <= MAX_VIEW_NAME_BYTES && !view.name.chars().any(char::is_control) && view.name.trim() == view.name;
         require(name, || format!("its name is one line of at most {MAX_VIEW_NAME_BYTES} bytes, with no space at either end"))?;
         if let Some(label) = &view.label {
-            let letter = (1..=MAX_LETTERS).contains(&label.letter.len()) && label.letter.bytes().all(|b| b.is_ascii_uppercase());
-            require(letter, || "its letter is one to three capital letters A to Z".into())?;
+            let letter = if label.is_title() {
+                !view.needs_letter()
+            } else {
+                label.letter.len() <= MAX_LETTERS && label.letter.bytes().all(|b| b.is_ascii_uppercase())
+            };
+            require(letter, || "its letter is one to three capital letters A to Z, or none on a view that needs none (a title)".into())?;
             let checked = [label.words.check(), label.scale_words.check(), check_label(&label.name)];
             checked.into_iter().collect::<std::result::Result<(), _>>().map_err(|e| DocError::Invalid(e.to_string()))?;
             let offset = label.offset.is_none_or(|[x, y]| is_paper_coordinate(x) && is_paper_coordinate(y));
@@ -1669,21 +1715,35 @@ impl Drawing {
         chain(id, |id| self.view(id))
     }
 
-    /// Gives view `id` its letter when it needs one ([`View::needs_letter`]) and has none, or holds one
-    /// another view holds (a copy): the next of [`ViewLetters::next`], the one rule every command that
-    /// places a view apart calls. Its label's words, name and place are kept. Nothing for a view the
-    /// drawing hasn't.
+    /// Gives view `id` its letter when it needs one ([`View::needs_letter`]) and has none (or a title),
+    /// or holds one another view holds (a copy): the next of [`ViewLetters::next`], the one rule every
+    /// command that places or lines up a view calls. Its label's words, name and place are kept; a
+    /// title's letter is shown from then on, and taken back when the view is lined up again
+    /// ([`ViewLabel::titled`]). Nothing for a view the drawing hasn't.
     pub fn give_letter(&mut self, id: u64) -> Result<()> {
         let Some(view) = self.view(id) else { return Ok(()) };
+        // Lined up again, a label that began as a title gives its letter up and is one again.
+        if !view.needs_letter() && view.label.as_ref().is_some_and(|label| label.titled && !label.is_title()) {
+            let Some(label) = self.view_index(id).and_then(|at| self.views.get_mut(at)).map(Arc::make_mut).and_then(|view| view.label.as_mut())
+            else {
+                return Ok(());
+            };
+            label.letter.clear();
+            label.show_letter = false;
+            return Ok(());
+        }
         let held = |letter: &str| self.views.iter().any(|other| other.id != id && other.label.as_ref().is_some_and(|label| label.letter == letter));
-        if !self.needs_letter(view) || view.label.as_ref().is_some_and(|label| !held(&label.letter)) {
+        if !self.needs_letter(view) || view.label.as_ref().is_some_and(|label| !label.is_title() && !held(&label.letter)) {
             return Ok(());
         }
         let mut given = self.view_letters;
         let letter = given.next(self.views.iter().filter_map(|v| v.label.as_ref()).map(|label| label.letter.as_str()))?;
         let Some(view) = self.view_index(id).and_then(|at| self.views.get_mut(at)).map(Arc::make_mut) else { return Ok(()) };
         match &mut view.label {
-            Some(label) => label.letter = letter,
+            Some(label) => {
+                label.show_letter |= label.is_title();
+                label.letter = letter;
+            }
             None => view.label = Some(ViewLabel::given(letter)),
         }
         self.view_letters = given;
@@ -1709,10 +1769,10 @@ impl Drawing {
     /// it (`SCALE 2:1`). `words(text)` is what its words print: built-in ones in the drawing's
     /// language. A section is named by its cutting line, so its letter reads twice about a dash
     /// (`B-B`, #26386): the words a made label carries are not its name and print as none, and words
-    /// of its own print before it. None when it draws no label: it has none, doesn't need one, is
-    /// hidden, or shows no part.
+    /// of its own print before it. A title prints no letter. None when it draws no label: it has
+    /// none, doesn't need one and isn't a title ([`Self::draws_label`]), is hidden, or shows no part.
     pub fn label_text(&self, id: u64, words: &dyn Fn(&PaperText) -> Cow<'_, str>) -> Option<String> {
-        let view = self.view(id).filter(|view| self.needs_letter(view))?;
+        let view = self.view(id).filter(|view| self.draws_label(view))?;
         let label = view.label.as_ref().filter(|label| label.shown)?;
         let after = |text: &PaperText, what: String| {
             let printed = words(text);
