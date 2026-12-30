@@ -551,36 +551,16 @@ fn footprint(
     Ok(on.map(|on| (on, edges)))
 }
 
-/// Whether `faces` (a set [`feature_from`] reached, more than half of `b`'s) provably hold no
-/// cavity of `wall`: their foot is a hole in one planar face of the rest ([`foot`]), each of
-/// their faces lies beyond that face's plane ([`beyond_shoulder`]), and all of them lie
-/// between two planes square to it at most twice the wall apart ([`within_width`]). From a
-/// point of the feature, the segment parallel to the foot's plane across the slab is no
-/// longer than the wall and stays off that plane, so it leaves the feature through one of the
-/// body's own faces, not the cap: every point of the feature is within the wall of the body's
-/// outside. The slab's directions tried are the axes and the chords of the foot's edges, each
-/// laid in the plane, and each square to those in the plane. Upright bosses are measured by
-/// their cylinders first ([`upright_bosses_within`]).
-fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
-    let Some((on, edges)) = foot(b, faces)? else {
-        return Ok(false);
-    };
-    let Some(stands_on) = plane(b, on)? else {
-        return Ok(false);
-    };
-    if !beyond_shoulder(k, b, faces, stands_on)? {
-        return Ok(false);
-    }
-    let n = stands_on.normal;
-    if upright_bosses_within(k, b, faces, n, 2.0 * wall)? {
-        return Ok(true);
-    }
+/// The directions a slab is tried in round a feature whose foot, the edges `edges`, lies in the
+/// plane of normal `n`: the axes and the chords of the edges, each laid in the plane, and each
+/// square to those in the plane.
+pub(in crate::offset) fn slab_directions(b: &Brep, n: Vec3, edges: &[EdgeId]) -> Result<Vec<Vec3>> {
     let mut chords = vec![
         Vec3::new(1.0, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
     ];
-    for e in edges {
+    for &e in edges {
         if let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? {
             chords.push(vertex::point(b, v1)? - vertex::point(b, v0)?);
         }
@@ -607,6 +587,34 @@ fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> R
             }
         }
     }
+    Ok(directions)
+}
+
+/// Whether `faces` (a set [`feature_from`] reached, more than half of `b`'s) provably hold no
+/// cavity of `wall`: their foot is a hole in one planar face of the rest ([`foot`]), each of
+/// their faces lies beyond that face's plane ([`beyond_shoulder`]), and all of them lie
+/// between two planes square to it at most twice the wall apart ([`within_width`]). From a
+/// point of the feature, the segment parallel to the foot's plane across the slab is no
+/// longer than the wall and stays off that plane, so it leaves the feature through one of the
+/// body's own faces, not the cap: every point of the feature is within the wall of the body's
+/// outside. The slab's directions tried are the axes and the chords of the foot's edges, each
+/// laid in the plane, and each square to those in the plane. Upright bosses are measured by
+/// their cylinders first ([`upright_bosses_within`]).
+fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
+    let Some((on, edges)) = foot(b, faces)? else {
+        return Ok(false);
+    };
+    let Some(stands_on) = plane(b, on)? else {
+        return Ok(false);
+    };
+    if !beyond_shoulder(k, b, faces, stands_on)? {
+        return Ok(false);
+    }
+    let n = stands_on.normal;
+    if upright_bosses_within(k, b, faces, n, 2.0 * wall)? {
+        return Ok(true);
+    }
+    let directions = slab_directions(b, n, &edges)?;
     within_width(k, b, faces, &directions, 2.0 * wall)
 }
 

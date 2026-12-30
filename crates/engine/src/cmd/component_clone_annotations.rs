@@ -330,7 +330,7 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, c
         }
         // (a datum on a dimension that went goes with it)
         let measured = copy.clone();
-        let found = |controls: &ModelControls| matches!(scratch.doc.resolve_model_controls(&scratch.model, &measured, controls).0, Status::Ok);
+        let found = |controls: &ModelControls| matches!(scratch.doc.model_controls_status(&scratch.model, &measured, controls), Status::Ok);
         copy.datums.retain(|datum| {
             found(&datum.controls) || {
                 left.push(stays(&datum_name(datum, &plane.name)));

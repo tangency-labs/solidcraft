@@ -1116,6 +1116,61 @@ fn rectangular_row_lengths_read_alike_everywhere_and_row_values_are_snapshotted(
     assert_ne!(crate::own_values(after), before);
 }
 
+/// #44117: in an inch design a spacing typed as `gap = 0.25 in`, with nothing for the second direction,
+/// was refused: "`gap` is defined twice with different values". It defines `gap` once, as long as the
+/// pattern reads it, and the pattern follows it. A bare number is in mm, as in a spacing without a name.
+#[test]
+fn a_pattern_length_that_defines_a_parameter_does_so_once_in_an_inch_design() {
+    let seed = |units: &str| {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units":units}));
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
+        s
+    };
+    let gap = |s: &Session| s.doc.eval("gap", solidcraft_doc::expr::Kind::Length).unwrap();
+    let at = |s: &Session, expected: [f64; 2]| assert_centres(&s.world_state().unwrap().sketch(1).unwrap().sketch, &[expected]);
+    for units in ["in", "mm"] {
+        for (text, mm) in [("gap = 0.25 in", 6.35), ("gap = 5", 5.0), ("gap = 21/4", 5.25), ("gap = 5 mm", 5.0)] {
+            for lengths in [
+                json!({"spacing":text}),
+                json!({"spacing":text,"count2":1,"spacing2":text}),
+                json!({"distance1":"count_extent","extent1":text}),
+                json!({"distance1":"count_list","spacing_list1":[text]}),
+            ] {
+                let what = format!("{lengths} in {units}");
+                let mut s = seed(units);
+                let undo = s.undo.len();
+                let mut p = json!({"entities":["seed"],"count":2});
+                p.as_object_mut().unwrap().extend(lengths.as_object().unwrap().clone());
+                let out = run(&mut s, "sketch.pattern.rectangular", p);
+                assert_eq!((&out["defined"], s.undo.len()), (&json!("gap"), undo + 1), "{what}: {out}");
+                assert!(close(gap(&s), mm), "{what}: {}", gap(&s));
+                run(&mut s, "sketch.finish", json!({}));
+                let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                at(&s, [mm, 0.0]);
+                run(&mut s, "parameters.change", json!({"name":"gap","expression":"0.5 in"}));
+                at(&s, [12.7, 0.0]);
+            }
+        }
+    }
+    // The second direction takes the first one's spacing, also when it gets its copies later.
+    let mut s = seed("in");
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"spacing":"gap = 0.25 in"}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":out["pattern"],"count":1,"count2":2,"dir2":[0,1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"gap","expression":"1 in"}));
+    at(&s, [0.0, 25.4]);
+    // On an edit. Two values for one name are still refused.
+    let mut s = seed("in");
+    let out = run(&mut s, "sketch.pattern.rectangular", json!({"entities":["seed"],"count":2,"spacing":"9 mm"}));
+    let two = json!({"pattern":out["pattern"],"spacing":"gap = 0.25 in","count2":2,"spacing2":"gap = 0.5 in","dir2":[0,1]});
+    let e = s.execute("sketch.pattern.rectangular", &two).unwrap_err().to_string();
+    assert!(e.contains("defined twice with different values"), "{e}");
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern":out["pattern"],"spacing":"gap = 0.25 in"}));
+    assert!(close(gap(&s), 6.35));
+}
+
 /// A fixed circle of radius 2 round (0, `y`) patterned 4 times along x, `spacing` apart, and a
 /// construction line from its centre to the first copy's; the pattern's spacing dimension.
 fn row_of_circles(s: &mut Session, y: f64, spacing: f64) -> String {
