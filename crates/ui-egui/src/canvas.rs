@@ -679,7 +679,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         // Edit Canvas's image and grips: a press there drags the image, also where a preset's
         // left drag on empty space orbits (OpenSCAD).
         || crate::browser_canvas::owns_pointer(app, proj, p)
-        || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::dialogs_move::handles(app, d, proj)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::owns_pointer(app, proj, p)
@@ -819,12 +819,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // leave the keyboard where it was.
         let (mut dragged, mut released) = (false, false);
         let triad_id = egui::Id::unique("sc_move_triad");
-        if let Some(t) = crate::dialogs_move::triad(app, &d) {
+        if let Some(t) = crate::dialogs_move::handles(app, &d, proj) {
             let steps = crate::dialogs_move::increments(app, &d);
             let step = steps.travel(snap_step(app.cam.half_height(), grid_ctx));
             if let Some(g) = crate::gizmo::show_move(ui, painter, proj, triad_id, &t, step, steps.rotation()) {
                 dragged = crate::dialogs_move::handle_value_field(app, &d, g.handle).is_some();
                 released = dragged && g.done;
+                if g.started {
+                    crate::dialogs_move::hold_handles(app, &mut d, &t);
+                }
                 crate::dialogs_move::drag(app, &mut d, g, grid_ctx);
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives.
@@ -834,7 +837,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // Read the triad again after the drag, so the box follows it in the same frame. Move
         // types with no triad put the box on the picked bodies, or beside Rotate's handle
         // once an axis is selected.
-        let triad = crate::dialogs_move::triad(app, &d);
+        let triad = crate::dialogs_move::handles(app, &d, proj);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
         dragged |= rotation.is_some_and(|(_, changed)| changed);
         let handled = dragged || released;
@@ -972,7 +975,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if crate::loft_handles::applies(&d) {
         crate::loft_handles::show(app, ui, painter, proj, &mut d);
     }
-    if matches!(d.kind, Kind::Section { .. }) {
+    if crate::dialogs::section_box::on(&d.kind) {
+        crate::dialogs::section_box::show(app, ui, painter, proj, &mut d);
+    } else if matches!(d.kind, Kind::Section { .. }) {
         section_references(app, &d, painter, proj);
     }
     // Section Analysis: orbit rings turn the plane (its X and Y Angle); the distance arrow and
@@ -989,12 +994,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         if let (crate::gizmo::Change::Rotate { axis, .. }, false, Kind::Section { rx, ry, .. }, Some(p)) =
             (g.change, g.done, &d.kind, ui.input(|i| i.pointer.hover_pos()))
         {
-            let tk = solidcraft_theme::Tokens::get();
-            let text = if axis == 0 { rx } else { ry }.replace(" deg", "°");
-            let galley = painter.layout_no_wrap(text, egui::FontId::monospace(tk.font_small), tk.text);
-            let rect = egui::Rect::from_min_size(p + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
-            painter.rect_filled(rect, 4.0, tk.panel);
-            painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
+            note_at(painter, p, &if axis == 0 { rx } else { ry }.replace(" deg", "°"));
         }
     }
     if matches!(d.kind, Kind::Rib { .. }) {
@@ -1374,6 +1374,15 @@ fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj:
     if !slice && let (Some(a), Some(b)) = (proj.to_screen(c), proj.to_screen(plane.offset(-size * 0.55).origin)) {
         arrow(painter, a, b, t.hover_edge);
     }
+}
+
+/// A value beside the pointer while a handle that has no box of its own is dragged.
+pub(crate) fn note_at(painter: &egui::Painter, p: Pos2, text: &str) {
+    let tk = solidcraft_theme::Tokens::get();
+    let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::monospace(tk.font_small), tk.text);
+    let rect = egui::Rect::from_min_size(p + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+    painter.rect_filled(rect, 4.0, tk.panel);
+    painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
 }
 
 fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>> {

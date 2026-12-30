@@ -655,6 +655,23 @@ fn a_tapped_holes_class_and_left_hand_are_in_its_callout() {
     assert_eq!(lines(&callout(&mut s, "UL")), ["1/4-20 UNC-2B-LH ↧ 15.00"]);
 }
 
+/// A G or Rp tapped hole in its one tolerance, which ISO 228-1 and ISO 7-1 give an internal thread
+/// with no class letter and the hole takes as `thread_class` `internal`: the callout keeps the
+/// feature's class but writes the size alone, as the standards designate such a thread (`G 1/4`),
+/// then `-LH` for a left-hand one.
+#[test]
+fn a_tapped_holes_class_with_no_letter_is_not_written_in_its_callout() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "thread": "G 1/4", "thread_class": "internal", "depth": 15, "name": "G"}));
+    let g = callout(&mut s, "G");
+    assert_eq!((&g["callout"]["thread"], &g["callout"]["thread_class"]), (&json!("G 1/4"), &json!("internal")), "{g}");
+    assert_eq!(lines(&g), ["G 1/4 ↧ 15.00"]);
+    let rp = json!({"position": [45, 15, 20], "thread": "Rp 1/4", "thread_class": "internal", "hand": "left", "depth": 15, "name": "Rp"});
+    run(&mut s, "solid.hole", rp);
+    assert_eq!(lines(&callout(&mut s, "Rp")), ["Rp 1/4-LH ↧ 15.00"]);
+}
+
 /// BTUSALLC/solidcraft issue 20: a thread by its standard designation however it was typed (ISO
 /// 965-1 writes `M8x1`, and a coarse thread without its pitch, `M8`); a countersink's angle in
 /// degrees with decimals of its own, not the lengths'; a small hole never reads 0.

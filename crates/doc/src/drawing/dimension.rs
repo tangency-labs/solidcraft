@@ -114,6 +114,7 @@ use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
+use crate::annotations::LeaderEnd;
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::{
@@ -2519,6 +2520,13 @@ impl Document {
         Lookup::new(self, model).finds_one(reference)
     }
 
+    /// The one face each of `asked` names on `model` (this design's), at the point of it nearest the
+    /// point beside it: where a leader that ended there ends now. None when the name finds no face, or
+    /// several.
+    pub fn points_on_faces(&self, model: &Model, asked: &[(&ModelFace, Vec3)]) -> Vec<Option<LeaderEnd>> {
+        Lookup::new(self, model).points_on_faces(asked)
+    }
+
     /// Whether `reference` names, on `model`, the wall or a rim of one whole round hole or boss:
     /// the faces a face's name finds are all walls of one, or the edges an edge's name finds are all
     /// pieces of its rims ([`Lookup::whole_round`]). Its axis is then a derived feature of size a
@@ -4193,6 +4201,33 @@ impl<'a> Lookup<'a> {
         }
     }
 
+    /// [`Document::points_on_faces`]: [`LeaderEnd::on_faces`] of each body, where the faces stand in the
+    /// design. The given point itself when the kernel finds no closest one.
+    fn points_on_faces(&mut self, asked: &[(&ModelFace, Vec3)]) -> Vec<Option<LeaderEnd>> {
+        // Each body's: the place in `asked`, the frame, and the face's index with the point in the body's own.
+        let mut on_body: BTreeMap<usize, Vec<(usize, Mat, (usize, Vec3))>> = BTreeMap::new();
+        let mut placed = |(place, &(face, near)): (usize, &(&ModelFace, Vec3))| {
+            let (body, frame) = self.body(&face.body, face.origin_feature, &face.path).ok()?;
+            let (named, _) = faces_named(self.state.bodies.get(body)?, &face.name);
+            let &[index] = named.as_slice() else { return None };
+            if let Some(back) = mat_inverse(&frame) {
+                on_body.entry(body).or_default().push((place, frame, (index, apply_point(&back, near))));
+            }
+            Some(LeaderEnd { at: near, normal: None, face: Some(index) })
+        };
+        let mut ends: Vec<_> = asked.iter().enumerate().map(&mut placed).collect();
+        for (body, places) in on_body {
+            let Some(b) = self.state.bodies.get(body) else { continue };
+            let faces: Vec<_> = places.iter().map(|(.., on)| *on).collect();
+            for ((place, frame, _), found) in places.iter().zip(LeaderEnd::on_faces(&b.body, &faces)) {
+                if let (Some(end), Some(found)) = (ends.get_mut(*place), found) {
+                    *end = Some(LeaderEnd { at: apply_point(frame, found.at), normal: found.normal.map(|n| apply_vector(frame, n)), ..found });
+                }
+            }
+        }
+        ends
+    }
+
     /// [`Document::whole_round`]: the faces or edges `reference` finds, on its body, are walls of one
     /// whole round hole or boss, or pieces of its rims, as the kernel finds them
     /// ([`solidcraft_kernel::like_features`]: cylinder faces joined along edges and bounded only by
@@ -5176,7 +5211,7 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
 
 /// The faces of `b` that `name` finds: the ones with that name, else the pieces of it; and whether
 /// it found one face by exact history.
-pub(crate) fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
+pub fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
     let named: Vec<usize> = (0..b.body.face_count()).filter(|f| face_has_name(b, *f, name)).collect();
     match named.as_slice() {
         [f] => {

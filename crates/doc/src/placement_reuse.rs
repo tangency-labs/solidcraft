@@ -5,7 +5,7 @@
 
 use super::{AxisRef, Document, Feature, FeatureId, FeatureKind, Model, ModelBody, ModelState, Operation, PlaneRef, ScaleAbout};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 #[derive(Clone, Debug)]
@@ -15,6 +15,69 @@ pub(super) struct Inputs {
 }
 
 impl Model {
+    /// Geometry a settled, component-local joint graph would read at every Capture
+    /// Position. The caller must check this same state was retained after evaluation:
+    /// changing a marker's parameters can invalidate an earlier feature.
+    pub fn capture_joint_geometry(&self, doc: &Document) -> Option<(u64, Arc<ModelState>)> {
+        use crate::joints::Snap;
+        // CaptureStepper can solve before more geometry arrives on a loop, before
+        // changing an existing body, or before a feature reads a placement. Admit
+        // only independent additions, with the joint inputs complete at marker one.
+        if super::has_joint_loops(doc) {
+            return None;
+        }
+        let components = doc.features.iter().map(|f| (f.id, f.component)).collect();
+        let owners = super::FeatureComponents::new(doc);
+        let mut first = None;
+        let mut later_sketches = HashSet::new();
+        let mut later_parts = HashSet::new();
+        for (i, f) in doc.features.iter().enumerate() {
+            if matches!(f.kind, FeatureKind::CapturePosition { .. }) {
+                first.get_or_insert(f.id);
+                continue;
+            }
+            if f.suppressed || f.profile_frame.is_some() || !local_geometry(f, &components) {
+                return None;
+            }
+            let before = i.checked_sub(1).and_then(|n| self.results.get(n)).map_or(&self.empty, |r| &r.state);
+            if super::placement_digest(doc, f, Some(before), &owners) != 0 {
+                return None;
+            }
+            if first.is_some() {
+                match f.kind {
+                    FeatureKind::Sketch { .. } => {
+                        later_sketches.insert(f.id);
+                    }
+                    // Imports and legacy transfers can give bodies to other parts.
+                    FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => return None,
+                    _ if doc.body_components.is_empty() => {
+                        later_parts.insert(f.component);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        let marker = first?;
+        // Index once even when many independent features separate the markers.
+        let mut later = HashSet::new();
+        if !later_parts.is_empty() {
+            later.extend(doc.occurrences.iter().filter(|o| later_parts.contains(&o.component)).map(|o| o.id));
+            if later_parts.contains(&0) {
+                later.insert(0);
+            }
+        }
+        if doc
+            .assembly
+            .joints
+            .iter()
+            .flat_map(|j| [&j.a, &j.b])
+            .any(|o| later.contains(&o.occurrence) || matches!(o.snap, Snap::SketchPoint { sketch, .. } if later_sketches.contains(&sketch)))
+        {
+            return None;
+        }
+        Some((marker, self.state_before(marker)))
+    }
+
     /// Evaluate a shared document, retaining a proof for subsequent placement-only changes.
     /// Returns whether the timeline was evaluated. The normal `evaluate` remains available
     /// for callers without a shared document and invalidates this proof.
@@ -976,6 +1039,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             curves: _,
             extend: _,
             whole_curves: _,
+            passed_by_once: _,
         } => {
             let tool_ok = if let Some(trim) = plane_trim {
                 trim.planes.iter().all(|plane| local_plane(plane, 0))

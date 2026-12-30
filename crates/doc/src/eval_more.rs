@@ -940,9 +940,10 @@ fn directed_rib_to_next(
     let travel = through_all_distance(st, &wall.start, 0.0, &names)?;
     extrude_within_reach([0.0, travel])?;
     let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false)).transpose()?;
-    let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
+    // The kernel works out the neutral plane from the pull, as `turn` does.
+    let lean = turn.map(|(_, pull)| (pull, draft.angle));
     let bodies: Vec<_> = supports.iter().map(|b| &b.body).collect();
-    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, &bodies)?;
+    let (body, faces, end) = kernel::wall_to_next(wall, travel, thickness, lean, &bodies)?;
     // The long sides answer to the names the same wall gives them with a depth.
     let ([low, high], [also_low, also_high]) = if draft.angle == 0.0 {
         extrude_cap_names(CapRoles::ByHeight, -thickness / 2.0, thickness / 2.0, None)
