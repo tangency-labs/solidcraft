@@ -17,8 +17,9 @@
 //! spline side) goes to SolidCore, which extends every neighbour on its own surface to meet. So
 //! does a round that fillet removal cannot take (the middle of a tangent chain of rounds, whose
 //! rounds either side stretch along their length to meet each other and the faces beyond).
-//! Curved faces refused as a whole that lie in parts that share no edge (the chamfers on the ends
-//! of a spline's teeth) are taken off one part after another.
+//! Faces refused as a whole for a curved neighbour that lie in parts that share no edge (the
+//! chamfers on the ends of a spline's teeth, two grooves in one hole's wall) are taken off one part
+//! after another.
 //! A round that ends in a later round's free-form corner patch, which no extension closes, takes
 //! the later round off with it, and the later round goes back on round the new sharp edge
 //! ([`later_round`]).
@@ -835,15 +836,22 @@ fn delete_faces_plain(body: &Body, faces: &[usize]) -> Result<Body> {
 }
 
 /// `faces` in the parts that share no edge, each in the body's face order: the chamfers on the ends
-/// of a spline's teeth, with the plain ends of the teeth between them, are one part each.
+/// of a spline's teeth, with the plain ends of the teeth between them, are one part each. The
+/// body's edges are walked once, for the picked faces beside each picked face.
 fn parts_apart(rec: &Brep, faces: &[usize]) -> Vec<Vec<usize>> {
     let mut left: BTreeSet<usize> = faces.iter().copied().collect();
+    let mut beside: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for edge in &rec.edges {
+        let picked: Vec<usize> = faces_of(edge).into_iter().filter(|f| left.contains(f)).collect();
+        for &f in &picked {
+            beside.entry(f).or_default().extend(&picked);
+        }
+    }
     let mut parts = Vec::new();
     while let Some(first) = left.pop_first() {
         let (mut part, mut next) = (BTreeSet::from([first]), vec![first]);
         while let Some(f) = next.pop() {
-            let beside: Vec<usize> = rec.edges.iter().map(faces_of).filter(|fs| fs.contains(&f)).flatten().filter(|g| left.contains(g)).collect();
-            for g in beside {
+            for &g in beside.get(&f).into_iter().flatten() {
                 if left.remove(&g) {
                     part.insert(g);
                     next.push(g);
@@ -855,19 +863,17 @@ fn parts_apart(rec: &Brep, faces: &[usize]) -> Vec<Vec<usize>> {
     parts
 }
 
-/// Curved faces refused as a whole for a curved neighbour, in parts that share no edge (the
-/// chamfers on a spline's teeth, #26563), taken off one part after another as if each were picked
-/// alone: the heals for curved neighbours close one gap at a time. `None` where the pick is one
-/// part or no such pick, where a round between its parts was left out (the refusal names it), or
-/// where a face of a later part is no longer a face of its own once the parts before it are gone;
-/// the first part that is refused refuses the pick. The result's history is over `[body]`.
+/// Faces refused as a whole for a curved neighbour, in parts that share no edge, taken off one part
+/// after another as if each were picked alone: the heals for curved neighbours close one gap at a
+/// time. So come off the chamfers on a spline's teeth (#26563), and two grooves in a hole's wall
+/// with their flat sides, whose neighbours are the three pieces of the wall (#44294). `None` where
+/// the pick is one part or no such pick, where a round between its parts was left out (the refusal
+/// names it), or where a face of a later part is no longer a face of its own once the parts before
+/// it are gone; the first part that is refused refuses the pick. The result's history is over
+/// `[body]`.
 fn heal_apart(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let rec = crate::native::brep_record(body)?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
-    // asked first: it looks at each picked face once, the parts walk the body's edges for each
-    if !round_chain(&rec, &del) {
-        return Ok(None);
-    }
     let parts = parts_apart(&rec, faces);
     let [first, rest @ ..] = &parts[..] else { return Ok(None) };
     if rest.is_empty() {
@@ -3752,6 +3758,60 @@ mod tests {
             assert_eq!((grown.added.len(), grown.growth.is_none()), (0, true));
             assert_eq!(grown.body.record(), healed.record());
         }
+    }
+
+    /// #44294: a 40 × 40 × 12 plate with a Ø8 hole through it, and in the hole's wall two grooves
+    /// of Ø9.2, from height 3 to 3.6 and from 6 to 6.6: each a band of cylinder between two flat
+    /// rings. The hole's wall, in three pieces, is a curved neighbour of both grooves. One groove at
+    /// a time came off; the six faces picked together were refused. Without the grooves the plate
+    /// is 40 · 40 · 12 less the plain hole, π · 4² · 12, with its six sides and one wall.
+    #[test]
+    fn two_grooves_in_a_holes_wall_picked_together_come_off() {
+        let mut plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 12.0)).unwrap();
+        for (z, r, h) in [(-1.0, 4.0, 14.0), (3.0, 4.6, 0.6), (6.0, 4.6, 0.6)] {
+            let tool = cylinder(Vec3::new(20.0, 20.0, z), Vec3::Z, r, h).unwrap();
+            plate = boolean(&plate, &tool, BoolOp::Cut).unwrap().unwrap();
+        }
+        // a groove's faces lie between its two heights, at most 4.6 from the hole's axis
+        let groove = |b: &crate::Body, low: f64| {
+            let inside = |p: Vec3| (p.x - 20.0) * (p.x - 20.0) + (p.y - 20.0) * (p.y - 20.0) < 4.6 * 4.6 + 1e-6;
+            faces_where(b, |p| inside(p) && (low - 1e-6..=low + 0.6 + 1e-6).contains(&p.z))
+        };
+        let (low, high) = (groove(&plate, 3.0), groove(&plate, 6.0));
+        assert_eq!((low.len(), high.len()), (3, 3));
+        let both: Vec<usize> = low.iter().chain(&high).copied().collect();
+        assert!(super::delete_faces_plain(&plate, &both).is_err(), "the pick heals as a whole: this tests nothing");
+        let mass = |b: &crate::Body| crate::measure_mass(b).unwrap().volume;
+        let expected = 40.0 * 40.0 * 12.0 - std::f64::consts::PI * 16.0 * 12.0;
+        let plain = |b: &crate::Body| {
+            assert!((mass(b) - expected).abs() < 1e-9 * expected, "{} for {expected}", mass(b));
+            assert_eq!(b.face_count(), 7);
+        };
+        let healed = delete_faces(&plate, &both).unwrap();
+        plain(&healed);
+        // no face left comes from a picked one, and every face not picked is in one left
+        let from: Vec<usize> = healed
+            .history()
+            .unwrap()
+            .faces
+            .iter()
+            .flat_map(|f| &f.origins)
+            .map(|o| match *o {
+                super::FaceOrigin::Face { operand: 0, face } => face,
+                ref o => panic!("{o:?}"),
+            })
+            .collect();
+        assert!(from.iter().all(|f| !both.contains(f)), "{from:?}");
+        assert!((0..plate.face_count()).all(|f| both.contains(&f) || from.contains(&f)), "{from:?}");
+        // two Delete Faces one after the other, either way round, make the same plate
+        for (first, then) in [(3.0, 6.0), (6.0, 3.0)] {
+            let one = delete_faces(&plate, &groove(&plate, first)).unwrap();
+            plain(&delete_faces(&one, &groove(&one, then)).unwrap());
+        }
+        // the app's Delete Face, which may grow a pick, takes off the pick alone
+        let grown = super::delete_faces_grown(&plate, &both).unwrap();
+        assert_eq!((grown.added.len(), grown.growth.is_none()), (0, true));
+        assert_eq!(grown.body.record(), healed.record());
     }
 
     /// Where one part of a pick cannot come off, the whole pick is refused as it was before its
