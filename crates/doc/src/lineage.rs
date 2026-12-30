@@ -1370,7 +1370,28 @@ fn linked_roles(fid: u64, carried: &[String], k: usize) -> Vec<String> {
 /// one) is named `within:<number>`, and answers to its number too: pieces of a body are named by
 /// the least of their faces' names ([`order_lumps`]), so the outside keeps the body's name, not
 /// the wall a Shell puts round a hollow the file lists first.
-pub(crate) fn imported_tool(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>, numbers: &[usize]) -> Traced {
+///
+/// scx keeps the file's order, so its imports have no `numbers`: then `read`, the body as it was
+/// read, tells which of its faces are a hollow's.
+pub(crate) fn imported_tool(body: Body, fid: u64, carried: &[String], source: Option<&[usize]>, read: &Body, numbers: Option<&[usize]>) -> Traced {
+    let Some(numbers) = numbers else {
+        let hollows: std::collections::BTreeSet<usize> =
+            read.topology().void_faces().into_iter().flatten().filter_map(|f| usize::try_from(f).ok()).collect();
+        let Some(last) = (0..read.face_count()).rev().find(|k| !hollows.contains(k)) else {
+            return linked_tool_from(body, fid, carried, source);
+        };
+        let roles = (0..body.face_count())
+            .map(|k| {
+                let Some(k) = source.map_or(Some(k), |s| s.get(k).copied()) else { return Vec::new() };
+                let mut roles = linked_roles(fid, carried, k);
+                if k < last && hollows.contains(&k) && roles.len() == 1 {
+                    roles.insert(0, format!("within:{k}"));
+                }
+                roles
+            })
+            .collect();
+        return Traced::made(body, Some(roles));
+    };
     let mut last = 0;
     let read: Vec<Vec<String>> = numbers
         .iter()
