@@ -10,11 +10,14 @@
 //! turns the dialog off, which keeps the import as it was before the dialog existed.
 //!
 //! The up axis (`up`) is asked here only for a format with no stand-up offer after the import
-//! (glTF, which is stood up by default). After a STEP, IGES, FreeCAD or Rhino file is in, the
+//! (glTF and inserted point clouds). After a STEP, IGES, FreeCAD or Rhino file is in, the
 //! stand-up offer ([`crate::stand_up::offered_for`]) sees how its bodies lie, gives the exporter's
 //! reason, remembers an answer per file and turns the whole component in one undoable step, while
 //! an `up` sent with the import would skip that offer: asking it before the file is read, without
 //! seeing it, would ask the same question twice in two ways.
+//!
+//! Insert Point Cloud also asks for the reader's limit, unit and up axis. These are specific
+//! to insertion and shared with Reload, so they live outside the general open options.
 //!
 //! A KiCad board is asked here too: the components, copper, solder mask, silkscreen, board colour
 //! and thickness (starting at the board's own, read from its file) and whether the board is a solid
@@ -31,6 +34,8 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::io::formats::{self, ImportTarget, OptionKind, OptionSpec};
 
 use crate::{SolveApp, file_load, ui_kit};
+
+pub(crate) mod cloud;
 
 /// Whether the dialog leaves `param` out for `path` because something else asks it: the up axis
 /// of a file the stand-up offer turns after the import (see the module docs).
@@ -265,6 +270,7 @@ pub struct Ask {
     /// Insert it into the design (else open it as a new design).
     pub insert: bool,
     pub values: Values,
+    pub(crate) cloud: Option<cloud::CloudOptions>,
     /// The tab shown when the question was asked: an insert lands in that design, not in one
     /// shown by the time the answer comes. `None` for an open.
     pub tab: Option<u64>,
@@ -442,14 +448,15 @@ fn question(app: &mut SolveApp, path: &str, insert: bool, board_inserts: bool) -
     }
     let preferred = file_load::preferred_options(app, path);
     let values = Values::for_path(path, &[], &preferred)?;
-    if values.fields.is_empty() {
+    let cloud = (insert && target == ImportTarget::PointCloud).then(|| cloud::CloudOptions::insert(path));
+    if values.fields.is_empty() && cloud.is_none() {
         return None;
     }
     // A board opened, or dropped into a design, opens as a design of its own (see the module
     // docs): only Insert PCB puts it into the design being worked in.
     let insert = insert && (board_inserts || !board);
     let tab = insert.then(|| app.docs.active_tab());
-    Some(Ask { path: path.into(), insert, values, tab, picked: None })
+    Some(Ask { path: path.into(), insert, values, cloud, tab, picked: None })
 }
 
 /// The import the dialog's answer starts: the file with the options changed in it, and each shown
@@ -459,6 +466,13 @@ fn request(app: &SolveApp, ask: &Ask) -> file_load::Request {
     let kind = if ask.insert { file_load::Kind::Insert } else { file_load::Kind::Open };
     let mut request = file_load::Request::new(&ask.path, kind);
     request.options = ask.values.params_now(&ask.path, &file_load::preferred_options(app, &ask.path));
+    if let Some(cloud) = &ask.cloud
+        && let Some(mut params) = cloud.params()
+        && let Some(defaults) = cloud::CloudOptions::insert(&ask.path).params()
+    {
+        params.retain(|name, value| defaults.get(name) != Some(value));
+        request.options.extend(params);
+    }
     // Only SolidCraft's own reader reads the GD&T, whichever reader the preferences name.
     if request.options.get("pmi") == Some(&json!(true)) {
         request.options.insert("reader".into(), json!("solidcraft"));
@@ -492,10 +506,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(ok, cancel, None)
         .cards(width / t.form_card_width)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, true, |ui| {
+        .show(ctx, ask.cloud.as_ref().is_none_or(cloud::CloudOptions::valid), |ui| {
             ui_kit::scope_grow(ui, grow, t.form_card_width * 1.5 - t.space_24, |ui| {
                 ui_kit::text(ui, &file, ui_kit::Text::Report("file", false));
                 option_rows(ui, &mut ask.values);
+                if let Some(cloud) = &mut ask.cloud {
+                    cloud.rows(ui);
+                }
             });
         });
     for (handle, key) in [("import_options:ok", "dialog:ok"), ("import_options:cancel", "dialog:cancel")] {
@@ -504,6 +521,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     match action {
+        ui_kit::Action::Ok if ask.cloud.as_ref().is_some_and(|c| !c.valid()) => {
+            app.import_options = Some(ask);
+            return;
+        }
         ui_kit::Action::Ok => {
             let r = request(app, &ask);
             // A refused insert says why: the browser refuses a board whose design is gone, and the
@@ -534,6 +555,88 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_options_follow_the_reader_defaults_and_validate_before_reading() {
+        let mut h = crate::scenario::Harness::new();
+        for path in ["scan.xyz", "scan.pts", "scan.asc", "scan.ply", "scan.pcd", "scan.E57"] {
+            let mut ask = question(&mut h.app, path, true, false).unwrap();
+            assert!(request(&h.app, &ask).options.is_empty());
+            let form = ask.cloud.as_mut().unwrap();
+            let units = if path.ends_with(".E57") { "m" } else { "mm" };
+            assert_eq!(Value::Object(form.params().unwrap()), json!({"units":units,"up":"z","max_points":solidcraft_engine::io::DEFAULT_MAX_POINTS}));
+            for invalid in ["", "-1", "0", "1.5", "20000001"] {
+                form.limit = invalid.into();
+                assert!(!form.valid() && form.params().is_none());
+            }
+            form.limit = "4".into();
+            assert_eq!(Value::Object(request(&h.app, &ask).options), json!({"max_points":4}));
+        }
+        assert!(question(&mut h.app, "scan.xyz", false, false).is_none());
+        h.app.preferences.ask_import_options = false;
+        assert!(question(&mut h.app, "scan.xyz", true, false).is_none());
+        assert_eq!(cloud::summary(4, 0), "4 points retained");
+        assert!(cloud::warning(&json!({"points":4,"source_points":4})).is_none());
+    }
+
+    #[test]
+    fn cloud_options_can_be_cancelled_and_revised_from_the_browser() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        let set_limit = |h: &mut crate::scenario::Harness, n: &str| {
+            h.step(&json!({"click":{"handle":"dialog:Point limit"}})).unwrap();
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":n})).unwrap();
+            h.frames(2);
+        };
+        let path = h.dir.join("scan.xyz");
+        let rows = (0..12).map(|x| format!("{x} {} {}\n", x % 3, 2 * x)).collect::<Vec<_>>().join("");
+        std::fs::write(&path, rows).unwrap();
+        h.step(&json!({"choose_file":"scan.xyz"})).unwrap();
+        h.step(&json!({"start":"pointcloud.insert"})).unwrap();
+        h.frames(4);
+        assert!(h.app.file_load.idle() && h.app.import_options.is_some());
+        h.step(&json!({"click":{"handle":"import_options:cancel"}})).unwrap();
+        assert!(h.app.session.doc.point_clouds.is_empty() && h.app.file_load.idle());
+        h.app.insert_path_async(&path.to_string_lossy());
+        h.frames(4);
+        set_limit(&mut h, "0");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.import_options.is_some() && h.app.file_load.idle());
+        set_limit(&mut h, "4");
+        h.step(&json!({"click":{"handle":"import_options:ok"}})).unwrap();
+        h.settle();
+        let cloud = &h.app.session.doc.point_clouds[0];
+        assert_eq!((cloud.len(), cloud.source_points, cloud.max_points), (4, 12, Some(4)));
+        assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("4 of 12")));
+        let id = cloud.id;
+        h.call("ui.resize", json!({"width":900,"height":600}));
+        h.app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(&h.app, id));
+        h.frames(4);
+        assert!(h.widget("4 of 12 points retained").is_some());
+        assert!(h.widget(tr!("cloud_import.bounds")).is_some());
+        let before = h.app.session.doc.clone();
+        for accept in [false, true] {
+            h.step(&json!({"widget":"Change import settings…"})).unwrap();
+            h.frames(4);
+            set_limit(&mut h, "12");
+            for handle in ["import_options:units", "dialog:File Units:cm", "import_options:up", "dialog:File Up Axis:Y"] {
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                h.frames(2);
+            }
+            let action = if accept { "dialog:ok" } else { "dialog:cancel" };
+            h.step(&json!({"click":{"handle":action}})).unwrap();
+            h.settle();
+            if !accept {
+                assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+            }
+        }
+        let cloud = &h.app.session.doc.point_clouds[0];
+        assert_eq!((cloud.id, cloud.len(), cloud.source_points, cloud.max_points), (id, 12, 12, Some(12)));
+        assert_eq!((cloud.units.as_str(), cloud.up.name()), ("cm", "y"));
+        assert!(h.widget(tr!("cloud_import.bounds")).is_none());
+    }
 
     #[test]
     fn values_start_at_the_defaults_or_the_preferred_value_and_send_only_changes() {

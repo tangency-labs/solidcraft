@@ -31,7 +31,7 @@ fn schemas_and_the_key_check_agree() {
             "visible",
         ],
     );
-    assert_keys(input_schema_for::<PointCloudReloadParams>(), &["cloud"]);
+    assert_keys(input_schema_for::<PointCloudReloadParams>(), &["cloud", "max_points", "units", "up"]);
     assert_keys(input_schema_for::<PointCloudDeleteParams>(), &["cloud"]);
     assert_keys(input_schema_for::<PointCloudListParams>(), &[]);
 }
@@ -77,7 +77,8 @@ fn the_reply_matches_the_output_schema() {
     std::fs::write(&path, "0 0 0\n1 0 0\n").unwrap();
     let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].clone();
-    let reply = s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
+    let reply = s.execute("pointcloud.reload", &json!({"cloud": id, "max_points": 1, "units": "cm", "up": "y"})).unwrap();
+    assert_eq!((reply["points"].as_u64(), reply["source_points"].as_u64()), (Some(1), Some(2)));
     assert!(reply.get("param_warnings").is_none(), "{reply}");
     let schema = output_schema_for::<PointCloudReloadResult>();
     let schema = schema.as_value();

@@ -25,7 +25,7 @@ pub enum Then {
     ChangeConfiguration { path: String, component: u64, occurrence: u64, tab: u64, document: std::sync::Arc<solidcraft_engine::doc::Document> },
     /// Reload from file: read this point cloud's file again (`pointcloud.reload`, off the window
     /// thread).
-    ReloadCloud(solidcraft_engine::doc::ids::ObjectId),
+    ReloadCloud(solidcraft_engine::doc::ids::ObjectId, serde_json::Map<String, Value>),
 }
 
 /// A user action waiting for its network servers to be allowed.
@@ -109,12 +109,12 @@ pub(crate) fn open_linked(app: &mut SolveApp, link: &Value) {
 
 /// Reload from file on the Edit Point Cloud card: ask first when the cloud's file (`source`) is on
 /// a server not allowed yet. A path that is refused for good says so through the command's error.
-pub(crate) fn reload_cloud(app: &mut SolveApp, cloud: solidcraft_engine::doc::ids::ObjectId, source: &str) {
+pub(crate) fn reload_cloud(app: &mut SolveApp, cloud: solidcraft_engine::doc::ids::ObjectId, source: &str, options: serde_json::Map<String, Value>) {
     let design = app.session.path.as_deref();
     if let Some(Remote::Network(host)) = design_path_refusal(source, design) {
-        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then: Then::ReloadCloud(cloud), design: app.session.uid });
+        app.network_prompt = Some(NetworkPrompt { hosts: vec![host], then: Then::ReloadCloud(cloud, options), design: app.session.uid });
     } else {
-        run(app, Vec::new(), Then::ReloadCloud(cloud));
+        run(app, Vec::new(), Then::ReloadCloud(cloud, options));
     }
 }
 
@@ -155,8 +155,9 @@ fn run(app: &mut SolveApp, hosts: Vec<String>, then: Then) {
             request.choose_configuration = true;
             let _ = crate::file_load::begin_request(app, request);
         }
-        Then::ReloadCloud(cloud) => {
+        Then::ReloadCloud(cloud, options) => {
             let mut request = crate::file_load::Request::new("", crate::file_load::Kind::ReloadCloud);
+            request.options = options;
             request.options.insert("cloud".into(), serde_json::json!(cloud));
             request.allow_hosts = hosts;
             // An error is said in the status line, as for any file operation.

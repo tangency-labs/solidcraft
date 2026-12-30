@@ -1,0 +1,82 @@
+{
+  "ar": {
+    "cloud_import.bounds": "تم تخطي بعض النقاط. تشمل الحدود النقاط المحفوظة فقط.",
+    "cloud_import.counts": "تم الاحتفاظ بـ {kept} من أصل {source} نقطة",
+    "cloud_import.invalid": "أدخل عددًا صحيحًا من 1 إلى {max}.",
+    "cloud_import.kept": "تم الاحتفاظ بـ {kept} نقطة",
+    "cloud_import.limit": "الحد الأقصى للنقاط",
+    "cloud_import.loss": "تحذير: تم الاحتفاظ بـ {kept} فقط من أصل {source} نقطة. تشمل الحدود النقاط المحفوظة فقط.",
+    "cloud_import.method": "عند تجاوز الحد، تُحفظ نقطة واحدة من كل n نقاط بترتيب الملف. قد يؤدي تكرار الصفوف إلى فقدان تفاصيل في اتجاه واحد.",
+    "cloud_import.revise": "تغيير إعدادات الاستيراد…"
+  },
+  "de": {
+    "cloud_import.bounds": "Punkte wurden ausgelassen. Die Grenzen gelten nur für die übernommenen Punkte.",
+    "cloud_import.counts": "{kept} von {source} Punkten übernommen",
+    "cloud_import.invalid": "Eine ganze Zahl von 1 bis {max} eingeben.",
+    "cloud_import.kept": "{kept} Punkte übernommen",
+    "cloud_import.limit": "Punktlimit",
+    "cloud_import.loss": "Warnung: Nur {kept} von {source} Punkten übernommen. Die Grenzen gelten nur für diese Punkte.",
+    "cloud_import.method": "Oberhalb des Limits wird jeder n-te Punkt in Dateireihenfolge übernommen. Bei regelmäßigen Zeilen können Details in einer Richtung verloren gehen.",
+    "cloud_import.revise": "Importeinstellungen ändern…"
+  },
+  "en": {
+    "cloud_import.bounds": "Some points were skipped. Bounds cover retained points only.",
+    "cloud_import.counts": "{kept} of {source} points retained",
+    "cloud_import.invalid": "Enter a whole number from 1 to {max}.",
+    "cloud_import.kept": "{kept} points retained",
+    "cloud_import.limit": "Point limit",
+    "cloud_import.loss": "Warning: only {kept} of {source} points retained. Bounds cover retained points only.",
+    "cloud_import.method": "Above the limit, the reader takes every nth point in file order. Repeating rows can lose detail in one direction.",
+    "cloud_import.revise": "Change import settings…"
+  },
+  "he": {
+    "cloud_import.bounds": "חלק מהנקודות דולגו. הגבולות כוללים רק את הנקודות שנשמרו.",
+    "cloud_import.counts": "נשמרו {kept} מתוך {source} נקודות",
+    "cloud_import.invalid": "יש להזין מספר שלם מ־1 עד {max}.",
+    "cloud_import.kept": "נשמרו {kept} נקודות",
+    "cloud_import.limit": "מגבלת נקודות",
+    "cloud_import.loss": "אזהרה: נשמרו רק {kept} מתוך {source} נקודות. הגבולות כוללים רק את הנקודות שנשמרו.",
+    "cloud_import.method": "מעל המגבלה נשמרת נקודה אחת מכל n נקודות לפי הסדר בקובץ. שורות חוזרות עלולות לגרום לאובדן פרטים בכיוון אחד.",
+    "cloud_import.revise": "שינוי הגדרות הייבוא…"
+  },
+  "ja": {
+    "cloud_import.bounds": "一部の点を除外しました。範囲は保持した点のみを対象とします。",
+    "cloud_import.counts": "{source} 点中 {kept} 点を保持",
+    "cloud_import.invalid": "1 から {max} までの整数を入力してください。",
+    "cloud_import.kept": "{kept} 点を保持",
+    "cloud_import.limit": "点数の上限",
+    "cloud_import.loss": "警告：{source} 点中 {kept} 点のみを保持しました。範囲は保持した点のみを対象とします。",
+    "cloud_import.method": "上限を超えると、ファイル内の順序で n 点ごとに 1 点を残します。行が繰り返されると、一方向の細部が失われることがあります。",
+    "cloud_import.revise": "読み込み設定を変更…"
+  },
+  "ko": {
+    "cloud_import.bounds": "일부 점을 건너뛰었습니다. 경계는 유지한 점에만 적용됩니다.",
+    "cloud_import.counts": "점 {source}개 중 {kept}개 유지",
+    "cloud_import.invalid": "1에서 {max} 사이의 정수를 입력하세요.",
+    "cloud_import.kept": "점 {kept}개 유지",
+    "cloud_import.limit": "최대 점 수",
+    "cloud_import.loss": "경고: 점 {source}개 중 {kept}개만 유지했습니다. 경계는 유지한 점에만 적용됩니다.",
+    "cloud_import.method": "한도를 넘으면 파일 순서대로 n개마다 점 하나를 유지합니다. 행이 반복되면 한 방향의 세부 정보가 사라질 수 있습니다.",
+    "cloud_import.revise": "가져오기 설정 변경…"
+  },
+  "vi": {
+    "cloud_import.bounds": "Đã bỏ qua một số điểm. Phạm vi chỉ tính các điểm giữ lại.",
+    "cloud_import.counts": "Đã giữ lại {kept} trong số {source} điểm",
+    "cloud_import.invalid": "Nhập số nguyên từ 1 đến {max}.",
+    "cloud_import.kept": "Đã giữ lại {kept} điểm",
+    "cloud_import.limit": "Giới hạn số điểm",
+    "cloud_import.loss": "Cảnh báo: chỉ giữ lại {kept} trong số {source} điểm. Phạm vi chỉ tính các điểm giữ lại.",
+    "cloud_import.method": "Khi vượt giới hạn, cứ n điểm theo thứ tự trong tệp thì giữ lại một điểm. Các hàng lặp lại có thể làm mất chi tiết theo một hướng.",
+    "cloud_import.revise": "Đổi thiết lập nhập…"
+  },
+  "zh": {
+    "cloud_import.bounds": "已跳过部分点。边界仅涵盖保留的点。",
+    "cloud_import.counts": "共 {source} 个点，已保留 {kept} 个",
+    "cloud_import.invalid": "请输入 1 到 {max} 之间的整数。",
+    "cloud_import.kept": "已保留 {kept} 个点",
+    "cloud_import.limit": "点数上限",
+    "cloud_import.loss": "警告：{source} 个点中仅保留 {kept} 个。边界仅涵盖保留的点。",
+    "cloud_import.method": "超出上限时，按文件顺序每 n 个点保留一个。行模式重复时，可能会丢失某一方向的细节。",
+    "cloud_import.revise": "更改导入设置…"
+  }
+}

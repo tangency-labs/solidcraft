@@ -703,10 +703,11 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     let crafted = r"\\evil.example\share\scan.xyz";
     h.app.session.doc_mut().point_clouds[0].source = crafted.into();
     let design = h.app.session.doc.clone();
-    reload_cloud(&mut h.app, id, crafted);
+    let options = serde_json::Map::from_iter([("max_points".into(), json!(4))]);
+    reload_cloud(&mut h.app, id, crafted, options.clone());
     assert_eq!(
         h.app.network_prompt,
-        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid })
+        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id, options), design: h.app.session.uid })
     );
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     answer(&mut h.app, Answer::Cancel);
@@ -715,7 +716,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &design), "Cancel changes nothing");
 
     // Allow once holds for that reload alone, and the preferences keep nothing.
-    reload_cloud(&mut h.app, id, crafted);
+    reload_cloud(&mut h.app, id, crafted, Default::default());
     answer(&mut h.app, Answer::Once);
     assert!(!h.app.file_load.idle(), "the file operation runs");
     until_idle(&mut h);
@@ -726,7 +727,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     // A local file does not ask.
     h.app.session.doc_mut().point_clouds[0].source = local.clone();
     std::fs::write(&path, "0 0 0\n1 0 0\n2 0 0\n").unwrap();
-    reload_cloud(&mut h.app, id, &local);
+    reload_cloud(&mut h.app, id, &local, Default::default());
     assert!(h.app.network_prompt.is_none());
     until_idle(&mut h);
     assert_eq!(h.app.session.doc.point_clouds[0].len(), 3);

@@ -14,6 +14,7 @@ use solidcraft_engine::view::POINT_CLOUDS_FOLDER;
 use super::{Actions, Row, Rows, Spec, is_open, node_row, rows_start_open, toggle, toggle_folder};
 use crate::SolveApp;
 use crate::context_menu::Target;
+use crate::import_options::cloud::{CloudOptions, summary};
 use crate::ui_kit;
 use crate::ui_kit::Item;
 
@@ -38,6 +39,7 @@ pub struct CloudPanel {
     dots: Option<([usize; 3], usize)>,
     tracks: Tracks,
     pub play: Option<Play>,
+    revision: Option<CloudOptions>,
 }
 
 /// A range filter moving on its own: the part of it touched last moves forward (its upper end
@@ -108,6 +110,7 @@ impl CloudPanel {
             dots: None,
             tracks: Tracks::default(),
             play: None,
+            revision: None,
         }
     }
     /// The cloud's automatic height range, worked out again only when its points or placement
@@ -276,6 +279,31 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         app.tree.cloud_panel = None;
         return;
     };
+    if let Some(mut settings) = m.revision.take() {
+        let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
+        let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_cloud_reload"), "import", tr!("cmd.pointcloud_reload"))
+            .placed(pivot, at)
+            .actions(tr!("ui.point_cloud_reload"), tr!("ui.cancel"), None)
+            .wrap_actions()
+            .show(ctx, settings.valid(), |ui| {
+                ui_kit::text(ui, &c.file, ui_kit::Text::Report("file", false));
+                ui_kit::text(ui, &summary(c.len() as u64, c.source_points), ui_kit::Text::Hint("previous_count"));
+                settings.rows(ui);
+            });
+        match action {
+            ui_kit::Action::Ok => {
+                if let Some(params) = settings.params() {
+                    crate::network_prompt::reload_cloud(app, c.id, &c.source, params);
+                } else {
+                    m.revision = Some(settings);
+                }
+            }
+            ui_kit::Action::None if !closed => m.revision = Some(settings),
+            _ => {}
+        }
+        app.tree.cloud_panel = Some(m);
+        return;
+    }
     let mut edit: Option<Value> = None;
     let mut reload = false;
     let title = tr!("browser.edit_point_cloud_title", name = &c.name);
@@ -312,7 +340,18 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         .fields()
         .actions("", tr!("ui.close"), None)
         .show(ctx, true, |ui| {
-            ui_kit::row(ui, solidcraft_ui_text::tr_label("Points"), |ui| ui.label(c.len().to_string()));
+            let reduced = c.source_points > c.len() as u64;
+            ui_kit::text(ui, &summary(c.len() as u64, c.source_points), ui_kit::Text::Report("cloud_counts", false));
+            if reduced {
+                ui_kit::text(ui, tr!("cloud_import.bounds"), ui_kit::Text::Report("retained_bounds", true));
+            }
+            if !c.source.is_empty() {
+                let limit = c.max_points.unwrap_or(solidcraft_engine::io::DEFAULT_MAX_POINTS as u64);
+                ui_kit::value_row(ui, tr!("cloud_import.limit"), &limit.to_string());
+                if ui_kit::button(ui, tr!("cloud_import.revise"), ui_kit::Button::Normal).clicked() {
+                    m.revision = Some(CloudOptions::saved(&c));
+                }
+            }
             // The dots' size, where some points are dots: those no segment or triangle ends on.
             if dots > 0 {
                 if dots < c.len() {
@@ -580,7 +619,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if reload {
-        crate::network_prompt::reload_cloud(app, c.id, &c.source);
+        crate::network_prompt::reload_cloud(app, c.id, &c.source, Default::default());
     }
     if let Some(p) = edit {
         m.start.follow_undo(&app.session.undo);
