@@ -1,14 +1,17 @@
 //! Native pickers must return to the event loop while the user chooses a file (#1088).
 //! The host opens an async sheet; its continuation runs on the UI thread once it answers.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 use serde_json::{Value, json};
 
 use crate::SolveApp;
+use crate::ui_kit::{self, Container, Surface};
 
 /// One group of the host's Open dialog: the label it shows for the group, and the extensions it
 /// offers (`*` for any file). A group with an empty label is the dialog's own first group, named
@@ -54,6 +57,65 @@ type Ready = Box<dyn FnOnce(&mut SolveApp)>;
 
 pub(crate) struct Pending {
     future: Pin<Box<dyn Future<Output = Ready>>>,
+    /// The dialog of the desktop this waits for; `None`: work of the app's own, which ends by itself.
+    dialog: Option<OpenDialog>,
+}
+
+/// A dialog of the desktop that has not answered yet.
+struct OpenDialog {
+    serial: u64,
+    /// Since when (ms, [`crate::now_ms`]).
+    opened: f64,
+    /// Goes on as if the dialog had been cancelled.
+    give_up: Ready,
+}
+
+/// How long a dialog is open before the window says that it waits for it (ms): one answered soon
+/// flashes no notice.
+const NOTICE_AFTER_MS: f64 = 5000.0;
+
+/// The dialog the window waits for, by its number, once it has been open for a while. The desktop
+/// can lose a dialog (its file chooser crashed or was restarted) and then never answers; until it
+/// does no command runs, so the window says what it waits for and offers to go on (#32709).
+pub(crate) fn waiting_dialog(app: &SolveApp) -> Option<u64> {
+    let dialog = app.file_picker.as_ref()?.dialog.as_ref()?;
+    (crate::now_ms() - dialog.opened >= NOTICE_AFTER_MS).then_some(dialog.serial)
+}
+
+/// Stop waiting for the dialog of the desktop: what asked for it goes on as if it had been
+/// cancelled, and a choice still made there does nothing. `false` when no dialog is open.
+pub(crate) fn give_up(app: &mut SolveApp) -> bool {
+    let Some(dialog) = app.file_picker.take_if(|pending| pending.dialog.is_some()).and_then(|pending| pending.dialog) else { return false };
+    (dialog.give_up)(app);
+    true
+}
+
+/// The notice over every page that the window waits for a file dialog, with the button to stop
+/// waiting. Drawn after the page, which takes no input until the dialog is answered.
+pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(serial) = waiting_dialog(app) else { return };
+    let mut stop = false;
+    Container::new(ctx, Surface::Toast)
+        .area(egui::Id::unique("sc_file_dialog_waits"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -60.0])
+        .show(ctx, |ui| {
+            let frame = Container::popup_frame(ui.style());
+            Container::show_backing(ui, frame, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.strong(tr!(app, "file_dialog.waiting"));
+                        ui.label(tr!(app, "file_dialog.hint"));
+                    });
+                    let button = ui_kit::button(ui, tr!(app, "file_dialog.stop"), ui_kit::Button::Normal);
+                    crate::scenario::publish_handle("file_dialog:stop", button.rect.center());
+                    stop = button.clicked();
+                });
+            });
+        });
+    if stop {
+        let _ = crate::operations::cancel(app, &format!("{}{serial}", crate::operations::FILE_DIALOG));
+    }
 }
 
 struct Repaint(egui::Context);
@@ -277,13 +339,27 @@ impl SolveApp {
             Ok(Poll::Ready(path)) => Poll::Ready(Ok(path)),
             Err(()) => Poll::Ready(Err(())),
         });
-        self.begin_file_task(future, move |app, result| match result {
-            Ok(path) => complete(app, path),
-            Err(()) => {
-                app.picker_unavailable();
-                complete(app, T::default());
+        // Called once: with the dialog's answer, or when the wait for it is given up.
+        let complete = Rc::new(RefCell::new(Some(complete)));
+        let unanswered = complete.clone();
+        self.begin_file_task(future, move |app, result| {
+            let Some(complete) = complete.take() else { return };
+            match result {
+                Ok(path) => complete(app, path),
+                Err(()) => {
+                    app.picker_unavailable();
+                    complete(app, T::default());
+                }
             }
         });
+        if let Some(pending) = self.file_picker.as_mut() {
+            let give_up: Ready = Box::new(move |app| {
+                if let Some(complete) = unanswered.take() {
+                    complete(app, T::default());
+                }
+            });
+            pending.dialog = Some(OpenDialog { serial: crate::operations::serial(), opened: crate::now_ms(), give_up });
+        }
     }
 
     fn picker_unavailable(&mut self) {
@@ -346,6 +422,7 @@ impl SolveApp {
                 let result = future.await;
                 Box::new(move |app: &mut SolveApp| complete(app, result)) as Ready
             }),
+            dialog: None,
         });
     }
 
@@ -450,8 +527,7 @@ mod tests {
         assert_eq!(*offered.borrow(), "1_4 inch bracket.sc");
     }
     use solidcraft_engine::geom::prelude::*;
-    use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
+    use std::cell::Cell;
 
     #[derive(Default)]
     struct Answer {
@@ -1027,6 +1103,77 @@ mod tests {
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(shown.try_recv().unwrap()["ok"], true);
         assert_eq!(h.app.session.doc.features.len(), 1);
+    }
+
+    /// #32709: a dialog the desktop lost never answers, and until it does no command runs. The
+    /// window says so on every page, and its button lets it go on: what asked for the file sees a
+    /// cancel, and the requests held behind the dialog run.
+    #[test]
+    fn a_file_dialog_that_never_answers_can_be_given_up() {
+        for place in ["model", "panel off", "home", "render"] {
+            let mut h = crate::scenario::Harness::new();
+            match place {
+                "panel off" => h.app.preferences.operations_panel = false,
+                "home" => h.app.home.open = true,
+                "render" => drop(h.call("ui.workspace", json!({"workspace": "render"}))),
+                _ => {}
+            }
+            let answer = picker(&mut h.app, false);
+            let answers = Rc::new(RefCell::new(Vec::new()));
+            let got = answers.clone();
+            h.app.pick_open(move |_, path| got.borrow_mut().push(path));
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.control_rx = Some(rx);
+            let (command, reply) = crate::control::ControlRequest::new(
+                "engine.execute",
+                json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}),
+            );
+            tx.send(command).unwrap();
+            h.frames(3);
+            let listed = |h: &crate::scenario::Harness| crate::operations::current(&h.app).into_iter().any(|r| r.label == "File dialog");
+            assert!(!listed(&h) && crate::scenario::handle_at("file_dialog:stop").is_none(), "{place}: a dialog just opened has no notice");
+            assert!(reply.try_recv().is_err(), "{place}: the command waits");
+
+            h.app.file_picker.as_mut().unwrap().dialog.as_mut().unwrap().opened -= NOTICE_AFTER_MS;
+            h.frames(3);
+            assert!(listed(&h), "{place}: `ui.operations` lists it");
+            crate::test_support::click(&mut h, "file_dialog:stop");
+            assert!(!h.app.file_picker_busy(), "{place}: the window waits no more");
+            assert_eq!(*answers.borrow(), [None], "{place}: it ended as a cancelled dialog does");
+            let said = h.call("ui.messages", json!({})).to_string().contains("no longer waits");
+            assert!(said, "{place}: the window says so");
+            assert_eq!(reply.try_recv().unwrap()["ok"], true, "{place}: the held command runs");
+
+            *answer.path.borrow_mut() = Some(Some("late.sc".into()));
+            h.frames(2);
+            assert_eq!(answers.borrow().len(), 1, "{place}: a late choice does nothing");
+        }
+    }
+
+    /// Work of the app's own that holds the window as a dialog does ends by itself: no row, no X.
+    #[test]
+    fn file_work_of_the_app_is_no_dialog_to_give_up() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.begin_file_task(std::future::pending::<()>(), |_, ()| {});
+        assert_eq!(waiting_dialog(&h.app), None);
+        assert!(!give_up(&mut h.app) && h.app.file_picker_busy());
+    }
+
+    /// #32709: an agent asks which tools the plugins offer as it connects (`tools/list`). It only
+    /// reads, so it is answered while a file dialog is open.
+    #[test]
+    fn plugin_tools_are_listed_while_a_file_dialog_is_open() {
+        let mut h = crate::scenario::Harness::new();
+        let _answer = picker(&mut h.app, false);
+        h.app.pick_open(|_, _| {});
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (list, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "plugin.tools", "params": {}}));
+        tx.send(list).unwrap();
+        h.frames(2);
+        let reply = reply.try_recv().expect("answered at once");
+        assert_eq!(reply["result"]["tools"], json!([]), "{reply}");
+        assert!(h.app.file_picker_busy());
     }
 
     #[test]

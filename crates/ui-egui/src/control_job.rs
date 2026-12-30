@@ -634,13 +634,15 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "model.faces",
     "model.select",
     "model.threads",
+    "plugin.tools",
     "sketch.inspect",
 ];
 
 /// Metadata/status/catalog commands whose replies do not depend on the active design's evaluated
 /// geometry, so they still answer immediately while an in-place reload (`UpdateLinks` /
 /// `ReloadCloud`) updates the active tab.
-const METADATA_ONLY_COMMANDS: &[&str] = &["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe"];
+const METADATA_ONLY_COMMANDS: &[&str] =
+    &["document.list", "document.revision", "document.selection", "engine.commands", "engine.describe", "plugin.tools"];
 
 fn is_in_command_list(command: &str, list: &[&str]) -> bool {
     let trimmed = command.trim();

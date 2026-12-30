@@ -70,6 +70,7 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "browser.find"
                 | "annotation.graphics.read"
                 | "component.links"
+                | "plugin.tools"
                 | "render.status"
                 | "render.backends"
                 | "render.settings.get"

@@ -37,6 +37,9 @@ const ROW: f32 = 30.0;
 /// (#42177 review), and a panel taller than the view is not drawn at all.
 pub(crate) const MAX_WAITING_SHOWN: usize = 4;
 
+/// The key of a file dialog's row, before its number.
+pub(crate) const FILE_DIALOG: &str = "file_dialog:";
+
 /// The key of a waiting agent command's row, followed by its serial; and of the summary row.
 const HELD: &str = "agent:held:";
 const HELD_MORE: &str = "agent:held:more";
@@ -132,6 +135,8 @@ enum Cancel {
     Save,
     /// A drawing being read for the Insert SVG/DXF window: its answer is dropped.
     DrawingRead,
+    /// A file dialog of the desktop that has not answered: the window stops waiting for it.
+    FileDialog,
     /// The request held behind the agent's command that has this [`ControlRequest::serial`].
     AgentQueued(u64),
     /// A summary row standing for the waiting ones past [`MAX_WAITING_SHOWN`].
@@ -229,6 +234,14 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancelling: read.cancelled,
             cancel: Some(Cancel::DrawingRead),
             ..Row::new(format!("insert_read:{}", read.serial), crate::dialogs_insert_drawing::reading_label(&read.name))
+        });
+    }
+    // A file dialog of the desktop: no command runs until it answers, and it may never (#32709).
+    if let Some(serial) = crate::file_picker::waiting_dialog(app) {
+        rows.push(Row {
+            text: Some(tr!("file_dialog.waiting").to_string()),
+            cancel: Some(Cancel::FileDialog),
+            ..Row::new(format!("{FILE_DIALOG}{serial}"), tr!("file_dialog.name").to_string())
         });
     }
     // An import's SMLib check of its parts, then the heal of the parts it failed: both run
@@ -588,6 +601,14 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
             record(&mut app.operations, &row.key, row.label.clone(), Outcome::Cancelled);
             return Ok(());
         }
+        Cancel::FileDialog => {
+            if !crate::file_picker::give_up(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+            record(&mut app.operations, &row.key, row.label.clone(), Outcome::Cancelled);
+            app.set_status(tr!("file_dialog.given_up").to_string(), false);
+            return Ok(());
+        }
         // It says itself how it ended: a save already replacing the file goes through.
         Cancel::Save => {
             if let Some(saving) = &app.saving {
@@ -816,6 +837,9 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
         app.operations.panel_drew = false;
         return;
     }
+    // A file dialog has a notice of its own, which can be clicked while the panel takes no input
+    // ([`crate::file_picker::show`]).
+    rows.retain(|r| !r.key.starts_with(FILE_DIALOG));
     // "Wait for files to open" gives a file operation the card over the design, with its own
     // Cancel: its row here would say the same thing twice. The card used as a fallback (no room
     // for the panel) keeps the row, so the panel can measure whether it has room again.

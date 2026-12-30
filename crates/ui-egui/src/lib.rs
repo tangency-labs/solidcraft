@@ -2683,6 +2683,10 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
+        // Nor is reading which tools the plugins offer: an agent asks for them as it connects.
+        if id == "plugin.tools" {
+            return self.session.execute(id, &params).map_err(|e| e.to_string());
+        }
         if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
             return Err("a file operation is in progress".into());
         }
@@ -7435,6 +7439,9 @@ impl SolveApp {
         }
         if self.file_picker.is_none() {
             issue_report::show(self, ui.ctx());
+        } else if !self.view_windows.is_child() {
+            // The page behind a file dialog takes no input; this is drawn after it, and does.
+            file_picker::show(self, ui.ctx());
         }
         if !self.home.open {
             agent_cursor::paint(self, ui.ctx());
