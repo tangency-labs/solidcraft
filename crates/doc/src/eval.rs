@@ -22364,9 +22364,7 @@ pub(crate) fn blend_edges_on(
         let unmoved = moved_since == Some(false) && !placed;
         let dir = f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir);
         let at_pick = |name: &str, found: Option<usize>| {
-            let m = mb.mesh();
-            crate::name_lookup::retied_edge(mb, &m, name, found, p)
-                .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
+            crate::name_lookup::retied_edge(mb, name, found, p).or_else(|| crate::name_lookup::renumbered_positional_edge(mb, name, found, p, dir))
         };
         let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, n, p).ok()) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
@@ -22382,7 +22380,7 @@ pub(crate) fn blend_edges_on(
                 // #38673: a face saved by a number no face has now. The pick lies on an edge that
                 // fits the rest of the reference, but a pattern respaced since can have put another
                 // copy's edge there, and nothing saved tells: the feature says so.
-                if named.filter(|_| unmoved).and_then(|n| crate::name_lookup::renumbered_feature_edge(mb, &mb.mesh(), n, p, dir)).is_some() {
+                if named.filter(|_| unmoved).and_then(|n| crate::name_lookup::renumbered_feature_edge(mb, n, p, dir)).is_some() {
                     out.push((i, p));
                     notes.push(crate::name_lookup::edge_found_by_geometry(stored));
                     continue;
