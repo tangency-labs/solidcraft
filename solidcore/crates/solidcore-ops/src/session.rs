@@ -1158,6 +1158,90 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
     (made, grazes.kept_apart())
 }
 
+/// How this thread's booleans take two round walls that lean apart by a hair and cross in a tight
+/// hairpin ([`settling_hairpins`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Hairpins {
+    /// The boolean is a later try for such walls.
+    mending: bool,
+    /// A boolean had such walls.
+    met: bool,
+}
+
+/// Whether this thread's booleans are the later try of [`settling_hairpins`].
+pub(crate) fn mending_hairpins() -> bool {
+    HAIRPINS.with(Cell::get).mending
+}
+
+/// Notes that a boolean had two round walls that cross in a tight hairpin ([`settling_hairpins`]).
+pub(crate) fn note_hairpin() {
+    HAIRPINS.with(|h| {
+        h.set(Hairpins {
+            met: true,
+            ..h.get()
+        });
+    });
+}
+
+/// What `attempt` gives, and whether a boolean in it had two round walls that cross in a tight
+/// hairpin: a refusal of it may then be mended ([`settling_hairpins`]).
+pub fn noting_hairpins<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
+    holding_hairpins(Hairpins::default(), attempt)
+}
+
+/// Runs `f` with this thread's booleans taking such walls as `hairpins` says, putting back the
+/// thread's own after it, also when `f` panics. What `f` gives, and whether it met such walls.
+fn holding_hairpins<T>(hairpins: Hairpins, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(Hairpins);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HAIRPINS.with(|h| h.set(self.0));
+        }
+    }
+    let _restore = Restore(HAIRPINS.with(|h| h.replace(hairpins)));
+    let made = f();
+    (made, HAIRPINS.with(Cell::get).met)
+}
+
+/// `attempt`, a difference or an intersection that may be refused because two round walls that lean
+/// apart by a hair cross in a hairpin
+/// ([`solidcore::query::face::p1::hairpin_witnesses`], tangency-labs/solidcraft#38747). Where its
+/// answer does not stand (`stands`) and the operands have such walls, it runs once more, as a later
+/// try ([`trying_again`]), with three differences, the first two by
+/// [`Kernel::with_tight_hairpins`]. The walls' crossing is the known curve of two cylinders, whole
+/// through its tip: beside the tip the walls lie within the tolerance of each other for a
+/// millimetre, and a curve traced along them stops short of it or runs past it. Which faces are kept
+/// is read first at the common edges that show it clearly: along the hairpin the walls part by less
+/// than a degree, and a side read there can be the one beyond its second branch. And the bend is made
+/// an edge of its own where the check refuses the curve for its radius
+/// ([`solidcore::heal::curve_cusps`]). The second answer is held against the operands' boundaries
+/// and against points between the two walls, and is returned only where it stands; else the first
+/// is, with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is asked only where there were such walls. It is to be `true` for stopped work, which
+/// is then passed on and not tried again. In a later try of another kind `attempt` runs once.
+pub fn settling_hairpins<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    if later_try() {
+        return attempt();
+    }
+    let (first, met) = noting_hairpins(&mut attempt);
+    if !met || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let mending = Hairpins {
+        mending: true,
+        met: true,
+    };
+    let (second, _) = holding_hairpins(mending, || trying_again(attempt));
+    if stands(&second) {
+        return second;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// [`settling_contacts`] for an operation whose booleans may also fail, or come apart, because an
 /// edge was split at a vertex exactly the tolerance off it ([`ContactReadings::strict`],
 /// tangency-labs/solidcraft#27209). An answer with such a split can stand and still have come
@@ -1745,6 +1829,14 @@ thread_local! {
         std::cell::RefCell::new(ContactReadings::default());
     /// How this thread's calls hold an edge's two crossings of a face it grazes ([`Grazes`]).
     static GRAZES: std::cell::RefCell<Grazes> = std::cell::RefCell::new(Grazes::default());
+    /// How this thread's booleans take round walls that cross in a tight hairpin
+    /// ([`settling_hairpins`]).
+    static HAIRPINS: Cell<Hairpins> = const {
+        Cell::new(Hairpins {
+            mending: false,
+            met: false,
+        })
+    };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.

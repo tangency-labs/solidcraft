@@ -2654,6 +2654,65 @@ fn clear_sector_class(
     sector_keep(opposite, radial, operation, in_other)
 }
 
+/// Not upstream (solidcraft#38747): the common edges `pairs`, those that show most clearly which
+/// faces the boolean keeps first, else in their own order.
+///
+/// A set of faces takes its class at the first common edge that bounds it, whichever that is. Two
+/// round walls that lean apart by a hair cross in a hairpin along which they part by less than a
+/// degree: for radii of 10.432 and 2.948 that overlap by 1.6e-4 at the end, by at most 0.67 deg.
+/// There the class is stepped off the edge, over faces a few hundredths wide, and a wrong one
+/// joins the solid to the space outside it. The arc on the end face that closes the hairpin bounds
+/// the same sets, and its faces stand square to each other: read there, no set is left to the
+/// hairpin.
+///
+/// Each face at an edge that its binormals do not decide ([`clear_sector_class`]) counts against
+/// the edge.
+///
+/// # Errors
+///
+/// The B-rep walks'; unported dependencies and cancellations of the readings.
+fn clear_pairs_first(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    operation: BooleanOperation,
+    pairs: Vec<(EdgeId, EdgeId)>,
+) -> Result<Vec<(EdgeId, EdgeId)>> {
+    let mut ranked = Vec::new();
+    for pair in pairs {
+        let mut unclear = 0_usize;
+        for in_other in [false, true] {
+            let edgeuses = if in_other {
+                edge::edgeuses(other, pair.1, None, None)?
+            } else {
+                edge::edgeuses(primary, pair.0, None, None)?
+            };
+            for &edgeuse in edgeuses.iter().step_by(2) {
+                let source: &Brep = if in_other { other } else { primary };
+                if eu::is_shell_edgeuse(source, edgeuse)? {
+                    continue;
+                }
+                let class = clear_sector_class(
+                    kernels,
+                    (&mut *primary).into(),
+                    (&mut *other).into(),
+                    operation,
+                    in_other,
+                    edgeuse,
+                    pair,
+                )?;
+                if class.is_none() {
+                    unclear += 1;
+                }
+            }
+        }
+        ranked.push((unclear, pair));
+    }
+    // (a stable sort: edges that show as much keep their order)
+    ranked.sort_by_key(|&(unclear, _)| unclear);
+    Ok(ranked.into_iter().map(|(_, pair)| pair).collect())
+}
+
 /// The class ([`region_keep`]) of a face that lies in the sector of `opposite`'s edge use
 /// `radial`; `None` where the region there has no decided side.
 ///
@@ -5348,6 +5407,11 @@ fn editing_stages(
             .copied()
             .zip(state.other_edges.iter().copied())
             .collect();
+        let edge_pairs = if kernels.primary.caches.tight_hairpins.get() {
+            clear_pairs_first(kernels, primary, other, operation, edge_pairs)?
+        } else {
+            edge_pairs
+        };
         for (e, oe) in edge_pairs {
             state.against = Against::default();
             if !classify_edge_faces(

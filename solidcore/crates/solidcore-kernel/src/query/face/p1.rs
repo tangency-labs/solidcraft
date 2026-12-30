@@ -66,6 +66,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{NOW, NOZ};
 use crate::query::brep::LazyBrep;
 use crate::query::face::p2::{face_surface_cache, stored_face_surface_cache, FaceSurfaceCache};
+use crate::surface::cone::hairpin::turns_tightly;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
@@ -246,6 +247,139 @@ pub(crate) fn breps_share_a_leaning_wall(k: &Kernel, breps: &[&Brep]) -> Result<
         before.extend(own);
     }
     Ok(false)
+}
+
+/// The heights of the box two round walls share at which [`hairpin_witnesses`] gives a point, as
+/// shares of it.
+const WITNESS_HEIGHTS: [f64; 5] = [0.05, 0.25, 0.5, 0.75, 0.95];
+
+/// Not upstream (tangency-labs/solidcraft#38747): points between the walls of `a` and `b` where a
+/// cylinder of each crosses the other in a hairpin too tight for the check of a curve of its size;
+/// none where no two do.
+///
+/// Two cylinders of radii `r` and `q` whose axes lean apart by an angle of sine `s` and that
+/// overlap, or stick out of one another, by a hair of depth `d` at one end cross where
+/// `d - s z = K y² / 2`, `z` along the axes and `y` across them, with `K = 1/r + 1/q` for walls side
+/// by side and `|1/r - 1/q|` for one inside the other. That is a parabola of length `d / s` that
+/// turns at its tip on a radius of `s / K`. `SmBSplineCurve` tests 13 and 14 refuse a radius below
+/// a ten-thousandth of the curve's size over its parameter's span, or of its size where the span is
+/// below 1. The size of the walls' common box bounds both, so `s / K` is compared with a
+/// ten-thousandth of that, by the greater `K` (`surface::cone::hairpin::turns_tightly`): a pair too
+/// many costs its caller a look at a result.
+/// The walls can cross so only where the distance of their axes comes as near `r + q` or `|r - q|` as
+/// the lean moves it over that box.
+///
+/// The points lie halfway between the two walls on the line that joins their axes, inside one
+/// operand and outside the other or inside both, by half the walls' gap there: where a result that
+/// missed the crossing is wrong.
+///
+/// # Errors
+///
+/// Those of the faces' surfaces, tolerances and bounding boxes.
+pub fn hairpin_witnesses(k: &Kernel, a: &Brep, b: &Brep) -> Result<Vec<Point3>> {
+    struct Wall {
+        origin: Point3,
+        axis: Vec3,
+        radius: f64,
+        tolerance: f64,
+        face: FaceId,
+        // (read only for walls that lean apart: most booleans have none)
+        extent: std::cell::OnceCell<Extent3d>,
+    }
+    impl Wall {
+        fn extent(&self, k: &Kernel, brep: &Brep) -> Result<Extent3d> {
+            if let Some(known) = self.extent.get() {
+                return Ok(*known);
+            }
+            let extent = calculate_bounding_box(k, brep, self.face, false)?;
+            Ok(*self.extent.get_or_init(|| extent))
+        }
+    }
+    fn walls(brep: &Brep) -> Result<Vec<Wall>> {
+        let mut out = Vec::new();
+        for face in brep.faces().ids() {
+            let Some(surface) = fp2::surface(brep, face)? else {
+                continue;
+            };
+            let SurfaceKind::Cone(cone) = surface.kind() else {
+                continue;
+            };
+            if !cone.is_cylinder() {
+                continue;
+            }
+            let frame = cone.canonical().origin;
+            out.push(Wall {
+                origin: frame.origin(),
+                axis: frame.z_axis(),
+                radius: cone.base_radius().abs(),
+                tolerance: fp2::tolerance(brep, face)?,
+                face,
+                extent: std::cell::OnceCell::new(),
+            });
+        }
+        Ok(out)
+    }
+    let walls_of_b = walls(b)?;
+    let mut points = Vec::new();
+    if walls_of_b.is_empty() {
+        return Ok(points);
+    }
+    for p in walls(a)? {
+        for q in &walls_of_b {
+            let lean = p.axis.cross(q.axis).length();
+            // (parallel walls cross in straight lines, which turn nowhere)
+            if lean.is_nan() || lean <= EFF_ZERO {
+                continue;
+            }
+            let Ok(both) = p.extent(k, a)?.intersect(&q.extent(k, b)?) else {
+                continue;
+            };
+            if !both.is_defined() || both.has_negative_volume() {
+                continue;
+            }
+            let size = both.size().length();
+            if !turns_tightly(lean, [p.radius, q.radius], size) {
+                continue;
+            }
+            // the point of `p`'s axis at a height, the nearest of `q`'s, and the way there
+            // square to `p`'s axis
+            let across = |height: f64| -> Option<(Point3, Point3, Vec3, f64)> {
+                let on_p = p.origin + height * p.axis;
+                let on_q = q.origin + (on_p - q.origin).dot(q.axis) * q.axis;
+                let way = on_q - on_p;
+                let way = way - way.dot(p.axis) * p.axis;
+                let apart = way.length();
+                (apart > EFF_ZERO).then(|| (on_p, on_q, way / apart, apart))
+            };
+            let [low, high] = both.span_along(p.origin, p.axis);
+            let Some((_, _, _, apart)) = across(0.5 * (low + high)) else {
+                continue;
+            };
+            let (outside, inside) = (p.radius + q.radius, (p.radius - q.radius).abs());
+            let beside = (apart - outside).abs() <= (apart - inside).abs();
+            let touching = if beside { outside } else { inside };
+            let reach = lean * size + p.tolerance + q.tolerance;
+            if (apart - touching).abs() > reach {
+                continue;
+            }
+            for share in WITNESS_HEIGHTS {
+                let Some((on_p, on_q, way, _)) = across(low + share * (high - low)) else {
+                    continue;
+                };
+                // (one inside the other, they come near on the far side of the smaller one)
+                let (to_p, to_q) = if beside {
+                    (p.radius, -q.radius)
+                } else if p.radius >= q.radius {
+                    (p.radius, q.radius)
+                } else {
+                    (-p.radius, -q.radius)
+                };
+                let (wall_p, wall_q) = (on_p + to_p * way, on_q + to_q * way);
+                points.push(wall_p + 0.5 * (wall_q - wall_p));
+            }
+        }
+    }
+    Ok(points)
 }
 
 /// Not upstream: whether the definitions show the surfaces of two faces to be different

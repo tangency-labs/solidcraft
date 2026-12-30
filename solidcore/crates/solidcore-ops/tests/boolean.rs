@@ -25283,6 +25283,281 @@ fn a_hairpin_of_any_depth_gives_the_common_part_or_a_refusal() {
     assert!(built > 0, "every combine was refused");
 }
 
+/// How [`hair_overlap_cylinder`] places a cylinder: as given, turned cyclically (its axis near x),
+/// or mirrored in x = 0 (the circles still run anticlockwise, so the seams come to lie on the other
+/// side of where the walls meet).
+#[derive(Clone, Copy, Debug)]
+enum HairPlace {
+    AsGiven,
+    Turned,
+    Mirrored,
+}
+
+impl HairPlace {
+    fn of(self, [x, y, z]: [f64; 3]) -> [f64; 3] {
+        match self {
+            Self::AsGiven => [x, y, z],
+            Self::Turned => [z, x, y],
+            Self::Mirrored => [-x, y, z],
+        }
+    }
+}
+
+/// Where the application's own cylinders have their seam, in radians from the plane of the axes.
+const HAIR_SEAM: f64 = 0.6131;
+
+/// A cylinder as the application makes one, its axis in the plane y = 0 before it is `place`d and
+/// its seam `seam` radians round it from there, through its record as a feature is handed it.
+#[allow(clippy::disallowed_methods)] // the test's frame, not ops geometry
+fn hair_overlap_cylinder(
+    base: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    height: f64,
+    seam: f64,
+    place: HairPlace,
+) -> Result<Body, String> {
+    let axis = unit3(axis);
+    let circle = Curve::Arc {
+        center: place.of(base),
+        axis: place.of(axis),
+        reference: place.of([axis[2], 0.0, -axis[0]]),
+        radius,
+        start: seam,
+        end: seam + TAU,
+    };
+    let made = extrude(
+        &[circle],
+        place.of(axis),
+        height,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .map_err(|e| format!("cylinder: {e}"))?;
+    Ok(round_tripped(&made))
+}
+
+/// A boolean of the cylinder of `radius` and `height` about z and a tool of radius `tool` whose axis
+/// leans by `lean` in the plane y = 0 and starts at (`at`, 0, -1).
+struct HairRow {
+    name: &'static str,
+    op: BooleanOp,
+    radius: f64,
+    height: f64,
+    tool: f64,
+    lean: f64,
+    at: f64,
+}
+
+impl HairRow {
+    /// A cut (the tool beside the cylinder) or an intersection (the tool inside it, leaning in)
+    /// whose walls pass each other by `depth` at z = 0.
+    #[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+    fn of_depth(
+        name: &'static str,
+        op: BooleanOp,
+        [radius, height, tool]: [f64; 3],
+        lean: f64,
+        depth: f64,
+    ) -> Self {
+        let c = (1.0 - lean * lean).sqrt();
+        let at = if op == BooleanOp::Subtract {
+            radius + tool / c - lean / c - depth
+        } else {
+            radius - tool / c - lean / c + depth
+        };
+        Self {
+            name,
+            op,
+            radius,
+            height,
+            tool,
+            lean,
+            at,
+        }
+    }
+
+    /// The volume of the whole cylinder (a cut) or of the tool's part between its ends (an
+    /// intersection), and how much of it the hair takes away: the derivation is at
+    /// [`cylinders_that_cross_in_a_hairpin_are_cut_and_intersected`].
+    #[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+    fn whole_and_loss(&self) -> (f64, f64) {
+        let c = (1.0 - self.lean * self.lean).sqrt();
+        let start = self.at + self.lean / c;
+        let (whole, depth, bend) = if self.op == BooleanOp::Subtract {
+            (
+                PI * self.radius * self.radius * self.height,
+                self.radius + self.tool / c - start,
+                1.0 / self.radius + 1.0 / (self.tool * c),
+            )
+        } else {
+            (
+                PI * self.tool * self.tool * self.height / c,
+                start + self.tool / c - self.radius,
+                1.0 / (self.tool * c) - 1.0 / self.radius,
+            )
+        };
+        let across = (2.0 / bend).sqrt();
+        let loss = if self.lean == 0.0 {
+            4.0 / 3.0 * across * depth * depth.sqrt() * self.height
+        } else {
+            8.0 * c / (15.0 * self.lean.abs()) * across * depth * depth * depth.sqrt()
+        };
+        (whole, loss)
+    }
+
+    /// The boolean of the cylinder and the tool with their `seams`, tried as the application tries
+    /// it, each answer through its record, and what is wrong with it.
+    #[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+    fn run(&self, seams: [f64; 2], place: HairPlace) -> Result<(), String> {
+        let c = (1.0 - self.lean * self.lean).sqrt();
+        let up = [0.0, 0.0, 1.0];
+        let once = || -> Result<Body, String> {
+            let a = hair_overlap_cylinder([0.0; 3], up, self.radius, self.height, seams[0], place)?;
+            let base = [self.at, 0.0, -1.0];
+            let axis = [self.lean, 0.0, c];
+            let long = self.height + 2.0;
+            let b = hair_overlap_cylinder(base, axis, self.tool, long, seams[1], place)?;
+            let made = boolean(a, b, self.op).map_err(|e| e.to_string())?;
+            made.map(|m| round_tripped(&m))
+                .ok_or_else(|| "nothing".to_owned())
+        };
+        let stands = |made: &Result<Body, String>| {
+            made.as_ref()
+                .is_ok_and(|m| m.check(CheckLevel::All).is_ok_and(|r| r.is_valid()))
+        };
+        let made =
+            session::settling_hairpins(|| session::settling_short_lines(once, stands), stands)?;
+        let report = made.check(CheckLevel::All).map_err(|e| e.to_string())?;
+        if !report.is_valid() {
+            return Err(report.text);
+        }
+        let solids = made.solid_count().map_err(|e| e.to_string())?;
+        if solids != 1 {
+            return Err(format!("{solids} solids"));
+        }
+        let (whole, loss) = self.whole_and_loss();
+        let got = made.volume(1e-10).map_err(|e| e.to_string())?;
+        // (1e-6 for the integration and a tenth of the loss for the tolerance of its edges)
+        let slack = 1e-6 + 0.1 * loss;
+        if (whole - got - loss).abs() > slack.max(loss.min(4e-5) + 1e-6) {
+            return Err(format!("{got}, not {whole} less {loss}"));
+        }
+        // halfway between the walls at z = 1, where they still pass each other in every row, and
+        // on the axis of what is kept
+        let near = self.at + self.lean / c * 2.0;
+        let (between, kept) = if self.op == BooleanOp::Subtract {
+            (0.5 * (self.radius + near - self.tool / c), 0.0)
+        } else {
+            (0.5 * (self.radius + near + self.tool / c), near)
+        };
+        for (x, want) in [(between, PointClass::Outside), (kept, PointClass::Inside)] {
+            let point = place.of([x, 0.0, 1.0]);
+            let found = made.classify_point(point).map_err(|e| e.to_string())?;
+            if found != want {
+                return Err(format!("{point:?} is {found:?}, not {want:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The two pairs of #38747: the cut and the intersection.
+fn hair_rows_of_the_issue() -> [HairRow; 2] {
+    [
+        HairRow {
+            name: "the issue's cut",
+            op: BooleanOp::Subtract,
+            radius: 10.432,
+            height: 19.783,
+            tool: 2.948,
+            lean: 9.172_114_295_293_407e-6,
+            at: 13.379_833_192_971_471,
+        },
+        HairRow {
+            name: "the issue's intersection",
+            op: BooleanOp::Intersect,
+            radius: 11.399,
+            height: 25.783,
+            tool: 1.797,
+            lean: -1.162_977_230_864_645e-5,
+            at: 9.602_235_843_046_417,
+        },
+    ]
+}
+
+/// #38747: two cylinders that pass each other by a hair at one end and lean apart, so that their walls
+/// cross in one narrow hairpin. The two examples of the issue (a cut refused since #38196, an
+/// intersection), and pairs of our own.
+///
+/// **The size.** At height z the walls pass each other by `delta(z) = delta(0) - |s| z / c`, `s` the
+/// lean and `c` its cosine. Off the plane of the axes by y the gap is less by the two walls' sagittas,
+/// `K y^2 / 2` to first order, with `K = 1/R + 1/(r c)` for walls side by side and
+/// `1/(r c) - 1/R` for the tool inside. A section of the hair is thus a parabola's of area
+/// `(4/3) sqrt(2/K) delta^(3/2)`, and over z until `delta = 0` that adds up to
+/// `(8 c / (15 |s|)) sqrt(2/K) delta(0)^(5/2)`; without a lean it is the area times the height. The
+/// sagittas exceed their first term by a share of y^2 / r^2, at most `2 delta / (K r^2)`: under 1 % in
+/// every row. The tool's ends lie clear of the cylinder's. So the issue's cut loses 3.9e-5 of
+/// 6763.58855 and its intersection 7.1e-5 of 261.56490; losses that small are held to 4e-5, and the
+/// points between the walls show that they were taken at all.
+///
+/// **The limit.** The hairpin turns on a radius of about `|s| / K`, and the check of a curve asks at
+/// most a ten-thousandth of its size; `solidcore::query::face::p1::hairpin_witnesses` compares the
+/// two over the walls' common box. For 10 and 3 side by side over 20, `K = 0.433` and the box is 20.9 across:
+/// the limit is a lean of 9.1e-4, with rows at half of it and at twice.
+#[test]
+fn cylinders_that_cross_in_a_hairpin_are_cut_and_intersected() {
+    use BooleanOp::{Intersect, Subtract};
+    all_fixes();
+    let own = [10.0, 20.0, 3.0];
+    let [cut, intersection] = hair_rows_of_the_issue();
+    let rows = [
+        cut,
+        intersection,
+        HairRow::of_depth("a hair, cut", Subtract, own, 1e-5, 1.5e-4),
+        HairRow::of_depth("a hair, shared", Intersect, own, -1e-5, 1.5e-4),
+        HairRow::of_depth("half the limit", Subtract, own, 4.5e-4, 3.6e-3),
+        HairRow::of_depth("twice the limit", Subtract, own, 1.8e-3, 1.44e-2),
+        HairRow::of_depth("no lean", Subtract, own, 0.0, 1.5e-4),
+    ];
+    let mut wrong = Vec::new();
+    for row in &rows {
+        for place in [HairPlace::AsGiven, HairPlace::Turned, HairPlace::Mirrored] {
+            if let Err(why) = row.run([HAIR_SEAM; 2], place) {
+                wrong.push(format!("{}, {place:?}: {why}", row.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #38747: the issue's two pairs with a seam where the hairpin turns, as cylinders drawn along x have
+/// theirs: the first one's, the tool's, or both, and the tool's a millionth of a radian off, which is
+/// 3e-6 or less from the tip. The tool of the cut faces the cylinder half a turn from its own x, the
+/// one inside the cylinder at it. Seams change no volume and no side of the walls, so each is held to
+/// what [`cylinders_that_cross_in_a_hairpin_are_cut_and_intersected`] derives.
+#[test]
+fn hairpins_that_turn_on_a_seam_are_cut_and_intersected() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (row, facing) in hair_rows_of_the_issue().iter().zip([PI, 0.0]) {
+        for seams in [
+            [0.0, HAIR_SEAM],
+            [HAIR_SEAM, facing],
+            [0.0, facing],
+            [HAIR_SEAM, facing + 1e-6],
+        ] {
+            for place in [HairPlace::AsGiven, HairPlace::Turned, HairPlace::Mirrored] {
+                if let Err(why) = row.run(seams, place) {
+                    wrong.push(format!("{}, seams {seams:?}, {place:?}: {why}", row.name));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// #34272: a Boolean whose face building finds no radial sector of an edge for a new face's edge
 /// use fails in `topology::brep::p6` with `TopologyFailure::NoSectorForNewEdgeuse`, caused by
 /// `topology::edge`'s `NoRadialSectorBetween` (the union of the coincident skins in

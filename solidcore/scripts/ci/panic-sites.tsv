@@ -465,6 +465,7 @@ crates/solidcore-kernel/src/boolean/merge/p2.rs	MergeState::merge_added_body	Vec
 crates/solidcore-kernel/src/boolean/merge/p2.rs	copy_uv_trim_curves_of_other_face	with_capacity	1	proven	Vec::with_capacity(other_uses.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/boolean/merge/p2.rs	precompute_other_faces	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/boolean/merge/p4.rs	classify_edge_faces	step_by	1	proven	step_by(2)	constant non-zero step
+crates/solidcore-kernel/src/boolean/merge/p4.rs	clear_pairs_first	step_by	1	proven	step_by(2)	constant non-zero step
 crates/solidcore-kernel/src/boolean/topology_intersector/p1.rs	TopologyIntersector::face_face_intersect	Vec::insert	1	open	insert((jj + 1).min(faces2.len()), new_face)	
 crates/solidcore-kernel/src/boolean/topology_intersector/p2.rs	TopologyIntersector::intersect_topology	with_capacity	1	proven	Vec::with_capacity(faces.len())	faces.len(), an in-memory slice
 crates/solidcore-kernel/src/boolean/topology_intersector/p2.rs	teardown_reads_freed	Vec::remove	1	proven	remove(i)	i is position() in the same Vec

@@ -10980,3 +10980,54 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
         }
     }
 }
+
+/// #38747: two cylinders that pass each other by a hair at the bottom and lean apart, combined by
+/// command. The cut was refused ("the result of two solids keeps faces that bound no material"). It
+/// is the first cylinder, pi 10.432^2 19.783 = 6763.58855, less at most 4e-5; what the second pair
+/// shares is the tool between the first one's ends, pi 1.797^2 25.783 = 261.56490 (over the lean's
+/// cosine, 1 - 7e-11), less at most 7.3e-5: the hair is a parabola's section
+/// (4/3) sqrt(2/K) delta^(3/2), K the sum or difference of the walls' curvatures and delta how far
+/// they pass each other, 1.58e-4 and 2.24e-4 at the bottom and falling by the lean. That is too
+/// little for the volume to show that the hair was taken at all: a whole cylinder has three faces,
+/// and the other one's wall leaves a fourth.
+#[test]
+#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
+fn cylinders_that_pass_each_other_by_a_hair_are_combined() {
+    use std::f64::consts::PI;
+    let mut wrong = Vec::new();
+    for (operation, [radius, height], [at, lean, up, tool, length], want) in [
+        (
+            "cut",
+            [10.432, 19.783],
+            [13.379833192971471, 9.172114295293407e-06, 0.9999999999579362, 2.948, 21.783000000916278],
+            PI * 10.432 * 10.432 * 19.783,
+        ),
+        (
+            "intersect",
+            [11.399, 25.783],
+            [9.602235843046417, -1.162977230864645e-05, 0.9999999999323742, 1.797, 27.78300000187885],
+            PI * 1.797 * 1.797 * 25.783,
+        ),
+    ] {
+        for side in [1.0, -1.0] {
+            let mut s = crate::session();
+            let a = json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": radius, "height": height, "operation": "new", "body_name": "A"});
+            let b = json!({"base": [side * at, 0, -1.0], "axis": [side * lean, 0, up], "radius": tool, "height": length, "operation": "new", "body_name": "B"});
+            s.execute("solid.cylinder", &a).unwrap();
+            s.execute("solid.cylinder", &b).unwrap();
+            if let Err(e) = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": operation})) {
+                wrong.push(format!("{operation}, side {side}: {e}"));
+                continue;
+            }
+            let got = volume(&s, "A");
+            if (got - want).abs() > 5e-4 {
+                wrong.push(format!("{operation}, side {side}: {got}, not {want}"));
+            }
+            let faces = s.model.state().body("A").map(|b| b.body.face_count());
+            if faces.is_none_or(|n| n < 4) {
+                wrong.push(format!("{operation}, side {side}: {faces:?} faces, so the hair was left"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

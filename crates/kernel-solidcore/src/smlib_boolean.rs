@@ -169,7 +169,9 @@ mod smlib {
     /// answer is held against points of the two bodies ([`disproved`]): where all that fails or a
     /// point proves it wrong, it is tried again with one vertex for both
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
-    /// ([`agrees`]).
+    /// ([`agrees`]). Last, where a cut or an intersection still fails and two round walls of the two
+    /// lean apart by a hair, all of it is tried once more for such walls
+    /// ([`solidcore_ops::session::settling_hairpins`], #38747).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = [a, b].into_iter().any(has_ball_face);
         let wrong = |made: &Body| if op == BoolOp::Union { lost_a_piece(made, &[a, b]) } else { gained_material(made, a, b, op) };
@@ -193,7 +195,7 @@ mod smlib {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the other ways now, and so is one that may be wrong however it is judged, for two
             // crossings kept apart
-            let (made, apart) = solidcore_ops::session::noting_grazes(|| attempt(None));
+            let ((made, apart), hairpin) = solidcore_ops::session::noting_hairpins(|| solidcore_ops::session::noting_grazes(|| attempt(None)));
             match &made {
                 Ok(_) if apart => {}
                 Ok(Some(body)) => {
@@ -208,16 +210,21 @@ mod smlib {
                 Ok(None) => return made,
                 Err(e) if stopped(e) => return made,
                 // the first of the ways below, already made; made again where two crossings were
-                // kept apart, which only the run below notes
-                Err(_) if apart => {}
+                // kept apart, or two round walls cross in a hairpin, which only the run below notes
+                Err(_) if apart || hairpin => {}
                 Err(_) => refused = Some(made),
             }
         }
-        let made = solidcore_ops::session::settling_grazes(
-            || settled(&[a, b], |turn| refused.take().unwrap_or_else(|| attempt(turn)), passes),
+        let made = solidcore_ops::session::settling_hairpins(
+            || {
+                solidcore_ops::session::settling_grazes(
+                    || settled(&[a, b], |turn| refused.take().unwrap_or_else(|| attempt(turn)), passes),
+                    |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
+                    |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
+                    |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
+                )
+            },
             |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
         );
         if lost(&made) {
             return Err(if op == BoolOp::Union { lost_material() } else { added_material(op) });

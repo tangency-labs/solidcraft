@@ -32,12 +32,15 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{
     brep_zone_tol_3d, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType, ZONE_TOL_3D,
 };
-use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
+use solidcore::heal::curve_cusps::{
+    heal_curve_cusps as kernel_heal_curve_cusps, heal_curve_cusps_and_bends,
+};
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::boundary_points::boundary_points;
+use solidcore::query::face::p1::hairpin_witnesses;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -66,8 +69,8 @@ use crate::body::{
 };
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{
-    combines, failed_so_far, failure_back, later_try, read_locked, run_on, run_taking,
-    trying_again, BallReading,
+    combines, failed_so_far, failure_back, later_try, mending_hairpins, note_hairpin, read_locked,
+    run_on, run_taking, trying_again, BallReading,
 };
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
@@ -541,7 +544,8 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
         let mut without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
-        let done = pair_past_leaning_walls(k, ca, cb, |k, ca, cb| {
+        let hairpin = Hairpin::to_mend(k, &ca, &cb, op, expect)?;
+        let mut run = |k: &mut Kernel, ca: Brep, cb: Brep| {
             // (#39711) The operands for a second try, where the user combines a ball or a ring. Not
             // inside a later try of another kind, or the tries would multiply; nor where the call's
             // work is limited, or a valid first answer could be lost to the limit.
@@ -577,7 +581,15 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
                 Some(again) => with_pieces_joined(k, done, again, op, expect, contract),
                 None => done,
             }
-        });
+        };
+        let done = match &hairpin {
+            // (a later try: the walls are not taken apart, nor the planes' gap, inside it)
+            Some(hairpin) => {
+                let done = k.with_tight_hairpins(|k| run(k, ca, cb));
+                done.and_then(|done| hairpin.mended(k, done, op, expect, contract))
+            }
+            None => pair_past_leaning_walls(k, ca, cb, run),
+        };
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -697,6 +709,132 @@ fn without_the_gap(
 fn skin_of(k: &Kernel, a: &Brep, b: &Brep) -> f64 {
     let zone = |b: &Brep| brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     skin_reach_3d(zone(a).max(zone(b)))
+}
+
+/// The operands of a boolean made again because two of their round walls lean apart by a hair and
+/// cross in a tight hairpin ([`crate::session::settling_hairpins`], solidcraft#38747), kept to hold
+/// its answer against.
+struct Hairpin {
+    a: Brep,
+    b: Brep,
+    /// Points between the two walls ([`hairpin_witnesses`]).
+    between: Vec<Point3>,
+}
+
+impl Hairpin {
+    /// The operands of the difference or intersection `a` op `b` in the later try, `None` in every
+    /// other boolean. The first try only notes that they have such walls.
+    ///
+    /// # Errors
+    /// A cancellation or a spent work budget; those of the copies.
+    fn to_mend(
+        k: &Kernel,
+        a: &Brep,
+        b: &Brep,
+        op: BooleanOp,
+        expect: Expect,
+    ) -> KernelResult<Option<Self>> {
+        if op == BooleanOp::Union || !expect.solid() {
+            return Ok(None);
+        }
+        let between = match hairpin_witnesses(k, a, b) {
+            Ok(between) => between,
+            Err(e) if sm::stopped(&e) => return Err(e),
+            // a wall that cannot be read shows no hairpin
+            Err(_) => return Ok(None),
+        };
+        if between.is_empty() {
+            return Ok(None);
+        }
+        note_hairpin();
+        if !mending_hairpins() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            a: a.clone_for_trial_keeping_definitions()?,
+            b: b.clone_for_trial_keeping_definitions()?,
+            between,
+        }))
+    }
+
+    /// `done` with each bend its check refuses made an edge of its own ([`bends_healed`]), or
+    /// [`Error::NotSolid`] for an empty answer and for a body that lacks a piece of an operand's
+    /// boundary ([`has_every_piece`]) or is wrong between the two walls.
+    ///
+    /// # Errors
+    /// A cancellation or a spent work budget.
+    fn mended(
+        &self,
+        k: &mut Kernel,
+        done: Done,
+        op: BooleanOp,
+        expect: Expect,
+        contract: Contract,
+    ) -> KernelResult<Done> {
+        let (mut body, outward) = match done {
+            Done::Body(body, outward) => (body, outward),
+            // (nothing here to hold against the operands: a refusal is not to turn into nothing)
+            Done::Empty => return Ok(Done::Refused(Error::NotSolid)),
+            Done::Refused(e) => return Ok(Done::Refused(e)),
+        };
+        let done = if bends_healed(k, &mut body)? {
+            // (what was found of it was of the body before)
+            finished(k, *body, expect, contract)?
+        } else {
+            Done::Body(body, outward)
+        };
+        let Done::Body(body, _) = &done else {
+            return Ok(done);
+        };
+        let right =
+            has_every_piece(k, body, &self.a, &self.b, op)? && self.right_between(k, body, op);
+        k.check_cancelled("SmApiBoolean")?;
+        Ok(if right {
+            done
+        } else {
+            Done::Refused(Error::NotSolid)
+        })
+    }
+
+    /// Whether `result` has material at the points between the walls where `op` of the operands
+    /// has. A point within a zone tolerance of a boundary of any of the three tells nothing: there
+    /// the walls are nearer than that, and either answer is within the tolerance. `false` where
+    /// `result` cannot be asked.
+    fn right_between(&self, k: &Kernel, result: &Brep, op: BooleanOp) -> bool {
+        let zone = |b: &Brep| brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+        let tolerance = zone(&self.a).max(zone(&self.b));
+        let points: Vec<([f64; 3], f64)> = self
+            .between
+            .iter()
+            .map(|p| ([p.x, p.y, p.z], tolerance))
+            .collect();
+        let in_a = locate_points_with_tolerances(k, &self.a, &points);
+        let in_b = locate_points_with_tolerances(k, &self.b, &points);
+        let found = locate_points_with_tolerances(k, result, &points);
+        in_a.iter().zip(&in_b).zip(&found).all(|((a, b), found)| {
+            let (
+                Ok(Located::InRegion {
+                    material: Some(a), ..
+                }),
+                Ok(Located::InRegion {
+                    material: Some(b), ..
+                }),
+            ) = (a, b)
+            else {
+                return true;
+            };
+            let want = match op {
+                BooleanOp::Union => *a || *b,
+                BooleanOp::Intersect => *a && *b,
+                BooleanOp::Subtract => *a && !*b,
+            };
+            match found {
+                Ok(Located::OnBoundary) => true,
+                Ok(Located::InRegion { material, .. }) => *material == Some(want),
+                Err(_) => false,
+            }
+        })
+    }
 }
 
 /// Whether `result` is `a` op `b` wherever the operands' boundaries are asked
@@ -2212,6 +2350,21 @@ fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
     }) {
         Ok(h) => Ok(h.any_changed()),
         Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// [`cusps_healed`], with a bend no other way heals cut out as a short edge of its own
+/// ([`heal_curve_cusps_and_bends`]).
+///
+/// # Errors
+/// A cancellation or a spent work budget; another failed heal is no change.
+fn bends_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
+    match solidcore::topology::brep::p3::edit_brep(k, b, |k, b, scope| {
+        heal_curve_cusps_and_bends(k, b, scope.env)
+    }) {
+        Ok(h) => Ok(h.any_changed()),
+        Err(e) if sm::stopped(&e) => Err(e),
         Err(_) => Ok(false),
     }
 }
@@ -4357,6 +4510,93 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(kept, stands, "{name}, {past} past");
+        }
+    }
+
+    /// A cylinder of `radius` and `height` that starts at `base`, its axis leaning by `lean` in the
+    /// plane y = 0, its seam away from that plane, through its record as a feature is handed it: its
+    /// wall is then a cylinder, whatever the sweep made it.
+    #[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+    fn leaning_cylinder(base: [f64; 3], lean: f64, radius: f64, height: f64) -> Body {
+        use crate::sweep::{extrude, Curve, DraftCorner};
+        let axis = [lean, 0.0, (1.0 - lean * lean).sqrt()];
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference: [axis[2], 0.0, -axis[0]],
+            radius,
+            start: 0.6,
+            end: 0.6 + std::f64::consts::TAU,
+        };
+        let made = extrude(&[circle], axis, height, 0.0, DraftCorner::Curvature, true).unwrap();
+        Body::from_record(&made.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    }
+
+    /// #38747: which pairs of cylinders [`hairpin_witnesses`] finds, for walls of 10 about z and 3
+    /// beside it, 20 high. Leaning by 1e-5 they cross in a hairpin of radius 1e-5 / 0.433 = 2.3e-5,
+    /// under the 2.1e-3 the check asks of a curve as large as their common box. Not without a lean, nor
+    /// with one of 0.01 (2.3e-2), nor 0.1 apart. A point halfway up is halfway between the walls,
+    /// which are 2e-4 less 1.1e-4 past each other there.
+    #[test]
+    fn only_walls_that_cross_in_a_tight_hairpin_have_witnesses() {
+        all_fixes();
+        for (name, lean, past, some) in [
+            ("a hair", 1e-5, 2e-4, true),
+            ("no lean", 0.0, 2e-4, false),
+            ("a steep lean", 0.01, 2e-4, false),
+            ("apart", 1e-5, -0.1, false),
+        ] {
+            let a = leaning_cylinder([0.0; 3], 0.0, 10.0, 20.0);
+            let b = leaning_cylinder([13.0 - past, 0.0, -1.0], lean, 3.0, 22.0);
+            let found = session::run("hairpin", |k| {
+                let (a, b) = (a.lock(), b.lock());
+                Ok(Some(hairpin_witnesses(k, &a, &b)?))
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(!found.is_empty(), some, "{name}: {found:?}");
+            for p in found {
+                // the walls at that height: 10, and 10 - past + lean (z + 1)
+                let middle = 10.0 + 0.5 * (lean * (p.z + 1.0) - past);
+                assert!((p.x - middle).abs() < 1e-7, "{name}: {p:?}, not {middle}");
+                assert!(
+                    p.y.abs() < 1e-7 && (0.0..=20.0).contains(&p.z),
+                    "{name}: {p:?}"
+                );
+            }
+        }
+    }
+
+    /// #38747: an answer that left out the hair two walls pass each other by is told from one that
+    /// took it, though both are valid bodies. The walls of 10 and 3 pass each other by 2e-4 at
+    /// z = -1 and by 1e-5 less for each unit up, so the point halfway between them at z = 1 lies
+    /// 9e-5 inside both cylinders, clear of their tolerance. There a cut has no material and an
+    /// intersection or a union has some: the first cylinder whole is wrong as the cut, and right
+    /// there as the others; the second one, which has the hair as well, reads the same.
+    #[test]
+    fn an_answer_without_the_hair_between_two_walls_is_refused() {
+        all_fixes();
+        let a = leaning_cylinder([0.0; 3], 0.0, 10.0, 20.0);
+        let b = leaning_cylinder([13.0 - 2e-4, 0.0, -1.0], 1e-5, 3.0, 22.0);
+        for (op, right) in [
+            (BooleanOp::Subtract, false),
+            (BooleanOp::Intersect, true),
+            (BooleanOp::Union, true),
+        ] {
+            let found = session::run("right_between", |k| {
+                let (a, b) = (a.lock(), b.lock());
+                let hairpin = Hairpin {
+                    a: a.clone_for_trial_keeping_definitions()?,
+                    b: b.clone_for_trial_keeping_definitions()?,
+                    between: hairpin_witnesses(k, &a, &b)?,
+                };
+                Ok(Some([&*a, &*b].map(|r| hairpin.right_between(k, r, op))))
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(found, [right; 2], "{op:?}");
         }
     }
 }

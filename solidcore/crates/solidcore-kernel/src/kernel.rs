@@ -1555,6 +1555,14 @@ pub struct Caches {
     /// one ([`Kernel::with_leaning_walls_apart`]). A [`Cell`] as [`Self::refit_raising_trims`].
     /// Crate-private: not a kernel option.
     pub(crate) leaning_walls_apart: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38747): whether a boolean takes two round walls that
+    /// lean apart by a hair for what they are: their crossing is the known curve, not one traced
+    /// along them (`surface::cone::hairpin`), and which faces are kept is read at the common edges
+    /// that show it clearly before the others (`boolean::merge::p4::clear_pairs_first`). Set only
+    /// for a later try, after the first answer did not stand ([`Kernel::with_tight_hairpins`]).
+    /// A [`Cell`] as [`Self::refit_raising_trims`].
+    /// Crate-private: not a kernel option.
+    pub(crate) tight_hairpins: Cell<bool>,
     /// Not upstream (tangency-labs/solidcore#3776): whether an offset takes its rules for a
     /// curved wall that touches its neighbours at a corner of four faces: how the corner opens
     /// (`curved_corner_split`), what closes the gap it leaves (`close_loop_gap`), and which way
@@ -1617,6 +1625,7 @@ impl Default for Caches {
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
             leaning_walls_apart: Cell::new(false),
+            tight_hairpins: Cell::new(false),
             touching_wall_rules: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
@@ -1651,6 +1660,7 @@ impl Caches {
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             leaning_walls_apart: Cell::new(self.leaning_walls_apart.get()),
+            tight_hairpins: Cell::new(self.tight_hairpins.get()),
             touching_wall_rules: Cell::new(self.touching_wall_rules.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             trace_ends: self.trace_ends.clone(),
@@ -4780,6 +4790,7 @@ impl Kernel {
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
                 leaning_walls_apart: Cell::new(k.caches.leaning_walls_apart.get()),
+                tight_hairpins: Cell::new(k.caches.tight_hairpins.get()),
                 // (an offset's workers offset as the offset does)
                 touching_wall_rules: Cell::new(k.caches.touching_wall_rules.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
@@ -5142,6 +5153,16 @@ impl Kernel {
         let held = self.caches.leaning_walls_apart.replace(true);
         let out = f(self);
         self.caches.leaning_walls_apart.set(held);
+        out
+    }
+
+    /// Runs `f` with booleans that take round walls leaning apart by a hair to cross in a tight
+    /// hairpin ([`Caches::tight_hairpins`]), then restores the previous mode, whether `f` returns a
+    /// value or an error (tangency-labs/solidcraft#38747).
+    pub fn with_tight_hairpins<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
+        let held = self.caches.tight_hairpins.replace(true);
+        let out = f(self);
+        self.caches.tight_hairpins.set(held);
         out
     }
 

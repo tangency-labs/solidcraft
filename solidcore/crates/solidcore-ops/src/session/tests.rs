@@ -2029,3 +2029,45 @@ fn a_try_with_a_ball_turned_starts_no_second_try_for_poles_or_splits() {
     assert_eq!(later, BallTurn::ALL.map(|turn| (turn, true)));
     assert!(!again());
 }
+
+/// [`settling_hairpins`] tries again only where such walls were met and the answer does not stand,
+/// once, as a later try, and gives the second answer only where it stands (#38747).
+#[test]
+fn walls_in_a_hairpin_are_tried_once_more_only_where_the_answer_does_not_stand() {
+    for (name, met, answers, want, tries) in [
+        ("stands", true, [1, 2], 1, 1),
+        ("no such walls", false, [-1, 2], -1, 1),
+        ("mended", true, [-1, 2], 2, 2),
+        ("neither", true, [-1, -2], -1, 2),
+    ] {
+        let mut seen = Vec::new();
+        let made = settling_hairpins(
+            || {
+                if met {
+                    note_hairpin();
+                }
+                seen.push((mending_hairpins(), later_try()));
+                answers[seen.len() - 1]
+            },
+            |made: &i32| *made > 0,
+        );
+        assert_eq!(made, want, "{name}");
+        assert_eq!(seen, [(false, false), (true, true)][..tries], "{name}");
+        assert!(!mending_hairpins() && !later_try(), "{name}");
+    }
+    // a caller that made the first answer itself is told of such walls, and nothing is kept
+    assert_eq!(noting_hairpins(note_hairpin), ((), true));
+    assert_eq!(noting_hairpins(mending_hairpins), (false, false));
+    // in a later try of another kind it runs once
+    let mut runs = 0;
+    trying_again(|| {
+        settling_hairpins(
+            || {
+                note_hairpin();
+                runs += 1;
+            },
+            |()| false,
+        );
+    });
+    assert_eq!(runs, 1);
+}
