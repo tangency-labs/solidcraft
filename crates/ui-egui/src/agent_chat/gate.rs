@@ -1444,6 +1444,7 @@ mod tests {
             "ui.toggle_visibility",
             "view.apply",
             "view.back",
+            "view.body_styles",
             "view.bottom",
             "view.browser",
             "view.fit",

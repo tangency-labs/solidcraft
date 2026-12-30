@@ -858,7 +858,9 @@ Still on the intersection tolerance:
   the other is past it, the curve may cross the edge at their closest approach. Each curve of
   a crossing is asked on its own, and askew or near an edge's end their answers differ, so an
   operation reads it so only on a second try, after the first failed or its result did not
-  pass the check (`session::settling_short_lines`). A curve that stays 1.5e-5 beside the edge,
+  pass the check (`session::settling_short_lines`), or after a union whose first result is
+  sound but joins nothing (`session::settling_short_lines_that_join`): there the edges were
+  read as touching, and a second result that joins the bodies is taken instead. A curve that stays 1.5e-5 beside the edge,
   both ends past the rule, is still along it, and so is a longer one that leaves the edge at a
   smaller angle.
 - a vertex of one operand on a line edge of the other (`split_edges_at_vertices`,
@@ -1248,6 +1250,12 @@ that comes out as everything is checked a little way along the edges, where they
 (`cusp_is_sliver`, `intersect/curve_class/p4.rs`): joining or cutting two rings, one touching the
 other's seam, was refused with "Face crosses Seam" at some positions and not at others
 (tangency-labs/solidcraft#41230).
+
+Where the face's edges run on through that vertex along the seam and then bend away from it, the
+seam's side is read from the gap between a point on an edge and one on the seam. The two are taken at
+one distance from the vertex: at different distances the gap is mostly the way between them along the
+seam, and its side says nothing of the seam's. The common of two rings, one touching the other's
+seam, was refused there with "Face crosses Seam" (tangency-labs/solidcraft#18804).
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")

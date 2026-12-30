@@ -1298,6 +1298,64 @@ fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
     ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
 }
 
+/// A point on any edge of a body finds that edge, wherever the body is placed (#42580): on a whole
+/// cylinder its two rims and the seam its side closes along, and on one cut flat its arcs and
+/// straight edges. The point is the edge's own curve's, 0.37 of the way along it, so it is on that
+/// edge alone. 0.004 off a rim, square to its plane and away from the body, still finds it: less
+/// than the 0.0128 (a thousandth of the 12.8 diagonal) a point may be off a drawn edge.
+#[test]
+fn a_point_on_an_edge_finds_it_on_a_placed_body() {
+    for (frame, cut) in dimension_frames().into_iter().flat_map(|frame| [(frame, false), (frame, true)]) {
+        let (doc, model, b) = dimension_cylinder(cut, frame);
+        let edges = b.body.edge_count();
+        assert_eq!(edges, if cut { 6 } else { 3 }, "the cylinder's edges");
+        for e in 0..edges {
+            let curve = b.body.edge_curve(e).unwrap();
+            let [t0, t1] = curve.interval();
+            let on = curve.point(t0 + (t1 - t0) * 0.37).unwrap();
+            let mut picker = Picker::new(&doc, &model, &[]);
+            let at = |p: Vec3| EdgePick::Point(apply_point(&frame, p));
+            assert_eq!(picker.edge(&at(on)).unwrap(), (0, e), "cut {cut}, edge {e} at {on:?}");
+            if let Some(out) = [(0.0, -1.0), (8.0, 1.0)].into_iter().find(|(z, _)| (on.z - z).abs() < 1e-9).map(|(_, out)| out) {
+                assert_eq!(picker.edge(&at(on + Vec3::Z * (0.004 * out))).unwrap(), (0, e), "cut {cut}, off edge {e}");
+            }
+        }
+    }
+}
+
+/// An edge that is only nearly round has no centre to pick (#42580). The rod's rim is an ellipse
+/// with half axes 10 and 10.012, in quarters. The circle through a quarter's ends and middle leaves
+/// it by 0.001 halfway between them, and a centre is read only to a hundred-thousandth of the part's
+/// size, 0.0003 here. By its index and by a point on it, it is no circle. The same rod with one
+/// radius, 10, has a centre at every quarter.
+#[test]
+fn a_nearly_round_edge_has_no_centre_to_pick() {
+    for (across, round) in [(10.012, false), (10.0, true)] {
+        let corner = |x: f64, y: f64| Vec2::new(x * 10.0, y * across);
+        let turn = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0)].map(|(x, y)| corner(x, y));
+        let quarter = |k: usize| Seg2::Conic { a: turn[k], apex: turn[k] + turn[k + 1], b: turn[k + 1], w: 0.5f64.sqrt() };
+        let outer = cad_values::Loop2 { segs: (0..4).map(quarter).collect() };
+        let rod = solidcraft_kernel::extrude(&Plane::XY, &[cad_values::Region2 { outer, holes: vec![] }], 0.0, 8.0).unwrap().pop().unwrap();
+        let b = ModelBody::new(BODY.into(), rod, FEATURE);
+        let (doc, _, _) = dimension_cylinder(false, crate::IDENTITY);
+        let mut doc = doc;
+        doc.body_offsets.clear();
+        let model = Model::showing(&doc, Arc::new(crate::ModelState::default().with_bodies(vec![b.clone()])));
+        let mut rims = 0;
+        for index in 0..b.body.edge_count() {
+            let curve = b.body.edge_curve(index).unwrap();
+            let [t0, t1] = curve.interval();
+            let at = curve.point(t0 + (t1 - t0) * 0.37).unwrap();
+            let rim = curve.point(t0).unwrap().z == curve.point(t1).unwrap().z;
+            rims += usize::from(rim);
+            for pick in [EdgePick::Index { body: BODY.into(), index }, EdgePick::Point(at)] {
+                assert_eq!(doc.edge_is_round(&model, &pick, &[]), rim && round, "{across}, edge {index}");
+            }
+        }
+        assert!(rims >= 2, "{across}: {rims} rims");
+    }
+}
+
 /// A cylinder's two end discs, each written as a radius revolved about the axis with the disc's own
 /// plane as its net, are flat faces (#36626). The ends of a cylinder of radius 5 from z 0 to z 8 have
 /// their middles on the axis there, and face out of the material: down at z 0 and up at z 8,
@@ -1970,6 +2028,57 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
 
+/// A drawing that shows its units (#34893) writes the unit after a length: once, after a numeric
+/// tolerance and before a fit, and with the number where the dimension's own text shows it. An angle
+/// keeps its degree sign. The drawing's choice is saved only when it is on.
+#[test]
+fn a_drawing_writes_the_unit_after_its_lengths_only_when_asked() {
+    let (mut d, [linear, _, _]) = measured();
+    assert_eq!(unit_after(&d, "mm", LengthFormat::Decimal), "", "a drawing starts without");
+    assert!(file(&d).get("show_units").is_none(), "off: not written");
+    d.show_units = true;
+    let v = file(&d);
+    assert_eq!(v["show_units"], json!(true));
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap(), d, "it reads back");
+    assert_ne!(refused(&d, |v| v["show_units"] = json!("mm")), "read");
+    assert_eq!([unit_after(&d, "mm", LengthFormat::Decimal), unit_after(&d, "in", LengthFormat::FractionalInch { denominator: 8 })], [" mm", " in"]);
+
+    let mut one = d.dimension(linear).unwrap().clone();
+    one.decimals = 0;
+    let mut reads = |tolerance: Option<DimensionTolerance>, own: Option<&str>, kind: LabelKind, bare: &str, after: &str| {
+        one.tolerance = tolerance;
+        one.override_text = own.map(str::to_owned);
+        let (text, tolerance, _) = resolve_display(
+            &one,
+            one.tolerance.as_ref(),
+            Some(Measured { value: 80.0, foreshortened: false }),
+            Some(kind),
+            Some(bare),
+            after,
+            "mm",
+            LengthFormat::Decimal,
+        );
+        (text.unwrap(), tolerance)
+    };
+    let (length, bore) = (LabelKind::Length, LabelKind::Diameter);
+    let limits = DimensionTolerance::Limits { upper: 80.1, lower: 79.9 };
+    let uneven = DimensionTolerance::PlusMinus { plus: 0.2, minus: 0.1 };
+    let even = DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.1 };
+    let fit = DimensionTolerance::Fit { fit: "H7".into() };
+    assert_eq!(reads(None, None, length, "80", " mm").0, "80 mm");
+    assert_eq!(reads(None, Some("4X {value} THRU"), length, "80", " mm").0, "4X 80 mm THRU");
+    assert_eq!(reads(None, Some("SEE NOTE"), length, "80", " mm").0, "SEE NOTE");
+    assert_eq!(reads(Some(even), None, length, "80", " mm"), ("80 ±0.1 mm".into(), Some(ResolvedTolerance::Inline("±0.1 mm".into()))));
+    assert_eq!(reads(Some(fit), None, bore, "⌀80", " mm"), ("⌀80 mm H7".into(), Some(ResolvedTolerance::Inline("H7".into()))));
+    for (tolerance, plain) in [(uneven, "80 +0.2/-0.1"), (limits, "80.1/79.9")] {
+        let (text, parts) = reads(Some(tolerance.clone()), None, length, "80", " mm");
+        assert_eq!(text.replace('−', "-"), format!("{plain} mm"));
+        let Some(ResolvedTolerance::Stacked { after, .. } | ResolvedTolerance::Limits { after, .. }) = parts else { panic!("{parts:?}") };
+        assert_eq!(after, " mm", "beside the pair, once");
+        assert_eq!(reads(Some(tolerance), None, length, "80", "").0.replace('−', "-"), plain, "without: as before");
+    }
+}
+
 /// A body called [`BODY`] in a design that places it by `frame`, its faces named by their numbers.
 fn placed_body(body: solidcraft_kernel::Body, frame: Mat) -> (Document, Model, ModelBody) {
     let (mut doc, _, mut b) = dimension_cylinder(false, frame);
@@ -2295,7 +2404,7 @@ fn a_second_units_limits_stay_inside_the_printed_ones() {
 
         let shown = profiled_label(LabelKind::Length, value, units, d.decimals, format, point);
         let measured = Measured { value, foreshortened: false };
-        let (text, ..) = resolve_display(&d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), units, format);
+        let (text, ..) = resolve_display(&d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), "", units, format);
         let text = text.unwrap();
         // What the paper allows, the lower limit first.
         let (low, high) = if limits {

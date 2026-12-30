@@ -243,6 +243,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             (at, along_face.or_else(|| st.body(body).and_then(|b| blend_grow_dir(&b.mesh(), *index, at))))
         }
         Kind::Fillet { .. } | Kind::Shell { .. } => (at, normal.map(|n| -n)),
+        // A thread's length runs along its axis from where it starts, beside the pick (#41268).
+        Kind::Thread { .. } => match crate::dialogs_thread::start(app, d) {
+            Some((start, into)) => (start, Some(into)),
+            None => (at, None),
+        },
         // A hem's handle starts on the centre line of its layer and runs to its tip (#5828).
         Kind::Sheet(crate::dialogs_sheet::Sm::Hem { .. }) => match crate::dialogs_sheet::hem_handle(app, d) {
             Some((start, dir)) => (start, Some(dir)),
@@ -251,7 +256,16 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::Sheet(_) => (at, crate::dialogs_sheet::arrow(app, d).or(normal)),
         Kind::Plastic(_) => (at, normal),
         // A surface extrude's profiles stand square to their sketch, as a solid extrude's do.
-        Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => (at, normal),
+        // The arrow starts where the walls do, at the start offset.
+        Kind::Surface(crate::dialogs_surface::Surf::Extrude { start, .. }) => {
+            let offset = if start.trim().is_empty() { 0.0 } else { crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()? };
+            // From Object starts them at the object's level first.
+            let from = normal
+                .and_then(|n| cad_values::Plane::from_normal(at, n))
+                .and_then(|plane| reference_height(app, d, ObjectEnd::From, &plane, at))
+                .unwrap_or(0.0);
+            (normal.map_or(at, |n| at + n * (from + offset)), normal)
+        }
         // The way the first copy goes: Flip turns the arrow round (#8523).
         // A reopened pattern whose first direction is no origin axis keeps it only in `dir1`,
         // as the second keeps `dir2`; a picked direction comes first.
@@ -800,12 +814,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             let steps = crate::dialogs_move::increments(app, &d);
             let step = steps.travel(snap_step(app.cam.half_height(), grid_ctx));
             if let Some(g) = crate::gizmo::show_move(ui, painter, proj, triad_id, &t, step, steps.rotation()) {
-                dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
+                dragged = crate::dialogs_move::handle_value_field(app, &d, g.handle).is_some();
                 released = dragged && g.done;
                 crate::dialogs_move::drag(app, &mut d, g, grid_ctx);
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives.
-                released = crate::dialogs_move::show_handle_value(&mut d, handle);
+                released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
             }
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
@@ -892,7 +906,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                     crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height(), grid_ctx))
                 };
                 if let Some(g) = drag {
-                    dragged = !anchor_mode && crate::dialogs_move::show_handle_value(&mut d, g.handle);
+                    dragged = !anchor_mode && crate::dialogs_move::show_handle_value(app, &mut d, g.handle);
                     released = dragged && g.done;
                     if spatial {
                         let pos = ui.input(|input| {
@@ -911,7 +925,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                         sketch_move_drag(app, &mut d, &t, g, grid_ctx);
                     }
                 } else if !anchor_mode && let Some(handle) = crate::gizmo::take_click(ui, sketch_move_id) {
-                    released = crate::dialogs_move::show_handle_value(&mut d, handle);
+                    released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
                 }
             }
             crate::gizmo::give_way(false);
@@ -1153,7 +1167,7 @@ fn sketch_move_drag(
     g: crate::gizmo::Drag,
     grid_ctx: solidcraft_engine::view::GridDrawContext,
 ) {
-    crate::dialogs_move::show_handle_value(d, g.handle);
+    crate::dialogs_move::show_handle_value(app, d, g.handle);
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, .. }) = &d.kind else { return };
     if g.started || !d.extra.contains_key("drag0") {
         let len = |v: &String| sketch_move_len(app, v);
@@ -1163,11 +1177,18 @@ fn sketch_move_drag(
     }
     let v0: [f64; 4] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let arrow_from = match g.handle {
+        crate::gizmo::Handle::Axis(axis) if axis < 3 => v0.get(axis).copied(),
+        _ => None,
+    };
     let fmt_drag = |mm: f64| {
         if crate::tool_modifiers::manipulator_free() {
-            format_len(&app.session.doc, mm)
-        } else {
-            format_len_triad_drag(&app.session.doc, mm, snap_step(app.cam.half_height(), grid_ctx), app.preferences.length_decimals)
+            return format_len(&app.session.doc, mm);
+        }
+        let step = snap_step(app.cam.half_height(), grid_ctx);
+        match arrow_from {
+            Some(from) => format_len_arrow_drag(&app.session.doc, from, mm, step, app.preferences.length_decimals),
+            None => format_len_triad_drag(&app.session.doc, mm, step, app.preferences.length_decimals),
         }
     };
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &mut d.kind else { return };
@@ -1247,6 +1268,14 @@ pub(crate) fn format_len_triad_drag(doc: &solidcraft_engine::doc::Document, v: f
     format!("{clean} {unit}")
 }
 
+/// [`format_len_triad_drag`] for a drag along one arrow from `from`. A start with more digits than
+/// that writes (a typed distance) keeps them: the drag adds whole steps to it (#44496).
+pub(crate) fn format_len_arrow_drag(doc: &solidcraft_engine::doc::Document, from: f64, v: f64, step: f64, decimals: u8) -> String {
+    let start = format_len_triad_drag(doc, from, step, decimals);
+    let kept = doc.eval(&start, ValueKind::Length).is_ok_and(|mm| (mm - from).abs() < 1e-9);
+    if kept { format_len_triad_drag(doc, v, step, decimals) } else { format_len(doc, v) }
+}
+
 pub(crate) fn format_len(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
     crate::length_input::model(doc, v)
 }
@@ -1279,16 +1308,22 @@ fn offset_plane_shown(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>)
     Some((base + n * off, if d.reverse { -n } else { n }))
 }
 
+/// The part of a reference's axis Section Analysis draws: none of it in the half cut away.
+pub(crate) fn section_axis(app: &SolveApp, d: &Dialog, (o, axis): (Vec3, Vec3)) -> Option<(Vec3, Vec3)> {
+    let (a, b) = crate::viewport::axis_span(app, &crate::viewport::view_bounds(app), o, axis);
+    crate::view_pick::section_kept_part(&crate::viewport::section_preview_cuts(app, d), a, b)
+}
+
 /// Draw the inferred axes even before a plane exists. The arrow into the retained
 /// half-space follows Keep. Only the confirmed frame owns the drag handles.
 fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj: &Proj) {
     use crate::dialogs::section::{self, Reference};
     let t = Tokens::get();
-    let bounds = std::cell::LazyCell::new(|| crate::viewport::view_bounds(app));
     let mark = |item: &Sel, col: Color32| match section::reference(&app.session, item) {
-        Some(Reference::Axis((o, axis))) => {
-            let (a, b) = crate::viewport::axis_span(app, &bounds, o, axis);
-            if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+        Some(Reference::Axis(line)) => {
+            if let Some((a, b)) = section_axis(app, d, line)
+                && let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b))
+            {
                 painter.extend(crate::ui_kit::dashed_line(&[a, b], painter.clip_rect(), Stroke::new(1.7, col), 9.0, 5.0));
             }
         }
@@ -1620,7 +1655,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // An offset plane shows where it will be: at the distance, or through the picked point.
-    if let Some((at, n)) = offset_plane_shown(app, d, base, dir)
+    if !d.previews()
+        && let Some((at, n)) = offset_plane_shown(app, d, base, dir)
         && let Some(q) = offset_plane_quad(proj, at, n, half_height * 0.25)
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
@@ -5255,11 +5291,11 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     // A construction plane's or axis's dialog: the way each plane it makes or moves faces, or
     // each axis points, so Reverse normal or Reverse direction shows what it turns (#30164).
     if d.command().is_some_and(crate::dialogs::reversible) {
-        // Offset Plane has no preview of the model: its new plane is drawn from the window's
+        // A plain Offset Plane has no model preview. Its new plane is drawn from the window's
         // values (`draw`), and its arrow from the same.
         // Its arrow stands beside the Distance arrow, inside the outline, toward the left of the
         // screen: the Distance box sits right of the plane's point, so the two never overlap.
-        if matches!(d.kind, Kind::OffsetPlane { .. }) {
+        if matches!(d.kind, Kind::OffsetPlane { .. }) && !d.previews() {
             let shown = anchor(app, d).and_then(|(base, dir)| offset_plane_shown(app, d, base, dir));
             return shown
                 .and_then(|(at, n)| {
