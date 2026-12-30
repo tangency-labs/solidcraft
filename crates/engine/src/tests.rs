@@ -3538,6 +3538,7 @@ mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;
 mod round_just_past_a_wall;
 mod round_names_settled;
+mod round_on_one_of_two_halves_saved;
 mod round_over_two_holes_saved;
 mod round_past_slanted_wall_saved;
 mod round_under_taller_wall_saved;
