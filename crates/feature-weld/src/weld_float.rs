@@ -93,7 +93,7 @@ pub struct FloatWeld {
 }
 
 /// What the weld tool tells the user about a floating weld that built.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum FloatNote {
     /// At joint `joint` (between piece `joint - 1` and piece `joint`; 0 where a closed path meets
     /// its start) the path turns `angle`
@@ -741,6 +741,48 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
     Ok(FloatWeld { welds, fill, notes })
 }
 
+/// The prism of `region` in `frame` (its origin on the joint, `out` the way out of it in the section)
+/// from `from` to `to` along the frame's normal, its ends shaped as [`float_weld_ended`] shapes them.
+///
+/// # Errors
+/// The kernel's.
+pub(crate) fn prism_ended(frame: &Plane, region: &Region2, out: Vec2, [from, to]: [f64; 2], ends: [End; 2]) -> Result<Body> {
+    const NOTHING: FloatRefusal = FloatRefusal::Invalid("a weld's shaped end with nothing left of it");
+    let prism = |a: f64, b: f64| extrude_planar_regions(frame, std::slice::from_ref(region), a, b);
+    if ends == [End::Square; 2] {
+        return Ok(prism(from, to)?);
+    }
+    let shape = EndShape::read(out, region)?;
+    let along = frame.normal();
+    let raised = frame.dir_to_world(out);
+    // how much of each end is rounded, made apart from the rest
+    let round = ends.map(|end| if matches!(end, End::Square | End::Taper) { 0.0 } else { shape.reach.min((to - from) / 2.0) });
+    let mut pieces = Vec::new();
+    if to - from - round[0] - round[1] > profiles::zone_tolerance()? {
+        let mut middle = prism(from + round[0], to - round[1])?;
+        for (end, tip, way) in [(ends[0], from, -1.0), (ends[1], to, 1.0)] {
+            if end == End::Taper {
+                let plane = Plane::from_normal(frame.origin + along * tip + raised * shape.low, -(along * way + raised)).ok_or(NOTHING)?;
+                middle = half_space(&middle, &plane, true)?.0.ok_or(NOTHING)?;
+            }
+        }
+        pieces.push(middle);
+    }
+    for (l, tip, way) in [(round[0], from, -1.0), (round[1], to, 1.0)] {
+        if l <= 0.0 {
+            continue;
+        }
+        // (on a little past the tip, so the ellipsoid alone ends it)
+        let (root, past) = (tip - way * l, tip + way * 0.1 * l);
+        let p = frame.origin + along * root;
+        let axis = |v: Vec3, k: f64| [v.x * k, v.y * k, v.z * k, 0.0];
+        let place = [axis(along, l), axis(frame.x, shape.reach), axis(frame.y, shape.reach), [p.x, p.y, p.z, 1.0]];
+        let ball = profiles::ball([0.0; 3], 1.0, Some(&place))?;
+        pieces.push(boolean(&prism(root.min(past), root.max(past))?, &ball, BoolOp::Intersect)?.ok_or(NOTHING)?);
+    }
+    united(&pieces)
+}
+
 /// How far a section reaches, for its ends' shapes.
 struct EndShape {
     /// The way out of the joint in the section's plane (unit): between a fillet's legs, square to
@@ -762,6 +804,11 @@ impl EndShape {
             }
             FloatSection::Groove { depth_normal, .. } => depth_normal.unwrap_or(Vec2::new(0.0, 1.0)),
         };
+        Self::read(out, region)
+    }
+
+    /// [`EndShape::of`] for a section `region` whose way out of the joint is `out`.
+    fn read(out: Vec2, region: &Region2) -> Result<Self> {
         // the arcs of a face read to a hundredth, added so none of it is missed
         const SAGITTA: f64 = 0.01;
         let far = region.outer.segs.iter().flat_map(|s| s.polyline(SAGITTA)).map(|p| p.x.det_hypot(p.y)).fold(0.0, f64::max);
@@ -1140,15 +1187,7 @@ fn corner(region: &Region2, at: Vec3, t: Vec3, up: Vec3, next: Vec3, zone: f64) 
         return Ok(Corner::Straight);
     }
     let far = 10.0 * most + 10.0;
-    let half = Region2 {
-        outer: Loop2::polygon(&[
-            Vec2::new(-far * a.x, -far * a.y),
-            Vec2::new(far * a.x, far * a.y),
-            Vec2::new(far * (a.x + forward.x), far * (a.y + forward.y)),
-            Vec2::new(far * (forward.x - a.x), far * (forward.y - a.y)),
-        ]),
-        holes: Vec::new(),
-    };
+    let half = Region2 { outer: Loop2::polygon(&[a * -far, a * far, (a + forward) * far, (forward - a) * far]), holes: Vec::new() };
     let ahead = planar_regions_boolean(std::slice::from_ref(region), &[half], BoolOp::Intersect, zone.clamp(1e-9, 1.0))?;
     let mut fill = Vec::new();
     for part in &ahead {
@@ -1226,7 +1265,7 @@ fn united(bodies: &[Body]) -> Result<Body> {
 }
 
 fn len(v: Vec3) -> f64 {
-    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+    v.len()
 }
 
 #[cfg(test)]

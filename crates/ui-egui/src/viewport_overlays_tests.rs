@@ -938,6 +938,27 @@ fn draw(ctx: &egui::Context, paint: impl FnMut(&mut egui::Ui)) -> egui::FullOutp
     output
 }
 
+#[test]
+fn swap_visibility_hatches_only_the_edges_of_each_view() {
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_max(egui::pos2(32.0, 40.0), egui::pos2(512.0, 360.0));
+    let inside = rect.shrink(solidcraft_theme::Tokens::view().space_6 + 1.0);
+    let output = draw(&ctx, |ui| crate::ui_kit::present::viewport_overlay::swapped_visibility(ui.painter(), rect));
+    let mut edges = [false; 4];
+    for clipped in &output.shapes {
+        if let Shape::LineSegment { points: [a, b], .. } = &clipped.shape {
+            assert!(rect.contains(*a) && rect.contains(*b));
+            let bounds = egui::Rect::from_two_pos(*a, *b);
+            assert!(!inside.intersects(bounds));
+            edges[0] |= bounds.right() < inside.left();
+            edges[1] |= bounds.left() > inside.right();
+            edges[2] |= bounds.bottom() < inside.top();
+            edges[3] |= bounds.top() > inside.bottom();
+        }
+    }
+    assert_eq!(edges, [true; 4]);
+}
+
 fn sketch_stroke(shape: &Shape, color: Color32) -> bool {
     match shape {
         Shape::LineSegment { stroke, .. } => stroke.color == color,
@@ -4291,6 +4312,37 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
         h.app.session.selection = vec![axis, plane];
         refused(&mut h, &press);
         near(direction(&h), [1.0, 0.0, 0.0]);
+    }
+}
+
+/// At 100 mm radius the 0.01° arc stays within 0.000000381 mm of its chord. Even when
+/// drawn straight, it gives the same Z axis as a quarter turn.
+#[test]
+fn an_analysis_uses_the_circle_axis_even_for_a_short_arc() {
+    use solidcraft_engine::status_items::StatusSetting;
+    use solidcraft_kernel::EdgeCurveKind;
+
+    for angle in ["0.01 deg", "90 deg"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XZ","name":"Profile"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[90,0],"p1":[100,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.revolve", json!({"sketch":"Profile","axis":"Z","angle":angle,"body_name":"Ring"})).unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let ring = state.body("Ring").unwrap();
+        let index = (0..ring.body.edge_count())
+            .find(|&i| matches!(ring.body.edge_curve_kind(i), EdgeCurveKind::Circle { radius, .. } if (radius - 100.0).abs() < 1e-9))
+            .expect("outer circular edge");
+        let point = ring.mesh().edges[index][0];
+        h.app.run("inspect.accessibility", json!({"direction":[1,0,0]})).unwrap();
+        let key = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.app.session.selection = vec![Sel::Edge { body: "Ring".into(), index, point }];
+        for (action, want) in [("direction_selection", [0.0, 0.0, 1.0]), ("direction_reverse", [0.0, 0.0, -1.0])] {
+            crate::viewport_details::dispatch(&mut h.app, &h.ctx, &key, crate::ui_kit::DetailEvent::Action(action.into()));
+            let StatusSetting::Accessibility { direction } = h.app.session.status_items().remove(0).setting else { panic!("expected Accessibility") };
+            assert_eq!(direction, want, "{angle} {action}");
+        }
     }
 }
 

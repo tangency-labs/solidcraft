@@ -109,6 +109,22 @@ fn a_blind_hole_floor_blocks_the_longer_screw() {
     assert_eq!(r["potential_sku_reduction"].as_u64(), Some(1), "{r}");
 }
 
+/// An imported mesh far beside the plate is a body without holes: the rare M6x16 still folds into the
+/// common length through the plate's own hole, as in a design without the mesh.
+#[test]
+fn an_imported_mesh_in_the_design_does_not_stop_the_fold() {
+    let mut s = crate::tests::mesh_convert::imported_box();
+    let aside = solidcraft_doc::rigid(cad_values::Vec3::new(500.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("Mesh".to_string(), aside);
+    s.refresh();
+    let rims = plate(&mut s);
+    screws(&mut s, 20, json!(rims[..6]));
+    screws(&mut s, 16, rims[6].clone());
+    let r = run(&mut s, "inspect.fastener_rationalize", json!({}));
+    let found = candidates(&r);
+    assert_eq!((found.len(), found.first().and_then(|c| c["safe_verified"].as_bool())), (1, Some(true)), "{r}");
+}
+
 /// The rare M6x16 sits in a 20 mm block tapped M6 right through (a Ø5 bore, narrower than the
 /// screw): the 20 mm screw's extra 4 mm ends exactly at the bore's exit, inside the bore, so no
 /// body or radial sample beyond it is asked for and the fold is safe.
