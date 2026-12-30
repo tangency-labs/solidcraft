@@ -145,6 +145,10 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "align", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "align_schema")]
     pub align: Option<HAlign>,
+    /// How far its text is turned about its place, in degrees anticlockwise, kept as 0 up to 360, to 0.01. None: level.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub rotation: Option<f64>,
     /// More leaders, for a note on a view: 16 leaders in all, its anchor's included.
     #[serde(default)]
     pub branches: Vec<BranchParam>,
@@ -195,6 +199,10 @@ pub struct NoteSet {
     #[serde(default, deserialize_with = "align", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "align_schema")]
     pub align: Option<HAlign>,
+    /// How far its text is turned about its place, in degrees anticlockwise; 0 makes it level again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub rotation: Option<f64>,
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BranchesSet")]
     pub branches: Option<BranchesSet>,

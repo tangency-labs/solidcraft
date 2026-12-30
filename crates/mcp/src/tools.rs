@@ -339,6 +339,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back unless someone else changed it meanwhile (rollback_refused); no files written (default false)"},
                     "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
                     "rollback_on_read_error": {"type": "boolean", "description": "Roll back prior edits when a pure read-only step fails (default true; pass false to keep valid edits after a trailing inspect.* error)"},
+                    "steps": {"type": "boolean", "description": "List every step (default true); false lists only steps with a problem or warning; all are still checked, unless `deltas` is false"},
                     "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
                     "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
                     "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
@@ -617,7 +618,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "path": string("Output file"),
-                    "format": {"type": "string", "enum": ["step", "stp", "iges", "igs", "3mf", "3mf-tagged", "stl", "stla", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm", "urdf", "mjcf", "sdf"]},
+                    "format": {"type": "string", "enum": ["step", "stp", "iges", "igs", "3mf", "3mf-tagged", "stl", "stla", "obj", "osd", "glb", "usd", "usda", "usdc", "usdz", "3dm", "urdf", "mjcf", "sdf", "scad"]},
                     "bodies": {"type": "array", "items": {"type": "string"}, "description": "Body names (default: all; not with urdf or mjcf)"},
                     "writer": {"type": "string", "enum": ["solidcraft", "cadmpeg"], "description": "STEP and IGES only: SolidCraft's own writer (default), or cadmpeg's, which writes STEP AP242 with the components and colours but no solid names, and IGES 5.3 with each body where the design shows it; refused for other formats"},
                     "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, osd, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
@@ -627,6 +628,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "place_meshes": {"type": "boolean", "description": "urdf: write the meshes where mesh_prefix points, making its folder (default false: next to the .urdf)"},
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
                     "velocity": {"type": "number", "description": "urdf: velocity limit for joints with none saved, m/s or rad/s (default 10)"},
+                    "face_ids": {"type": "boolean", "description": "glb: true gives every vertex the number of the B-rep face it is on, as the attribute _FACE_ID (0-based, as 3mf-tagged numbers them); refused for other formats (default false)"},
                     "hierarchy": {"type": "boolean", "description": "glb: false writes every body flat under the root in world coordinates, as SolidCraft 0.40 did (default true: a named node per occurrence)"},
                     "instance_suffix": {"type": "boolean", "description": "step: false omits the :1, :2 occurrence index suffix on exported STEP assembly occurrence names to preserve clean base names (default true: keep :n suffixes)"},
                     "sketch_curves": {"anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]}}], "description": "step and iges, SolidCraft's own writer: also write the curves of sketches, each sketch one named set at its place in the assembly: true for every sketch the view shows, or one sketch by name or a list of them by name or id, shown or not (default false). A design with no bodies then exports too"},
@@ -996,7 +998,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "new_design",
             "New design",
-            "Start a new, empty design (unsaved changes to the current one are discarded). With `new_tab: true` in the desktop app it opens in a \
+            "Start a new, empty design. In the desktop app a current design with unsaved changes stays open: the new one opens beside it in \
+             a tab of its own, and `kept_open` in the reply names the one left open. Without the app there is one design, and its unsaved \
+             changes are discarded. With `new_tab: true` in the desktop app it opens in a \
              tab of its own and the current design stays open; this client's later calls that name no `document` act on the new design, \
              even when another client or the person shows another tab, until this client turns to another tab, and `document_id` in the reply \
              names it (`document.list` and `document.activate` list and switch between the open designs, through `execute`).",
@@ -1367,6 +1371,12 @@ struct DocumentScopedBackend<'a> {
     named: Value,
     /// Whether a reply gave the design another id during the call.
     moved: bool,
+    /// What the app says of the first design it left open with its unsaved changes to start another
+    /// one beside it (`kept_open`).
+    beside: Option<Value>,
+    /// Whether this server takes the steps back itself. That can't close a design the app opened, so
+    /// a step that would open one beside unsaved work is not run.
+    takes_back: bool,
 }
 
 /// Whether command `id` with `params` puts another design in the place of the one it runs on, in the
@@ -1379,7 +1389,43 @@ pub(crate) fn rereads_design(id: &str, params: Option<&Value>) -> bool {
     })
 }
 
+/// Why `step` (`{command, params}`) is not run where this server would have to take it back itself:
+/// the app would open its new design beside the one it runs on (`document`, or the one in front),
+/// which has unsaved changes.
+fn opens_beside(b: &mut dyn Backend, step: &Value, document: &Value) -> Option<String> {
+    if !b.has_ui() {
+        return None;
+    }
+    let id = solidcraft_engine::find_command(step.get("command").or_else(|| step.get("id"))?.as_str()?)?.id;
+    if !matches!(id, "file.new" | "doc.recover") || step["params"]["new_tab"] == true {
+        return None;
+    }
+    let mut info = json!({"command": "doc.info", "params": {}});
+    if !document.is_null() {
+        info["document"] = document.clone();
+    }
+    let unsaved = b.call("engine.execute", info).is_ok_and(|info| info["unsaved"] == true);
+    unsaved.then(|| {
+        format!(
+            "not run: `{id}` would open a design beside the one with unsaved changes, and this call could not close it again when it is \
+             taken back; send `{id}` on its own first, then the other steps"
+        )
+    })
+}
+
 impl DocumentScopedBackend<'_> {
+    /// When `reply` says that the app started a design beside one with unsaved changes: what
+    /// follows names the new design, which the person may turn away from.
+    fn follow_beside(&mut self, reply: &Value) {
+        let (Some(kept), Some(id)) = (reply.get("kept_open").filter(|kept| kept.is_object()), reply.get("document_id").filter(|id| id.is_string()))
+        else {
+            return;
+        };
+        self.beside.get_or_insert_with(|| kept.clone());
+        self.document = id.clone();
+        self.moved = true;
+    }
+
     /// After command `id` was answered with `reply`: what follows names the design by the id it has
     /// now. Going back to a checkpoint made before a revert gives the design its old id again.
     fn follow(&mut self, id: &str, params: Option<&Value>, reply: &Value) {
@@ -1399,7 +1445,16 @@ impl DocumentScopedBackend<'_> {
         }
     }
 
-    /// Say in `result` which id the design has now, when a reply gave it one during the call.
+    /// Name in the reply `o` the design as it is now, and the one left open beside it.
+    fn name_design(&self, o: &mut Map<String, Value>) {
+        o.entry("document_id").or_insert_with(|| self.document.clone());
+        if let Some(kept) = &self.beside {
+            o.entry("kept_open").or_insert_with(|| kept.clone());
+        }
+    }
+
+    /// Say in `result` which id the design has now, when a reply gave it one during the call, and which
+    /// design was left open beside it.
     fn say_design(&self, result: &mut Value, opts: Options) {
         if !self.moved {
             return;
@@ -1409,8 +1464,9 @@ impl DocumentScopedBackend<'_> {
         for text in texts {
             let Some(mut reply) = text.as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()) else { continue };
             let Some(o) = reply.as_object_mut() else { continue };
-            if !o.contains_key("document_id") {
-                o.insert("document_id".into(), self.document.clone());
+            let names_it = o.contains_key("document_id");
+            self.name_design(o);
+            if !names_it {
                 *text = json!(opts.json_text(&reply));
             }
             return;
@@ -1420,8 +1476,16 @@ impl DocumentScopedBackend<'_> {
 
 impl Backend for DocumentScopedBackend<'_> {
     fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+        if self.takes_back
+            && method == "engine.execute"
+            && let Some(why) = opens_beside(self.inner, &params, &self.document)
+        {
+            return Err(why);
+        }
         if self.document.is_null() {
-            return self.inner.call(method, params);
+            let reply = self.inner.call(method, params)?;
+            self.follow_beside(&reply);
+            return Ok(reply);
         }
         if matches!(
             method,
@@ -1443,6 +1507,7 @@ impl Backend for DocumentScopedBackend<'_> {
         }
         let command = params.get("command").and_then(Value::as_str).map(|id| (id.to_owned(), params.get("params").cloned()));
         let reply = self.inner.call(method, params)?;
+        self.follow_beside(&reply);
         if let Some((id, params)) = command {
             self.follow(&id, params.as_ref(), &reply);
         }
@@ -1450,19 +1515,22 @@ impl Backend for DocumentScopedBackend<'_> {
     }
 
     fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
-        if let Some(o) = params.as_object_mut() {
+        if let Some(o) = params.as_object_mut().filter(|_| !self.document.is_null()) {
             o.entry("document").or_insert_with(|| self.document.clone());
         }
         let steps = params["commands"].as_array().cloned().unwrap_or_default();
         let reply = self.inner.call_batch(params)?;
         // Taken back, or run on a copy: the design is the one it was.
         if reply["rolled_back"] != true && reply["discarded"] != true {
-            for (step, result) in steps.iter().zip(reply["results"].as_array().into_iter().flatten()) {
+            let named = !self.document.is_null();
+            for (step, result) in steps.iter().zip(reply["results"].as_array().into_iter().flatten()).filter(|_| named) {
                 let params = step.get("params");
                 if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
                     self.follow(id, params, result);
                 }
             }
+            // The app ran the whole batch in the new design.
+            self.follow_beside(&reply);
         }
         Ok(reply)
     }
@@ -1524,8 +1592,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.set_cancel_flag(cancel);
     }
 
+    /// The design this call names, not the one the app shows: a checkpoint's bookmark, a rollback
+    /// and a picture's restore go by its id and revision.
     fn design_state(&mut self) -> Option<crate::backend::DesignState> {
-        self.inner.design_state()
+        self.inner.design_state_of(&self.document)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1537,8 +1607,12 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.disconnect();
     }
 
+    /// In the design this call names, whose checkpoint ids and revision the restore goes by.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.inner.take_internal_checkpoint()
+        if self.inner.in_process() {
+            return self.inner.take_internal_checkpoint();
+        }
+        crate::backend::held_checkpoint_by(|request| self.call("engine.execute", request))
     }
 
     fn save_camera(&mut self) -> Option<Value> {
@@ -1572,6 +1646,8 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     let args = read.as_ref().unwrap_or(args);
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
+    // A script's steps come one by one, and what they did is taken back from here.
+    let takes_back = name == "run_script" && (a.get("rollback") != Some(&json!(false)) || a.get("dry_run") == Some(&json!(true)));
     if let Some(doc) = a.get("document").filter(|v| !v.is_null())
         && !matches!(name, "assistant_read" | "assistant_wait" | "assistant_send" | "assistant_stop" | "assistant_reset")
     {
@@ -1591,7 +1667,15 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
             );
         }
         let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
-        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone(), moved: false };
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone(), named: doc.clone(), moved: false, beside: None, takes_back };
+        let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        scoped.say_design(&mut result, opts);
+        return with_lost_projection_hint(result);
+    }
+    // Steps after a new design are for that one, also where the call names none.
+    if matches!(name, "batch" | "run_script") {
+        let target = if let Some(active) = b.batch_backend() { active } else { b };
+        let mut scoped = DocumentScopedBackend { inner: target, document: Value::Null, named: Value::Null, moved: false, beside: None, takes_back };
         let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
@@ -2665,6 +2749,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "place_meshes",
                     "effort",
                     "velocity",
+                    "face_ids",
                     "hierarchy",
                     "instance_suffix",
                     "sketch_curves",
@@ -3100,6 +3185,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "place_meshes",
                     "effort",
                     "velocity",
+                    "face_ids",
                     "hierarchy",
                     "instance_suffix",
                     "sketch_curves",
@@ -3649,6 +3735,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.export_step"
             | "file.export_stl"
             | "file.export_3mf"
+            | "file.export_parts"
             | "file.export_obj"
             | "file.export_urdf"
             | "file.export_urdf_options"
@@ -4161,6 +4248,12 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
+    // Taken back from here, not by the app.
+    if (dry_run && (expect.is_some() || report) || (dry_run || rollback) && !one_request)
+        && let Some(why) = steps.first().and_then(|step| opens_beside(b, step, a.get("document").unwrap_or(&Value::Null)))
+    {
+        return BatchOutcome::err(Value::String(format!("batch: {why}")));
+    }
     // What the steps leave, for a rollback that takes back no one else's change.
     let mut own = OwnSteps::default();
     let dry_checkpoint = if dry_run {
@@ -4322,7 +4415,14 @@ fn batch_run(
     // A step that turns to a design names it for the steps after it: the user can turn to another
     // one between two steps.
     let unnamed = a.get("document").is_none_or(Value::is_null);
-    let b = &mut DocumentScopedBackend { inner: b, document: Value::Null, named: Value::Null, moved: false };
+    let b = &mut DocumentScopedBackend {
+        inner: b,
+        document: Value::Null,
+        named: Value::Null,
+        moved: false,
+        beside: None,
+        takes_back: rollback || dry_run,
+    };
     // With `delta`, the design as the last step left it: the next step's "before".
     let mut last: Option<crate::step_delta::Snapshot> = None;
     // With `coalesce_parameters`, each run of plain parameter edits as one edit (#5822); a run
@@ -4474,6 +4574,9 @@ fn batch_run(
     }
     crate::batch_report::attach(b, before.as_ref(), &mut reply);
     start.finish(b, &mut reply);
+    if let Some(o) = reply.as_object_mut().filter(|_| b.beside.is_some()) {
+        b.name_design(o);
+    }
     BatchOutcome::ok(reply)
 }
 
@@ -4624,10 +4727,16 @@ fn batch_reply(r: &Value, len: usize, rollback: bool, verbose: bool, narrow: &dy
     };
     // The app timed the steps where they ran, and names the features its batch left failing.
     if let Some(o) = reply.as_object_mut() {
-        for k in ["timings", "total_ms"] {
+        for k in ["timings", "total_ms", "document_id", "kept_open"] {
             if let Some(v) = r.get(k).filter(|v| !v.is_null()) {
                 o.insert(k.into(), v.clone());
             }
+        }
+        // Why the design a batch opened beside another one was not taken back.
+        if o.contains_key("kept_open")
+            && let Some(note) = r.get("note")
+        {
+            o.insert("note".into(), note.clone());
         }
         if !error && let Some(v) = r.get("failing").filter(|v| v.as_array().is_some_and(|list| !list.is_empty())) {
             o.insert("failing".into(), v.clone());
