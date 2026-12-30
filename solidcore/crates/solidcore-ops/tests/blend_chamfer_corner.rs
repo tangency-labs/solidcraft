@@ -2411,7 +2411,10 @@ fn long_edge_chamfered(b: &Body) -> [(Body, Result<(), Error>); 2] {
 /// It takes the same of a part that is not convex where the chamfer does not reach: a U, whose
 /// other arm has an edge on the same line past a gap 5 deep, which stays as it is, a block with a
 /// wall standing on it 5 back from the edge, and one with a round post touching the chamfer's far
-/// line from outside. Where the executives refuse the chamfer, the half-space cut takes the same
+/// line from outside. Nor does it take more where the edge ends at a step down, or at a groove,
+/// lower or deeper than the chamfer reaches or not: it ends on the step's wall carried on down, as
+/// it does with no earlier chamfers at its other end, and the edge past the step or the groove
+/// stays. Where the executives refuse the chamfer, the half-space cut takes the same
 /// ([`a_chamfer_cut_as_its_half_space_leaves_what_it_does_not_reach`]).
 #[test]
 fn a_chamfer_running_into_two_earlier_ones_takes_what_lies_beyond_it() {
@@ -2420,12 +2423,23 @@ fn a_chamfer_running_into_two_earlier_ones_takes_what_lies_beyond_it() {
     let gap = make_box([20.0, -1.0, 5.0], [3.0, 12.0, 6.0]).unwrap();
     let wall = make_box([5.0, 5.0, 10.0], [15.0, 5.0, 10.0]).unwrap();
     let post = solidcore_ops::make_cylinder([10.0, 2.2, 9.0], 0.2, 6.0).unwrap();
+    let groove = |depth: f64| make_box([20.0, -1.0, 10.0 - depth], [3.0, 12.0, 2.0]).unwrap();
+    let step = make_box([20.0, -1.0, 9.5], [11.0, 12.0, 2.0]).unwrap();
     let want = 40.0 - 4.0 * (0.64 - 0.576 + 0.512 / 3.0);
     for (what, b) in [
         ("block", block_with(20.0, None)),
         ("U", block_with(30.0, Some((gap, BooleanOp::Subtract)))),
         ("wall", block_with(20.0, Some((wall, BooleanOp::Union)))),
         ("post", block_with(20.0, Some((post, BooleanOp::Union)))),
+        ("step", block_with(30.0, Some((step, BooleanOp::Subtract)))),
+        (
+            "groove 0.5",
+            block_with(30.0, Some((groove(0.5), BooleanOp::Subtract))),
+        ),
+        (
+            "groove 1.5",
+            block_with(30.0, Some((groove(1.5), BooleanOp::Subtract))),
+        ),
     ] {
         let before = b.volume(1e-12).unwrap();
         let shells = b.to_record().unwrap().0.shells.len();
@@ -2452,19 +2466,15 @@ fn a_chamfer_running_into_two_earlier_ones_takes_what_lies_beyond_it() {
 /// The half-space cut takes only what the picked edge's chamfer takes, so it is not made where the
 /// part is not convex all along the edge's line, and the executives' refusal stands, the body as it
 /// was: under a post on the chamfer's band, square or round, which the cut left floating as a piece
-/// of its own, a round one also half on the band, which the cut left overhanging; across a groove past the edge's end, shallower than the chamfer, where the cut
-/// ran on under the groove and took the edge beyond it, which nobody picked; and past a step down at
-/// the edge's end, lower than the chamfer reaches, where it took the lower block's edge.
+/// of its own, a round one also half on the band, which the cut left overhanging: refused naming
+/// the size that stays clear of that post, which stands 1.8 from the edge.
 #[test]
-fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_step() {
+fn a_chamfer_is_not_cut_as_its_half_space_under_a_post() {
     use solidcore_ops::BooleanOp;
     all_fixes();
     let square = make_box([10.0, 0.4, 9.0], [0.3, 0.3, 6.0]).unwrap();
     let pin = |y: f64| solidcore_ops::make_cylinder([10.0, y, 9.0], 0.2, 6.0).unwrap();
-    let groove = |depth: f64| make_box([20.0, -1.0, 10.0 - depth], [3.0, 12.0, 2.0]).unwrap();
-    let step = make_box([20.0, -1.0, 9.5], [11.0, 12.0, 2.0]).unwrap();
     for (what, b) in [
-        ("step", block_with(30.0, Some((step, BooleanOp::Subtract)))),
         (
             "square post",
             block_with(20.0, Some((square, BooleanOp::Union))),
@@ -2476,14 +2486,6 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_ste
         (
             "round post across the chamfer's far line",
             block_with(20.0, Some((pin(2.0), BooleanOp::Union))),
-        ),
-        (
-            "groove 0.5",
-            block_with(30.0, Some((groove(0.5), BooleanOp::Subtract))),
-        ),
-        (
-            "groove 1.5",
-            block_with(30.0, Some((groove(1.5), BooleanOp::Subtract))),
         ),
     ] {
         let (before, _) = b.copy().unwrap().to_record().unwrap();
@@ -2500,6 +2502,11 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_ste
                 made.to_record().unwrap().0.shells.len(),
                 made.volume(1e-12).unwrap()
             );
+            if let Err(Error::TooLarge { size, .. }) = r {
+                assert!((1.78..1.8).contains(&size), "{what} {i}: {size}");
+            } else {
+                assert!(!what.contains("across"), "{what} {i}: {r:?} names no size");
+            }
             assert!(made.to_record().unwrap().0 == before, "{what} {i}: changed");
         }
     }
@@ -3370,6 +3377,279 @@ fn issue_33620_explicit_end_arc_builds_corner_ball_while_upright_alone_keeps_mit
     assert_eq!(bx_shell.solid_count().unwrap(), 1);
 }
 
+/// tangency-labs/solidcraft#34350: chamfering the circular end arc of a Ø3 mm rod (radius 1.5,
+/// length 10 along X) with a flat cut 1.0 mm from the axis over the last 8 mm must build past
+/// 0.5 mm (e.g. d = 1.0 mm) and match the exact closed-form integral (61.451073487 mm³, 6 faces)
+/// and the chamfer-before-flat order.
+#[test]
+#[allow(clippy::disallowed_methods)] // exact closed-form trigonometric/log oracle
+fn issue_34350_chamfer_end_arc_of_rod_with_flat_past_flat_depth() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp};
+    use std::f64::consts::PI;
+
+    all_fixes();
+
+    let a_seg = |r: f64, h: f64| r * r * (h / r).acos() - h * (r * r - h * h).sqrt();
+    let f_int = |r: f64, h: f64| {
+        let s = (r * r - h * h).max(0.0).sqrt();
+        (r * r * r / 3.0) * (h / r).acos() - (2.0 * h / 3.0) * r * s
+            + (h * h * h / 3.0) * ((r + s) / h).ln()
+    };
+    let closed_form = |r: f64, h: f64, l: f64, l_flat: f64, d: f64| {
+        let r0 = (r - d).max(h);
+        let v_tip = (PI / 3.0) * (r * r * r - (r - d).powi(3)) - (f_int(r, h) - f_int(r0, h));
+        (l - d) * PI * r * r - (l_flat - d) * a_seg(r, h) + v_tip
+    };
+
+    let make_rod_with_flat = || {
+        // Rod along +Z: z in [0, 10], radius 1.5; flat cut x >= 1.0 over z in [2, 10]
+        // (also removes the cylinder's +X seam, leaving one unbroken end arc through (-1.5, 0, 10)).
+        let rod = make_cylinder([0.0, 0.0, 0.0], 1.5, 10.0).unwrap();
+        let flat = make_box([1.0, -3.0, 2.0], [2.0, 6.0, 9.0]).unwrap();
+        boolean(rod, flat, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    for d in [1.0_f64, 0.5, 0.501, 1.25, 0.4] {
+        let b = make_rod_with_flat();
+        let arc = edge_at(&b, [-1.5, 0.0, 10.0]);
+        blend(&b, Blend::Chamfer, &[arc], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("d={d} failed: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "d={d} invalid:\n{}", report.text);
+        assert_eq!(b.solid_count().unwrap(), 1, "d={d}");
+        if d > 0.5 {
+            assert_eq!(b.counts().unwrap()[0], 6, "d={d}: expected 6 faces");
+        }
+        let got = common::volume(&b);
+        let want = closed_form(1.5, 1.0, 10.0, 8.0, d);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "d={d}: got={got:.9} want={want:.9} diff={:.9}",
+            got - want
+        );
+    }
+
+    // Order-invariance check for both chamfer (d = 1.0) and round (r = 1.0): blending the full
+    // rod circle first and cutting the flat afterwards must match cutting the flat first and
+    // blending the remaining arc.
+    for kind in [Blend::Chamfer, Blend::Round] {
+        let rod_first = make_cylinder([0.0, 0.0, 0.0], 1.5, 10.0).unwrap();
+        let full_rim = edge_at(&rod_first, [-1.5, 0.0, 10.0]);
+        blend(&rod_first, kind, &[full_rim], &[1.0], &[], Corners::Filled).unwrap();
+        let flat = make_box([1.0, -3.0, 2.0], [2.0, 6.0, 9.0]).unwrap();
+        let oracle = boolean(rod_first, flat, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let oracle_vol = common::volume(&oracle);
+
+        let after_flat = make_rod_with_flat();
+        let arc = edge_at(&after_flat, [-1.5, 0.0, 10.0]);
+        blend(&after_flat, kind, &[arc], &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} failed: {e:?}"));
+        let rep = after_flat.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "{kind:?} invalid:\n{}", rep.text);
+        assert_eq!(after_flat.solid_count().unwrap(), 1);
+        let got = common::volume(&after_flat);
+        assert!(
+            (got - oracle_vol).abs() < 1e-6,
+            "{kind:?}: got={got:.9} oracle={oracle_vol:.9}"
+        );
+    }
+
+    // Seam-on-arc check: flat cut at y >= 1.0 leaves the cylinder's +X seam splitting the arc
+    // into two distinct co-circular edges; picking both builds the exact same 61.451073487 mm³ solid.
+    {
+        let rod = make_cylinder([0.0, 0.0, 0.0], 1.5, 10.0).unwrap();
+        let flat = make_box([-3.0, 1.0, 2.0], [6.0, 2.0, 9.0]).unwrap();
+        let b = boolean(rod, flat, BooleanOp::Subtract).unwrap().unwrap();
+        let e1 = edge_at(&b, [0.0, -1.5, 10.0]);
+        let e2 = edge_at(&b, [1.5 * 0.2_f64.cos(), 1.5 * 0.2_f64.sin(), 10.0]);
+        assert_ne!(
+            e1, e2,
+            "flat at y >= 1.0 must leave the +X seam splitting the remaining arc into two edges"
+        );
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[e1, e2],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let rep = b.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "seam-on-arc invalid:\n{}", rep.text);
+        let got = common::volume(&b);
+        let want = closed_form(1.5, 1.0, 10.0, 8.0, 1.0);
+        assert!((got - want).abs() < 1e-6, "seam-on-arc {got} vs {want}");
+    }
+
+    // Opposite ends of a short 2 mm flat-sided rod chamfered 0.6 mm in one call: disjoint axial
+    // cutter bands succeed and match chamfer-before-flat order invariance.
+    {
+        let rod = make_cylinder([0.0, 0.0, 0.0], 1.5, 2.0).unwrap();
+        let flat = make_box([1.0, -3.0, -1.0], [2.0, 6.0, 4.0]).unwrap();
+        let b = boolean(rod, flat, BooleanOp::Subtract).unwrap().unwrap();
+        let e_bot = edge_at(&b, [-1.5, 0.0, 0.0]);
+        let e_top = edge_at(&b, [-1.5, 0.0, 2.0]);
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[e_bot, e_top],
+            &[0.6, 0.6],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let rep = b.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "short-rod both-ends invalid:\n{}", rep.text);
+
+        let oracle = make_cylinder([0.0, 0.0, 0.0], 1.5, 2.0).unwrap();
+        let ob = edge_at(&oracle, [-1.5, 0.0, 0.0]);
+        let ot = edge_at(&oracle, [-1.5, 0.0, 2.0]);
+        blend(
+            &oracle,
+            Blend::Chamfer,
+            &[ob, ot],
+            &[0.6, 0.6],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let flat = make_box([1.0, -3.0, -1.0], [2.0, 6.0, 4.0]).unwrap();
+        let oracle = boolean(oracle, flat, BooleanOp::Subtract).unwrap().unwrap();
+        let got = common::volume(&b);
+        let want = common::volume(&oracle);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "short-rod both-ends {got:.9} vs {want:.9}"
+        );
+    }
+
+    // Double-D rod: two opposite flats x >= 1.0 and x <= -1.0, both remaining arcs chamfered 1.0.
+    {
+        let rod = make_cylinder([0.0, 0.0, 0.0], 1.5, 10.0).unwrap();
+        let f1 = make_box([1.0, -3.0, 2.0], [2.0, 6.0, 9.0]).unwrap();
+        let f2 = make_box([-3.0, -3.0, 2.0], [2.0, 6.0, 9.0]).unwrap();
+        let b = boolean(rod, f1, BooleanOp::Subtract).unwrap().unwrap();
+        let b = boolean(b, f2, BooleanOp::Subtract).unwrap().unwrap();
+        let e1 = edge_at(&b, [0.0, 1.5, 10.0]);
+        let e2 = edge_at(&b, [0.0, -1.5, 10.0]);
+        blend(
+            &b,
+            Blend::Chamfer,
+            &[e1, e2],
+            &[1.0, 1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let rep = b.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "double-D invalid:\n{}", rep.text);
+
+        let rod_oracle = make_cylinder([0.0, 0.0, 0.0], 1.5, 10.0).unwrap();
+        let rim = edge_at(&rod_oracle, [-1.5, 0.0, 10.0]);
+        blend(
+            &rod_oracle,
+            Blend::Chamfer,
+            &[rim],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let f1 = make_box([1.0, -3.0, 2.0], [2.0, 6.0, 9.0]).unwrap();
+        let f2 = make_box([-3.0, -3.0, 2.0], [2.0, 6.0, 9.0]).unwrap();
+        let o = boolean(rod_oracle, f1, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = boolean(o, f2, BooleanOp::Subtract).unwrap().unwrap();
+        assert!((common::volume(&b) - common::volume(&o)).abs() < 1e-6);
+    }
+
+    // Refusal non-regressions: d >= R (1.5) and a central bore larger than R - d stay refused.
+    {
+        let b = make_rod_with_flat();
+        let arc = edge_at(&b, [-1.5, 0.0, 10.0]);
+        assert!(blend(&b, Blend::Chamfer, &[arc], &[1.5], &[], Corners::Filled).is_err());
+
+        let hole = make_cylinder([0.0, 0.0, -1.0], 0.8, 12.0).unwrap();
+        let holed = boolean(make_rod_with_flat(), hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let arc = edge_at(&holed, [-1.5, 0.0, 10.0]);
+        assert!(blend(&holed, Blend::Chamfer, &[arc], &[1.0], &[], Corners::Filled).is_err());
+    }
+
+    // #34410 review: a boss standing on the end face flush with the flat cut must not be cut
+    // through or nicked by `plan_revolved` (refused, as main does).
+    {
+        let rod = make_cylinder([0.0, 0.0, 0.0], 5.0, 20.0).unwrap();
+        let flat = make_box([4.0, -6.0, -1.0], [3.0, 12.0, 22.0]).unwrap();
+        let cut_rod = boolean(rod, flat, BooleanOp::Subtract).unwrap().unwrap();
+        let boss = make_box([3.0, -1.0, 18.0], [1.0, 2.0, 5.0]).unwrap();
+        let with_boss = boolean(cut_rod, boss, BooleanOp::Union).unwrap().unwrap();
+        let arc = edge_at(&with_boss, [-5.0, 0.0, 20.0]);
+        assert!(
+            blend(
+                &with_boss,
+                Blend::Chamfer,
+                &[arc],
+                &[2.2],
+                &[],
+                Corners::Filled
+            )
+            .is_err(),
+            "chamfer 2.2 must not cut through flush box boss"
+        );
+        assert!(
+            blend(
+                &with_boss,
+                Blend::Round,
+                &[arc],
+                &[2.2],
+                &[],
+                Corners::Filled
+            )
+            .is_err(),
+            "round 2.2 must not cut through flush box boss"
+        );
+        assert!(
+            blend(
+                &with_boss,
+                Blend::Chamfer,
+                &[arc],
+                &[1.0],
+                &[],
+                Corners::Filled
+            )
+            .is_err(),
+            "chamfer 1.0 must not nick flush box boss"
+        );
+
+        // Same with a round boss flush with the flat at x = 4.
+        let rod2 = make_cylinder([0.0, 0.0, 0.0], 5.0, 20.0).unwrap();
+        let flat2 = make_box([4.0, -6.0, -1.0], [3.0, 12.0, 22.0]).unwrap();
+        let cut_rod2 = boolean(rod2, flat2, BooleanOp::Subtract).unwrap().unwrap();
+        let rboss = make_cylinder([3.0, 0.0, 18.0], 1.0, 5.0).unwrap();
+        let with_rboss = boolean(cut_rod2, rboss, BooleanOp::Union).unwrap().unwrap();
+        let arc2 = edge_at(&with_rboss, [-5.0, 0.0, 20.0]);
+        assert!(
+            blend(
+                &with_rboss,
+                Blend::Chamfer,
+                &[arc2],
+                &[2.2],
+                &[],
+                Corners::Filled
+            )
+            .is_err(),
+            "chamfer 2.2 must not cut through flush round boss"
+        );
+    }
+}
+
 /// SolidCraft #36730: a bar along x, 16 wide, whose top is one spline surface, flat from its side
 /// at y = -8 to y = 0.79 (the spline's first three control points lie on z = 8) and bent up from
 /// there; its end leans `lean` off square, and the end's top edge has a round of 2.
@@ -4165,7 +4445,7 @@ fn upright_chamfer_in_inside_corner_between_two_foot_chamfers_meets_both() {
 
 /// The two extrusions in #19967 case 3. Their outlines change slope at slightly different
 /// y coordinates, leaving a short side edge at the foot of each of the four sloped ridges.
-fn sloped_edges_with_narrow_ends() -> (Body, [[f64; 3]; 4]) {
+pub(super) fn sloped_edges_with_narrow_ends() -> (Body, [[f64; 3]; 4]) {
     let end_y = 0.4681645887845223;
     let end_z = 1.675561720794196;
     let side_x = 4.121267812518166;
