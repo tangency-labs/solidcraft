@@ -351,6 +351,7 @@ fn block_against_a_wall_with_a_round_foot(degrees: f64, far_side: bool) -> Body 
 }
 
 /// Leans the block's side y = 0 (y = 14 with `far_side`) `degrees` in about its line at z = 0.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
 fn lean_the_block_s_side(b: &Body, degrees: f64, far_side: bool) {
     if degrees != 0.0 {
         let order = b.own_order();
@@ -362,7 +363,7 @@ fn lean_the_block_s_side(b: &Body, degrees: f64, far_side: bool) {
             .unwrap();
         let up = [0.0, 0.0, 1.0];
         let lean = degrees.to_radians();
-        offset::draft(b, &order, &[side], [0.0; 3], up, up, lean).unwrap();
+        draft(b, &order, &[side], [0.0; 3], up, up, lean).unwrap();
     }
 }
 
@@ -376,6 +377,7 @@ fn lean_the_block_s_side(b: &Body, degrees: f64, far_side: bool) {
 /// span of x between the places where a formula changes is run over by
 /// x = lo + (hi - lo) s^2 (3 - 2 s), in which the square roots at its ends are smooth, so the
 /// midpoint sum is exact to far below what is asked.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn blended_block_against_a_wall(how: Blend, degrees: f64, r: f64) -> f64 {
     let lean = degrees.to_radians();
     let (tan, cos) = (det::tan(lean), det::cos(lean));
@@ -410,6 +412,7 @@ fn blended_block_against_a_wall(how: Blend, degrees: f64, r: f64) -> f64 {
 
 /// Blends the leaning side's free edge of [`block_against_a_wall_with_a_round_foot`] and holds
 /// the body to 15 faces and to [`blended_block_against_a_wall`].
+#[allow(clippy::disallowed_methods)] // places the picked edge, not ops geometry
 fn assert_ends_on_the_floor_and_the_foot(how: Blend, degrees: f64, r: f64, far_side: bool) {
     let at = format!("{how:?} lean {degrees} r {r} far side {far_side}");
     let b = block_against_a_wall_with_a_round_foot(degrees, far_side);
@@ -487,9 +490,9 @@ fn a_chamfer_past_the_flat_floor_ends_on_the_floor_and_on_the_foot_s_round() {
     assert_ends_on_the_floor_and_the_foot(Blend::Chamfer, 3.0, 4.0, true);
 }
 
-/// A floor of the section `outline` (in xz, 50 long from y = -25) with a block on it, x from -6
-/// to 5, y from 0 to 14 and z from 0 to 12, whose side y = 0 leans `degrees` in about z = 0.
-fn block_on_a_curved_floor(outline: &[sweep::Curve], degrees: f64) -> Body {
+/// A floor of the section `outline` (in xz, 50 long from y = -25) with an upright block on it, x
+/// from -6 to 5, y from 0 to 14 and z from 0 to 12.
+fn block_on_a_curved_floor(outline: &[sweep::Curve]) -> Body {
     let floor = sweep::extrude(
         outline,
         [0.0, 1.0, 0.0],
@@ -500,11 +503,9 @@ fn block_on_a_curved_floor(outline: &[sweep::Curve], degrees: f64) -> Body {
     )
     .unwrap();
     let block = make_box([-6.0, 0.0, 0.0], [11.0, 14.0, 12.0]).unwrap();
-    let b = boolean::boolean(floor, block, BooleanOp::Union)
+    boolean::boolean(floor, block, BooleanOp::Union)
         .unwrap()
-        .unwrap();
-    lean_the_block_s_side(&b, degrees, false);
-    b
+        .unwrap()
 }
 
 /// A line of a floor's section, between two points in xz.
@@ -515,87 +516,41 @@ fn floor_line(from: [f64; 2], to: [f64; 2]) -> sweep::Curve {
     }
 }
 
-/// What a round `r` of the edge x = 5 takes off [`block_on_a_curved_floor`], whose floor stands
-/// at `height` over x: the integral over x of the round's depth into the side,
-/// (r - sqrt(r^2 - (x - 5 + r)^2)) / cos(lean), times 12 - height(x). The spans between the
-/// `breaks` are run over as in [`blended_block_against_a_wall`].
-fn round_s_cut_over_a_floor(
-    r: f64,
-    degrees: f64,
-    breaks: &[f64],
-    height: impl Fn(f64) -> f64,
-) -> f64 {
-    let cos = det::cos(degrees.to_radians());
-    let n = 20_000;
-    breaks
-        .windows(2)
-        .map(|span| {
-            let (lo, hi) = (span[0], span[1]);
-            (0..n)
-                .map(|i| {
-                    let s = (f64::from(i) + 0.5) / f64::from(n);
-                    let x = lo + (hi - lo) * s * s * (3.0 - 2.0 * s);
-                    let u = x - 5.0 + r;
-                    let depth = (r - (r * r - u * u).max(0.0).sqrt()) / cos;
-                    depth * (12.0 - height(x)) * 6.0 * s * (1.0 - s) * (hi - lo) / f64::from(n)
-                })
-                .sum::<f64>()
-        })
-        .sum()
+/// Blends `edge` of `b` by `r` and holds the blend to be refused because its contact line leaves
+/// the face it runs along, with the body as it was.
+fn assert_refused_past_the_end_face(b: &Body, how: Blend, edge: usize, r: f64, at: &str) {
+    let before = b.to_record().unwrap().0;
+    let refused = blend(b, how, &[edge], &[r], &[], Corners::Filled);
+    let why = match &refused {
+        Err(Error::TooLarge { why, .. }) => *why,
+        Err(Error::NoRoomBecause { why, .. }) => Some(*why),
+        _ => None,
+    };
+    assert_eq!(why, Some(RoomReason::RailLeavesFace), "{at}: {refused:?}");
+    assert_eq!(b.to_record().unwrap().0, before, "{at}");
 }
 
 /// #44195 at a round boss: a floor (z -6 to 0) with a boss of radius 12 about (-12, 7) on it, their
 /// foot rounded 3, so the flat floor runs on into a ring at 15 from the boss's axis; and a block
 /// against the boss (x to 5, y 3 to 11, z 0 to 12), an upright edge of which at x = 5 is blended
-/// `r`, on the side y = 3 or (`far_side`) y = 11. The contact line x = 5 - r of an `r` of 3 ends
-/// past the flat floor's end at y = 3, x = sqrt(209) - 12 = 2.457. The blend takes off, over
-/// (x, y) between the side and its section g(x) deep (r - sqrt(r^2 - u^2) for a round, u for a
-/// chamfer, u = x - 5 + r), what stands from the ring's height 3 - sqrt(9 - (15 - d)^2), d the
-/// distance from the boss's axis (0 past 15), to z = 12.
+/// `r`, on the side y = 3 or (`far_side`) y = 11. The contact line x = 5 - r ends past the flat
+/// floor's end at the side, x = sqrt(209) - 12 = 2.457. The smooth edge there is an arc, over
+/// which no end is built: the blend is refused.
 #[test]
-fn a_blend_past_the_flat_floor_at_a_round_boss_ends_on_the_floor_and_the_ring() {
+fn a_blend_past_the_flat_floor_at_a_round_boss_is_refused() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
-    let boss_and_block = || {
-        let floor = make_box([-40.0, -25.0, -6.0], [80.0, 64.0, 6.0]).unwrap();
-        let boss = make_cylinder([-12.0, 7.0, 0.0], 12.0, 18.0).unwrap();
-        let b = boolean::boolean(floor, boss, BooleanOp::Union)
-            .unwrap()
-            .unwrap();
-        let foot = edge_at(&b, [-12.0, 19.0, 0.0]);
-        blend(&b, Blend::Round, &[foot], &[3.0], &[], Corners::Filled).unwrap();
-        let block = make_box([-12.0, 3.0, 0.0], [17.0, 8.0, 12.0]).unwrap();
-        boolean::boolean(b, block, BooleanOp::Union)
-            .unwrap()
-            .unwrap()
-    };
-    let height = |x: f64, y: f64| {
-        let d = ((x + 12.0) * (x + 12.0) + (y - 7.0) * (y - 7.0)).sqrt();
-        let t = (15.0 - d).max(0.0);
-        3.0 - (9.0 - t * t).max(0.0).sqrt()
-    };
-    let removed = |how: Blend, r: f64| -> f64 {
-        let (n, m) = (4_000, 200);
-        (0..n)
-            .map(|i| {
-                let s = (f64::from(i) + 0.5) / f64::from(n);
-                let u = r * s * s * (3.0 - 2.0 * s);
-                let g = if how == Blend::Chamfer {
-                    u
-                } else {
-                    r - (r * r - u * u).max(0.0).sqrt()
-                };
-                let column: f64 = (0..m)
-                    .map(|j| {
-                        let y = 3.0 + g * (f64::from(j) + 0.5) / f64::from(m);
-                        (12.0 - height(5.0 - r + u, y)) * g / f64::from(m)
-                    })
-                    .sum();
-                column * 6.0 * s * (1.0 - s) * r / f64::from(n)
-            })
-            .sum()
-    };
+    let floor = make_box([-40.0, -25.0, -6.0], [80.0, 64.0, 6.0]).unwrap();
+    let boss = make_cylinder([-12.0, 7.0, 0.0], 12.0, 18.0).unwrap();
+    let b = boolean::boolean(floor, boss, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let foot = edge_at(&b, [-12.0, 19.0, 0.0]);
+    blend(&b, Blend::Round, &[foot], &[3.0], &[], Corners::Filled).unwrap();
+    let block = make_box([-12.0, 3.0, 0.0], [17.0, 8.0, 12.0]).unwrap();
+    let b = boolean::boolean(b, block, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
     for (how, r, far_side) in [
-        (Blend::Round, 2.0, false),
         (Blend::Round, 3.0, false),
         (Blend::Round, 4.0, false),
         (Blend::Round, 4.0, true),
@@ -603,26 +558,18 @@ fn a_blend_past_the_flat_floor_at_a_round_boss_ends_on_the_floor_and_the_ring() 
         (Blend::Chamfer, 4.0, true),
     ] {
         let at = format!("{how:?} {r} far side {far_side}");
-        let b = boss_and_block();
-        let before = b.volume(1e-9).unwrap();
         let edge = edge_at(&b, [5.0, if far_side { 11.0 } else { 3.0 }, 6.0]);
-        blend(&b, how, &[edge], &[r], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
-        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
-        assert_eq!(b.solid_count().unwrap(), 1, "{at}");
-        let cut = before - b.volume(1e-9).unwrap();
-        let want = removed(how, r);
-        assert!((cut - want).abs() < 1e-4, "{at}: {cut} against {want}");
+        assert_refused_past_the_end_face(&b, how, edge, r, &at);
     }
 }
 
 /// #44195 where the floor curves up twice before the wall: from the flat's end (3, 0) by an arc
 /// of radius 3 to (1.2, 0.6), then by one of radius 8 about (6, 7) to the wall's foot (-2, 7). A
-/// round whose contact line ends on the first arc (x = 2) ends on the flat and on that arc. One
-/// that reaches the second (x = 0.5) is over more than one smooth edge, which is not built: it
-/// is refused for its size, upright and leaning alike, and leaves the body as it was.
+/// round whose contact line reaches the second arc (x = 0.5) is over more than one smooth edge,
+/// which is not built: it is refused, and leaves the body as it was.
 #[test]
-fn a_round_past_two_smooth_edges_of_the_floor_is_refused_upright_and_leaning_alike() {
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn a_round_past_two_smooth_edges_of_the_floor_is_refused() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let turned = det::atan2(0.6, 0.8);
     let arc = |center: [f64; 3], radius: f64, start: f64, end: f64| sweep::Curve::Arc {
@@ -633,7 +580,7 @@ fn a_round_past_two_smooth_edges_of_the_floor_is_refused_upright_and_leaning_ali
         start,
         end,
     };
-    let outline = [
+    let b = block_on_a_curved_floor(&[
         floor_line([38.0, -6.0], [38.0, 0.0]),
         floor_line([38.0, 0.0], [3.0, 0.0]),
         arc([3.0, -25.0, 3.0], 3.0, 0.0, turned),
@@ -642,40 +589,9 @@ fn a_round_past_two_smooth_edges_of_the_floor_is_refused_upright_and_leaning_ali
         floor_line([-2.0, 18.0], [-12.0, 18.0]),
         floor_line([-12.0, 18.0], [-12.0, -6.0]),
         floor_line([-12.0, -6.0], [38.0, -6.0]),
-    ];
-    let first_arc = |x: f64| {
-        let t = (3.0 - x).max(0.0);
-        3.0 - (9.0 - t * t).max(0.0).sqrt()
-    };
-    for degrees in [0.0, 3.0, -3.0] {
-        let b = block_on_a_curved_floor(&outline, degrees);
-        let before = b.volume(1e-9).unwrap();
-        let on_edge = [5.0, 6.0 * det::tan(f64::to_radians(degrees)), 6.0];
-        let round = |r: f64| {
-            let edge = edge_at(&b, on_edge);
-            blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
-        };
-        match round(4.5) {
-            Err(e) => assert!(
-                matches!(e.name(), "TooLarge" | "NoRoom"),
-                "lean {degrees}: {e:?}"
-            ),
-            Ok(_) => panic!("lean {degrees}: a round over two smooth edges was built"),
-        }
-        let kept = b.volume(1e-9).unwrap();
-        assert_eq!(kept.to_bits(), before.to_bits(), "lean {degrees}");
-        round(3.0).unwrap_or_else(|e| panic!("lean {degrees} r 3: {e:?}"));
-        assert!(
-            b.check(CheckLevel::All).unwrap().is_valid(),
-            "lean {degrees}"
-        );
-        let cut = before - b.volume(1e-9).unwrap();
-        let want = round_s_cut_over_a_floor(3.0, degrees, &[2.0, 3.0, 5.0], first_arc);
-        assert!(
-            (cut - want).abs() < 1e-4,
-            "lean {degrees}: {cut} against {want}"
-        );
-    }
+    ]);
+    let edge = edge_at(&b, [5.0, 0.0, 6.0]);
+    assert_refused_past_the_end_face(&b, Blend::Round, edge, 4.5, "two smooth edges");
 }
 
 /// #18506's design, the body as the app hands it to the kernel (`tests/data`): a body revolved

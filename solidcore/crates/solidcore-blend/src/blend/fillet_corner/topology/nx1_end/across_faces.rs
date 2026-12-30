@@ -26,11 +26,6 @@
 //! A chamfer of one size there is the plane through the same two contact lines, so all of this
 //! holds for it too, with S where T's line crosses that plane.
 //!
-//! At a round boss's foot T is an arc and H a torus about T's axis ([`Ring`]). There the filleted
-//! edge has to stand square on G, so the blend is upright on T's plane: S is where two circles
-//! cross (a circle and a line for a chamfer), R where a line along the torus's axis meets it, and
-//! the cap is split along T's circle.
-//!
 //! [`SeamCap`]: crate::blend::fillet_corner::p3::SeamCap
 
 use super::{invalid, tangent_leaving, CURVE_TOL, DIR_TOL};
@@ -81,31 +76,6 @@ pub(crate) struct AcrossFaces {
     pub rail: usize,
     /// The other contact of the ball whose contact on F is R.
     pub other_contact: Point3,
-    /// The centre of T's circle, where T is an arc; `None` where it is straight.
-    pub arc_centre: Option<Point3>,
-}
-
-/// H where T is an arc: the torus about T's axis whose tube touches G along T.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Ring {
-    /// T's centre, on G.
-    centre: Point3,
-    /// The unit axis, square to G.
-    axis: Vec3,
-    /// T's radius, the torus's major radius.
-    radius: f64,
-    /// The tube's radius.
-    tube: f64,
-    /// The height of the tube's centres over G, along the axis: the tube's radius either way.
-    rise: f64,
-}
-
-impl Ring {
-    /// `at` from the axis, square to it.
-    fn flat(&self, at: Point3) -> Vec3 {
-        let v = at - self.centre;
-        v - self.axis * v.dot(self.axis)
-    }
 }
 
 /// A contact line of the round and where it crosses its side edge's line.
@@ -339,40 +309,6 @@ fn rail_end_on(
     ) else {
         return Ok(None);
     };
-    one_on_edge(k, target, found.map(|s| contact + d * s), n)
-}
-
-/// R at a ring: the one point where the contact line `contact + s d`, along the ring's axis,
-/// crosses the torus on N, strictly inside it; with its parameter on N.
-fn rail_end_on_ring(
-    k: &Kernel,
-    target: &Brep,
-    contact: Point3,
-    d: Vec3,
-    ring: &Ring,
-    n: EdgeId,
-) -> Result<Option<(Point3, f64)>> {
-    let gap = ring.flat(contact).length() - ring.radius;
-    let square = ring.tube * ring.tube - gap * gap;
-    let climb = d.dot(ring.axis);
-    if square.is_nan() || square <= 0.0 || climb.is_nan() || climb.abs() <= DIR_TOL {
-        return Ok(None);
-    }
-    let from = (contact - ring.centre).dot(ring.axis);
-    let half = square.sqrt();
-    let ends =
-        [ring.rise - half, ring.rise + half].map(|height| contact + d * ((height - from) / climb));
-    one_on_edge(k, target, ends, n)
-}
-
-/// The one of the points `found` that lies on N, strictly inside it, with its parameter there;
-/// `None` where neither or both do, or one is at an end of N.
-fn one_on_edge(
-    k: &Kernel,
-    target: &Brep,
-    found: [Point3; 2],
-    n: EdgeId,
-) -> Result<Option<(Point3, f64)>> {
     let tol = target.tolerance().max(edge::tolerance(target, n)?);
     let (Some(start), Some(end), Some(curve)) = (
         edge::start_vertex(target, n)?,
@@ -384,7 +320,7 @@ fn one_on_edge(
     let ends = [target.vertex(start)?.point, target.vertex(end)?.point];
     let interval = edge::interval(target, n)?;
     let mut on_n = None;
-    for at in found {
+    for at in found.map(|s| contact + d * s) {
         if ends.iter().any(|e| e.distance(at) <= tol) {
             return Ok(None);
         }
@@ -400,138 +336,15 @@ fn one_on_edge(
     Ok(on_n)
 }
 
-/// The ring past T, the arc `circle` (its centre, axis and radius) through `p`: G is the plane of
-/// T's circle, and H a torus about its axis whose tube touches that plane along T. `None` for any
-/// other pair of faces.
-fn ring_past(
-    k: &Kernel,
-    target: &Brep,
-    [end_face, wall]: [FaceId; 2],
-    p: Point3,
-    circle: (Point3, Vec3, f64),
-) -> Result<Option<Ring>> {
-    let tol = target.tolerance();
-    let (centre, axis, radius) = circle;
-    let (Ok(axis), Some(floor)) = (
-        axis.unitize(),
-        crate::topology::face::p2::surface(target, end_face)?,
-    ) else {
-        return Ok(None);
-    };
-    let plane = floor.clone_for_evaluation()?.is_planar(k, tol)?;
-    let Some(Implicit::Torus {
-        centre: middle,
-        axis: about,
-        major,
-        minor,
-    }) = exact_implicit_of(k, target, wall)?
-    else {
-        return Ok(None);
-    };
-    let Ok(normal) = plane.normal.unitize() else {
-        return Ok(None);
-    };
-    let along = |v: Vec3| v.cross(axis).length() <= DIR_TOL;
-    let rise = (middle - centre).dot(axis);
-    let aside = (middle - centre - axis * rise).length();
-    let touches = plane.is_planar
-        && along(normal)
-        && (centre - plane.point).dot(normal).abs() <= tol
-        && (p - centre).dot(axis).abs() <= tol
-        && ((p - centre).length() - radius).abs() <= tol
-        && along(about)
-        && aside <= tol
-        && (major - radius).abs() <= tol
-        && (rise.abs() - minor).abs() <= tol
-        && minor > tol
-        && major > minor;
-    Ok(touches.then_some(Ring {
-        centre,
-        axis,
-        radius,
-        tube: minor,
-        rise,
-    }))
-}
-
-/// S at a ring: where the blend, upright on G, crosses T's circle continued from `p` along the
-/// unit `out`, if it crosses it exactly once between its contacts, less than a quarter turn on
-/// from `p` and past it by more than `tol`; the two contact lines stand on the two sides of T's
-/// circle then. The arc from `p` to S has to stay on the block's side of the other side edge,
-/// through `corner` along `other_way`: it lies in the triangle of its ends and the point where its
-/// end tangents meet, so that point's side is asked for. (On F's side it leaves F's edge into the
-/// block, and the triangle with it.)
-#[allow(clippy::too_many_arguments)] // the blend's section, T's circle and the cap's other side
-fn crossing_of_ring(
-    section: &PlanarSection,
-    shape: Section,
-    contacts: [Point3; 2],
-    p: Point3,
-    out: Vec3,
-    ring: &Ring,
-    (corner, other_way): (Point3, Vec3),
-    tol: f64,
-) -> Option<Point3> {
-    if section.d.cross(ring.axis).length() > DIR_TOL {
-        return None;
-    }
-    let [a0, a1] = contacts.map(|c| ring.flat(c));
-    let square = ring.radius * ring.radius;
-    let (found, inside) = match shape {
-        Section::Arc => {
-            let ball = section.m + section.x * section.centre.0 + section.y * section.centre.1;
-            let q = ring.flat(ball);
-            let (apart, r) = (q.dot(q), a0 - q);
-            if apart.is_nan() || apart.sqrt() <= tol {
-                return None;
-            }
-            // v on both circles: v . v = R^2 and |v - q| = r
-            let foot = 0.5 * (square + apart - r.dot(r)) / apart;
-            let half = square / apart - foot * foot;
-            if half.is_nan() || half <= 0.0 {
-                return None;
-            }
-            let across = ring.axis.cross(q) * half.sqrt();
-            let found = [q * foot - across, q * foot + across];
-            (
-                found,
-                found.map(|v| between_contacts(a0 - q, a1 - q, v - q, tol)),
-            )
-        }
-        Section::Chord => {
-            let chord = a1 - a0;
-            let ts = roots(chord.dot(chord), a0.dot(chord), a0.dot(a0) - square)?;
-            let found = ts.map(|t| a0 + chord * t);
-            let within = |t: f64, v: Vec3| {
-                t > 0.0 && t < 1.0 && (v - a0).length() > tol && (v - a1).length() > tol
-            };
-            let ([t0, t1], [v0, v1]) = (ts, found);
-            (found, [within(t0, v0), within(t1, v1)])
-        }
-    };
-    let (([v, _], [true, false]) | ([_, v], [false, true])) = (found, inside) else {
-        return None;
-    };
-    let e = ring.flat(p);
-    if !(v.dot(e) > 0.0 && (v - e).dot(out) > tol) {
-        return None;
-    }
-    let tangents_meet = (e + v) * (square / (square + e.dot(v)));
-    let from = ring.flat(corner);
-    let w = other_way.unitize().ok()?;
-    let inward = (e - from) - w * (e - from).dot(w);
-    ((tangents_meet - from).dot(inward) > 0.0).then(|| ring.centre + v)
-}
-
 /// The End of the blend of `solver` at `vertex` across its end face and the next one (module
 /// docs), where all of it is proved: the blend is a constant round of one radius, or a constant
 /// chamfer of one size, between two planes along a straight edge; both side edges are straight
 /// and lie on one planar face G; exactly one contact line runs past its side edge, where G runs
-/// on smoothly into H across an edge T; T is straight and H a circular cylinder along it, or T is
-/// an arc, H a torus about its axis and the filleted edge square to G ([`Ring`]); the blend
+/// on smoothly into H across a straight edge T; H is a circular cylinder along T; the blend
 /// crosses T's line once, at S; and that contact line ends inside F's edge on H. `None` for
-/// every other corner: a plane H is G itself, so an End there needs no second face, and an end
-/// that runs on over more than one smooth edge is not built.
+/// every other corner, which is then built or refused on G alone: a plane H is G itself, so an
+/// End there needs no second face; an end that runs on over more than one smooth edge, or over
+/// a curved one, is not built.
 ///
 /// # Errors
 /// Those of the topology walks, the closed form's evaluations and drops, and the tangency test.
@@ -627,95 +440,63 @@ pub(super) fn end_across_faces(
     else {
         return Ok(None);
     };
-    let tol = target.tolerance();
-    // T's circle, where it is an arc
-    let circle = match edge::curve(target, t)? {
-        Some(curve) if curve.is_line(k, 3, CURVE_TOL)?.is_some() => None,
-        Some(curve) => match crate::blend::blend_corner::end::circle_of(k, curve, tol)? {
-            Some(circle) => Some(circle),
-            None => return Ok(None),
-        },
-        None => return Ok(None),
-    };
+    match edge::curve(target, t)? {
+        Some(curve) if curve.is_line(k, 3, CURVE_TOL)?.is_some() => {}
+        _ => return Ok(None),
+    }
     let Some(Ok(out)) = tangent_leaving(k, target, t, far)?.map(|away| (-away).unitize()) else {
+        return Ok(None);
+    };
+    // G a plane and H a cylinder, both holding T's line
+    let tol = target.tolerance();
+    let p = target.vertex(far)?.point;
+    let axis = if out.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
+    let Ok(x) = (axis - out * axis.dot(out)).unitize() else {
+        return Ok(None);
+    };
+    let y = out.cross(x);
+    let frame = [out, x, y];
+    let flat = matches!(
+        prismatic_profile(k, target, end_face, p, p, frame, tol)?,
+        Some(Profile::Line { h, .. }) if h.abs() <= tol
+    );
+    // by its shape, not its kind: a wall another step went over is held as a B-spline
+    let Some(Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    }) = exact_implicit_of(k, target, wall)?
+    else {
+        return Ok(None);
+    };
+    let along = axis.cross(out).length();
+    if tan_angle != 0.0 || radius <= tol || along.is_nan() || along > DIR_TOL {
+        return Ok(None);
+    }
+    let c = ((origin - p).dot(x), (origin - p).dot(y));
+    let off = (c.0 * c.0 + c.1 * c.1).sqrt() - radius;
+    if !flat || off.is_nan() || off.abs() > tol {
+        return Ok(None);
+    }
+    let Some(split) = crossing_of_t(&section, shape, contacts, p, out, tol) else {
         return Ok(None);
     };
     let (Some(&contact), Some(&opposite)) = (contacts.get(missed.rail), contacts.get(other.rail))
     else {
         return Ok(None);
     };
-    let p = target.vertex(far)?.point;
-    let (split, end_on_n) = if let Some(circle) = circle {
-        let Some(ring) = ring_past(k, target, [end_face, wall], p, circle)? else {
-            return Ok(None);
-        };
-        let corner = target.vertex(vertex)?.point;
-        let other_way = target.vertex(other.far)?.point - corner;
-        let Some(split) = crossing_of_ring(
-            &section,
-            shape,
-            contacts,
-            p,
-            out,
-            &ring,
-            (corner, other_way),
-            tol,
-        ) else {
-            return Ok(None);
-        };
-        (
-            split,
-            rail_end_on_ring(k, target, contact, section.d, &ring, next_edge)?,
-        )
-    } else {
-        // G a plane and H a cylinder, both holding T's line
-        let axis = if out.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
-        let Ok(x) = (axis - out * axis.dot(out)).unitize() else {
-            return Ok(None);
-        };
-        let y = out.cross(x);
-        let frame = [out, x, y];
-        let flat = matches!(
-            prismatic_profile(k, target, end_face, p, p, frame, tol)?,
-            Some(Profile::Line { h, .. }) if h.abs() <= tol
-        );
-        // by its shape, not its kind: a wall another step went over is held as a B-spline
-        let Some(Implicit::Cone {
-            origin,
-            axis,
-            radius,
-            tan_angle,
-        }) = exact_implicit_of(k, target, wall)?
-        else {
-            return Ok(None);
-        };
-        let along = axis.cross(out).length();
-        if tan_angle != 0.0 || radius <= tol || along.is_nan() || along > DIR_TOL {
-            return Ok(None);
-        }
-        let c = ((origin - p).dot(x), (origin - p).dot(y));
-        let off = (c.0 * c.0 + c.1 * c.1).sqrt() - radius;
-        if !flat || off.is_nan() || off.abs() > tol {
-            return Ok(None);
-        }
-        let Some(split) = crossing_of_t(&section, shape, contacts, p, out, tol) else {
-            return Ok(None);
-        };
-        (
-            split,
-            rail_end_on(
-                k,
-                target,
-                contact,
-                section.d,
-                (c, radius),
-                p,
-                [x, y],
-                next_edge,
-            )?,
-        )
-    };
-    let Some((rail_end, rail_end_param)) = end_on_n else {
+    let Some((rail_end, rail_end_param)) = rail_end_on(
+        k,
+        target,
+        contact,
+        section.d,
+        (c, radius),
+        p,
+        [x, y],
+        next_edge,
+    )?
+    else {
         return Ok(None);
     };
     Ok(Some(AcrossFaces {
@@ -734,7 +515,6 @@ pub(super) fn end_across_faces(
         rail_end_param,
         rail: missed.rail,
         other_contact: opposite + (rail_end - contact),
-        arc_centre: circle.map(|(centre, _, _)| centre),
     }))
 }
 
@@ -804,8 +584,7 @@ pub(crate) fn place_rail_end(
 
 #[cfg(test)]
 mod tests {
-    use super::{between_contacts, chord_crossing, crossing_of_ring, roots, Ring, Section};
-    use crate::blend::fillet_tangent_rollover::PlanarSection;
+    use super::{between_contacts, chord_crossing, roots};
     use crate::math::Vec3;
 
     /// The two roots come in order whichever sign the middle term has, and a double root or none
@@ -841,54 +620,5 @@ mod tests {
         assert!(!between_contacts(a0, a1, Vec3::new(-0.6, 0.8, 0.0), 1e-6));
         assert!(!between_contacts(a0, a1, Vec3::new(-0.6, -0.8, 0.0), 1e-6));
         assert!(!between_contacts(a0, a1, a0, 1e-6));
-    }
-
-    /// A block's upright edge at the origin, its sides along +x and +y, blended 5 (contacts
-    /// (5, 0) and (0, 5), the ball's centre (5, 5)), on a floor that runs on into a ring about
-    /// (10, 4) of radius 7: T's circle leaves the side y = 0 at x = 10 - sqrt(33), and crosses
-    /// each blend once between its contacts. With the ring about (30, 4) no blend reaches it.
-    #[test]
-    fn a_ring_s_circle_is_crossed_once_between_the_contacts() {
-        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
-        let section = PlanarSection {
-            d: Vec3::Z,
-            ends: [at(0.0, 0.0), Vec3::new(0.0, 0.0, 9.0)],
-            m: at(0.0, 0.0),
-            x: Vec3::X,
-            y: Vec3::Y,
-            n2: [(0.0, 1.0), (1.0, 0.0)],
-            centre: (5.0, 5.0),
-        };
-        let crossing = |shape: Section, centre: Vec3| {
-            let ring = Ring {
-                centre,
-                axis: Vec3::Z,
-                radius: 7.0,
-                tube: 2.0,
-                rise: 2.0,
-            };
-            let p = at(centre.x - 33.0_f64.sqrt(), 0.0);
-            let out = Vec3::Z.cross(p - centre).unitize().unwrap() * -1.0;
-            crossing_of_ring(
-                &section,
-                shape,
-                [at(5.0, 0.0), at(0.0, 5.0)],
-                p,
-                out,
-                &ring,
-                (at(0.0, 0.0), Vec3::Y),
-                1e-6,
-            )
-        };
-        let near = at(10.0, 4.0);
-        let s = crossing(Section::Arc, near).unwrap();
-        assert!(((s - near).length() - 7.0).abs() < 1e-12);
-        assert!(((s - at(5.0, 5.0)).length() - 5.0).abs() < 1e-12);
-        assert!(s.x > 0.0 && s.x < 5.0 && s.y > 0.0 && s.y < 5.0);
-        let s = crossing(Section::Chord, near).unwrap();
-        assert!(((s - near).length() - 7.0).abs() < 1e-12);
-        assert!((s.x + s.y - 5.0).abs() < 1e-12 && s.x > 0.0 && s.y > 0.0);
-        assert_eq!(crossing(Section::Arc, at(30.0, 4.0)), None);
-        assert_eq!(crossing(Section::Chord, at(30.0, 4.0)), None);
     }
 }

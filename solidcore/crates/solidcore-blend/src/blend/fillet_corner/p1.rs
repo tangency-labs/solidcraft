@@ -168,7 +168,6 @@ use crate::blend::fillet_standard_solver::p1::{
 };
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{p2 as curve2, Curve, CurveKind};
-use crate::curve::ellipse::Ellipse;
 use crate::curve::line::Line;
 use crate::error::blend::{
     BlendFailure, CornerInput, CornerPatchMiss, CornerShape, FilletSetUp, SolverFailure,
@@ -3123,8 +3122,7 @@ impl FilletCorner {
     /// line from S to W, where the seam meets the side edge running through it (that edge
     /// split at W's drop): the part with the rib's piece on the end face lies on
     /// `end_surface`, the other on `wall_surface`. The seam's line is the segment S W
-    /// (both on the line through W parallel to the axis, the seam's own line), or the arc
-    /// from S to W about [`SeamCap::seam_centre`] where the seam is a circle's. Each face is
+    /// (both on the line through W parallel to the axis, the seam's own line). Each face is
     /// made and oriented as [`FilletCorner::make_face_brep`] makes a one-surface face, its
     /// loop in the cap's sense; each keeps its definition (`keep_end_definition`) on its own
     /// boundary.
@@ -3322,13 +3320,6 @@ impl FilletCorner {
         }
         // the seam's two sides, with their NURBS forms: the End's definition keeps them
         let seam_side = |from: Point3, to: Point3| -> Result<Curve> {
-            if let Some(centre) = cap.seam_centre {
-                // the shorter arc of the seam's circle, through the point halfway round
-                let (a, b) = (from - centre, to - centre);
-                let half = (a + b).unitize()? * (0.5 * (a.length() + b.length()));
-                let arc = Ellipse::circle_from_3_points(env.k, from, centre + half, to, 3, false)?;
-                return Ok(Curve::from(arc));
-            }
             let mut line = Line::from_points(from, to, 3);
             line.make_nurb()?;
             Ok(Curve::from(line))
@@ -5112,7 +5103,7 @@ mod tests {
                 ..Kernel::default()
             };
             let h = 0.5_f64.sqrt();
-            let arc = Ellipse::circle_from_3_points(
+            let arc = crate::curve::ellipse::Ellipse::circle_from_3_points(
                 &k,
                 Point3::new(1.0, 0.0, 0.0),
                 Point3::new(h, h, 0.0),

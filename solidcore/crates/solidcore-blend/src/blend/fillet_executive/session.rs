@@ -5512,17 +5512,9 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             } else {
                 Vec::new()
             };
-            // Not the fork's (#44195): a round's End that passes onto the face its end face runs
-            // on into smoothly, where no End across both faces was built, is refused whether or
-            // not its edges on the end face alone could be made
-            if crate::blend::blend_corner::end::mixed_end_passes_onto_next_face(
-                k,
-                target,
-                pseudo,
-                corner,
-                &lookup,
-                cliff_overflow,
-            )? {
+            // Not the fork's (#44195): an End across its end face and the next one has no part in
+            // a cliff overflow's trim, and is refused there
+            if cliff_overflow && corner.across_faces.is_some() {
                 return Err(end_running_on_past_end_face(
                     k,
                     target,

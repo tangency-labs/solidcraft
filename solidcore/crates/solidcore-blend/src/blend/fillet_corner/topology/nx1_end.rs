@@ -2610,7 +2610,7 @@ impl FilletCorner {
                 sides,
                 self.tangency_tol_radians,
             ) {
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e) if e.is_cancelled() => return Err(e),
                 // a failure in the decision proves nothing: the corner is as before
                 Err(_) => None,
                 Ok(across) => across,
@@ -3344,7 +3344,6 @@ impl FilletCorner {
                     wall: se.wall,
                     seam_point: se.at,
                     seam_vertex,
-                    seam_centre: across.and_then(|across| across.arc_centre),
                 });
             }
 
