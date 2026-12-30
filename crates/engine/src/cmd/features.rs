@@ -9299,11 +9299,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // Read a pick before reference edges move it. A point that has no body frame can coincide
     // with an unrelated body's face in the definition state; look at placed geometry instead.
     let picked = if points.is_none() { picked_bodies(s, position) } else { None };
-    // Over an opening no body is under the position. It is then in the active component's frame, so
-    // only a body placed as that component is can be compared with it: any other part can have a
-    // face at the same numbers in its own frame, however far away it stands.
-    let comparable = (points.is_none() && picked.is_none() && crate::frames::placed(s) && (crate::frames::mapped() || at.is_some()))
-        .then(|| bodies_placed_as_active(s, crate::frames::mapped()));
     let can_snap = p.get("direction").is_some_and(|v| !v.is_null()) && (depth.is_some() || p.get("to").is_some());
     let world_position = || {
         if crate::frames::mapped() { solidcraft_doc::apply_point(&s.active_component_frame(), position) } else { position }
@@ -9313,6 +9308,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     } else {
         None
     };
+    // Over an opening no body is under the position. It is then in the active component's frame, so
+    // only a body placed as that component is can be compared with it: any other part can have a
+    // face at the same numbers in its own frame, however far away it stands.
+    let comparable = (points.is_none() && picked.is_none() && crate::frames::placed(s) && (crate::frames::mapped() || at.is_some()))
+        .then(|| bodies_placed_as_active(s, crate::frames::mapped()));
     // On a face, in the air or inside: decided on the exact faces, never the display mesh, whose
     // reach grows with the part (a start 6 mm over a 2 m plate would count as on its top), and on
     // the placed bodies where the position is in the world: a moved component's body is not where
@@ -9384,15 +9384,17 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 } else {
                     &named
                 };
-                let mut st = s.model.state();
-                if let Some(names) = comparable.as_ref().filter(|_| scope.is_empty()) {
-                    std::sync::Arc::make_mut(&mut st).bodies.retain(|b| names.contains(&b.name));
-                }
-                let d = solidcraft_doc::hole_direction_at(&st, position, scope).ok_or_else(|| {
+                let sketch = points.as_ref().map(|(sp, _, _)| sp.sketch.0);
+                let (st, at, scope, frame) = hole_direction_place(s, position, sketch, at.is_some(), picked.as_deref(), scope)?;
+                let d = solidcraft_doc::hole_direction_at(&st, at, &scope).ok_or_else(|| {
                     // A mesh body has no faces: name it and the way out, not `direction` (#31200).
-                    let why = solidcraft_doc::construct::mesh_pick_refusal(&st, position);
+                    let why = solidcraft_doc::construct::mesh_pick_refusal(&st, at);
                     bad(cmd, why.as_deref().unwrap_or("no face at `position`; give `direction`"))
                 })?;
+                let d = match frame.as_ref().and_then(solidcraft_doc::mat_inverse) {
+                    Some(inverse) => solidcraft_doc::apply_vector(&inverse, d),
+                    None => d,
+                };
                 (solidcraft_doc::dir_expr(d), d)
             }
         },
@@ -9929,6 +9931,52 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
     let st = s.model.state();
     let body = body_with_face_at(&st, p, |b| picked.is_none_or(|names| names.contains(&b.name)))?;
     (s.doc.model_body_component(body) != s.active_component).then(|| body.name.clone())
+}
+
+/// Where the faces around a hole's `position` tell the way it drills: the model, the point in it,
+/// the bodies whose faces count first, and the frame a direction found there is turned out of.
+///
+/// On a face of its own part that is the part's own frame. Over an opening the nearest faces are
+/// looked for around the point, and each part's own frame puts other parts somewhere else, so they
+/// are looked for where the model shows them. `sketch` is the sketch of a Single hole's point, and
+/// `typed` says the position was given as expressions.
+#[allow(clippy::type_complexity)]
+fn hole_direction_place(
+    s: &Session,
+    position: Vec3,
+    sketch: Option<u64>,
+    typed: bool,
+    picked: Option<&[String]>,
+    scope: &[String],
+) -> crate::Result<(std::sync::Arc<solidcraft_doc::ModelState>, Vec3, Vec<String>, Option<solidcraft_doc::Mat>)> {
+    let st = s.model.state();
+    let mapped = crate::frames::mapped();
+    let known = match sketch {
+        Some(id) => s.doc.feature(id).is_some_and(|f| f.component == s.active_component),
+        None => mapped || typed,
+    };
+    if !known || !crate::frames::placed(s) {
+        return Ok((st, position, scope.to_vec(), None));
+    }
+    let own: Vec<String> = super::face::bodies_holding(&st, position)
+        .into_iter()
+        .filter(|name| match picked {
+            Some(names) => names.contains(name),
+            None => st.body(name).is_some_and(|b| s.doc.model_body_component(b) == s.active_component),
+        })
+        .collect();
+    if !own.is_empty() {
+        let scope = if scope.is_empty() { own } else { scope.to_vec() };
+        return Ok((st, position, scope, None));
+    }
+    let frame = match crate::frames::picked_frame(position) {
+        Some(frame) if picked.is_some() => frame,
+        _ if sketch.is_some() || mapped => s.active_component_frame(),
+        _ => solidcraft_doc::IDENTITY,
+    };
+    let scoped: Vec<&str> = st.bodies.iter().filter(|b| scope.contains(&b.name)).map(|b| b.definition_name()).collect();
+    let shown = s.body_frames().iter().filter(|(_, own, _)| scoped.contains(&own.as_str())).map(|(world, _, _)| world.clone()).collect();
+    Ok((s.world_state()?, solidcraft_doc::apply_point(&frame, position), shown, Some(frame)))
 }
 
 /// The bodies shown in the active component's frame (the world's, when the running command's points

@@ -243,7 +243,7 @@ pub(super) fn bodies_on_boundary_nth(st: &solidcraft_doc::ModelState, p: Vec3, n
 }
 
 /// The bodies whose exact boundary holds `p`, in model order.
-fn bodies_holding(st: &solidcraft_doc::ModelState, p: Vec3) -> Vec<String> {
+pub(super) fn bodies_holding(st: &solidcraft_doc::ModelState, p: Vec3) -> Vec<String> {
     st.bodies
         .iter()
         .filter(|b| near_bounds(b, p))
