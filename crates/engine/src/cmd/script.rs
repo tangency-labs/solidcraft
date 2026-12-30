@@ -108,16 +108,23 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().insert_feature(feature, params)?;
     // A length typed as arithmetic without a unit (`1/4`, `w+1`) keeps the size it had in a design
     // with other units, as a pasted feature's does (#43131). Its parameters are this design's.
+    let mut other_size = None;
     if let Some(units) = units.filter(|units| *units != s.doc.units) {
         let values = s.doc.param_values().0;
-        if let Some(added) = s.doc_mut().feature_mut(id) {
-            super::clipboard_foreign::keep_foreign_units(&mut added.kind, &units, &values);
+        let added = s.doc_mut().feature_mut(id);
+        let left = added.map(|added| super::clipboard_foreign::keep_foreign_units(&mut added.kind, &units, &values)).unwrap_or_default();
+        if !left.is_empty() {
+            let left = left.iter().map(|e| format!("`{e}`")).collect::<Vec<_>>().join(", ");
+            other_size = Some(format!(
+                "{left} was typed in a design whose unit is {units}, and is read in {} here, so the size may differ: give its numbers a unit",
+                s.doc.units
+            ));
         }
     }
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
-    let said: Vec<String> = dropped.into_iter().chain(r.and_then(|r| r.warning.clone())).collect();
+    let said: Vec<String> = dropped.into_iter().chain(other_size).chain(r.and_then(|r| r.warning.clone())).collect();
     let reply = AddResult {
         feature: id,
         name,
@@ -1775,8 +1782,11 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
             }
             arg.insert("frame".into(), Value::Object(frame));
         }
-        Snap::Point { point, z, x } => {
+        Snap::Point { point, z, x, slot_faces } => {
             arg.insert("point".into(), json!(world(*point)));
+            if let Some(names) = slot_faces {
+                arg.insert("slot_faces".into(), json!(names));
+            }
             if let Some(z) = z {
                 arg.insert("z".into(), json!(dir(*z)));
             }

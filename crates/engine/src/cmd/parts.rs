@@ -3263,11 +3263,10 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     // The part's −z (its shank) mates with the seat's outward z; flipped, its +z does.
-    let part_z = if flip { [0.0, 0.0, 1.0] } else { [0.0, 0.0, -1.0] };
+    let part_z = if flip { Vec3::Z } else { Vec3::new(0.0, 0.0, -1.0) };
     if !seats.is_empty() {
         // The first hole has the placement the component came with; each further hole places the
-        // same part again. All are made before any is seated, while each is still at the part's
-        // own origin, where the joint below takes the part's seating point to be.
+        // same part again. All are made before any is seated.
         let (occurrences, joints) = leaving_evaluation(s, SEATING, |s| {
             let mut occurrences = vec![occ];
             for _ in 1..seats.len() {
@@ -3290,13 +3289,17 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 // drill is narrower and the cone goes higher. With no bore known, there is no move.
                 // A wood screw's cone is seated the same way, so in a countersink only as wide as its
                 // head its rim stands proud of the face by the rim's height.
-                let at_rim = [0.0, 0.0, countersunk_seat(&sh, wall.radius).unwrap_or(0.0)];
+                let at_rim = Vec3::new(0.0, 0.0, countersunk_seat(&sh, wall.radius).unwrap_or(0.0));
                 // On a flat face: seated at the picked point, its z the face's outward normal.
                 let host = match seat_origin {
                     SeatOrigin::Named(origin) => origin,
                     SeatOrigin::At(flat) => wall.origin(&h, flat),
                 };
-                let part = json!({"occurrence": o, "point": at_rim, "z": part_z});
+                // The joint reads its origins in the world, and the part stands wherever the component
+                // it is made in does: moved or turned, as an aligned sub-assembly is (#42887).
+                let placed = world_of(s, *o);
+                let (seat_at, seat_z) = (solidcraft_doc::apply_point(&placed, at_rim), solidcraft_doc::apply_vector(&placed, part_z));
+                let part = json!({"occurrence": o, "point": [seat_at.x, seat_at.y, seat_at.z], "z": [seat_z.x, seat_z.y, seat_z.z]});
                 let mut joint = json!({"type": "rigid", "a": host, "b": part, "name": seat});
                 if let Some(offset) = offset {
                     joint["offset"] = offset.clone();
@@ -4604,7 +4607,7 @@ fn reseat_countersunk(s: &mut Session, st: &solidcraft_doc::ModelState, comp: u6
     let doc = &s.doc;
     // The new seat of `o`, held against `host`, where it is on the part at the old size's seat.
     let reseated = |o: &JointOrigin, host: &JointOrigin| -> Option<f64> {
-        let Snap::Point { point, z: Some(z), x: None } = &o.snap else { return None };
+        let Snap::Point { point, z: Some(z), x: None, slot_faces: None } = &o.snap else { return None };
         let on_part = doc.occurrences.iter().any(|x| x.id == o.part() && x.component == comp);
         if !on_part || point.x != 0.0 || point.y != 0.0 || z.x != 0.0 || z.y != 0.0 || z.z.abs() != 1.0 {
             return None;

@@ -1049,6 +1049,67 @@ fn crossing_bosses_shell_but_at_the_wall_where_their_insets_touch() {
     }
 }
 
+/// solidcraft#18284: a cylinder D 100, h 50 with bosses r 10, h 20 in a row on top, each
+/// overlapping the next, shelled closed by a wall as thick as their radius or a little thicker.
+/// No point of the bosses lies deeper than 10 under their sides, so they hold no hollow and
+/// stay solid. Two of them, sides and tops, are more than half of the body's few faces, so they
+/// come off only where they are proved thin. That proof measured the sides by their control
+/// hulls, which reach past the radius, and across the axes and the foot's chords only: every
+/// such shell with a wall under about 1.02 radii was refused, and thicker ones too where the row
+/// was turned. By hand: the cylinder, 125000 pi, and the bosses, 20 U, less the cylinder's
+/// hollow, pi (50 - t)^2 (50 - 2t). U is the area of the discs, each lens counted once: with
+/// L(d) = 200 acos(d / 20) - d sqrt(400 - d^2) / 2, U = 200 pi - L(d) for two, 300 pi - 2 L(18)
+/// for three 18 apart.
+#[test]
+#[allow(clippy::disallowed_methods)] // the turn places the test bodies, not ops geometry
+fn thin_bosses_that_overlap_in_a_row_stay_solid_on_a_round_body() {
+    all_fixes();
+    let row = |n: usize, apart: f64, turn: f64| {
+        let (sin, cos) = det::sin_cos(turn);
+        let mut b = make_cylinder([0.0; 3], 50.0, 50.0).unwrap();
+        for i in 0..n {
+            // about the middle of the row
+            let at = apart * (i as f64 - (n - 1) as f64 / 2.0);
+            let boss = make_cylinder([at * cos, at * sin, 50.0], 10.0, 20.0).unwrap();
+            b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    };
+    for (n, apart, discs) in [
+        (2, 18.0, 616.573_349_342_438_3),
+        (2, 19.9999, 628.318_526_501_590_4),
+        (3, 18.0, 918.987_433_325_897_2),
+    ] {
+        for turn in [0.0, 0.7] {
+            for t in [10.0, 10.1, 13.0] {
+                let b = row(n, apart, turn);
+                let want =
+                    125_000.0 * PI + 20.0 * discs - PI * (50.0 - t) * (50.0 - t) * (50.0 - 2.0 * t);
+                shells_to(
+                    &b,
+                    &[],
+                    t,
+                    want,
+                    &format!("{n} bosses {apart} apart, turned {turn}"),
+                );
+            }
+        }
+    }
+    // three about one point, 9 from it: that point is 10.76 from their sides, deeper than the
+    // wall, so they are not proved thin
+    let mut b = make_cylinder([0.0; 3], 50.0, 50.0).unwrap();
+    for turn in [0.0, 2.0 * PI / 3.0, 4.0 * PI / 3.0] {
+        let (sin, cos) = det::sin_cos(turn);
+        let boss = make_cylinder([9.0 * cos, 9.0 * sin, 50.0], 10.0, 20.0).unwrap();
+        b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+    }
+    assert!(shell(&b, &order(&b), &[], -10.0).is_err());
+}
+
 /// solidcraft#18284: overlapping bosses on a round body D 100, h 50, whose insets the wall
 /// parts. The hollow is the body's own without them, pi (50 - t)^2 (50 - 2t) (open at the
 /// bottom 50 - t high), and in each boss of radius r above t a column pi (r - t)^2, as long as
@@ -4969,33 +5030,30 @@ fn a_shell_moves_a_balls_rim_past_its_poles() {
 }
 
 /// A ball r 5 centred on a corner of the block of
-/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined: placed about its rims'
-/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, and gives no
-/// such body: the two faces whose offsets part, and a gap past what the kernel joins
-/// (solidcraft#37063).
+/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined, is placed about its rims'
+/// axis. That left its old poles on its face as vertices no edge ends at, 1 mm off the face once
+/// it moved, and the shell was refused (solidcraft#37063); they go with the old seam
+/// (solidcraft#41978).
+///
+/// The wall is what lies within 1 of the outside, so the room is the block less 1 all round and
+/// the ball of radius 4 about the same corner. With the ball's centre as the origin that block is
+/// the octant from (1, 1, 1) out, and the ball reaches no other side of it. A ball of radius `r`
+/// takes from the octant from `(a, a, a)` out, summed over its flat sections of radius
+/// `q = sqrt(r^2 - w^2)`, `(q^2 (asin(t / q) - asin(a / q))) / 2 - a (t - a)`, `t = sqrt(q^2 - a^2)`:
+/// an eighth of it for `a = 0`, and 7.342830159573 for `r = 4`, `a = 1` (Gauss's rule, the same at 80
+/// and at 200 points).
 #[test]
-fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
+fn a_ball_on_the_corner_of_a_block_shells_to_its_volume() {
     all_fixes();
     let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
     let ball = make_sphere([30.0, -20.0, 30.0], 5.0).unwrap();
     let b = crate::boolean::boolean(blk, ball, crate::BooleanOp::Union)
         .unwrap()
         .unwrap();
-    let e = shell_with(&b, &order(&b), &[], -1.0, Contract::Closed).unwrap_err();
-    assert!(
-        matches!(
-            &e,
-            Error::OffsetRefused {
-                face: Some(face),
-                why: crate::OffsetRefusal::LoopGapOpen {
-                    beside: Some(beside),
-                    off,
-                    tolerance,
-                },
-            } if face != beside && off > tolerance
-        ),
-        "{e}"
-    );
+    let whole = |r: f64| 4.0 / 3.0 * PI * r * r * r;
+    let outside = 72000.0 + whole(5.0) * 7.0 / 8.0;
+    let room = 58.0 * 38.0 * 28.0 + whole(4.0) - 7.342_830_159_573;
+    shells_to(&b, &[], 1.0, outside - room, "a ball on the corner");
 }
 
 /// The half space `n . (p - at) >= 0` as a box, `n` being `(1, 0, -lean)` turned by `turn`
