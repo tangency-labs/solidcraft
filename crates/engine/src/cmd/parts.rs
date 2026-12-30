@@ -78,7 +78,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          flip?: bool (default false: turned over, head into the material with at, +z against direction \
          with point; each of placements turned over about its own x axis, its +x kept); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow, washer_large: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
-         turns); auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
+         turns); offset?: mm or an expression, with at or picks: how far the part is moved out of the face along its hole, negative into it; auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
          take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5; capped at the \
          tapped layer's depth, with a warning) without passing a blind \
          tapped hole's floor less two thread pitches (bottoming clearance), or, with no thread, with through_bolt?: bool, clears a nut and two pitches; washer_thickness_mm? (default 0) is the thickness of a washer not placed in the model, added under the head (ignored, with a warning, when the pick is on a placed washer); \
@@ -3051,7 +3051,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let grade = grade_param(p, cmd, &family)?;
     let mode = thread_mode(p, cmd, &family, ThreadMode::Cosmetic)?;
     check_turns(&family, &sh, mode).map_err(|e| bad(cmd, e))?;
-    let auto = stack::Opts::parse(p, cmd)?;
+    let mut auto = stack::Opts::parse(p, cmd)?;
     // A pick on a hole's rim also touches its end face: step onto the wall just inside the rim.
     // Each hole's occurrence is found before the part exists, so a pick off every body fails the
     // insert before anything is made.
@@ -3060,6 +3060,15 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let has_picks = p.get("picks").is_some_and(|v| !v.is_null());
     if has_at && has_picks {
         return Err(bad(cmd, "pass `picks` or `at`, not both"));
+    }
+    // How far each seat's joint moves the part along its hole. An expression is kept in the joint, so the part follows
+    // the parameters it names.
+    let offset = p.get("offset").filter(|v| !v.is_null());
+    if let Some(v) = offset {
+        if !has_at && !has_picks {
+            return Err(bad(cmd, "`offset` is along the hole a part is seated in: it needs `at` or `picks`"));
+        }
+        auto.offset = super::joints::value(s, v, false, cmd)?;
     }
     // `placements` is read whole before anything is made: a bad pose fails the insert first.
     let poses = placement_poses(p, flip, cmd)?;
@@ -3111,6 +3120,10 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             };
             add_seat(&mut seats, i, host, wall, SeatOrigin::At(flat));
         }
+    }
+    // An empty list of holes makes the part free at the origin, where an offset would be lost without a word.
+    if offset.is_some() && seats.is_empty() {
+        return Err(bad(cmd, "`offset` is along the hole a part is seated in: `at` or `picks` has no hole"));
     }
     // `auto_length`: the length the holes' stacks ask for, where no `length` is given.
     let (mut auto_length, mut warnings) = (None, Vec::new());
@@ -3214,7 +3227,11 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                     SeatOrigin::At(flat) => wall.origin(&h, flat),
                 };
                 let part = json!({"occurrence": o, "point": at_rim, "z": part_z});
-                let j = run(s, "joint.create", json!({"type": "rigid", "a": host, "b": part, "name": seat}))?;
+                let mut joint = json!({"type": "rigid", "a": host, "b": part, "name": seat});
+                if let Some(offset) = offset {
+                    joint["offset"] = offset.clone();
+                }
+                let j = run(s, "joint.create", joint)?;
                 joints.push(j["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint has no id"))?);
             }
             Ok((occurrences, joints))
@@ -7254,6 +7271,65 @@ mod tests {
         assert_eq!(old.thread, None);
     }
 
+    /// Insert Fastener's `offset` (#31199) moves the part along its hole, out of the face for a positive one and into it
+    /// for a negative one: in both holes picked, turned over, and with a countersunk head. An expression stays in the
+    /// joint, so a set screw follows the thickness it was written from. Without a hole there is nothing to move along.
+    #[test]
+    fn an_offset_moves_a_fastener_along_its_hole() {
+        let plate = || {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "gap", "expression": "4 mm"}));
+            run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "body_name": "Plate"}));
+            for x in [15, 45] {
+                run(&mut s, "solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4}));
+            }
+            s
+        };
+        let heights = |s: &Session, r: &Value| -> Vec<f64> {
+            let ids = r["occurrences"].as_array().cloned().unwrap_or_default();
+            ids.iter().filter_map(Value::as_u64).map(|id| s.occurrence_placement(&[id]).unwrap().world[3][2]).collect()
+        };
+        let near = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+        let at = json!([[18.2, 15, 10], [48.2, 15, 10]]);
+        for (offset, flip, want) in [(json!(0), false, 10.0), (json!(-3), false, 7.0), (json!("gap - 1 mm"), false, 13.0), (json!(2.5), true, 12.5)] {
+            let mut s = plate();
+            let r =
+                run(&mut s, "parts.fastener", json!({"family": "set_screw", "size": "M6", "length": 8, "at": at, "offset": offset, "flip": flip}));
+            assert!(near(&heights(&s, &r), &[want, want]), "{offset} {flip}: {:?} for {want}", heights(&s, &r));
+        }
+
+        // From the face down past the gap, less the screw's own length: its tip stays on what lies under the plate.
+        let mut s = plate();
+        let r = run(&mut s, "parts.fastener", json!({"family": "set_screw", "size": "M6", "length": 8, "at": at, "offset": "8 mm - (10 mm + gap)"}));
+        assert!(near(&heights(&s, &r), &[4.0, 4.0]), "{:?}", heights(&s, &r));
+        run(&mut s, "parameters.change", json!({"name": "gap", "expression": "1 mm"}));
+        assert!(near(&heights(&s, &r), &[7.0, 7.0]), "both follow the parameter: {:?}", heights(&s, &r));
+
+        // A countersunk head keeps its own seat, and the offset counts from there.
+        let head = |offset: f64| {
+            let mut s = plate();
+            let screw = json!({"family": "countersunk_socket_screw", "size": "M6", "length": 20, "at": [18.2, 15, 10], "offset": offset});
+            let r = run(&mut s, "parts.fastener", screw);
+            heights(&s, &r)[0]
+        };
+        assert!((head(1.5) - head(0.0) - 1.5).abs() < 1e-6);
+
+        let mut s = plate();
+        for wrong in [
+            json!({"offset": 2}),
+            json!({"offset": 2, "point": [0, 0, 0]}),
+            json!({"offset": 2, "at": []}),
+            json!({"offset": 2, "picks": []}),
+            json!({"offset": "nothing * 2", "at": at}),
+            json!({"offset": true, "at": at}),
+        ] {
+            let mut p = json!({"family": "set_screw", "size": "M6", "length": 8});
+            p.as_object_mut().unwrap().extend(wrong.as_object().unwrap().clone());
+            assert!(s.execute("parts.fastener", &p).is_err(), "{p}");
+        }
+        assert!(s.doc.occurrences.is_empty(), "a refused call makes nothing");
+    }
+
     /// #12150: `flip` turns a seated part over (head into the hole, shank out of the face) and a
     /// part placed at a point against `direction`; the reply reports the direction chosen.
     #[test]
@@ -8479,6 +8555,8 @@ mod tests {
         assert_eq!(screw(json!({"auto_length": true})).0, Some(16.0));
         // A washer under the head is clamped too: 5 + 3 + 12 = 20 mm.
         assert_eq!(screw(json!({"auto_length": true, "min_engagement_d": 2, "washer_thickness_mm": 3})).0, Some(20.0));
+        // Sunk 10 mm, past the plate into the thread: 9 mm engage from where the screw starts, not from the plate (#31199).
+        assert_eq!(screw(json!({"auto_length": true, "offset": -10})).0, Some(10.0));
         // Without it, and with an explicit length, nothing changes.
         let (length, r) = screw(json!({"min_engagement_d": 3}));
         assert_eq!((length, r.get("length_mm"), r.get("warnings")), (Some(16.0), None, None), "{r}");
