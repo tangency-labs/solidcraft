@@ -1751,7 +1751,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             if design {
                 message.to_string()
-            } else if let Some(why) = solidcraft_io::step_package::unread_kind(path) {
+            } else if let Some(why) = solidcraft_io::step_package::unread_kind(path).or_else(|| tiff_advice(path)) {
                 format!("{path}: {why}")
             } else {
                 match std::path::Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
@@ -3336,6 +3336,17 @@ fn material_library_advice(path: &str) -> Option<EngineError> {
     Some(EngineError::Other(format!("{path}: this is a material library, which holds only the materials of an OBJ model. {open}")))
 }
 
+/// For a TIFF, the usual file of an elevation map (GeoTIFF): that SolidCraft doesn't read it, and
+/// that a mesh of the terrain, made in another program, can be inserted instead (#36432). `None`
+/// for any other extension.
+fn tiff_advice(path: &str) -> Option<&'static str> {
+    let extension = std::path::Path::new(path).extension()?.to_str()?;
+    ["tif", "tiff"].iter().any(|tiff| extension.eq_ignore_ascii_case(tiff)).then_some(
+        "SolidCraft can't open TIFF files, and so no elevation map (GeoTIFF) either. For a terrain, make a mesh of it in another program \
+         and bring that in with Insert Mesh (STL, OBJ, PLY, 3MF or GLB), or install an importer plugin that reads this format (Preferences › Plugins)",
+    )
+}
+
 /// Whether `path`, one the caller may read, names nothing at all: not a file that is there and
 /// cannot be reached.
 fn nothing_at(path: &str) -> bool {
@@ -3377,6 +3388,12 @@ fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError 
         return EngineError::Other(format!(
             "{path}: this is a SolidCraft drawing template, not a design. Make a drawing from it (Create Drawing › Browse templates, or drawing.create with `template`), or use Apply Drawing Template on an open drawing"
         ));
+    }
+    if let Some(why) = tiff_advice(path) {
+        return EngineError::Other(match solidcraft_io::vfs::check(path) {
+            Ok(()) => format!("{path}: {why}"),
+            Err(refusal) => refusal.to_string(),
+        });
     }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
