@@ -2447,9 +2447,9 @@ fn polish(
 }
 
 /// The damping of [`settle_double_roots`]' step, between the squared slopes of what it settles
-/// (`t² / r²` for a joint `t` off along a round of radius `r`: 1e-11 and up where LM stops) and
-/// those the difference quotients' rounding gives a direction the constraints leave free (about
-/// 1e-18).
+/// (`t² / r²` for a joint `t` off along a round of radius `r`: where LM stops, 5e-10 mm / `r` or
+/// more, so 1e-11 on a 50 mm round) and those the difference quotients' rounding gives a direction
+/// the constraints leave free (about 1e-18).
 const DOUBLE_ROOT_DAMPING: f64 = 1e-14;
 
 /// Put what the constraints hold only at a double root where they hold it. A line's end on a
