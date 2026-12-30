@@ -7742,12 +7742,15 @@ fn offset_face_moves_a_flank_whose_last_edge_is_half_a_turn() {
 /// of the `h / P` turns; here the first flank gives it. The nut with chamfered ends is summed over the
 /// chamfers' height instead, with the thread's profile cut off at the cone's radius. Each volume is over
 /// 5e-4 of itself away from the one before the move.
+///
+/// A second Offset Face of the carried flank comes last. An offset and a move along the axis commute, so
+/// the volume is that of one flank offset by both distances and carried by the same `z`.
 #[test]
 fn move_face_carries_a_flank_that_offset_face_moved() {
-    for (designation, width, height, radius, chamfer, distance, rise, want) in [
-        ("M20x2.5", 34.0, 15.28, 8.646_835, 0.0, 0.0274, 0.0792, 13_607.514_30),
-        ("M64x6", 104.4, 40.744, 28.752_405, 0.0, -0.0564, 0.2553, 328_157.094_80),
-        ("M16x2", 27.6, 8.377, 6.917_468, 1.642, -0.0145, 0.0136, 4_865.438_82),
+    for (designation, width, height, radius, chamfer, distance, rise, want, again, last) in [
+        ("M20x2.5", 34.0, 15.28, 8.646_835, 0.0, 0.0274, 0.0792, 13_607.514_30, 0.05, 13_635.454_72),
+        ("M64x6", 104.4, 40.744, 28.752_405, 0.0, -0.0564, 0.2553, 328_157.094_80, 0.12, 328_740.538_96),
+        ("M16x2", 27.6, 8.377, 6.917_468, 1.642, -0.0145, 0.0136, 4_865.438_82, 0.04, 4_872.709_77),
     ] {
         let mut s = Session::default();
         let half = width / 2.0;
@@ -7773,6 +7776,9 @@ fn move_face_carries_a_flank_that_offset_face_moved() {
         run(&mut s, "solid.transform_face", json!({"body": "Nut", "face": face, "translate": [0, 0, rise]}));
         let got = exact_volume(&s, "Nut");
         assert!((got - want).abs() < 5e-7 * want, "{designation}: {got} for {want}");
+        run(&mut s, "solid.offset_face", json!({"body": "Nut", "faces": [face], "distance": again}));
+        let got = exact_volume(&s, "Nut");
+        assert!((got - last).abs() < 5e-7 * last, "{designation}, offset again: {got} for {last}");
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{designation}: {:?}", s.model.results);
     }
 }
