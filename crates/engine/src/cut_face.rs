@@ -27,6 +27,8 @@ use crate::{SectionPlane, SectionState, Sel, Session, section_cuts};
 pub(crate) const SECTION_JOIN: f64 = 1e-6;
 /// How far off the section's plane a picked point may be (mm).
 const ON_PLANE: f64 = 0.01;
+/// Why a design keeps no cut face.
+pub(crate) const NOT_KEPT: &str = "a cut face goes with the section on show, which is not saved with the design";
 /// How many bodies' cuts are kept, besides those of the picked cut faces.
 const KEPT: usize = 24;
 
