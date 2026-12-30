@@ -325,10 +325,11 @@ pub(crate) fn tapered_sheet(
 /// start and each region's [`Taper`] from there, as a kernel is asked for them. Refused with the
 /// inputs [`crate::extrude_sheet_tapered`] refuses before it builds a region: with those of the
 /// frame, the ends and the loops, a distance of zero, an angle out of range and a region with no
-/// area.
+/// area. Every region is checked here at once; solidcore's own checks each as it builds it.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] naming the input refused.
+/// [`KernelError::Invalid`] naming the input refused; [`KernelError::Failed`] where the kernel gives
+/// no tolerance to tell an area by.
 pub fn extrude_sheet_tapered(
     plane: &Plane,
     regions: &[Region2],
@@ -346,11 +347,13 @@ pub fn extrude_sheet_tapered(
 /// `to_thickness` at `to`: the thickness where it is the same all over the sheet (a plain
 /// [`crate::thicken`]'s), `None` where it varies. Refused unless the points are apart, the
 /// thickness stays on one side of zero on the sheet and, where it varies, the sheet is open and its
-/// faces lie on one plane, turned one way. A body another kernel holds answers from that kernel,
-/// but for its reach along a line that is not an axis, which solidcore measures.
+/// faces lie on one plane, turned one way. Of a body another kernel holds no record is read where
+/// that kernel gives its box, its faces' planes and whether it is a sheet, but for the reach along
+/// a line that is not an axis, which solidcore measures on its own form of the body.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] naming the input refused, or a mesh body.
+/// [`KernelError::Invalid`] naming the input refused, or a mesh body; [`KernelError::Failed`] where
+/// the sheet's reach can't be measured.
 pub fn thicken_tapered(body: &crate::Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64) -> Result<Option<f64>> {
     use crate::thicken_taper::{Asked, asked};
     body.brep_query("thicken", || {

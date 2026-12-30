@@ -1257,8 +1257,8 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// region), without the caps: one surface body facing out of the regions. `plane` is the one
     /// the regions stand on, already moved to where the walls start: each [`crate::Taper`] runs
     /// from 0 (the region as drawn) to the height, along the normal or against it as its
-    /// `dir_sign` says, with no foot. The router has checked the inputs: every loop closes, the
-    /// angle is under a right angle and the height is not zero.
+    /// `dir_sign` says, with no foot. The router has checked the inputs: every loop closes and
+    /// encloses an area, the angle is under a right angle and the height is not zero.
     ///
     /// Held by this kernel, with its history over no operands: each wall comes from the profile
     /// segments it stands on, numbered through the regions in order (each its outer loop, then its
@@ -1448,10 +1448,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// plane and face one way, and the thickness varies and stays on one side of zero on all of it.
     /// One that is the same all over the sheet is asked of [`HeldKernel::thicken`].
     ///
-    /// Held by this kernel, with its history over `[body]`: the skin in front is the offset of
-    /// every face of the sheet, and the skin behind it is those faces themselves (moved, when
-    /// `symmetric`). A slab cut back by the skin's plane has to say so itself, since the cut's own
-    /// history names the cutting plane there. `None`: the router runs solidcore's.
+    /// Held by this kernel, with its history over `[body]`. To one side, the skin away from the
+    /// sheet is the offset of every face of the sheet, whichever side that is, and the skin on the
+    /// sheet is those faces themselves. When `symmetric`, the skin the normals point to is the
+    /// offset and the one behind it the faces, moved. A slab cut back by the skin's plane has to
+    /// say so itself, since the cut's own history names the cutting plane there. `None`: the
+    /// router runs solidcore's.
     fn thicken_tapered(
         &self,
         _body: &dyn HeldBody,
