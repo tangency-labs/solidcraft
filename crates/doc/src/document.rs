@@ -9339,6 +9339,10 @@ pub struct Document {
     /// it saves.
     #[serde(default, skip_serializing_if = "Visibility::is_empty")]
     pub visibility: Visibility,
+    /// Per-placement Browser order. A top-level key survives a save in an older
+    /// build even if it removes the last visibility setting it understands.
+    #[serde(default, skip_serializing_if = "crate::placement_order::Orders::is_empty")]
+    pub placement_orders: crate::placement_order::Orders,
     /// Kept at the top level so older builds preserve these paths even when an edit removes
     /// the last setting they know about and they omit the whole visibility record.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -9396,6 +9400,9 @@ impl PartialEq for Document {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Visibility {
+    /// Live Browser order. The design carries it at the top level on disk.
+    #[serde(skip)]
+    pub placement_orders: crate::placement_order::Orders,
     /// Bodies by name.
     pub hidden_bodies: Vec<String>,
     /// Exact occurrence placements hidden with all descendants.
@@ -9494,7 +9501,8 @@ impl Visibility {
 impl Visibility {
     /// Nothing hidden or shown one by one (the default view).
     pub fn is_empty(&self) -> bool {
-        self.hidden_bodies.is_empty()
+        self.placement_orders.is_empty()
+            && self.hidden_bodies.is_empty()
             && self.hidden_occurrences.is_empty()
             && self.hidden_origin.is_empty()
             && self.hidden_sketches.is_empty()
@@ -9828,12 +9836,14 @@ impl Document {
     /// Move the saved view into the session, where the sketch eyes and paths travel together.
     pub fn take_visibility(&mut self) -> Visibility {
         let mut view = std::mem::take(&mut self.visibility);
+        view.placement_orders = std::mem::take(&mut self.placement_orders);
         view.hidden_sketch_copies.append(&mut self.hidden_sketch_copies);
         view
     }
 
     /// Store the view in the design for saving. See [`Self::hidden_sketch_copies`].
     pub fn set_visibility(&mut self, mut view: Visibility) {
+        self.placement_orders = std::mem::take(&mut view.placement_orders);
         self.hidden_sketch_copies = std::mem::take(&mut view.hidden_sketch_copies);
         self.visibility = view;
     }
@@ -10036,6 +10046,7 @@ impl Document {
             design_notes: Default::default(),
             visibility: Visibility::default(),
             hidden_sketch_copies: Default::default(),
+            placement_orders: Default::default(),
             weld_sequence: Vec::new(),
             drawings: Vec::new(),
             plugin_data: Default::default(),
@@ -10587,6 +10598,7 @@ impl Document {
             design_notes,
             visibility,
             hidden_sketch_copies,
+            placement_orders,
             weld_sequence,
             drawings,
             plugin_data,
@@ -10605,6 +10617,7 @@ impl Document {
                 || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
             && *visibility == other.visibility
             && *hidden_sketch_copies == other.hidden_sketch_copies
+            && *placement_orders == other.placement_orders
             && *view_frame == other.view_frame
             && *home_view == other.home_view
             && *named_views == other.named_views
