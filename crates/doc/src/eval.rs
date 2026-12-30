@@ -41509,7 +41509,7 @@ fn trim_to_plane(tools: Vec<Traced>, face_plane: &Plane, plane: &Plane, start: f
 /// again by its point, by an exact point inside each.
 ///
 /// # Errors
-/// The kernel's refusal; with points, a wall it can place none in: no wall is left behind unsaid.
+/// The kernel's refusal; with points, a wall it can place none in.
 fn walls_moved(b: &ModelBody, open: &std::collections::HashSet<Option<usize>>, by_point: bool, distance: f64) -> kernel::Result<Body> {
     let walls: Vec<usize> = (0..b.body.face_count()).filter(|f| !open.contains(&Some(*f))).collect();
     if !by_point
@@ -41580,10 +41580,12 @@ fn point_naming(b: &ModelBody, f: usize, chain: &[usize]) -> kernel::Result<Vec3
     let over = b.body.area_samples(b.body.size() / ACROSS, MOST, kernel::api::AreaPart::ALL)?;
     let near = std::iter::once(inside).chain(over.points.iter().filter(|p| p.face == f).map(|p| p.point.into()));
     let on = near.filter_map(|p| Some(nearest(p, Members::Faces(&[f]))?.to)).filter(names);
-    let clear = on.filter_map(|p| Some((nearest(p, Members::Edges(&edges))?.distance, p))).filter(|(away, _)| *away > tolerance);
+    // (all may be on its edges: the kernel finds no nearest place inside some corner patches)
+    let clear = on.filter_map(|p| Some((nearest(p, Members::Edges(&edges))?.distance, p)));
+    let of_chain = |g: Option<usize>| g.is_some_and(|g| chain.contains(&g));
     match clear.max_by(|a, b| a.0.total_cmp(&b.0)) {
         Some((_, p)) => Ok(p),
-        None if face_index_at(b, inside).is_some_and(|g| chain.contains(&g)) => Ok(inside),
+        None if of_chain(b.body.nearest_face(inside).map(|(_, g)| g)) && of_chain(face_index_at(b, inside)) => Ok(inside),
         None => Err(kernel::KernelError::Invalid(format!(
             "Tangent Chain reaches a face at {inside} that a point can't tell from the face beside it; turn it off and pick the faces to take"
         ))),

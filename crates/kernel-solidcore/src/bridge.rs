@@ -261,7 +261,7 @@ pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> R
 /// minutes on an edge and leave it undecided. So a round's edge is smooth where the blend's own test
 /// finds it so ([`crate::blend::found_smooth`]), as [`crate::smooth_picks`] reads it, and at any other
 /// the faces' exact normals are compared at [`PLACES`] places along it. An edge whose points lie a
-/// little off its faces has no normals there: the blend's test decides, then the kernel.
+/// little off its faces has few normals or none: the blend's test decides, then the kernel.
 fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::collections::BTreeSet<usize>> {
     use crate::blend::{edges_within, found_smooth};
     use solidcore_record::brep::Surface as S;
@@ -304,17 +304,22 @@ fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::col
         places.extend((0..PLACES).filter_map(at).flat_map(|p| [(e, (f, p)), (e, (g, p))]));
     }
     let normals = body.face_normals_at(&places.iter().map(|&(_, of)| of).collect::<Vec<_>>())?;
-    let mut meet = std::collections::BTreeMap::new();
+    // For each edge, at how many places both faces have a normal, and whether these agree at all of them.
+    let mut meet: std::collections::BTreeMap<usize, (usize, bool)> = std::collections::BTreeMap::new();
     let least = angle.det_cos();
     for (&[(e, _), _], normals) in places.as_chunks::<2>().0.iter().zip(normals.as_chunks::<2>().0) {
         if let &[Some(n), Some(m)] = normals
             && let Some(cosine) = cad_geom::affine::direction_cosine(n.into(), m.into())
         {
-            *meet.entry(e).or_insert(true) &= cosine > least;
+            let (places, agree) = meet.entry(e).or_insert((0, true));
+            *places += 1;
+            *agree &= cosine > least;
         }
     }
-    let (found, unsure) = tested(others.into_iter().filter(|e| !meet.contains_key(e)).collect())?;
-    smooth.extend(meet.into_iter().filter(|&(_, meet)| meet).map(|(e, _)| e));
+    // One place where they part is enough to say no; to say yes takes most of the places.
+    let answer = |e: &usize| meet.get(e).and_then(|&(places, agree)| (!agree || 2 * places > PLACES).then_some(agree));
+    smooth.extend(others.iter().copied().filter(|e| answer(e) == Some(true)));
+    let (found, unsure) = tested(others.into_iter().filter(|e| answer(e).is_none()).collect())?;
     smooth.extend(found);
     ask.extend(unsure);
 

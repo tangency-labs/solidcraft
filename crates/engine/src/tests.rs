@@ -16023,6 +16023,26 @@ fn tangent_chain_stops_at_the_mitre_of_a_bent_bar() {
     assert!(said[0].contains("no longer meet at their corner") && said[0] == said[1], "{said:?}");
 }
 
+/// #44078, between spline walls: the two front walls of a loft meet at a corner that lies 10 mm
+/// outside the front at the bottom and 10 mm inside it at the top. They are flush at half height only:
+/// at both ends their normals are 2 atan(1/2) = 53 degrees apart. The chain takes the picked wall alone.
+#[test]
+fn tangent_chain_stops_at_an_edge_of_spline_walls_that_is_smooth_only_at_its_middle() {
+    let mut s = Session::default();
+    for (name, z, corner) in [("Lower", 0, -10), ("Upper", 20, 10)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, corner], [40, 0], [40, 20], [0, 20]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Lower"}, {"sketch": "Upper"}], "operation": "new", "body_name": "Block"}));
+    // What the corner adds to the 40 x 20 block below half height it takes away above.
+    assert!(rel(volume(&mut s), 40.0 * 20.0 * 20.0) < 1e-9);
+    run(&mut s, "surface.offset", json!({"body": "Block", "faces": [[10, 0, 10]], "distance": 2, "chain": true, "body_name": "Off"}));
+    let st = s.model.state();
+    let sheet = &st.body("Off").unwrap().body;
+    assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.vertex_count(), sheet.shell_count()], [1, 4, 4, 1]);
+}
+
 /// Tangent Chain still goes round a smooth edge: a 40 x 30 x 20 box with a 4 mm round on one long
 /// top edge, offset 2 mm out from its top. The sheet is the top (40 x 26), the round grown to 6 mm
 /// and the side below it (40 x 16).
