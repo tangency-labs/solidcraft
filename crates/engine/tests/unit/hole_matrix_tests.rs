@@ -1217,6 +1217,52 @@ fn a_hole_beside_a_wall_of_its_own_body_leaves_the_wall_whole() {
     assert!(close(got, want, 24_000.0), "volume {got}, want {want}");
 }
 
+/// #44742: a hole centred exactly on the foot of a wall leaves the wall whole, as it does 1 mm
+/// beside it: a plain, a counterbored and a through hole, on the wall's edge and in its corner.
+#[test]
+fn a_hole_centred_on_the_foot_of_a_wall_leaves_the_wall_whole() {
+    let slotted = || {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 50, "height": 20, "corner": [0, 0, 0], "body_name": "Part"})).unwrap();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 12, "height": 6, "corner": [0, 25, 14], "operation": "cut"})).unwrap();
+        s
+    };
+    let whole = 60_000.0 - 40.0 * 12.0 * 6.0;
+    let blind = cyl(10.0, 6.0);
+    let hole = |x: f64, y: f64| json!({"position": [x, y, 14], "direction": [0, 0, -1], "diameter": 20, "depth": 6, "type": "simple"});
+    let counterbore = json!({"position": [20, 25, 14], "direction": [0, 0, -1], "diameter": 8, "depth": 6, "type": "counterbore", "cb_diameter": 20, "cb_depth": 2});
+    let through = json!({"position": [20, 25, 14], "direction": [0, 0, -1], "diameter": 20, "type": "simple"});
+    for (what, x, params, taken) in [
+        ("beside the wall", 20.0, hole(20.0, 26.0), blind),
+        ("on the wall's edge", 20.0, hole(20.0, 25.0), blind),
+        ("in the corner of two walls", 40.0, hole(40.0, 25.0), blind),
+        ("counterbored", 20.0, counterbore, cyl(10.0, 2.0) + cyl(4.0, 4.0)),
+        ("through", 20.0, through, cyl(10.0, 14.0)),
+    ] {
+        let mut s = slotted();
+        run(&mut s, "solid.hole", params).unwrap();
+        let (got, _) = measure(&mut s).unwrap();
+        // Far closer than [`close`], which would let the notch in the wall pass (126.6 mm³).
+        assert!((got - (whole - taken)).abs() < 0.01, "{what}: volume {got}, want {}", whole - taken);
+        assert!(solid_at(&s, Vec3::new(x, 24.5, 14.3)), "{what}: the wall's foot over the hole is cut");
+        assert!(!solid_at(&s, Vec3::new(x, 24.5, 13.7)), "{what}: the hole under the wall's foot is not drilled");
+    }
+}
+
+/// A face that slants across the axis keeps its own rise drilled, also from a point on its edge
+/// (#44742 changes square faces only).
+#[test]
+fn a_hole_on_the_edge_of_a_slanted_face_still_opens_the_whole_face() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"})).unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 10], [0, 10]], "closed": true})).unwrap();
+    run(&mut s, "sketch.finish", json!({})).unwrap();
+    run(&mut s, "solid.extrude", json!({"distance": 40, "body_name": "Part"})).unwrap();
+    run(&mut s, "solid.hole", json!({"position": [20, 10, 20], "direction": [0, -1, 0], "diameter": 8, "depth": 5})).unwrap();
+    assert!(!solid_at(&s, Vec3::new(23.0, 12.0, 20.0)), "a wedge of the slanted face is left over the hole");
+    assert!(!solid_at(&s, Vec3::new(18.0, 9.0, 20.0)), "the flat side is not drilled");
+}
+
 /// #10695: a counterbore wider than the bore it is drilled from the floor of stops at that floor:
 /// the bore's wall above it stays as it was.
 #[test]
