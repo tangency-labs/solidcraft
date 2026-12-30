@@ -1,0 +1,1 @@
+| assets/locales/pending/pmi-measured-points.json | SolidCraft contributors | Original label and translations for the Check Points in Tolerance Zone command; no text from other products | MIT OR Apache-2.0 |

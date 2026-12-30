@@ -1,0 +1,1 @@
+exchange: a STEP solid of flat facets (FACETED_BREP) keeps the facets with a side shorter than the file's tolerance; they were left out and the body came in open (#13795)
