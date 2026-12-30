@@ -4171,6 +4171,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     app.last_escape = None;
                     continue;
                 }
+                // The callout owns the press through button-up, ahead of Measure and double Escape.
+                if crate::kept_measurements::cancel_drag(ctx) {
+                    app.last_escape = None;
+                    ran.push(index);
+                    consumed.push(index);
+                    continue;
+                }
                 // Two quick presses in a sketch finish it (keeping it, like Finish Sketch);
                 // the first one has already cancelled whatever was active. A preference turns
                 // this off, so Esc never leaves the sketch (#12069).

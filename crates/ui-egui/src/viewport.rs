@@ -16459,6 +16459,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
+    crate::kept_measurements::show(app, ui, &painter, &proj);
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press(ui.ctx().viewport_id());
     }
@@ -18625,11 +18626,6 @@ pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     let t = Tokens::get();
     for note in note_callouts(app, painter, proj) {
-        // A leader from the anchor to the text box, the dot, then the callout itself:
-        // a rounded panel with the text, always parallel to the screen.
-        painter.line_segment([note.anchor, note.text_rect.left_bottom() + vec2(6.0, -4.0)], Stroke::new(1.0, t.accent));
-        painter.circle_filled(note.anchor, 3.0, t.accent);
-        painter.rect_filled(note.text_rect, 4.0, note.fill);
         // A selected callout is outlined as a selected edge is; the one under the pointer, thicker.
         let outline = if app.viewport.notes.selected == Some(note.id) {
             Stroke::new(2.0, t.sel_edge)
@@ -18638,11 +18634,29 @@ pub(crate) fn draw_notes(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         } else {
             Stroke::new(1.0, t.accent)
         };
-        painter.rect_stroke(note.text_rect, 4.0, outline, egui::StrokeKind::Inside);
-        // The wrapped layout the box was sized from, not a fresh single-line one: a long note
-        // wraps inside its box instead of running out of it.
-        painter.galley(note.text_rect.min + vec2(6.0, 4.0), note.galley.clone(), note.ink);
+        let leader = [note.anchor, note.text_rect.left_bottom() + vec2(6.0, -4.0)];
+        draw_callout(painter, note.text_rect, note.galley, (note.fill, note.ink), outline, Some(leader));
     }
+}
+
+/// Screen-facing notes and kept readings use the same panel and wrapped layout.
+/// An unavailable measurement has no current point to lead to.
+pub(crate) fn draw_callout(
+    painter: &egui::Painter,
+    rect: Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    (fill, ink): (Color32, Color32),
+    outline: Stroke,
+    leader: Option<[Pos2; 2]>,
+) {
+    if let Some([anchor, end]) = leader {
+        let accent = Tokens::get().accent;
+        painter.line_segment([anchor, end], Stroke::new(1.0, accent));
+        painter.circle_filled(anchor, 3.0, accent);
+    }
+    painter.rect_filled(rect, 4.0, fill);
+    painter.rect_stroke(rect, 4.0, outline, egui::StrokeKind::Inside);
+    painter.galley(rect.min + vec2(6.0, 4.0), galley, ink);
 }
 
 /// Where a profile can fail: a ring round each open end (it touches no other curve) and a

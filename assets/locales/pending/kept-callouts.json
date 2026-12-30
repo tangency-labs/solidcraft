@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.measurement_callout": "Set Measurement Callout",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "Kept measurements copied",
+    "measure.kept_copy": "Copy table",
+    "measure.kept_hide": "Hide in view",
+    "measure.kept_show": "Show in view"
+  },
+  "ar": {
+    "cmd.measurement_callout": "ضبط تسمية القياس",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "تم نسخ القياسات المحفوظة",
+    "measure.kept_copy": "نسخ الجدول",
+    "measure.kept_hide": "إخفاء من العرض",
+    "measure.kept_show": "إظهار في العرض"
+  },
+  "de": {
+    "cmd.measurement_callout": "Messbeschriftung festlegen",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "Gespeicherte Messungen kopiert",
+    "measure.kept_copy": "Tabelle kopieren",
+    "measure.kept_hide": "In Ansicht ausblenden",
+    "measure.kept_show": "In Ansicht zeigen"
+  },
+  "fr": {
+    "cmd.measurement_callout": "Définir l’étiquette de mesure",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "Mesures conservées copiées",
+    "measure.kept_copy": "Copier le tableau",
+    "measure.kept_hide": "Masquer dans la vue",
+    "measure.kept_show": "Afficher dans la vue"
+  },
+  "he": {
+    "cmd.measurement_callout": "הגדרת תווית מדידה",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "המדידות השמורות הועתקו",
+    "measure.kept_copy": "העתקת הטבלה",
+    "measure.kept_hide": "הסתרה בתצוגה",
+    "measure.kept_show": "הצגה בתצוגה"
+  },
+  "ja": {
+    "cmd.measurement_callout": "測定ラベルを設定",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "保存した測定値をコピーしました",
+    "measure.kept_copy": "表をコピー",
+    "measure.kept_hide": "ビューで非表示",
+    "measure.kept_show": "ビューに表示"
+  },
+  "ko": {
+    "cmd.measurement_callout": "측정 레이블 설정",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "저장된 측정값을 복사했습니다",
+    "measure.kept_copy": "표 복사",
+    "measure.kept_hide": "뷰에서 숨기기",
+    "measure.kept_show": "뷰에 표시"
+  },
+  "vi": {
+    "cmd.measurement_callout": "Đặt nhãn phép đo",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "Đã sao chép các phép đo đã lưu",
+    "measure.kept_copy": "Sao chép bảng",
+    "measure.kept_hide": "Ẩn trong khung nhìn",
+    "measure.kept_show": "Hiện trong khung nhìn"
+  },
+  "zh": {
+    "cmd.measurement_callout": "设置测量标注",
+    "measure.kept_callout": "{name} · {value}",
+    "measure.kept_copied": "已复制保留的测量结果",
+    "measure.kept_copy": "复制表格",
+    "measure.kept_hide": "在视图中隐藏",
+    "measure.kept_show": "在视图中显示"
+  }
+}
