@@ -20977,17 +20977,19 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
 
     // When both edges of the tangent chain are explicitly picked and the varying chain cannot be
     // built (and the continuation edge also fails on its own), return the chain's own refusal
-    // rather than a misleading single-edge "not blended with it" error.
-    {
+    // rather than a misleading single-edge "not blended with it" error. The reasons are the ball
+    // check's, which refuses the round before its surface is solved for.
+    for (radius, reason) in [(0.2, "the round's balls fold over one another"), (0.15, "a face curves tighter than the round's ball")] {
         let mut s = make_wedge();
         run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
         let res = s.execute(
             "solid.fillet",
-            &json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.2, "radius2": 0.05, "start": [10, 15, 10]}),
+            &json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": radius, "radius2": 0.05, "start": [10, 15, 10]}),
         );
         let Err(crate::EngineError::Other(msg)) = res else {
-            panic!("expected chain refusal for 0.2 -> 0.05 chain into earlier 0.5 mm round, got: {res:?}");
+            panic!("expected chain refusal for {radius} -> 0.05 chain into earlier 0.5 mm round, got: {res:?}");
         };
+        assert!(msg.contains(reason), "expected the ball check's reason for {radius} -> 0.05, got: {msg}");
         assert!(
             msg.contains("the variable fillet is larger than the faces beside its edges allow"),
             "expected chain size refusal rather than fallback error, got: {msg}"
