@@ -331,6 +331,37 @@ class RealWorkspace(unittest.TestCase):
             self.assertFalse(full)
             self.assertLessEqual(set(affected.changed(self.meta, paths)[0]), set(batch), paths)
 
+    def test_the_engine_tests_of_a_kernel_change_are_off(self):
+        self.assertEqual(affected.extra_tests(["solidcraft-kernel"], ["solidcore-ops"]), "")
+
+    def test_the_engine_tests_of_a_kernel_change_when_on(self):
+        want = "package(=solidcraft-engine) & test(/^tests::/)"
+        self.assertEqual(affected.extra_tests([], ["solidcore-ops"], on=True), want)
+        self.assertEqual(affected.extra_tests(["solidcraft-kernel-solidcore"], [], on=True), want)
+        self.assertEqual(affected.extra_tests(["solidcraft-engine"], ["solidcore-ops"], on=True), "")
+        self.assertEqual(affected.extra_tests(["solidcraft-ui-egui"], [], on=True), "")
+
+    def test_a_changed_package_whose_tests_are_not_found_is_named(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in [("a", "#[test]\nfn t() {}"), ("b", "#[tokio::test]\nasync fn t() {}"), ("bare", "pub fn f() {}")]:
+                os.makedirs(os.path.join(root, name))
+                with open(os.path.join(root, name, "lib.rs"), "w", encoding="utf-8") as f:
+                    f.write(text)
+            dirs = {n: os.path.join(root, n) for n in ("a", "b", "bare")}
+
+            def listed(ignored=False, **status):
+                return {"rust-suites": {n: {"package-name": n, "status": "listed", "testcases": {"t": {"ignored": ignored, "filter-match": {"status": s}}}}
+                                        for n, s in status.items()}}
+            self.assertEqual(affected.without_tests(dirs, listed(a="matches", b="matches"), ["a", "b", "bare"]), [])
+            self.assertEqual(affected.without_tests(dirs, listed(a="matches", b="mismatch"), ["a", "b"]), ["b"])
+            self.assertEqual(affected.without_tests(dirs, {"rust-suites": {}}, ["a", "bare", "gone"]), ["a", "gone"])
+            # Only ignored tests, or only tests for another system (a listed binary without any): nothing to find.
+            self.assertEqual(affected.without_tests(dirs, listed(ignored=True, a="mismatch"), ["a"]), [])
+            empty = {"package-name": "a", "status": "listed", "testcases": {}}
+            self.assertEqual(affected.without_tests(dirs, {"rust-suites": {"a": empty}}, ["a"]), [])
+            # A binary the filter ruled out unread is a lost package.
+            self.assertEqual(affected.without_tests(dirs, {"rust-suites": {"a": {**empty, "status": "skipped"}}}, ["a"]), ["a"])
+
     def test_vendor_readme_alone_selects_nothing(self):
         self.assertEqual(affected.select(self.meta, ["vendor/README.md"]), (False, []))
 

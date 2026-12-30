@@ -3,6 +3,7 @@
 
 Usage: affected.py --paths FILE [--metadata FILE] [--github-output FILE] [--owners | --changed]
        affected.py --test-targets [PACKAGE ...] [--metadata FILE]
+       affected.py --require-tests LIST [PACKAGE ...] [--metadata FILE]
 
 FILE holds the changed paths relative to the repository root, separated by NUL (git diff -z);
 "-" reads standard input. --metadata is the output of `cargo metadata --no-deps
@@ -18,6 +19,7 @@ Prints and optionally appends to $GITHUB_OUTPUT:
 With --changed it prints what a pull request tests, instead:
   tests=a b c            the workspace packages the paths themselves change
   solidcore_tests=a b c  the crates of solidcore/ the paths change
+  extra_tests=FILTER     a nextest filter of further tests, empty while KERNEL_CHANGE_RUNS_ENGINE_TESTS is off
 The packages that depend on those are compiled on the pull request (Clippy, the test build) and tested
 once, in its merge batch, which takes the selection above. So do the files that can change every
 package: a lockfile, a workspace manifest, the toolchain or .cargo/ picks no package here, and
@@ -39,6 +41,10 @@ on pushes to main alike).
 --tests` always, and `--lib` only when one of them has a library. Cargo refuses `--lib` when no
 selected package has one ("no library targets found in package"), as for the app package
 `solidcraft`, which is binaries only. No package (the whole workspace) gets all three.
+
+--require-tests fails when a named package (of the workspace, or of solidcore/ when run there) has tests
+and LIST, the output of `cargo nextest list --message-format json` with the run's own filter, holds
+none of them: a filter that finds nothing must not pass as a green run.
 """
 import argparse
 import json
@@ -48,6 +54,13 @@ import subprocess
 import sys
 import tomllib
 
+# On a pull request that changes the kernel (solidcore/ or its adapter crates) and not the engine, also run
+# the engine's saved-design and body tests, about 150 of the engine's 500 test minutes. Off: the merge batch
+# runs them. In 10 of 13 pull requests of 28 and 29 December 2026 whose kernel change broke only engine
+# tests, one of these was red.
+KERNEL_CHANGE_RUNS_ENGINE_TESTS = False
+ENGINE = "solidcraft-engine"
+KERNEL_CRATES = ("solidcraft-kernel", "solidcraft-kernel-api", "solidcraft-kernel-solidcore")
 # Changes here can affect every package. The CI workflow and the Windows check it calls are two;
 # other workflows are not.
 FULL_PREFIXES = (".cargo/", ".config/", "scripts/")
@@ -230,6 +243,42 @@ def changed(meta, paths):
     ws |= naming(root, pkgs, data)
     sc |= naming(os.path.join(root, "solidcore", "crates"), {n: d for d, n in dirs.items()}, sc_data)
     return sorted(ws), sorted(sc - {"goldens"})
+
+
+def extra_tests(tests, solidcore_tests, on=KERNEL_CHANGE_RUNS_ENGINE_TESTS):
+    """The nextest filter of the engine tests a kernel change also runs (see the switch), or ""."""
+    if not on or ENGINE in tests or not (solidcore_tests or set(KERNEL_CRATES) & set(tests)):
+        return ""
+    return f"package(={ENGINE}) & test(/^tests::/)"
+
+
+def without_tests(dirs, listed, names):
+    """The packages of `names` that have tests, of which the nextest list `listed` matches none.
+
+    A package has none to find when nextest listed all its test binaries and they hold no test that
+    could run here (all ignored, or for another system), or when it has no test binary and no test in its
+    sources (dirs: {name: directory}). A binary the filter ruled out unread, or an unknown name, counts."""
+    test = re.compile(r"#\[(\w+::)*test\b|\bproptest!")
+
+    def in_sources(name):
+        for d, _, files in os.walk(dirs[name]):
+            for f in files:
+                if f.endswith(".rs"):
+                    with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                        if test.search(fh.read()):
+                            return True
+        return False
+
+    def lost(name):
+        suites = [s for s in listed["rust-suites"].values() if s["package-name"] == name]
+        cases = [t for s in suites for t in s["testcases"].values()]
+        if any(t["filter-match"]["status"] == "matches" for t in cases):
+            return False
+        if suites:
+            return any(s["status"] != "listed" for s in suites) or any(not t["ignored"] for t in cases)
+        return name not in dirs or in_sources(name)
+
+    return sorted(n for n in set(names) if lost(n))
 
 
 def solidcore_users(meta, root, pkgs, reached):
@@ -418,16 +467,30 @@ def main():
     ap.add_argument("--changed", action="store_true", help="what a pull request tests: the packages and solidcore crates the paths change")
     ap.add_argument("--test-targets", nargs="*", metavar="PACKAGE",
                     help="print the cargo target flags for these packages' tests")
+    ap.add_argument("--require-tests", nargs="+", metavar=("LIST", "PACKAGE"),
+                    help="fail when a package has tests and the nextest list LIST matches none of them")
     a = ap.parse_args()
     if a.test_targets is not None:
         print(" ".join(test_target_flags(load_metadata(a.metadata), a.test_targets)))
+        return
+    if a.require_tests:
+        root, pkgs = package_dirs(load_metadata(a.metadata))
+        dirs = {n: os.path.join(root, d) for n, d in pkgs.items()}
+        # solidcore/ has an `xtask` too: the workspace's one is meant only when no solidcore crate has the name.
+        if os.path.basename(os.getcwd()) == "solidcore":
+            dirs = {n: os.path.join(root, "solidcore", "crates", d) for d, n in (solidcore_crates(root) or ({}, {}))[0].items()}
+        with open(a.require_tests[0], encoding="utf-8") as f:
+            none = without_tests(dirs, json.load(f), a.require_tests[1:])
+        if none:
+            raise SystemExit(f"affected.py: changed, with tests, but the filter finds none of them: {' '.join(none)}")
         return
     if not a.paths:
         ap.error("--paths is required")
     meta, paths = load_metadata(a.metadata), read_paths(a.paths)
     if a.changed:
         tests, solidcore_tests = changed(meta, paths)
-        lines = [f"tests={' '.join(tests)}", f"solidcore_tests={' '.join(solidcore_tests)}"]
+        lines = [f"tests={' '.join(tests)}", f"solidcore_tests={' '.join(solidcore_tests)}",
+                 f"extra_tests={extra_tests(tests, solidcore_tests)}"]
     else:
         if a.owners:
             full, hit = owners(meta, paths)

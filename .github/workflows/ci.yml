@@ -213,8 +213,11 @@ jobs:
       test_full: ${{ steps.paths.outputs.test_full }}
       test_packages: ${{ steps.paths.outputs.test_packages }}
       test_nothing: ${{ steps.paths.outputs.test_nothing }}
-      # The nextest filter of the SolidCore tests: the crates a pull request changes, else all().
+      # A nextest filter of tests to add to those (extra_tests in scripts/ci/affected.py).
+      test_extra: ${{ steps.paths.outputs.test_extra }}
+      # The solidcore/ crates a pull request changes, and the nextest filter of the SolidCore tests: those, else all().
       # `solidcore_split`: enough of them for six machines (else the first one runs them all).
+      solidcore_changed: ${{ steps.paths.outputs.solidcore_changed }}
       solidcore_filter: ${{ steps.paths.outputs.solidcore_filter }}
       solidcore_split: ${{ steps.paths.outputs.solidcore_split }}
       oracle: ${{ steps.paths.outputs.oracle }}
@@ -318,6 +321,8 @@ jobs:
           solidcore_warm=false
           solidcore_caches=false
           own_tests=
+          test_extra=
+          solidcore_changed=
           solidcore_filter='all()'
           solidcore_split=true
           solidcore_key=
@@ -341,9 +346,11 @@ jobs:
             own=$(python3 -I scripts/ci/affected.py --changed --paths "$1")
             echo "$own"
             own_tests=$(sed -n 's/^tests=//p' <<<"$own")
+            test_extra=$(sed -n 's/^extra_tests=//p' <<<"$own")
+            solidcore_changed=$(sed -n 's/^solidcore_tests=//p' <<<"$own")
             solidcore_filter='none()'
             solidcore_split=false
-            for crate in $(sed -n 's/^solidcore_tests=//p' <<<"$own"); do
+            for crate in $solidcore_changed; do
               solidcore_filter="$solidcore_filter | package(=$crate)"
               case "$crate" in solidcore-ops|solidcore) solidcore_split=true ;; esac
             done
@@ -853,7 +860,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then
             test_full=false
             test_packages=$own_tests
-            case "$test_packages${naming_designs:-} $python $typescript ${naming_corpus:-false} ${step_export:-false}" in
+            case "$test_packages$test_extra${naming_designs:-} $python $typescript ${naming_corpus:-false} ${step_export:-false}" in
               " false false false false") test_nothing=true ;;
             esac
           fi
@@ -893,6 +900,8 @@ jobs:
             echo "test_full=$test_full"
             echo "test_packages=$test_packages"
             echo "test_nothing=$test_nothing"
+            echo "test_extra=$test_extra"
+            echo "solidcore_changed=$solidcore_changed"
             echo "solidcore_filter=$solidcore_filter"
             echo "solidcore_split=$solidcore_split"
             echo "solidcore_warm=$solidcore_warm"
@@ -1455,6 +1464,7 @@ jobs:
           # Read by the naming corpus test too: the designs it checks, or all of them when empty.
           NAMING_CORPUS_DESIGNS: ${{ needs.changes.outputs.naming_designs }}
           STEP_EXPORT: ${{ needs.changes.outputs.step_export }}
+          EXTRA: ${{ needs.changes.outputs.test_extra }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
           # Pull requests skip the heavy and the nightly tests (the `ci` profile's default-filter in
@@ -1498,6 +1508,7 @@ jobs:
             # The two tests added below, and the CLI the clients' tests run, when nothing else is picked.
             if [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ] || [ "${#pkgs[@]}" -eq 0 ]; then pkgs+=(solidcraft-cli); fi
             if [ "$STEP_EXPORT" = true ]; then pkgs+=(solidcraft-kernel-solidcore); fi
+            if [ -n "$EXTRA" ]; then pkgs+=(solidcraft-engine); fi
             for p in $PACKAGES; do picked="$picked | package(=$p)"; done
             base="($base) & ($picked)"
             scope=(); for p in "${pkgs[@]}"; do scope+=(-p "$p"); done
@@ -1516,6 +1527,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ] && [ "$STEP_EXPORT" = true ]; then
             base="($base) | (package(=solidcraft-kernel-solidcore) & binary(=step_export_bytes))"
           fi
+          if [ -n "$EXTRA" ]; then base="($base) | (default() & $EXTRA)"; fi
           # The GPU path tracer's tests, and the UI test that builds its pipeline, run only in their own
           # job (GPU path tests), nightly and by hand. This is that job's filter.
           excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'
@@ -1528,6 +1540,12 @@ jobs:
           # workspace's ~100 examples (85 in solidcraft-gpu) only linked binaries nothing runs.
           # Clippy (--all-targets) still checks that every example compiles.
           filter="($base) & not ($excluded)"
+          # A changed package whose tests the filter does not find is an error, not a pass.
+          if [ "$EVENT_NAME" = pull_request ]; then
+            cargo nextest list "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" \
+              --ignore-default-filter -E "$filter" --message-format json > "$RUNNER_TEMP/tests.json"
+            python3 -I scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" $PACKAGES
+          fi
           if [ "$profile" = ci-merge ] && [ "$WARM_DISK" = true ]; then
             # A batch runs the whole workspace: start the tests of the finished binaries while the
             # last two crates still compile (about 3 minutes less, same tests).
@@ -2848,16 +2866,22 @@ jobs:
           SHARD: ${{ matrix.shard }}
           FILTER: ${{ needs.changes.outputs.solidcore_filter }}
           SPLIT: ${{ needs.changes.outputs.solidcore_split }}
+          CHANGED: ${{ needs.changes.outputs.solidcore_changed }}
         run: |
           part=(--partition "count:$SHARD/6")
           if [ "$SPLIT" != true ]; then
             if [ "$SHARD" != 1 ]; then echo "The first machine runs these tests: $FILTER"; exit 0; fi
             part=()
           fi
-          # Without a pull request's filter, finding no test is an error, as before.
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then part+=(--no-tests=pass); fi
-          cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite \
-            -E "$FILTER" "${part[@]}" --no-fail-fast
+          archive=(--archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite)
+          # A changed crate whose tests the filter does not find is an error, not a pass. Finding no test at
+          # all is one too, but for a pull request that changes no crate (documentation, a lockfile).
+          if [ "$SHARD" = 1 ] && [ -n "$CHANGED" ]; then
+            cargo nextest list "${archive[@]}" -E "$FILTER" --message-format json > "$RUNNER_TEMP/tests.json"
+            python3 -I ../scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" $CHANGED
+          fi
+          if [ "$FILTER" = 'none()' ]; then part+=(--no-tests=pass); fi
+          cargo nextest run "${archive[@]}" -E "$FILTER" "${part[@]}" --no-fail-fast
 
   solidcore-tests-extras:
     name: SolidCore tests (profile feature)
