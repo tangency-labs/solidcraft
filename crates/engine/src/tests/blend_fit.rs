@@ -1949,7 +1949,7 @@ fn a_reduced_foot_round_saved_by_0_69_0_keeps_its_size_though_a_new_one_is_reduc
     let (mut s, said) = opened_as_saved("boss-foot-round-reduce-0.69.0.sc");
     assert!(!said.contains("differently"), "{said}");
     let saved = volume(&mut s);
-    assert!(radii(&s, "Foot round").is_some_and(|r| !r.is_empty() && r.iter().all(|r| *r == 0.999)), "{:?}", radii(&s, "Foot round"));
+    assert_eq!(radii(&s, "Foot round"), Some(vec![0.999, 0.999]));
     let mut doc = (*s.doc).clone();
     for f in &mut doc.features {
         if let solidcraft_doc::FeatureKind::Fillet { saved_radii, .. } = &mut f.kind {
@@ -2205,7 +2205,7 @@ fn a_reduced_round_saved_by_0_69_0_whose_radius_parameter_changes_says_so() {
     let (mut s, said) = opened_as_saved("boss-foot-round-reduce-radius-parameter-0.69.0.sc");
     assert!(!said.contains("differently"), "{said}");
     let saved = volume(&mut s);
-    assert!(radii(&s, "Foot round").is_some_and(|r| !r.is_empty() && r.iter().all(|r| *r == 0.999)), "{:?}", radii(&s, "Foot round"));
+    assert_eq!(radii(&s, "Foot round"), Some(vec![0.999, 0.999]));
     run(&mut s, "parameters.change", json!({"name": "rr", "expression": "1.6"}));
     has_volume(&mut s, 131218.901882, "1.6, whole");
     let said = warning(&s, "Foot round");
@@ -2218,7 +2218,7 @@ fn a_reduced_round_saved_by_0_69_0_whose_radius_parameter_changes_says_so() {
     assert!(said.contains("the radius is reduced to 10 mm") && said.contains("the largest found that fits"), "{said}");
     assert!(said.contains("from 1.5 mm to 0.999 mm") && said.contains("worked out again, now 10 mm"), "{said}");
     run(&mut s, "parameters.change", json!({"name": "rr", "expression": "1.5"}));
-    assert!(radii(&s, "Foot round").is_some_and(|r| !r.is_empty() && r.iter().all(|r| *r == 0.999)), "{:?}", radii(&s, "Foot round"));
+    assert_eq!(radii(&s, "Foot round"), Some(vec![0.999, 0.999]));
     has_volume(&mut s, saved, "1.5 again");
 }
 

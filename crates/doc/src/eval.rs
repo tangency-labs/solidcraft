@@ -2030,7 +2030,7 @@ fn other_radii_note(saved: &[crate::SavedRadii], now: &[crate::saved_radii::NowR
 /// The radii a reduced fillet was saved with, for one body it rounds.
 struct SavedForBody<'a> {
     saved: &'a [crate::SavedRadii],
-    /// How many edges the fillet rounds on all its bodies ([`crate::saved_radii::edges_rounded`]).
+    /// How many edges the fillet rounds on all its bodies.
     count: usize,
     /// The middle and shape of this body's edges, once [`blend_body`] read them.
     shapes: Option<Vec<(Vec3, crate::saved_radii::RoundedShape)>>,
@@ -45512,8 +45512,7 @@ fn eval_feature_kind(
                     let mut count = 0usize;
                     for (ti, edges) in &active_groups {
                         let mb = st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("body".into()))?;
-                        let chained = if chain { kernel::tangent_chain(&mb.body, edges)? } else { edges.clone() };
-                        count = count.saturating_add(crate::saved_radii::edges_rounded(&mb.body, &chained));
+                        count = count.saturating_add(if chain { kernel::tangent_chain(&mb.body, edges)?.len() } else { edges.len() });
                     }
                     Some((saved_radii.as_slice(), count))
                 }
