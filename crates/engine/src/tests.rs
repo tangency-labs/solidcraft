@@ -3373,6 +3373,7 @@ mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
+mod chamfer_post_seam_saved;
 mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
