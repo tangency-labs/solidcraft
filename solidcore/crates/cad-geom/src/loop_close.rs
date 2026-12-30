@@ -788,6 +788,26 @@ mod tests {
         assert_ends(&closed.ends, &[[(4.0, 5.5), (4.0, 4.5)]]);
     }
 
+    /// The sheet cut off along y = 5, across its hole: one chain from the outer loop to the hole and
+    /// one from the hole on to the outer loop. Together they close, round the hole's lower half and
+    /// the sheet's lower edge: 10 x 5 less 2 x 1 of the hole. Either alone does not.
+    #[test]
+    fn chains_that_meet_a_hole_from_both_sides_close_round_it() {
+        let left = chain(&[(4.0, 5.0), (0.0, 5.0)], (2.0, 4.9));
+        let right = chain(&[(10.0, 5.0), (6.0, 5.0)], (8.0, 4.9));
+        for alone in [&left, &right] {
+            assert_eq!(
+                close_chains(std::slice::from_ref(alone), &sheet(true), 1e-3),
+                Err(ChainsRefused::EndsUnpaired)
+            );
+        }
+        let closed = close_chains(&[left, right], &sheet(true), 1e-3).unwrap();
+        assert_eq!(closed.loops.len(), 1);
+        let below = &closed.loops[0];
+        assert!((area(below) - 48.0).abs() < 1e-9, "{}", area(below));
+        assert!(!below.contains(pt(5.0, 4.5)) && below.contains(pt(5.0, 3.5)));
+    }
+
     /// A chain from the outer loop to the hole has one end on each: refused, an odd number on
     /// each.
     #[test]
