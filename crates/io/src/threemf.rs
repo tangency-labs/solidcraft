@@ -1540,11 +1540,19 @@ fn flatten<'a>(
         }
         out.triangles.push(if flip { [q[0], q[2], q[1]] } else { q });
     }
+    let look = o.shown.or_else(|| o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten())));
     if out.color.is_none()
-        && let Some([r, g, b, a]) = o.shown.or_else(|| o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten())))
+        && let Some([r, g, b, _]) = look
     {
         out.color = Some([r, g, b].map(fraction));
-        out.transparency = 1.0 - fraction(a);
+    }
+    // A body has one look, so it is see-through only as far as its least see-through mesh, and
+    // opaque with a mesh that names no colour.
+    if !o.triangles.is_empty() {
+        let through = look.map_or(0.0, |[.., a]| 1.0 - fraction(a));
+        // Only this object's triangles so far: it is the body's first mesh.
+        let first = out.triangles.len() == o.triangles.len();
+        out.transparency = if first { through } else { out.transparency.min(through) };
     }
     stack.push((part, id));
     for c in &o.components {
@@ -1882,6 +1890,31 @@ pub(crate) mod tests {
         let (read, _) = read_3mf(&write_3mf(&[t, solid]).unwrap()).unwrap();
         assert!((read[0].transparency - 0.5).abs() < 0.01, "{}", read[0].transparency);
         assert_eq!((read[0].color, read[1].color, read[1].transparency), (Some([1.0, 0.0, 0.0]), Some([0.0, 1.0, 0.0]), 0.0));
+    }
+
+    /// A body placing meshes of different materials is see-through only when all of them are, in
+    /// whichever order the file lists them.
+    #[test]
+    fn a_body_with_an_opaque_member_reads_back_opaque() {
+        let mesh = "<mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"1\" z=\"0\"/>\
+                    </vertices><triangles><triangle v1=\"0\" v2=\"1\" v3=\"2\"/></triangles></mesh>";
+        let body = |id: u32, a: u32, b: u32| {
+            format!("<object id=\"{id}\"><components><component objectid=\"{a}\"/><component objectid=\"{b}\"/></components></object>")
+        };
+        let model = format!(
+            "<model unit=\"millimeter\" xmlns=\"{CORE_NS}\"><resources><basematerials id=\"1\">\
+             <base name=\"glass\" displaycolor=\"#FF000080\"/><base name=\"paint\" displaycolor=\"#00FF00\"/></basematerials>\
+             <object id=\"2\" pid=\"1\" pindex=\"0\">{mesh}</object><object id=\"3\" pid=\"1\" pindex=\"1\">{mesh}</object>\
+             <object id=\"4\">{mesh}</object>{}{}{}{}</resources>\
+             <build><item objectid=\"5\"/><item objectid=\"6\"/><item objectid=\"7\"/><item objectid=\"8\"/></build></model>",
+            body(5, 2, 3),
+            body(6, 3, 2),
+            body(7, 2, 4),
+            body(8, 2, 2),
+        );
+        let (read, _) = read_3mf(&package_bytes(&[("3D/3dmodel.model", model.as_bytes())])).unwrap();
+        let through: Vec<bool> = read.iter().map(|o| o.transparency > 0.0).collect();
+        assert_eq!(through, [false, false, false, true]);
     }
 
     /// A display colour reads as `#RRGGBB` or `#RRGGBBAA` with spaces around it, and nothing
