@@ -145,6 +145,7 @@ fn every_kind_of_reference_gives_its_body_and_its_path() {
             cap_mm: None,
             wrap_mm: None,
             align: None,
+            rotation: 0.0,
             branches: vec![Branch::Edge(edge("e")), Branch::Corner(point("e"))],
             hardware: None,
             format: false,
