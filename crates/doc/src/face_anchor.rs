@@ -59,6 +59,18 @@ pub struct KeptFace {
     pub frame: Option<Plane>,
 }
 
+/// Bodies behind a body kept as it was saved that the design does not build at the moment, each by
+/// its name and the feature that makes it ([`Document::kept_pieces`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptPieces {
+    /// Those the kept body holds: its Remove feature takes them away again when they come back.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub hidden: std::collections::BTreeSet<(String, u64)>,
+    /// The pieces cut off it that are bodies of their own.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub own: std::collections::BTreeSet<(String, u64)>,
+}
+
 /// What holds each sketch an older design keeps on a sheet metal panel to the panel's bend, by the
 /// sketch's feature, with the attachment it was worked out for ([`Document::find_sheet_holds`]).
 /// Kept with the open design and never saved: a sketch that is rolled back or suppressed when the
