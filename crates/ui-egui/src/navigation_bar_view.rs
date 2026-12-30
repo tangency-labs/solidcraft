@@ -10,8 +10,8 @@ use crate::navigation_bar::{self, MenuDisplay, Slot};
 use crate::ui_intent::{Act, Described, Intent, Node, NodeKind, Phase, ValueData, ValueNode};
 use crate::ui_kit::nav_bar_layout::{BarLayout, measure};
 use crate::ui_kit::present::view_navigation as presenter;
-use crate::ui_kit::{self, NavigationBackdrop, NavigationEdge, NavigationKind};
-use egui::{Rect, vec2};
+use crate::ui_kit::{self, NavigationEdge, NavigationKind};
+use egui::{Color32, Rect, vec2};
 use solidcraft_theme::Tokens;
 
 pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> BarLayout {
@@ -172,6 +172,16 @@ fn preview_slots(app: &SolveApp, bar: &BarLayout, editing: (NavCaps, bool)) -> V
     views
 }
 
+/// The colours behind the bar: the view's own background, or in Render a picture, whose
+/// environment, backdrop and lit model can have any brightness.
+pub(crate) fn behind(app: &SolveApp) -> [Color32; 3] {
+    if crate::render_workspace::active(app) {
+        return ui_kit::NAV_BEHIND_PICTURE;
+    }
+    let view = Tokens::view();
+    [view.viewport_top, view.viewport_middle.unwrap_or(view.viewport_top), view.viewport_bottom]
+}
+
 pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     if !app.ui.show_navigation_bar {
         return;
@@ -200,8 +210,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         size: prefs.size,
         edge: prefs.edge,
         idle: prefs.idle,
-        // An environment, a backdrop and the lit model lie behind it in Render.
-        backdrop: if crate::render_workspace::active(app) { NavigationBackdrop::Picture } else { NavigationBackdrop::View },
+        behind: behind(app),
         active,
         slots,
         overflow,

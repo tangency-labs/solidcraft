@@ -1,6 +1,6 @@
 //! The bar component driven with plain data, no app: what each click returns.
 use super::*;
-use crate::{NavigationEdge, NavigationIdle, NavigationKind};
+use crate::{NAV_BEHIND_PICTURE, NavigationEdge, NavigationIdle, NavigationKind};
 use egui::{Event, PointerButton, RawInput, vec2};
 
 fn slot(index: usize, id: &'static str, kind: NavigationKind, x: f32) -> SlotView<'static> {
@@ -31,7 +31,7 @@ fn bar() -> Bar<'static> {
         size: Default::default(),
         edge: NavigationEdge::Bottom,
         idle: NavigationIdle::Always,
-        backdrop: Default::default(),
+        behind: NAV_BEHIND_PICTURE,
         active: false,
         slots: vec![
             slot(0, "fit", NavigationKind::Action, 100.0),

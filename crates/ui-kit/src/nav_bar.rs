@@ -2,8 +2,8 @@
 //! menu as plain data ([`Bar`], [`SlotView`], [`Menu`]) and runs the [`NavAction`] the bar
 //! returns; the bar keeps which menu is open and reads nothing of the app. Every slot, menu row
 //! and context item publishes its rect to the widget registry while it is drawn.
-use crate::{NavigationBackdrop, NavigationEdge, NavigationIdle, NavigationKind, NavigationSize};
-use egui::{Rect, pos2};
+use crate::{NavigationEdge, NavigationIdle, NavigationKind, NavigationSize};
+use egui::{Color32, Rect, pos2};
 use solidcraft_theme::Tokens;
 
 /// One slot as the bar draws it.
@@ -57,8 +57,8 @@ pub struct Bar<'a> {
     pub size: NavigationSize,
     pub edge: NavigationEdge,
     pub idle: NavigationIdle,
-    /// What lies behind the bar: a faded bar keeps its icons readable on it.
-    pub backdrop: NavigationBackdrop,
+    /// The colours behind the bar: a faded bar keeps its icons readable on them.
+    pub behind: [Color32; 3],
     /// The app's reasons to show the bar at full strength (the view is being turned, the pointer
     /// is over the view compass); the pointer over the bar and an open menu count on their own.
     pub active: bool,
@@ -214,7 +214,7 @@ pub fn show_requested(
     let mut action = None;
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
     let active = bar.active || (!dragging && ui.rect_contains_pointer(bar.rect)) || !open.is_empty();
-    let opacity = crate::navigation_opacity(&solidcraft_theme::Tokens::get(), bar.idle, bar.backdrop, active);
+    let opacity = crate::navigation_opacity(&solidcraft_theme::Tokens::get(), bar.idle, &bar.behind, active);
     let background = ui.interact(bar.rect, ui.scope_id().with("navigation_bar_context"), egui::Sense::click());
     let opacity = if bar.idle == NavigationIdle::Hide {
         ui.ctx().animate_value_with_time(menu_id.with("opacity"), opacity, if active { crate::NAV_FADE_SECONDS } else { 0.0 })

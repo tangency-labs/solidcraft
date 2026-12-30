@@ -164,32 +164,22 @@ pub const NAV_ACTIVE_MIN_CONTRAST: f64 = 4.5;
 /// WCAG contrast for an idle bar's icons on the bar, faded as they are over what lies behind it.
 pub const NAV_IDLE_MIN_CONTRAST: f64 = 3.0;
 
-/// What lies behind a navigation bar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NavigationBackdrop {
-    /// The theme's view background.
-    #[default]
-    View,
-    /// A picture, of any brightness.
-    Picture,
-}
+/// The greys a picture of any brightness is taken as, behind a bar.
+pub const NAV_BEHIND_PICTURE: [egui::Color32; 3] = [egui::Color32::BLACK, egui::Color32::GRAY, egui::Color32::WHITE];
 
-pub fn navigation_opacity(t: &Tokens, idle: NavigationIdle, backdrop: NavigationBackdrop, active: bool) -> f32 {
+/// How strongly the bar is painted; `behind` are the colours that lie behind it.
+pub fn navigation_opacity(t: &Tokens, idle: NavigationIdle, behind: &[egui::Color32], active: bool) -> f32 {
     match idle {
         _ if active => 1.0,
         NavigationIdle::Always => 1.0,
-        NavigationIdle::Fade => navigation_idle_opacity(t, backdrop),
+        NavigationIdle::Fade => navigation_idle_opacity(t, behind),
         NavigationIdle::Hide => 0.0,
     }
 }
 
 /// The strength an idle bar fades to: [`NAV_IDLE_OPACITY`], or as much more as its icons need to
 /// read at [`NAV_IDLE_MIN_CONTRAST`].
-fn navigation_idle_opacity(t: &Tokens, backdrop: NavigationBackdrop) -> f32 {
-    let behind = match backdrop {
-        NavigationBackdrop::View => [t.viewport_top, t.viewport_middle.unwrap_or(t.viewport_top), t.viewport_bottom],
-        NavigationBackdrop::Picture => [egui::Color32::BLACK, egui::Color32::GRAY, egui::Color32::WHITE],
-    };
+fn navigation_idle_opacity(t: &Tokens, behind: &[egui::Color32]) -> f32 {
     let reads = |opacity: f32| behind.iter().all(|b| navigation_idle_contrast(t, opacity, *b) >= NAV_IDLE_MIN_CONTRAST);
     let start = (NAV_IDLE_OPACITY * 100.0).round() as u8;
     (start..100).map(|percent| f32::from(percent) / 100.0).find(|opacity| reads(*opacity)).unwrap_or(1.0)
