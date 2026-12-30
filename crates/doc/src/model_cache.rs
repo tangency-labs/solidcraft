@@ -3858,7 +3858,6 @@ mod tests {
                 curves: Vec::new(),
                 extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
                 to_next: false,
-                next_bodies: Vec::new(),
                 whole_curves: false,
                 omit_construction: false,
             },
