@@ -407,8 +407,9 @@ fn by_direction(mut leaves: Vec<Leaf>) -> Option<Vec<Vec<Leaf>>> {
 /// Empty where no wall says where the material is, or where two walls contradict each other.
 ///
 /// Of a pair of `twins` either may go to either side, but at all their edges alike: a face takes
-/// the side its own normal points to. Of two other faces on each other, as a long wall against two
-/// short ones, the edge doesn't say which goes where.
+/// the side its own normal points away from, as the wall of the solid it was taken from does. Of
+/// two other faces on each other, as a long wall against two short ones, the edge doesn't say which
+/// goes where.
 fn across_material(ways: &[Vec<Leaf>], twins: &BTreeSet<[usize; 2]>) -> Vec<[usize; 2]> {
     let Some(wall) = ways.iter().position(|w| w.len() == 2) else {
         return Vec::new();
@@ -421,7 +422,7 @@ fn across_material(ways: &[Vec<Leaf>], twins: &BTreeSet<[usize; 2]>) -> Vec<[usi
         [x, y] if twins.contains(&[x.face.min(y.face), x.face.max(y.face)]) => {
             let first = if x.face < y.face { x } else { y };
             let second = x.face.max(y.face);
-            Some(if first.ahead == ahead {
+            Some(if first.ahead != ahead {
                 first.face
             } else {
                 second
@@ -1096,8 +1097,8 @@ mod tests {
     }
 
     /// Two boxes on each other, at an edge of the wall between them (2 and 3): the side of the one
-    /// (0) and of the other (1) go with the copy whose normal points their way, whichever of the
-    /// copies that is, and never both with one.
+    /// (0) and of the other (1) go with the copy whose normal points away from them, whichever of
+    /// the copies that is, and never both with one.
     #[test]
     fn each_side_of_a_shared_wall_takes_its_own_copy() {
         let at = |two: bool, three: bool| {
@@ -1109,11 +1110,11 @@ mod tests {
             ];
             links(&leaves, &[[2, 3]])
         };
-        assert_eq!(at(true, false), [[0, 2], [1, 3]]);
-        assert_eq!(at(false, true), [[0, 3], [1, 2]]);
+        assert_eq!(at(true, false), [[0, 3], [1, 2]]);
+        assert_eq!(at(false, true), [[0, 2], [1, 3]]);
         // normals the same way: still one copy to each side
-        assert_eq!(at(true, true), [[0, 2], [1, 3]]);
-        assert_eq!(at(false, false), [[0, 3], [1, 2]]);
+        assert_eq!(at(true, true), [[0, 3], [1, 2]]);
+        assert_eq!(at(false, false), [[0, 2], [1, 3]]);
     }
 
     /// Four boxes round one edge: every direction is a shared wall, and each quarter is bounded by
@@ -1127,7 +1128,7 @@ mod tests {
         four.extend(quarter(4, 180.0));
         four.extend(quarter(6, 270.0));
         let twins = [[0, 1], [2, 3], [4, 5], [6, 7]];
-        assert_eq!(links(&four, &twins), [[0, 3], [1, 6], [2, 5], [4, 7]]);
+        assert_eq!(links(&four, &twins), [[0, 7], [1, 2], [3, 4], [5, 6]]);
         let three = [
             (0, 0.0, true),
             (2, 90.0, true),
@@ -1136,7 +1137,7 @@ mod tests {
             (5, 180.0, false),
             (7, 270.0, false),
         ];
-        assert_eq!(links(&three, &twins), [[0, 3], [2, 5], [4, 7]]);
+        assert_eq!(links(&three, &twins), [[0, 2], [3, 4], [5, 7]]);
     }
 
     /// Nothing is said where no wall shows the material (two solids that meet along an edge),
@@ -1175,7 +1176,7 @@ mod tests {
             single(3, 270.0),
         ];
         assert!(links(&sizes, &[]).is_empty());
-        assert_eq!(links(&sizes, &[[0, 1]]), [[0, 2], [1, 3]]);
+        assert_eq!(links(&sizes, &[[0, 1]]), [[0, 3], [1, 2]]);
     }
 
     /// Two pieces of material overlap wherever they start, and those that only meet do not.
