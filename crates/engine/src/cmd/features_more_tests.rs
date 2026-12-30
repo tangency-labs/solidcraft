@@ -4103,7 +4103,8 @@ fn emboss_with_no_face_carries_a_profile_off_a_flat_top_round_the_side_beside_it
     let sunk = before - volume(&mut s);
     assert!((sunk - 8.0 * (10.0 + under)).abs() < 1e-6, "{sunk}");
 
-    // Round at both ends, and the profile past both: refused with the reason, not raised flat.
+    // Where no single round can take the profile it is raised flat, as before, and the warning says
+    // that part of it stands off. Round at both ends, and the profile past both: 36 x 4 x 1.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 12, "center": [0, 0, 6], "body_name": "b"}));
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 12, "base": [0, -15, 0], "operation": "join", "targets": ["b"]}));
@@ -4112,9 +4113,52 @@ fn emboss_with_no_face_carries_a_profile_off_a_flat_top_round_the_side_beside_it
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-18, 4], "p1": [18, 8]}));
     run(&mut s, "sketch.finish", json!({}));
     let before = volume(&mut s);
-    let refused = s.execute("solid.emboss", &json!({"sketch": "Side", "depth": 1})).unwrap_err().to_string();
-    assert!(refused.contains("a round on each side"), "{refused}");
-    assert!(rel(volume(&mut s), before) < 1e-12);
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Side", "depth": 1}));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("stands off `b`")), "{reply}");
+    assert!((volume(&mut s) - before - 144.0).abs() < 1e-6);
+}
+
+#[test]
+fn emboss_with_no_face_raises_what_no_round_can_take_flat_and_says_so() {
+    // #21420: a profile that runs off a flat face over a round that cannot take it keeps the flat pad.
+    let top = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let raise = |s: &mut Session, pad: &str, z: f64, p0: [f64; 2], p1: [f64; 2]| {
+        run(s, "sketch.create", json!({"plane": top(z), "name": pad}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        run(s, "sketch.finish", json!({}));
+        let before = volume(s);
+        let reply = run(s, "solid.emboss", json!({"sketch": pad, "depth": 1}));
+        let added = volume(s) - before;
+        run(s, "edit.undo", json!({}));
+        (added, reply["warning"].as_str().unwrap_or_default().to_string())
+    };
+    // The whole top of a plate, its top edges rounded at 2 mm: two of them, or all four, which meet
+    // at the corners. The pad is the plate's full size, 60 x 40.
+    let ends = [[30, 0, 10], [-30, 0, 10]];
+    let all = [[30, 0, 10], [-30, 0, 10], [0, 20, 10], [0, -20, 10]];
+    for edges in [&ends[..], &all[..]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 2}));
+        let (added, warning) = raise(&mut s, "Whole", 10.0, [-30.0, -20.0], [30.0, 20.0]);
+        assert!((added - 2400.0).abs() < 1e-6, "{} edges: {added}", edges.len());
+        assert!(warning.contains("stands off `Plate`"), "{} edges: {warning}", edges.len());
+        // On the flat top alone nothing stands off, and nothing is said.
+        let (added, warning) = raise(&mut s, "Inside", 10.0, [-20.0, -10.0], [20.0, 10.0]);
+        assert!((added - 800.0).abs() < 1e-6 && warning.is_empty(), "{} edges: {added}, {warning}", edges.len());
+    }
+    // A quarter round of radius 2 that ends in a sharp edge, 3.14 mm round. A label 4 mm past the
+    // flat face would run past that edge: 14 x 8 x 1 flat. One 3 mm past it goes round:
+    // 10 x 8 on the top and 24 * (3^2 - 2^2) / (2 * 2) on the round.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 2, "center": [0, 0, 1], "body_name": "D"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 20, "base": [20, -10, 0], "axis": "Y", "operation": "join", "targets": ["D"]}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 10, "center": [0, 0, -5], "operation": "cut", "targets": ["D"]}));
+    let (added, warning) = raise(&mut s, "Past", 2.0, [10.0, -4.0], [24.0, 4.0]);
+    assert!((added - 112.0).abs() < 1e-6, "{added}");
+    assert!(warning.contains("stands off `D`"), "{warning}");
+    let (added, warning) = raise(&mut s, "Round", 2.0, [10.0, -4.0], [23.0, 4.0]);
+    assert!((added - 110.0).abs() < 1e-6 && warning.is_empty(), "{added}, {warning}");
 }
 
 #[test]

@@ -438,7 +438,6 @@ pub fn emboss_project_pieces(
             Err(why) => Ok(Err(why)),
         });
         // Told by the stop's own state, not by the error's words.
-        let stopped = || solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled();
         let two_sides = match cropped {
             Ok(Ok(pieces)) => return Ok(pieces),
             // The whole face has that pole too, so it cannot be offset either.
@@ -675,6 +674,116 @@ pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], de
             EmbossOutcome::NoMatch => Ok(None),
             EmbossOutcome::Body(_) => Err(fail("unexpected construction result")),
         }
+    })
+}
+
+/// As [`infer_cylinder_emboss`], for an emboss with no face picked. Where every wall the sketch
+/// touches is an outside round it touches along the round's edge, the profiles lie on the flat face
+/// beside it, and a raised one that no single round can take is `None`: it is raised flat from that
+/// face, as without the round, and [`stands_off_round`] tells. The wrap is built here to know. With
+/// the wall's face and point comes whether the sketch touches its walls on their edges only.
+pub fn infer_unpicked_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Option<(usize, Vec3, bool)>> {
+    let found = infer_cylinder_emboss(body, plane, regions, depth);
+    if matches!(found, Ok(None))
+        || !(depth > 0.0)
+        || body.is_mesh()
+        || !guard("cylinder emboss inference", || touches_edges_only(body, plane, regions))?
+    {
+        return Ok(found?.map(|(face, at)| (face, at, false)));
+    }
+    let built = found.and_then(|found| match found {
+        Some((face, at)) => emboss_cylinder_at(body, at, plane, regions, depth).map(|_| Some((face, at, true))),
+        None => Ok(None),
+    });
+    match built {
+        Err(e) if stopped() => Err(e),
+        Err(_) => Ok(None),
+        built => built,
+    }
+}
+
+/// Whether the kernel's work on this thread was cancelled: a refusal is then not an answer.
+fn stopped() -> bool {
+    solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled()
+}
+
+/// Whether every wall the sketch's plane touches where the profiles lie is an outside round that
+/// it touches along the round's edge. A wall whose angles cannot be read counts as touched inside.
+fn touches_edges_only(body: &Body, plane: &Plane, regions: &[Region2]) -> Result<bool> {
+    let tol = (body.size() * 1e-8).max(1e-8);
+    for face in 0..brep_face_count(body)? {
+        let Some(Surf::Cylinder { o, a, r, convex }) = face_surf(body, face) else { continue };
+        let Some((radial, tangent)) = wall_frame(plane.normal(), plane.origin - o, a, r, false, tol) else { continue };
+        let plain = wall_angles(body, face, o, a, radial, tangent);
+        let Some((lo, hi)) = plain.or_else(|| outline_angles(body, face, o, a, radial, tangent, r, tol)) else { return Ok(false) };
+        let inside = lo < -tol / r && hi > tol / r;
+        // A bore's edge, or a round's seen from within: passed over already where it reads plainly.
+        let seen_from_outside = convex && wall_frame(plane.normal(), plane.origin - o, a, r, true, tol).is_some();
+        let other = plain.is_none() && !seen_from_outside;
+        if !(inside || other) || !profile_interval_overlaps(plane, regions, o, tangent, lo * r, hi * r)? {
+            continue;
+        }
+        if match face_axial_bounds(body, face, o, a)? {
+            Some((lo, hi)) => profile_interval_overlaps(plane, regions, o, a, lo, hi)?,
+            None => true,
+        } {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether profiles raised straight from the sketch's plane stand off `body` over a round: the plane
+/// touches an outside round along its edge, as the flat face beside it does, and a profile covers
+/// part of the round, which falls away under it.
+pub fn stands_off_round(body: &Body, plane: &Plane, regions: &[Region2]) -> Result<bool> {
+    if body.is_mesh() {
+        return Ok(false);
+    }
+    guard("emboss over a round", || {
+        let tol = (body.size() * 1e-8).max(1e-8);
+        for face in 0..brep_face_count(body)? {
+            let Some(Surf::Cylinder { o, a, r, convex: true }) = face_surf(body, face) else { continue };
+            let Some((radial, tangent)) = wall_frame(plane.normal(), plane.origin - o, a, r, true, tol) else { continue };
+            let angles = wall_angles(body, face, o, a, radial, tangent).or_else(|| outline_angles(body, face, o, a, radial, tangent, r, tol));
+            let (Some((lo, hi)), Some((bottom, top))) = (angles, face_axial_bounds(body, face, o, a)?) else { continue };
+            // What the round covers of the plane, seen square to it, from the edge they share.
+            let across = |angle: f64| r * angle.min(std::f64::consts::FRAC_PI_2).det_sin();
+            let (left, right) = if lo.abs() * r <= tol * 10.0 {
+                (0.0, across(hi))
+            } else if hi.abs() * r <= tol * 10.0 {
+                (-across(-lo), 0.0)
+            } else {
+                continue;
+            };
+            let margin = tol * 100.0;
+            let (low, high) = (Vec2::new(left + margin, bottom + margin), Vec2::new(right - margin, top - margin));
+            if low.x >= high.x || low.y >= high.y {
+                continue;
+            }
+            let along = |direction: Vec3| cad_geom::vector::distance_along(arr(plane.origin), arr(o), arr(direction));
+            let (s0, z0) = (along(tangent), along(a));
+            for region in regions {
+                let mut loops = Vec::new();
+                for lp in region.loops() {
+                    let alone = Region2 { outer: lp.clone(), holes: Vec::new() };
+                    let Some(segs) = wall_segments(plane, std::slice::from_ref(&alone), s0, z0, tangent, a) else { return Ok(false) };
+                    if segs.iter().any(|s| reaches_box(*s, low, high, tol, &mut 256)) {
+                        return Ok(true);
+                    }
+                    loops.push(Loop2 { segs });
+                }
+                // No outline comes over the round: the profile covers all of it, or none, so any
+                // point of it tells.
+                let mut loops = loops.into_iter();
+                if let Some(outer) = loops.next()
+                    && scan::region_contains(&Region2 { outer, holes: loops.collect() }, low)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     })
 }
 
@@ -3663,6 +3772,21 @@ mod tests {
             // On one side of the seam alone, or up to it, nothing runs round: built as before.
             for region in [along(-8., -1.), along(1., 5.), along(-8., 0.), along(0., 5.)] {
                 assert!(infer_cylinder_emboss(&body, &sketch, &[region], 0.5).unwrap().is_none(), "way {way}");
+            }
+            // With no face picked, the round is taken where it can take the profile. One it cannot
+            // take (past the wall's end, z = 20) is left to be raised flat, over the round.
+            let tall = |a: f64, b: f64| {
+                let mut region = along(a, b);
+                region.outer = Loop2::polygon(&region.outer.segs.iter().map(|s| Vec2::new(s.start().x, s.start().y * 4.)).collect::<Vec<_>>());
+                region
+            };
+            assert!(infer_unpicked_cylinder_emboss(&body, &sketch, &[along(-8., 5.)], 0.5).unwrap().is_some_and(|(_, _, on_edge)| on_edge));
+            assert!(infer_cylinder_emboss(&body, &sketch, &[tall(-8., 5.)], 0.5).is_err(), "way {way}");
+            assert!(infer_unpicked_cylinder_emboss(&body, &sketch, &[tall(-8., 5.)], 0.5).unwrap().is_none(), "way {way}");
+            for (region, over) in
+                [(along(-8., 5.), true), (tall(-8., 5.), true), (along(1., 5.), true), (along(-8., 0.), false), (along(-8., -1.), false)]
+            {
+                assert_eq!(stands_off_round(&body, &sketch, &[region]).unwrap(), over, "way {way}");
             }
         }
     }
