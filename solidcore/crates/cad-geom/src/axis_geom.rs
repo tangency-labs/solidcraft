@@ -181,9 +181,8 @@ pub fn leaning_pocket_section(
 /// finite.
 #[must_use]
 pub fn hole_bottom_surroundings(radius: f64, tip: f64, wall: f64) -> Option<Loop2> {
-    if !(radius > 0.0 && wall > 0.0 && tip >= 0.0)
-        || ![radius, wall, tip].iter().all(|x| x.is_finite())
-    {
+    let finite = [radius, wall, tip].iter().all(|x| x.is_finite());
+    if !finite || radius <= 0.0 || wall <= 0.0 || tip < 0.0 {
         return None;
     }
     // How far the bottom's normal, straight down from a flat floor, is turned from level.

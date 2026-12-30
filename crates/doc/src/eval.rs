@@ -25653,14 +25653,10 @@ fn solid_behind_hole(st: &ModelState, shoulder: Vec3, dir: Vec3, bottom: HoleBot
 /// Whether every piece of `missing`, cut out of a column `deep` long down from `plane`, runs its whole
 /// length with straight sides along it.
 fn runs_past(missing: &Body, plane: &Plane, deep: f64) -> bool {
-    let n = plane.normal();
     let slack = missing.tolerance().max(1e-9);
-    let ends_at = |face: usize, depth: f64| {
-        missing.planar_face(face).is_some_and(|p| {
-            let on = plane.origin - n * depth;
-            1.0 - p.normal().dot(n).abs() <= 1e-12 && (p.origin - on).dot(n).abs() <= slack
-        })
-    };
+    let level = |normal: Vec3| [normal, -normal].into_iter().any(|n| cad_geom::plane_geom::normals_aligned(n, plane.normal(), 1e-12));
+    let ends_at =
+        |face: usize, depth: f64| missing.planar_face(face).is_some_and(|p| level(p.normal()) && (plane.height(p.origin) + depth).abs() <= slack);
     let faces = 0..missing.face_count();
     let mut sides = std::collections::BTreeSet::new();
     for top in faces.clone().filter(|f| ends_at(*f, 0.0)) {
