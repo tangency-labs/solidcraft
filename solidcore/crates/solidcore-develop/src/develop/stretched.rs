@@ -46,6 +46,8 @@ pub struct Laid {
     pub loops: Vec<Vec<Joined>>,
     /// The flat's triangles, by corner, in the plane.
     pub triangles: Vec<[Point2; 3]>,
+    /// The face's triangle, by vertex of the mesh given, that each of them is.
+    pub from: Vec<[usize; 3]>,
     /// Each triangle's largest and smallest length ratio, flat over face: 1.02 is 2 % longer.
     pub stretch: Vec<[f64; 2]>,
     /// The flat's area over the face's.
@@ -84,7 +86,12 @@ pub fn lay(
     {
         return Err(SpreadFailure::Input);
     }
-    let (points, triangles, sides) = welded(mesh);
+    let Welded {
+        points,
+        triangles,
+        sides,
+        from,
+    } = welded(mesh);
     let places: Vec<[f64; 3]> = points.iter().map(|p| p.to_array()).collect();
     let made = spread(&sides, &triangles, &disc(&places, &triangles)?)?;
     let flat: Vec<Point2> = made.flat.iter().map(|p| Vec2::new(p[0], p[1])).collect();
@@ -147,6 +154,7 @@ pub fn lay(
     Ok(Laid {
         loops,
         triangles: triangles.iter().map(images).collect(),
+        from,
         stretch: made.stretch,
         area: made.area,
     })
@@ -169,8 +177,16 @@ fn root(up: &mut [usize], mut v: usize) -> usize {
     v
 }
 
-/// A mesh's vertices, its triangles, and their side lengths on the face.
-type Welded = (Vec<Point3>, Vec<[usize; 3]>, Vec<[f64; 3]>);
+/// A mesh with vertices joined ([`welded`]).
+#[derive(Default)]
+struct Welded {
+    points: Vec<Point3>,
+    triangles: Vec<[usize; 3]>,
+    /// Each triangle's side lengths on the face.
+    sides: Vec<[f64; 3]>,
+    /// Each triangle by the vertices it had.
+    from: Vec<[usize; 3]>,
+}
 
 /// The side lengths of a triangle on the curved face it stands for, from the first corner to the
 /// second and on round: of the flat triangle as near the face's piece as one goes, so that a fine
@@ -249,7 +265,7 @@ fn welded(mesh: &FaceMesh<'_>) -> Welded {
         }
     }
     let whole = joined_by(mesh, &mut up);
-    if outlines(whole.0.len(), &whole.1).is_some() {
+    if outlines(whole.points.len(), &whole.triangles).is_some() {
         whole
     } else {
         cut
@@ -259,26 +275,26 @@ fn welded(mesh: &FaceMesh<'_>) -> Welded {
 /// The mesh with every vertex as its root in `up`, triangles that lose a side left out.
 fn joined_by(mesh: &FaceMesh<'_>, up: &mut [usize]) -> Welded {
     let mut number = BTreeMap::new();
-    let mut points = Vec::new();
-    let mut triangles = Vec::new();
-    let mut sides = Vec::new();
+    let mut made = Welded::default();
     for t in mesh.triangles {
         let r = t.map(|v| root(up, v));
         if r[0] == r[1] || r[1] == r[2] || r[2] == r[0] {
             continue;
         }
-        sides.push(on_face(
+        made.from.push(*t);
+        made.sides.push(on_face(
             t.map(|v| mesh.points[v]),
             t.map(|v| mesh.normals[v]),
         ));
-        triangles.push(r.map(|v| {
+        made.triangles.push(r.map(|v| {
             *number.entry(v).or_insert_with(|| {
-                points.push(mesh.points.get(v).copied().unwrap_or(Vec3::ZERO));
-                points.len() - 1
+                made.points
+                    .push(mesh.points.get(v).copied().unwrap_or(Vec3::ZERO));
+                made.points.len() - 1
             })
         }));
     }
-    (points, triangles, sides)
+    made
 }
 
 /// The triangle nearest `at` and the parts of its corners in its point nearest `at`.
@@ -648,6 +664,9 @@ mod tests {
         }
         let l = laid(&apart, Vec3::new(0.0, 0.0, 40.0), Vec3::new(1.0, 0.0, 0.0));
         assert_eq!((l.loops.len(), l.loops[0].len()), (1, 1));
+        // Each piece of the flat is a triangle of the mesh as it was given.
+        assert_eq!(l.from.len(), l.triangles.len());
+        assert!(l.from.iter().all(|t| apart.triangles.contains(t)));
     }
 
     #[test]

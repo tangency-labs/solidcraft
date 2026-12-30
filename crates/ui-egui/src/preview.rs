@@ -94,6 +94,9 @@ pub struct Colors {
     /// built on a worker thread, which has the theme's defaults, not the user's theme.
     pub wire_edge: [u8; 4],
     pub hidden_edge: [u8; 4],
+    /// The colours of a map from less through no change to more (the analysis ramp), from the
+    /// window's thread for the same reason.
+    pub ramp: [[f32; 3]; 3],
 }
 
 impl Colors {
@@ -123,6 +126,7 @@ impl Colors {
             // The view's side, not `t`'s window text (#34528).
             wire_edge: c(crate::viewport::wire_ink()),
             hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
+            ramp: t.analysis.curvature,
         }
     }
 
@@ -227,6 +231,9 @@ pub struct Built {
     /// The reply of a previewed feature whose dialog reports on it (a Tab and Slot's
     /// `plate_joints`, `tabs`, `skipped`): the dialog's summary lines.
     pub report: Option<serde_json::Value>,
+    /// The scale of the map of a stretched face in `scene` ([`crate::dialogs_flatten::map`]): the
+    /// legend's.
+    pub stretch_map: Option<crate::dialogs_flatten::Scale>,
     /// Bodies the preview only moves, drawn moved on the GPU instead of built where they land
     /// (a Move). `scene` is not read then.
     pub layer: Option<Layer>,
@@ -485,6 +492,8 @@ pub struct PreviewState {
     /// The reply of a previewed feature that reports on itself (see [`Built::report`]); the last
     /// good one stays while the next computes.
     pub report: Option<serde_json::Value>,
+    /// The scale of the map of a stretched face the preview draws (see [`Built::stretch_map`]).
+    pub stretch_map: Option<crate::dialogs_flatten::Scale>,
     /// The radius splines the previewed fillet tapered its edges with.
     pub tapered: Vec<(Vec3, solidcraft_engine::kernel::Taper)>,
     /// The faces the previewed Delete Face deletes beyond its pick (see [`Built::grown`]).
@@ -911,6 +920,7 @@ impl PreviewState {
                 self.stopped = b.stopped;
                 self.placed = b.placed;
                 self.report = b.report;
+                self.stretch_map = b.stretch_map;
                 self.tapered = b.tapered;
                 self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
@@ -968,6 +978,7 @@ impl PreviewState {
                 self.stopped = None;
                 self.placed = None;
                 self.report = None;
+                self.stretch_map = None;
                 self.tapered.clear();
                 self.grown = None;
                 self.mirror_meets = None;
@@ -2033,6 +2044,10 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
         }
     }
     b.report = report(cmds, &p.replies);
+    if let Some((sketch, pieces)) = cmds.iter().find(|(c, _)| c == crate::dialogs_flatten::COMMAND).and_then(|(_, q)| s.flatten_stretch_pieces(q)) {
+        let frame = feature_frame(&shown, &p.doc, sketch);
+        b.stretch_map = crate::dialogs_flatten::map(&mut b.scene, &pieces, frame.as_ref(), colors.ramp);
+    }
     // A Living Hinge reports in Edit Feature too: the redefine's reply has no counts, so they
     // come from what the edited feature counted.
     if b.report.is_none()
@@ -2076,7 +2091,8 @@ fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge", "surface.tspline.fill", "surface.tspline.replace", "sketch.flatten_surface"];
+const REPORTS: &[&str] =
+    &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge", "surface.tspline.fill", "surface.tspline.replace", "sketch.flatten_surface"];
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.
@@ -2294,6 +2310,7 @@ fn preview_scene(sc: GpuScene) -> Built {
         plates: Vec::new(),
         members: Vec::new(),
         report: None,
+        stretch_map: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
@@ -2927,6 +2944,7 @@ fn build_scene(
         plates: Vec::new(),
         members: Vec::new(),
         report: None,
+        stretch_map: None,
         layer: None,
         joints: Vec::new(),
         plugin_view: None,
@@ -3470,6 +3488,7 @@ mod tests {
             style: 0,
             wire_edge: [8, 8, 8, 255],
             hidden_edge: [9, 9, 9, 255],
+            ramp: [[0.0; 3]; 3],
         }
     }
 
@@ -3704,6 +3723,7 @@ mod tests {
             plates: Vec::new(),
             members: Vec::new(),
             report: None,
+            stretch_map: None,
             layer: None,
             joints: Vec::new(),
             plugin_view: None,

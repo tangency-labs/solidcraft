@@ -44,6 +44,19 @@ pub enum FlatCurve {
     Curve(Curve2),
 }
 
+/// A piece of the sheet and how much of it the flat has ([`StretchedFlat::pieces`]), for a picture of
+/// the stretch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatPiece {
+    /// The triangle's corners, raised off the sheet to the side its faces face by twice what a
+    /// triangle may stand off it, so that it is drawn over it.
+    pub corners: [Vec3; 3],
+    /// The sheet's unit normals there.
+    pub normals: [Vec3; 3],
+    /// The piece's area in the flat over its area on the sheet.
+    pub area: f64,
+}
+
 /// A sheet laid flat with stretch ([`stretched_flat`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StretchedFlat {
@@ -53,6 +66,8 @@ pub struct StretchedFlat {
     pub stretch: [f64; 2],
     /// The flat's area over the sheet's.
     pub area: f64,
+    /// The sheet in small pieces.
+    pub pieces: Vec<FlatPiece>,
 }
 
 /// Why a sheet was not laid flat ([`stretched_flat`]).
@@ -144,7 +159,26 @@ pub fn stretched_flat(
         Joined::Line(seg) => FlatCurve::Seg(record_seg2(&seg)),
         Joined::Spline(c) => FlatCurve::Curve(record_curve2(c)),
     };
+    let raised = |v: usize| {
+        let (p, n) = (points.get(v)?, normals.get(v)?);
+        let q = *p + *n * (2.0 * size * CHORD);
+        Some((Vec3::new(q.x, q.y, q.z), Vec3::new(n.x, n.y, n.z)))
+    };
+    let pieces = laid
+        .from
+        .iter()
+        .zip(&laid.stretch)
+        .filter_map(|(t, [most, least])| {
+            let [(a, l), (b, m), (c, n)] = [raised(t[0])?, raised(t[1])?, raised(t[2])?];
+            Some(FlatPiece {
+                corners: [a, b, c],
+                normals: [l, m, n],
+                area: most * least,
+            })
+        })
+        .collect();
     Ok(StretchedFlat {
+        pieces,
         loops: laid
             .loops
             .into_iter()
@@ -192,6 +226,14 @@ mod tests {
             assert!((flat.area - 1.0).abs() < 0.05, "{}", flat.area);
         }
         assert!((laid(false).area - laid(true).area).abs() < 1e-3);
+        // The pieces cover the ball just outside it, some larger in the flat and some smaller.
+        let pieces = laid(false).pieces;
+        let far = |p: &Vec3| (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
+        assert!(pieces.iter().flat_map(|p| &p.corners).all(|p| {
+            let off = far(p) - 20.0;
+            off > 0.0 && off < 0.5
+        }));
+        assert!(pieces.iter().any(|p| p.area > 1.01) && pieces.iter().any(|p| p.area < 0.99));
     }
 
     #[test]

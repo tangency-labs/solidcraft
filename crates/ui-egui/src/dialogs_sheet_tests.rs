@@ -3964,6 +3964,7 @@ fn press_in_hardware_preview_says_what_the_sheet_cannot_hold() {
         style: 0,
         wire_edge: [0, 0, 0, 255],
         hidden_edge: [0, 0, 0, 255],
+        ramp: [[0.0; 3]; 3],
         edge: [5; 4],
         ghost: false,
         glass_new: false,

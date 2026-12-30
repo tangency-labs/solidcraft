@@ -7,7 +7,7 @@ use solidcore_record::brep::{Brep, Curve, Curve2, Surface};
 use solidcore_record::projection::{PlanarSpline, Projection};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcore_tess::{FlatCurve, FlatPlace, FlatRefused};
-use solidcraft_kernel_api::{DevelopRefused, Developables, FlatEdge, FlatFace, FlattenOnto, FlattenRefused, StretchedFace};
+use solidcraft_kernel_api::{DevelopRefused, Developables, FlatEdge, FlatFace, FlattenOnto, FlattenRefused, StretchPiece, StretchedFace};
 
 use super::Solidcore;
 
@@ -154,7 +154,8 @@ impl Developables for Solidcore {
         };
         let loops = laid.loops.into_iter().map(|l| l.into_iter().map(curve).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>();
         let loops = loops.ok_or_else(|| FlattenRefused::Other("an edge laid flat has no degree".into()))?;
-        Ok(StretchedFace { loops, stretch: laid.stretch, area: laid.area })
+        let pieces = laid.pieces.into_iter().map(|p| StretchPiece { corners: p.corners, normals: p.normals, area: p.area }).collect();
+        Ok(StretchedFace { loops, stretch: laid.stretch, area: laid.area, pieces })
     }
 
     fn smooth_pieces(&self, curve: &Curve, span: [f64; 2]) -> Option<Vec<ops::Smooth>> {

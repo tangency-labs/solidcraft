@@ -1,40 +1,48 @@
 {
   "en": {
+    "ui.flatten_map": "Area, flat against face",
     "ui.flatten_stretch": "Allow stretching",
     "ui.flatten_stretch_tip": "Lays a face that curves both ways, such as a dome, flat too, with as little stretch as it takes. The stretch is shown below once the face is picked.",
     "ui.flatten_stretched": "Lengths {least} to {most}, area {area}"
   },
   "ar": {
+    "ui.flatten_map": "المساحة، المبسوط مقابل الوجه",
     "ui.flatten_stretch": "السماح بالتمدد",
     "ui.flatten_stretch_tip": "يبسط أيضًا وجهًا ينحني في الاتجاهين، مثل القبة، بأقل قدر ممكن من التمدد. يظهر مقدار التمدد أدناه بعد اختيار الوجه.",
     "ui.flatten_stretched": "الأطوال من {least} إلى {most}، المساحة {area}"
   },
   "de": {
+    "ui.flatten_map": "Fläche, Abwicklung gegen Original",
     "ui.flatten_stretch": "Dehnung zulassen",
     "ui.flatten_stretch_tip": "Wickelt auch eine in beiden Richtungen gekrümmte Fläche, etwa eine Kuppel, mit so wenig Dehnung wie möglich ab. Die Dehnung wird unten angezeigt, sobald die Fläche gewählt ist.",
     "ui.flatten_stretched": "Längen {least} bis {most}, Flächeninhalt {area}"
   },
   "he": {
+    "ui.flatten_map": "שטח, פריסה מול פאה",
     "ui.flatten_stretch": "לאפשר מתיחה",
     "ui.flatten_stretch_tip": "פורס גם פאה שמתעקלת בשני הכיוונים, כמו כיפה, עם מתיחה מועטה ככל האפשר. המתיחה מוצגת למטה לאחר בחירת הפאה.",
     "ui.flatten_stretched": "אורכים {least} עד {most}, שטח {area}"
   },
   "ja": {
+    "ui.flatten_map": "面積、展開と元の面の比較",
     "ui.flatten_stretch": "伸縮を許可",
     "ui.flatten_stretch_tip": "ドームのように二方向に曲がった面も、できるだけ少ない伸縮で展開します。面を選択すると、伸縮の量が下に表示されます。",
     "ui.flatten_stretched": "長さ {least} ～ {most}、面積 {area}"
   },
   "ko": {
+    "ui.flatten_map": "면적, 펼친 면과 원래 면 비교",
     "ui.flatten_stretch": "늘어남 허용",
     "ui.flatten_stretch_tip": "돔처럼 두 방향으로 휜 면도 가능한 한 적게 늘여 펼칩니다. 면을 선택하면 늘어난 정도가 아래에 표시됩니다.",
     "ui.flatten_stretched": "길이 {least} ~ {most}, 면적 {area}"
   },
   "vi": {
+    "ui.flatten_map": "Diện tích, mặt trải so với mặt gốc",
     "ui.flatten_stretch": "Cho phép kéo giãn",
     "ui.flatten_stretch_tip": "Trải phẳng cả mặt cong theo hai hướng, chẳng hạn mái vòm, với độ kéo giãn ít nhất có thể. Độ kéo giãn hiện bên dưới sau khi chọn mặt.",
     "ui.flatten_stretched": "Chiều dài {least} đến {most}, diện tích {area}"
   },
   "zh": {
+    "ui.flatten_map": "面积，展平与原面对比",
     "ui.flatten_stretch": "允许拉伸",
     "ui.flatten_stretch_tip": "也可展平双向弯曲的面（例如穹顶），并使拉伸尽可能小。选择面后，拉伸量显示在下方。",
     "ui.flatten_stretched": "长度 {least} 至 {most}，面积 {area}"

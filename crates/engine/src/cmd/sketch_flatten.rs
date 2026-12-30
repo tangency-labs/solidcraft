@@ -32,31 +32,50 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
     created_doc!()
 ))];
 
-fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "sketch.flatten_surface";
+/// The link the parameters ask for.
+fn source(cmd: &str, p: &Value) -> Result<LinkSource> {
     let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the face"))?;
     let body = str_(p, "body").unwrap_or("").to_string();
     let along = match p.get("direction") {
         None | Some(Value::Null) => None,
         Some(v) => Some(direction3(v).ok_or_else(|| bad(cmd, "`direction` must be a direction [x,y,z]"))?),
     };
-    let inside = bool_(p, "inside").unwrap_or(false);
-    let allowed = bool_(p, "stretch").unwrap_or(false);
-    let src = LinkSource::Flattened { body, at, along, inside, stretch: allowed };
-    // The stretch of the flat as the link will resolve it, from the model the link reads: the one
-    // before the active sketch, in the sketch's frame.
+    Ok(LinkSource::Flattened { body, at, along, inside: bool_(p, "inside").unwrap_or(false), stretch: bool_(p, "stretch").unwrap_or(false) })
+}
+
+/// The flat as the link `src` will resolve it in sketch `id`, from the model the link reads: the one
+/// before the sketch, in the sketch's frame.
+fn laid(s: &Session, cmd: &str, id: u64, src: &LinkSource) -> Result<solidcraft_doc::project::LaidFlat> {
+    let before = s.model.state_before(id);
+    let doc = super::sketch_project::placed_candidate(s, &s.doc);
+    let named: Vec<&str> = src.bodies().into_iter().filter(|b| !b.is_empty()).collect();
+    let st = super::sketch_project::state_for_sketch(s, &doc, id, &before, &named).map_err(|e| bad(cmd, e.to_string()))?;
+    let plane = super::sketch_project::sketch_plane(&doc, id, &st)?;
+    solidcraft_doc::project::face_laid_flat(&st, &plane, src).map_err(|e| bad(cmd, e.to_string()))
+}
+
+fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.flatten_surface";
+    let src = source(cmd, p)?;
+    let allowed = matches!(src, LinkSource::Flattened { stretch: true, .. });
     let stretch = match super::sketch_store::active(s) {
-        Some(id) if allowed => {
-            let before = s.model.state_before(id);
-            let doc = super::sketch_project::placed_candidate(s, &s.doc);
-            let named: Vec<&str> = src.bodies().into_iter().filter(|b| !b.is_empty()).collect();
-            let st = super::sketch_project::state_for_sketch(s, &doc, id, &before, &named).map_err(|e| bad(cmd, e.to_string()))?;
-            let plane = super::sketch_project::sketch_plane(&doc, id, &st)?;
-            let laid = solidcraft_doc::project::face_laid_flat(&st, &plane, &src).map_err(|e| bad(cmd, e.to_string()))?;
-            laid.stretch.map(|k| FaceStretch { least: k.least, most: k.most, area: k.area })
-        }
+        Some(id) if allowed => laid(s, cmd, id, &src)?.stretch.map(|k| FaceStretch { least: k.least, most: k.most, area: k.area }),
         _ => None,
     };
     let made = one_link(s, cmd, LinkKind::Project, src)?;
     serde_json::to_value(FlattenSurfaceResult { made, stretch, created: None, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
+}
+
+impl Session {
+    /// The face that `sketch.flatten_surface` with these parameters would stretch, in small pieces,
+    /// each with its own stretch, for a picture of where it stretches: with the active sketch, whose
+    /// component's frame they are in. `None` for a face that lies flat as it is and a refused one.
+    #[must_use]
+    pub fn flatten_stretch_pieces(&self, params: &Value) -> Option<(u64, Vec<solidcraft_kernel::developables::StretchPiece>)> {
+        let cmd = "sketch.flatten_surface";
+        let id = super::sketch_store::active(self)?;
+        let src = source(cmd, params).ok().filter(|s| matches!(s, LinkSource::Flattened { stretch: true, .. }))?;
+        let pieces = laid(self, cmd, id, &src).ok()?.pieces;
+        (!pieces.is_empty()).then_some((id, pieces))
+    }
 }

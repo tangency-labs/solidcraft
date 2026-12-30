@@ -5610,7 +5610,12 @@ impl SolveApp {
             }
         }
         if let Some(d) = &self.dialog {
-            v.extend(d.highlighted(&self.session));
+            let mut picks = d.highlighted(&self.session);
+            // A face coloured by where it stretches shows its colours, not the selection's blue.
+            if dialogs_flatten::mapped(self).is_some() {
+                picks.retain(|p| !matches!(p, solidcraft_engine::Sel::Face { .. }));
+            }
+            v.extend(picks);
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
         v.extend(agent_chat::model_changes_targets(self));

@@ -67,6 +67,17 @@ pub enum FlatFace {
     Loops(Vec<Vec<Projection>>),
 }
 
+/// A small piece of a stretched face, for a picture of where it stretches ([`StretchedFace::pieces`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StretchPiece {
+    /// Three corners just off the face, on the side it faces, so that the piece is drawn over it.
+    pub corners: [Vec3; 3],
+    /// The face's unit normals there.
+    pub normals: [Vec3; 3],
+    /// The piece's area in the flat over its area on the face: 1.02 is 2 % more in the flat.
+    pub area: f64,
+}
+
 /// A face laid flat with stretch ([`Developables::stretch_face`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StretchedFace {
@@ -77,6 +88,8 @@ pub struct StretchedFace {
     pub stretch: [f64; 2],
     /// The flat's area over the face's.
     pub area: f64,
+    /// The face in small pieces, each with its own stretch.
+    pub pieces: Vec<StretchPiece>,
 }
 
 /// Why a kernel does not lay a face flat ([`Developables::flatten_face`]).

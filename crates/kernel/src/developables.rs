@@ -10,7 +10,7 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::brep::{Curve, Curve2, Surface};
 use solidcraft_kernel_api::record::{Seg2, Vec2, Vec3};
 
-pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge, FlatFace, FlattenOnto, FlattenRefused, StretchedFace};
+pub use solidcraft_kernel_api::developables::{DevelopRefused, FlatEdge, FlatFace, FlattenOnto, FlattenRefused, StretchPiece, StretchedFace};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{Never, unanswered};

@@ -18843,6 +18843,7 @@ mod refused_ok_tests {
                     style: 0,
                     wire_edge: [0, 0, 0, 255],
                     hidden_edge: [0, 0, 0, 255],
+                    ramp: [[0.0; 3]; 3],
                 },
             )
             .unwrap();
@@ -19106,6 +19107,7 @@ mod refused_ok_tests {
                 style: 0,
                 wire_edge: [0, 0, 0, 255],
                 hidden_edge: [0, 0, 0, 255],
+                ramp: [[0.0; 3]; 3],
             },
         )
         .expect("the angled plane previews");
@@ -19153,6 +19155,7 @@ mod refused_ok_tests {
             style: 0,
             wire_edge: [0, 0, 0, 255],
             hidden_edge: [0, 0, 0, 255],
+            ramp: [[0.0; 3]; 3],
         };
         let built = crate::preview::compute(&app.session, &commands, colors).expect("the tilted plane previews");
         // Two triangles of the 20 mm square, drawn see-through as the plane from a base is.

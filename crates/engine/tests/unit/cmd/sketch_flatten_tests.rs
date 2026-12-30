@@ -5,6 +5,7 @@ use std::f64::consts::PI;
 
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -245,4 +246,29 @@ fn a_wall_that_lies_flat_is_not_stretched() {
     let (r, area) = flat_area(&mut s, json!({"face": [10, 0, 20], "direction": [0, 0, 1], "stretch": true}));
     assert!(r.get("stretch").is_none(), "{r}");
     near(area, 20.0 * PI * 40.0, 1e-6);
+}
+
+/// The picture of the stretch: pieces over the whole dome just off it, whose areas in the flat come to
+/// the ratio the command replies; none for a face that lies flat.
+#[test]
+fn the_pieces_of_a_stretched_dome_show_where_it_stretches() {
+    let mut s = crate::session();
+    run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "Dome"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 40, "corner": [-30, -30, -30], "operation": "cut", "targets": ["Dome"]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+    let p = json!({"face": [0, 0, 20], "stretch": true});
+    let (_, pieces) = s.flatten_stretch_pieces(&p).unwrap();
+    let r = run(&mut s, "sketch.flatten_surface", p);
+    let (mut flat, mut whole) = (0.0, 0.0);
+    for k in &pieces {
+        let [a, b, c] = k.corners;
+        let own = 0.5 * (b - a).cross(c - a).length();
+        (flat, whole) = (flat + own * k.area, whole + own);
+        assert!(k.corners.iter().all(|p| p.length() > 20.0 && p.length() < 20.5));
+    }
+    near(flat / whole, stretch(&r)[2], 1e-3);
+    // The middle comes out smaller in the flat, the rim larger.
+    let area = |at: fn(f64) -> bool| pieces.iter().filter(|k| at(k.corners[0].z)).map(|k| k.area).fold(0.0, f64::max);
+    assert!(area(|z| z > 19.5) < area(|z| z < 11.0), "{} {}", area(|z| z > 19.5), area(|z| z < 11.0));
+    assert!(s.flatten_stretch_pieces(&json!({"face": [0, 0, 10], "stretch": true, "body": "None"})).is_none());
 }

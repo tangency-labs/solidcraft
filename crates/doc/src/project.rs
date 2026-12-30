@@ -2241,6 +2241,9 @@ pub struct LaidFlat {
     pub geom: Vec<LinkGeom>,
     /// The stretch it took; `None` for a face that lies flat as it is.
     pub stretch: Option<FlatStretch>,
+    /// The face in small pieces, each with its own stretch, in `st`'s frame; none for a face that lies
+    /// flat as it is.
+    pub pieces: Vec<solidcraft_kernel::developables::StretchPiece>,
 }
 
 /// The curves a [`LinkSource::Flattened`] gives on `plane` in `st`. The face is picked exactly (the B-rep face
@@ -2280,6 +2283,7 @@ pub fn face_laid_flat(st: &ModelState, plane: &Plane, src: &LinkSource) -> Resul
     let q = target.body.point_lies_on_face(face, *at, size * 0.25)?.unwrap_or(*at);
     let onto = FlattenOnto { plane: *plane, at: q, along: *along, inside: *inside };
     let mut stretched = None;
+    let mut pieces = Vec::new();
     let refused = |why: FlattenRefused| {
         DocError::Invalid(match why {
             FlattenRefused::Stretches => {
@@ -2298,6 +2302,7 @@ pub fn face_laid_flat(st: &ModelState, plane: &Plane, src: &LinkSource) -> Resul
             let laid = stretch_face(&target.body, face, &onto, size * STRETCHED_ACCURACY).map_err(refused)?;
             let [least, most] = laid.stretch;
             stretched = Some(FlatStretch { least, most, area: laid.area });
+            pieces = laid.pieces;
             projection_links(laid.loops.into_iter().flatten().collect())?
         }
         Err(why) => return Err(refused(why)),
@@ -2314,7 +2319,7 @@ pub fn face_laid_flat(st: &ModelState, plane: &Plane, src: &LinkSource) -> Resul
         }
     };
     let source = LinkSource::Flattened { body: target.name.clone(), at: q, along: *along, inside: *inside, stretch: *stretch };
-    Ok(LaidFlat { source, geom, stretch: stretched })
+    Ok(LaidFlat { source, geom, stretch: stretched, pieces })
 }
 
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
