@@ -2408,36 +2408,44 @@ fn unqualified_piece(b: &ModelBody, names: &Names, faces: &[usize], name: &str, 
     on.next().filter(|_| on.next().is_none())
 }
 
-/// The point of face `face` of `b` nearest `p`, and how far it is: on the exact trimmed face. An
-/// imported mesh body's face is its triangles, and a face the kernel gives no nearest point of is read
-/// from the display mesh, so that its name still finds it. `None` when the work is being stopped.
+/// The point of face `face` of `b` nearest `p`, and how far it is: on the exact trimmed face. A click
+/// saves a point of the display triangles, a hair off a round face: where `p` is one it stays, so
+/// that an edit that changes nothing saves the point it found. An imported mesh body's face is its
+/// triangles, and a face the kernel gives no nearest point of is read from them too, so that its
+/// name still finds it. `None` when the work is being stopped.
 fn nearest_on_face(b: &ModelBody, face: usize, p: Vec3) -> Option<(f64, Vec3)> {
     use solidcraft_kernel::{Members, point_closest};
-    if !b.body.is_mesh() {
-        if let Ok(Some(nearest)) = point_closest(p, &b.body, Members::Faces(&[face]))
-            && nearest.distance.is_finite()
-        {
-            return Some((nearest.distance, nearest.to));
+    /// A saved point this near the triangles (mm) was picked on them.
+    const PICKED: f64 = 1e-6;
+    let on_triangles = || {
+        let m = b.mesh();
+        let mut best: Option<(f64, Vec3)> = None;
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            if *f as usize != face {
+                continue;
+            }
+            let Some([a, b, c]) = m.tri(t) else { continue };
+            let q = closest(p, a, b, c);
+            let d = q.dist(p);
+            // A non-finite candidate must never become the best: nothing compares less than NaN.
+            if d.is_finite() && best.is_none_or(|x| d < x.0) {
+                best = Some((d, q));
+            }
         }
-        if lookup_stopped() {
-            return None;
-        }
+        best
+    };
+    if b.body.is_mesh() {
+        return on_triangles();
     }
-    let m = b.mesh();
-    let mut best: Option<(f64, Vec3)> = None;
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        if *f as usize != face {
-            continue;
+    match point_closest(p, &b.body, Members::Faces(&[face])) {
+        Ok(Some(exact)) if exact.distance.is_finite() => {
+            let beside = exact.distance > PICKED && exact.distance <= 2.0 * b.display_tol() && !lookup_stopped();
+            let picked = if beside { on_triangles().filter(|(d, _)| *d <= PICKED) } else { None };
+            Some(picked.unwrap_or((exact.distance, exact.to)))
         }
-        let Some([a, b, c]) = m.tri(t) else { continue };
-        let q = closest(p, a, b, c);
-        let d = q.dist(p);
-        // A non-finite candidate must never become the best: nothing compares less than NaN.
-        if d.is_finite() && best.is_none_or(|x| d < x.0) {
-            best = Some((d, q));
-        }
+        _ if lookup_stopped() => None,
+        _ => on_triangles(),
     }
-    best
 }
 
 /// The middle of edge `i` of a mesh (along its polyline).
@@ -6445,6 +6453,35 @@ mod tests {
             }
         }
         assert!(!b.mesh_in_place_made());
+    }
+
+    /// A click's point lies on the drawn triangles, inside the round wall. Found again by the face's
+    /// name it stays as it was saved, to the last bits, so an edit that changes nothing changes no
+    /// design; the wall's own point beside it is found as it is too.
+    #[test]
+    fn a_pick_on_the_drawn_face_stays_where_it_was_saved() {
+        let solid = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 50.0, 40.0).unwrap();
+        let wall = (0..solid.face_count())
+            .find(|f| matches!(solidcraft_kernel::face_surface(&solid, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .unwrap();
+        let mut names: Vec<String> = (0..solid.face_count()).map(|f| format!("F1:face:{f}")).collect();
+        names[wall] = "F1:side:l1".into();
+        let mut b = ModelBody::new("Drum".into(), solid, 1);
+        b.names = NameCell::known(Arc::new(names));
+        let m = b.mesh();
+        let mut deepest = 0.0_f64;
+        for (t, _) in m.triangles.iter().zip(&m.tri_face).filter(|(_, f)| **f as usize == wall) {
+            let [p, q, r] = m.tri(t).unwrap();
+            let click = (p + q + r) * (1.0 / 3.0);
+            let radius = (click.x * click.x + click.y * click.y).sqrt();
+            deepest = deepest.max(50.0 - radius);
+            let on_wall = Vec3::new(click.x * 50.0 / radius, click.y * 50.0 / radius, click.z);
+            for saved in [click, on_wall] {
+                let hit = locate_in(std::iter::once((0, &b)), "F1:side:l1", Some(saved)).unwrap();
+                assert!(hit.point.dist(saved) < 1e-9 && hit.on_point && hit.face == wall, "{saved:?} moved to {:?}", hit.point);
+            }
+        }
+        assert!(deepest > 1e-3, "the drawn wall runs {deepest} inside the round one");
     }
 
     #[test]

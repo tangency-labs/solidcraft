@@ -1,1 +1,1 @@
-finds the nearest point of a face on its mesh triangles for a mesh body, or where the exact query gives none without a stop
+keeps a saved point that lies on the display triangles, and finds the nearest point on them for a mesh body or where the exact query gives none without a stop
