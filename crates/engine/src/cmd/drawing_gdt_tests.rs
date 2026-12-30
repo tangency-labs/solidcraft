@@ -5269,3 +5269,178 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
+
+/// The import keeps the source, including text that disagrees. Reviewing it changes neither
+/// annotation.list nor the undo history, and works after reopening without the supplier file.
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_text_survives_search_review_and_reopening() {
+    let source = solidcraft_kernel::STEP_WASHER;
+    let records = r"#200=DRAUGHTING_CALLOUT('Bore',(#201,#202));
+#201=ANNOTATION_TEXT_OCCURRENCE('',(),#203);
+#202=ANNOTATION_CURVE_OCCURRENCE('',(),#204);
+#203=TEXT_LITERAL('', '(\X2\2300\X0\10) +0.02 -0.01',#205,'',.RIGHT.,$);
+#204=GEOMETRIC_CURVE_SET('diameter',());
+#205=AXIS2_PLACEMENT_3D('',#14,#15,#206);
+#206=DIRECTION('',(0.,1.,0.));
+#207=ANNOTATION_PLANE('',(),$,(#201,#202));
+#208=SHAPE_ASPECT('','',#13,.T.);
+#209=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#208,#100,#61);
+#210=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#208,#100,#200);
+#211=(CHARACTERIZED_ITEM_WITHIN_REPRESENTATION(#200,#100) CHARACTERIZED_OBJECT('',''));
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215,#216),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','(\X2\2300\X0\10) +0.03 -0.01');
+#216=DESCRIPTIVE_REPRESENTATION_ITEM('other','ignore');
+#220=ANNOTATION_TEXT_OCCURRENCE('Unknown',(),#221);
+#221=TEXT_LITERAL('','\X2\25AF\X0\ 8',#17,'',.RIGHT.,$);
+#230=DRAUGHTING_CALLOUT('Note',(#231));
+#231=ANNOTATION_TEXT_OCCURRENCE('',(),#232);
+#232=TEXT_LITERAL('','A-B',#17,'',.RIGHT.,$);
+#240=DRAUGHTING_CALLOUT('Linked',(#241));
+#241=ANNOTATION_TEXT_OCCURRENCE('',(),#242);
+#242=TEXT_LITERAL('','FCF\\w\\w.015',#17,'',.RIGHT.,$);
+#243=DIMENSIONAL_SIZE(#208,'diameter');
+#244=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#243,#100,#241);
+";
+    let step = source.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let path = std::env::temp_dir().join(format!("solidcraft-drawn-pmi-{}.step", std::process::id()));
+    std::fs::write(&path, step).unwrap();
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    std::fs::remove_file(path).unwrap();
+    let feature = inserted["feature"].as_u64().unwrap();
+    let cmd = "annotation.graphics.read";
+    let saved = s.doc.to_json_checked().unwrap();
+    let all = run(&mut s, cmd, json!({"feature": feature}));
+    let rows = all["readings"].as_array().unwrap();
+    assert_eq!(rows.len(), 4, "{all}");
+    let bore = &rows[0];
+    assert_eq!(bore["item"], 200);
+    assert_eq!(bore["occurrences"], json!([201, 202]));
+    assert_eq!(bore["planes"], json!([207]));
+    assert_eq!(bore["faces"], json!([61]));
+    assert_eq!(bore["state"], "unknown");
+    assert_eq!(bore["reasons"], json!(["different_texts", "confirm_target_and_units"]));
+    assert_eq!(bore["texts"].as_array().unwrap().len(), 2);
+    assert_eq!(bore["texts"][0]["source"], "validation");
+    assert_eq!(bore["texts"][0]["record"], 215);
+    assert_eq!(bore["texts"][0]["text"], "(⌀10) +0.03 -0.01");
+    assert_eq!(bore["texts"][1]["owner"], 201);
+    assert_eq!(bore["texts"][1]["placement"], 205);
+    assert_eq!(bore["texts"][1]["text"], "(⌀10) +0.02 -0.01");
+    assert_eq!(rows[1]["texts"][0]["text"], "▯ 8");
+    assert_eq!(rows[1]["state"], "unknown");
+    assert_eq!(rows[1]["reasons"][0], "unknown_symbol");
+    assert_eq!(rows[2]["state"], "check");
+    assert_eq!(rows[2]["texts"][0]["text"], "A-B");
+    assert_eq!(rows[3]["state"], "linked");
+    assert_eq!(rows[3]["semantic"], json!([243]));
+    assert_eq!(rows[3]["texts"][0]["text"], r"FCF\w\w.015");
+    assert_eq!(rows[3]["reasons"][0], "unknown_symbol");
+    for search in ["bOrE", "DIAMETER", "⌀10", "+0.03", "-0.01"] {
+        let found = run(&mut s, cmd, json!({"feature": feature, "search": search}));
+        assert_eq!(found["readings"], json!([bore]));
+    }
+    let one = run(&mut s, cmd, json!({"feature": feature, "items": [220, 220]}));
+    assert_eq!(one["readings"], json!([rows[1]]));
+    assert_eq!(run(&mut s, cmd, json!({"feature": feature, "items": []}))["readings"], json!([]));
+    assert!(refused(&mut s, cmd, json!({"feature": feature, "items": [200, 999]})).contains("#999"));
+    assert!(refused(&mut s, cmd, json!({"feature": feature, "confirm": true})).contains("confirm"));
+    assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], json!([]));
+    assert_eq!(saved, s.doc.to_json_checked().unwrap());
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    // A live sketch drag leaves geometry stale. The stored import text needs no rebuild.
+    reopened.model.results[0].stale = true;
+    assert_eq!(run(&mut reopened, cmd, json!({"feature": feature})), all);
+    assert!(reopened.model.is_stale());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(&mut s, cmd, json!({"feature": feature})).contains("STEP import"));
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_validation_follows_simple_and_complex_owners() {
+    for owner in [
+        "CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#200,#100)",
+        "(CHARACTERIZED_ITEM_WITHIN_REPRESENTATION(#200,#100) CHARACTERIZED_OBJECT('',''))",
+    ] {
+        let records = format!(
+            "#200=DRAUGHTING_CALLOUT('Bore',(#201));
+#201=ANNOTATION_TEXT_OCCURRENCE('',(),#202);
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#211={owner};
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215,#216),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','11');
+#216=DESCRIPTIVE_REPRESENTATION_ITEM('other','ignore');
+"
+        );
+        let file = solidcraft_kernel::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+        let imported = solidcraft_io::step_import_feature(file.as_bytes(), "bore.step").unwrap();
+        let mut doc = solidcraft_doc::Document::new("Bore");
+        let feature = doc.add_feature(imported.kind, None).unwrap();
+        doc.feature_mut(feature).unwrap().body_names = imported.body_names;
+        let mut s = Session::new(doc);
+        let cmd = "annotation.graphics.read";
+        let found = run(&mut s, cmd, json!({"feature":feature,"search":"11"}));
+        let row = &found["readings"][0];
+        assert_eq!(row["item"], 200, "{owner}");
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["reasons"][0], "different_texts");
+        assert_eq!(row["missing"], json!([]));
+        assert_eq!(row["texts"].as_array().unwrap().len(), 2);
+        assert_eq!(row["texts"][0]["record"], 215);
+        assert_eq!(row["texts"][0]["text"], "11");
+        assert_eq!(row["texts"][1]["record"], 202);
+        assert_eq!(row["texts"][1]["text"], "10");
+
+        // Leave the literal intact, but break the reference to the validation text.
+        let import = s.doc_mut().feature_mut(feature).unwrap();
+        let solidcraft_doc::FeatureKind::Import { step, .. } = &mut import.kind else { panic!("expected a STEP import") };
+        *step = file.replace("#215=", "#217=").into();
+        let incomplete = run(&mut s, cmd, json!({"feature":feature}));
+        let row = &incomplete["readings"][0];
+        assert_eq!(row["missing"], json!([215]));
+        assert_eq!(row["state"], "unknown");
+        assert_eq!(row["reasons"][0], "missing_record");
+        assert_eq!(row["texts"].as_array().unwrap().len(), 1);
+        assert_eq!(row["texts"][0]["text"], "10");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn drawn_pmi_reports_conflicting_text_on_a_complex_occurrence() {
+    let records = "#200=DRAUGHTING_CALLOUT('Bore',(#201));
+#201=(ANNOTATION_OCCURRENCE() ANNOTATION_TEXT_OCCURRENCE() DRAUGHTING_ANNOTATION_OCCURRENCE()
+      GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('lbl') STYLED_ITEM((),#202));
+#202=TEXT_LITERAL('','10',#17,'',.RIGHT.,$);
+#211=CHARACTERIZED_ITEM_WITHIN_REPRESENTATION('','',#200,#100);
+#212=PROPERTY_DEFINITION('pmi validation property','',#211);
+#213=PROPERTY_DEFINITION_REPRESENTATION(#212,#214);
+#214=REPRESENTATION('',(#215),#5);
+#215=DESCRIPTIVE_REPRESENTATION_ITEM('equivalent unicode string','11');
+";
+    let file = solidcraft_kernel::STEP_WASHER.replace("ENDSEC;\nEND-ISO", &format!("{records}ENDSEC;\nEND-ISO"));
+    let imported = solidcraft_io::step_import_feature(file.as_bytes(), "bore.step").unwrap();
+    let mut doc = solidcraft_doc::Document::new("Bore");
+    let feature = doc.add_feature(imported.kind, None).unwrap();
+    doc.feature_mut(feature).unwrap().body_names = imported.body_names;
+    let mut s = Session::new(doc);
+    let found = run(&mut s, "annotation.graphics.read", json!({"feature": feature, "search": "10"}));
+    let row = &found["readings"][0];
+    assert_eq!(row["name"], "Bore");
+    assert_eq!(row["state"], "unknown");
+    assert_eq!(row["reasons"][0], "different_texts");
+    assert_eq!(row["texts"].as_array().unwrap().len(), 2);
+    let validation = &row["texts"][0];
+    assert_eq!(validation["record"], 215);
+    assert_eq!(validation["text"], "11");
+    let literal = &row["texts"][1];
+    assert_eq!(literal["owner"], 201);
+    assert_eq!(literal["record"], 202);
+    assert_eq!(literal["text"], "10");
+}

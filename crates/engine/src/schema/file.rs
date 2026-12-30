@@ -2281,6 +2281,9 @@ pub struct OpenedFile {
     /// shape of each such part, and which one its bodies come from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub representations: Vec<super::insert_step::StepRepresentation>,
+    /// Source work instructions from an AP242 Edition 4 text file. See `file.insert_step`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tasks: Vec<super::insert_step::StepTask>,
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,

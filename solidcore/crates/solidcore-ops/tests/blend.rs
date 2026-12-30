@@ -40061,8 +40061,10 @@ fn assert_chamfered_foot(loft: &Body, made: &Body, d: f64, far: f64, name: &str)
 /// wedge w with the foot; h falls as u grows. One offset r = d tan(a / 2), a the narrowest
 /// wedge, gives the setback r / h(u), so its least is d h(most u) / h(least u).
 ///
-/// The square with corners 6 from its centre, moved 5, 20 up. Held, its chamfer does not close:
-/// it is built with one offset. From (10, 0) to (11, 0), u = -1, and no Q is farther than 11
+/// The square with corners 6 from its centre, moved 5, 20 up. Held, its chamfer is as wide as asked:
+/// the triangle of sides 1 and 1 at the wedge w, sin(w) / 2, its centroid (1 + cos w) / 3 inside
+/// the foot, is 28.83 along it, with the walls read as straight across the foot (they bend, which
+/// is 1% of it). With one offset, as a rim is built that does not close held: from (10, 0) to (11, 0), u = -1, and no Q is farther than 11
 /// from the axis, so -1 is the least u: h = 21.025 / 20 = 1.0512. From (-10, 0) to (-1, 0),
 /// u = 9: h = 12.932 / 20 = 0.6466, so the least setback is at most 0.6466 / 1.0512 = 0.616 d.
 /// The most u is on the sides at (-1, 0). At the angle 90 g degrees off (-10, 0), g from 0 to 1,
@@ -40077,13 +40079,19 @@ fn assert_chamfered_foot(loft: &Body, made: &Body, d: f64, far: f64, name: &str)
 /// setback is at least d h(4.86) / h(2.8) > 0.9 d: nothing is noted.
 #[test]
 fn a_loft_foot_chamfer_much_narrower_than_asked_is_noted() {
+    use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
     use solidcore_ops::blend::take_narrow_rim_chamfer;
 
     all_fixes();
     let _ = take_narrow_rim_chamfer();
     let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
     let (loft, foot) = loft_from_circle_aside(&square, 5.0);
-    let made = chamfered_copy(&loft, &foot, 1.0).unwrap();
+    let held = chamfered_copy(&loft, &foot, 1.0).unwrap();
+    assert_eq!(take_narrow_rim_chamfer(), None);
+    let removed = volume(&loft) - volume(&held);
+    assert!((removed - 28.83).abs() < 0.3, "{removed}");
+
+    let made = with_open_chains_one_offset(|| chamfered_copy(&loft, &foot, 1.0)).unwrap();
     assert!(made.check(CheckLevel::All).unwrap().is_valid());
     let Some([width, asked]) = take_narrow_rim_chamfer() else {
         panic!("nothing noted");
@@ -40126,6 +40134,39 @@ fn a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing() {
     assert_eq!(take_narrow_rim_chamfer(), None);
     let removed = volume(&loft) - volume(&made);
     assert!(20.0 < removed && removed < 26.5, "{removed}");
+}
+
+/// #39098: the foot of [`a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing`] is one
+/// closed chain, so its chamfer is the same whichever edge is given first and whichever way round
+/// they follow: 1 wide, with nothing noted. Starting at the last edge it was built with one offset,
+/// 0.339 wide where the walls lean least.
+///
+/// The volume is that test's sum along the foot: the triangle of sides 1 and 1 at the wedge w, of
+/// area sin(w) / 2, its centroid (1 + cos w) / 3 inside the foot, w = atan2(10, u). That is 26.44,
+/// with the walls read as straight across the foot: they bend, which is 1% of it.
+#[test]
+fn a_leaning_loft_foot_chamfer_is_the_same_from_every_edge_and_either_way_round() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    let square = [[5.0, -5.0], [5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0]];
+    let (loft, foot) = loft_from_circle_at(&square, 6.0, 10.0);
+    let whole = volume(&loft);
+    let _ = take_narrow_rim_chamfer();
+    for start in 0..foot.len() {
+        for backwards in [false, true] {
+            let mut edges = foot.clone();
+            edges.rotate_left(start);
+            if backwards {
+                edges[1..].reverse();
+            }
+            let made = chamfered_copy(&loft, &edges, 1.0).unwrap();
+            assert_eq!(take_narrow_rim_chamfer(), None, "{edges:?}");
+            assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{edges:?}");
+            let removed = whole - volume(&made);
+            assert!((removed - 26.44).abs() < 0.3, "{edges:?}: {removed}");
+        }
+    }
 }
 
 /// #38005: the one-offset retry is for rims whose walls meet in creases. A ball cut into a
@@ -42617,6 +42658,103 @@ fn a_concave_round_keeps_a_tube_in_its_band() {
     let made = blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled);
     assert!(made.is_err(), "0.6 high: {} from {before}", volume(&b));
     assert_eq!(volume(&b).to_bits(), before.to_bits());
+}
+
+/// [`floor_and_wall`]'s floor with a slot 3 deep from 1.2 off the wall to 10, 4 wide at its bottom,
+/// whose two sides lean out by `lean` per unit of height, cut out of `b`.
+fn slotted_floor(b: Body, lean: [f64; 2]) -> Body {
+    let side = |y: f64, z: f64, out: f64| [1.2, y + out * (z + 3.0), z];
+    let [left, right] = [-lean[0], lean[1]];
+    let at = [
+        side(8.0, -3.0, left),
+        side(12.0, -3.0, right),
+        side(12.0, 1.0, right),
+        side(8.0, 1.0, left),
+    ];
+    let outline: Vec<Curve> = at
+        .iter()
+        .zip(at.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    let along = [1.0, 0.0, 0.0];
+    let slot = extrude(&outline, along, 8.8, 0.0, DraftCorner::default(), true).unwrap();
+    solidcore_ops::boolean::boolean(b, slot, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// What a round of 6 at the wall's foot, or a chamfer, leaves open over [`slotted_floor`]'s slot: its
+/// sides go on up at their lean, so at `x` off the wall, where the fill is `p` high, it is
+/// `w p + (a + b) p^2 / 2`, with `w` the slot's width on the floor and `a`, `b` the leans. Summed
+/// from 1.2 to 6, with `t = 6 - x` up to 4.8: a chamfer's `p` is `t`, a round's `6 - sqrt(36 - t^2)`.
+fn open_over_the_slot(lean: [f64; 2], chamfer: bool) -> f64 {
+    let (r, t) = (6.0_f64, 4.8_f64);
+    let disc = t * (r * r - t * t).sqrt() + r * r * det::asin(t / r);
+    let (p, squares) = if chamfer {
+        (t * t / 2.0, t * t * t / 3.0)
+    } else {
+        (
+            r * t - disc / 2.0,
+            2.0 * r * r * t - t * t * t / 3.0 - r * disc,
+        )
+    };
+    let leans = lean[0] + lean[1];
+    (4.0 + 3.0 * leans) * p + leans * squares / 2.0
+}
+
+/// A round or a chamfer at a wall's foot that runs over a slot in the floor ends on the slot's
+/// leaning sides (tangency-labs/solidcraft#44189). Its foot crosses only the side nearest the wall;
+/// carried on over the slot by the application, its ends stood upright, up to 5 % too much material.
+///
+/// Over upright sides it is refused here, for the application to carry the floor on: a short tube
+/// beside such a slot keeps its bore that way (tangency-labs/solidcraft#43900).
+#[test]
+fn a_foot_round_over_a_slot_ends_on_its_leaning_sides() {
+    all_fixes();
+    let mut failed = Vec::new();
+    let leans = [
+        [0.0, 0.0],
+        [0.25, 0.25],
+        [0.25, 0.0],
+        [-0.1, 0.2],
+        [0.01, 0.0],
+    ];
+    for (upright, lean) in leans.into_iter().enumerate().map(|(i, l)| (i == 0, l)) {
+        for chamfer in [false, true] {
+            let what = format!("leaning {lean:?}, chamfer {chamfer}");
+            let kind = if chamfer {
+                Blend::Chamfer
+            } else {
+                Blend::Round
+            };
+            let b = slotted_floor(floor_and_wall(), lean);
+            let before = volume(&b);
+            let foot = edge_at(&b, [0.0, -15.0, 0.0]);
+            let made = blend(&b, kind, &[foot], &[6.0], &[], Corners::Filled);
+            if upright {
+                let kept = volume(&b).to_bits() == before.to_bits();
+                if !matches!(made, Err(Error::TooLarge { .. })) || !kept {
+                    failed.push(format!("{what}: {:?}", made.err()));
+                }
+                continue;
+            }
+            if let Err(e) = made {
+                failed.push(format!("{what}: {e:?}"));
+                continue;
+            }
+            let section = if chamfer {
+                18.0
+            } else {
+                36.0 * (1.0 - PI / 4.0)
+            };
+            let want = section * 40.0 - open_over_the_slot(lean, chamfer);
+            let (got, report) = (volume(&b) - before, b.check(CheckLevel::All).unwrap());
+            if !report.is_valid() || (got - want).abs() > 1e-6 * want {
+                failed.push(format!("{what}: {got} for {want}, {}", report.text));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// #37977: a boss with no hole but with more faces (72 sides and a top) than the 64 that the
@@ -48136,6 +48274,90 @@ fn two_chamfers_meeting_on_one_line_build_a_hair_over_that_size() {
             volume(&b)
         );
     }
+}
+
+/// tangency-labs/solidcraft#41982: a rib 15 x 2 x 10, alone or standing out of a block 5 x 10 of 13,
+/// 10 or 7.5 high, blended along its two long top edges and the one at its free end at half its
+/// width. The rib's top goes, as it does with two or four of its edges picked, and the blends meet
+/// in a ridge; just short of that size a strip of the top is left. Main refused all three together.
+///
+/// Volume: at the inset `o` the top's section is `(15 - o)(2 - 2 o)`, so a chamfer of `s` takes
+/// `16 s^2 - 2 s^3 / 3` of the rib and a round `32 s^2 (1 - pi / 4) - 2 s^3 (5 / 3 - pi / 2)`:
+/// 284.6667 and 293.3245 are left of 300 at 1. A size within the tolerance past 1 is 1.
+#[test]
+fn blends_of_three_edges_of_a_rib_s_top_at_half_its_width_meet_in_a_ridge() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let quarter = std::f64::consts::FRAC_PI_4;
+    for wall in [None, Some(13.0), Some(10.0), Some(7.5)] {
+        let part = || {
+            let rib = make_box([0.0; 3], [15.0, 2.0, 10.0]).unwrap();
+            let Some(high) = wall else { return rib };
+            let block = make_box([-5.0, -4.0, 0.0], [5.0, 10.0, high]).unwrap();
+            boolean(rib, block, BooleanOp::Union).unwrap().unwrap()
+        };
+        for (kind, size) in [Blend::Chamfer, Blend::Round].into_iter().flat_map(|k| {
+            [0.9, 0.99998, 1.0 - 1e-9, 1.0, 1.0 + 1e-9]
+                .into_iter()
+                .map(move |s| (k, s))
+        }) {
+            let case = format!("{kind:?} {size} at {wall:?}");
+            let b = part();
+            let top =
+                [[7.0, 0.0, 10.0], [7.0, 2.0, 10.0], [15.0, 1.0, 10.0]].map(|p| edge_at(&b, p));
+            blend(&b, kind, &top, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let (sq, cube) = (size * size, size * size * size);
+            let taken = if matches!(kind, Blend::Chamfer) {
+                16.0 * sq - 2.0 * cube / 3.0
+            } else {
+                32.0 * sq * (1.0 - quarter) - 2.0 * cube * (5.0 / 3.0 - 2.0 * quarter)
+            };
+            let want = 300.0 + wall.map_or(0.0, |high| 50.0 * high) - taken;
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{case}: {} vs {want}",
+                volume(&b)
+            );
+        }
+    }
+}
+
+/// A block with a corner cut off, rounded along one long side and the cut, at the size where the two
+/// rounds meet at the far side. The cut's round alone ends past the far end of the short sides
+/// beside it, where it does not take all its surface does, so made alone and intersected the two
+/// left 3.5 mm^3 too much. It is refused, as on main, and the block is as it was.
+///
+/// The size `d`: the cut's line `a x + b y = a l + b w - a b`, moved in by `d`, meets `y = d` at
+/// `x = 0`.
+#[test]
+fn rounds_past_the_short_sides_of_a_cut_corner_are_refused_and_never_too_large() {
+    let (l, w, h) = (36.901_458_542_6, 2.115_487_464_7, 2.640_8);
+    let (a, c) = (1.494_900_920_9, 15.984_130_601_8);
+    let ring = [[0.0, 0.0], [l, 0.0], [l, w - a], [l - c, w], [0.0, w]];
+    let profile: Vec<Curve> = (0..ring.len())
+        .map(|i| {
+            let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
+            Curve::Line {
+                start: [p[0], p[1], 0.0],
+                end: [q[0], q[1], 0.0],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let b = extrude(&profile, up, h, 0.0, DraftCorner::default(), true).unwrap();
+    let block = (l * w - a * c / 2.0) * h;
+    assert!(rel(volume(&b), block) < 1e-9);
+    let size = (a * l + c * w - a * c) / (c + (a * a + c * c).sqrt());
+    assert!((size - 2.0314).abs() < 1e-4, "{size}");
+    let picked = [
+        edge_at(&b, [l / 2.0, 0.0, h]),
+        edge_at(&b, [l - c / 2.0, w - a / 2.0, h]),
+    ];
+    let made = blend(&b, Blend::Round, &picked, &[size], &[], Corners::Filled);
+    assert!(made.is_err(), "{made:?}: {}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+    assert!(rel(volume(&b), block) < 1e-9);
 }
 
 /// tangency-labs/solidcraft#34666: a box 40 x 30 x 20, its four upright edges rounded 5, a ball

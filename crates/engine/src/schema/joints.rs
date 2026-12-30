@@ -297,7 +297,8 @@ pub struct OccurrenceDof {
 
 /// What `joint.edit` returns: the edited joint, the joints that disagree with the solved
 /// placement, and those the solve could not apply. Unless `quiet`, also each occurrence's degrees
-/// of freedom and the occurrences fixed in place.
+/// of freedom and the occurrences fixed in place. Its `warnings` also name each value that a
+/// drawing view's position or a kept motion trace had and the joint's new type has not.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct EditJointResult {
     /// The edited joint, by id.

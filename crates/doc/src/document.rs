@@ -7451,6 +7451,7 @@ impl FeatureKind {
             FeatureKind::SplitFace { .. } => DefaultFeatureKind::SplitFace,
             FeatureKind::ConstructionAxis { .. } => DefaultFeatureKind::Axis,
             FeatureKind::ConstructionPoint { .. } => DefaultFeatureKind::Point,
+            FeatureKind::Move { copy: true, .. } => DefaultFeatureKind::CopyMove,
             FeatureKind::Move { .. } => DefaultFeatureKind::Move,
             FeatureKind::Scale { .. } => DefaultFeatureKind::Scale,
             FeatureKind::OffsetFace { .. } => DefaultFeatureKind::OffsetFace,
@@ -7725,6 +7726,7 @@ define_default_feature_kinds!(
     Axis => ("Axis", "feature_name.Axis", Some("ui.axis")),
     Point => ("Point", "feature_name.Point", Some("ui.point")),
     Move => ("Move", "feature_name.Move", Some("ui.move")),
+    CopyMove => ("Copy/Move", "feature_name.Copy/Move", Some("ui.copy_move")),
     Scale => ("Scale", "feature_name.Scale", Some("ui.scale")),
     OffsetFace => ("OffsetFace", "feature_name.OffsetFace", Some("cmd.solid_offset_face")),
     TransformFace => ("TransformFace", "feature_name.TransformFace", Some("cmd.solid_transform_face")),
@@ -9379,6 +9381,10 @@ pub struct Visibility {
     /// stay pickable, so other parts can be sketched and built against them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_occurrences: Vec<Vec<u64>>,
+    /// Mark the viewport while shown and hidden items are swapped. Only the session and its
+    /// undo steps remember this, even if the user moves individual items between the two sets.
+    #[serde(skip)]
+    pub swapped: bool,
     /// What Isolate changed, as it was before the first Isolate, for Unisolate. Never saved with
     /// the design: it lives in the session and its undo steps only.
     #[serde(skip)]
@@ -12353,7 +12359,14 @@ impl Document {
                     };
                 }
                 match self.feature(feature.0) {
-                    Some(Feature { kind: FeatureKind::ConstructionPlane { plane }, component: owner, .. }) => {
+                    Some(Feature { kind: FeatureKind::ConstructionPlane { plane }, component: owner, name, .. }) => {
+                        // Not built (suppressed or failed). One on a body's face saved the frame the
+                        // face had when the plane was made: where the face is now is not known here.
+                        if st.is_some() && crate::face_anchor::plane_face_anchor(plane).is_some() {
+                            return Err(DocError::Invalid(format!(
+                                "construction plane `{name}` is on a face and is not built (suppressed or failed)"
+                            )));
+                        }
                         let resolved = self.resolve_plane_in(vals, plane, depth + 1, if placement.is_some() { *owner } else { component }, st)?;
                         match placement {
                             Some(matrix) => crate::eval::placed_plane(matrix, &resolved),

@@ -316,6 +316,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
         D::Stock { margin } => vec![margin],
+        // A size not typed keeps the bodies' own and stays so.
+        D::Scale { size, .. } => size.iter_mut().filter(|v| !v.trim().is_empty()).collect(),
         // An empty Tab and Slot row stands for the command's default and stays so.
         D::TabSlot(t) => [&mut t.spacing, &mut t.tab_width, &mut t.end_distance, &mut t.clearance, &mut t.protrusion]
             .into_iter()
