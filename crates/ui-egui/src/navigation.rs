@@ -2139,33 +2139,34 @@ fn device_camera_held(
 /// [`Camera::orbit`], which turns about the unrolled view's axes. The device's Spin rolls the
 /// view, so its Tilt and Turn are taken back through that roll first: rolled upside down (#10083)
 /// or on its side, the cap still turns the view the way it is pushed on screen, not the way the
-/// world's axes lie. Unrolled, this is [`Camera::orbit`] exactly, which stops at the poles.
+/// world's axes lie. Unrolled, this is [`Camera::orbit`] exactly.
 ///
-/// In a view rolled by more than [`NEARLY_LEVEL`], Tilt is about the screen's own level axis, and the
-/// part of Turn that lies along the roll goes on past the poles. Taken through the roll as well, a
-/// Tilt near a pole became a turn about the viewing direction: from straight below, rolled a quarter
-/// turn, the view didn't tilt at all (#14597). With `held`, an angle is locked and put back after the
-/// turn: heading and roll then may not trade places at a pole, and the poles stop the view.
+/// Where the view stands at the stop, straight above or below, Tilt taken through a roll of a
+/// quarter turn only spun the picture and never left the stop (#14597). Heading and roll turn the
+/// same picture there, so a push that is mostly Tilt first carries the roll over to the heading: the
+/// picture stays, Tilt leads away from the stop, and the stop itself stays. A push that is mostly Turn
+/// goes through the roll, as it does elsewhere. With `held`, an angle of the view is locked, and the
+/// two may not trade places.
 fn orbit_on_screen(cam: &mut Camera, dx: f64, dy: f64, held: bool) {
-    use std::f64::consts::{PI, TAU};
-    let (sin, cos) = cam.roll.det_sin_cos();
-    let off_level = ((cam.roll + PI).rem_euclid(TAU) - PI).abs();
-    if held || off_level <= NEARLY_LEVEL {
-        cam.orbit(dx * cos + dy * sin, dy * cos - dx * sin);
-        return;
+    if !held && dy.abs() > dx.abs() {
+        roll_to_heading_at_the_stop(cam);
     }
-    let (turn, tilt) = (dx * ORBIT_RADIANS_PER_POINT, dy * ORBIT_RADIANS_PER_POINT);
-    cam.yaw = (cam.yaw + turn * cos) % TAU;
-    // About the level axis of the unrolled view (the rest of Turn), and the screen's (Tilt).
-    let along = turn * sin;
-    cam.rotate_in_view(Vec3::new(along * cos - tilt, -along * sin, 0.0));
+    let (sin, cos) = cam.roll.det_sin_cos();
+    cam.orbit(dx * cos + dy * sin, dy * cos - dx * sin);
 }
 
-/// A view rolled by no more than this (5 degrees) keeps the stop at the poles of a level one: the
-/// cap's twist adds a little roll to nearly every push.
-const NEARLY_LEVEL: f64 = 5.0 * std::f64::consts::PI / 180.0;
-/// How far a point of a drag turns the view, as in [`Camera::orbit`].
-const ORBIT_RADIANS_PER_POINT: f64 = 0.008;
+/// Where the view is at [`Camera::orbit`]'s stop, straight above or below: the same picture with its
+/// roll carried over to the heading. A view more upside down than upright stays upside down.
+fn roll_to_heading_at_the_stop(cam: &mut Camera) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    if !cam.roll.is_finite() || !(cam.pitch.abs() >= FRAC_PI_2 - 1e-4) {
+        return;
+    }
+    let off_upright = (cam.roll + PI).rem_euclid(TAU) - PI;
+    let kept = if off_upright.abs() <= FRAC_PI_2 { 0.0 } else { PI.copysign(off_upright) };
+    cam.yaw = (cam.yaw - (off_upright - kept) * cam.pitch.signum()) % TAU;
+    cam.roll = kept;
+}
 
 /// Six principal views, twelve edge diagonals and eight isometric corner directions.
 pub(crate) fn snap_directions() -> impl Iterator<Item = Vec3> {
@@ -5857,73 +5858,91 @@ mod tests {
         }
     }
 
-    /// The cap turns a rolled view the way and as far as it is pushed, also from straight above and
-    /// below, where a level view stops (#14597). Pushed back, the view is where it was, to the few
-    /// 1e-4 rad by which a level view stops short of the pole: a quarter turn of roll there is level
-    /// once tilted.
+    /// One push of the cap by `rotation` (Tilt, Turn, Spin) for a tenth of a second: 0.2 rad.
+    fn cap_push(cam: &mut super::Camera, rotation: [f64; 3]) {
+        super::device_camera(cam, super::Motion { translation: [0.0; 3], rotation }, 0.1, 600.0, true, false, false, None, None);
+    }
+
+    /// Straight above or below, the cap tilts a rolled view away from the stop, about the screen's
+    /// level axis and as far as it is pushed (#14597). Rolled by a quarter turn, it only spun the picture.
     #[test]
-    fn the_3d_mouse_turns_a_rolled_view_at_the_poles() {
+    fn the_3d_mouse_tilts_a_rolled_view_away_from_straight_above_and_below() {
         use super::*;
-        use std::f64::consts::FRAC_PI_2;
-        let pushed = |cam: &mut Camera, tilt: f64, turn: f64| {
-            device_camera(cam, Motion { translation: [0.0; 3], rotation: [tilt, turn, 0.0] }, 0.1, 600.0, true, false, false, None, None);
-        };
-        // One push of a tenth of a second turns by 0.2 rad.
-        let angle = 0.2_f64;
+        use std::f64::consts::{FRAC_PI_2, PI};
         for up in [solidcraft_viewport::UpAxis::Z, solidcraft_viewport::UpAxis::Y] {
-            // At the pole, where the level view stops just before it, and near it.
-            for pitch in [FRAC_PI_2, FRAC_PI_2 - 1e-4, 1.5] {
-                for (pitch, roll) in [pitch, -pitch].into_iter().flat_map(|p| [FRAC_PI_2, -FRAC_PI_2, 0.4, 2.5].map(|r| (p, r))) {
-                    for push in [1.0, -1.0] {
-                        let start = Camera { yaw: 0.7, pitch, roll, up, ..Default::default() };
-                        let (right, screen_up, back) = start.basis();
-                        let what = format!("{up:?} pitch {pitch} roll {roll} push {push}");
-                        let mut cam = start;
-                        pushed(&mut cam, push, 0.0);
-                        let want = back * angle.det_cos() + screen_up * (push * angle.det_sin());
-                        assert!(cam.back().dist(want) < 1e-9, "{what}: tilted to {:?}, want {want:?}", cam.back());
-                        assert!(cam.basis().0.dist(right) < 1e-9, "{what}: the picture doesn't spin");
-                        pushed(&mut cam, -push, 0.0);
-                        let short = if pitch.abs() > 1.55 { 3e-4 } else { 1e-9 };
-                        assert!(cam.back().dist(back) < short && cam.basis().0.dist(right) < short, "{what}: back again");
-                        // On its side, Turn is about the screen's upright axis.
-                        if roll.abs() == FRAC_PI_2 {
-                            let mut cam = start;
-                            pushed(&mut cam, 0.0, push);
-                            let want = back * angle.det_cos() - right * (push * angle.det_sin());
-                            assert!(cam.back().dist(want) < 1e-9, "{what}: turned to {:?}, want {want:?}", cam.back());
-                            assert!(cam.basis().1.dist(screen_up) < 1e-9, "{what}: turned, the picture doesn't spin");
-                        }
-                    }
+            // The Top view's own pitch, and where Tilt stops.
+            for (pitch, short) in [(FRAC_PI_2, 1e-9), (FRAC_PI_2 - 1e-4, 3e-4)] {
+                for (pitch, roll) in [pitch, -pitch].into_iter().flat_map(|p| [FRAC_PI_2, -FRAC_PI_2, 0.4, -1.2, 2.5, PI].map(|r| (p, r))) {
+                    let start = Camera { yaw: 0.7, pitch, roll, up, ..Default::default() };
+                    let (right, screen_up, back) = start.basis();
+                    // Upright, the way from the top is up on the screen; upside down, the other way.
+                    let away = -pitch.signum() * if roll.abs() <= FRAC_PI_2 { 1.0 } else { -1.0 };
+                    let what = format!("{up:?} pitch {pitch} roll {roll}");
+                    let mut cam = start;
+                    cap_push(&mut cam, [away, 0.0, 0.0]);
+                    let want = back * 0.2_f64.det_cos() + screen_up * (away * 0.2_f64.det_sin());
+                    assert!(cam.back().dist(want) < short, "{what}: tilted to {:?}, want {want:?}", cam.back());
+                    assert!(cam.basis().0.dist(right) < short, "{what}: the picture doesn't spin");
                 }
             }
         }
     }
 
-    /// A view that looks level stops at the poles, as a level one: the cap's twist adds a little roll
-    /// to nearly every push.
+    /// On its side straight above or below, Turn tips the view the way the cap is pushed, as it did, and
+    /// a level view only spins.
     #[test]
-    fn the_3d_mouse_stops_a_nearly_level_view_at_the_poles() {
+    fn the_3d_mouse_turns_a_view_straight_above_through_its_roll() {
         use super::*;
-        for roll in [0.0, 1e-3, -1e-3, 0.08, -0.08] {
-            for tilt in [1.0, -1.0] {
-                let mut cam = Camera { yaw: 0.7, pitch: 0.3, roll, ..Default::default() };
-                for _ in 0..60 {
-                    device_camera(
-                        &mut cam,
-                        Motion { translation: [0.0; 3], rotation: [tilt, 0.0, 0.0] },
-                        0.05,
-                        600.0,
-                        true,
-                        false,
-                        false,
-                        None,
-                        None,
-                    );
-                }
-                assert!(cam.pitch.abs() > 1.57 && cam.pitch.abs() < std::f64::consts::FRAC_PI_2, "roll {roll} tilt {tilt}: {cam:?}");
-                assert_eq!(cam.roll, roll, "tilt {tilt}");
+        use std::f64::consts::FRAC_PI_2;
+        for (pitch, roll) in [FRAC_PI_2, -FRAC_PI_2].into_iter().flat_map(|p| [0.0, FRAC_PI_2, -FRAC_PI_2, 0.4].map(|r| (p, r))) {
+            for turn in [1.0, -1.0] {
+                let start = Camera { yaw: 0.7, pitch, roll, ..Default::default() };
+                let (mut cam, mut want) = (start, start);
+                // With a little Tilt in it, as a hand gives it.
+                cap_push(&mut cam, [0.05, turn, 0.0]);
+                let (sin, cos) = roll.det_sin_cos();
+                want.orbit(25.0 * (turn * cos + 0.05 * sin), 25.0 * (0.05 * cos - turn * sin));
+                assert!(cam.basis().0.dist(want.basis().0) < 1e-9 && cam.back().dist(want.back()) < 1e-9, "{cam:?}, want {want:?}");
+                assert_eq!(cam.roll, roll);
             }
+        }
+    }
+
+    /// The stop at the top and bottom view stays, for a level and for a rolled view, however long the
+    /// cap is pushed: the view never passes the pole, and at the stop a push doesn't move the picture.
+    #[test]
+    fn the_3d_mouse_stops_at_the_top_and_bottom_view() {
+        use super::*;
+        use std::f64::consts::FRAC_PI_2;
+        for roll in [0.0, 0.05, -0.4, 1.0, -1.4, 2.5] {
+            for tilt in [1.0, -1.0] {
+                let start = Camera { yaw: 0.7, pitch: 0.3, roll, ..Default::default() };
+                let mut cam = start;
+                for _ in 0..80 {
+                    cap_push(&mut cam, [tilt, 0.0, 0.0]);
+                    assert!(cam.pitch.abs() < FRAC_PI_2, "roll {roll} tilt {tilt}: {cam:?}");
+                }
+                assert_eq!(cam.pitch.abs(), FRAC_PI_2 - 1e-4, "roll {roll} tilt {tilt}: {cam:?}");
+                let stopped = cam;
+                cap_push(&mut cam, [tilt, 0.0, 0.0]);
+                assert_eq!(cam, stopped, "roll {roll} tilt {tilt}: held at the stop");
+            }
+        }
+    }
+
+    /// Away from the stop a rolled view turns as it did, and keeps its roll.
+    #[test]
+    fn the_3d_mouse_keeps_the_roll_of_a_view_away_from_the_stop() {
+        use super::*;
+        for (pitch, roll) in [(0.3, 0.4), (1.5, std::f64::consts::FRAC_PI_2), (-1.2, 2.5)] {
+            let start = Camera { yaw: 0.7, pitch, roll, ..Default::default() };
+            let (mut cam, mut want) = (start, start);
+            cap_push(&mut cam, [0.1, 0.2, 0.0]);
+            // 0.2 rad for a whole push, at 0.008 rad a point: 25 points.
+            let (sin, cos) = roll.det_sin_cos();
+            want.orbit(25.0 * (0.2 * cos + 0.1 * sin), 25.0 * (0.1 * cos - 0.2 * sin));
+            assert!(cam.basis().0.dist(want.basis().0) < 1e-9 && cam.back().dist(want.back()) < 1e-9, "{cam:?}, want {want:?}");
+            assert_eq!(cam.roll, roll);
         }
     }
 
