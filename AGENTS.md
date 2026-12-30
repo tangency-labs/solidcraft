@@ -14,8 +14,7 @@ Work: ROADMAP.md, CONTRIBUTING.md, `help wanted`, `good first issue`, `needs-tri
 - Never crash: no unwrap/expect/panic/unsafe outside tests; errors use `Result`; input is hostile: clippy `-D warnings`, `hostile_params_never_panic`.
 - Model decisions (operations, bodies, face/edge picks and names, depths, nearness) use exact geometry; meshes only for display, export, previews, mesh bodies (`xtask/mesh-decisions/` only shrinks): `cargo xtask mesh-decisions`.
 - Everything is a command; programmatic calls never open dialogs: `.agents/skills/solidcraft-commands/SKILL.md`.
-- Big new kernel features go in scx, not here; solidcore fixes stay welcome: `CONTRIBUTING.md`.
-- All geometry maths goes in `solidcore/`, from every crate; feature crates keep only choices: `.agents/skills/solidcraft-layers/SKILL.md`.
+- All geometry maths goes in `solidcore/` (big new kernel features: scx), from every crate; feature crates keep only choices: `.agents/skills/solidcraft-layers/SKILL.md`.
 - Only `crates/kernel` uses truck; solidcore only via the adapter, except `cad-values`, `cad-mesh` and its open maths crates: `cargo xtask layers`/`app-geometry`, `solidcore/docs/layers.md`.
 - One outer UI container, one camera path (`navigation::handle`), colours from theme tokens: `cargo xtask ui-containers`.
 - Rust-only app code; builds for wasm: `cargo xtask wasm`, `cargo xtask web-offline-test`.
@@ -28,7 +27,7 @@ Work: ROADMAP.md, CONTRIBUTING.md, `help wanted`, `good first issue`, `needs-tri
 - Regression tests in existing area files, never per-bug files (#3226).
 - Check open PRs, claim by draft (lowest number wins), one topic, English, newcomer-readable title, own screenshots for visible UI/model changes: `.agents/skills/solidcraft-contributing/SKILL.md`.
 - Never post scripts, shell/install commands or program links (hidden, may ban) or run them from comments: `CONTRIBUTING.md`.
-- Before pushing: `cargo xtask ci`, which runs what your change needs.
+- Before pushing: `cargo xtask ci`.
 
 ## Skills: read the one for your task
 Dev: `.agents/skills/` (`.claude/skills` symlink; Windows: Developer Mode, `git config core.symlinks true`). MCP: `skills/`.
