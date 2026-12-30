@@ -51,12 +51,15 @@
 //! Deviations: none of upstream's; no recursion (the bisection and the Newton steps are
 //! bounded loops, [`BISECTIONS`] and [`NEWTON_STEPS`]).
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::PoisonError;
 
 use crate::curve::curve::Curve;
 use crate::error::EntityRef;
 use crate::error::Result;
+use crate::geom::content::ContentId;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::ObjectRef;
@@ -64,6 +67,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::query::api_queries::{face_normal_at_uv, whole_face_box};
+use crate::query::face::{key_of_faces, FacesKey};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId};
@@ -84,6 +88,9 @@ const HALF_OWN_MOST: f64 = core::f64::consts::FRAC_PI_4;
 
 /// Newton steps of one ball solve.
 const NEWTON_STEPS: u32 = 40;
+
+/// Cap on kept balls ([`Balls`]); cleared on overflow so memory stays bounded.
+const MOST_BALLS: usize = 1 << 16;
 
 /// The faces a side's contact may lie on, and which of their edges are seams the ball crosses
 /// exactly (tangent within the Join budget).
@@ -315,13 +322,10 @@ fn crossings_and_roll(
         curve,
         ivl,
         sides,
-        radius,
-        convex,
         budget_deg,
         ..
     } = &*walk;
     let (t0, t1) = (ivl.min(), ivl.max());
-    let (radius, convex) = (*radius, *convex);
     let ball = |b: &mut Brep, t: f64| walk.ball(k, b, t);
     let mut out = Vec::new();
     let mut rolled: Vec<(EdgeId, f64)> = Vec::new();
@@ -332,7 +336,7 @@ fn crossings_and_roll(
         let t = ivl.evaluate(f64::from(i) / f64::from(STATIONS));
         // at the edge's ends a contact may lie past the sides' faces, where the body ends on a
         // face that leans over them: the ball is followed where it touches both
-        let contacts = match ball_at(k, b, curve, t, radius, convex, sides)? {
+        let contacts = match walk.at(k, b, t)? {
             Ball::Touches(contacts) => contacts,
             Ball::PastTheFaces => {
                 past_the_faces = previous.is_some();
@@ -451,13 +455,102 @@ struct Walk {
     convex: bool,
     /// How far, in degrees, a seam may turn within the Join's budget.
     budget_deg: f64,
+    /// The key of what a ball along the edge is solved from ([`roll_key`]).
+    key: RefCell<Option<FacesKey>>,
+}
+
+/// The balls found, by what they were solved from ([`Walk::key`]) and the bits of the edge's
+/// parameter. A refused round is tried again in several ways, each of which asks two or three
+/// times where its ball rolls, mostly on the body as it was (tangency-labs/solidcraft#44970).
+type Balls = HashMap<(ContentId, u64), Ball>;
+
+/// `f` on the balls `k` holds, made empty where it holds none yet: the kernel's own layer cannot
+/// name them.
+fn with_balls<R>(k: &Kernel, f: impl FnOnce(&mut Balls) -> R) -> R {
+    let mut slot = k
+        .caches
+        .ball_memo
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut fresh = Balls::new();
+    let balls = slot
+        .get_or_insert_with(|| Box::new(Balls::new()))
+        .downcast_mut::<Balls>()
+        .unwrap_or(&mut fresh);
+    f(balls)
+}
+
+/// The key of everything [`ball_at`] reads of a ball of radius `radius` along `curve` on `sides`
+/// but the parameter; `None` where nothing is kept.
+fn roll_key(
+    k: &Kernel,
+    b: &Brep,
+    curve: &Curve,
+    radius: f64,
+    convex: bool,
+    sides: &[Side; 2],
+) -> Option<FacesKey> {
+    let [s0, s1] = sides;
+    let first = f64::from(u32::try_from(s0.faces.len()).ok()?);
+    let faces: Option<Vec<(FaceId, FaceuseId)>> = s0
+        .faces
+        .iter()
+        .chain(&s1.faces)
+        .map(|&f| Some((f, void_faceuse(b, f).ok()??)))
+        .collect();
+    let numbers = [radius, f64::from(u8::from(convex)), first];
+    key_of_faces(k, b, faces?, curve, &numbers)
 }
 
 impl Walk {
-    /// The ball's two contacts at parameter `t` ([`ball_at`]).
+    /// [`roll_key`] for the body as it is now.
+    fn key_now(&self, k: &Kernel, b: &Brep) -> Option<FacesKey> {
+        roll_key(k, b, &self.curve, self.radius, self.convex, &self.sides)
+    }
+
+    /// The key kept, where it still is the body's ([`FacesKey::of`]).
+    fn key_kept(&self, k: &Kernel, b: &Brep) -> Option<ContentId> {
+        let key = self.key.borrow();
+        key.as_ref()?.of(b, || self.key_now(k, b))
+    }
+
+    /// The key for the body as it is: taken anew where a ball solved since made a trim of one of
+    /// the faces.
+    fn key(&self, k: &Kernel, b: &Brep) -> Option<ContentId> {
+        self.key_kept(k, b).or_else(|| {
+            let mut key = self.key.borrow_mut();
+            // (none before: a face or the edge has no digest)
+            key.as_ref()?;
+            *key = self.key_now(k, b);
+            key.as_ref().map(FacesKey::id)
+        })
+    }
+
+    /// The ball at parameter `t` ([`ball_at`]), solved once for the faces as they are. One whose
+    /// solve writes to the body is not kept, so taking a kept one leaves nothing undone.
+    fn at(&self, k: &Kernel, b: &mut Brep, t: f64) -> Result<Ball> {
+        let key = self.key(k, b).map(|key| (key, t.to_bits()));
+        if let Some(ball) = key.and_then(|key| with_balls(k, |balls| balls.get(&key).copied())) {
+            return Ok(ball);
+        }
+        k.work_counters.add_ball_solved();
+        let ball = ball_at(k, b, &self.curve, t, self.radius, self.convex, &self.sides)?;
+        let untouched = self.key_kept(k, b);
+        // (a drop can take a stop for a failure of its own)
+        if let Some(key) = key.filter(|&(key, _)| untouched == Some(key) && !k.is_cancelled()) {
+            with_balls(k, |balls| {
+                if balls.len() >= MOST_BALLS {
+                    balls.clear();
+                }
+                balls.insert(key, ball);
+            });
+        }
+        Ok(ball)
+    }
+
+    /// The ball's two contacts at parameter `t` ([`Walk::at`]).
     fn ball(&self, k: &Kernel, b: &mut Brep, t: f64) -> Result<Option<[Contact; 2]>> {
-        let at = ball_at(k, b, &self.curve, t, self.radius, self.convex, &self.sides)?;
-        Ok(match at {
+        Ok(match self.at(k, b, t)? {
             Ball::Touches(contacts) => Some(contacts),
             Ball::PastTheFaces | Ball::Unsolved => None,
         })
@@ -525,6 +618,7 @@ fn rolling(
     if !(ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max()) {
         return Ok(Rolling::Undecided);
     }
+    let key = RefCell::new(roll_key(k, b, &curve, radius, convex, &sides));
     Ok(Rolling::Along(Box::new(Walk {
         curve,
         ivl,
@@ -533,6 +627,7 @@ fn rolling(
         radius,
         convex,
         budget_deg,
+        key,
     })))
 }
 
@@ -1129,6 +1224,7 @@ fn tangent_beyond(
 }
 
 /// The ball at one parameter of an edge ([`ball_at`]).
+#[derive(Clone, Copy)]
 enum Ball {
     /// It touches a face of each side.
     Touches([Contact; 2]),
@@ -1472,5 +1568,115 @@ mod tests {
         side.find_boxes(&k, &b).unwrap();
         let held = side.boxes[0].as_ref().unwrap();
         assert!(held.min_distance(&top) <= 0.0, "{held:?}");
+    }
+
+    /// The walk of a ball of radius 1 along the convex edge `e`, each side its face alone.
+    fn walk_along(k: &Kernel, b: &Brep, e: EdgeId) -> Walk {
+        let faces: [FaceId; 2] = edge::faces(b, e, None).unwrap().try_into().unwrap();
+        let sides = faces.map(|f| Side {
+            faces: vec![f],
+            steps: vec![0],
+            boxes: Vec::new(),
+            seams: Vec::new(),
+            creases: Vec::new(),
+        });
+        let curve = edge::evaluation_curve(b, e).unwrap().unwrap();
+        let key = RefCell::new(roll_key(k, b, &curve, 1.0, true, &sides));
+        Walk {
+            curve,
+            ivl: edge::interval(b, e).unwrap(),
+            faces,
+            sides,
+            radius: 1.0,
+            convex: true,
+            budget_deg: ROLL_TANGENCY_DEG,
+            key,
+        }
+    }
+
+    /// The balls solved for the one asked for midway along `walk`.
+    fn solved_midway(k: &Kernel, b: &mut Brep, walk: &Walk) -> u64 {
+        let before = k.work_counters.balls_solved();
+        let middle = 0.5 * (walk.ivl.min() + walk.ivl.max());
+        let ball = walk.at(k, b, middle).unwrap();
+        assert!(matches!(ball, Ball::Touches(_)));
+        k.work_counters.balls_solved() - before
+    }
+
+    /// A ball whose solve writes to the body is not kept: taken from the kept ones, it would leave
+    /// the write undone. On a box whose faces lost their trims the solve makes those of the edge's
+    /// two faces, and does so again when they are lost again.
+    #[test]
+    fn a_ball_whose_solve_writes_to_the_body_is_not_kept() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 8.0, 8.0, 8.0).unwrap();
+        let walk = walk_along(&k, &b, b.edge_list()[0]);
+        let trims = |b: &Brep| {
+            let uses = b.edgeuses().iter();
+            uses.filter(|(_, u)| u.uv_trim_curve.is_some()).count()
+        };
+        let solved = |b: &mut Brep| (solved_midway(&k, b, &walk), trims(b));
+        assert_eq!(solved(&mut b), (1, 24));
+        assert_eq!(solved(&mut b), (0, 24));
+        for _ in 0..2 {
+            let uses: Vec<_> = b.edgeuses().ids().collect();
+            for u in uses {
+                b.edgeuse_mut(u).unwrap().uv_trim_curve = None;
+            }
+            assert_eq!(solved(&mut b), (1, 8));
+            assert_eq!(solved(&mut b), (0, 8));
+        }
+    }
+
+    /// A curve on a surface keeps an approximation of itself, which a drop onto it makes without a
+    /// write to the body, and the next drop reads. A ball solved before it was there is not taken
+    /// for one asked for after: on a cylinder whose foot is given as its trim, the ball beside the
+    /// top edge is solved again once a drop onto the foot has made one during the walk.
+    #[test]
+    fn a_ball_is_solved_again_after_an_approximation_was_made() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::curve::curve::CurveKind;
+        use crate::geom::global_solver::SolverOperation::Minimize;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::surface::surface::SurfaceKind;
+        use crate::topology::edgeuse::p1::face;
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Vec3::new(0.0, 0.0, 0.0), 8.0, 8.0).unwrap();
+        let edge_at = |height: f64| {
+            let at = |&e: &EdgeId| {
+                let ivl = edge::interval(&b, e).unwrap();
+                let curve = edge::evaluation_curve(&b, e).unwrap().unwrap();
+                let middle = curve.evaluate_point(&k, 0.5 * (ivl.min() + ivl.max()));
+                (middle.unwrap().z - height).abs() < 1e-9
+            };
+            b.edge_list().iter().copied().find(at).unwrap()
+        };
+        let (foot, top) = (edge_at(0.0), edge_at(8.0));
+        let uses = b.edgeuses().iter().filter(|(_, u)| u.edge == Some(foot));
+        let on_the_side = uses
+            .filter_map(|(id, u)| {
+                let surface = b.face(face(&b, id).unwrap()?).unwrap().surface.clone()?;
+                Some((u.uv_trim_curve.clone()?, surface))
+            })
+            .find(|(_, surface)| !matches!(surface.kind(), SurfaceKind::Plane(_)));
+        let (trim, side) = on_the_side.unwrap();
+        let lifted = CrvOnSurf::new(&k, trim, side, None, 2).unwrap();
+        b.edge_mut(foot).unwrap().curve = Some(Curve::from(lifted));
+        let walk = walk_along(&k, &b, top);
+        assert_eq!(solved_midway(&k, &mut b, &walk), 1);
+        assert_eq!(solved_midway(&k, &mut b, &walk), 0);
+        let on_foot = b.edge(foot).unwrap();
+        let curve = on_foot.curve.as_ref().unwrap();
+        let CurveKind::CrvOnSurf(kept) = curve.kind() else {
+            panic!("not a curve on a surface");
+        };
+        assert!(kept.bs_approx().is_none());
+        let point = Point3::new(9.0, 0.0, 0.0);
+        let dropped = curve.drop_point(&k, &on_foot.interval, point, None, 1e-3, None, Minimize);
+        assert!(dropped.unwrap().success);
+        assert!(kept.bs_approx().is_some());
+        assert_eq!(solved_midway(&k, &mut b, &walk), 1);
+        assert_eq!(solved_midway(&k, &mut b, &walk), 0);
     }
 }

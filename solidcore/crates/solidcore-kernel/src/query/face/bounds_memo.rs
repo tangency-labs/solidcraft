@@ -15,13 +15,13 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::certificates;
 use crate::geom::content::{Content, ContentId, Digest};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, FaceId, FaceTopologyStamps, FaceuseId};
 use crate::Kernel;
 
 /// Cap on cached face boxes; cleared on overflow so memory stays bounded.
@@ -93,6 +93,16 @@ pub(crate) fn salt(k: &Kernel, b: &Brep) -> Option<ContentId> {
 /// Returns `None` if the surface or any curve has no content digest (e.g. a procedural surface
 /// holding another surface) or a topology lookup fails; such faces are never memoized.
 pub(crate) fn face_digest(b: &Brep, f: FaceId, salt: ContentId) -> Option<ContentId> {
+    face_digest_with(b, f, salt, Content::content)
+}
+
+/// [`face_digest`], the content of each edge's curve written by `edge_curve`.
+fn face_digest_with(
+    b: &Brep,
+    f: FaceId,
+    salt: ContentId,
+    mut edge_curve: impl FnMut(&Curve, &mut Digest) -> Option<()>,
+) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0xF808);
     d.hashed(&salt);
@@ -129,7 +139,7 @@ pub(crate) fn face_digest(b: &Brep, f: FaceId, salt: ContentId) -> Option<Conten
             match edge.curve.as_ref() {
                 Some(curve) => {
                     d.bool(true);
-                    curve.content(&mut d)?;
+                    edge_curve(curve, &mut d)?;
                 }
                 None => d.bool(false),
             }
@@ -266,5 +276,72 @@ pub fn key_of_face(
         surface.content(d)?;
         d.f64s(numbers);
         Some(())
+    })
+}
+
+/// The key of a query that reads several faces of a body ([`key_of_faces`]), good while the body
+/// is as it was.
+#[derive(Debug)]
+pub struct FacesKey {
+    id: ContentId,
+    stamps: FaceTopologyStamps,
+    /// Whether an edge's curve is a curve on a surface. It keeps its breaks and an approximation of
+    /// itself, which a drop can read and which change without a write to the body.
+    on_surface: bool,
+}
+
+impl FacesKey {
+    /// The key, while no use, edge or vertex of `b` was written to since it was taken (a query
+    /// that makes a face's trim writes one). Where the stamps cannot tell
+    /// ([`Self::on_surface`]), `again` takes the key anew, and it has to be the same.
+    #[must_use]
+    pub fn of(&self, b: &Brep, again: impl FnOnce() -> Option<Self>) -> Option<ContentId> {
+        (self.stamps.matches_boundary(b)
+            && (!self.on_surface || again().is_some_and(|now| now.id == self.id)))
+        .then_some(self.id)
+    }
+
+    /// The key as it was taken.
+    #[must_use]
+    pub fn id(&self) -> ContentId {
+        self.id
+    }
+}
+
+/// The key of a query that reads of `b` the faces `faces`, in this order and each from the side of
+/// the face use beside it, and the curve `curve` and the numbers `numbers`: the faces' ids and
+/// digests ([`face_digest`], but a curve on a surface has one too, with what it keeps), with the
+/// kernel's tolerances, context and fixes and the B-rep's tolerance ([`salt`]). `None` where the
+/// memo is off, or a face or the curve has no digest.
+pub fn key_of_faces(
+    k: &Kernel,
+    b: &Brep,
+    faces: impl IntoIterator<Item = (FaceId, FaceuseId)>,
+    curve: &Curve,
+    numbers: &[f64],
+) -> Option<FacesKey> {
+    let salt = salt(k, b)?;
+    let mut on_surface = false;
+    let mut write = |curve: &Curve, d: &mut Digest| match curve.kind() {
+        CurveKind::CrvOnSurf(c) => {
+            on_surface = true;
+            d.tag(0xC05F);
+            c.content_with_kept(d)
+        }
+        _ => curve.content(d),
+    };
+    let mut d = Digest::new();
+    d.tag(0xFA5E);
+    write(curve, &mut d)?;
+    d.f64s(numbers);
+    for (f, from) in faces {
+        d.hashed(&f);
+        d.hashed(&b.faceuse(from).ok()?.orientation);
+        d.hashed(&face_digest_with(b, f, salt, &mut write)?);
+    }
+    Some(FacesKey {
+        id: d.finish(),
+        stamps: b.face_topology_stamps(),
+        on_surface,
     })
 }

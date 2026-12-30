@@ -143,6 +143,7 @@ use crate::curve::tangent_field::{TangentFieldCurve, TangentFieldMembers};
 use crate::error::curve::{CurveEdit, CurveFailure};
 use crate::error::{ignored, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::content::{Content, Digest};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
@@ -386,6 +387,40 @@ impl CrvOnSurf {
 }
 
 impl CrvOnSurf {
+    /// Not upstream (tangency-labs/solidcraft#44970): writes into `d` what a copy that stands for
+    /// this curve is made from ([`crate::geom::content`]): its parts, and the breaks and the
+    /// approximation it keeps, which a drop can read. Who owns the parts is not in it, nor the
+    /// curve cache, which a copy does without. `None` where a part has no digest.
+    pub(crate) fn content_with_kept(&self, d: &mut Digest) -> Option<()> {
+        let Self {
+            uv_curve,
+            surface,
+            uv_domain,
+            break_cache: _,
+            owner_flag: _,
+            owner_links: _,
+            approx_cache: _,
+            curve_cache: _,
+        } = self;
+        uv_curve.content(d)?;
+        surface.content(d)?;
+        uv_domain.content(d)?;
+        let BreakCache {
+            need_breaks,
+            breaks,
+        } = &*self.lock_break_cache();
+        d.bool(*need_breaks);
+        d.f64s(breaks);
+        let ApproxCache {
+            bs_approx,
+            max_gap_3d,
+            parametrization_matches,
+        } = &*self.lock_approx_cache();
+        d.f64(*max_gap_3d);
+        d.bool(*parametrization_matches);
+        bs_approx.as_deref().content(d)
+    }
+
     /// An exact evaluation copy retaining both NURBS objects and all cache flags.
     /// `depth` is the UV curve's depth in the shared `MAX_GEOMETRY_NESTING` (32)
     /// geometry traversal.

@@ -22,5 +22,5 @@ pub mod p4;
 pub(crate) mod reach;
 
 // Supported public paths; numbered modules are implementation partitions.
-pub use bounds_memo::key_of_face;
+pub use bounds_memo::{key_of_face, key_of_faces, FacesKey};
 pub use p1::{calculate_bounding_box, calculate_shell_bounding_box};
