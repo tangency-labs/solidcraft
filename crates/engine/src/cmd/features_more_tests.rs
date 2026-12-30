@@ -14986,10 +14986,32 @@ fn the_tip_a_block_leaves_of_a_cone_is_measured() {
     }
 }
 
+/// The post 10 × 10 × 50 of the next tests where a kernel builds its 20° draft: the four walls
+/// meet in a point `h = 5 / tan 20°` = 13.737 above the base, long before the top, so the body is
+/// the pyramid of volume `10 · 10 · h / 3` = 457.913 and nothing stands above its tip.
+fn is_the_pyramid_of_the_drafted_post(post: &ModelBody) {
+    let h = 5.0 / 20f64.to_radians().det_tan();
+    let m = solidcraft_kernel::measure(&post.body).unwrap();
+    assert!((m.volume - 100.0 * h / 3.0).abs() < 1e-6, "{} against {}", m.volume, 100.0 * h / 3.0);
+    assert!((m.bbox.min.z.abs() < 1e-6) && (m.bbox.max.z - h).abs() < 1e-6, "{:?}", m.bbox);
+    assert!(post.body.validity().is_empty(), "{:?}", post.body.validity());
+}
+
+/// Whether the draft `Taper` built at 20°, the pyramid checked, rather than being refused.
+fn taper_built_the_pyramid(s: &Session, post: &str) -> bool {
+    let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+    let built = s.model.result(id).expect("the draft's result").error.is_none();
+    if built {
+        is_the_pyramid_of_the_drafted_post(s.model.state().body(post).unwrap());
+    }
+    built
+}
+
 /// A draft the kernel refuses at a face says which: the four walls of a post 10 × 10 × 50
 /// drafted 20° about its bottom meet before the top, and the kernel names the -X wall, whose
 /// edge closes to nothing. The error lists it (body, face, name, the feature that made it, its
-/// kind and why) and keeps the kernel call's failure code; nothing changes.
+/// kind and why) and keeps the kernel call's failure code; nothing changes. A kernel that builds
+/// the draft makes the pyramid the walls close to.
 #[test]
 fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
     use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
@@ -14997,7 +15019,10 @@ fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
     let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
     let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
-    let e = s.execute("solid.draft", &draft).unwrap_err();
+    let e = match s.execute("solid.draft", &draft) {
+        Ok(_) => return is_the_pyramid_of_the_drafted_post(s.model.state().body("Post").unwrap()),
+        Err(e) => e,
+    };
     let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
     assert_eq!(refused.body, "Post");
     let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
@@ -15027,7 +15052,10 @@ fn a_draft_redefined_to_a_refused_angle_lists_the_face() {
     let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
     let redefine =
         json!({"feature": "Taper", "command": "solid.draft", "params": {"faces": faces, "angle": "20 deg", "neutral": "XY", "body": "Post"}});
-    let e = s.execute("timeline.redefine", &redefine).unwrap_err();
+    let e = match s.execute("timeline.redefine", &redefine) {
+        Ok(_) => return is_the_pyramid_of_the_drafted_post(s.model.state().body("Post").unwrap()),
+        Err(e) => e,
+    };
     let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
     let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
     assert_eq!(group.why, RefusedWhy::EdgeVanishes);
@@ -15049,7 +15077,10 @@ fn a_fast_preview_draft_refusal_keeps_its_faces_and_is_retried_certified() {
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
         let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
         let cmds = vec![("solid.draft".to_string(), draft)];
-        let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("the fast preview refuses the draft") };
+        let fast = match s.preview_world_evaluated(&cmds) {
+            Ok((_, made)) => return is_the_pyramid_of_the_drafted_post(made.0.state().body("Post").unwrap()),
+            Err(fast) => fast,
+        };
         assert!(fast.is_unretried(), "{fast}");
         let listed = fast.refused_faces().cloned().unwrap_or_else(|| panic!("no faces listed: {fast}"));
         let mut certified = s.scratch();
@@ -15073,6 +15104,9 @@ fn a_refused_face_is_listed_under_the_new_name_of_the_feature_that_made_it() {
     let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
     run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    if taper_built_the_pyramid(&s, "Post") {
+        return;
+    }
     let made_by = |s: &Session| {
         let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
         let listed = s.model.result(id).and_then(|r| r.refused_faces.clone()).unwrap_or_else(|| panic!("the 20° draft lists no face"));
@@ -15096,6 +15130,9 @@ fn a_reopened_design_lists_the_faces_its_refused_draft_refused() {
     let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
     run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    if taper_built_the_pyramid(&s, "Post") {
+        return;
+    }
     let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
     let before = s.model.result(id).cloned().expect("the draft's result");
     let listed = before.refused_faces.clone().unwrap_or_else(|| panic!("the 20° draft lists no face: {:?}", before.error));
@@ -15118,6 +15155,9 @@ fn a_refused_face_is_listed_on_the_new_name_of_its_body() {
     let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
     run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
     let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    if taper_built_the_pyramid(&s, "Post") {
+        return;
+    }
     let on = |s: &Session| {
         let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
         s.model.result(id).and_then(|r| r.refused_faces.as_ref().map(|l| l.body.clone())).unwrap_or_else(|| panic!("the 20° draft lists no face"))

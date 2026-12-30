@@ -1713,6 +1713,7 @@ fn build_to(
             pending_anchor_rebinds.push((f.id, feat_index));
         }
         transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        picked_placements_into_copy(&mut f.kind, &old.kind, &bodies, |path| cloned_path(source, path, component, &clone_path, &occurrences).ok());
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -1742,9 +1743,13 @@ fn build_to(
         };
         let feature_comp = f.component;
         if let (
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. },
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::Mirror { plane, .. }
+            | FeatureKind::FramePlate { plane, .. },
             FeatureKind::Sketch { plane: old_plane, .. }
             | FeatureKind::ConstructionPlane { plane: old_plane }
+            | FeatureKind::Mirror { plane: old_plane, .. }
             | FeatureKind::FramePlate { plane: old_plane, .. },
         ) = (&mut f.kind, &old.kind)
             && let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(old_plane))
@@ -2290,9 +2295,10 @@ fn build_to(
             }
         }
         let (sketch_plane, attached): (_, Vec<&solidcraft_doc::PlaneRef>) = match &feature.kind {
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
-                (Some(plane), Vec::new())
-            }
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::Mirror { plane, .. }
+            | FeatureKind::FramePlate { plane, .. } => (Some(plane), Vec::new()),
             FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
                 (Some(plane), Vec::new())
             }
@@ -2844,6 +2850,52 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         }
     }
     Ok(())
+}
+
+/// A Mirror or Pattern copies each body where the placement it was picked at shows it: the copied
+/// feature names the same placement inside the copy (`copied`), and so do a pattern's left-out
+/// copies, which name their body by it, also a body the pattern doesn't pick: one another pattern it
+/// copies picks, or one it picked before. A body that isn't copied (not in `bodies`) stays at its
+/// placement. So does a body picked at a placement outside the copy, which then no longer shows it: the
+/// copied feature says so when it is built.
+fn picked_placements_into_copy(
+    kind: &mut FeatureKind,
+    old: &FeatureKind,
+    bodies: &BTreeMap<String, String>,
+    copied: impl Fn(&[u64]) -> Option<Vec<u64>>,
+) {
+    let (FeatureKind::Mirror { bodies: picked, .. } | FeatureKind::Pattern { bodies: picked, .. }) = old else { return };
+    let (FeatureKind::Mirror { placements, .. } | FeatureKind::Pattern { placements, .. }) = &mut *kind else { return };
+    // A left-out copy with no path may be of a body picked at the design's own root or without a placement.
+    let mut at_root: BTreeSet<&str> = BTreeSet::new();
+    for (body, path) in picked.iter().zip(placements.iter_mut()) {
+        if bodies.contains_key(body.0.as_str())
+            && let Some(new) = copied(path)
+        {
+            if path.is_empty() {
+                at_root.insert(body.0.as_str());
+            }
+            *path = new;
+        }
+    }
+    let (FeatureKind::Pattern { pattern: old, .. }, FeatureKind::Pattern { pattern, .. }) = (old, kind) else { return };
+    let (solidcraft_doc::PatternKind::Rectangular { skip_members: originals, .. }
+    | solidcraft_doc::PatternKind::Circular { skip_members: originals, .. }
+    | solidcraft_doc::PatternKind::Path { skip_members: originals, .. }) = old;
+    let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+    | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+    | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+    for (member, original) in skip_members.iter_mut().zip(originals) {
+        // The body by its old name: a copied one may have taken the new name of one that is gone.
+        if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, .. }) = &original.2
+            && let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2
+            && bodies.contains_key(body.0.as_str())
+            && (!path.is_empty() || at_root.contains(body.0.as_str()))
+            && let Some(new) = copied(path)
+        {
+            *path = new;
+        }
+    }
 }
 
 /// What copied features point at outside the copy, in words: the external references Paste New

@@ -1,4 +1,5 @@
-//! Named selections and annotations on the faces of a part, through Extract to File and Break Link (#42756).
+//! Named selections and annotations on the faces of a part, through Extract to File and Break Link (#42756), and
+//! through Change Part Size and Edit Gear (#42641).
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -298,6 +299,115 @@ fn what_is_kept_on_a_body_with_an_offset_follows_or_the_extract_is_refused() {
         assert_eq!(out.is_ok(), extracted, "{x}: {out:?}");
         assert_eq!(read(&mut s), all_ok(2), "{x}");
     }
+}
+
+/// The names of the coloured faces of `body` in the design, each of which the body has.
+fn coloured(s: &Session, body: &str) -> Vec<String> {
+    let state = s.model.state();
+    let names = face_names(state.body(body).unwrap());
+    let looks = s.doc.appearances.faces.iter().filter(|look| look.body == body).filter_map(|look| look.name.clone());
+    looks.filter(|name| names.iter().filter(|n| *n == name).count() == 1).collect()
+}
+
+/// A socket head cap screw keeps what is on the top of its head and on the edge of its socket through another length,
+/// thread and size: a colour, a named selection, an annotation plane, a datum and a frame. Its features get other
+/// ids, which turn the order of the two faces the edge is named by.
+#[test]
+fn what_is_kept_on_a_standard_parts_faces_follows_change_part_size() {
+    for change in [json!({"length": 25}), json!({"thread": "modeled"}), json!({"size": "M8"})] {
+        let mut s = Session::default();
+        let screw = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let comp = screw["component"].as_u64().unwrap();
+        let (top, edge) = ([0.0, 3.22, 6.0], [0.0, -2.5, 6.0]);
+        plane(&mut s, comp, "Top", json!({"face": top}));
+        let front = plane(&mut s, comp, "Front", json!({"view": "front"}));
+        run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": top}, "at": [30, 20], "letters": "A"}));
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": front, "controls": {"edge": {"edge": edge}}, "at": [30, 40], "characteristic": "straightness", "tolerance_mm": 0.05}),
+        );
+        let items = json!([{"type": "face", "body": "Body1", "point": top}, {"type": "edge", "body": "Body1", "point": edge}]);
+        run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
+        run(&mut s, "appearance.assign", json!({"body": "Body1", "faces": [top], "color": "#445566"}));
+        assert_eq!(read(&mut s), all_ok(4), "{change}: before");
+        let before = coloured(&s, "Body1");
+        assert_eq!(before.len(), 1);
+
+        let mut p = change.clone();
+        p["component"] = json!(comp);
+        run(&mut s, "parts.resize", p);
+        assert_eq!(read(&mut s), all_ok(4), "{change}");
+        // The colour is on the top of the head, and nowhere else.
+        let height = if change["size"] == "M8" { 8.0 } else { 6.0 };
+        let now = {
+            let state = s.model.state();
+            let b = state.body("Body1").unwrap();
+            let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(0.0, height * 0.6, height)).unwrap();
+            face_names(b)[i].clone()
+        };
+        assert_eq!(coloured(&s, "Body1"), std::slice::from_ref(&now), "{change}");
+        assert_ne!(before, [now], "{change}: the features were built again");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((read(&mut s), coloured(&s, "Body1")), (all_ok(4), before), "{change}: undone");
+    }
+}
+
+/// A dog point set screw too short for its dog has another outline, in which the name of the shank's face is another
+/// face's. A named selection and a datum of the shank are then lost, as a joint on it is, and not on the wrong face.
+#[test]
+fn what_was_kept_on_an_outline_drawn_otherwise_is_lost_not_moved() {
+    let mut s = Session::default();
+    let screw = run(&mut s, "parts.insert", json!({"family": "set_screw_dog", "size": "M6", "length": 16}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let comp = screw["component"].as_u64().unwrap();
+    let shank = [3, 0, -8];
+    let front = plane(&mut s, comp, "Front", json!({"view": "front"}));
+    run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": shank}, "at": [30, 20], "letters": "A"}));
+    run(&mut s, "named_selection.save", json!({"name": "Kept", "items": [{"type": "face", "body": "Body1", "point": shank}]}));
+    assert_eq!(read(&mut s), (vec!["ok".to_string(); 2], 1, 0));
+    run(&mut s, "parts.resize", json!({"component": comp, "length": 1}));
+    assert_eq!(read(&mut s), (vec!["lost".to_string(), "ok".to_string()], 0, 1));
+}
+
+/// Edit Gear builds the teeth again: a datum on the gear's end face stays, and so do its colour and a named selection
+/// of it, on either placement.
+#[test]
+fn what_is_kept_on_a_gears_faces_follows_edit_gear() {
+    let mut s = Session::default();
+    let gear = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 20}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let comp = gear["component"].as_u64().unwrap();
+    let end = [0, 0, 20];
+    let front = plane(&mut s, comp, "Front", json!({"view": "front"}));
+    run(&mut s, "annotation.datum.add", json!({"plane": front, "controls": {"face": end}, "at": [30, 20], "letters": "A"}));
+    run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [100, 0, 0]}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let items = json!([{"type": "face", "body": names[0], "point": end}, {"type": "face", "body": names[1], "point": [100, 0, 20]}]);
+    run(&mut s, "named_selection.save", json!({"name": "Kept", "items": items}));
+    run(&mut s, "appearance.assign", json!({"body": names[0], "faces": [end], "color": "#445566"}));
+    let before = coloured(&s, &names[0]);
+    assert_eq!((read(&mut s), before.len()), (all_ok(2), 1));
+    run(&mut s, "gear.edit", json!({"component": comp, "face_width": 12}));
+    assert_eq!(read(&mut s), all_ok(2));
+    // The colour is on the end face, 12 mm up now, and nowhere else.
+    let now = {
+        let state = s.model.state();
+        let b = state.body(&names[0]).unwrap();
+        let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(0.0, 0.0, 12.0)).unwrap();
+        face_names(b)[i].clone()
+    };
+    assert_eq!(coloured(&s, &names[0]), std::slice::from_ref(&now));
+    assert_ne!(before, [now], "the teeth were built again");
+    // Each on its own placement of the gear.
+    let world = s.world_state().unwrap();
+    for (item, x) in s.doc.named_selections[0].items.iter().zip([0.0, 100.0]) {
+        let bounds = world.body(item["body"].as_str().unwrap()).unwrap().body.exact_bounds().unwrap();
+        assert!(((bounds.min.x + bounds.max.x) / 2.0 - x).abs() < 1e-3, "{item}: {bounds:?}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((read(&mut s), coloured(&s, &names[0])), (all_ok(2), before), "undone");
 }
 
 /// The middle of each edge of `body`, by the name the edge has.
