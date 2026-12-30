@@ -1271,7 +1271,18 @@ fn set_start(s: Seg2, p: Vec2) -> Seg2 {
     with_end(s.reversed(), p).reversed()
 }
 
-fn join_point(a: Seg2, b: Seg2, tol: f64) -> Option<Vec2> {
+/// Where a corner of a loop is closed whose pieces end a hair apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Corners {
+    /// At one point for the node ([`node_joints`]), and between arcs of two circles in the middle of
+    /// their ends, where that lies on both.
+    Kept,
+    /// As up to 0.41, before #16607: loop by loop, and arcs of two circles where the circles cross.
+    /// Only for the numbers of designs from then ([`profile_numbers_up_to_0_41`]).
+    WhereCirclesCross,
+}
+
+fn join_point(a: Seg2, b: Seg2, tol: f64, corners: Corners) -> Option<Vec2> {
     match (a, b) {
         (Seg2::Line { .. }, Seg2::Line { .. }) => Some((a.end() + b.start()) * 0.5),
         (Seg2::Line { .. }, Seg2::Arc { center, radius, .. }) | (Seg2::Arc { center, radius, .. }, Seg2::Line { .. }) => {
@@ -1290,7 +1301,7 @@ fn join_point(a: Seg2, b: Seg2, tol: f64) -> Option<Vec2> {
             // sqrt(2 * radius * gap) for a gap between them, 3e-5 mm for a 1e-9 mm round-off, and
             // trimming both arcs there moved the outline's corner off the sketch's point.
             let on_a = center + Vec2::from_angle((mid - center).angle()) * radius;
-            if (on_a.dist(c2) - r2).abs() <= ON_CARRIER_TOL && on_a.dist(mid) <= ON_CARRIER_TOL {
+            if corners == Corners::Kept && (on_a.dist(c2) - r2).abs() <= ON_CARRIER_TOL && on_a.dist(mid) <= ON_CARRIER_TOL {
                 return Some(on_a);
             }
             intersections_within(
@@ -1367,7 +1378,14 @@ fn middle_of(points: impl Iterator<Item = Vec2>) -> Option<Vec2> {
     (count > 0).then(|| sum * (1.0 / f64::from(count)))
 }
 
-fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_analytic: &[bool], joints: &[Option<Vec2>], tol: f64) -> Vec<Seg2> {
+fn close_graph_joints(
+    mut segs: Vec<Seg2>,
+    edge_nodes: &[(usize, usize)],
+    edge_analytic: &[bool],
+    joints: &[Option<Vec2>],
+    tol: f64,
+    corners: Corners,
+) -> Vec<Seg2> {
     let n = segs.len();
     for i in 0..n {
         let j = (i + 1) % n;
@@ -1414,7 +1432,7 @@ fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_a
         if a.end().dist(b.start()) <= 1e-12 || a.end().dist(b.start()) > tol {
             continue;
         }
-        let Some(point) = join_point(a, b, tol) else { continue };
+        let Some(point) = join_point(a, b, tol, corners) else { continue };
         let (a, b) = match (a, b) {
             (Seg2::Line { .. }, Seg2::Line { .. }) => (with_end(a, point), set_start(b, point)),
             (Seg2::Line { .. }, Seg2::Arc { .. }) => (with_end(a, b.start()), b),
@@ -2308,7 +2326,7 @@ pub fn find_profiles(sk: &Sketch) -> Vec<Profile> {
 /// [`find_profiles`] with the drawn curves alone: no construction line or centerline is tried as a
 /// missing side.
 pub fn find_profiles_without_closing_lines(sk: &Sketch) -> Vec<Profile> {
-    search_without_closing_lines(sk, MAX_EDGES, true, true, shown_area).profiles
+    search_without_closing_lines(sk, MAX_EDGES, true, true, shown_area, Corners::Kept).profiles
 }
 
 /// How far apart two areas may be that only rounding told apart when areas were summed about the origin:
@@ -2346,12 +2364,38 @@ pub fn runs_of_one_size(sk: &Sketch, profiles: &[Profile]) -> Vec<std::ops::Rang
 /// origin then, and [`Profile::area`] is summed about the loop's own start (#16276).
 pub fn profile_numbers_up_to_0_61(sk: &Sketch) -> Vec<usize> {
     let now = find_profiles(sk);
-    let then = search_listed_by(sk, MAX_EDGES, true, true, area_about_origin).profiles;
+    let then = search_listed_by(sk, MAX_EDGES, true, true, area_about_origin, Corners::Kept).profiles;
     let same = |a: &Profile, b: &Profile| a.area.to_bits() == b.area.to_bits() && a.outer_curves == b.outer_curves && a.region == b.region;
     then.iter()
         .enumerate()
         .map(|(n, old)| if now.get(n).is_some_and(|p| same(p, old)) { n } else { now.iter().position(|p| same(p, old)).unwrap_or(n) })
         .collect()
+}
+
+/// [`profile_numbers_up_to_0_61`] for a design saved up to 0.41. Two arcs of different circles met
+/// where the circles cross then (#16607), so the pieces of equal circles crossing a larger one had
+/// areas with other last digits, and with them another order (#19163). The sketch is searched again
+/// with such corners, and each profile found is today's with the same curves and as many holes whose
+/// middle is nearest. Where that doesn't pair all of them one to one, the numbers are those of 0.61.
+pub fn profile_numbers_up_to_0_41(sk: &Sketch) -> Vec<usize> {
+    let now = find_profiles(sk);
+    let then = search_listed_by(sk, MAX_EDGES, true, true, area_about_origin, Corners::WhereCirclesCross).profiles;
+    let mut by_curves: std::collections::HashMap<(&[String], usize), Vec<usize>> = std::collections::HashMap::new();
+    for (n, p) in now.iter().enumerate() {
+        by_curves.entry((p.outer_curves.as_slice(), p.region.holes.len())).or_default().push(n);
+    }
+    let mut taken = vec![false; now.len()];
+    let paired: Option<Vec<usize>> = then
+        .iter()
+        .map(|old| {
+            let away = |n: &usize| now.get(*n).map_or(f64::INFINITY, |p| p.centroid.dist(old.centroid));
+            let alike = by_curves.get(&(old.outer_curves.as_slice(), old.region.holes.len()))?;
+            let nearest = *alike.iter().min_by(|a, b| away(a).total_cmp(&away(b)))?;
+            let slot = taken.get_mut(nearest)?;
+            (!std::mem::replace(slot, true)).then_some(nearest)
+        })
+        .collect();
+    paired.filter(|numbers| numbers.len() == now.len()).unwrap_or_else(|| profile_numbers_up_to_0_61(sk))
 }
 
 /// The profiles of a sketch, and whether some were possibly left out.
@@ -2473,11 +2517,11 @@ fn area_about_origin(p: &Profile) -> f64 {
 }
 
 fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
-    search_listed_by(sk, max_edges, split, cached, shown_area)
+    search_listed_by(sk, max_edges, split, cached, shown_area, Corners::Kept)
 }
 
-fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea) -> ProfileSearch {
-    let first = search_without_closing_lines(sk, max_edges, split, cached, listing);
+fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea, corners: Corners) -> ProfileSearch {
+    let first = search_without_closing_lines(sk, max_edges, split, cached, listing, corners);
     if !first.profiles.is_empty() {
         return first;
     }
@@ -2495,7 +2539,7 @@ fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, li
             c.centerline = false;
         }
     }
-    let retry = search_without_closing_lines(&with_closing, max_edges, split, cached, listing);
+    let retry = search_without_closing_lines(&with_closing, max_edges, split, cached, listing, corners);
     let candidate_ids: std::collections::HashSet<&str> = candidates.iter().filter_map(|&ci| sk.curves.get(ci).map(|c| c.id.as_str())).collect();
     let profiles: Vec<Profile> = retry
         .profiles
@@ -2505,7 +2549,7 @@ fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, li
     ProfileSearch { incomplete: first.incomplete || retry.incomplete, profiles }
 }
 
-fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea) -> ProfileSearch {
+fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea, corners: Corners) -> ProfileSearch {
     let curves = searched_curves(sk);
     let groups = if split { islands(sk, &curves) } else { vec![curves] };
     // The islands this search finds or puts are not dropped for its later ones.
@@ -2514,13 +2558,17 @@ fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cach
         .iter()
         .map(|group| {
             if !cached {
-                return Arc::new(island_drawn_once(sk, group, max_edges));
+                return Arc::new(island_drawn_once(sk, group, max_edges, corners));
             }
-            let key = fingerprint(sk, group, max_edges);
+            let key = match corners {
+                Corners::Kept => fingerprint(sk, group, max_edges),
+                // Other loops than today's: a key of their own.
+                Corners::WhereCirclesCross => !fingerprint(sk, group, max_edges),
+            };
             if let Some(hit) = island_cache::get(key) {
                 return hit;
             }
-            let island = Arc::new(island_drawn_once(sk, group, max_edges));
+            let island = Arc::new(island_drawn_once(sk, group, max_edges, corners));
             island_cache::put(key, &island, since);
             island
         })
@@ -2542,8 +2590,8 @@ enum Turns {
 /// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
 /// that does, or leaves the same area without the crumbs between the two drawings. Regions found
 /// whole at first stay as they are, and none found at first are run together ([`keeps_areas`]).
-fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
+fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize, corners: Corners) -> Island {
+    let all = island_loops(sk, curves, max_edges, Turns::ByCurves, corners);
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
@@ -2559,11 +2607,11 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         return all;
     }
     let only_crumbs = straight && !settled && area(&all) <= strip(&all);
-    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces, corners)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
     let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
-    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces);
+    let search = |curves: &[usize]| island_loops(sk, curves, max_edges, Turns::ByPieces, corners);
     let better = |one: &Island, leave_out: LeaveOut| {
         let strip = strip(one);
         let found_again = area(one) > area(&all) + strip;
@@ -3189,7 +3237,7 @@ fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
     a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
 }
 
-fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
+fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, closed: Corners) -> Island {
     let tol = NODE_TOL;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
@@ -3973,7 +4021,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
         // whether it is thinner than [`LOBE_WIDTH`].
         let mut lobe_twins: HashSet<usize> = HashSet::new();
         let mut traced: Vec<(usize, Vec<usize>, bool)> = Vec::new();
-        let joints = node_joints(n, &edges, &alive);
+        let joints = if closed == Corners::Kept { node_joints(n, &edges, &alive) } else { Vec::new() };
         let walks = closed_walks(n, &edges, &alive, corners, &course);
         let whole = pass == 0 && walks_every_region(n, &edges, &alive, &walks);
         let mut traces: Vec<Walk> = Vec::new();
@@ -4019,7 +4067,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                 kept(&mut ptags, &keep);
                 kept(&mut coverage_tags, &keep);
             }
-            let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
+            let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL, closed);
             traces.push(Walk { start, segs, hs, nodes: edge_nodes, ids, curves: edge_curves, param_ranges, alts, ptags, coverage_tags });
         }
         // A segment a loop runs along past its own crossing stays chords, in every loop that has it.
@@ -7371,6 +7419,56 @@ mod tests {
         assert_eq!(profile_numbers_up_to_0_61(&sk), [0, 2, 1]);
     }
 
+    /// Four holes of radius 4 on the rim of a disc of radius 140, at (±54, ±130). 0.30.1 and 0.40.0 list
+    /// the four pieces outside the rim and the four inside it each in the order below, by the quarter
+    /// they lie in. Only the corners of then give it: with today's, eight of the nine differ (#19163).
+    #[test]
+    fn numbers_of_holes_on_a_rim_up_to_0_41_are_found_again() {
+        let mut sk = Sketch::new();
+        sk.add_circle(Vec2::new(0.0, 0.0), 140.0, None, None).unwrap();
+        for (x, y) in [(54.0, 130.0), (54.0, -130.0), (-54.0, 130.0), (-54.0, -130.0)] {
+            sk.add_circle(Vec2::new(x, y), 4.0, None, None).unwrap();
+        }
+        let now = find_profiles(&sk);
+        let place = |n: &usize| {
+            let c = now[*n].centroid;
+            // The rim passes between the pieces: 140 from the middle.
+            (c.x.signum(), c.y.signum(), c.dist(Vec2::ZERO) > 140.0)
+        };
+        let listed = |numbers: &[usize]| numbers[1..].iter().map(place).collect::<Vec<_>>();
+        let saved = [
+            (-1.0, -1.0, true),
+            (-1.0, 1.0, true),
+            (1.0, 1.0, true),
+            (1.0, -1.0, true),
+            (1.0, -1.0, false),
+            (1.0, 1.0, false),
+            (-1.0, 1.0, false),
+            (-1.0, -1.0, false),
+        ];
+        let old = profile_numbers_up_to_0_41(&sk);
+        assert_eq!((old.len(), old[0]), (9, 0));
+        assert_eq!(listed(&old), saved);
+        let later = listed(&profile_numbers_up_to_0_61(&sk));
+        assert_eq!(later.iter().zip(&saved).filter(|(a, b)| a != b).count(), 8);
+        // Searching with the corners of then leaves today's list as it is.
+        let again = find_profiles(&sk);
+        assert!(now.iter().zip(&again).all(|(a, b)| a.area.to_bits() == b.area.to_bits() && a.region == b.region));
+    }
+
+    /// Without arcs of two circles there is no such corner: the numbers up to 0.41 are those up to 0.61.
+    #[test]
+    fn numbers_up_to_0_41_differ_only_where_arcs_of_two_circles_meet() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(-20.0, -40.0), Vec2::new(130.0, -40.0), None, None, None).unwrap();
+        for x in [0.0, 27.5, 55.0, 82.5, 110.0] {
+            sk.add_circle(Vec2::new(x, -40.0), 10.0, None, None).unwrap();
+        }
+        let old = profile_numbers_up_to_0_41(&sk);
+        assert_eq!(old.len(), 10);
+        assert_eq!(old, profile_numbers_up_to_0_61(&sk));
+    }
+
     /// Equal circles in a row on one line are listed in the order they were drawn, one side of the
     /// line after the other (#16276). Up to 0.61 the rounding of areas summed about the origin gave
     /// them another order.
@@ -8331,7 +8429,7 @@ mod tests {
                         return hit;
                     }
                     *computed += 1;
-                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves));
+                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves, Corners::Kept));
                     cache.put(key, &island, since);
                     island
                 })
@@ -8369,7 +8467,7 @@ mod tests {
             let mut sk = Sketch::new();
             let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
             add(&mut sk, 0);
-            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves, Corners::Kept));
             let moved = 10;
             let held = MAX_WEIGHT / w - moved - 1;
             for k in 1..held + moved {
@@ -8489,7 +8587,7 @@ mod tests {
             let mut sk = Sketch::new();
             let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
             add(&mut sk, 0);
-            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves, Corners::Kept));
             let fit = (MAX_WEIGHT / w).min(MAX_ENTRIES);
             let extra = 40;
             for k in 1..fit + extra {

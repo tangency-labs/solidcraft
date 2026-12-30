@@ -1294,7 +1294,7 @@ const PROFILES_LISTED_AS_NOW: &str = "extrude-to-sketch-point";
 
 /// Give each profile that a feature of `d` picks by its number the number it has today, for a design
 /// just read from before then: profiles of equal size could stand in another order in the list
-/// ([`solidcraft_sketch::profile_numbers_up_to_0_61`]), and the feature took the other one (#16276).
+/// ([`crate::old_profile_places::numbers_now`]), and the feature took the other one (#16276).
 fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if !DESIGN.predates_change(version, applied, PROFILES_LISTED_AS_NOW) {
         return;
@@ -1329,7 +1329,7 @@ fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>)
         .iter()
         .filter(|f| picked.contains(&f.id))
         .filter_map(|f| match &f.kind {
-            crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, solidcraft_sketch::profile_numbers_up_to_0_61(sketch))),
+            crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, crate::old_profile_places::numbers_now(sketch, version))),
             _ => None,
         })
         .collect();

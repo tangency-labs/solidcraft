@@ -1,10 +1,9 @@
 //! Sketch profiles picked by their place in the list (`{"type": "indices"}`) in designs from before
 //! 0.62.0 (#19163): which of them the open says to check.
 //!
-//! As such a design is read, its picks get the places their profiles have now
-//! ([`solidcraft_sketch::profile_numbers_up_to_0_61`]). Of profiles of one size, such as the pieces where
-//! equal circles cross a larger one, only rounding decided the order then, and for two kinds it can't be
-//! worked out for certain:
+//! As such a design is read, its picks get the places their profiles have now ([`numbers_now`]). Of
+//! profiles of one size, such as the pieces where equal circles cross a larger one, only rounding
+//! decided the order then, and for two kinds it can't be worked out for certain:
 //! - Profiles with a corner between arcs of different circles. Such a corner comes from sines and
 //!   arctangents, which 0.63 and before took from the system, so its last digits, and with them the
 //!   order, differed between systems: one number meant one area on Linux and another on Windows.
@@ -28,6 +27,15 @@ use crate::ProfileSel;
 const LAST_CUT_CURVES_ENDED_IN_CHORDS: u32 = 59;
 /// The last format of a build that put the corner between two arcs where their circles cross (#16607).
 const LAST_ARCS_MET_WHERE_CIRCLES_CROSS: u32 = 55;
+
+/// For each number a profile of `sketch` had in a build that saved format `version`, its number today.
+pub(crate) fn numbers_now(sketch: &solidcraft_sketch::Sketch, version: u32) -> Vec<usize> {
+    if version <= LAST_ARCS_MET_WHERE_CIRCLES_CROSS {
+        solidcraft_sketch::profile_numbers_up_to_0_41(sketch)
+    } else {
+        solidcraft_sketch::profile_numbers_up_to_0_61(sketch)
+    }
+}
 
 /// Whether two arcs of different circles meet in the boundary of `profile`.
 fn arcs_meet(profile: &Profile) -> bool {

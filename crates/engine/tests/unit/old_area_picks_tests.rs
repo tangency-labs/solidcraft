@@ -28,9 +28,14 @@ fn open(path: &std::path::Path) -> (Session, Vec<String>, Value) {
 
 /// The bodies that aren't where their names say, by the sketch they are of.
 fn misplaced(s: &Session) -> Vec<String> {
+    misplaced_of(s, 73)
+}
+
+/// [`misplaced`], of a design of `count` bodies.
+fn misplaced_of(s: &Session, count: usize) -> Vec<String> {
     let mut wrong = Vec::new();
     let state = s.model.state();
-    assert_eq!(state.bodies.len(), 73);
+    assert_eq!(state.bodies.len(), count);
     for b in &state.bodies {
         let (sketch, place) = b.name.split_once(" at ").unwrap();
         let numbers: Vec<f64> = place.split(' ').filter_map(|n| n.parse().ok()).collect();
@@ -163,10 +168,27 @@ fn an_area_whose_old_number_cannot_be_told_is_said() {
         let alone = sketch == "Two circles" && was == json!([2]);
         assert_eq!(told, sketch != "Sectors" && !alone, "{sketch}: {was}");
     }
-    assert!(!misplaced(&s).iter().any(|sketch| sketch == "Sectors"));
+    // The rim of 200 mm is numbered as it was, with the corners of then: 16 of its 17 areas were others.
+    let wrong = misplaced(&s);
+    assert!(!wrong.iter().any(|sketch| sketch == "Sectors" || sketch == "Rim 200"), "{wrong:?}");
     // Saved again, it says so no more.
     let (_dir, again) = saved_again(&s);
     assert_eq!(open(&again).1, [""; 0]);
+}
+
+/// A disc of radius 140 with four holes of radius 4 on its rim, at (±54, ±130), each of its nine areas a
+/// body, saved by 0.40.0 (0.30.1 numbers them the same). Arcs of two circles met where the circles cross
+/// up to 0.41 (#16607): without that, eight of the nine were built as one of their twins. The order of
+/// then can't be told for certain on every system, so the open still says to check them.
+#[test]
+fn the_pieces_of_holes_on_a_rim_stay_where_0_40_0_built_them() {
+    let path = fixture("rim-holes-0.40.0.sc");
+    let (s, check, opened) = open(&path);
+    assert_eq!(misplaced_of(&s, 9), [""; 0], "{opened}");
+    assert_eq!(check.len(), 8, "all but the disc: {opened}");
+    let (_dir, again) = saved_again(&s);
+    let (s, check, _) = open(&again);
+    assert_eq!((misplaced_of(&s, 9), check), (Vec::new(), Vec::new()), "saved again");
 }
 
 /// The outline wall of one lobe of three circles in a row, picked by its number in 0.60.2: r 2 round (3, 0)
