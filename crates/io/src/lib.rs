@@ -274,6 +274,7 @@ pub use pat::PatImportOptions;
 pub use pat::PatUnits;
 pub use pat::read_pat;
 pub use safe_write::backup_path;
+pub use safe_write::data_dir;
 pub use safe_write::write_atomic;
 pub use sketch2d::Geom2;
 pub use sketch2d::MAX_DRAWING_BYTES;

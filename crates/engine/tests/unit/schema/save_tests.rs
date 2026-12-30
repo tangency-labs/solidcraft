@@ -237,6 +237,35 @@ fn a_newer_files_reply_matches_the_output_schema() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a save could not keep names the version it replaced only when there is one: the first save
+/// to a new file makes no backup (#39399).
+#[test]
+fn a_reply_names_the_previous_file_only_when_the_save_kept_one() {
+    let dir = folder("named-backup");
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5}));
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap_or_default();
+    file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+    file["features"][0]["draft_v2"] = json!({"angle": 3.0});
+    let newer = dir.join("newer.json");
+    std::fs::write(&newer, file.to_string()).unwrap_or_else(|e| panic!("{e}"));
+    run(&mut s, "doc.open", json!({"path": newer}));
+    // The newer field goes with its feature, so no save can keep it.
+    let feature = s.doc.features[0].name.clone();
+    run(&mut s, "timeline.delete", json!({"feature": feature}));
+    let copy = dir.join("copy.json");
+    let backup = solidcraft_io::backup_path(&copy);
+    let first = run(&mut s, "file.save_as", json!({"path": copy}));
+    assert!(first["warnings"].to_string().contains("Not kept: "), "{first}");
+    assert!(!backup.exists() && !first["warnings"].to_string().contains("The previous file"), "{first}");
+    let second = run(&mut s, "file.save", json!({}));
+    assert!(backup.is_file(), "{second}");
+    let named = format!("The previous file is `{}`.", backup.display());
+    assert!(second["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.ends_with(&named)))), "{second}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Save As of a design with a drawing file: the reply names the drawing the new file holds, and
 /// matches the output schema. The drawing file still draws the original (#39388).
 #[test]

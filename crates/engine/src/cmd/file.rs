@@ -4194,6 +4194,7 @@ fn write_bytes(
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
     // If the design's file is then not written, they are put back.
+    let previous = if host_save { None } else { solidcraft_io::safe_write::backup_of_next_save(std::path::Path::new(path)) };
     let disk = if host_save {
         None
     } else {
@@ -4259,11 +4260,12 @@ fn write_bytes(
         }
         out.kept_format = Some(s.doc.format.clone());
         if !lost.is_empty() {
-            out.warnings.get_or_insert_with(Vec::new).extend(
-                lost.iter().map(|what| {
-                    if host_save { format!("Not kept: {what}.") } else { format!("Not kept: {what}. The previous file is `{path}.bak`.") }
-                }),
-            );
+            // Only a backup this save made is named: a new file has none.
+            let previous = previous.filter(|backup| backup.is_file());
+            out.warnings.get_or_insert_with(Vec::new).extend(lost.iter().map(|what| match &previous {
+                Some(backup) => format!("Not kept: {what}. The previous file is `{}`.", backup.display()),
+                None => format!("Not kept: {what}."),
+            }));
             out.not_kept = Some(lost);
         }
     }

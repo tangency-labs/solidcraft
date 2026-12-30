@@ -93,14 +93,7 @@ pub fn default_dir() -> Option<PathBuf> {
 /// `~/Library/Application Support/SolidCraft`, or `$XDG_DATA_HOME/solidcraft`
 /// (`~/.local/share/solidcraft`).
 pub fn data_dir() -> Option<PathBuf> {
-    let env = |k: &str| std::env::var_os(k).filter(|d| !d.is_empty()).map(PathBuf::from);
-    if cfg!(windows) {
-        Some(env("LOCALAPPDATA")?.join("SolidCraft"))
-    } else if cfg!(target_os = "macos") {
-        Some(env("HOME")?.join("Library/Application Support/SolidCraft"))
-    } else {
-        Some(env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))?.join("solidcraft"))
-    }
+    solidcraft_io::data_dir()
 }
 
 /// SolidCraft's per-user cache folder, for files it can make again (Home's pictures, files sent to

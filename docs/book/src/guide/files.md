@@ -561,6 +561,14 @@ place. A crash during that write can leave the design incomplete. To recover the
 copy `<file>.bak` to a new name ending in `.sc`. An export has no backup, so SolidCraft does not
 replace an existing export in such a folder: export under another name.
 
+The Flatpak version reaches a design outside its own folders, such as one in Downloads, through the
+desktop's document portal. The portal takes no other file beside the design, so SolidCraft writes the
+design in place there too. It first copies the old version to a `.bak` file under
+`~/.var/app/io.tangencylabs.solidcraft/data/solidcraft/backups`. If a write fails, SolidCraft puts the
+old version back. A crash during the write can leave the design incomplete: copy its `.bak` file to a
+new name ending in `.sc` to recover the previous version. An export has no backup, so a crash while
+you replace one can leave it incomplete.
+
 **Save** writes a container by default; files named `.json` keep JSON on subsequent saves.
 **Save As** offers a container or plain JSON on
 desktop; **Save As JSON** is also available in the File menu on desktop and web. Both start
