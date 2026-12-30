@@ -12472,7 +12472,8 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
             section_box::open(&app.session, &mut d, b);
         }
         d.extra.insert("saved".into(), json!(name));
-        if saved.planes.len() > 1 {
+        // A box opens as one: saved by a plane instead, it is the one plane the window shows.
+        if saved.planes.len() > 1 && boxed.is_none() {
             d.extra.insert("saved_plane".into(), json!(p.id));
         }
     }
