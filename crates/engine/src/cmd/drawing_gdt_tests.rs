@@ -5699,6 +5699,13 @@ fn plane_on(s: &mut Session, component: u64, face: Value) -> u64 {
     run(s, "annotation.plane.add", json!({"component": component, "name": "Top", "on": {"face": face}}))["plane"].as_u64().unwrap()
 }
 
+/// The outcomes that the coverage report of `annotation.check` has for the rule turned_part on `plane`.
+fn turned_part_rows(s: &mut Session, plane: u64) -> Vec<Value> {
+    let report = run(s, "annotation.check", json!({"coverage": true}))["coverage"].clone();
+    let of = |r: &&Value| r["key"]["rule"] == "turned_part" && r["key"]["id"] == plane.to_string();
+    report["rows"].as_array().unwrap().iter().filter(of).map(|r| r["outcome"].clone()).collect()
+}
+
 /// The dimension between two corners of the plate.
 fn between(s: &mut Session, plane: u64, a: [f64; 3], b: [f64; 3]) {
     let ends = json!([{"vertex": a, "body": "P"}, {"vertex": b, "body": "P"}]);
@@ -5885,6 +5892,9 @@ fn a_plane_saved_on_a_turned_part_by_0_76_0_reads_as_it_did_and_is_named() {
     let checked = run(&mut s, "annotation.check", json!({}));
     let findings: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap(), f["object"].clone())).collect();
     assert_eq!(findings, [("turned_part", json!({"kind": "plane", "id": after}))], "{checked}");
+    // The coverage report has the rule on each plane: the first was put there before the turn, and is right.
+    assert_eq!(turned_part_rows(&mut s, after), [json!({"finding": "turned_part"})]);
+    assert_eq!(turned_part_rows(&mut s, before), [json!("evaluated")]);
 
     let part = s.doc.annotations.planes[1].component;
     let again = plane_on(&mut s, part, json!([30, -8, 20]));
@@ -5895,7 +5905,8 @@ fn a_plane_saved_on_a_turned_part_by_0_76_0_reads_as_it_did_and_is_named() {
 }
 
 /// A bevel of 4 x 4 mm with a plane on it, then 4 x 6: the face has tilted and the saved plane has not. The dimension
-/// along it is right, and the part was never turned: it is not named.
+/// along it is right, and the part was never turned: it is not named. The coverage report says that it can't be told,
+/// and before there was a dimension, that there was nothing to check.
 #[test]
 fn a_plane_on_a_face_that_an_edit_tilted_is_not_said_to_be_on_a_turned_part() {
     let mut s = Session::default();
@@ -5904,10 +5915,13 @@ fn a_plane_on_a_face_that_an_edit_tilted_is_not_said_to_be_on_a_turned_part() {
     run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 8]], "distance": 4, "distance2": 4, "name": "Bevel"}));
     run(&mut s, "component.activate", json!({"component": 0}));
     let bevel = plane_on(&mut s, part, json!([2, 20, 6]));
+    assert_eq!(turned_part_rows(&mut s, bevel), [json!("not_applicable")]);
     between(&mut s, bevel, [4.0, 0.0, 8.0], [4.0, 40.0, 8.0]);
     run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance2": 6}}));
     assert_eq!(plane_texts(&mut s, bevel), ["40"]);
     nothing_wrong(&mut s, bevel);
+    let rows = turned_part_rows(&mut s, bevel);
+    assert!(rows.len() == 1 && rows[0]["unchecked"].as_str().is_some_and(|why| why.contains("can't be told")), "{rows:?}");
 }
 
 /// Each placement is within the tolerance of a rotation, and the two together are not: the plane is made all the same.

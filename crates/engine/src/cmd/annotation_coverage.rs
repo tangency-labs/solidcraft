@@ -9,7 +9,7 @@ use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_geom::gdt::Standard;
 
 use super::annotation::{json, standard_of};
-use super::annotation_check::Checks;
+use super::annotation_check::{Checks, LiesAsSaved};
 use super::annotation_rules::{Answer, RULES};
 use crate::params::bad;
 use crate::schema::annotation::{
@@ -84,8 +84,8 @@ impl Recorder {
         Ok(())
     }
 
-    pub(super) fn plane(&mut self, s: &Session, plane: &AnnotationPlane, status: Option<CheckKind>) -> Result<()> {
-        let key = CoverageKey {
+    fn plane_key(plane: &AnnotationPlane, rule: String) -> Result<CoverageKey> {
+        Ok(CoverageKey {
             component: plane.component,
             occurrence: match &plane.on {
                 PlaneSource::Face { face, .. } => face.path.clone(),
@@ -96,10 +96,29 @@ impl Recorder {
             kind: "plane".into(),
             id: plane.id.to_string(),
             target: target("plane", &plane.on)?,
-            rule: "reference".into(),
+            rule,
+        })
+    }
+
+    /// Whether the dimensions on `plane` measure as if its part had not been turned, by where the plane
+    /// lies. Only a plane on a face, saved without where its part stood, can be asked. A part turned
+    /// about the face's normal reads as one that was never turned: both lie alike.
+    pub(super) fn turned_part(&mut self, s: &Session, plane: &AnnotationPlane, has_dimensions: bool, lies: Option<LiesAsSaved>) -> Result<()> {
+        let applies = has_dimensions && matches!(plane.on, PlaneSource::Face { .. }) && plane.sketch.plane_placement.is_none();
+        let outcome = match lies {
+            _ if !applies => Outcome::NotApplicable,
+            Some(LiesAsSaved { in_part: true, .. }) => Outcome::Evaluated,
+            Some(LiesAsSaved { in_design: true, .. }) => checked(Some(CheckKind::TurnedPart))?,
+            Some(_) => Outcome::Unchecked("the saved plane no longer lies as the face does, so how the part stood can't be told".into()),
+            None => Outcome::Unchecked("how the part stands now could not be worked out".into()),
         };
-        self.emit(s, key, checked(status)?)?;
+        self.emit(s, Self::plane_key(plane, name(CheckKind::TurnedPart)?)?, outcome)
+    }
+
+    pub(super) fn plane(&mut self, s: &Session, plane: &AnnotationPlane, status: Option<CheckKind>) -> Result<()> {
+        self.emit(s, Self::plane_key(plane, "reference".into())?, checked(status)?)?;
         if status.is_some() {
+            self.emit(s, Self::plane_key(plane, name(CheckKind::TurnedPart)?)?, blocked())?;
             for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
                 self.dimension(s, plane.component, Some(plane.id), None, &c.id, blocked())?;
             }

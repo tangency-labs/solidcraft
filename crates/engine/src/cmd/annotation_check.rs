@@ -76,7 +76,12 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             // What is on a plane that isn't found reads as its plane does: listed once, for the plane.
             continue;
         }
-        if plane.sketch.constraints.iter().any(|c| c.kind.is_dimension()) && measures_askew(&s.doc, &s.model.state(), plane) == Some(true) {
+        let has_dimensions = plane.sketch.constraints.iter().any(|c| c.kind.is_dimension());
+        let lies = if has_dimensions { lies_as_saved(&s.doc, &s.model.state(), plane) } else { None };
+        if let Some(r) = &mut report {
+            r.turned_part(s, plane, has_dimensions, lies)?;
+        }
+        if lies.is_some_and(LiesAsSaved::measures_askew) {
             let why = "an older version put it on a face of a part that stood turned: its dimensions measure the face as if seen from another side, so their lengths can be wrong";
             let fix =
                 "add a plane on the face again with annotation.plane.add and the dimensions on it, then delete this one with annotation.plane.delete";
@@ -194,6 +199,24 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 /// turned again since: a plane that lies as the face does in neither can also be on a face that an edit has tilted, and
 /// a dimension along such a face is right.
 pub(super) fn measures_askew(doc: &Document, state: &ModelState, plane: &AnnotationPlane) -> Option<bool> {
+    lies_as_saved(doc, state, plane).map(LiesAsSaved::measures_askew)
+}
+
+/// In which frames a plane saved on a face still lies as the face does: the design's, and its part's.
+#[derive(Clone, Copy)]
+pub(super) struct LiesAsSaved {
+    pub in_design: bool,
+    pub in_part: bool,
+}
+
+impl LiesAsSaved {
+    fn measures_askew(self) -> bool {
+        self.in_design && !self.in_part
+    }
+}
+
+/// None for a plane that isn't on a face or was saved with where its part stood, and when it can't be worked out.
+fn lies_as_saved(doc: &Document, state: &ModelState, plane: &AnnotationPlane) -> Option<LiesAsSaved> {
     let PlaneSource::Face { face, plane: saved, .. } = &plane.on else { return None };
     if plane.sketch.plane_placement.is_some() {
         return None;
@@ -204,7 +227,7 @@ pub(super) fn measures_askew(doc: &Document, state: &ModelState, plane: &Annotat
     let into_part = solidcraft_doc::mat_inverse(&doc.annotated_part_placement(plane.component, face).ok()?)?;
     let in_part = solidcraft_doc::apply_vector(&into_part, in_design);
     let as_saved = |way: Vec3| directions_parallel(saved.normal().into(), way.into(), PARALLEL_ANGLE);
-    Some(as_saved(in_design) && !as_saved(in_part))
+    Some(LiesAsSaved { in_design: as_saved(in_design), in_part: as_saved(in_part) })
 }
 
 /// The finding a status makes, and why, when it is not ok. `what` names what the record depends on.
