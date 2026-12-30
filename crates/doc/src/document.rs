@@ -1227,6 +1227,24 @@ pub enum RibGrowth {
     Reference { line: ObjectRef },
 }
 
+/// Where a straight rib stands without a sketch (#36498): on `face`, from `start`, `length` along
+/// `along`. Its depth is its height off the face. Everything picked is found again at each rebuild.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RibRun {
+    /// The flat face the rib stands on.
+    pub face: ObjectRef,
+    /// The point the rib starts at, laid square onto the face. `None`: where the face was picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<ObjectRef>,
+    /// A straight edge, sketch line or axis, laid onto the face.
+    pub along: ObjectRef,
+    /// Run the other way from the start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
+    #[walk(length = "Length")]
+    pub length: Expr,
+}
+
 /// Revolve axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -3129,8 +3147,14 @@ pub enum FeatureKind {
         /// Keep fitted walls separate from the solids that limit them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         new_body: bool,
-        sketch: SketchId,
+        /// The sketch of `curves`. `None` only with `run`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sketch: Option<SketchId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         curves: Vec<String>,
+        /// A straight rib from a point and a direction on a face, in place of sketch curves.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<RibRun>,
         #[walk(length = "Thickness")]
         thickness: Expr,
         /// Depth from the curves; `None` = to the next face of the body.

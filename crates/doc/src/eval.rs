@@ -12704,9 +12704,14 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.drawn_targets(st, f);
         }
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).
-        FeatureKind::Rib { sketch, .. } => {
-            frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+        FeatureKind::Rib { sketch, run, .. } => {
+            frame = match sketch {
+                Some(sketch) => doc.feature(sketch.0).map(|s| doc.component_transform(s.component)),
+                None => Some(doc.component_transform(f.component)),
+            };
             reads.drawn_targets(st, f);
+            // One without a sketch can start at, and follow, geometry of any component.
+            reads.all |= run.is_some();
         }
         // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
         // keeps its targets in its own kind, not in `feature_op`, so they are read from there.
@@ -37869,18 +37874,22 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { new_body, growth, .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body, growth, run, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
-            // The join can consume the edge defining the seed's direction. Resolve
-            // that vector once before the join, but stop each copy on today's bodies.
-            let direction = if let Some(growth @ crate::RibGrowth::Reference { .. }) = growth {
+            // The join can consume the edge defining the seed's direction, or the face it stands
+            // on. Resolve them once before the join, but stop each copy on today's bodies.
+            let resolved = if run.is_some() || matches!(growth, Some(crate::RibGrowth::Reference { .. })) {
                 let before = inputs.before(sources, src)?;
                 let _frames = ToolFrames::install(doc, src, before);
                 let original = targets_as_shown(before, src, &["*".to_string()])?;
-                Some(more::rib_direction(doc, vals, &original, src.component, growth)?)
+                match (run, growth) {
+                    (Some(run), _) => Some(more::RibPicks::Run(more::rib_run(doc, vals, &original, src.component, run)?)),
+                    (None, Some(growth)) => Some(more::RibPicks::Growth(more::rib_direction(doc, vals, &original, src.component, growth)?)),
+                    (None, None) => None,
+                }
             } else {
                 None
             };
@@ -37907,7 +37916,7 @@ fn replay_planned(
                 let m = transform(placement)?;
                 // A separate rib's or web's copy with nothing left to make is left out; its
                 // slot stays its own, so the other copies keep their names.
-                let walls = match more::rib_walls(doc, vals, &shown, src, Some(&m), &own, direction)? {
+                let walls = match more::rib_walls(doc, vals, &shown, src, Some(&m), &own, resolved)? {
                     Ok(walls) => walls,
                     Err(why) => {
                         buried.push((placement.slot.number, copies.len()));
@@ -47105,7 +47114,8 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
 fn tools_component(doc: &Document, f: &Feature) -> Option<u64> {
     match &f.kind {
         FeatureKind::Hole { points: Some(sp), .. } => doc.feature(sp.sketch.0).map(|s| s.component),
-        FeatureKind::Rib { sketch, .. } => doc.feature(sketch.0).map(|s| s.component),
+        FeatureKind::Rib { sketch: Some(sketch), .. } => doc.feature(sketch.0).map(|s| s.component),
+        FeatureKind::Rib { sketch: None, .. } => Some(f.component),
         // An Emboss with no picked face raises its profiles from its sketch's plane, in that
         // sketch's frame; one on a picked face places them on the face itself.
         FeatureKind::Emboss { sketch, face: None, .. } => doc.feature(sketch.0).map(|s| s.component),

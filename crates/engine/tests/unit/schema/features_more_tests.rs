@@ -121,6 +121,7 @@ fn schemas_and_the_key_check_agree() {
             "operation",
             "participants",
             "pull",
+            "run",
             "sketch",
             "start_mode",
             "start_offset",

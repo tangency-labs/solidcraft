@@ -87,6 +87,54 @@ impl DirectedWall {
     }
 }
 
+/// The foot of a straight wall that stands on a flat face: where it starts on the face, which way
+/// it runs in it and which way it rises from it. Both directions are unit vectors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceRun {
+    /// Where the wall starts, on the face.
+    pub start: Vec3,
+    /// The way it runs, in the face.
+    pub along: Vec3,
+    /// The way it rises, out of the part.
+    pub up: Vec3,
+}
+
+impl FaceRun {
+    /// `start` and `along` laid square onto `face`, which looks out of the part. `None` where
+    /// `along` stands square to the face, so that nothing of it lies in the face.
+    #[must_use]
+    pub fn on(face: &Plane, start: Vec3, along: Vec3, reverse: bool) -> Option<Self> {
+        let up = face.normal();
+        let along = along.normalized()?;
+        let laid = along - up * along.dot(up);
+        // A direction this near the normal is told from it by rounding alone.
+        if laid.len() <= 1e-7 {
+            return None;
+        }
+        let along = laid.normalized()?;
+        Some(Self {
+            start: start - up * (start - face.origin).dot(up),
+            along: if reverse { -along } else { along },
+            up,
+        })
+    }
+
+    /// The wall that runs `length` along the face. `None` for a length that is not positive.
+    #[must_use]
+    pub fn wall(&self, length: f64) -> Option<DirectedWall> {
+        if !(length > 0.0) {
+            return None;
+        }
+        DirectedWall::new([self.start, self.end(length)], self.up, false)
+    }
+
+    /// Where the wall's foot ends, `length` along the face.
+    #[must_use]
+    pub fn end(&self, length: f64) -> Vec3 {
+        self.start + self.along * length
+    }
+}
+
 /// What a face of a [`DirectedWall`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WallFace {
@@ -1646,6 +1694,49 @@ mod tests {
     /// The planes of a wall run obliquely from its segment pass through the corners of its region:
     /// the start through the two at the segment, the far one through the two 10 along the travel,
     /// each end through one of either, and every corner lies halfway between the long sides.
+    #[test]
+    fn a_run_is_laid_onto_its_face() {
+        // A face tilted by a 3-4-5 triangle, off the origin.
+        let up = Vec3::new(0.0, -0.6, 0.8);
+        let face = Plane::from_normal(Vec3::new(5.0, 1.0, 2.0), up).unwrap();
+        let start = face.origin + Vec3::X * 7.0;
+        // The start is 3 off the face and the direction leaves it: both are laid onto it.
+        let slope = Vec3::new(0.0, 0.8, 0.6);
+        let run = FaceRun::on(&face, start + up * 3.0, slope + up * 2.0, false).unwrap();
+        assert!(run.start.dist(start) < 1e-12 && run.along.dist(slope) < 1e-12);
+        assert!(run.up.dist(up) < 1e-12);
+        let back = FaceRun::on(&face, start, slope, true).unwrap();
+        assert!(back.along.dist(-slope) < 1e-12);
+        let wall = run.wall(30.0).unwrap();
+        // Height 8 over a 30 run: the four corners of the middle section.
+        let corners = wall.region(8.0).outer;
+        let at: Vec<Vec3> = corners
+            .points()
+            .iter()
+            .map(|p| wall.plane.to_world(*p))
+            .collect();
+        for corner in [
+            start,
+            start + slope * 30.0,
+            start + up * 8.0,
+            run.end(30.0) + up * 8.0,
+        ] {
+            assert!(
+                at.iter().any(|p| p.dist(corner) < 1e-9),
+                "{corner} in {at:?}"
+            );
+        }
+        for square in [up, -up, Vec3::ZERO, up + slope * 1e-9] {
+            assert!(
+                FaceRun::on(&face, start, square, false).is_none(),
+                "{square}"
+            );
+        }
+        for length in [0.0, -3.0, f64::NAN] {
+            assert!(run.wall(length).is_none(), "{length}");
+        }
+    }
+
     #[test]
     fn the_planes_of_a_directed_wall_bound_its_region() {
         let segment = [Vec3::new(5.0, 7.0, 3.0), Vec3::new(25.0, 7.0, 3.0)];

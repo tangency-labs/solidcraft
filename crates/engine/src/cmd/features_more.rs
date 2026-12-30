@@ -3,7 +3,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode, RibGrowth};
+use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode, RibGrowth, RibRun};
 use solidcraft_doc::{BodyName, Expr, SketchId};
 use solidcraft_doc::{Dir, DomeShape, FacePick, Position};
 use solidcraft_geom::prelude::*;
@@ -53,7 +53,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal|custom; growth?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} or {sketch, curve} (required with custom, one straight run, no extend or symmetric, thickness perpendicular to wall); extend?: bool (run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; or, in their place, run: {face: {face: [x,y,z]} (a flat face), start?: {vertex: [x,y,z]}, {sketch, point}, {construct_point: name} or {point: [x,y,z]} (laid onto the face; default: the point given for the face), along: {edge: [x,y,z]}, {axis: name} or {sketch, curve} (laid onto the face), length, reverse?: bool}: a straight rib on the face without a sketch, depth (required) high, with thickness, fillet, draft, pull and operation only; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal|custom; growth?: [x,y,z] (unitless), {axis: name}, {edge: [x,y,z]} or {sketch, curve} (required with custom, one straight run, no extend or symmetric, thickness perpendicular to wall); extend?: bool (run the curves' open ends on to the body; default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
@@ -329,16 +329,56 @@ fn curves_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     Ok(c)
 }
 
-fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
+/// What only a rib along sketch curves has: a rib with `run` takes none of them.
+const SKETCH_RIB_KEYS: [&str; 11] =
+    ["sketch", "curves", "flip", "direction", "growth", "extend", "symmetric", "start_mode", "start_offset", "end_mode", "end_offset"];
+
+/// A rib's `run` (#36498): the face it stands on, where it starts, what it runs along and how long
+/// it is. `None` for a rib along sketch curves.
+fn rib_run(s: &Session, p: &Value, cmd: &str, web: bool) -> Result<Option<RibRun>> {
+    use solidcraft_doc::ObjectRef;
+    use solidcraft_doc::construct::GeoRef;
+    let Some(run) = p.get("run").filter(|v| !v.is_null()) else { return Ok(None) };
+    if web {
+        return Err(bad(cmd, "a web follows sketch curves: use `solid.rib` for `run`"));
+    }
+    if let Some(key) = SKETCH_RIB_KEYS.iter().find(|key| p.get(**key).is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, format!("`{key}` belongs to a rib along sketch curves: leave it out with `run`")));
+    }
+    let state = s.world_state()?;
+    let pick = |key: &str| super::construct::geo_in(s, run.get(key).filter(|v| !v.is_null()), cmd, &format!("run.{key}"), &state);
+    let face = pick("face")?;
+    if !matches!(face, GeoRef::Face { .. }) {
+        return Err(bad(cmd, "`run.face` must be a flat face: {\"face\": [x, y, z]}"));
+    }
+    let start = if run.get("start").is_some_and(|v| !v.is_null()) { Some(ObjectRef(pick("start")?)) } else { None };
+    let length = req_expr(cmd, run, "length")?;
+    check_expr(s, &length, Kind::Length, cmd, "run.length")?;
+    let reverse = match run.get("reverse").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`run.reverse` must be true or false"))?,
+    };
+    Ok(Some(RibRun { face: ObjectRef(face), start, along: ObjectRef(pick("along")?), reverse, length }))
+}
+
+/// The sketch and curves a rib or web follows.
+fn rib_curves(s: &Session, p: &Value, cmd: &str) -> Result<(SketchId, Vec<String>)> {
     let sketch = feature_sketch(s, p, cmd)?;
     let curves = curves_param(p, cmd)?;
-    {
-        let st = s.model.state();
-        let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
-        if let Some(c) = curves.iter().find(|c| ss.sketch.curve_index(c).is_none()) {
-            return Err(bad(cmd, format!("no curve `{c}` in the sketch")));
-        }
+    let st = s.model.state();
+    let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
+    if let Some(c) = curves.iter().find(|c| ss.sketch.curve_index(c).is_none()) {
+        return Err(bad(cmd, format!("no curve `{c}` in the sketch")));
     }
+    Ok((SketchId(sketch), curves))
+}
+
+fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
+    let run = rib_run(s, p, cmd, web)?;
+    let (sketch, curves) = match run {
+        Some(_) => (None, Vec::new()),
+        None => rib_curves(s, p, cmd).map(|(sketch, curves)| (Some(sketch), curves))?,
+    };
     let thickness = req_expr(cmd, p, "thickness")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
     // Given as no number or expression (past 1e9, `true`, a list), it is refused, never read as left out.
@@ -349,6 +389,8 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     }
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
+    } else if run.is_some() {
+        return Err(bad(cmd, "a rib with `run` needs `depth`, its height off the face"));
     }
     let draft = optional_expr(p, "draft", cmd)?;
     if let Some(d) = &draft {
@@ -439,8 +481,9 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             new_body,
             draft,
             pull,
-            sketch: SketchId(sketch),
+            sketch,
             curves,
+            run,
             thickness,
             depth,
             fillet,
