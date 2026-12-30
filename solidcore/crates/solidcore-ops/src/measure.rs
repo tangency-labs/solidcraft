@@ -414,6 +414,46 @@ pub(crate) fn locate_points_with_tolerances(
         .collect()
 }
 
+/// How many points one classifier of [`locate_points_beside`] takes. Fixed, never made from the
+/// number of threads: a classifier can give its copy of the body UV trim curves for one point and
+/// read them for the next, so which points share one must not depend on the machine.
+const POINTS_BESIDE: usize = 64;
+
+/// [`locate_points_with_tolerances`] for a check of many points: [`POINTS_BESIDE`] at a time,
+/// beside each other ([`crate::session::run_parallel`]), each lot through a classifier of its own.
+///
+/// # Errors
+/// [`solidcore::SolidError::Cancelled`] or `OutOfFuel` where the call was stopped or its work
+/// budget was spent.
+pub(crate) fn locate_points_beside(
+    k: &mut Kernel,
+    b: &Brep,
+    points: &[([f64; 3], f64)],
+) -> solidcore::Result<Vec<std::result::Result<Located, LocateFailure>>> {
+    if points.len() <= POINTS_BESIDE {
+        return unless_stopped(locate_points_with_tolerances(k, b, points));
+    }
+    let lots = points.chunks(POINTS_BESIDE).collect();
+    let located = crate::session::run_parallel(k, lots, |wk, lot| {
+        unless_stopped(locate_points_with_tolerances(wk, b, lot))
+    })?;
+    Ok(located.into_iter().flatten().collect())
+}
+
+/// `located`, or the stop (a cancel, a spent work budget) that one of its points met. Every other
+/// failure stays its point's own.
+fn unless_stopped(
+    located: Vec<std::result::Result<Located, LocateFailure>>,
+) -> solidcore::Result<Vec<std::result::Result<Located, LocateFailure>>> {
+    let stop = located.iter().find_map(|l| match l {
+        Err(LocateFailure::Classify(e) | LocateFailure::Region(e)) if e.is_cancelled() => {
+            Some(e.clone())
+        }
+        _ => None,
+    });
+    stop.map_or(Ok(located), Err)
+}
+
 /// One point of [`locate_points`] through `classifier` at zone tolerance `tol`.
 fn locate(
     k: &Kernel,
@@ -3424,8 +3464,9 @@ impl Body {
         if !(tolerance.is_finite() && tolerance > 0.0) {
             return Err(Error::Argument);
         }
-        with_body("point_on_face", self, |k, b| {
-            face_p1::point_on_face(k, b, f, p, tolerance).map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
+        with_body_rays("point_on_face", self, |k, b, _| {
+            face_p1::point_on_face_edit(k, b, f, p, tolerance)
+                .map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
         })?
     }
 
@@ -3450,8 +3491,8 @@ impl Body {
         if !(tolerance.is_finite() && tolerance > 0.0) {
             return Err(Error::Argument);
         }
-        with_body("point_within_face_outline", self, |k, b| {
-            face_p1::point_within_face_outline(k, b, f, p, tolerance)
+        with_body_rays("point_within_face_outline", self, |k, b, _| {
+            face_p1::point_within_face_outline_edit(k, b, f, p, tolerance)
                 .map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
         })?
     }
@@ -3831,10 +3872,15 @@ impl Body {
     /// # Errors
     /// [`Error::Argument`] for an index past the faces; the errors of the session.
     pub fn face_run(&self, order: &Order, face: usize, zone: f64) -> Result<FaceRun> {
+        self.face_run_with(order, face, zone, false)
+    }
+
+    /// [`Body::face_run`]; with `nets`, a flat B-spline face gives its plane as well.
+    fn face_run_with(&self, order: &Order, face: usize, zone: f64, nets: bool) -> Result<FaceRun> {
         let f = order::face(order, face)?;
         read_body("face_run", self, |k, b| {
             Ok(Ok::<FaceRun, Error>(solidcore::prism::measure::face_run(
-                k, b, f, zone,
+                k, b, f, zone, nets,
             )))
         })?
     }
@@ -4061,6 +4107,36 @@ impl Body {
                     return Ok(Err(Error::Status(crate::error::INVALID_INPUT)));
                 }
                 out.push(p);
+            }
+            Ok(Ok(out))
+        })?
+    }
+
+    /// [`Body::face_internal_point`] for each of `faces`, in their order, under one lock and one
+    /// rollback snapshot of the body. A face the kernel finds no point in is `None`, and the
+    /// others are still answered.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past `order.faces`; a cancel, or the work budget spent
+    /// (the body is rolled back).
+    pub fn internal_points_of_faces(
+        &self,
+        order: &Order,
+        faces: &[usize],
+    ) -> Result<Vec<Option<[f64; 3]>>> {
+        let faces = faces
+            .iter()
+            .map(|&face| order::face(order, face))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("internal_points_of_faces", self, |k, b| {
+            let mut out = Vec::new();
+            for &f in &faces {
+                k.check_cancelled("internal_points_of_faces")?;
+                match face_internal_point(k, b, f).map_err(status) {
+                    Ok(p) => out.push(Some(array(p)).filter(|p| p.iter().all(|x| x.is_finite()))),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
+                    Err(_) => out.push(None),
+                }
             }
             Ok(Ok(out))
         })?
@@ -4854,8 +4930,8 @@ pub enum Straight {
         /// Which faces gave it.
         by: StraightBy,
     },
-    /// The faces give no direction: no two planes among them are proved apart, and none is a
-    /// cylinder.
+    /// The faces give no direction: no two planes among them are proved apart (two that could
+    /// be parallel within the zone tolerance are not), and none is a cylinder.
     Undetermined,
     /// Face `face` (an index into the faces passed) strays across the first direction tried by
     /// more than the zone tolerance, and no other candidate proves every face straight: no
@@ -4900,17 +4976,41 @@ pub enum Straight {
 /// [`Straight::NotStraight`]; so is it when the first face to stray has no band and a candidate
 /// is inside every band, since the bands then prove no refusal.
 ///
+/// Only when that gives no direction are the B-spline faces that are flat read by their planes too,
+/// and the search made once more: a direction it finds is the answer, and what it does not find
+/// changes nothing (a net's plane proves no refusal, its rows may still prove it straight).
+///
 /// # Errors
 /// [`Error::Argument`] for an index past a body's faces; the errors of the session and the zone
 /// tolerance.
 pub fn straight_direction(faces: &[(&Body, &Order, usize)]) -> Result<Straight> {
     let zone = crate::sweep::zone_tolerance()?;
-    let mut runs = Vec::with_capacity(faces.len());
-    for &(body, order, face) in faces {
-        runs.push(body.face_run(order, face, zone)?);
+    let runs = |nets: bool| {
+        faces
+            .iter()
+            .map(|&(body, order, face)| body.face_run_with(order, face, zone, nets))
+            .collect::<Result<Vec<_>>>()
+    };
+    let labelled = runs(false)?;
+    let first = straight_among(faces, &labelled, zone)?;
+    if matches!(first, Straight::Along { .. }) || !labelled.contains(&FaceRun::Other) {
+        return Ok(first);
     }
+    match straight_among(faces, &runs(true)?, zone)? {
+        along @ Straight::Along { .. } => Ok(along),
+        _ => Ok(first),
+    }
+}
+
+/// [`straight_direction`] by the candidates `runs` (one for each of `faces`) give, each tried on
+/// every face.
+fn straight_among(
+    faces: &[(&Body, &Order, usize)],
+    runs: &[FaceRun],
+    zone: f64,
+) -> Result<Straight> {
     let mut first = None;
-    let candidates = solidcore::prism::measure::straight_candidates(&runs);
+    let candidates = solidcore::prism::measure::straight_candidates(runs);
     for &(d, by) in &candidates.directions {
         let d = array(d);
         let mut failed = None;
@@ -4942,7 +5042,7 @@ pub fn straight_direction(faces: &[(&Body, &Order, usize)]) -> Result<Straight> 
             && candidates
                 .directions
                 .iter()
-                .any(|&(d, _)| solidcore::prism::measure::inside(d, &runs))
+                .any(|&(d, _)| solidcore::prism::measure::inside(d, runs))
         {
             return Ok(Straight::Undecided);
         }
@@ -5084,6 +5184,90 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// Many points, located in lots beside each other: each has the answer it has in one pass, in
+    /// the points' order, whether it is inside, outside or on the boundary.
+    #[test]
+    fn points_located_beside_each_other_have_their_answers_in_order() {
+        let block = make_box([0.0; 3], [8.0, 8.0, 8.0]).unwrap();
+        let points: Vec<([f64; 3], f64)> = (0..5 * POINTS_BESIDE)
+            .map(|i| {
+                let at = |n: usize| (i * n % 13) as f64 - 2.0;
+                ([at(1), at(5), at(7)], 0.0)
+            })
+            .collect();
+        let brep = block.lock();
+        let (one_pass, beside) = session::run("test", |k| {
+            let one_pass = locate_points_with_tolerances(k, &brep, &points);
+            Ok(Some((one_pass, locate_points_beside(k, &brep, &points)?)))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(beside, one_pass);
+        let count =
+            |on: &dyn Fn(&Located) -> bool| beside.iter().flatten().filter(|l| on(l)).count();
+        assert!(count(&|l| *l == Located::OnBoundary) > 0);
+        for side in [true, false] {
+            let there = |l: &Located| matches!(l, Located::InRegion { material: Some(m), .. } if *m == side);
+            assert!(count(&there) > 0, "material: {side}");
+        }
+    }
+
+    /// A stopped call is an error of the whole check, for one lot of points and for many, never
+    /// an answer about a point.
+    #[test]
+    fn points_located_beside_each_other_stop_with_the_call() {
+        let block = make_box([0.0; 3], [8.0, 8.0, 8.0]).unwrap();
+        let brep = block.lock();
+        for count in [3, 5 * POINTS_BESIDE] {
+            let points = vec![([4.0, 4.0, 4.0], 0.0); count];
+            let stopped = session::run("test", |k| {
+                let token = solidcore::kernel::CancelToken::new();
+                token.cancel();
+                let before = k.cancel.replace(token);
+                let answer = locate_points_beside(k, &brep, &points);
+                k.cancel = before;
+                Ok(Some(answer.is_err_and(|e| e.is_cancelled())))
+            })
+            .unwrap();
+            assert_eq!(stopped, Some(true), "{count} points");
+        }
+    }
+
+    /// A wide witness zone still reaches a nearby wall at the origin. It must not
+    /// alter the region of a point well inside or well outside the box.
+    #[test]
+    fn witness_tolerances_apply_at_the_point_and_preserve_its_boundary_band() {
+        let b = make_box([0.0; 3], [4.0; 3]).unwrap();
+        let points = [
+            ([2.0; 3], 5e-4),
+            ([-1.0, 2.0, 2.0], 5e-4),
+            ([-2e-4, 2.0, 2.0], 5e-4),
+            ([-2e-4, 2.0, 2.0], 2e-5),
+        ];
+        let locations = session::run("locate", |k| {
+            Ok(Some(locate_points_with_tolerances(k, &b.lock(), &points)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            locations[0],
+            Ok(Located::InRegion {
+                material: Some(true),
+                ..
+            })
+        ));
+        for i in [1, 3] {
+            assert!(matches!(
+                locations[i],
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                })
+            ));
+        }
+        assert_eq!(locations[2], Ok(Located::OnBoundary));
+    }
 
     /// A diagonal starts at the top corner. Its perpendicular run goes toward
     /// negative X, where a second plate can support the end of the run.

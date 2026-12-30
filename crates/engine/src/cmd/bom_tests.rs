@@ -746,6 +746,89 @@ fn a_part_a_configuration_switches_off_leaves_the_bill_of_materials() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #41614: a part made from a body drawn outside it leaves the lists when a row suppresses the
+/// feature that makes the body: the transfer passes with a note instead of failing, the other
+/// bodies it moves are still moved, and the other row, or the saved file, brings the part back.
+#[test]
+fn a_part_made_from_a_switched_off_body_leaves_the_bill_of_materials() {
+    let dir = scratch("switched-off-moved");
+    for command in ["component.from_bodies", "component.move_bodies"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Cover", "name": "Cover box", "operation": "new"}),
+        );
+        if command == "component.from_bodies" {
+            run(&mut s, command, json!({"bodies": ["Base", "Cover"]}));
+        } else {
+            run(&mut s, "component.create", json!({"name": "Base", "activate": false}));
+            run(&mut s, "component.create", json!({"name": "Cover", "activate": false}));
+            run(&mut s, command, json!({"bodies": ["Base"], "component": "Base"}));
+            run(&mut s, command, json!({"bodies": ["Cover"], "component": "Cover"}));
+        }
+        run(&mut s, "config.configure", json!({"features": ["Cover box"]}));
+        run(&mut s, "config.row", json!({"name": "Open", "values": {"suppress:Cover box": true}}));
+        let listed = |s: &mut Session, show: bool| -> Vec<String> {
+            summary(&run(s, "assembly.bom", json!({"show_suppressed_parts": show}))).into_iter().map(|(_, part, _)| part).collect()
+        };
+        let problems = |s: &mut Session| -> Vec<(bool, String)> {
+            s.model.results.iter().flat_map(|r| [r.error.clone().map(|e| (true, e)), r.warning.clone().map(|w| (false, w))]).flatten().collect()
+        };
+
+        run(&mut s, "config.activate", json!({"row": "Open"}));
+        assert_eq!(listed(&mut s, false), ["Base"], "{command}");
+        assert_eq!(listed(&mut s, true), ["Base", "Cover"], "{command}");
+        assert_eq!(problems(&mut s), [(false, "`Cover` is left out: the feature that makes it is suppressed".to_string())], "{command}");
+
+        let path = dir.join("open.sc");
+        run(&mut s, "file.save", json!({"path": path}));
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": path}));
+        assert_eq!(listed(&mut back, false), ["Base"], "{command}");
+
+        run(&mut back, "config.activate", json!({"row": "Default"}));
+        assert_eq!(listed(&mut back, false), ["Base", "Cover"], "{command}");
+        assert_eq!(problems(&mut back), [], "{command}");
+    }
+
+    // Two bodies moved by one feature into one part: the one that is left stays, and so does the part.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Lid", "name": "Lid box", "operation": "new"}),
+    );
+    run(&mut s, "component.create", json!({"name": "Both", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Lid", "Base"], "component": "Both"}));
+    run(&mut s, "timeline.suppress", json!({"features": ["Lid box"], "suppressed": true}));
+    assert_eq!(summary(&run(&mut s, "assembly.bom", json!({}))), [(String::new(), "Both".to_string(), 1)]);
+    let state = s.model.state();
+    let both = s.doc.find_component("Both").unwrap();
+    assert_eq!(state.bodies.iter().zip(s.doc.model_body_components(&state)).map(|(b, c)| (b.name.as_str(), c)).collect::<Vec<_>>(), [("Base", both)]);
+
+    // The material a cut keeps and a renamed piece of a join are named apart from a feature's own bodies.
+    let slot = json!({"length": 1, "width": 30, "height": 30, "corner": [6, -10, -10], "operation": "cut", "targets": ["Bar"], "name": "Second", "keep_removed": true});
+    let block = json!({"length": 8, "width": 10, "height": 10, "corner": [20, 10, 0], "operation": "join", "targets": ["Bar"], "name": "Second"});
+    for (second, body) in [(slot, "Body1"), (block, "Bar (1)")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Bar"}));
+        run(&mut s, "solid.box", second);
+        run(&mut s, "component.create", json!({"name": "Lug", "activate": false}));
+        run(&mut s, "body.rename", json!({"body": body, "name": "Piece"}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["Piece"], "component": "Lug"}));
+        let parts = |s: &mut Session| summary(&run(s, "assembly.bom", json!({}))).into_iter().map(|(_, part, _)| part).collect::<Vec<_>>();
+        assert!(parts(&mut s).contains(&"Lug".to_string()), "{body}: {:?}", parts(&mut s));
+        run(&mut s, "timeline.suppress", json!({"features": ["Second"], "suppressed": true}));
+        let said: Vec<_> = s.model.results.iter().flat_map(|r| [r.error.clone(), r.warning.clone()]).flatten().collect();
+        assert_eq!(said, ["`Piece` is left out: the feature that makes it is suppressed"], "{body}");
+        assert!(!parts(&mut s).contains(&"Lug".to_string()), "{body}: {:?}", parts(&mut s));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #32620: the linked design's active row switches the pin off in every placement of the link.
 /// A genuinely empty component is still a part, even though neither it nor the pin has a body.
 #[test]

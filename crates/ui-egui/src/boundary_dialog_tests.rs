@@ -332,6 +332,70 @@ fn each_edge_curve_keeps_its_own_continuity_and_strength_through_an_edit() {
     assert_eq!(saved(&h), vec![(Continuity::G0, None), (Continuity::G1, Some("0.5".to_string()))]);
 }
 
+/// While the preview shows, a curve with Tangent or Curvature says how the surface meets the face
+/// beside it: the gap, the angle and the curvature difference (#40199), all 0 between two sheets
+/// in one plane. A curve set to Position says nothing.
+#[test]
+fn an_edge_curves_row_says_how_the_surface_meets_the_face_beside_it() {
+    let mut h = Harness::new();
+    let (a, b) = two_sheets(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.boundary"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![a, b];
+    h.frames(2);
+    click(&mut h, "dialog:list_toggle:Curves");
+    let previewed = |h: &mut Harness, sides: usize| {
+        for _ in 0..600 {
+            if !h.app.preview.busy && h.app.preview.boundary_sides.len() == sides {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.frames(1);
+        }
+        h.frames(2);
+        let named: Vec<String> = h.app.preview.boundary_sides.iter().map(|x| x.curve.clone()).collect();
+        (h.app.preview.error.clone(), named)
+    };
+    assert_eq!(previewed(&mut h, 2), (None, vec!["U1".to_string(), "U2".to_string()]));
+    let says = "Meets the face beside it with a gap of 0.00 mm, an angle of 0.000° and a curvature difference of 0.00000 /mm.";
+    assert!(painted(&h, says), "the row's line");
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_BOUNDARY_SIDES_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+        h.frames(2);
+    }
+    for name in ["U1", "U2"] {
+        click(&mut h, &format!("dialog:{name} continuity"));
+        click(&mut h, &format!("dialog:{name} continuity:Position (G0)"));
+    }
+    assert_eq!(previewed(&mut h, 0), (None, Vec::new()));
+    assert!(!painted_starting(&h, "Meets the face"), "Position has none");
+}
+
+/// The rows say the same of a surface that joins the first sheet, while it is made and when it is
+/// edited: such a preview is built as a body of its own (#40199 review).
+#[test]
+fn an_edge_curves_row_says_how_a_joined_surface_meets_the_face_beside_it() {
+    let mut h = Harness::new();
+    let (a, b) = two_sheets(&mut h);
+    let u: Vec<Value> = [(&a, 10), (&b, 20)].iter().map(|(x, at)| json!({"body": body_of(x), "edges": [[at, 0, 5]], "continuity": "g1"})).collect();
+    let made = h.app.run("surface.boundary", json!({"u": u, "operation": "join"})).unwrap();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":made["name"]}})).unwrap();
+    h.frames(8);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Boundary { join: true, .. })));
+    click(&mut h, "dialog:list_toggle:Curves");
+    for _ in 0..600 {
+        if !h.app.preview.busy && h.app.preview.boundary_sides.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frames(1);
+    }
+    h.frames(2);
+    assert_eq!(h.app.preview.error, None);
+    let says = "Meets the face beside it with a gap of 0.00 mm, an angle of 0.000° and a curvature difference of 0.00000 /mm.";
+    assert!(painted(&h, says), "the row's line");
+}
+
 /// The Continuity row sets every edge curve but one whose own was chosen in the list: that one
 /// keeps it when the row changes, until the row's value is chosen for it. A strength of 1 and a
 /// strength at Position are not sent.

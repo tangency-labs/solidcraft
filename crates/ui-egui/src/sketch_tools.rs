@@ -840,6 +840,8 @@ enum SnapTarget {
 struct SnapState {
     at: Vec2,
     reference: bool,
+    /// From the model or a point cloud, where the point goes to its place on the sketch plane.
+    projected: bool,
     labels: Vec<&'static str>,
     targets: Vec<SnapTarget>,
 }
@@ -853,6 +855,11 @@ pub(crate) fn clear_reference_snap() {
     });
 }
 
+/// The drawing snap at `at` is a point of the model or of a point cloud, projected onto the plane.
+pub(crate) fn projected_snap_at(at: Vec2) -> bool {
+    SNAP.with(|snap| snap.borrow().as_ref().is_some_and(|snap| snap.projected && snap.at == at))
+}
+
 /// The actual drawing snap at `at` came from a point woken on another sketch.
 pub(crate) fn reference_snap_at(at: Vec2) -> bool {
     SNAP.with(|snap| snap.borrow().as_ref().is_some_and(|snap| snap.reference && snap.at == at))
@@ -860,7 +867,7 @@ pub(crate) fn reference_snap_at(at: Vec2) -> bool {
 
 impl SnapState {
     fn new(at: Vec2) -> Self {
-        Self { at, reference: false, labels: Vec::new(), targets: Vec::new() }
+        Self { at, reference: false, projected: false, labels: Vec::new(), targets: Vec::new() }
     }
 
     fn push_label(&mut self, label: &'static str) {
@@ -1166,6 +1173,9 @@ pub fn refine_snap(
     let held = crate::snap_cycle::held(app, sk, lp);
     let lp = held.as_ref().map_or(lp, crate::snap_cycle::Snap::at);
     let free = held.is_none();
+    // Held to a direction, the point takes no snap that would take it off that line.
+    let along = matches!(held, Some(crate::snap_cycle::Snap::Along { .. }));
+    let stays = |p: Vec2| !along || p.dist(lp) <= 1e-9;
     let mid_only = free && crate::tool_modifiers::target_midpoint();
     // Shift midpoint mode: widen the midpoint capture a little and skip other inferences.
     let mid_tol = if mid_only { tol * 1.5 } else { tol };
@@ -1193,6 +1203,7 @@ pub fn refine_snap(
     // 1. Locked positional snaps: model/sketch vertices, curve crossings, midpoints, recent tracking
     // crossings, off-circle tangent points, and circle centers/rims.
     let mut reference_point = false;
+    let mut projected = false;
     let mut locked: Option<(Vec2, &'static str, Option<String>, Vec<SnapTarget>, Option<crate::inference::Inference>)> = None;
     let hits = if free { pick(app, proj, a) } else { Vec::new() };
     for h in hits.iter().cloned() {
@@ -1220,13 +1231,14 @@ pub fn refine_snap(
             };
             let local = plane.to_local(point);
             reference_point = ext_curve.is_some() && woken_kind.is_some();
+            projected = true;
             locked = Some((local, label, arg, vec![SnapTarget::Point(local)], None));
             break;
         }
     }
-    if let Some(crate::snap_cycle::Snap::At { at, label, arg, curves }) = &held {
-        locked =
-            Some((*at, *label, Some(arg.clone()), curves.iter().cloned().map(SnapTarget::Curve).chain([SnapTarget::Point(*at)]).collect(), None));
+    if let Some(crate::snap_cycle::Snap::At { at, label, arg, curves, inferred }) = &held {
+        let targets = curves.iter().cloned().map(SnapTarget::Curve).chain([SnapTarget::Point(*at)]).collect();
+        locked = Some((*at, *label, arg.clone(), targets, inferred.first().cloned()));
     }
     if locked.is_none()
         && free
@@ -1273,6 +1285,7 @@ pub fn refine_snap(
         })
     {
         CLOUD_SNAP.with(|c| c.set(Some(projection)));
+        projected = true;
         locked = Some((projection.local, CLOUD_SNAP_BADGE, None, vec![SnapTarget::Point(projection.local)], None));
     }
     // The two most recent midpoints or centres: snap where their axes meet. Off unless Sketch
@@ -1343,6 +1356,7 @@ pub fn refine_snap(
     if let Some((p, label, arg, lock_targets, inf)) = locked {
         let mut state = SnapState::new(p);
         state.reference = reference_point && !arc_locked;
+        state.projected = projected && !arc_locked;
         state.push_label(label);
         for t in lock_targets {
             match t {
@@ -1355,6 +1369,12 @@ pub fn refine_snap(
                 state.push_label("On");
             }
             crate::inference::set_pending(inf);
+        }
+        if let Some(crate::snap_cycle::Snap::At { inferred, .. }) = &held {
+            for other in inferred.iter().skip(1) {
+                state.push_label(other.label());
+                crate::inference::add_pending(other.clone());
+            }
         }
         // Where two guides meet, the point lines up with the two references the guides come from:
         // level with one and plumb with the other (#20859), never with another point that happens
@@ -1406,7 +1426,7 @@ pub fn refine_snap(
     let mut best_on: Option<(f64, usize, String, Vec2)> = None;
     if let Some(crate::snap_cycle::Snap::On { at, index, id }) = &held {
         best_on = Some((0.0, *index, id.clone(), *at));
-    } else if !mid_only {
+    } else if !mid_only && !along {
         for (i, c) in sk.curves.iter().enumerate() {
             let (d, q) = match sk.shape(i) {
                 Some(sh) => (sh.dist(lp), sh.project(lp)),
@@ -1424,9 +1444,9 @@ pub fn refine_snap(
 
     let axis_from_prev = (!mid_only && line_tool).then_some(prev).flatten().and_then(|pr| {
         let (dx, dy) = ((lp.x - pr.x).abs(), (lp.y - pr.y).abs());
-        if dy < tol && dx > tol {
+        if dy < tol && dx > tol && stays(Vec2::new(lp.x, pr.y)) {
             Some(("H", pr, Vec2::X))
-        } else if dx < tol && dy > tol {
+        } else if dx < tol && dy > tol && stays(Vec2::new(pr.x, lp.y)) {
             Some(("V", pr, Vec2::Y))
         } else {
             None
@@ -1438,9 +1458,10 @@ pub fn refine_snap(
         && let Some(pr) = prev
     {
         let d = crate::inference::tangent(sk, pr, lp, tol)
-            .or_else(|| crate::inference::through_center(sk, pr, lp, tol))
-            .or_else(|| crate::inference::lines_directions(sk, pr, lp, tol));
-        let e = crate::inference::extension(sk, pr, lp, tol);
+            .filter(|i| stays(i.at))
+            .or_else(|| crate::inference::through_center(sk, pr, lp, tol).filter(|i| stays(i.at)))
+            .or_else(|| crate::inference::lines_directions(sk, pr, lp, tol).filter(|i| stays(i.at)));
+        let e = crate::inference::extension(sk, pr, lp, tol).filter(|i| stays(i.at));
         crate::inference::clear();
         (d, e)
     } else {
@@ -1473,8 +1494,9 @@ pub fn refine_snap(
             add_constraints_at_point(sk, prev, &targets, line_tool, mid_only, align_points, true, q, &mut state, &mut lined);
             return finish(state, lined, Some(format!("on:{cid}:{},{}", q.x, q.y)));
         }
+        // Square to the very line the segment ends on: the crossing is the foot on it (#14368).
         if let (Some(mut inf), Some((origin, dir))) = (dir_inf.clone(), dir_line)
-            && inf.curve != cid
+            && (inf.curve != cid || inf.kind == crate::inference::Kind::Perpendicular)
             && let Some(q) = solidcraft_engine::sketch::intersect_curve_with_line(sk, ci, origin, dir, lp, tol * 1.4)
         {
             inf.at = q;
@@ -1630,7 +1652,10 @@ pub fn refine_snap(
         return finish(state, lined, arg);
     }
 
-    if level.is_some() || plumb.is_some() {
+    if (level.is_some() || plumb.is_some())
+        && level.iter().all(|l| stays(Vec2::new(lp.x, l.at.y)))
+        && plumb.iter().all(|pl| stays(Vec2::new(pl.at.x, lp.y)))
+    {
         let at = Vec2::new(
             plumb.as_ref().map_or_else(|| g(lp.x, level.as_ref().map_or(lp.y, |l| l.at.y)), |pl| pl.at.x),
             level.as_ref().map_or_else(|| g(lp.y, plumb.as_ref().map_or(lp.x, |pl| pl.at.x)), |l| l.at.y),
@@ -1647,6 +1672,10 @@ pub fn refine_snap(
             lined.push(pl);
         }
         return finish(state, lined, None);
+    }
+
+    if along {
+        return finish(SnapState::new(lp), lined, None);
     }
 
     // 3. A single horizontal or vertical guide that shows takes the cursor onto it (#25163); the
@@ -2981,7 +3010,7 @@ fn run_entities(app: &mut SolveApp, t: &Tool) -> bool {
         "sketch.constraint.curvature" => json!({"a": k[0], "b": k[1]}),
         "sketch.circle.two_tangent" => {
             let r = crate::sketch_dims::locked_expression(t, "Radius")
-                .map_or_else(|| json!(two_tangent_default_radius(app, t)), |expression| json!(expression));
+                .map_or_else(|| json!(two_tangent_default_radius(app, t)), |expression| json!(crate::sketch_dims::sent_length(app, expression)));
             // Between the two clicks: each lies on its curve, so the circle in the corner they
             // span is the one nearest their midpoint (#3141).
             let near = xy(t.pts.iter().fold(Vec2::ZERO, |a, p| a + p.0) / t.pts.len().max(1) as f64);
@@ -3892,6 +3921,7 @@ fn constraint_entities(k: &solidcraft_engine::sketch::ConstraintKind) -> (Vec<us
         | Perpendicular { a, b }
         | Collinear { a, b }
         | Equal { a, b }
+        | EqualLineArc { a, b }
         | Concentric { a, b }
         | Tangent { a, b }
         | Smooth { a, b } => (vec![a, b], vec![]),
@@ -4078,6 +4108,7 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
         | Perpendicular { a, b }
         | Collinear { a, b }
         | Equal { a, b }
+        | EqualLineArc { a, b }
         | Concentric { a, b }
         | Tangent { a, b }
         | Smooth { a, b } => [mid(a), mid(b)].into_iter().flatten().collect(),
@@ -4085,8 +4116,7 @@ fn glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_engine::
     }
 }
 
-/// Active snap/constraint labels at the cursor (in display order), for tests.
-#[cfg(test)]
+/// Active snap/constraint labels at the cursor (in display order).
 pub(crate) fn current_snap_labels() -> Vec<&'static str> {
     SNAP.with(|s| s.borrow().as_ref().map(|snap| snap.labels.clone()).unwrap_or_default())
 }
@@ -4436,6 +4466,20 @@ mod glyph_zoom_tests {
         assert!(constraint_glyphs_visible_at_scale(0.05, true, || MIN_GLYPH_SPAN_PX));
     }
 
+    #[test]
+    fn equal_line_arc_marks_and_highlights_both_curves() {
+        use super::Vec2;
+        use solidcraft_engine::sketch::{ConstraintKind, Sketch};
+
+        let mut sk = Sketch::new();
+        let a = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, None).unwrap();
+        let b = sk.add_arc(Vec2::new(25.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(20.0, 0.0), [None; 3], None).unwrap();
+        let k = ConstraintKind::EqualLineArc { a, b };
+        assert_eq!(super::constraint_entities(&k), (vec![a, b], vec![]));
+        assert_eq!(super::glyph_anchors(&sk, &k).len(), 2);
+        assert_eq!(crate::icons::markers::glyph_icon(k.name()), Some("c_equal"));
+    }
+
     /// A Divide Curve point's constraint has a glyph on its point, an icon, and lights its point
     /// and curve, as a point-on-curve constraint does (#8969).
     #[test]
@@ -4768,6 +4812,42 @@ mod glyph_zoom_tests {
         let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { .. })), "Parallel missing");
         assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })), "PointOnCurve missing");
+    }
+
+    /// #14368: a segment that ends on a slanted line at a right angle, or nearly so, lands on the foot
+    /// and gets both constraints. Well away from the right angle it only ends on the line.
+    #[test]
+    fn a_line_that_ends_square_on_a_line_is_perpendicular_to_it() {
+        use cad_values::Vec2;
+        use serde_json::json;
+        use solidcraft_engine::sketch::ConstraintKind;
+        // The slanted line runs through (0, 0) and (40, 30); from (6, 42) the foot is (24, 18).
+        for (to, labels, square) in [([24.2, 18.3], vec!["\u{22a5}", "On"], true), ([32.0, 24.1], vec!["On"], false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[0, 0], [40, 30]], "infer": false})).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.settle();
+            h.step(&json!({"start": "sketch.line"})).unwrap();
+            h.step(&json!({"click": {"sketch": [6.0, 42.0]}})).unwrap();
+            h.step(&json!({"move": {"sketch": to}})).unwrap();
+            h.frames(2);
+            assert_eq!(super::current_snap_labels(), labels, "{to:?}");
+            h.step(&json!({"click": {"sketch": to}})).unwrap();
+            h.step(&json!({"key": "Escape"})).unwrap();
+
+            let st = crate::open_meshing::session_world(&h.app.session);
+            let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            let has = |f: fn(&ConstraintKind) -> bool| sk.constraints.iter().any(|c| f(&c.kind));
+            assert!(has(|k| matches!(k, ConstraintKind::PointOnCurve { .. })), "{to:?}: the end is held on the line");
+            assert_eq!(has(|k| matches!(k, ConstraintKind::Perpendicular { .. })), square, "{to:?}");
+            if square {
+                let off = |p: Vec2| (p.x - 24.0).abs().max((p.y - 18.0).abs());
+                let nearest = (0..sk.points.len()).filter_map(|i| sk.point(i)).map(off).min_by(f64::total_cmp).unwrap();
+                assert!(nearest < 1e-9, "the end is the foot, not {nearest} off it");
+            }
+        }
     }
 
     #[test]
