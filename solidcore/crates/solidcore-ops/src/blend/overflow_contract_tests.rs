@@ -39,7 +39,8 @@ fn entry() -> Value {
 #[test]
 fn the_oversized_round_keeps_its_operand_and_definition() {
     let root = corpus();
-    session::set_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
     let entry = entry();
     let path = root
         .join("fillets")
