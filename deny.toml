@@ -32,6 +32,16 @@ ignore = [
   # 6.9.0 has been out for 14 days; remove this line once no older zbus is left
   # (https://github.com/tangency-labs/solidcraft/issues/42323).
   { id = "RUSTSEC-2026-0724", reason = "only a program on the user's own D-Bus can end our connection to it; the fix is in zbus 6.9.0, which keyring, secret-service and accesskit_unix don't use yet" },
+  # The same two zbus versions, and zvariant 4.2.0 and 5.15.0 under them. A program that may already
+  # send messages on the D-Bus we are on can end our connection, use up memory or cause a panic, and
+  # read or change nothing. Our own code, keyring and secret-service open the user's session bus and
+  # offer no service there; accesskit_unix opens that one and the desktop's accessibility bus, where
+  # it offers the window's contents while accessibility is on. None of them opens the system bus.
+  # The fixes (zbus 5.19.2 and 6.10.0, zvariant 5.15.2) came out on 2026-12-29, and zbus 4 has none.
+  # Look again on 2027-01-12, when they have been out for 14 days
+  # (https://github.com/tangency-labs/solidcraft/issues/42323).
+  { id = "RUSTSEC-2026-0740", reason = "denial of service only, from a program that may already send messages on the user's session or accessibility bus; the fix is too new to take, and zbus 4 has none" },
+  { id = "RUSTSEC-2026-0741", reason = "denial of service only, in the messages of the same zbus; the fix is too new to take, and zvariant 4 has none" },
 ]
 
 [bans]

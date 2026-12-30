@@ -373,6 +373,12 @@ at a sketch point lying at the crossing, also where another tube ends there) has
 ignored; its gap stands the pieces' ends off the tube that stays whole. Edit Feature lists an
 override of a crossing with no sketch point as a Crossing row with a bin; it still applies.
 
+Tubes are split only where they are in line. Where tubes sit at different heights off the sketch plane (groups
+with different offsets, or a **Rotate** move), a tube that the one staying whole doesn't cover from side to side
+is not split: where the two overlap it stays one tube with a notch, and where they are clear of each other
+it is left whole. **Flip** then notches the other tube, and the gap is ignored: a notch is never welded. The
+rectangle round each section is what counts, so round tubes go by their full width.
+
 Each piece is a tube of its own. The first piece keeps its line's name; a later piece is named
 `<line's name> · <crossing tube's name>`. Piece names are pinned like line names, so renaming a piece
 sticks. **Remove Tube** on a piece removes its whole line. Overrides name lines, never pieces: a
@@ -722,6 +728,27 @@ feature, so it lasts through save, undo and edits.
 {"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "channel", "height": 200, "width": 90, "web": 7, "flange": 14}, "anchor": "top_right", "turns": {"l1": 180, "l3": 180}}}
 ```
 
+## An end plate's own turn
+
+In the **Endplate Connector**, each **Member Ends** row starts with its plate's name and has a small angle box and a ⇅ button: the box is
+how far that end's plate is turned, and ⇅ flips it 180° (again puts it back). A turn other than 0 shows
+in the accent colour. The command takes it as `turn` on a pick in `faces`, in degrees, and saves it with
+the end, so it lasts through save, undo, edits and Split.
+
+- The end plate and its face plate turn together with their holes, in the plane of the end, **about the
+  profile's centre**, anticlockwise seen from outside the member. The member stays where it is, and the
+  Mating Surface's holes go with the plate.
+- Turned plates stay in the same type, with the same mark and numbers: one plate to cut, mounted another
+  way round.
+- A turned plate that no longer covers its member, or has a hole on the member's steel, is built, and
+  named under the checks.
+- The Edit Plate sketch shows the plate as drawn; when the first end is turned, its profile is shown
+  turned behind it.
+
+```json
+{"command": "frame.end_plate", "params": {"faces": [{"face": [18.5, 0, 300], "body": "Post", "index": 7}, {"face": [18.5, 0, 0], "body": "Post", "index": 6, "turn": 180}]}}
+```
+
 ## Rotate Member
 
 **Rotate Member** (WELDMENTS › MODIFY, `frame.rotate_member`) turns one member about its own line
@@ -910,17 +937,30 @@ flange's inside length, between the web and the toe, as their tables give it.
 
 `{"size": "RSC 203x89"}` is a profile too: the named size with the dimensions its standard
 publishes, given alone (a size with dimensions is refused). Spacing, case and `×` don't matter,
-a channel's mass may follow (`RSC 203x89x30`), `EA` or `L` name equal angles, and a square named
-as an RHS is found as the SHS it is. The design saves the size's dimensions beside its name, so it
-keeps its section whatever later tables say, and members are named after the size.
+a channel's mass may follow (`RSC 203x89x30`), `EA` or `L` name equal angles (`L 60x6` is
+`RSA 60x60x6`), an `RSA` or an `L` with unequal legs is the UA it is, `HE 200 A` (as EN 10365
+writes it) names `HEA 200`, and a square named as an RHS is found as the SHS it is. The design
+saves the size's dimensions beside its name, so it keeps its section whatever later tables say,
+and members are named after the size.
 
 | Family | Kind | Standard | Example |
 |---|---|---|---|
 | RSC | `channel`, 5° flange slope | BS 4-1:1993 taper flange channels (withdrawn) | `RSC 203x89` |
 | PFC | `channel` | BS 4-1:2005 parallel flange channels | `PFC 200x90x30` |
 | RSA | `angle` | BS EN 10056-1 equal angles | `RSA 50x50x5` |
+| UA | `angle`, the long leg its height | BS EN 10056-1 unequal angles | `UA 100x50x8` (long leg × short leg × thickness) |
 | SHS, RHS | `rect_tube`, corners 1.5 × wall outside and 1 × wall inside | BS EN 10210-2 hot-finished | `SHS 100x100x5`, `RHS 200x100x6.3` (depth × width) |
 | CHS | `round_tube` | BS EN 10210-2 hot-finished | `CHS 42.4x3.2` |
+| IPE, HEA, HEB, HEM | `i_beam` | EN 10365 parallel flange I and H sections | `IPE 200`, `HEA 200` or `HE 200 A` |
+| UPE | `channel` | EN 10365 parallel flange channels | `UPE 200` |
+| UPN | `channel`, 8 % flange slope (4.5739°) up to UPN 300, 5 % (2.8624°) above | EN 10365 taper flange channels | `UPN 200` |
+
+The European sizes are named by their designation, not their depth: an `HEA 200` is 190 mm deep
+and an `HEM 200` 220 mm. A UPN's `flange` is a channel's own, the thickness at the middle of the
+flange's inside length. The tables give the 8 % sizes' thickness half the flange width from the
+back of the web instead, so `frame.profile.properties` shows a UPN 200's flange as 11.16 mm, not
+the table's 11.5: the same section, measured 4.25 mm further out. The 5 % sizes' tables give it
+where a channel does.
 
 `frame.profile.list` lists every size by name with the table its dimensions were read from; each
 size's built section is within 0.5 % of the area that table gives.
@@ -949,7 +989,7 @@ given larger than the room for it.
 
 ## Gussets
 
-**Weldments › Create › Gusset** (`frame.gusset`) adds a separate reinforcing plate between two planar support faces. Select the faces in order, enter the two leg lengths and thickness, and use the preview to check placement. A triangular outline uses zero outer clipping; **Clipped Tips** cuts equal distances from the two outer tips. **Corner Relief** removes the inside vertex, leaving room at the existing weld corner. The plate is named **Gusset**, then **Gusset (2)** and so on, unless you give it a name.
+**Weldments › Create › Gusset** (`frame.gusset`) adds a separate reinforcing plate between two planar support faces. Select the faces in order, enter the two leg lengths and thickness, and use the preview to check placement. The window opens with legs of 75 mm and a thickness of 6 mm. Once both faces are picked it makes each of them no larger than fits there, until you type your own. A triangular outline uses zero outer clipping; **Clipped Tips** cuts equal distances from the two outer tips. **Corner Relief** removes the inside vertex, leaving room at the existing weld corner. The plate is named **Gusset**, then **Gusset (2)** and so on, unless you give it a name.
 
 The legs follow the selected faces into their outward-facing joint space. This also supports non-right-angle joints. The three thickness-placement icons show the plate on the negative side, centred on the gusset plane, or on the positive side. Click an icon to update the live preview; the selected button stays highlighted and its tooltip names the placement. Positive direction is the cross product of the first and second support normals; swapping supports reverses it. **Joint Offset** moves the plate along that direction from the centre of the faces' common span.
 

@@ -33,6 +33,11 @@ A two-leaf hinge: each leaf is a plate with a barrel along one edge, modelled as
 Components from Bodies**. Each body becomes a component of its own. The first is grounded (the pin
 beside it): it stays where it is while the others move.
 
+Only the bodies move this way: the sketches and features that built them stay where they were. To
+take them along, start **Create Components from Bodies** from the **ASSEMBLE** tab and tick **Move
+history along** (`history`). A sketch or a feature that something else still uses stays, and a
+message says why.
+
 <video src="../media/assemblies/components.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Right-clicking the Bodies folder and choosing Create Components from Bodies: Leaf A and Leaf B become components, Leaf A grounded"></video>
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then
@@ -102,7 +107,12 @@ drag: the part follows the pointer, the point you grabbed moving in the plane th
 faces the view, and stays where you let go, with its position captured. The whole drag is one
 step while the mode is open, and Escape during the drag puts the part back. The drag moves the outermost placement
 holding the part that is not grounded, whichever component is active: a part inside a free
-subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. Moving a
+subassembly moves the whole subassembly, and a part inside a grounded one moves inside it. To move
+a subassembly that sits inside another, activate the component around it and set **Drag** (on the
+ribbon and the navigation bar) to **Active component's parts**: what sits directly in the active
+component moves, each subassembly there as one group, and everything outside it stays. Only joints
+inside the active component move a part then, and a free part that joints tie to one outside stays
+too. Moving a
 definition shared by several placements moves it in all of them, as Move does. A grounded part
 does not move, and a part that joints hold to something grounded moves only as far as its joints
 allow (below). Dragging any member of a chain joined to nothing grounded moves the whole chain,
@@ -196,13 +206,20 @@ cross-boundary motion records and annotations that stay are reported. Unsupporte
 into a design of its own: its sketches, features, bodies, subcomponents and the joints among them
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
-rest of the assembly stay. Components whose own history builds the same bodies are offered to
+rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
+of its own bodies. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
 no bodies were moved into or out of it, and none of its subcomponents is joined to the rest of the
 design.
 When it can't, the menu shows Extract greyed out, and hovering it says why.
+
+**Extract to File** puts all the component's bodies into the one linked component. To keep its
+subcomponents in this design as well, choose **Extract to File, Keep Its Components…**, which the
+menu shows for a component with components inside it. That makes a linked subassembly, as **Keep
+its components** does in **Insert Design**, and offers no identical copies. In scripts, use
+`structure: true` on `component.extract` (default `false`).
 
 ### Unified and Linked designs
 
@@ -220,6 +237,14 @@ files.
   offers to save the design itself as a `.scasm` (the reply's `assembly`). Joints and references
   to the parts' faces and edges keep working through the links.
 **File → Package…** turns a Linked design back into one Unified design (below).
+
+To hand each part to whoever makes it, `file.export_parts` writes one STEP file per part into a
+folder: the parts the bill of materials counts, each once however often it is placed, in its own
+coordinates and with its own part number. Purchased and reference parts are left out and listed.
+The files are named by a template (`{part_number}_rev{revision}` unless you give another), and
+nothing is written when a part lacks a value the name needs, when two parts would get the same
+name, or when a file is already there and `overwrite` isn't set. `dry_run: true` lists the files
+first.
 
 **Joints** (`joint.create`, J) connect two components by joint origins that snap to faces, edges,
 circles and vertices: rigid, revolute, slider, cylindrical, pin-slot, planar and ball, with
@@ -790,9 +815,12 @@ To edit the source, right-click a linked component or occurrence in the Browser 
 **Break Link** (`component.break_link`) brings the linked design's history in: its features,
 sketches, subcomponents, joints, looks and the user parameters they use become the component's
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
-forgotten. The component keeps its name, every placement, the joints on it and the looks given in
-the assembly; links inside the linked design are broken the same way, so nothing stays linked.
-When the file can't be read, the component keeps its bodies without history and a warning names
+forgotten. The component keeps its name, every placement, the joints on it, the looks given in
+the assembly, and the named selections, datums and tolerance frames on its faces; links inside the linked design are broken the same way, so nothing stays linked.
+The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
+edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build, or
+whose body sits in a subcomponent the part places more than once, reads lost, and a warning names
+its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
 is not brought in (it would add its components a second time; the reply's notices say so, and that
@@ -979,7 +1007,8 @@ design with more than 5,000 components or 20,000 occurrences is too large for a 
 With `structure: true` it is refused. With `flexible` alone it goes into one component, and
 the reply says so.
 
-**Extract to File** and **Replace with Link** still make links of the earlier kind.
+**Extract to File**, unless it keeps the components, and **Replace with Link** make links of the
+earlier kind.
 **Replace with Link** and `component.copies` compare a component body for body with such a
 link. They refuse a link that keeps its design's components, and the message says how to go
 on: `component.link_mode` with `structure: false`, replace, then `structure: true` again.
@@ -1075,6 +1104,10 @@ that has only a free property named `finish` (as parts did before) shows that on
 is shown. Standard parts (`parts.insert`) get a
 part number from their standard and size (`ISO 4762 M6x20`, `GOST 7798-70 M12x60`, or a bearing's
 designation) and a description; **Change Part Size** renumbers them, keeping a field you changed yourself.
+Hex bolts, hex nuts and socket head cap screws from M8 to M30 also come with a fine pitch: pick it in
+the **Pitch** list of **Insert Part** or **Change Part Size** (scripts: `size: "M10x1"`). The pitch is in the name
+and the part number (`ISO 8676 M10x1x40`), so fine and coarse parts are separate rows of the bill of materials.
+A hole does not pick a fine pitch by itself: at a hole tapped M10x1, choose the size and pitch.
 
 **Bill of Materials** (`assembly.bom`, on the **INSPECT** panel) counts the placed components:
 
@@ -1110,7 +1143,10 @@ each whole copy of its bodies, in every view: a bolt placed once and patterned a
 counts 4, and its row weighs one bolt. A mirror image counts only when the part is its own mirror
 image (symmetric about one of the mid-planes of its frame, as a bolt or a plain L bracket is): the
 image of a handed part (a left bracket, a handed clip) is the other hand, another part, so it doesn't
-count, and then none of that part's copies count. Copies of some of its bodies only (one more often than another), copies given their own
+count, and then none of that part's copies count. A copy that was changed afterwards counts as long as
+it has the shape of the first body: the same hole drilled in every copy leaves them one part, and a
+hole in one copy only, or in another place, makes it another part. Then none of that part's copies
+count. Copies of some of its bodies only (one more often than another), copies given their own
 material or appearance, copies that join another component (the part or what holds it is placed
 more than once) and copies the part's own features make (a part of several bodies) don't count.
 Copies that don't count stay bodies of the part, weighed as they are.

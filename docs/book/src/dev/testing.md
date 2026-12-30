@@ -45,8 +45,9 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 `cargo test`, which runs the heavy tests and the doc tests too and takes much longer: install it
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
-CI checks the rest. On the pull request it tests the packages that depend on yours and runs
-web-offline-test; the merge queue (and `main`) adds the wasm build of the application crates,
+CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
+compiles what depends on them and runs web-offline-test; the merge batch adds the tests of what
+depends on them, the wasm build of the application crates,
 the doc tests, the heavy tests and the action matrix sample, so a green pull request run does
 not show that those pass.
 
@@ -204,8 +205,9 @@ fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_
 The **action matrix** (`apps/solidcraft-cli/tests/action_matrix.rs`) tries every ordinary action
 (sketch, offset plane, press pull, hole, draft, shell, fillet, chamfer, construction geometry, move,
 mirror, pattern) on every face, edge, vertex and body of a corpus of designs and compares with a
-checked-in baseline: an action that passed there and fails now fails the test. Every run checks a
-fixed sample; the nightly "Action matrix" job runs it all. After a fix, record what passes now with
+checked-in baseline: an action that passed there and fails now fails the test. The merge
+queue, `main` and the nightly run check a fixed sample; the nightly "Action matrix" jobs run it all,
+and each job's summary says how many actions had no entry to be judged by. After a fix, record what passes now with
 `cargo xtask action-matrix --bless`. The results and the causes of the failures are in
 [the action matrix page](https://github.com/bherbruck/solidcraft/blob/main/docs/action-matrix.md).
 

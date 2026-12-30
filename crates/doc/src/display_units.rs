@@ -213,6 +213,15 @@ pub fn format_mass(grams: f64, unit: &str, decimals: u8) -> Result<String> {
     Ok(format!("{} {}", mass_number(grams, unit, decimals)?, unit.trim()))
 }
 
+/// `shown`, a mass as a drawing prints it: where that reads as zero and the mass isn't zero, the mass in `unit` to
+/// two significant digits instead ([`mass_number`]), so a small part isn't printed as having no mass.
+pub fn legible_mass(shown: String, grams: f64, unit: &str, decimals: u8) -> String {
+    if grams > 0.0 && shown.chars().all(|c| matches!(c, '0' | '.')) {
+        return mass_number(grams, unit, decimals).unwrap_or(shown);
+    }
+    shown
+}
+
 /// Select a dimension's separate unit mark using the drawing's resolved length unit.
 /// Alternate length values always identify their unit, even if it is the primary unit.
 /// Angular measurements use radians internally; drawing angle display units must be degrees.
