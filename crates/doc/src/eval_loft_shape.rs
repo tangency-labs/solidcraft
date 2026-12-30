@@ -49,7 +49,8 @@ impl Document {
     /// A Break or Trim took sketch `sketch` from `before` to `after`: each loft connector's point
     /// on a curve it cut stays where it was, on the piece that now holds it. A point no piece
     /// holds is left as it is. One given by an expression that has to move takes its place as a
-    /// number: the expression was a share of the whole curve. A section of such a Surface Loft that lists its curves takes the
+    /// number: the expression was a share of the whole curve.
+    /// A section of such a Surface Loft that lists its curves takes the
     /// new pieces of the ones it lists, so it keeps its whole run and the point's curve is on it.
     pub fn follow_loft_connectors(&mut self, sketch: u64, before: &Sketch, after: &Sketch) {
         // The curves the cut made: none when it only shortened a curve.

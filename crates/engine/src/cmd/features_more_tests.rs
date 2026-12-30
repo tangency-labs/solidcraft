@@ -11647,7 +11647,7 @@ fn a_loft_connector_follows_a_parameter() {
     let at = |square: Value, circle: Value| json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": square}, {"curve": "c", "at": circle}]]});
     for cmd in ["solid.loft", "surface.loft"] {
         let mut s = square_and_circle();
-        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5"}));
+        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
         let sizes: Vec<f64> = [0.5, 0.25].iter().map(|x| square_to_circle(&s, cmd, at(json!(x), json!(x / 2.0 + 0.625))).unwrap().0).collect();
         assert!((sizes[0] - sizes[1]).abs() > 1e-3 * sizes[0], "{cmd}: {sizes:?}");
         let size = |s: &Session| {
@@ -11686,8 +11686,10 @@ fn a_loft_connector_expression_off_its_curve_is_refused() {
     let at = |square: Value| json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": square}, {"curve": "c", "at": 0.875}]]});
     for cmd in ["solid.loft", "surface.loft"] {
         let mut s = square_and_circle();
-        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5"}));
-        for (given, why) in [("share + 0.6", "from 0 to 1"), ("nothing", "nothing"), ("5 mm", "")] {
+        run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
+        // A parameter added without a unit is a length, which is no share of a curve.
+        run(&mut s, "parameters.add", json!({"name": "wide", "expression": "0.5"}));
+        for (given, why) in [("share + 0.6", "from 0 to 1"), ("nothing", "nothing"), ("wide", "expected a unit-less number")] {
             let e = square_to_circle(&s, cmd, at(json!(given))).unwrap_err();
             assert!(e.contains(why), "{cmd} {given}: {e}");
         }
@@ -11710,7 +11712,7 @@ fn a_loft_connector_expression_off_its_curve_is_refused() {
 #[test]
 fn a_break_leaves_a_number_only_on_the_curve_it_cuts() {
     let mut s = square_and_circle();
-    run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5"}));
+    run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.5", "unit": ""}));
     let given = json!({"name": "Walls", "connectors": [[{"curve": "s1", "at": "share"}, {"curve": "c", "at": "share + 0.375"}]]});
     run(&mut s, "solid.loft", square_to_circle_params("solid.loft", given));
     run(&mut s, "sketch.edit", json!({"sketch": "Square"}));
