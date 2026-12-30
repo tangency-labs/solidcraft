@@ -441,7 +441,7 @@ fn a_wrap_follows_the_component_its_pick_went_to() {
         // The model finds it on the other body; the design names the one it was picked on.
         let marks = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
         let (found, kept) = (link(&s).source, s.doc.sketch(marks).unwrap().links[0].source.clone());
-        assert!(found.bodies().iter().any(|body| *body == name), "{found:?}");
+        assert!(found.bodies().contains(&name), "{found:?}");
         assert!(kept.bodies().iter().all(|body| *body == "Plate"), "{kept:?}");
 
         let by = if name == "Post" { [30, 0, 0] } else { [0, 0, -5] };
