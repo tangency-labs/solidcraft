@@ -2929,6 +2929,40 @@ pub(crate) fn built_to(s: &Session, id: u64) -> Option<Session> {
     Some(built)
 }
 
+/// Names a feature edit moves between its inputs (`d1` and `d2` swapped): every rule and
+/// expression that reads one follows it to the input it moved to, as a rename does (#44370).
+fn follow_moved_input_names(s: &mut Session, old: &[String], new: &[String]) -> Result<()> {
+    let sorted = |names: &[String]| {
+        let mut names = names.to_vec();
+        names.sort();
+        names
+    };
+    if old == new || sorted(old) != sorted(new) {
+        return Ok(());
+    }
+    // By way of spare names, so that no name is taken while another moves onto it.
+    let mut moved = Vec::new();
+    let mut spare = 0_usize;
+    for (from, to) in old.iter().zip(new).filter(|(from, to)| from != to && !from.is_empty()) {
+        let mut held = format!("moved_input_{spare}");
+        while s.doc.has_parameter(&held) {
+            spare += 1;
+            held = format!("moved_input_{spare}");
+        }
+        s.doc_mut().rename_param(from, &held)?;
+        super::parameters::rename_pending(s, &|key| (key == from).then_some(held.as_str()))?;
+        moved.push((held, to));
+    }
+    for (held, to) in moved {
+        if to.is_empty() {
+            continue;
+        }
+        s.doc_mut().rename_param(&held, to)?;
+        super::parameters::rename_pending(s, &|key| (key == held).then_some(to.as_str()))?;
+    }
+    Ok(())
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3807,6 +3841,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    follow_moved_input_names(s, &f.param_names, &nf.param_names)?;
     let worked = super::working_features(s);
     let old_pattern_occurrences = match &f.kind {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),

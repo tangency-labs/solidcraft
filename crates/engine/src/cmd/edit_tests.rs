@@ -8687,3 +8687,24 @@ fn what_uses_an_unbuilt_plane_on_a_face_fails_instead_of_going_back_to_where_the
         assert!((copy_height(&s).unwrap() - 14.5).abs() < 1e-6, "{:?}", copy_height(&s));
     }
 }
+
+/// Two input names swapped by a feature edit: the rule that limited the length goes on limiting
+/// it, and an expression reads what it read (#44370).
+#[test]
+fn a_rule_and_an_expression_follow_input_names_a_feature_edit_swaps() {
+    let mut s = Session::default();
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p);
+    run("solid.box", serde_json::json!({"length": 10, "width": 20, "height": 30, "operation": "new", "body_name": "A"})).unwrap();
+    run("parameters.add", serde_json::json!({"name": "span", "expression": "d1 * 2"})).unwrap();
+    run("config.configure", serde_json::json!({"targets": ["d1"]})).unwrap();
+    let rule = serde_json::json!({"id": "r", "name": "length limit", "enforce_on_edit": true, "condition": {"type": "always"},
+        "effect": {"type": "parameter_range", "parameter": "d1", "minimum": "5 mm", "maximum": "25 mm"}});
+    run("config.rule", serde_json::json!({ "rule": rule })).unwrap();
+    run("timeline.edit", serde_json::json!({"feature": "Box1", "set": {"param_names": ["d2", "d1", "d3"]}})).unwrap();
+    // The length is `d2` now.
+    let refused = run("parameters.change", serde_json::json!({"name": "d2", "expression": "100 mm"}));
+    assert!(refused.is_err(), "{refused:?}");
+    run("parameters.change", serde_json::json!({"name": "d1", "expression": "100 mm"})).unwrap();
+    let listed = run("parameters.list", serde_json::json!({})).unwrap().to_string();
+    assert!(listed.contains("d2 * 2"), "{listed}");
+}

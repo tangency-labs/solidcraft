@@ -294,7 +294,7 @@ fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
 
 // These edits participate in Session::execute's snapshot alongside the document.
 // Returning an error here restores all pending steps, joint bases and the name tree.
-fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
+pub(super) fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
     let mut n = 0;
     let mut rewrite = |input: &str| -> Result<Option<String>> {
         let updated = expr::rename_references(input, lookup);
