@@ -1680,7 +1680,9 @@ mod tests {
         let largest_sides =
             |b: &Body| crate::chamfer_sides_max_why(b, &[v(5.0, 0.0, 10.0)], 20.0, crate::ChamferSide::Distance(20.0), true).map(drop);
         let rod = || crate::revolve_about_axis(Vec3::ZERO, v(0.0, 0.0, 1.0), &[[0.0, 0.0], [1.0, 0.0], [1.0, 2.0], [0.0, 2.0]]);
-        let makers: [(&str, &dyn Fn(&Body) -> Result<()>); 7] = [
+        let reduced = |b: &Body| crate::fillet_max_each_removing(b, &[v(5.0, 0.0, 10.0)], 20.0, FilletTurn::Auto, None).map(drop);
+        let makers: [(&str, &dyn Fn(&Body) -> Result<()>); 8] = [
+            ("fillet_max_each_removing", &reduced),
             ("weld", &weld),
             ("weld_among", &among),
             ("shell_outward", &shelled),
@@ -1694,9 +1696,6 @@ mod tests {
                 assert!(refused(&maker(&probes).unwrap_err()), "{name} takes the probe's cube");
                 assert!(!maker(&own).is_err_and(|e| refused(&e)), "{name}: solidcore says itself what it thinks of its cube");
             }
-            // The search for a radius that fits finds none, so the fillet's own refusal stands.
-            let reduced = |b: &Body| crate::fillet_max_each_removing(b, &[v(5.0, 0.0, 10.0)], 20.0, FilletTurn::Auto, None).unwrap();
-            assert!(reduced(&probes).is_none() && reduced(&own).is_some());
             assert!(refused(&crate::sew(&[]).unwrap_err()));
             assert!(refused(&crate::bridge(&[], &[], [solidcraft_kernel_api::Continuity::G0; 2], [1.0; 2]).unwrap_err()));
             // The probe is asked to turn it, and it turns nothing.

@@ -779,8 +779,8 @@ pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]
     solidcraft_kernel_solidcore::bridge(a, b, orders, crown)
 }
 
-/// [`solidcraft_kernel_solidcore::fillet_max_each_removing`]. On a body another kernel holds no
-/// smaller radius is found, so the fillet's own refusal stands: the search builds solidcore's rounds.
+/// [`solidcraft_kernel_solidcore::fillet_max_each_removing`], refused on a body another kernel
+/// holds: the search builds solidcore's rounds.
 #[allow(clippy::type_complexity)]
 pub fn fillet_max_each_removing(
     body: &Body,
@@ -789,9 +789,7 @@ pub fn fillet_max_each_removing(
     turn: FilletTurn,
     hint: Option<f64>,
 ) -> Result<Option<(Vec<f64>, Body, Vec<Vec3>)>> {
-    if crate::held_kernel::only_solidcore(&[body], OpKind::Fillet.name()).is_err() {
-        return Ok(None);
-    }
+    crate::held_kernel::only_solidcore(&[body], "reduced fillet")?;
     solidcraft_kernel_solidcore::fillet_max_each_removing(body, edges, radius, turn, hint)
 }
 
