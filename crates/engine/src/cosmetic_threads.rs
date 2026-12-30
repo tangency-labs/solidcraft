@@ -500,7 +500,7 @@ mod tests {
                 run(&mut s, "solid.cylinder", json!({"radius":3,"height":20,"body_name":"Part"}));
                 json!([3, 0, 10])
             };
-            run(&mut s, "solid.thread", json!({"face":face,"designation":"M6","length":8}));
+            run(&mut s, "solid.thread", json!({"face":face,"designation":"M6","length":8,"from":[3,0,20]}));
             if turned {
                 run(&mut s, "solid.move", json!({"bodies":["Part"],"axis":[1,0,0],"angle":"180 deg"}));
             }
@@ -599,7 +599,7 @@ mod tests {
         // strokes the scene's limit cut short are not kept
         let mut full = Markings::new(&st.threads);
         full.left = 10;
-        assert_eq!(kept.of(&mut full, body, &mesh).len(), 10);
+        assert_eq!(kept.of(&mut full, body, &mesh).strokes.len(), 10);
         assert!(held().is_empty() && !full.marks(&body.name));
     }
 
