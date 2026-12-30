@@ -27,6 +27,10 @@ pub struct RunsOn(Option<WorkKernel>, Option<Arc<InsteadOf>>);
 pub struct InsteadOf {
     /// The kernel's name.
     pub kernel: &'static str,
+    /// The kernel's version ([`WorkKernel::version`]).
+    pub version: Option<String>,
+    /// It was found at an earlier opening and read from the design ([`KeptOnSolidcore`]).
+    pub known: bool,
     /// The steps it can't build and solidcore builds, in the design's order.
     pub steps: Vec<Finding>,
     /// The bodies it gives another shape than they were saved with, each with the feature that made
@@ -35,13 +39,62 @@ pub struct InsteadOf {
 }
 
 /// A step a kernel can't build, or a body it gives another shape.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub feature: u64,
     pub name: String,
     /// The kernel's refusal, or how the shape differs.
     pub why: String,
 }
+
+/// What a design saves of the kernel that can't build it ([`InsteadOf`],
+/// `format/pending/kept-on-solidcore.rs`), so that opening it again does not try that kernel first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptOnSolidcore {
+    pub kernel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_version: Option<String>,
+    pub app_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bodies: Vec<Finding>,
+}
+
+impl KeptOnSolidcore {
+    /// What a save of `doc` records of the kernel it does not run on. A step or body whose feature is
+    /// deleted or suppressed by now is left out; where none is left there is nothing to record, and the
+    /// next opening tries the kernel. A design that runs on the program's kernel, as in a build that
+    /// names none for designs, keeps what it was opened with.
+    #[must_use]
+    pub fn of(doc: &crate::Document) -> Option<KeptOnSolidcore> {
+        if doc.runs_on.name().is_none() {
+            return doc.kept_on_solidcore.clone();
+        }
+        let of = doc.runs_on.instead_of()?;
+        let there = |found: &&Finding| doc.feature(found.feature).is_some_and(|f| !f.suppressed);
+        let still = |all: &[Finding]| all.iter().filter(there).cloned().collect::<Vec<_>>();
+        let (steps, bodies) = (still(&of.steps), still(&of.bodies));
+        (!steps.is_empty() || !bodies.is_empty()).then(|| KeptOnSolidcore {
+            kernel: of.kernel.to_owned(),
+            kernel_version: of.version.clone(),
+            app_version: APP_VERSION.to_owned(),
+            steps,
+            bodies,
+        })
+    }
+
+    /// What this says of `kernel`, for a design to open on solidcore at once; `None` where it says
+    /// nothing of it: it is of another kernel, or of another version of it or of the program, which may
+    /// build the design.
+    #[must_use]
+    pub fn of_kernel(self, kernel: &WorkKernel) -> Option<InsteadOf> {
+        let same = self.kernel == kernel.name() && self.kernel_version == kernel.version() && self.app_version == APP_VERSION;
+        same.then(|| InsteadOf { kernel: kernel.name(), version: self.kernel_version, known: true, steps: self.steps, bodies: self.bodies })
+    }
+}
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl RunsOn {
     /// `kernel`, whatever the program is set to.

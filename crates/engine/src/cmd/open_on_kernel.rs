@@ -6,7 +6,7 @@
 use std::borrow::Borrow;
 use std::collections::BTreeSet;
 
-use solidcraft_doc::kernel_stamp::{Finding, InsteadOf, RunsOn};
+use solidcraft_doc::kernel_stamp::{Finding, InsteadOf, KeptOnSolidcore, RunsOn};
 use solidcraft_doc::{Document, Model, SavedModel};
 use solidcraft_kernel::held_kernel::{WorkKernel, for_designs, route_for_a_cache};
 
@@ -33,20 +33,23 @@ impl<T> Built for (Session, T) {
 /// on. It is run a second time, on solidcore, where a step fails on the designs' kernel or a body comes
 /// out otherwise than in `saved`, the model solidcore left in the design's file. The design stays on
 /// the designs' kernel all the same if it was last saved there, and a step that fails on both kernels
-/// is no reason to leave it.
+/// is no reason to leave it. One the design says it can't be built on (`known`) is not tried.
 ///
 /// # Errors
 /// What `open` says: on solidcore's word where both were asked.
 pub(super) fn on_its_kernel<T: Built, E, S: Borrow<SavedModel>>(
+    known: impl FnOnce() -> Option<KeptOnSolidcore>,
     saved: impl Fn() -> Option<S>,
     mut open: impl FnMut(RunsOn) -> Result<T, E>,
 ) -> Result<T, E> {
     let run = |on: RunsOn, open: &mut dyn FnMut(RunsOn) -> Result<T, E>| on.clone().run(|| open(on));
     let Some(kernel) = for_designs() else { return run(RunsOn::default(), &mut open) };
-    let name = kernel.name();
-    let mut there = run(RunsOn::only(kernel), &mut open)?;
+    if let Some(instead) = known().and_then(|known| known.of_kernel(&kernel)) {
+        return run(RunsOn::solidcore_instead(instead), &mut open);
+    }
+    let mut there = run(RunsOn::only(kernel.clone()), &mut open)?;
     let design = there.design();
-    let Some(trial) = Trial::of(name, &design.doc, &design.model, &saved) else { return Ok(there) };
+    let Some(trial) = Trial::of(&kernel, &design.doc, &design.model, &saved) else { return Ok(there) };
     let mut here = run(RunsOn::only(WorkKernel::solidcore()), &mut open)?;
     let design = there.design();
     let Some(runs_on) = trial.settle(&here.design().model, &design.doc, &design.model, &saved) else { return Ok(there) };
@@ -59,13 +62,19 @@ pub(super) struct Trial(InsteadOf);
 
 impl Trial {
     /// Of `doc`, built as `model` on `kernel`; `None` where the design stays there.
-    pub(super) fn of<S: Borrow<SavedModel>>(kernel: &'static str, doc: &Document, model: &Model, saved: impl Fn() -> Option<S>) -> Option<Trial> {
-        if doc.kernel.as_ref().is_some_and(|saved| saved.is_first(kernel)) || solidcraft_doc::progress::cancelled() {
+    pub(super) fn of<S: Borrow<SavedModel>>(kernel: &WorkKernel, doc: &Document, model: &Model, saved: impl Fn() -> Option<S>) -> Option<Trial> {
+        if doc.kernel.as_ref().is_some_and(|saved| saved.is_first(kernel.name())) || solidcraft_doc::progress::cancelled() {
             return None;
         }
         let steps = failing(model);
         let bodies = if steps.is_empty() { other_shapes(doc, model, saved) } else { Vec::new() };
-        (!steps.is_empty() || !bodies.is_empty()).then_some(Trial(InsteadOf { kernel, steps, bodies }))
+        (!steps.is_empty() || !bodies.is_empty()).then_some(Trial(InsteadOf {
+            kernel: kernel.name(),
+            version: kernel.version(),
+            known: false,
+            steps,
+            bodies,
+        }))
     }
 
     /// What the design runs on once solidcore built it, as `here`; `None` where it stays on the
@@ -107,7 +116,8 @@ pub(super) fn already_read<T: Built>(doc: Document, saved: Option<&SavedModel>, 
     }
     let read_on = route_for_a_cache();
     let solidcores = || saved.filter(|_| read_on.is_none());
-    let built = on_its_kernel(solidcores, |on| {
+    let known = || doc.kept_on_solidcore.clone();
+    let built = on_its_kernel(known, solidcores, |on| {
         let saved = saved.filter(|_| route_for_a_cache() == read_on);
         Ok::<T, std::convert::Infallible>(open(Document { runs_on: on, ..doc.clone() }, saved))
     });

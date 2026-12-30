@@ -95,6 +95,12 @@ impl WorkKernel {
         self.0.as_ref().map_or(crate::route::SOLIDCORE, |k| k.backend().0)
     }
 
+    /// The version the kernel gives; `None` for one that gives none, and for solidcore.
+    #[must_use]
+    pub fn version(&self) -> Option<String> {
+        self.0.as_ref().and_then(|k| k.version())
+    }
+
     /// `f` run on this kernel, on this thread and on the worker threads the kernel's helpers start
     /// for it ([`ThreadKernels`]). A kernel or a fallback the caller set on the thread ([`with`],
     /// [`with_fallback`]) does not reach into it; inside a kernel's own work ([`bypassed`]) no

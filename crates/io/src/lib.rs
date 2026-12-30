@@ -106,7 +106,7 @@ pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
 pub use design::{DesignPreview, PreviewInstance};
-pub use design::{read_kept_model, read_stale_model};
+pub use design::{read_kept_model, read_kept_on_solidcore, read_kept_on_solidcore_bytes, read_stale_model};
 pub use formats::Format;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;

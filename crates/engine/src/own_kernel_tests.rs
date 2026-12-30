@@ -170,6 +170,60 @@ fn a_body_of_another_shape_opens_the_design_on_solidcore() {
     }
 }
 
+/// A design kept on solidcore says so when it is saved, and the same versions open it on solidcore at
+/// once, each way of opening. Another version of the kernel or of the program tries again, and so does
+/// this one once the step the kernel can't build is gone: only the block is left then, which it builds.
+#[test]
+fn a_design_kept_on_solidcore_is_tried_again_by_another_version_or_without_the_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10}));
+    run(&mut from, "file.save_as", json!({"path": path("first.sc")}));
+    assert!(from.design_at(None).kept_on_solidcore.is_none(), "no kernel was tried");
+    let probe = || std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let open = |path: &str| {
+        solidcraft_kernel::held_kernel::with_for_designs(probe(), || {
+            let mut by_command = Session::default();
+            run(&mut by_command, "doc.open", json!({"path": path}));
+            let mut in_steps = Session::default();
+            let steps = crate::OpenSteps::start(&json!({"path": path}), in_steps.validation()).unwrap().unwrap();
+            steps.finish(&mut in_steps).unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            [by_command, in_steps, Session::opened_container_at(&bytes, path, Default::default(), true).unwrap().0]
+        })
+    };
+    let says = |s: &Session| (s.doc.runs_on.name(), s.doc.runs_on.instead_of().map(|of| (of.known, of.steps.len())));
+    let [mut s, ..] = open(&path("first.sc"));
+    assert_eq!(says(&s), (Some("solidcore"), Some((false, 1))));
+    run(&mut s, "file.save_as", json!({"path": path("kept.sc")}));
+    let kept = solidcraft_io::read_kept_on_solidcore(&path("kept.sc")).unwrap();
+    assert_eq!((kept.kernel.as_str(), kept.steps[0].feature), ("probe", from.doc.features[1].id));
+    for s in open(&path("kept.sc")) {
+        assert_eq!(says(&s), (Some("solidcore"), Some((true, 1))));
+        assert_eq!(s.design_at(None).kept_on_solidcore.as_ref(), Some(&kept), "saved again, it says the same");
+    }
+    for (name, other) in [
+        ("kernel.sc", solidcraft_doc::kernel_stamp::KeptOnSolidcore { kernel_version: Some("another".into()), ..kept.clone() }),
+        ("app.sc", solidcraft_doc::kernel_stamp::KeptOnSolidcore { app_version: "another".into(), ..kept.clone() }),
+    ] {
+        let doc = solidcraft_doc::Document { kept_on_solidcore: Some(other), ..(*s.doc).clone() };
+        std::fs::write(path(name), solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        for s in open(&path(name)) {
+            assert_eq!(says(&s), (Some("solidcore"), Some((false, 1))), "{name}: tried again");
+        }
+    }
+    let program = solidcraft_doc::Document { runs_on: RunsOn::default(), kept_on_solidcore: Some(kept.clone()), ..(*s.doc).clone() };
+    assert_eq!(Session::opened_at(program, None, None).design_at(None).kept_on_solidcore, Some(kept), "a build that names no kernel keeps it");
+    run(&mut s, "timeline.delete", json!({"feature": from.doc.features[1].id}));
+    run(&mut s, "file.save_as", json!({"path": path("block.sc")}));
+    assert_eq!(solidcraft_io::read_kept_on_solidcore(&path("block.sc")), None);
+    for s in open(&path("block.sc")) {
+        assert_eq!(says(&s), (Some("probe"), None));
+    }
+}
+
 /// A design stays on the designs' kernel with a step that fails there if it was saved on it, or if the
 /// step fails on solidcore as well: the cylinder without a height does.
 #[test]

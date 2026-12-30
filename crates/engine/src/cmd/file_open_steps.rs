@@ -58,7 +58,7 @@ pub struct OpenSteps {
     names: Option<solidcraft_doc::SavedModel>,
     /// What to read the design with again, on solidcore, if the designs' own kernel can't build it
     /// ([`super::super::open_on_kernel`]). `None` where it stays on the kernel it is on.
-    again: Option<(Value, solidcraft_kernel::Validation)>,
+    again: Option<(Value, solidcraft_kernel::Validation, WorkKernel)>,
     /// The design as that kernel builds it, and what it can't do of it, while solidcore builds it.
     there: Option<(Box<OpenSteps>, Trial)>,
 }
@@ -72,9 +72,13 @@ impl OpenSteps {
     /// can't build it, as `doc.open` does it.
     pub fn start(p: &Value, validation: solidcraft_kernel::Validation) -> Result<Option<OpenSteps>> {
         let Some(kernel) = for_designs() else { return Self::start_on(p, validation, RunsOn::default()) };
-        let mut steps = Self::start_on(p, validation, RunsOn::only(kernel))?;
+        let known = p.get("path").and_then(Value::as_str).and_then(solidcraft_io::read_kept_on_solidcore);
+        if let Some(instead) = known.and_then(|known| known.of_kernel(&kernel)) {
+            return Self::start_on(p, validation, RunsOn::solidcore_instead(instead));
+        }
+        let mut steps = Self::start_on(p, validation, RunsOn::only(kernel.clone()))?;
         if let Some(steps) = &mut steps {
-            steps.again = Some((p.clone(), validation));
+            steps.again = Some((p.clone(), validation, kernel));
             steps.settle_kernel()?;
         }
         Ok(steps)
@@ -95,8 +99,8 @@ impl OpenSteps {
                 }
                 return Ok(());
             }
-            let Some((p, validation)) = self.again.take() else { return Ok(()) };
-            let trial = self.doc.runs_on.name().and_then(|kernel| Trial::of(kernel, &self.doc, &self.model, || kept_in(&self.path)));
+            let Some((p, validation, kernel)) = self.again.take() else { return Ok(()) };
+            let trial = Trial::of(&kernel, &self.doc, &self.model, || kept_in(&self.path));
             let Some(trial) = trial else { return Ok(()) };
             let Some(here) = Self::start_on(&p, validation, RunsOn::only(WorkKernel::solidcore()))? else { return Ok(()) };
             self.there = Some((Box::new(std::mem::replace(self, here)), trial));

@@ -1750,6 +1750,30 @@ pub fn read_design_kept_links_bytes(bytes: &[u8]) -> Result<Vec<KeptLink>> {
         .collect())
 }
 
+/// What the document of a design says of the kernel that can't build it.
+#[derive(serde::Deserialize)]
+struct KernelKept {
+    #[serde(default)]
+    kept_on_solidcore: Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore>,
+}
+
+/// What the design file at `path` says of a kernel that can't build it, read from `document.json`
+/// alone. `None` also for a file that can't be read so: opening it says why.
+pub fn read_kept_on_solidcore(path: &str) -> Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore> {
+    read_document_part_file::<KernelKept>(path, None, |_| true).ok()??.kept_on_solidcore
+}
+
+/// [`read_kept_on_solidcore`] for the bytes of a design file.
+pub fn read_kept_on_solidcore_bytes(bytes: &[u8]) -> Option<solidcraft_doc::kernel_stamp::KeptOnSolidcore> {
+    crate::limits::check(crate::limits::Kind::Design, bytes.len() as u64).ok()?;
+    let kept: Option<KernelKept> = if is_design_container(bytes) {
+        read_package_document_part(&mut PackageReader::new(Cursor::new(bytes)).ok()?).ok()
+    } else {
+        serde_json::from_slice(bytes).ok()
+    };
+    kept?.kept_on_solidcore
+}
+
 /// Inspect a design's component link paths and authored content SHA-256 fingerprint in a single
 /// pass over its bytes.
 ///
