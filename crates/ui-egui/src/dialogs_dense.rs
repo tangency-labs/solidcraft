@@ -1875,18 +1875,39 @@ pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<Str
 }
 
 /// The windows besides Extrude whose Name row is shown while the feature is made (#18668),
-/// those of construction geometry among them (#32836).
+/// those of construction geometry among them (#32836). A window that is not here still shows the
+/// row when its feature is edited.
 /// Hole is left out: its window is already as tall as it can be without pushing its refusals out of
 /// view.
 pub(super) fn names_when_new(d: &Dialog) -> bool {
     if d.editing.is_some() {
         return false;
     }
-    // Mirrored components are placements, with no feature to name.
-    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+    // Mirrored and patterned components are placements, with no feature to name.
+    if d.pattern_uses_components() {
         return false;
     }
-    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. } | Kind::Rib { .. }) || names_construction(d)
+    matches!(
+        d.kind,
+        Kind::Fillet { .. }
+            | Kind::Shell { .. }
+            | Kind::Mirror
+            | Kind::OffsetFaces { .. }
+            | Kind::Rib { .. }
+            | Kind::Revolve { .. }
+            | Kind::Sweep { .. }
+            | Kind::Loft { .. }
+            | Kind::Pipe { .. }
+            | Kind::Emboss { .. }
+            | Kind::PatternRect { .. }
+            | Kind::PatternCirc { .. }
+            | Kind::PathPattern { .. }
+            | Kind::Combine { .. }
+            | Kind::Split { .. }
+            | Kind::Thread { .. }
+            | Kind::Draft { .. }
+            | Kind::Scale { .. }
+    ) || names_construction(d)
 }
 
 /// The construction plane, axis and point windows (#32836): what they make is found again by

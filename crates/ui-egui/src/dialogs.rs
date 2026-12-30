@@ -12099,6 +12099,12 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     apply_keep_removed(d, &mut cmds);
     apply_body_name(app, d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
+    if dense::names_when_new(d) {
+        // One name is for one feature: of several made at once, the first takes it (#18668).
+        for map in cmds.iter_mut().skip(1).filter_map(|(_, params)| params.as_object_mut()) {
+            map.remove("name");
+        }
+    }
     for (command, params) in &mut cmds {
         crate::sketch_tools::projection_policy(app, command, params);
         crate::sketch_palette::construction_policy(app, command, params);
@@ -12281,6 +12287,8 @@ fn feature_dialog_rename(app: &SolveApp, d: &mut Dialog) -> Result<Option<String
     let extrude = matches!(d.kind, Kind::Extrude { .. });
     let key = if extrude { "name" } else { "feature_edit_name" };
     if !extrude && d.editing.is_none() && !dense::names_when_new(d) {
+        // A name typed before the window turned to components goes nowhere.
+        d.extra.remove(key);
         return Ok(None);
     }
     let name = d.extra.remove(key).and_then(|v| v.as_str().map(|n| n.trim().to_string())).unwrap_or_default();

@@ -3016,6 +3016,73 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
     }
 }
 
+/// #18668: the other feature windows have the Name row while the feature is made, and patterned
+/// components, which are placements without a feature, have none.
+#[test]
+fn more_feature_windows_have_a_name_row_as_the_feature_is_made() {
+    for command in [
+        "solid.revolve",
+        "solid.sweep",
+        "solid.loft",
+        "solid.pipe",
+        "solid.emboss",
+        "solid.pattern.rectangular",
+        "solid.pattern.circular",
+        "solid.pattern.path",
+        "solid.combine",
+        "solid.split_body",
+        "solid.thread",
+        "solid.draft",
+        "solid.scale",
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        // Tall enough for the longest of them without scrolling.
+        h.call("ui.resize", json!({"width": 1600, "height": 1600}));
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.start(command);
+        h.frames(8);
+        assert!(h.app.dialog.is_some(), "{command}: a window");
+        assert!(crate::scenario::handle_at("dialog:Name").is_some(), "{command}: a Name row");
+        if command == "solid.pattern.circular" {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].accept = crate::selection::OCCURRENCES;
+            d.extra.insert("feature_edit_name".into(), json!("Ring"));
+            h.frames(3);
+            assert!(crate::scenario::handle_at("dialog:Name").is_none(), "patterned components have no feature to name");
+        }
+    }
+}
+
+/// #18668: a name typed in Combine and in Circular Pattern is the new feature's.
+#[test]
+fn combine_and_a_pattern_take_the_name_typed_as_they_are_made() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [20, 10, 5], "operation": "new"})).unwrap();
+    let body = |name: &str| solidcraft_engine::Sel::Body { name: name.into() };
+    h.app.start("solid.combine");
+    h.frames(8);
+    let d = h.app.dialog.as_mut().expect("the combine window");
+    d.inputs[0].items = vec![body("Body1")];
+    d.inputs[1].items = vec![body("Body2")];
+    d.extra.insert("feature_edit_name".into(), json!(" Both "));
+    h.frames_after_preview(6);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Both"));
+
+    h.app.start("solid.pattern.circular");
+    h.frames(8);
+    let d = h.app.dialog.as_mut().expect("the pattern window");
+    d.inputs[0].items = vec![body("Body1")];
+    d.inputs[1].items = vec![solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None }];
+    d.extra.insert("feature_edit_name".into(), json!("Ring"));
+    h.frames_after_preview(6);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Ring"));
+}
+
 /// #32836: the construction plane, axis and point windows have the Name row too, and what they
 /// make takes the name typed there.
 #[test]
