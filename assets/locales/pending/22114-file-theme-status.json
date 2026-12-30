@@ -300,16 +300,16 @@
     "prefs.plugins_folder_failed": "پوشهٔ افزونه‌ها ساخته نشد: {error}",
     "prefs.theme_follow_loaded": "فایل پوسته دوباره بارگذاری شد: {name}",
     "prefs.theme_follow_failed": "فایل پوسته اعمال نشد: {error} (آخرین پوستهٔ معتبر فعال می‌ماند)",
-    "prefs.theme_export_failed": "برون‌برد پوسته: {error}",
+    "prefs.theme_export_failed": "خروجی‌گیری پوسته: {error}",
     "prefs.theme_imported": "پوسته وارد شد: {name}",
     "prefs.theme_import_failed": "وارد کردن پوسته: {error}",
     "prefs.theme_follow_refused": "پیروی از فایل پوسته: {error}",
     "prefs.named_font_unreadable": "قلم `{name}` خوانده نشد",
-    "library.export_design_changed": "طراحی مورد برون‌برد به کتابخانه هنگام انتخاب مقصد تغییر کرد",
+    "library.export_design_changed": "طراحیِ در حال خروجی‌گیری به کتابخانه هنگام انتخاب مقصد تغییر کرد",
     "library.saved": "تعریف‌های قابل استفادهٔ مجدد ذخیره‌شده: {count}. طراحی تغییری نکرده است.",
-    "library.opened": "{name} باز شد (ورودی‌ها: {count})",
+    "library.opened": "{name} باز شد ({count} مدخل)",
     "delete.check_failed": "حذف قابل بررسی نبود",
-    "feature_edit.failed": "ویرایشگر عملیات آماده نشد: {error}"
+    "feature_edit.failed": "ویرایشگر ویژگی آماده نشد: {error}"
   },
   "fi": {
     "file.downloaded": "Ladattu: {name}",
