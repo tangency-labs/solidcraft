@@ -2020,6 +2020,8 @@ fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Optio
     };
     let search = attempts::run("app.fit.fillet_max", || -> Result<FitSearch> {
         let widest = largest_that_measures_within(body, radius, hint, blend, rounds.budget())?;
+        // With no rounds left to try it is not known whether these only cut across: the second search
+        // below then tries none, and this body, with its radius, is kept.
         let off = match &widest.found {
             Some((r, rounded)) => {
                 leaves_a_sliver(body, rounded)?
