@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use cad_geom::det::DetMath;
 use cad_geom::lean_geom::GuideProfile;
 use cad_geom::vec_geom::moved_distance;
+use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{AcceptedInstallation, CableRoute, RouteAnchor, RouteSection};
 use solidcraft_feature_route::shape::{
@@ -31,7 +32,7 @@ use crate::schema::route_check::{
     MAX_ANCHORS, MOTION_KEYS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteDisplacement, RouteJointValues,
     RouteLength, RouteOverlap, RoutePathBendRisk, RoutePose, RouteRibbon, RouteRibbonBend, RouteRibbonTwist, RouteRibbonUnlaid, RouteRounded,
     RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample,
-    RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded, RouteWallSample,
+    RouteSolvedVerdict, RouteTurn, RouteTurnBelowRadius, RouteUnresolved, RouteUnrounded, RouteWallSample,
 };
 use crate::{EngineError, Result, Session, Vec3};
 
@@ -94,7 +95,8 @@ pub(crate) const DOC: &str = "Check one saved flexible cable in a wiring harness
      {samples: [{result: solved, sample, tightest_mm} | {result: unfitted, sample} (no sweep arcs; radius unknown) | {result: too_short, sample, first, last, deficit_mm} | {result: unsettled, \
      sample, residual_mm} | {result: straightened, sample, span, anchor} | {result: wall_refused, sample, reason}], \
      tightest: {sample, span, radius_mm, at} or null, min_bend_radius_mm? (with a saved target), poses_below_radius? (with `radius` or a saved minimum, \
-     solved samples only; a missing or zero count does not clear unsolved or unreached poses), self_contact? (with an \
+     solved samples only; a missing or zero count does not clear unsolved or unreached poses), turn_below_radius? {sample, span} (with `installed`: \
+     the first pose counted because a tied span's end directions require a tighter bend than the limit but no sweep arc shows it), self_contact? (with an \
      od: {sample, distance_mm, at} or null)}, solved_interference? (with `solved_against`) {samples: [{sample, requested: [{joint, \
      values}], reached: [{joint, values}], unbuilt?: why no cable body stands at the pose, parts: [{part, body, result: overlap|no_overlap|\
      uncertain|unchecked, reason?, volume_mm3?}]}] (every pose the motion reached; past `stopped_at` none were visited), decided, \
@@ -873,6 +875,19 @@ fn guide_shortfall(deficit_mm: f64) -> String {
     }
 }
 
+/// A sweep can fit a shallow bend as a line. If all radii were at least R, the
+/// tangent could turn by at most length / R. Only two ties fix the span's length.
+fn turn_below_radius(anchors: &[ShapeAnchor], lengths: &[f64], limit: f64) -> Option<usize> {
+    anchors.array_windows().zip(lengths).position(|([a, b], &length)| {
+        if a.hold != Hold::Tied || b.hold != Hold::Tied || length == 0.0 {
+            return false;
+        }
+        let (Some(from), Some(to)) = (a.direction, b.direction) else { return false };
+        // As for a straight-through tie, ignore turns within 1e-9 radians of zero.
+        angle_between(from.into(), to.into(), EFF_ZERO_SQ).is_some_and(|turn| turn > 1e-9 && turn * limit > length)
+    })
+}
+
 /// Solve each pose from the installation or follow the last successful solve. Both modes
 /// place the support at the pose reached and use the same shape for bends and overlap.
 #[allow(clippy::too_many_arguments)]
@@ -905,6 +920,7 @@ fn shapes(
     // measurement and the legacy discrete comparison unchanged.
     let below_limit = radius.map(|r| if installed { r - 1e-9 * r } else { r });
     let mut below = 0;
+    let mut first_turn = None;
     let mut contact: Option<RouteSelfContact> = None;
     let mut wall_samples = (!supports.is_empty()).then(Vec::new);
     for (sample, (points, dirs)) in sampled.iter().zip(directions).enumerate() {
@@ -938,13 +954,18 @@ fn shapes(
         match solved {
             PoseSolved::Leaned { shape: solved, contact: touch } => {
                 let bend = if installed { solved.tightest_sweep_bend() } else { Ok(solved.tightest().map(|b| (b.span, b.radius_mm, b.at))) };
-                if let Ok(Some((span, radius_mm, at))) = bend {
-                    if below_limit.is_some_and(|r| radius_mm < r) {
+                if let (Ok(measured), Some(limit)) = (bend, below_limit) {
+                    if measured.is_some_and(|(_, r, _)| r < limit) {
+                        below += 1;
+                    } else if installed && let Some(span) = turn_below_radius(&anchors, lengths, limit) {
+                        first_turn.get_or_insert(RouteTurnBelowRadius { sample, span });
                         below += 1;
                     }
-                    if tightest.as_ref().is_none_or(|t| radius_mm < t.radius_mm) {
-                        tightest = Some(RouteBend { sample, span, radius_mm, at: world(at) });
-                    }
+                }
+                if let Ok(Some((span, radius_mm, at))) = bend
+                    && tightest.as_ref().is_none_or(|t| radius_mm < t.radius_mm)
+                {
+                    tightest = Some(RouteBend { sample, span, radius_mm, at: world(at) });
                 }
                 // The one cable's displacement from where it was accepted: the farthest any
                 // point of the accepted shape lies from this pose's shape (the poses' own
@@ -1022,6 +1043,7 @@ fn shapes(
             tightest,
             min_bend_radius_mm: None,
             poses_below_radius: radius.map(|_| below),
+            turn_below_radius: first_turn,
             self_contact: od.map(|_| contact),
             followed_accepted,
             wall: wall_samples,

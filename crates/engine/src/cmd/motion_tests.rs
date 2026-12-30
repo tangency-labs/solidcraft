@@ -6965,6 +6965,78 @@ fn installed_cable_checks_the_same_bends_as_the_swept_solid() {
     }
 }
 
+#[test]
+fn installed_cable_turn_keeps_a_wider_sweep_arc_and_skips_sliding_lengths() {
+    let mut s = Session::default();
+    // A 120 mm arc of R1000 ending along X, then a 10 mm span turning 0.0318 rad.
+    // Only the second needs a radius below 400. The sweep fits it as a line.
+    let (s1, c1) = 0.12_f64.det_sin_cos();
+    let (s2, c2) = 0.0318_f64.det_sin_cos();
+    let r = 10.0 / 0.0318;
+    let mut anchors = json!([
+        {"occurrence":"root", "point":[-1000.0*s1,1000.0*(c1-1.0),0], "direction":[c1,s1,0]},
+        {"occurrence":"root", "point":[0,0,0], "direction":[1,0,0]},
+        {"occurrence":"root", "point":[r*s2,r*(c2-1.0),0], "direction":[c2,-s2,0]}
+    ]);
+    run(&mut s, "route.create", json!({"name":"Cable", "anchors":anchors, "lengths":[120,10], "min_bend_radius":400}));
+    let mut check = json!({"route":"Cable", "installed":true, "current_pose":true});
+    let report = run(&mut s, "route.check", check.clone());
+    let shape = &report["shape"];
+    assert_eq!(shape["tightest"]["span"], 0, "{report}");
+    assert!(shape["tightest"]["radius_mm"].as_f64().is_some_and(|r| r > 400.0));
+    assert_eq!(shape["poses_below_radius"], 1, "{report}");
+    assert_eq!(shape["turn_below_radius"], json!({"sample":0, "span":1}));
+    // Both tests now find the same pose. Count it once, using the measured arc.
+    check["radius"] = json!(2000);
+    let both = run(&mut s, "route.check", check.clone());
+    assert_eq!(both["shape"]["poses_below_radius"], 1);
+    assert_eq!(both["shape"]["tightest"], shape["tightest"]);
+    assert!(both["shape"].get("turn_below_radius").is_none());
+    // A sliding eye holds only the sum. The last span gets more than its nominal
+    // 1 mm, so comparing that 1 mm with the 6.36 mm needed at R200 would be wrong.
+    anchors[1]["slides"] = json!(true);
+    run(&mut s, "route.edit", json!({"route":"Cable", "anchors":anchors, "lengths":[129,1]}));
+    check["radius"] = json!(200);
+    let sliding = run(&mut s, "route.check", check);
+    assert_eq!(sliding["shape"]["poses_below_radius"], 0, "{sliding}");
+    assert!(sliding["shape"].get("turn_below_radius").is_none());
+}
+
+#[test]
+fn installed_cable_turn_counts_each_pose_once_as_a_clamp_rotates() {
+    let mut s = arm();
+    // The end on the axis turns in place. At +0.6°, 0° and -0.6° the difference
+    // in directions is 0.0215, 0.032 and 0.0425 rad. R400 allows 10/400 = 0.025.
+    let (sin, cos) = 0.016_f64.det_sin_cos();
+    let anchors = json!([
+        {"occurrence":"A", "point":[-10.0*sin/0.016,0,12], "direction":[cos,sin,0]},
+        {"occurrence":"B", "point":[0,0,12], "direction":[cos,-sin,0]}
+    ]);
+    run(&mut s, "route.create", json!({"name":"Cable", "anchors":anchors, "lengths":[10], "min_bend_radius":400}));
+    let report = run(&mut s, "route.check", json!({"route":"Cable", "installed":true, "joint":"Turn", "from":0.6, "to":-0.6, "samples":3}));
+    let shape = &report["shape"];
+    assert_eq!(shape["tightest"]["sample"], 2, "{report}");
+    assert_eq!(shape["poses_below_radius"], 2, "{report}");
+    assert_eq!(shape["turn_below_radius"], json!({"sample":1, "span":0}));
+}
+
+#[test]
+fn installed_cable_turn_distinguishes_a_straight_span_from_an_unsolved_one() {
+    for (direction, result, count) in [([1, 0, 0], "solved", Some(0)), ([0, 1, 0], "straightened", None)] {
+        let mut s = Session::default();
+        let anchors = json!([
+            {"occurrence":"root", "point":[0,0,0], "direction":[1,0,0]},
+            {"occurrence":"root", "point":[10,0,0], "direction":direction}
+        ]);
+        run(&mut s, "route.create", json!({"name":"Cable", "anchors":anchors, "lengths":[10], "min_bend_radius":400}));
+        let report = run(&mut s, "route.check", json!({"route":"Cable", "installed":true, "current_pose":true}));
+        let shape = &report["shape"];
+        assert_eq!(shape["samples"][0]["result"], result, "{report}");
+        assert_eq!(shape["poses_below_radius"].as_u64(), count, "{report}");
+        assert!(shape.get("turn_below_radius").is_none());
+    }
+}
+
 /// R20 at rest: a 10π cut turning through 90° between perpendicular clamps. A check
 /// against R25 must flag the bend and one against R15 must pass, on the same installation.
 #[test]

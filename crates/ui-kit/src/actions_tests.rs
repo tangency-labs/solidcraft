@@ -75,6 +75,8 @@ fn footer_clicks_and_keyboard_respect_validation_and_editor_focus() {
         });
         frame(&ctx, key(egui::Key::Enter), |ui| action = footer(ui, "OK", "Cancel", enabled, Footer::default()));
         assert_eq!(action, if enabled { Action::Ok } else { Action::None });
+        frame(&ctx, key(egui::Key::Enter), |ui| action = footer(ui, "OK", "Cancel", true, Footer::default()));
+        assert_eq!(action, Action::None, "holding Enter cannot submit even if OK just became enabled");
         frame(&ctx, key(egui::Key::Escape), |ui| action = footer(ui, "OK", "Cancel", enabled, Footer::default()));
         assert_eq!(action, Action::Cancel);
         frame(&ctx, vec![], |ui| {
@@ -133,6 +135,17 @@ fn enter_leaving_a_number_field_does_not_also_apply_the_form() {
         assert!(ctx.input(|i| i.key_pressed(egui::Key::Enter)), "an explicit host handler can still read Enter");
         assert_eq!(run(vec![enter(false), enter(true)]), (expected, Action::Ok), "a fresh Enter can apply immediately");
         assert_eq!(run(vec![enter(true)]), (expected, Action::None), "holding Enter is not another press");
+
+        // Reopen without typing. Holding the key that ends the edit must not submit on the next frame.
+        run(vec![enter(false)]);
+        run(pointer(at, true));
+        run(pointer(at, false));
+        run(vec![]);
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        for pressed in [true, true, false] {
+            assert_eq!(run(vec![enter(pressed)]), (expected, Action::None), "{handle}: Enter in an unchanged field");
+        }
+        assert!(ctx.memory(|m| m.focused().is_none()));
     }
 }
 

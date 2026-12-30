@@ -21,14 +21,14 @@ pub(crate) fn show(app: &mut crate::SolveApp, ui: &mut egui::Ui) {
         let cut_length = d.cut_length;
         host.show(fields(d, &mut controls, units, decimals));
         if d.cut_length != cut_length {
-            d.length_edited();
+            d.length_edited(cut_length);
         }
         controls.commit(d);
         if d.flexible && !d.pulls.is_empty() {
             pull(host, d);
         }
         if let Some(error) = &d.error {
-            host.show([Field::error_status("cable_error", &tr_diagnostic(error))]);
+            host.note([Field::error_status("cable_error", &tr_diagnostic(error))]);
         }
         if d.busy {
             host.show([Field::status("cable_busy", tr!("ui.cable.busy"))]);
@@ -37,7 +37,10 @@ pub(crate) fn show(app: &mut crate::SolveApp, ui: &mut egui::Ui) {
                 host.show([Field::value("length", tr!("ui.length"), &format_length(length, units, decimals))]);
             }
             if let Some(report) = &d.report {
-                diagnostics(host, report, units, decimals, None);
+                diagnostics(host, report, units, decimals, d.od, None);
+                if d.flexible && d.against.is_empty() && d.motion.is_none() {
+                    host.show([Field::status("not_checked", tr!("ui.cable.not_checked"))]);
+                }
             }
         }
         if !d.anchors.is_empty() && host.expanded("anchor_settings", tr!("ui.cable.anchor_settings"), d.anchors.iter().any(|a| a.point.is_none())) {
@@ -152,8 +155,14 @@ pub(crate) fn fields<'a>(d: &'a mut CableDraft, controls: &'a mut Controls, unit
         .enabled(picking || d.anchors.len() < MAX_ANCHORS),
         Field::hint("pick_hint", hint),
     ];
+    if d.pick == Pick::Point && d.anchors.len() > 2 {
+        rows.push(Field::hint("correct_pick", tr!("ui.cable.correct_pick")));
+    }
     if flexible {
         rows.push(Field::numeric("cut_length", dimension(tr!("ui.cable.cut"), &mut d.cut_length, units, decimals)).target("cable:cut_length"));
+        if d.anchors.len() > 2 {
+            rows.push(Field::hint("redistribute", tr!("ui.cable.redistribute")));
+        }
     }
     if let Some(od) = &mut d.od {
         rows.push(Field::numeric("od", dimension(tr!("ui.diameter"), od, units, decimals)).target("cable:od"));
@@ -161,9 +170,11 @@ pub(crate) fn fields<'a>(d: &'a mut CableDraft, controls: &'a mut Controls, unit
         // An existing path may not specify stock. Don't invent a diameter on rename.
         rows.push(Field::toggle("add_diameter", tr!("ui.diameter"), &mut controls.diameter).target("cable:add_diameter"));
     }
-    rows.push(Field::toggle("limit", tr!("ui.cable.limit"), &mut controls.limit).target("cable:limit"));
+    let limit = if flexible { tr!("ui.cable.check_limit") } else { tr!("ui.cable.limit") };
+    rows.push(Field::toggle("limit", limit, &mut controls.limit).target("cable:limit"));
     if let Some(radius) = &mut d.min_bend_radius {
-        rows.push(Field::numeric("min_bend_radius", dimension(tr!("ui.radius"), radius, units, decimals)).target("cable:min_bend_radius"));
+        let field = Field::numeric("min_bend_radius", dimension(tr!("ui.radius"), radius, units, decimals)).target("cable:min_bend_radius");
+        rows.push(if flexible { field.with_help(tr!("ui.cable.limit_help")) } else { field });
     }
     if flexible {
         let saved = d.guide.as_ref().and_then(|v| v.get("state")).and_then(Value::as_str);
@@ -222,11 +233,14 @@ fn pull(host: &mut impl ToolBody, d: &mut CableDraft) {
 pub(crate) fn anchors(host: &mut impl ToolBody, d: &mut CableDraft, units: &str, decimals: u8) {
     let count = d.anchors.len();
     let mut remove = None;
+    if d.anchors.iter().any(|a| !a.path.is_empty()) {
+        host.show([Field::hint("attachment", tr!("ui.cable.attachment"))]);
+    }
     for (i, a) in d.anchors.iter_mut().enumerate() {
         let part = if a.point.is_none() {
             tr!("ui.cable.broken")
         } else if a.path.is_empty() {
-            tr!("ui.cable.root")
+            tr!("ui.cable.world")
         } else {
             &a.label
         };
@@ -349,7 +363,7 @@ fn motion(host: &mut impl ToolBody, d: &mut CableDraft, session: &Session, decim
         host.note([Field::error_status("motion_error", &tr_diagnostic(error))]);
     } else if let Some(report) = &d.motion {
         let check_parts = d.flexible && !d.against.is_empty();
-        diagnostics(host, report, units, decimals, Some(Sampling { requested, study_steps, check_parts }));
+        diagnostics(host, report, units, decimals, d.od, Some(Sampling { requested, study_steps, check_parts }));
     }
 }
 
@@ -445,7 +459,7 @@ fn failures(samples: &[Value]) -> (usize, Option<&Value>, usize, Option<&Value>)
     (short.clone().count(), short.max_by(|a, b| deficit(a).total_cmp(&deficit(b))), other.clone().count(), other.next())
 }
 
-fn diagnostics(host: &mut impl ToolBody, report: &Value, units: &str, decimals: u8, motion: Option<Sampling>) {
+fn diagnostics(host: &mut impl ToolBody, report: &Value, units: &str, decimals: u8, od: Option<f64>, motion: Option<Sampling>) {
     let length = |v: &Value| v.as_f64().map_or_else(|| "—".to_owned(), |mm| format_length(mm, units, decimals));
     let count = report["samples"].as_u64().unwrap_or_default();
     let mut incomplete = count == 0
@@ -536,17 +550,29 @@ fn diagnostics(host: &mut impl ToolBody, report: &Value, units: &str, decimals: 
             incomplete = true;
             host.show([Field::warning("cold", tr!("ui.cable.cold"))]);
         }
+        let turn = shape.get("turn_below_radius");
         let bend = &shape["tightest"];
         if bend.is_object() {
             let radius = length(&bend["radius_mm"]);
-            if motion.is_some() {
-                host.show([Field::status(
-                    "bend",
-                    &tr!("ui.cable.bend", radius = &radius, span = &number(&bend["span"]), sample = &sample_label(motion, &bend["sample"])),
-                )]);
+            let span = number(&bend["span"]);
+            if turn.is_some() || motion.is_some() {
+                let sample = sample_label(motion, &bend["sample"]);
+                let text = if turn.is_some() {
+                    tr!("ui.cable.fitted_bend", radius = &radius, span = &span, sample = &sample)
+                } else {
+                    tr!("ui.cable.bend", radius = &radius, span = &span, sample = &sample)
+                };
+                host.show([Field::status("bend", &text)]);
             } else {
                 host.show([Field::value("tightest", tr!("ui.cable.tightest"), &radius)]);
             }
+            if bend["radius_mm"].as_f64().zip(od).is_some_and(|(r, diameter)| r < diameter / 2.0) {
+                host.show([Field::warning("body_fold", &tr!("ui.cable.body_fold", span = &span))]);
+            }
+        }
+        if let Some(turn) = turn {
+            let sample = sample_label(motion, &turn["sample"]);
+            host.show([Field::warning("turn_limit", &tr!("ui.cable.turn_limit", sample = &sample, span = &number(&turn["span"])))]);
         }
         if let Some(below) = shape["poses_below_radius"].as_u64().filter(|n| *n > 0) {
             let limit = length(&shape["min_bend_radius_mm"]);
@@ -568,7 +594,9 @@ fn diagnostics(host: &mut impl ToolBody, report: &Value, units: &str, decimals: 
     }
     if let Some(sampling) = motion.filter(|m| m.check_parts) {
         incomplete |= !report["shape"].is_object();
-        incomplete |= !interference(host, &report["solved_interference"], count, !incomplete, sampling);
+        incomplete |= !interference(host, report, count, !incomplete, sampling);
+    } else if motion.is_some() && report["shape"].is_object() {
+        host.show([Field::status("not_checked", tr!("ui.cable.not_checked"))]);
     }
     if incomplete {
         host.show([Field::warning("incomplete", tr!("ui.cable.incomplete"))]);
@@ -589,19 +617,27 @@ fn diagnostics(host: &mut impl ToolBody, report: &Value, units: &str, decimals: 
 
 /// One real overlap is worth reporting even when other poses or pairs failed.
 /// The opposite claim requires the full set of requested, decided pairs.
-fn interference(host: &mut impl ToolBody, check: &Value, count: u64, motion_complete: bool, sampling: Sampling) -> bool {
+fn interference(host: &mut impl ToolBody, report: &Value, count: u64, motion_complete: bool, sampling: Sampling) -> bool {
+    let check = &report["solved_interference"];
     let poses = entries(check, "samples");
     // The engine checks coverage after expanding occurrences: a parent and child
     // may name the same body. Require a decision for every pair at every pose.
     let bodies = poses.first().map_or(0, |p| entries(p, "parts").len());
     let mut complete = poses.len() as u64 == count && bodies > 0 && check["undecided"] == 0;
     let mut overlap = None;
+    let mut unbuilt = None;
     let mut reason = None;
     let mut pairs = 0_u64;
     for (sample, pose) in poses.iter().enumerate() {
         let parts = entries(pose, "parts");
         complete &= pose["sample"] == sample && parts.len() == bodies && pose["unbuilt"].is_null();
-        reason = reason.or_else(|| pose["unbuilt"].as_str());
+        // An unsolved pose has no body either. Only call it a build failure
+        // when a centreline was actually solved and fitted at this sample.
+        if let Some(why) = pose["unbuilt"].as_str()
+            && report["shape"]["samples"][sample]["result"] == "solved"
+        {
+            unbuilt.get_or_insert((&pose["sample"], why));
+        }
         for part in parts {
             pairs += 1;
             match part["result"].as_str() {
@@ -628,8 +664,13 @@ fn interference(host: &mut impl ToolBody, check: &Value, count: u64, motion_comp
     if let Some(n) = check["undecided"].as_u64().filter(|n| *n > 0) {
         host.show([Field::warning("undecided", &tr!("ui.cable.undecided", count = &n.to_string()))]);
     }
+    if let Some((index, why)) = unbuilt {
+        let sample = sample_label(Some(sampling), index);
+        // Keep the kernel detail available without pushing the coverage verdict off the panel.
+        host.show([Field::warning("unbuilt", &tr!("ui.cable.sample_unbuilt", sample = &sample)).with_help(&tr_diagnostic(why))]);
+    }
     if let Some(why) = reason {
-        host.show([Field::warning("unbuilt", &tr_diagnostic(why))]);
+        host.show([Field::warning("pair_reason", &tr_diagnostic(why))]);
     }
     complete
 }
@@ -638,6 +679,46 @@ fn interference(host: &mut impl ToolBody, check: &Value, count: u64, motion_comp
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cable_diagnostics_keep_bends_body_builds_and_part_checks_separate() {
+        struct Host(Vec<String>);
+        impl ToolBody for Host {
+            fn picks(&mut self, _: crate::dialogs::tool_body::Picks<'_>) {}
+            fn fields(&mut self, fields: Vec<Field<'_>>) {
+                for field in fields {
+                    if field.id == "unbuilt" {
+                        assert_eq!(field.help, Some("sweep failed"));
+                    }
+                    self.0.push(field.id.to_owned());
+                }
+            }
+        }
+        crate::i18n::install();
+        let shown = |report: &Value, check_parts| {
+            let mut host = Host(Vec::new());
+            let motion = Sampling { requested: 2, study_steps: None, check_parts };
+            diagnostics(&mut host, report, "mm", 2, Some(8.0), Some(motion));
+            host.0
+        };
+        let mut report = json!({"samples":2, "shape":{
+            "samples":[{"sample":0,"result":"solved"},{"sample":1,"result":"solved"}],
+            "turn_below_radius":{"span":0,"sample":0},"poses_below_radius":1,"min_bend_radius_mm":400
+        }});
+        assert_eq!(shown(&report, false), ["turn_limit", "below", "not_checked", "reached"]);
+        report["shape"] = json!({"samples":[{"sample":0,"result":"solved"},{"sample":1,"result":"solved"}],
+            "tightest":{"radius_mm":3.5,"span":1,"sample":1}});
+        report["solved_interference"] = json!({"decided":1,"undecided":1,"samples":[
+            {"sample":0,"parts":[{"result":"overlap","part":"Tab","body":"Bolt"}]},
+            {"sample":1,"unbuilt":"sweep failed","parts":[]}
+        ]});
+        let rows = shown(&report, true);
+        assert_eq!(rows, ["bend", "body_fold", "overlap", "undecided", "unbuilt", "incomplete", "reached"]);
+        report["shape"]["samples"][1]["result"] = json!("unsettled");
+        let rows = shown(&report, true);
+        assert!(rows.iter().any(|id| id == "shape_failure"));
+        assert!(!rows.iter().any(|id| id == "unbuilt" || id == "no_overlap"));
+    }
 
     #[test]
     fn unresolved_poses_do_not_hide_the_largest_known_shortage() {

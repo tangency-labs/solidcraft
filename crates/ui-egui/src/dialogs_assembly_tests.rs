@@ -528,8 +528,8 @@ fn cable_route_tries_a_guide_without_placing_it_and_checks_the_picked_part() {
     for point in [Vec3::new(120.0, -2.0, 10.0), Vec3::new(160.0, 25.0, 10.0)] {
         d.pick_point(Vec::new(), "root".into(), point);
     }
-    d.cut_length = 56.0;
-    d.length_edited();
+    let previous = std::mem::replace(&mut d.cut_length, 56.0);
+    d.length_edited(previous);
     let edge = Vec3::new(140.0, 8.0, 10.0);
     d.pick = crate::cable_route::Pick::Guide;
     d.hover_edge(Some(edge));
@@ -564,8 +564,8 @@ fn cable_route_refuses_short_stock_and_a_failed_body_without_leaving_a_route() {
     let ctx = egui::Context::default();
     let tick = |app: &mut SolveApp| crate::cable_route::tick(app, &ctx);
     let d = app.cable_route.as_mut().unwrap();
-    d.cut_length = 95.0;
-    d.length_edited();
+    let previous = std::mem::replace(&mut d.cut_length, 95.0);
+    d.length_edited(previous);
     tick(&mut app);
     let d = app.cable_route.as_mut().unwrap();
     assert!(!d.can_apply() && d.spans.is_empty());
@@ -576,11 +576,14 @@ fn cable_route_refuses_short_stock_and_a_failed_body_without_leaving_a_route() {
     tick(&mut app);
     let d = app.cable_route.as_mut().unwrap();
     assert!(d.can_apply(), "the sharp path itself is valid: {:?}", d.error);
+    let line = d.spans.clone();
     d.apply();
     tick(&mut app);
     tick(&mut app);
     let d = app.cable_route.as_mut().unwrap();
     assert!(d.error.as_deref().is_some_and(|e| e.contains("without rounding")), "{:?}", d.error);
+    assert!(d.error.as_deref().unwrap().contains("Could not build the cable body"));
+    assert!(d.report.is_some() && !line.is_empty() && d.spans == line);
     assert!(!d.can_apply() && !d.applying && !d.busy);
     assert_eq!(app.session.doc, before);
     assert_eq!(app.session.undo.len(), undo);
@@ -650,6 +653,37 @@ fn apply_cable(h: &mut crate::scenario::Harness) {
 }
 
 #[test]
+fn cable_route_restoring_the_cut_recovers_draft_pulls_and_pins() {
+    let mut h = cable_harness();
+    crate::cable_route::open(&mut h.app, None);
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.body = false;
+    for x in [-50.0, 50.0] {
+        d.pick_point(Vec::new(), "root".into(), Vec3::new(x, 0.0, 0.0));
+    }
+    d.drag_span(crate::cable_route::Pull { span: 0, fraction: 0.4, point: Vec3::new(-12.0, 0.0, -6.0) });
+    d.release();
+    crate::cable_route::tick(&mut h.app, &h.ctx);
+    let round_trip = |h: &mut crate::scenario::Harness| {
+        for length in [111.0, 110.0] {
+            let d = h.app.cable_route.as_mut().unwrap();
+            let previous = std::mem::replace(&mut d.cut_length, length);
+            d.length_edited(previous);
+            crate::cable_route::tick(&mut h.app, &h.ctx);
+        }
+    };
+    let line = h.app.cable_route.as_ref().unwrap().spans.clone();
+    round_trip(&mut h);
+    let d = h.app.cable_route.as_mut().unwrap();
+    assert_eq!(d.pulls.len(), 1);
+    assert_eq!(d.spans, line);
+    d.pin();
+    round_trip(&mut h);
+    apply_cable(&mut h);
+    assert_eq!(h.app.session.doc.cable_routes[0].lengths.as_deref(), Some([44.0, 66.0].as_slice()));
+}
+
+#[test]
 fn cable_route_metadata_and_no_op_do_not_install_an_existing_cable() {
     let mut h = cable_harness();
     let anchors = json!([{"occurrence":[],"point":[-50,0,0]}, {"occurrence":[],"point":[50,0,0]}]);
@@ -708,6 +742,7 @@ fn cable_route_both_reports_check_the_installed_bends() {
     for report in [&d.report, &d.motion] {
         assert_eq!(report.as_ref().unwrap()["shape"]["poses_below_radius"], 1);
     }
+    assert!(!d.risks.is_empty());
 }
 
 #[test]
@@ -752,6 +787,55 @@ fn cable_route_inserting_after_a_pin_cannot_borrow_from_the_other_side() {
     assert!(route.accepted.is_some());
     for (actual, expected) in route.lengths.as_ref().unwrap().iter().zip([44.0, 33.0, 33.0]) {
         assert!((actual - expected).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn cable_route_restoring_the_cut_keeps_the_ties_for_the_next_pick() {
+    let mut h = cable_harness();
+    let anchors = [0, 10, 40].map(|x| json!({"occurrence":[],"point":[x,0,0]}));
+    let id = h.app.run("route.create", json!({"anchors":anchors,"lengths":[15,30]})).unwrap()["route"].as_u64().unwrap();
+    crate::cable_route::open(&mut h.app, Some(id));
+    for length in [46.0, 45.0] {
+        let d = h.app.cable_route.as_mut().unwrap();
+        let previous = std::mem::replace(&mut d.cut_length, length);
+        d.length_edited(previous);
+        assert!(!d.can_apply() && d.report.is_none() && d.spans.is_empty());
+        crate::cable_route::tick(&mut h.app, &h.ctx);
+    }
+    let d = h.app.cable_route.as_mut().unwrap();
+    d.pick = crate::cable_route::Pick::Point;
+    d.pick_point(Vec::new(), "root".into(), Vec3::new(25.0, 0.0, 0.0));
+    apply_cable(&mut h);
+    // The new anchor bisects the taut 30 mm span. All 5 mm of slack stay before the tie.
+    assert_eq!(h.app.session.doc.cable_routes[0].lengths.as_deref(), Some([15.0, 15.0, 15.0].as_slice()));
+}
+
+#[test]
+fn cable_route_returning_to_a_decimal_cut_after_a_temporary_pick_keeps_the_installation() {
+    let mut h = cable_harness();
+    let anchors = [0, 10, 40].map(|x| json!({"occurrence":[],"point":[x,0,0]}));
+    let id = h.app.run("route.create", json!({"anchors":anchors,"lengths":[15.2,30.4]})).unwrap()["route"].as_u64().unwrap();
+    h.app.run("route.accept", json!({"route":id})).unwrap();
+    let before = h.app.session.doc.clone();
+    for remove_first in [true, false] {
+        crate::cable_route::open(&mut h.app, Some(id));
+        let d = h.app.cable_route.as_mut().unwrap();
+        let previous = std::mem::replace(&mut d.cut_length, 46.0);
+        d.length_edited(previous);
+        d.pick = crate::cable_route::Pick::Point;
+        d.pick_point(Vec::new(), "root".into(), Vec3::new(25.0, 0.0, 0.0));
+        if remove_first {
+            d.remove(2);
+        }
+        // 15.2 + 30.4 rounds one ULP below 45.6.
+        d.cut_length = 45.6;
+        d.length_edited(46.0);
+        if !remove_first {
+            d.remove(2);
+        }
+        apply_cable(&mut h);
+        assert_eq!(h.app.session.doc, before);
     }
 }
 

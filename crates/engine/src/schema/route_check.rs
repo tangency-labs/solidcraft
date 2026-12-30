@@ -235,6 +235,7 @@ pub struct RouteCheckParams {
     pub lengths: Option<Vec<f64>>,
     /// For a saved flexible route, solve each pose from the same installation as Cable body
     /// (cold if none was accepted). Measure the fitted sweep arcs, not discrete node turns.
+    /// Also check whether tied spans can meet their end directions at the minimum radius.
     /// Use the route's own lengths, diameter and support: omit `lengths`, `od`, `wall`, `guide` and `against`.
     /// By default each pose follows the last solved pose instead.
     #[serde(default)]
@@ -627,8 +628,8 @@ pub struct RouteRibbonUnlaid {
 pub struct RouteShape {
     /// Every pose the motion reached.
     pub samples: Vec<RouteShapeSample>,
-    /// The tightest bend over the poses measured, or `null` if none was found. Check `samples`
-    /// for unsolved or unfitted poses before taking `null` for a straight cable.
+    /// The tightest measured bend, or `null` if none was found. With `installed`, the sweep
+    /// can fit a shallow bend as a line. Check `samples` and `turn_below_radius` too.
     pub tightest: Option<RouteBend>,
     /// The largest displacement over all solved poses. The check measures from each node of
     /// the accepted installation to the nearest point on each solved pose's polyline. It does
@@ -641,12 +642,18 @@ pub struct RouteShape {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_bend_radius_mm: Option<f64>,
     /// With `radius` or a saved minimum: how many solved poses bend the cable tighter than
-    /// the minimum. With `installed`, a difference of at most 1e-9 of the minimum counts
-    /// as equality. Omitted for a saved target when no pose solved. A zero or missing count
+    /// the minimum. With `installed`, this includes poses identified by `turn_below_radius`.
+    /// A difference of at most 1e-9 of the minimum counts as equality in that mode.
+    /// Omitted for a saved target when no pose solved. A zero or missing count
     /// is not a verdict on unsolved or unreached poses: read `samples`, `stopped_at`,
     /// `unmoved` and `warnings` before interpreting the count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poses_below_radius: Option<usize>,
+    /// With `installed`: the first pose where no measured bend is below the limit but
+    /// a tied span is too short to turn between its two specified directions at that
+    /// radius. This identifies the span, not the bend's radius or position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_below_radius: Option<RouteTurnBelowRadius>,
     /// With an outside diameter (the call's `od` or the saved route's): the nearest the cable
     /// comes to itself, where two parts of it more than two diameters apart along it lie nearer
     /// than the diameter, or `null`: nowhere on the poses solved (`samples` lists the others).
@@ -698,7 +705,7 @@ pub enum RouteWallSample {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum RouteShapeSample {
-    /// Solved: the tightest bend's radius, in mm (`null`: straight).
+    /// Solved: the tightest measured bend's radius in mm (`null`: no measured bend).
     Solved { sample: usize, tightest_mm: Option<f64> },
     /// The cable settled, but the sweep arcs could not be fitted. Its installed radius
     /// is unknown, not a straight run.
@@ -714,6 +721,15 @@ pub enum RouteShapeSample {
     /// The wall the cable would lean on cannot be held as asked: the reason. The pose has no
     /// solved shape — the wall block says the same.
     WallRefused { sample: usize, reason: String },
+}
+
+/// A fixed-length span whose end directions require a tighter bend than the limit.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteTurnBelowRadius {
+    /// The first such pose, 0 first.
+    pub sample: usize,
+    /// The first such span at that pose, 0 first.
+    pub span: usize,
 }
 
 /// A bend of the solved cable.

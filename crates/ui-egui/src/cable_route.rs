@@ -11,7 +11,7 @@ use solidcraft_engine::doc::{
 };
 use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::schema::route_check::MAX_ANCHORS;
-use solidcraft_engine::{ComputedCommands, Session, kernel::Stop};
+use solidcraft_engine::{ComputedCommands, EngineError, Session, kernel::Stop};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +108,14 @@ struct Layout {
     split: Option<Vec<f64>>,
 }
 
+impl Layout {
+    fn same_cut(&self, length: f64) -> bool {
+        // A typed decimal and the sum of the saved spans can differ by a few
+        // round-off errors. Never round to the panel's display precision.
+        (self.cut_length - length).abs() <= self.cut_length * f64::EPSILON * self.anchors.len() as f64
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Guide {
     #[default]
@@ -158,6 +166,9 @@ pub(crate) struct CableDraft {
     // Only saved stock and an explicit Pin tie off lengths. A new cut is
     // distributed by the engine; previews never turn it into a fixed split.
     split: Option<Vec<f64>>,
+    // A round trip in the length field must not turn a saved or pinned split
+    // into an automatic one on the next pick. This is not an undo history.
+    before_cut: Option<(Layout, Vec<Pull>)>,
     solved_lengths: Vec<f64>,
     saved_guide: Option<Value>,
     guide_choice: Guide,
@@ -212,6 +223,7 @@ impl Default for CableDraft {
             original: Layout::default(),
             suggest_length: true,
             split: None,
+            before_cut: None,
             solved_lengths: Vec::new(),
             saved_guide: None,
             guide_choice: Guide::Original,
@@ -295,11 +307,32 @@ pub(crate) fn escape(app: &mut SolveApp) -> bool {
 }
 
 impl CableDraft {
-    pub(crate) fn length_edited(&mut self) {
+    pub(crate) fn length_edited(&mut self, previous: f64) {
         self.suggest_length = false;
-        self.split = None;
+        if self.split.is_some() || !self.pulls.is_empty() {
+            let layout = Layout { cut_length: previous, ..self.layout() };
+            self.before_cut = Some((layout, std::mem::take(&mut self.pulls)));
+            self.split = None;
+        }
+        self.settled = None;
+        self.pulled_layout = None;
+        if let Some((layout, pulls)) = self.before_cut.take_if(|(layout, _)| layout.same_cut(self.cut_length))
+            && layout.anchors == self.anchors
+            && layout.flexible == self.flexible
+        {
+            self.cut_length = layout.cut_length;
+            self.split = layout.split;
+            self.pulls = pulls;
+            self.pulled_layout = (!self.pulls.is_empty()).then(|| self.layout());
+        } else {
+            self.restore_saved_split();
+        }
+        self.wanted = None;
+        self.check = None;
+        self.applying = false;
+        self.spans.clear();
         self.solved_lengths.clear();
-        self.reset_pull();
+        self.clear_report();
     }
 
     fn layout(&self) -> Layout {
@@ -321,7 +354,18 @@ impl CableDraft {
         Some(lengths[..start].iter().copied().chain(tail).collect())
     }
 
+    // A temporary pick invalidates the pull journal. Removing it and restoring
+    // the saved cut, in either order, still gets the saved ties back.
+    fn restore_saved_split(&mut self) {
+        if self.split.is_none() && self.original.split.is_some() && self.original.same_cut(self.cut_length) && self.original.anchors == self.anchors {
+            self.cut_length = self.original.cut_length;
+            self.split.clone_from(&self.original.split);
+            self.before_cut = None;
+        }
+    }
+
     fn anchors_changed(&mut self) {
+        self.restore_saved_split();
         if let Some(lengths) = self.split_tail() {
             self.split = Some(lengths);
         }
@@ -444,6 +488,7 @@ impl CableDraft {
 
     pub(crate) fn release(&mut self) {
         if let Some(pull) = self.held.take() {
+            self.before_cut = None;
             self.pulls.push(pull);
             self.pulled_layout = Some(self.layout());
         } else if self.before_drag.take().is_some() {
@@ -454,6 +499,7 @@ impl CableDraft {
     }
 
     pub(crate) fn reset_pull(&mut self) {
+        self.before_cut = None;
         self.pulls.clear();
         self.settled = None;
         self.pulled_layout = None;
@@ -562,7 +608,9 @@ impl CableDraft {
                 } else if self.split != self.original.split {
                     params["lengths"] = json!(lengths);
                 }
-            } else if self.route.is_none() || switched || self.cut_length != self.original.cut_length || self.original.anchors.len() != n {
+            } else {
+                // A saved installation always starts with a split. Without it,
+                // even matching the old anchor count need not mean the same ties.
                 params["cut_length"] = json!(self.cut_length);
             }
         } else if switched {
@@ -646,8 +694,24 @@ enum Answer {
     Apply(Box<ComputedCommands>),
 }
 
+// Keep the failing operation across the worker boundary. Do not infer it from
+// a kernel message or translate it on a worker thread.
+enum Failure {
+    Disconnected,
+    Command(EngineError),
+    Install(EngineError),
+    Preview(EngineError),
+    Body(EngineError),
+}
+
+impl From<EngineError> for Failure {
+    fn from(e: EngineError) -> Self {
+        Self::Command(e)
+    }
+}
+
 impl Request {
-    fn compute(self, session: Session, resume: Option<(Value, Option<Value>, usize)>) -> solidcraft_engine::Result<Answer> {
+    fn compute(self, session: Session, resume: Option<(Value, Option<Value>, usize)>) -> Result<Answer, Failure> {
         let cmd = if self.params.get("route").is_some() { "route.edit" } else { "route.create" };
         let stop = session.stop_token();
         let mut batch = session.compute_commands(&[], None)?;
@@ -672,17 +736,17 @@ impl Request {
         let laying_out = self.edge.is_some() || ["anchors", "lengths", "cut_length", "guide"].iter().any(|key| self.params.get(*key).is_some());
         let accept = laying_out && flexible && installed.is_some_and(|r| r.accepted.is_none());
         for pull in self.pulls.iter().skip(done) {
-            batch.execute_step("route.accept", &json!({"route":route, "pull":pull.params()}))?;
+            batch.execute_step("route.accept", &json!({"route":route, "pull":pull.params()})).map_err(Failure::Install)?;
         }
         if self.pulls.is_empty() && accept && self.held.is_none() && !hover {
-            batch.execute_step("route.accept", &p)?;
+            batch.execute_step("route.accept", &p).map_err(Failure::Install)?;
         }
         if self.apply {
             if self.add_body {
-                batch.execute_step("route.body", &p)?;
+                batch.execute_step("route.body", &p).map_err(Failure::Body)?;
             }
             if let Some(id) = route.as_u64() {
-                batch.check_cable_bodies(id)?;
+                batch.check_cable_bodies(id).map_err(Failure::Body)?;
             }
             batch.coalesce_undo(solidcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.label));
             return Ok(Answer::Apply(Box::new(batch)));
@@ -693,7 +757,7 @@ impl Request {
         // Keep read-only checks out of the mutable transaction. They can neither
         // grow its history nor change the pose a later pull starts from.
         let mut view = batch.preview_copy(stop);
-        let shape = view.execute("route.preview", &p)?;
+        let shape = view.execute("route.preview", &p).map_err(Failure::Preview)?;
         let lengths = shape["spans"].as_array().into_iter().flatten().filter_map(|s| s["length_mm"].as_f64()).collect();
         let spans = shape["spans"]
             .as_array()
@@ -728,7 +792,7 @@ impl Request {
 
 struct Running {
     stop: Stop,
-    reply: Receiver<Result<Answer, String>>,
+    reply: Receiver<Result<Answer, Failure>>,
 }
 
 impl Drop for Running {
@@ -749,7 +813,7 @@ impl Running {
         let token = stop.clone();
         let compute = move || {
             let answer = token.within(|| request.compute(scratch, resume));
-            let _ = send.send(answer.map_err(|e| e.to_string()));
+            let _ = send.send(answer);
             ctx.request_repaint();
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -765,12 +829,26 @@ impl Running {
 fn risks(report: &Value) -> Vec<Vec3> {
     let shape = &report["shape"];
     let mut result = Vec::new();
-    if shape["poses_below_radius"].as_u64().is_some_and(|n| n > 0) {
+    // Only the single current pose is drawn. A direction-only violation has
+    // no measured position; its tightest fitted arc may be on a different span.
+    if shape["poses_below_radius"] == 1 && shape["turn_below_radius"].is_null() {
         result.extend(point(&shape["tightest"]["at"]));
     }
     result.extend(point(&shape["self_contact"]["at"]));
     result.extend(point(&report["path_bend_risk"]["at"]));
     result
+}
+
+#[test]
+fn cable_turn_does_not_mark_an_unrelated_fitted_arc() {
+    let mut report = json!({"shape":{
+        "poses_below_radius":1, "turn_below_radius":{"sample":0,"span":1},
+        "tightest":{"sample":0,"span":0,"radius_mm":715.0,"at":[1,2,3]},
+        "self_contact":{"at":[4,5,6]}
+    }});
+    assert_eq!(risks(&report), [Vec3::new(4.0, 5.0, 6.0)]);
+    report["shape"]["turn_below_radius"] = Value::Null;
+    assert_eq!(risks(&report), [Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)]);
 }
 
 impl CableDraft {
@@ -831,8 +909,14 @@ impl CableDraft {
         if let Some(job) = &self.running {
             job.stop.stop();
         }
-        self.clear_report();
-        self.solved_lengths.clear();
+        if request.apply {
+            // Same input: keep the solved centreline if only its body fails.
+            self.motion = None;
+            self.motion_error = None;
+        } else {
+            self.clear_report();
+            self.solved_lengths.clear();
+        }
         self.busy = true;
         self.wanted = Some(request);
     }
@@ -898,7 +982,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(job) = &d.running {
         let result = match job.reply.try_recv() {
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(crate::tr!(app, "cable.failed").to_owned())),
+            Err(TryRecvError::Disconnected) => Some(Err(Failure::Disconnected)),
             Ok(result) => Some(result),
         };
         if let Some(answer) = result {
@@ -925,8 +1009,18 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
                         Err(e) => d.error = Some(e.to_string()),
                     },
                     Err(e) => {
-                        d.spans.clear();
-                        d.error = Some(e);
+                        if !matches!(e, Failure::Body(_)) {
+                            d.clear_report();
+                            d.spans.clear();
+                        }
+                        let reason = |e: EngineError| crate::i18n::tr_diagnostic(&e.to_string());
+                        d.error = Some(match e {
+                            Failure::Disconnected => crate::tr!(app, "cable.failed").to_owned(),
+                            Failure::Command(e) => e.to_string(),
+                            Failure::Install(e) => crate::tr!(app, "ui.cable.install_failed", reason = &reason(e)),
+                            Failure::Preview(e) => crate::tr!(app, "ui.cable.preview_failed", reason = &reason(e)),
+                            Failure::Body(e) => crate::tr!(app, "ui.cable.body_failed", reason = &reason(e)),
+                        });
                     }
                 }
             }

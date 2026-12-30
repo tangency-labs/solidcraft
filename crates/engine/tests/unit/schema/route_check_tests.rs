@@ -183,6 +183,36 @@ fn a_saved_minimum_checks_the_defined_path_without_rounding_or_resizing_it() {
 }
 
 #[test]
+fn installed_cable_turn_warns_without_inventing_a_sweep_radius_or_location() {
+    let mut s = session_at(ParamCheck::Warn);
+    // 160 equal steps turning uniformly from +0.0159 to -0.0159 rad. The chord is
+    // (10/160) sin(160a/2) / sin(a/2), where a = 0.0318/159 is the turn per step.
+    let anchors = json!([
+        {"occurrence":"root", "point":[0,0,0], "direction":[0.9998735976630149,0.01589933006196841,0]},
+        {"occurrence":"root", "point":[9.999573355460589,0,0], "direction":[0.9998735976630149,-0.01589933006196841,0]}
+    ]);
+    s.execute("route.create", &json!({"name":"Cable", "anchors":anchors, "cut_length":10, "od":0.5, "min_bend_radius":400})).unwrap();
+    s.execute("route.accept", &json!({"route":"Cable"})).unwrap();
+    let mut check = json!({"route":"Cable", "current_pose":true, "installed":true});
+    let report = s.execute("route.check", &check).unwrap();
+    let schema = output_schema_for::<RouteChecked>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &report) && report.get("param_warnings").is_none(), "{report}");
+    let shape = &report["shape"];
+    assert_eq!(shape["samples"], json!([{"sample":0, "result":"solved", "tightest_mm":null}]));
+    assert!(shape["tightest"].is_null());
+    // R400 needs at least 400 × 0.0318 = 12.72 mm, but the fitted sweep is a line.
+    assert_eq!(shape["poses_below_radius"], 1, "{report}");
+    assert_eq!(shape["turn_below_radius"], json!({"sample":0, "span":0}));
+    check["radius"] = json!(10.0 / 0.0318);
+    let equal = s.execute("route.check", &check).unwrap();
+    assert_eq!(equal["shape"]["poses_below_radius"], 0, "{equal}");
+    assert!(equal["shape"].get("turn_below_radius").is_none());
+    let discrete = s.execute("route.check", &json!({"route":"Cable", "current_pose":true})).unwrap();
+    assert!(discrete["shape"]["tightest"]["radius_mm"].as_f64().is_some_and(|r| r < 400.0));
+    assert!(discrete["shape"].get("turn_below_radius").is_none());
+}
+
+#[test]
 fn a_bend_target_does_not_clear_a_cable_that_did_not_solve() {
     let mut s = session_at(ParamCheck::Warn);
     // A taut 50 mm cable cannot leave the first anchor perpendicular to its span.
