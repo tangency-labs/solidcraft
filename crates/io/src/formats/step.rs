@@ -29,7 +29,7 @@ pub(super) static KIND: WriteKind = WriteKind {
     reply: "Step",
     label: "STEP",
     extension: "step",
-    takes: &["instance_suffix", "stamp", "visible_only", "writer"],
+    takes: &["instance_suffix", "sketch_curves", "stamp", "visible_only", "writer"],
     thumbnail: false,
     writer: &Writer,
     cadmpeg: Some(Cadmpeg::Step),
@@ -45,7 +45,7 @@ impl FormatReader for Reader {
             let records = crate::cadmpeg_step_records(&text, name).map_err(IoError::Invalid)?;
             crate::records_import_feature(records, name, options.names)?
         } else {
-            crate::step_text_import_feature(&text, name, options.names, options.body_index)?
+            crate::step_text_import_feature(&text, name, options.names, options.body_index, options.step_mode)?
         };
         Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
     }
@@ -56,7 +56,7 @@ struct Writer;
 impl FormatWriter for Writer {
     fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
         what.exact_only()?;
-        let (bytes, notes, _) = crate::export_step_bodies(&what.selected()?, what.name, what.meta, Default::default(), None, None)?;
+        let (bytes, notes, _) = crate::export_step_bodies(&what.selected()?, what.curves, what.name, what.meta, Default::default(), None, None)?;
         Ok((bytes, notes))
     }
 }

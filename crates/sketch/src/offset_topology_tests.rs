@@ -97,6 +97,61 @@ fn convex_legacy_upgrade_preserves_all_reserved_curve_ids() {
     assert_eq!(sk.offsets[0].outputs, made.curves);
 }
 
+/// The right side leans, so it no longer runs smoothly into the arc below it, which ends
+/// `angle` early.
+fn lean(sk: &mut Sketch, r: f64, angle: f64) {
+    let at = Vec2::new(37., -32.) + Vec2::from_angle(-angle) * r;
+    sk.points.iter_mut().find(|p| p.id == "source-p2").unwrap().pos = at;
+}
+
+/// A corner in an outline that was rounded all the way round when it was offset refused the
+/// whole sketch (#29482): the offset now follows it as one of any other outline does.
+#[test]
+fn convex_offset_follows_an_outline_that_got_a_corner() {
+    // with room for every arc, and with the arcs left out at 1.4 mm inside a round of 1 mm; a
+    // clear corner, and ones as slight as a solve or a projected edge may leave
+    for (radius, curves, angle) in [2e-6, 1e-5, 1e-3, 0.2].into_iter().flat_map(|angle| [(2., 8, angle), (1., 4, angle)]) {
+        let (mut sk, sources) = rounded(radius);
+        let made = sk.add_convex_offset(sources.clone(), 1.4).unwrap();
+        assert_eq!(made.curves.len(), curves);
+        let round = area(&sk, &made.curves);
+        // An end that slides is held straight across from its source's when the offset is released;
+        // one at a corner is where two curves cross, and is not.
+        let slides = |sk: &Sketch| sk.offset_sliding_ends(0).iter().any(|e| sk.points[e.from].id == "source-p2");
+        assert_eq!(slides(&sk), curves == 8, "every joint is smooth while the arc between has a copy");
+        lean(&mut sk, radius, angle);
+        assert_eq!(sk.convex_offset_fit(&sources, 1.4).unwrap(), ConvexOffsetFit::Unsuitable);
+        sk.refresh_offsets().unwrap();
+        sk.validate_offset_topologies().unwrap();
+        // a feature made of the offset finds it, by the same curves
+        assert_eq!(sk.offset_boundary(&made.association).unwrap(), made.curves);
+        for (role, (source, _)) in sk.offsets[0].topology.as_ref().unwrap().roles.iter().zip(&sources).filter(|(role, _)| !role.retired) {
+            let output = &role.output;
+            let ends = |id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+                CurveKind::Line { a, b } => Some((sk.points[a].pos, sk.points[b].pos)),
+                _ => None,
+            };
+            let (Some((a, b)), Some((p, q))) = (ends(source), ends(output)) else { continue };
+            let left = (b - a).normalized().unwrap().perp();
+            for end in [p, q] {
+                assert!(((end - a).dot(left) - 1.4).abs() < 1e-9, "{source}: {}", (end - a).dot(left));
+            }
+        }
+        assert!(!slides(&sk), "{radius} {angle}: the corner holds nothing");
+        assert_eq!(sk.offset_sliding_ends(0).is_empty(), curves == 4, "the joints that are still smooth do");
+        let leaning = area(&sk, &made.curves);
+        assert!(leaning < round + 1e-8 && leaning > round - 2. * 32., "{angle}: {leaning} {round}");
+        let again = sk.clone();
+        sk.refresh_offsets().unwrap();
+        assert_eq!(json(&sk), json(&again), "it stays so");
+
+        resize(&mut sk, 2.);
+        sk.refresh_offsets().unwrap();
+        assert_eq!(sk.offset_boundary(&made.association).unwrap().len(), 8, "rounded again, with room for every arc");
+        assert!(slides(&sk) && sk.offset_sliding_ends(0).len() == 8);
+    }
+}
+
 #[test]
 fn convex_break_detaches_arc_centres_and_preserves_released_geometry() {
     let (mut sk, sources) = rounded(2.);
@@ -198,6 +253,7 @@ fn convex_dependency_preflight_and_disappearing_region_are_atomic() {
         closed: false,
         free_ends: false,
         topology: None,
+        left_out: Vec::new(),
     });
     assert!(sk.validate_offset_topologies().unwrap_err().to_string().contains("work limit"));
 }
@@ -225,6 +281,99 @@ fn convex_rotated_translated_support_is_independent_of_world_origin() {
     }
 }
 
+/// The outline with 3 mm corners, the first arc's centre moved by (-e, e): as far from both of the
+/// arc's ends as before, so only its two joints turn, by e/3 rad: outward for e > 0, inward for e < 0.
+fn inexact(e: f64) -> (Sketch, Vec<(String, bool)>) {
+    let (mut sk, sources) = rounded(3.);
+    let CurveKind::Arc { c, .. } = sk.curves[sk.curve_index("source-edge1").unwrap()].kind else { panic!("the first corner is an arc") };
+    sk.points[c].pos += Vec2::new(-e, e);
+    (sk, sources)
+}
+
+/// The 80 x 70 outline of `inexact`, `out` further out on every side, with corners of 3 + `out`:
+/// its area, and what the moved centre may change of it. That moves the corner by at most
+/// sqrt(2) e and its radius by e, less than 2.5 e together, along a quarter circle.
+fn moved_out(out: f64, e: f64) -> (f64, f64) {
+    let r = 3. + out;
+    ((80. + 2. * out) * (70. + 2. * out) - (4. - std::f64::consts::PI) * r * r, 2.5 * e.abs() * r * std::f64::consts::FRAC_PI_2 + 1e-8)
+}
+
+/// #37972: a convex offset whose distance grows past what its almost tangent joints let the exact
+/// path certify is placed by the ordinary offset, with the same curves, and is exact again after.
+#[test]
+fn convex_offset_with_inexact_joints_keeps_its_curves_at_every_distance() {
+    // The joints turn by 4.2e-7 rad: the copies part by 2.1e-8 mm at 0.05 mm, inside the
+    // certificate's 1e-7 mm, by 1.26e-7 at 0.3 mm and by 1.26e-6 at 3 mm.
+    let e = 1.26e-6;
+    let (mut sk, sources) = inexact(e);
+    let made = sk.add_convex_offset(sources.clone(), -0.05).unwrap();
+    for out in [0.3, 3., 0.05, -0.3, -2.5, 0.05] {
+        sk.offsets[0].distance = -out;
+        sk.refresh_offsets().unwrap_or_else(|error| panic!("{out} mm out: {error}"));
+        sk.validate_offset_topologies().unwrap();
+        assert_eq!(sk.offset_boundary(&made.association).unwrap(), made.curves);
+        let (expected, tolerance) = moved_out(out, e);
+        let found = area(&sk, &made.curves);
+        assert!((found - expected).abs() < tolerance, "{out} mm out: {found}, not {expected}");
+        let fit = if out == 0.05 { ConvexOffsetFit::Certified } else { ConvexOffsetFit::Uncertified };
+        assert_eq!(sk.convex_offset_fit(&sources, -out).unwrap(), fit, "{out} mm out");
+    }
+}
+
+/// #37972: a corner bulging by a millionth turns its joints inward, so the far end of the 74 mm line
+/// beside it lies 74 x 3.3e-7 = 2.5e-5 mm past the arc's support: no distance is certified.
+#[test]
+fn convex_outline_bulging_at_a_corner_takes_the_ordinary_offset() {
+    let e = -1e-6;
+    for out in [0.05, 0.3, 3., -0.05, -0.3, -2.5] {
+        let (mut sk, sources) = inexact(e);
+        assert_eq!(sk.convex_offset_fit(&sources, -out).unwrap(), ConvexOffsetFit::Uncertified, "{out} mm out");
+        // The ordinary offset's curves, drawn on their sources: a refresh places them.
+        let at = positions(3.);
+        let nodes: Vec<_> = at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let outputs: Vec<_> = (0..8).map(|i| format!("out{i}")).collect();
+        for (i, id) in outputs.iter().enumerate() {
+            let j = (i + 1) % 8;
+            let centre = match sk.curves[sk.curve_index(&sources[i].0).unwrap()].kind {
+                CurveKind::Arc { c, .. } => Some(c),
+                _ => None,
+            };
+            match centre {
+                Some(c) => sk.add_arc(sk.points[c].pos, at[i], at[j], [Some(c), Some(nodes[i]), Some(nodes[j])], Some(id)).unwrap(),
+                None => sk.add_line_pts(nodes[i], nodes[j], Some(id)).unwrap(),
+            };
+        }
+        sk.offsets.push(OffsetChain {
+            sources,
+            outputs: outputs.clone(),
+            distance: -out,
+            closed: true,
+            free_ends: false,
+            topology: None,
+            left_out: Vec::new(),
+        });
+        sk.refresh_offsets().unwrap_or_else(|error| panic!("{out} mm out: {error}"));
+        assert!(sk.offsets[0].topology.is_none());
+        let (expected, tolerance) = moved_out(out, e);
+        let found = area(&sk, &outputs);
+        assert!((found - expected).abs() < tolerance, "{out} mm out: {found}, not {expected}");
+    }
+}
+
+/// 36 mm inside an 80 x 70 outline there is nothing left (70 - 72 < 0), however its joints are
+/// drawn: the exact path refuses it itself, and does not pass it to the ordinary offset.
+#[test]
+fn convex_offset_without_a_region_stays_refused() {
+    for e in [0., 1.26e-6, -1.26e-6] {
+        let (mut sk, sources) = inexact(e);
+        let before = json(&sk);
+        for error in [sk.convex_offset_fit(&sources, 36.).unwrap_err(), sk.add_convex_offset(sources, 36.).unwrap_err()] {
+            assert!(error.to_string().contains("convex offset fails whole-boundary normal support certificate"), "{e}: {error}");
+        }
+        assert_eq!(json(&sk), before);
+    }
+}
+
 /// #28889: offsets of two polygons refreshed either side of a rounded convex one, which drops and
 /// brings back its arcs and so moves the second polygon's curves along the list.
 mod analytic_lookup {
@@ -249,7 +398,15 @@ mod analytic_lookup {
             let (p, q) = (sk.add_point(at(i), None).unwrap(), sk.add_point(at(i + 1), None).unwrap());
             sk.add_line_pts(p, q, Some(output)).unwrap();
         }
-        sk.offsets.push(OffsetChain { sources, outputs: outputs.clone(), distance: 2., closed: true, free_ends: false, topology: None });
+        sk.offsets.push(OffsetChain {
+            sources,
+            outputs: outputs.clone(),
+            distance: 2.,
+            closed: true,
+            free_ends: false,
+            topology: None,
+            left_out: Vec::new(),
+        });
         outputs
     }
 
