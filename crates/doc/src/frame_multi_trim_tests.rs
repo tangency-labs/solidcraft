@@ -97,6 +97,24 @@ fn box_tool_at(x: f64) -> Traced {
 }
 
 #[test]
+fn a_corner_trim_removes_the_offcut_only_after_both_halves_cut() {
+    // Two square-ended rails meet at y = 0. Each alone leaves the
+    // offcut joined to the tube. Together they separate it at x = 280.
+    let (m, end, toward, middle) = box_member();
+    let rails = [-100.0, 0.0].map(|y| {
+        let a = Vec3::new(300.0, y, 0.0);
+        fit_tool(&square_to(a, a + Vec3::Y), &box_tube(), 0.0, 100.0, &[], 0.0).unwrap()
+    });
+    let stock = member(&box_tube(), Vec3::ZERO, Vec3::X * 400.0, 0.0, 400.0);
+    for tube in [m, stock] {
+        let kept = fit_end(&tube, end, toward, middle, &[&rails[0], &rails[1]], 0.0, "tube").unwrap();
+        assert!(kept.body.is_manifold_solid().unwrap());
+        assert!((kept.body.exact_bounds().unwrap().max.x - 280.0).abs() < 1e-6);
+        assert!(rel(volume(&kept), tube_area() * 280.0) < MEASURED);
+    }
+}
+
+#[test]
 fn a_box_end_fits_flat_on_a_box_side() {
     let (m, end, toward, middle) = box_member();
     let tool = box_tool_at(300.0);
@@ -202,7 +220,7 @@ fn auto_groups_sharing_a_point_fit_across() {
     };
     let drawn: Vec<usize> = (0..segs.len()).collect();
     let built = {
-        let plan = crate::frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &[]).unwrap();
+        let plan = crate::frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &|_, _| true, &[]).unwrap();
         crate::eval::frame_member::auto_members(
             &segs,
             &box_tube(),

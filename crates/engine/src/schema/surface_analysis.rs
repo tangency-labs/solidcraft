@@ -1,7 +1,9 @@
 //! Contracts and result types for the surface analyses, the commands in
 //! `cmd/surface_analysis.rs`; the handlers validate domain ranges.
+use super::check::whole;
 use super::types::LengthExpr;
 use super::{AxisDir, Point3, present};
+use cad_values::Vec3;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,12 +34,71 @@ pub struct AnalysisState {
     pub active: Option<String>,
 }
 
+/// What Zebra's stripes follow.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZebraPattern {
+    /// Light bars reflected to the viewer: the stripes move over the model as the view turns.
+    #[default]
+    Reflection,
+    /// Equal angles between the surface and the `light`: the stripes stay where they are on the
+    /// model as the view turns.
+    Isophote,
+}
+
+impl ZebraPattern {
+    /// Whether this is the default, which replies leave out.
+    pub(crate) fn is_reflection(&self) -> bool {
+        *self == ZebraPattern::Reflection
+    }
+}
+
+/// The light of Zebra's isophotes.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZebraLight {
+    /// The way to the light: X, Y, Z or a nonzero direction. A reply gives it normalised.
+    #[serde(deserialize_with = "light_direction")]
+    #[schemars(with = "AxisDir")]
+    pub direction: [f64; 3],
+}
+
+impl ZebraLight {
+    /// The pattern and light a Zebra Analysis shows, as replies give them.
+    pub(crate) fn shown(light: Option<Vec3>) -> (ZebraPattern, Option<ZebraLight>) {
+        let pattern = if light.is_some() { ZebraPattern::Isophote } else { ZebraPattern::Reflection };
+        (pattern, light.map(|direction| ZebraLight { direction: direction.into() }))
+    }
+}
+
+/// A light's direction, normalised.
+fn light_direction<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f64; 3], D::Error> {
+    let direction = crate::cmd::axis_dir_form(&Value::deserialize(d)?);
+    direction.map(Into::into).map_err(|_| serde::de::Error::custom(whole("`light.direction` must be X, Y, Z or a non-zero [x, y, z]")))
+}
+
+/// The light, given as an object: a bare direction is refused by name, not read as the fields of
+/// a light in their order.
+fn light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ZebraLight>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        light @ Value::Object(_) => serde_json::from_value(light).map(Some).map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom("must be an object, such as {\"direction\": [0, 0, 1]}")),
+    }
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
+    /// Isophotes: from facing the light to facing away from it.
     #[schemars(range(min = 1.0, max = 200.0))]
     pub stripes: Option<f64>,
+    /// What the stripes follow. Default `reflection`.
+    pub pattern: Option<ZebraPattern>,
+    /// The light, for `pattern: isophote` only. Default +Z.
+    #[serde(default, deserialize_with = "light")]
+    pub light: Option<ZebraLight>,
     pub clear: Option<bool>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -235,6 +296,11 @@ pub struct ContinuityParams {
 pub enum Analysis {
     Zebra {
         stripes: f64,
+        /// Left out for the reflection.
+        #[serde(default, skip_serializing_if = "ZebraPattern::is_reflection")]
+        pattern: ZebraPattern,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        light: Option<ZebraLight>,
     },
     Draft {
         pull: [f64; 3],

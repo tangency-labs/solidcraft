@@ -435,6 +435,10 @@ pub struct AutoConstrainResult {
     pub added: Vec<String>,
     /// The degrees of freedom left (0: fully constrained).
     pub dof: usize,
+    /// True when it stopped at its limit of solves, with freedom left and some constraints or
+    /// dimensions still untried: run it again to go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// What the command added to its sketch, `{points, curves, constraints, dimensions}` (lists
