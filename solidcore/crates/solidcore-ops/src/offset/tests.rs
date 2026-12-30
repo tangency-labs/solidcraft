@@ -22920,6 +22920,153 @@ fn a_slab_with_a_turned_pad_overhanging_its_edge_shells_split_or_not() {
     }
 }
 
+/// A box 50 x 30 x 10 with a cylinder r 15.3 standing on it, 5.3 over its front side, the
+/// corner under the overhang rounded, hollowed open at the cylinder's top. The flat underside
+/// between the round and the cylinder is 5.3 less the radius wide, so an inset by a wall wider
+/// than that leaves none of it, while the round grown by the wall still meets the inset
+/// cylinder. One arc then replaces the lost face's two edges, between the same two junctions.
+/// The outer boundary has 10 faces, 24 edges and 16 vertices. The inner one adds 8 faces (the
+/// underside is gone, the top is the shared rim), 23 edges and 16 vertices; with the underside
+/// kept, one face and one edge more.
+///
+/// The cavity is the inset box and, for each y, the inset cylinder's width times its height:
+/// down to the inset box's top, or in front of it to the grown round, whose axis is at
+/// (y, z) = (-radius, 10 - radius).
+///
+/// The arc and the two old edges beside it lie on one curve, the grown round's meeting with
+/// the inset cylinder, and end where it reaches the inset front side. An arc trimmed at a
+/// wrong end makes the three lengths miss the curve's. The part is its own mirror image about
+/// x = 25, so the edges on both sides of the arc are as long as each other.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_crosses_the_flat_underside_that_disappears_beneath_a_round() {
+    use solidcore_record::brep::Surface;
+
+    use crate::{boolean, BooleanOp, PointClass};
+
+    all_fixes();
+    for (radius, wall) in [
+        (4.5_f64, 0.5_f64),
+        (4.5, 1.0),
+        (4.5, 1.5),
+        (4.5, 2.0),
+        (4.5, 3.0),
+        (4.5, 4.0),
+        (4.0, 2.0),
+        (5.0, 2.0),
+    ] {
+        let case = format!("round {radius}, wall {wall}");
+        let base = make_box([0.0; 3], [50.0, 30.0, 10.0]).unwrap();
+        let overhang = make_cylinder([25.0, 10.0, 10.0], 15.3, 24.0).unwrap();
+        let part = boolean::boolean(base, overhang, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let corner = edge_at(&part, [25.0, 0.0, 10.0]);
+        blend(
+            &part,
+            Blend::Round,
+            &[corner],
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        // read from its record, as SolidCraft hands a body to the kernel
+        let (part, _) = Body::from_record(&part.to_record().unwrap().0, true).unwrap();
+        let solid = volume(&part);
+        let o = order(&part);
+        let opening = face(&part, &o, |bounds| {
+            (bounds.min().z - 34.0).abs() < 1e-9 && (bounds.max().z - 34.0).abs() < 1e-9
+        });
+
+        shell(&part, &o, &[opening], -wall).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+
+        let kept = usize::from(5.3 - radius > wall);
+        assert_eq!(part.counts().unwrap(), [18 + kept, 47 + kept, 32], "{case}");
+        assert_eq!(part.to_record().unwrap().0.shells.len(), 1, "{case}");
+        let report = part.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{case}: {}", report.text);
+
+        // the inset cylinder and the grown round
+        let (inset, grown) = (15.3 - wall, radius + wall);
+        let width = |y: f64| 2.0 * (inset * inset - (y - 10.0).powi(2)).max(0.0).sqrt();
+        let round_at =
+            |y: f64| 10.0 - radius + (grown * grown - (y + radius).powi(2)).max(0.0).sqrt();
+        let front = 10.0 - inset;
+        let over_round = |y: f64| width(y) * (34.0 - round_at(y));
+        let before_box = if front < -radius {
+            integral(front, -radius, |y| width(y) * (24.0 - wall))
+                + integral(-radius, wall, over_round)
+        } else {
+            integral(front, wall, over_round)
+        };
+        let cavity = (50.0 - 2.0 * wall) * (30.0 - 2.0 * wall) * (10.0 - 2.0 * wall)
+            + integral(wall, 10.0 + inset, width) * (24.0 + wall)
+            + before_box;
+        let got = volume(&part);
+        assert!(
+            rel(got, solid - cavity) < 1e-7,
+            "{case}: {got} vs {}",
+            solid - cavity
+        );
+
+        if kept == 0 {
+            // the curve at angle a round the inset cylinder from its nearest point
+            let reach = (inset * inset - (10.0 - wall).powi(2)).sqrt();
+            let length = 2.0
+                * integral(0.0, det::asin(reach / inset), |a| {
+                    let (s, c) = det::sin_cos(a);
+                    let y = 10.0 - inset * c;
+                    let slope = (y + radius) / (grown * grown - (y + radius).powi(2)).sqrt();
+                    inset * (1.0 + (s * slope).powi(2)).sqrt()
+                });
+            // the edges and corners keep to it within their tolerances, 5e-5 each; an arc
+            // trimmed at a wrong end is out by millimetres
+            let made = part.own_order();
+            let mut on_curve: Vec<(f64, f64)> = (0..47)
+                .filter(|&e| {
+                    let [x, y, z] = part.edge_middle(&made, e).unwrap();
+                    y < wall - 1e-6
+                        && ((x - 25.0).hypot(y - 10.0) - inset).abs() < 1e-4
+                        && ((y + radius).hypot(z - 10.0 + radius) - grown).abs() < 1e-4
+                })
+                .map(|e| {
+                    let [x, ..] = part.edge_middle(&made, e).unwrap();
+                    (x, part.edge_length(&made, e, 1e-10).unwrap())
+                })
+                .collect();
+            on_curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let [(_, left), (_, arc), (_, right)] = on_curve[..] else {
+                panic!("{case}: {on_curve:?}");
+            };
+            let got = left + arc + right;
+            assert!((got - length).abs() < 1e-4, "{case}: {got} vs {length}");
+            assert!((left - right).abs() < 1e-4, "{case}: {on_curve:?}");
+        }
+
+        // both rounds and both sides of the cylinder are curved, and nothing else is
+        let record = part.to_record().unwrap().0;
+        let curved = record
+            .faces
+            .iter()
+            .filter(|f| !matches!(f.surface, Surface::Plane { .. }))
+            .count();
+        assert_eq!(curved, 4, "{case}");
+
+        if radius == 4.5 && wall == 2.0 {
+            // At y = -3 the inner round reaches z = 5.5 + sqrt(6.5^2 - 1.5^2), above 11.5; the
+            // last point is inside the outer cylinder and outside the inner one.
+            for (point, class) in [
+                ([25.0, -3.0, 13.0], PointClass::Outside),
+                ([25.0, -3.0, 11.5], PointClass::Inside),
+                ([25.0, -4.0, 13.0], PointClass::Inside),
+            ] {
+                assert_eq!(part.classify_point(point).unwrap(), class, "{point:?}");
+            }
+        }
+    }
+}
+
 /// A pipe r 20 along x from -120 to 120 with a branch r 8 up the z axis to z = 75, united,
 /// the junction chord-rounded 3, shelled 2 in open at both pipe ends and the branch's top
 /// (#20446). The round's skin was interpolated as an open strip, so its ring kinked across its
