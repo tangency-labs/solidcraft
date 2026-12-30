@@ -5428,18 +5428,7 @@ impl Session {
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
-        let evaluated = if let Some(inputs) = self.captured_drag_inputs() {
-            // Run every feature and resolve the recorded move, including its parameters.
-            // The settled joints are the only inputs left out of this evaluation. No feature
-            // reads a joint value or starts a joint here, so all fingerprints carry over.
-            let evaluated = self.model.evaluate_shared(&inputs);
-            if evaluated && self.model.fingerprinted_for(&inputs) {
-                self.model.refingerprint_shared(&self.doc, self.doc.features.len());
-            }
-            evaluated
-        } else {
-            self.model.evaluate_shared(&self.doc)
-        };
+        let evaluated = self.evaluate_with_drag();
         self.model.set_background_checks(false);
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
@@ -5642,13 +5631,12 @@ impl Session {
     /// find every occurrence where it is.
     fn solve_joints(&mut self) -> Option<solidcraft_doc::joints::Solution> {
         let state = self.model.state();
-        // Capture Position can produce a new model state. The free drag checked that its
-        // joints read only explicit frames. Any subsequent write (including capture sync or
-        // a changed placement) detaches the document and invalidates that proof.
+        // A capture must have verified its geometry during evaluation. A subsequent
+        // write (including capture sync) detaches the document and invalidates the proof.
         if let Some(placed) = &self.joints_settled
-            && matches!(placed.drag, DragProof::Moved | DragProof::Captured)
+            && placed.drag == DragProof::Moved
             && Arc::ptr_eq(&placed.doc, &self.doc)
-            && (placed.model.as_ptr() == Arc::as_ptr(&state) || (placed.drag == DragProof::Captured && self.assembling()))
+            && placed.model.as_ptr() == Arc::as_ptr(&state)
             && self.can_keep_drag_solution()
         {
             self.remember_placement(DragProof::Unchanged);
