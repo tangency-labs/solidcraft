@@ -24105,7 +24105,7 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
                 }
                 // On a face square to the axis nothing of the face itself rises: a wall standing on
                 // the edge the hole is centred on is left whole, as beside any other hole.
-                if rise <= slack && !entry_lumps.is_empty() && solidcraft_feature_holes::entry_rise_body::enters_square(&b.body, o, n, slack) {
+                if rise <= slack && !entry_lumps.is_empty() && solidcraft_feature_holes::entry_rise_body::enters_square(&b.body, o, n, reach, slack) {
                     pieces.append(&mut entry_lumps);
                 }
                 for lump in entry_lumps {
