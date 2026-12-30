@@ -3926,7 +3926,7 @@ fn a_point_on_a_path_drives_the_point_axis_and_plane_there() {
     run(&mut s, "parameters.add", json!({"name": "share", "expression": "0.25", "unit": ""}));
     let arc = quarter_circle(&mut s);
     run(&mut s, "construct.point.along_path", json!({"path": arc, "t": "share", "name": "Mark"}));
-    let mark = json!({"point": "Mark"});
+    let mark = json!({"construct_point": "Mark"});
     run(&mut s, "construct.point.along_path", json!({"path": arc, "at": mark, "name": "P"}));
     run(&mut s, "construct.axis.edge", json!({"edge": arc, "at": mark, "name": "Tangent"}));
     run(&mut s, "construct.plane.along_path", json!({"path": arc, "at": mark, "orientation": "curvature", "name": "Section"}));
