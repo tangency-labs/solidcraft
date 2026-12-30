@@ -34,6 +34,8 @@
 //! - `DoStitching`'s edge gluing skips a lamina pair that crosses another lamina edge on
 //!   the same curve round it, where each face there meets that curve once (`RadialGlue`;
 //!   #2506, not upstream).
+//! - `DoStitching`'s edge gluing glues the pairs the caller asks for first
+//!   ([`Stitch::join_first`], #38412, not upstream): none by default.
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -52,9 +54,12 @@
 //!   `MakeVertexSplitEdge` (through [`super::p1::test_and_split_edge`]) defer only where their own
 //!   units still do.
 
+use std::collections::BTreeMap;
+
 use super::p1::{
     sort_by_param, AdvancedStitch, DefaultStitchCallback, EdgeGlues, SplitReason, Stitch,
 };
+use super::parted::{face_pair, parameter_at};
 use crate::curve::curve::Curve;
 use crate::error::heal::HealFailure;
 use crate::error::{ignore_status, ignored, EntityRef, Failure};
@@ -159,7 +164,7 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
 ///
 /// Where walls that touch along the line are all cut there, two ways to glue them cross nothing,
 /// and [`Self::other_way_is_right`] tells which one is taken.
-struct RadialGlue {
+pub(super) struct RadialGlue {
     /// The point of the first edge where the pair was compared (its mid point).
     point: crate::math::Point3,
     /// The first edge's tangent there.
@@ -175,6 +180,18 @@ struct RadialGlue {
 const TANGENT: f64 = 1e-3;
 
 impl RadialGlue {
+    /// The seam of edge `e`, seen at its curve parameter `t`, for [`Self::coincident`].
+    pub(super) fn at(k: &Kernel, b: &Brep, e: EdgeId, t: f64, tolerance: f64) -> Result<Self> {
+        let pv = curve_of(b, e)?.evaluate(k, t, 1, true, true)?;
+        let point = curve_of(b, e)?.evaluate_point(k, t)?;
+        Ok(Self {
+            point,
+            axis: tangent(&pv)?,
+            tolerance,
+            fast: true,
+        })
+    }
+
     /// Whether gluing `first` to `second` is the wrong one of two ways
     /// ([`Self::other_way_is_right`]) or (each edge with its curve parameter at
     /// [`Self::point`]) leaves one of the `others` lamina edges on the same curve
@@ -355,7 +372,7 @@ impl RadialGlue {
     /// and, unless both are lines between the same vertices, stays within it over the
     /// whole edge (five samples, then the precise distance unless [`Self::fast`]). A
     /// curve that only touches `e`'s at the point is not on it.
-    fn coincident(
+    pub(super) fn coincident(
         &self,
         k: &mut Kernel,
         b: &Brep,
@@ -1270,24 +1287,41 @@ impl Stitch<'_> {
             }
 
             // next: glue edges; because vertices have been glued, all edge pairs to be
-            // glued are connected to common vertices at both their ends.
-            // (not upstream) in one run, as the vertices' (`EdgeGlues`)
-            let vertices = bp1::vertices(b, None)?;
+            // glued are connected to common vertices at both their ends. (not upstream,
+            // #38412) The pairs asked for first go first, at every vertex, so that no
+            // other pair takes one of their edges.
+            let rounds: &[bool] = if self.join_first.is_empty() {
+                &[false]
+            } else {
+                &[true, false]
+            };
+            // (not upstream) all rounds in one run, as the vertices' (`EdgeGlues`): each glue
+            // reads the B-rep as the one before left it, and the run ends whatever they return
             let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
             let mut glued = Ok(());
-            for v in vertices {
-                glued = self.glue_edges_at_vertex(
-                    k,
-                    b,
-                    v,
-                    candidate_edges.is_some(),
-                    &mut cand_edges,
-                    &mut modified_faces,
-                    out,
-                    run.as_mut(),
-                );
-                if glued.is_err() {
-                    break;
+            'rounds: for &asked_only in rounds {
+                let vertices = match bp1::vertices(b, None) {
+                    Ok(vertices) => vertices,
+                    Err(err) => {
+                        glued = Err(err);
+                        break;
+                    }
+                };
+                for v in vertices {
+                    glued = self.glue_edges_at_vertex(
+                        k,
+                        b,
+                        v,
+                        asked_only,
+                        candidate_edges.is_some(),
+                        &mut cand_edges,
+                        &mut modified_faces,
+                        out,
+                        run.as_mut(),
+                    );
+                    if glued.is_err() {
+                        break 'rounds;
+                    }
                 }
             }
             let restored = run.map_or(Ok(()), |run| run.end(k, b));
@@ -1372,13 +1406,16 @@ impl Stitch<'_> {
 
     /// `DoStitching`'s edge gluing at one vertex: while a glue succeeded, rescans the
     /// vertex's edges for pairs sharing the other vertex too, within
-    /// `max(stitch tol, summed edge tolerances)`.
-    #[allow(clippy::too_many_lines)] // one upstream loop
+    /// `max(stitch tol, summed edge tolerances)`. With `asked_only` (not upstream) only
+    /// the pairs of [`Stitch::join_first`], whatever other edge lies between them round
+    /// the curve: the caller asked for them.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream loop
     fn glue_edges_at_vertex(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         v: VertexId,
+        asked_only: bool,
         restricted: bool,
         cand_edges: &mut Vec<EdgeId>,
         modified_faces: &mut Vec<FaceId>,
@@ -1433,6 +1470,10 @@ impl Stitch<'_> {
                     // skip edges that don't share common vertices on both ends
                     if edge::other_vertex(b, e, Some(v))? != edge::other_vertex(b, test_e, Some(v))?
                     {
+                        continue;
+                    }
+
+                    if asked_only && !self.asks_for(k, b, e, test_e)? {
                         continue;
                     }
 
@@ -1555,7 +1596,7 @@ impl Stitch<'_> {
 
                     // (not upstream) skip a pair that another lamina edge on the same
                     // curve lies between on both sides round it
-                    if edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
+                    if !asked_only && edge::is_lamina(b, e)? && edge::is_lamina(b, test_e)? {
                         let mut others = Vec::new();
                         for o in v_edges.iter().flatten().copied() {
                             if o != e
@@ -1566,6 +1607,18 @@ impl Stitch<'_> {
                             {
                                 others.push(o);
                             }
+                        }
+                        // Two shared edges can run between the same vertices within
+                        // tolerance of one another. If both partners are still loose
+                        // here, don't glue across the pairs. The partners themselves
+                        // still have to pass every geometric and radial check.
+                        if others.len() >= 2
+                            && self.edge_pairs.is_some_and(|pairs| {
+                                pairs.get(&e).is_some_and(|p| others.contains(p))
+                                    && pairs.get(&test_e).is_some_and(|p| others.contains(p))
+                            })
+                        {
+                            continue;
                         }
                         let glue = RadialGlue {
                             point: mid_pnt,
@@ -1702,6 +1755,25 @@ impl Stitch<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether [`Stitch::join_first`] asks for the edges `e` and `other` to be glued: each
+    /// bounds one face, the two are a pair of the list, and `e` runs through its point.
+    fn asks_for(&self, k: &mut Kernel, b: &Brep, e: EdgeId, other: EdgeId) -> Result<bool> {
+        let (on_e, on_other) = (edge::faces(b, e, None)?, edge::faces(b, other, None)?);
+        let (&[x], &[y]) = (on_e.as_slice(), on_other.as_slice()) else {
+            return Ok(false);
+        };
+        let pair = face_pair(x, y);
+        for join in &self.join_first {
+            let [a, c] = join.faces;
+            if face_pair(a, c) == pair
+                && parameter_at(k, b, e, join.at, self.stitch_tol_3d())?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `StitchVertexPairs` (one-list overload): glues (or, with
@@ -2163,8 +2235,25 @@ pub fn stitch_into_solid(k: &mut Kernel, b: &mut Brep) -> Result<AdvancedStitch>
 pub fn stitch_into_solid_with(
     k: &mut Kernel,
     b: &mut Brep,
+    edits: Option<&mut dyn super::p1::StitchEditContext>,
+    keep_edge_ends: bool,
+) -> Result<AdvancedStitch> {
+    stitch_into_solid_with_pairs(k, b, edits, keep_edge_ends, None)
+}
+
+/// [`stitch_into_solid_with`] with known pairs of loose edges copied from
+/// shared edges. Each pair names both directions in `b`'s edge ids. Where two
+/// pairs share both vertices, one pair's edges cannot stand for the other's.
+///
+/// # Errors
+///
+/// Those of [`stitch_into_solid`].
+pub fn stitch_into_solid_with_pairs(
+    k: &mut Kernel,
+    b: &mut Brep,
     mut edits: Option<&mut dyn super::p1::StitchEditContext>,
     keep_edge_ends: bool,
+    edge_pairs: Option<&BTreeMap<EdgeId, EdgeId>>,
 ) -> Result<AdvancedStitch> {
     let mut out = AdvancedStitch {
         produces_a_solid: false,
@@ -2193,6 +2282,7 @@ pub fn stitch_into_solid_with(
         stitch.split_edges_with_vertices = false;
         stitch.making_manifold_solid = true;
         stitch.keep_edge_ends = keep_edge_ends;
+        stitch.edge_pairs = edge_pairs;
         stitch.edits = edits
             .as_mut()
             .map(|e| &mut **e as &mut dyn super::p1::StitchEditContext);

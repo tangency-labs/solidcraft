@@ -103,6 +103,114 @@ pub enum SnapAt {
     Middle,
 }
 
+/// A direction projected into the support plane. A target point follows the chosen origin.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentDirection {
+    Along(GeoRef),
+    Toward(GeoRef),
+}
+
+/// A sketch or construction plane's local frame relative to its live support.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlaneAttachment {
+    pub origin: Option<GeoRef>,
+    pub direction: Option<AttachmentDirection>,
+    pub align_y: bool,
+    pub offset: Option<[crate::Expr; 3]>,
+    pub rotation: Option<[crate::Expr; 3]>,
+}
+
+impl PlaneAttachment {
+    pub fn refs(&self) -> impl Iterator<Item = &GeoRef> {
+        self.origin.iter().chain(self.direction.iter().map(|d| match d {
+            AttachmentDirection::Along(g) | AttachmentDirection::Toward(g) => g,
+        }))
+    }
+
+    pub fn refs_mut(&mut self) -> impl Iterator<Item = &mut GeoRef> {
+        self.origin.iter_mut().chain(self.direction.iter_mut().map(|d| match d {
+            AttachmentDirection::Along(g) | AttachmentDirection::Toward(g) => g,
+        }))
+    }
+
+    /// Bodies to keep visible while editing the sketch. Each pick matters independently,
+    /// even when the other end is a fixed point or an origin datum.
+    pub fn supporting_bodies<'a>(&'a self, st: &'a ModelState) -> Vec<&'a str> {
+        let mut bodies = Vec::new();
+        for mut g in self.refs() {
+            while let GeoRef::Snap { of, .. } = g {
+                g = of;
+            }
+            match g {
+                GeoRef::Face { at, name, body } => {
+                    if let Ok((b, ..)) = face_of(st, *at, name, body) {
+                        bodies.push(b.definition_name());
+                    }
+                }
+                GeoRef::Edge { at, name: Some(name) } => {
+                    if let Some((b, _)) = named_edge(st, *at, name) {
+                        bodies.push(b.definition_name());
+                    }
+                }
+                GeoRef::PlacedEdge { body, .. } => bodies.push(body.as_ref()),
+                GeoRef::Vertex { at, edges: Some(edges) } => {
+                    bodies.extend(edges.iter().filter_map(|name| named_edge(st, *at, name).map(|(b, _)| b.definition_name())));
+                }
+                GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
+                    if let Some(c) = st.construct.iter().find(|c| c.feature == feature.0) {
+                        bodies.extend(c.bodies.iter().map(String::as_str));
+                    }
+                }
+                _ => {}
+            }
+        }
+        bodies
+    }
+
+    pub(crate) fn align(&self, ctx: &Ctx, plane: &mut Plane) -> Result<()> {
+        // A lost named vertex must not move the origin or alignment to an unrelated corner.
+        let reference = |g: &GeoRef| match g {
+            GeoRef::Vertex { edges: None, .. } => Err(bad("pick a vertex identifiable by its edges")),
+            GeoRef::Vertex { at, edges: Some(names) } => named_vertex(ctx.st, *at, names).ok_or_else(|| bad("the attachment vertex is missing")),
+            _ => point(ctx, g),
+        };
+        if let Some(origin) = &self.origin {
+            plane.origin = plane.to_world(plane.to_local(reference(origin)?));
+        }
+        let dir = match &self.direction {
+            Some(AttachmentDirection::Along(g)) => line(ctx, g)?.1,
+            Some(AttachmentDirection::Toward(g)) => kernel::datum::line_through_points(plane.origin, reference(g)?)?.1,
+            None => return Ok(()),
+        };
+        // frame_axes projects the supplied direction onto Y. Exchange the axes with a
+        // quarter turn for X so both choices retain the support's normal.
+        let [x, y] = cad_geom::affine::frame_axes(plane.normal().into(), dir.into())
+            .ok_or_else(|| bad("the attachment direction has no projection on the support plane"))?;
+        let (x, y) = (Vec3::from(x), Vec3::from(y));
+        (plane.x, plane.y) = if self.align_y { (x, y) } else { (y, -x) };
+        Ok(())
+    }
+
+    pub(crate) fn place(&self, vals: &BTreeMap<String, Value>, mut plane: Plane) -> Result<Plane> {
+        if let Some([x, y, z]) = &self.offset {
+            let length = |e: &str| crate::eval::val(vals, e, Kind::Length);
+            plane.origin = plane.to_world(cad_values::Vec2::new(length(x)?, length(y)?));
+            plane = plane.offset(length(z)?);
+        }
+        if ![plane.origin.x, plane.origin.y, plane.origin.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) {
+            return Err(bad("the attachment origin is out of range"));
+        }
+        if let Some([x, y, z]) = &self.rotation {
+            let angle = |e: &str| Document::eval_in(vals, e, Kind::Angle);
+            plane = kernel::datum::plane_at_angle(&plane, (plane.origin, plane.x), angle(x)?)?;
+            plane = kernel::datum::plane_at_angle(&plane, (plane.origin, plane.y), angle(y)?)?;
+            plane = plane.turned(angle(z)?);
+        }
+        Ok(plane)
+    }
+}
+
 /// How a construction axis is defined.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -512,7 +620,7 @@ fn face_bodies(st: &ModelState, name: &str, at: Vec3) -> Vec<String> {
 fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
     let tol = (b.body.size() * 1e-3).max(1e-3);
     let face = b.body.face_at_point(at).ok().flatten().or_else(|| b.body.face_and_dist_at(at, tol).map(|(_, f)| f))?;
-    crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()).cloned()
+    b.picked_face_name(face, at)
 }
 
 /// The exact distance from `at` to `b`'s nearest edge (within the pick reach of 1% of the body's
@@ -553,8 +661,7 @@ fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
     if !(dist.is_finite() && dist <= reach) {
         return None;
     }
-    let name = crate::naming::edge_name_index(b).names.get(edge).filter(|n| !n.is_empty()).cloned()?;
-    Some((dist, name))
+    Some((dist, b.picked_edge_name(edge, at)?))
 }
 
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
@@ -575,7 +682,7 @@ pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
 pub(crate) fn pattern_reference_edge(st: &ModelState, at: Vec3, name: Option<&str>) -> Result<(Vec3, Vec3)> {
     let (body, edge) = if let Some(name) = name {
         bodies(st)
-            .filter_map(|b| crate::naming::locate_edge(b, name, at).ok().map(|hit| (b, hit)))
+            .filter_map(|b| crate::name_lookup::locate_line_edge(b, name, at).ok().map(|hit| (b, hit)))
             .min_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)))
             .map(|(body, hit)| (body, hit.edge))
             .ok_or_else(|| DocError::reselect(name))?
@@ -637,7 +744,22 @@ fn supporting_edge<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> R
 }
 
 fn named_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
-    let mut candidates: Vec<_> = bodies(st).filter_map(|body| crate::name_lookup::locate_edge(body, name, at).ok().map(|hit| (body, hit))).collect();
+    named_edge_by(st, at, name, crate::name_lookup::locate_edge)
+}
+
+/// [`named_edge`] for a reference that uses only the line a straight edge lies on, such as a
+/// Coil's axis: a piece of the edge across a later cut still does.
+fn named_line_edge<'a>(st: &'a ModelState, at: Vec3, name: &str) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
+    named_edge_by(st, at, name, crate::name_lookup::locate_line_edge)
+}
+
+fn named_edge_by<'a>(
+    st: &'a ModelState,
+    at: Vec3,
+    name: &str,
+    locate: fn(&ModelBody, &str, Vec3) -> std::result::Result<crate::name_lookup::EdgeHit, String>,
+) -> Option<(&'a ModelBody, crate::name_lookup::EdgeHit)> {
+    let mut candidates: Vec<_> = bodies(st).filter_map(|body| locate(body, name, at).ok().map(|hit| (body, hit))).collect();
     candidates.sort_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)));
     let mut named = candidates.into_iter();
     let nearest = named.next()?;
@@ -666,7 +788,8 @@ fn placed_edge<'a>(
     let body = st.body(body).filter(|body| !body.body.is_mesh()).ok_or_else(|| DocError::reselect(name))?;
     let frame = doc.path_transform(doc.model_body_component(body), path).ok_or_else(|| DocError::reselect(name))?;
     let frame = doc.model_body_offset(body).map_or(frame, |offset| crate::mat_mul(&frame, offset));
-    let hit = crate::name_lookup::locate_edge(body, name, at).map_err(|_| DocError::reselect(name))?;
+    // Every caller takes an axis from it, so a straight edge's line is enough.
+    let hit = crate::name_lookup::locate_line_edge(body, name, at).map_err(|_| DocError::reselect(name))?;
     Ok((body, frame, hit))
 }
 
@@ -1221,7 +1344,7 @@ pub fn coil_model_axis(st: &ModelState, geo: &GeoRef) -> Result<(Vec3, Vec3)> {
         return Ok((centre, normal));
     }
     let GeoRef::Edge { at, name: Some(name) } = geo else { return model_axis(st, geo) };
-    let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+    let (body, hit) = named_line_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, hit.edge)?)
 }
 
@@ -1263,7 +1386,7 @@ fn coil_end_face_on(st: &ModelState, at: Vec3, name: &Option<String>, body: &Opt
 pub fn coil_model_diameter(st: &ModelState, geo: &GeoRef) -> Result<Option<f64>> {
     match geo {
         GeoRef::Edge { at, name: Some(name) } => {
-            let (body, hit) = named_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
+            let (body, hit) = named_line_edge(st, *at, name).ok_or_else(|| DocError::reselect(name))?;
             Ok(kernel::edge_circle(&body.body, hit.edge).map(|c| 2.0 * c.radius))
         }
         GeoRef::Edge { at, name } => {
@@ -1530,7 +1653,7 @@ pub fn straight_line(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelS
     let ctx = Ctx { doc, vals, st, depth: 0, component: 0 };
     let (p, d) = match g {
         GeoRef::Edge { at, name } => {
-            let (b, i, _) = edge_pick(st, *at, name)?;
+            let (b, i) = supporting_edge(st, *at, name)?;
             kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))?
         }
         GeoRef::Face { .. } => return Err(bad("pick a straight edge, line or axis")),
@@ -2168,7 +2291,9 @@ pub(crate) fn whole_again_note(st: &ModelState, plane: &PlaneRef) -> Option<Stri
 
 fn whole_again_note_in(st: &ModelState, plane: &PlaneRef, depth: usize) -> Option<String> {
     let face = match plane {
-        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } if depth < 64 => {
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Attached { base, .. }
+            if depth < 64 =>
+        {
             return whole_again_note_in(st, base, depth + 1);
         }
         PlaneRef::Tangent { face, .. } => face,
@@ -2293,7 +2418,9 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                 .map(|(b, ..)| b)
                 .or_else(|_| {
                     let (body, edge) = supporting_edge(ctx.st, *at, name)?;
-                    kernel::datum::edge_circle(&body.body, edge)?;
+                    if kernel::datum::edge_line(&body.body, edge).is_err() {
+                        kernel::datum::edge_circle(&body.body, edge)?;
+                    }
                     Ok::<_, DocError>(body)
                 })
                 .map(|b| vec![b.definition_name().to_string()])
@@ -2334,7 +2461,7 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
         AxisDef::ThroughFace { face } => line(ctx, face),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
-                let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+                let (b, i) = supporting_edge(ctx.st, *at, name)?;
                 kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))
             }
             _ => line(ctx, edge),
@@ -2629,7 +2756,7 @@ impl GeoRef {
         match self {
             GeoRef::Edge { at, name } => match name.as_deref() {
                 Some(n) => {
-                    let (body, hit) = named_edge(st, *at, n)?;
+                    let (body, hit) = named_line_edge(st, *at, n)?;
                     (hit.edge < body.body.edge_count()).then(|| ModelAxisPick::Edge { body: body.name.clone(), index: hit.edge, point: hit.point })
                 }
                 None => {
@@ -2737,7 +2864,7 @@ impl GeoRef {
                     let mut meet: Vec<String> = (0..topology.edge_count())
                         .zip(&edge_names.names)
                         .filter(|(e, n)| !n.is_empty() && ends_here(*e))
-                        .map(|(_, n)| n.clone())
+                        .map(|(_, n)| crate::merged_side_names::named_by_line_at(b, n, *at))
                         .collect();
                     if meet.is_empty() {
                         continue;
@@ -2843,7 +2970,7 @@ impl PlaneRef {
     /// The way round a plane turned about the sketch line `about` keeps ([`PlaneRef::turning_along`]);
     /// `None` for one that keeps none, turns about something else, or is no such plane.
     pub fn along_line(&self, about: &GeoRef) -> Option<bool> {
-        match self.unreversed().0 {
+        match self.support().unreversed().0 {
             PlaneRef::AtAngle { line: Some(line), along_line, .. } if line.as_ref() == about => *along_line,
             _ => None,
         }
@@ -2854,6 +2981,12 @@ impl PlaneRef {
     /// plane) turns over with it.
     pub fn reversed(self) -> PlaneRef {
         PlaneRef::Flipped { base: Box::new(self), about_y: false }
+    }
+
+    /// The plane an attachment moves, which keeps how it was made; any other plane as it is. An
+    /// attachment is always the outermost part, around a reversed plane too.
+    pub fn support(&self) -> &PlaneRef {
+        if let PlaneRef::Attached { base, .. } = self { base } else { self }
     }
 
     /// A construction plane's own definition and whether it is reversed ([`PlaneRef::reversed`]):
@@ -2872,6 +3005,31 @@ impl PlaneRef {
         matches!(base.as_ref(), PlaneRef::Perpendicular { line: through, .. } if through == line).then_some(line.as_ref())
     }
 
+    /// A sketch's framed state places bodies and sketches, but leaves construction geometry
+    /// in its owner's coordinates. Bring just the attachment's foreign points and axes across.
+    /// A root construction evaluated in the placed world already sees them there.
+    pub fn frame_attachment(&self, doc: &Document, state: &mut std::borrow::Cow<'_, ModelState>, author: u64, frame: &crate::Mat) -> Result<()> {
+        let Self::Attached { attachment, .. } = self else { return Ok(()) };
+        if doc.occurrences.is_empty() {
+            return Ok(());
+        }
+        let mut previous = None;
+        for g in attachment.refs() {
+            let (GeoRef::ConstructPoint { feature } | GeoRef::Axis { feature }) = g else { continue };
+            if previous == Some(*feature) {
+                continue;
+            }
+            previous = Some(*feature);
+            let Some(owner) = doc.feature(feature.0).map(|f| f.component).filter(|c| *c != author) else { continue };
+            let inverse = crate::mat_inverse(frame).ok_or_else(|| bad("the attachment frame cannot be inverted"))?;
+            let relative = crate::mat_mul(&inverse, &doc.component_transform(owner));
+            if let Some(c) = state.to_mut().construct.iter_mut().find(|c| c.feature == feature.0) {
+                c.geom = c.geom.placed(&relative);
+            }
+        }
+        Ok(())
+    }
+
     /// The references of a plane built from model geometry.
     pub fn refs_mut(&mut self) -> Vec<&mut GeoRef> {
         match self {
@@ -2888,6 +3046,11 @@ impl PlaneRef {
                 v
             }
             PlaneRef::AlongPath { path, .. } => vec![path.as_mut()],
+            PlaneRef::Attached { base, attachment } => {
+                let mut refs = base.refs_mut();
+                refs.extend(attachment.refs_mut());
+                refs
+            }
             PlaneRef::ThroughPoint { base, point } => {
                 let mut refs = base.refs_mut();
                 refs.push(point.as_mut());

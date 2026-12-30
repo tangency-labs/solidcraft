@@ -273,7 +273,10 @@ messages go as one prompt, in order, when the turn ends normally.
 - **New chat** (the header button, **Ctrl+Shift+L** / **Cmd+Shift+L** with the chat focused)
   stops what runs, clears the conversation, the queue and the files on the chips, and starts a
   fresh session on the same agent, keeping the agent and its mode. It asks first when a message
-  is running or queued, or files are waiting. The design's undo history is untouched.
+  is running or queued, or files are waiting. With an AI provider, a script or batch it stops
+  halfway is undone as with **Stop**, and the new conversation starts by saying so, or by saying
+  that the steps stay because you changed the design in the meantime. The design's undo history is
+  otherwise untouched.
 
 When you change the design yourself between two messages (a parameter, a feature, an undo, the
 History marker), your next message tells the agent so first, in a short note the conversation
@@ -412,7 +415,8 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1` first, then A to Z:
   AI/ML API `https://api.aimlapi.com/v1`, AIGROW `https://aigrow.gg/v1`, Atlara
   `https://api.atlara.ai/v1`, Atlas Cloud `https://api.atlascloud.ai/v1`, bf16.ai `https://api.bf16.ai/v1`,
-  Cheaper Inference `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`, Google Gemini
+  Cheaper Inference `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`,
+  dory2-metal `http://localhost:8427/v1`, Google Gemini
   `https://generativelanguage.googleapis.com/v1beta/openai`, Hopscotch `https://api.hopscotchlabs.ai/v1`,
   LLMTR `https://llmtr.com/v1`, LM Studio `http://localhost:1234/v1`, Mammouth AI
   `https://api.mammouth.ai/v1`, Mistral AI `https://api.mistral.ai/v1`, Morse
