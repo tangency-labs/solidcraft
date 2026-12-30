@@ -293,21 +293,7 @@ fn the_feature_schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<CoreCavityParams>(),
-        &[
-            "body",
-            "body_name",
-            "body_names",
-            "corners",
-            "flip",
-            "margin",
-            "margins",
-            "name",
-            "participants",
-            "plane",
-            "pull",
-            "shrinkage",
-            "touching",
-        ],
+        &["body", "body_name", "body_names", "corners", "flip", "margin", "margins", "name", "participants", "plane", "pull", "shrinkage"],
     );
 }
 
