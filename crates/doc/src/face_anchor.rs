@@ -14,6 +14,7 @@ const OWN_LOOK: &str = "painted face";
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod rebind_tests;
+mod renamed_links;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -230,19 +231,41 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     };
     let surface = old.body.face_exact(old_index)?;
     let region = new.body.exact_bounds().ok()?;
-    let tolerance = 1e-6;
-    // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as before it was
-    // read as a torus.
-    let analytic = solidcraft_kernel::face_surface(&old.body, old_index).filter(|s| !s.is_lemon());
+    let analytic = analytic_surface(old, old_index);
     let mut candidates = (0..new.body.face_count()).filter(|&index| {
-        let same = match (analytic.as_ref(), solidcraft_kernel::face_surface(&new.body, index).filter(|s| !s.is_lemon())) {
-            (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, &b, tolerance, &region),
-            _ => new.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(&surface, &b, tolerance)),
-        };
-        same && new.body.point_lies_on_face(index, point, tolerance).ok().flatten().is_some()
+        on_surface(analytic.as_ref(), &surface, new, index, analytic_surface(new, index).as_ref(), &region)
+            && new.body.point_lies_on_face(index, point, LINKED_FACE_TOLERANCE).ok().flatten().is_some()
     });
     let found = candidates.next()?;
     candidates.next().is_none().then_some(found)
+}
+
+/// How far apart two faces' surfaces, edges and points may lie for an update of a linked design to
+/// take one for the other.
+const LINKED_FACE_TOLERANCE: f64 = 1e-6;
+
+/// The analytic surface of face `face` of `b` that two linked faces are compared by: none for a
+/// lemon (a turned barrel's side, #34092), compared by its exact surface as before it was read as a
+/// torus.
+fn analytic_surface(b: &ModelBody, face: usize) -> Option<solidcraft_kernel::FaceSurface> {
+    solidcraft_kernel::face_surface(&b.body, face).filter(|s| !s.is_lemon())
+}
+
+/// Whether face `index` of `new` lies on the surface of a face of another body, within
+/// [`LINKED_FACE_TOLERANCE`] inside `region`: on `analytic`, that face's analytic surface, where
+/// `now`, face `index`'s ([`analytic_surface`]), is one too, else on `exact`, its exact surface.
+fn on_surface(
+    analytic: Option<&solidcraft_kernel::FaceSurface>,
+    exact: &solidcraft_kernel::api::FaceExact,
+    new: &ModelBody,
+    index: usize,
+    now: Option<&solidcraft_kernel::FaceSurface>,
+    region: &cad_geom::Aabb3,
+) -> bool {
+    match (analytic, now) {
+        (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, b, LINKED_FACE_TOLERANCE, region),
+        _ => new.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(exact, &b, LINKED_FACE_TOLERANCE)),
+    }
 }
 
 /// The one face of `state` that `target` is, as an attachment finds it: by its certificate, since the
