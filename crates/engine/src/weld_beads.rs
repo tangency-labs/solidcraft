@@ -1726,7 +1726,7 @@ impl Session {
                 }
             }
         }
-        if parted && !(soon && held.building) {
+        if shared::ON && parted && !(soon && held.building) {
             let live = |w: &&solidcraft_doc::weld::WeldRecord| !w.suppressed && !converted.contains(&w.id);
             let last = self.doc.welds.iter().filter(live).map(|w| w.id).max().unwrap_or(0);
             let bodies = self.converted_beads(last, &world);

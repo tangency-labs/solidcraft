@@ -16,6 +16,11 @@ use solidcraft_doc::{ModelBody, ModelState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+/// Whether the metal welds share is worked out at all. Off: nothing draws, weighs or copies what is left of a weld
+/// yet, so each weld is whole, as its preview then is. The part of the weld work that reads the cuts turns it on,
+/// and brings the tests of what they leave.
+pub(super) const ON: bool = false;
+
 /// Whether a weld of `settings` takes part. shortcut: no plug weld, whose beads round a part standing in its hole
 /// are another task's (w521); take them in when that is settled.
 fn takes_part(settings: &WeldSettings) -> bool {
@@ -504,7 +509,7 @@ impl Session {
     /// The fillets made before the weld `editing`, before a new one all of them, with their beads as they are held for
     /// `world`: what [`preview_corners`] looks among. Nothing is built or measured.
     pub fn corner_neighbours(&self, settings: &WeldSettings, editing: Option<u64>, world: &ModelState) -> Vec<CornerNeighbour> {
-        if settings.weld_type != "fillet" {
+        if !ON || settings.weld_type != "fillet" {
             return Vec::new();
         }
         let converted = self.converted_welds();
@@ -542,405 +547,32 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
-    /// What two flat fillets with legs `l` and `m` along two edges of an inside corner share: the integral of
-    /// (l - t)(m - t) up to the smaller, l; L^3 / 3 where they are alike.
-    fn two(l: f64, m: f64) -> f64 {
-        let (l, m) = (l.min(m), l.max(m));
-        l * l * m / 2.0 - l * l * l / 6.0
-    }
-
-    /// A flat fillet's leg for its throat.
-    fn leg(a: f64) -> f64 {
-        a * std::f64::consts::SQRT_2
-    }
-
-    fn boxed(s: &mut Session, name: &str, size: [f64; 3], corner: [f64; 3]) {
-        let p = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","body_name":name});
-        s.execute("solid.box", &p).unwrap();
-    }
-
-    /// A flat fillet of throat `a` along the edge of `part` through `at`.
-    fn fillet(s: &Session, part: &str, at: [f64; 3], a: f64) -> Value {
-        let index = s.world_state().unwrap().body(part).unwrap().body.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0;
-        json!({"weld_type":"fillet","face":"flat","size":{"a":a},"density":7850,"picks":{"line":[{"body":part,"index":index,"edge":at}]}})
-    }
-
-    /// Three plates in a box corner at (10, 10, 10), a weld a5 of its own along each inside edge: the floor's two 100
-    /// long, 2500 mm3, the upright 80 long, 2000 mm3.
-    fn box_corner() -> Session {
+    /// Three plates in a box corner, a flat a5 of its own along each inside edge: 25 mm2 x 100, 100 and 80 long. While
+    /// nothing reads the cuts each is drawn whole, none is made for it, and the preview of a weld looks at no other.
+    #[test]
+    fn welds_that_meet_are_whole_and_nothing_is_cut_for_them() {
         let mut s = Session::default();
-        boxed(&mut s, "Floor", [110.0, 110.0, 10.0], [0.0, 0.0, 0.0]);
-        boxed(&mut s, "WallX", [110.0, 10.0, 80.0], [0.0, 0.0, 10.0]);
-        boxed(&mut s, "WallY", [10.0, 100.0, 80.0], [0.0, 10.0, 10.0]);
-        for (part, at) in [("WallX", [60.0, 10.0, 10.0]), ("WallY", [10.0, 60.0, 10.0]), ("WallY", [10.0, 10.0, 50.0])] {
-            let weld = fillet(&s, part, at, 5.0);
-            s.execute("weld.create", &weld).unwrap();
-        }
-        s
-    }
-
-    /// The volume each weld of the design draws among `bodies`.
-    fn drawn(s: &Session, bodies: &[ModelBody]) -> Vec<f64> {
-        let of = |id: u64| bodies.iter().filter(|b| s.weld_of_body(&b.name) == Some(id)).map(|b| b.body.volume_at(1e-9).unwrap()).sum();
-        s.doc.welds.iter().map(|w| of(w.id)).collect()
-    }
-
-    /// The volume the weld list weighs each weld of the design by (7.85e-6 kg/mm3).
-    fn weighed(s: &mut Session) -> Vec<f64> {
-        let list: Value = serde_json::from_str(s.execute("weld.export", &json!({})).unwrap()["text"].as_str().unwrap()).unwrap();
-        list["welds"].as_array().unwrap().iter().map(|w| w["mass_kg"].as_f64().unwrap() / 7850e-9).collect()
-    }
-
-    fn is(what: &str, got: &[f64], want: &[f64]) {
-        let near = got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02);
-        assert!(near, "{what}: {got:?}, by hand {want:?}");
-    }
-
-    /// B42-4a: the box corner's three welds, 7000 mm3 each on its own. Each two share L^3 / 3 = 117.85, all three
-    /// L^3 / 4 = 88.39, so the second lays 2382.15 and the third 1852.69: in the view, in a file opened again, built
-    /// afresh, weighed (7.85e-6 kg/mm3) and as bodies. Each stays as long as it is, 80 and 100.
-    #[test]
-    fn welds_that_meet_in_a_corner_lay_their_metal_once_w591() {
-        let l = leg(5.0);
-        let want = [2500.0, 2500.0 - two(l, l), 2000.0 - 2.0 * two(l, l) + l * l * l / 4.0];
-        let mut s = box_corner();
-        is("as made", &drawn(&s, &s.weld_beads()), &want);
-        {
-            let mut held = s.weld_beads.lock().unwrap();
-            held.built.clear();
-            held.before.clear();
-        }
-        is("built afresh", &drawn(&s, &s.weld_beads()), &want);
-        let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
-        let (doc, model) = solidcraft_io::read_design_with_model(&bytes).unwrap();
-        let opened = Session::opened(doc, model.as_ref());
-        is("opened again", &drawn(&opened, &opened.weld_beads()), &want);
-
-        is("weighed, in mm3", &weighed(&mut s), &want);
-        let list: Value = serde_json::from_str(s.execute("weld.export", &json!({})).unwrap()["text"].as_str().unwrap()).unwrap();
-        let told = |key: &str| list["welds"].as_array().unwrap().iter().map(|w| w[key].as_f64().unwrap()).collect::<Vec<_>>();
-        is("their lengths", &told("joint_length_mm"), &[100.0, 100.0, 80.0]);
-
-        let parts = s.world_state().unwrap().bodies.len();
-        s.execute("weld.to_bodies", &json!({})).unwrap();
-        let made: Vec<f64> = s.world_state().unwrap().bodies.iter().skip(parts).map(|b| b.body.volume_at(1e-9).unwrap()).collect();
-        is("as bodies", &made, &want);
-    }
-
-    /// The first weld made a3 (legs l 4.243, 9 mm2, 900 mm3) shares l^2 L / 2 - l^3 / 6 = 50.91 with each of the others,
-    /// l^3 / 12 less where all three meet: 2449.09 and 1875.78. Suppressed or deleted it leaves the others what they
-    /// share, the second whole again; and an undo takes it back.
-    #[test]
-    fn a_later_weld_follows_the_earlier_one_it_meets_w591() {
-        let (l, big) = (leg(3.0), leg(5.0));
-        let alike = [2500.0, 2500.0 - two(big, big), 2000.0 - 2.0 * two(big, big) + big * big * big / 4.0];
-        let smaller = [900.0, 2500.0 - two(l, big), 2000.0 - two(l, big) - two(big, big) + two(l, big) - l * l * l / 12.0];
-        let without = [2500.0, 2000.0 - two(big, big)];
-        let mut s = box_corner();
-        let first = s.doc.welds[0].id;
-        let mut edit = fillet(&s, "WallX", [60.0, 10.0, 10.0], 3.0);
-        edit["replace"] = json!(first);
-        s.execute("weld.create", &edit).unwrap();
-        is("the first one smaller", &drawn(&s, &s.weld_beads()), &smaller);
-        s.execute("edit.undo", &json!({})).unwrap();
-        is("undone", &drawn(&s, &s.weld_beads()), &alike);
-        s.execute("weld.suppress", &json!({"ids":[first],"suppressed":true})).unwrap();
-        is("the first one suppressed", &drawn(&s, &s.weld_beads()), &[&[0.0][..], &without[..]].concat());
-        s.execute("edit.undo", &json!({})).unwrap();
-        s.execute("weld.delete", &json!({"id":first})).unwrap();
-        is("the first one deleted", &drawn(&s, &s.weld_beads()), &without);
-        s.execute("edit.undo", &json!({})).unwrap();
-        is("back", &drawn(&s, &s.weld_beads()), &alike);
-    }
-
-    /// The window draws the welds whole at once and cut when that is done beside it; then it draws the same world.
-    /// A command that ties the welds' parts before it moves them does not wait for a cut.
-    #[test]
-    fn the_window_waits_for_no_cut_w591() {
-        let s = box_corner();
-        let cut = |s: &Session| s.weld_beads.lock().unwrap().shared.left.len();
-        s.tie_welds_to_model();
-        assert_eq!(cut(&s), 0);
-        let world = s.world_state().unwrap();
-        let first = s.with_weld_beads_soon(world.clone());
-        is("at once", &drawn(&s, &first.bodies), &[2500.0, 2500.0, 2000.0]);
-        for _ in 0..12_000 {
-            if !s.weld_beads_building() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let shown = s.with_weld_beads_soon(world.clone());
-        let l = leg(5.0);
-        is("cut", &drawn(&s, &shown.bodies), &[2500.0, 2500.0 - two(l, l), 2000.0 - 2.0 * two(l, l) + l * l * l / 4.0]);
-        assert!(!s.weld_beads_building() && cut(&s) == 2);
-        assert!(Arc::ptr_eq(&s.with_weld_beads_soon(world), &shown));
-    }
-
-    /// B42-1's fillet a5 of 120 over two plates' flush butt weld crosses it and only touches it: 3000 mm3, both whole.
-    #[test]
-    fn a_fillet_over_a_flush_butt_weld_keeps_all_its_metal_w591() {
-        let mut s = Session::default();
-        boxed(&mut s, "PlateA", [59.5, 90.0, 10.0], [0.0, 0.0, 0.0]);
-        boxed(&mut s, "PlateB", [59.5, 90.0, 10.0], [60.5, 0.0, 0.0]);
-        boxed(&mut s, "Web", [120.0, 10.0, 50.0], [0.0, 40.0, 10.0]);
-        let picks =
-            [("PlateA", [59.5, 20.0, 10.0]), ("PlateB", [60.5, 20.0, 10.0])].map(|(part, at)| fillet(&s, part, at, 1.0)["picks"]["line"][0].clone());
-        let butt = json!({"weld_type":"butt","groove":"square","face":"flat","size":{"h":1},"picks":{"groove":picks}});
-        s.execute("weld.create", &butt).unwrap();
-        let over = fillet(&s, "Web", [30.0, 40.0, 10.0], 5.0);
-        s.execute("weld.create", &over).unwrap();
-        is("the fillet", &drawn(&s, &s.weld_beads())[1..], &[3000.0]);
-        assert!(s.weld_beads.lock().unwrap().shared.left.values().all(|(_, cut)| cut.left.is_none() && cut.refused == 0));
-    }
-
-    /// The box corner's first weld made a body lays its 2500 mm3 still: the others lay 2382.15 and 1852.69 as before,
-    /// drawn and weighed. It is cut at none itself, whatever its builder does at a body beside a joint.
-    #[test]
-    fn a_weld_made_a_body_keeps_its_metal_w591() {
-        let l = leg(5.0);
-        let want = [2500.0, 2500.0 - two(l, l), 2000.0 - 2.0 * two(l, l) + l * l * l / 4.0];
-        let mut s = box_corner();
-        let _ = s.weld_beads();
-        let ids: Vec<u64> = s.doc.welds.iter().map(|w| w.id).collect();
-        let world = s.world_state().unwrap();
-        {
-            let mut held = s.weld_beads.lock().unwrap();
-            let first: Vec<Body> = held.built.remove(&ids[0]).unwrap().beads.unwrap().iter().map(|b| b.body.clone()).collect();
-            held.shared = Shared::default();
-            assert!(held.share_metal(&ids, &BTreeMap::from([(ids[0], first)]), &s.doc.welds));
-            let due = held.shared.due(&world).unwrap();
-            assert_eq!(due.welds.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids[1..].to_vec());
-            let cuts = cut_now(&due).unwrap();
-            let volumes = cuts.iter().map(|cut| cut.as_ref().unwrap().left.as_ref().unwrap()[0].as_ref().unwrap().volume_at(1e-9).unwrap());
-            is("cut at the body", &volumes.collect::<Vec<_>>(), &want[1..]);
-        }
-        s.execute("weld.to_bodies", &json!({"ids":[ids[0]]})).unwrap();
-        is("drawn beside it", &drawn(&s, &s.weld_beads()), &[0.0, want[1], want[2]]);
-        is("weighed", &weighed(&mut s), &want);
-    }
-
-    /// B42-4b: a stem 100 x 8 welded along its front and at its end, a weld each. Alike (a5, legs L 7.0711) the later one
-    /// runs on round the corner to the first, a quarter cone, pi L^3 / 12 = 92.56 mm3: 25 x 100 and 25 x 8 + 92.56, drawn,
-    /// opened again and weighed. An a3 (9 mm2) after an a5, and an a5 after an a3: the later one's corner grows from the one
-    /// size to the other, 47.657741 mm3 (k031, two integrals that agree), and no step is told. The first one a body, the
-    /// corner stays; gone, it is bare.
-    #[test]
-    fn welds_that_meet_at_an_outside_corner_run_round_it_w622() {
-        let cone = |a: f64| std::f64::consts::PI * leg(a) * leg(a) * leg(a) / 12.0;
-        for (first, then) in [(5.0, 5.0), (5.0, 3.0), (3.0, 5.0)] {
-            let what = |now: &str| format!("a{then} after a{first}, {now}");
-            let mut s = Session::default();
-            boxed(&mut s, "Plate", [200.0, 100.0, 10.0], [-100.0, -50.0, -10.0]);
-            boxed(&mut s, "Stem", [100.0, 8.0, 40.0], [-50.0, -4.0, 0.0]);
-            for (at, a) in [([0.0, -4.0, 0.0], first), ([50.0, 0.0, 0.0], then)] {
-                let weld = fillet(&s, "Stem", at, a);
-                s.execute("weld.create", &weld).unwrap();
-            }
-            let corner = if first == then { cone(then) } else { 47.657_741 };
-            let want = [first * first * 100.0, then * then * 8.0 + corner];
-            is(&what("drawn"), &drawn(&s, &s.weld_beads()), &want);
-            let ids: Vec<u64> = s.doc.welds.iter().map(|w| w.id).collect();
-            let steps =
-                ids.iter().map(|id| s.weld_notices(*id).unwrap().iter().filter(|n| n.text().is_some_and(|t| t.contains("with a step"))).count());
-            assert_eq!(steps.collect::<Vec<_>>(), [0, 0], "{}", what("told"));
-            is(&what("weighed"), &weighed(&mut s), &want);
-            let bytes = s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
-            let (doc, model) = solidcraft_io::read_design_with_model(&bytes).unwrap();
-            let opened = Session::opened(doc, model.as_ref());
-            is(&what("opened again"), &drawn(&opened, &opened.weld_beads()), &want);
-            s.execute("weld.to_bodies", &json!({"ids":[ids[0]]})).unwrap();
-            is(&what("the first one a body"), &drawn(&s, &s.weld_beads()), &[0.0, want[1]]);
-            s.execute("edit.undo", &json!({})).unwrap();
-            s.execute("weld.delete", &json!({"id":ids[0]})).unwrap();
-            is(&what("the first one deleted"), &drawn(&s, &s.weld_beads()), &[then * then * 8.0]);
-        }
-    }
-
-    /// The a5 along the stem's front and the a3 at its end, 72 mm3, with a post whose corner stands 2 mm off the stem's both
-    /// ways: the corner between them, 47.657741 mm3, without the 6.105112 that lie in the post (integrated apart), no step.
-    #[test]
-    fn a_corner_between_two_sizes_stays_out_of_a_post_w622c() {
-        let mut s = Session::default();
-        boxed(&mut s, "Plate", [200.0, 100.0, 10.0], [-100.0, -50.0, -10.0]);
-        boxed(&mut s, "Stem", [100.0, 8.0, 40.0], [-50.0, -4.0, 0.0]);
-        boxed(&mut s, "Post", [10.0, 10.0, 40.0], [52.0, -16.0, 0.0]);
-        for (at, a) in [([0.0, -4.0, 0.0], 5.0), ([50.0, 0.0, 0.0], 3.0)] {
-            let weld = fillet(&s, "Stem", at, a);
-            s.execute("weld.create", &weld).unwrap();
-        }
-        is("drawn", &drawn(&s, &s.weld_beads()), &[2500.0, 72.0 + 47.657_741 - 6.105_112]);
-        let later = s.doc.welds[1].id;
-        assert!(!s.weld_notices(later).unwrap().iter().any(|n| n.text().is_some_and(|t| t.contains("with a step"))));
-    }
-
-    /// How many corners weld `id` is told to leave bare.
-    fn bare(s: &Session, id: u64) -> f64 {
-        let told = s.weld_notices(id).unwrap().iter().filter_map(WeldNotice::text).find_map(|t| {
-            let (_, rest) = t.split_once("(corners: ")?;
-            rest.split_once(')')?.0.parse().ok()
-        });
-        told.unwrap_or(0.0)
-    }
-
-    /// Welds on the foot of a stem 100 x `thick` on a plate, one after the other: along the edge at each place, a5, flat and
-    /// on the arrow side but for what is said with it. The volume each draws, and how many corners are told bare.
-    fn on_stem(thick: f64, welds: &[([f64; 3], Value)]) -> (Vec<f64>, f64) {
-        let mut s = Session::default();
-        boxed(&mut s, "Plate", [200.0, 100.0, 10.0], [-100.0, -50.0, -10.0]);
-        boxed(&mut s, "Stem", [100.0, thick, 40.0], [-50.0, -thick / 2.0, 0.0]);
-        for (at, more) in welds {
-            let mut weld = fillet(&s, "Stem", *at, 5.0);
-            weld.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-            s.execute("weld.create", &weld).unwrap();
-        }
-        let laid = drawn(&s, &s.weld_beads());
-        let told: f64 = s.doc.welds.iter().map(|w| bare(&s, w.id)).sum();
-        (laid, told)
-    }
-
-    /// The stem of [`welds_that_meet_at_an_outside_corner_run_round_it_w622`], legs L 7.0711, a quarter cone 92.56 mm3 at a
-    /// corner. Welded on both sides, 2 x 2500, and at one end, 200, two corners lie between them, and the later weld turns
-    /// both: 385.12, or 5185.12 where the sides come second. Both ends in one weld (both sides of an end): four, 770.25. The
-    /// other side alone and an end: one. From/To over half the front, 1250, reaches one of two end welds: 492.56 for the
-    /// two. None is told.
-    #[test]
-    fn a_corner_is_laid_on_both_sides_and_with_from_to_w622b() {
-        let cone = std::f64::consts::PI * leg(5.0) * leg(5.0) * leg(5.0) / 12.0;
-        let (front, end, far_end) = ([0.0, -4.0, 0.0], [50.0, 0.0, 0.0], [-50.0, 0.0, 0.0]);
-        let (plain, both) = (json!({}), json!({"both_sides":true}));
-        for (what, welds, want) in [
-            ("both sides, an end", [(front, both.clone()), (end, plain.clone())], [5000.0, 200.0 + 2.0 * cone]),
-            ("an end, both sides", [(end, plain.clone()), (front, both.clone())], [200.0, 5000.0 + 2.0 * cone]),
-            ("both sides, both ends", [(front, both.clone()), (end, both)], [5000.0, 400.0 + 4.0 * cone]),
-            ("the other side, an end", [(front, json!({"side":"other"})), (end, plain.clone())], [2500.0, 200.0 + cone]),
+        for (name, [l, w, h], corner) in [
+            ("Floor", [110.0, 110.0, 10.0], [0.0, 0.0, 0.0]),
+            ("WallX", [110.0, 10.0, 80.0], [0.0, 0.0, 10.0]),
+            ("WallY", [10.0, 100.0, 80.0], [0.0, 10.0, 10.0]),
         ] {
-            let (laid, told) = on_stem(8.0, &welds);
-            is(&format!("{what}, {told} told"), &laid, &want);
-            assert_eq!(told, 0.0, "{what}");
+            s.execute("solid.box", &json!({"length":l,"width":w,"height":h,"corner":corner,"operation":"new","body_name":name})).unwrap();
         }
-        let (laid, told) = on_stem(8.0, &[(front, json!({"extent":[50, 50]})), (end, plain.clone()), (far_end, plain)]);
-        is(&format!("From/To, {told} told"), &[laid[0], laid[1] + laid[2]], &[1250.0, 400.0 + cone]);
-        assert_eq!(told, 0.0, "From/To");
-    }
-
-    /// The end of a stem 6 thick, shorter than the legs of 7.07, under a crowned face: the two welds lay what one weld along
-    /// both joints does, and the end's has its corner: more than the flat 6 x 25 and the quarter cone, 150 + 92.56.
-    #[test]
-    fn a_crowned_fillet_shorter_than_its_leg_turns_its_corner_w622b() {
-        let crowned = json!({"face":"convex","size":{"a":5,"h":0.5}});
-        let (front, end) = ([0.0, -3.0, 0.0], [50.0, 0.0, 0.0]);
-        let (laid, told) = on_stem(6.0, &[(front, crowned.clone()), (end, crowned)]);
-        assert!(told == 0.0 && laid[1] > 150.0 + 92.56, "{told} told: {laid:?}");
-
-        let mut s = Session::default();
-        boxed(&mut s, "Plate", [200.0, 100.0, 10.0], [-100.0, -50.0, -10.0]);
-        boxed(&mut s, "Stem", [100.0, 6.0, 40.0], [-50.0, -3.0, 0.0]);
-        let mut one = fillet(&s, "Stem", front, 5.0);
-        let more = fillet(&s, "Stem", end, 5.0)["picks"]["line"][0].clone();
-        one["picks"]["line"].as_array_mut().unwrap().push(more);
-        (one["face"], one["size"]) = (json!("convex"), json!({"a":5,"h":0.5}));
-        s.execute("weld.create", &one).unwrap();
-        is("as one weld", &[laid[0] + laid[1]], &drawn(&s, &s.weld_beads()));
-    }
-
-    /// Two lines of a sketch, 40 long, that turn away from the bead's side, a weld of legs 6 along each (18 mm2, 720 mm3):
-    /// together what one weld along both lays, 1496.55 with the quarter cone, pi x 6^3 / 12 = 56.55, at the corner between them.
-    #[test]
-    fn welds_along_two_curves_of_a_sketch_run_round_their_corner_w622b() {
-        let on_lines = |apart: bool| {
-            let mut s = Session::default();
-            let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
-            let curves = [[[0, 0], [40, 0]], [[40, 0], [40, -40]]].map(|points| {
-                let made = s.execute("sketch.line", &json!({"points":points})).unwrap();
-                serde_json::from_value::<Vec<String>>(made["curves"].clone()).unwrap()
-            });
-            s.execute("sketch.finish", &json!({})).unwrap();
-            for curves in if apart { curves.to_vec() } else { vec![curves.concat()] } {
-                let weld = json!({"weld_type":"fillet","size":{"z":6},"face":"flat","path":{"sketch":sketch,"curves":curves}});
-                s.execute("weld.create", &weld).unwrap();
-            }
-            let laid = drawn(&s, &s.weld_beads());
-            let told: f64 = s.doc.welds.iter().map(|w| bare(&s, w.id)).sum();
-            (laid, told)
-        };
-        let cone = std::f64::consts::PI * 216.0 / 12.0;
-        is("one weld", &on_lines(false).0, &[1440.0 + cone]);
-        let (laid, told) = on_lines(true);
-        is(&format!("a weld each, {told} told"), &laid, &[720.0, 720.0 + cone]);
-        assert_eq!(told, 0.0);
-    }
-
-    /// The panel's a5 at the stem's end, 200 mm3, with an a5 along its front in the design: shown with the corner, 292.56,
-    /// as it is drawn once placed; its own beads stay whole for Done. With no other weld there is nothing to add, nor for
-    /// the front one opened again: the end one, made later, turns that corner.
-    #[test]
-    fn the_preview_shows_the_corner_w622b() {
-        let mut s = Session::default();
-        boxed(&mut s, "Plate", [200.0, 100.0, 10.0], [-100.0, -50.0, -10.0]);
-        boxed(&mut s, "Stem", [100.0, 8.0, 40.0], [-50.0, -4.0, 0.0]);
-        let (front, end) = (fillet(&s, "Stem", [0.0, -4.0, 0.0], 5.0), fillet(&s, "Stem", [50.0, 0.0, 0.0], 5.0));
-        let shown = |s: &Session, weld: &Value, editing: Option<u64>| {
-            let _ = s.weld_beads();
-            let (settings, world) = s.weld_preview_plan(weld).unwrap().unwrap();
-            let beads = s.weld_preview(weld).unwrap();
-            let among = s.corner_neighbours(&settings, editing, &world);
-            preview_corners(&settings, &beads, &among, &world).map(|(beads, told)| {
-                assert!(told.is_empty(), "{told:?}");
-                beads.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>()
-            })
-        };
-        assert_eq!(shown(&s, &end, None), None, "alone");
-        s.execute("weld.create", &front).unwrap();
-        let want = 200.0 + std::f64::consts::PI * leg(5.0) * leg(5.0) * leg(5.0) / 12.0;
-        is("shown", &[shown(&s, &end, None).unwrap()], &[want]);
-        s.execute("weld.create", &end).unwrap();
-        is("placed", &drawn(&s, &s.weld_beads()), &[2500.0, want]);
-        assert_eq!(shown(&s, &front, Some(s.doc.welds[0].id)), None, "the first one opened");
-    }
-
-    /// The weld list takes the cuts the view holds: with the second weld's held as 2500 mm3, it weighs that. And beads'
-    /// boxes are those kept with them, none measured anew while the window waits: one kept 3 mm too wide is taken so.
-    #[test]
-    fn what_is_known_of_the_beads_is_not_worked_out_again_w591() {
-        let mut s = box_corner();
-        let _ = s.weld_beads();
-        let ids: Vec<u64> = s.doc.welds.iter().map(|w| w.id).collect();
-        {
-            let mut held = s.weld_beads.lock().unwrap();
-            let first = held.shared.metal[0].beads[0].0.clone();
-            held.shared.left.get_mut(&ids[1]).unwrap().1.left = Some(vec![Some(first)]);
+        for (part, at) in [("WallX", [60.0, 10.0, 10.0]), ("WallY", [10.0, 60.0, 10.0]), ("WallY", [10.0, 10.0, 50.0])] {
+            let index = s.world_state().unwrap().body(part).unwrap().body.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0;
+            let line = json!([{"body":part,"index":index,"edge":at}]);
+            s.execute("weld.create", &json!({"weld_type":"fillet","face":"flat","size":{"a":5},"picks":{"line":line}})).unwrap();
         }
-        let l = leg(5.0);
-        is("as held", &weighed(&mut s), &[2500.0, 2500.0, 2000.0 - 2.0 * two(l, l) + l * l * l / 4.0]);
-
-        let world = s.world_state().unwrap();
-        let mut held = s.weld_beads.lock().unwrap();
-        let kept = held.built.get_mut(&ids[2]).unwrap().region.as_mut().unwrap().last_mut().unwrap();
-        kept.max.y += 3.0;
-        let wide = kept.max.y;
-        held.shared = Shared::default();
-        assert!(held.share_metal(&ids, &BTreeMap::new(), &s.doc.welds));
-        assert!((held.shared.metal[2].beads[0].1.max.y - wide).abs() < 1e-9);
-        assert_eq!(held.shared.due(&world).unwrap().welds.len(), 2);
-    }
-
-    /// A weld the kernel could not cut is told so, once, and no longer once the metal is laid anew.
-    #[test]
-    fn a_cut_that_is_refused_is_told_w591() {
-        let s = box_corner();
-        let _ = s.weld_beads();
-        let ids: Vec<u64> = s.doc.welds.iter().map(|w| w.id).collect();
-        let told = |id: u64| s.weld_notices(id).unwrap().iter().filter(|n| n.text().is_some_and(|t| t.contains("could not be cut"))).count();
-        assert_eq!([told(ids[1]), told(ids[2])], [0, 0]);
-        s.weld_beads.lock().unwrap().shared.left.get_mut(&ids[1]).unwrap().1 = LessShared { refused: 1, ..LessShared::default() };
-        assert_eq!([told(ids[1]), told(ids[2])], [1, 0]);
-        let before = s.weld_beads_told();
-        let mut held = s.weld_beads.lock().unwrap();
-        assert!(held.share_metal(&ids[1..], &BTreeMap::new(), &s.doc.welds), "the first one gone");
-        drop(held);
-        assert!(told(ids[1]) == 0 && s.weld_beads_told() != before, "read again");
+        let bodies = s.weld_beads();
+        for (weld, want) in s.doc.welds.iter().zip([2500.0, 2500.0, 2000.0]) {
+            let own = bodies.iter().filter(|b| s.weld_of_body(&b.name) == Some(weld.id));
+            let volume: f64 = own.map(|b| b.body.volume_at(1e-9).unwrap()).sum();
+            assert!((volume - want).abs() < 0.02, "weld {}: {volume}, by hand {want}", weld.id);
+        }
+        assert!(s.weld_beads.lock().unwrap().shared.left.is_empty(), "a cut nothing reads");
+        assert!(s.corner_neighbours(&s.doc.welds[2].settings, None, &s.world_state().unwrap()).is_empty());
     }
 }
