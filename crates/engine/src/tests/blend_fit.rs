@@ -5074,3 +5074,24 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
 }
+
+/// #44976: `l-corner-round-ledge-0.78.0.sc` was saved by the 0.78.0 release CLI (`solidcraft-cli run --save`)
+/// from an L with legs 9.999 and 9.86 mm, 20 high, and a Fillet of 10 mm in its inside corner. The release
+/// rested the ball on the end of the 9.999 leg alone and left a ledge of 0.00098 mm at the other's end:
+/// 10886.902749 mm³. Opened now, the part is shown and kept as saved, the rebuild says it came out
+/// differently, and Undo shows the round resting on the outer edges of both legs, 10886.709493 mm³ by hand.
+#[test]
+fn a_round_in_an_l_s_corner_saved_by_0_78_0_with_a_ledge_is_said_and_made_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/l-corner-round-ledge-0.78.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 10_886.902_748_513).abs() < 1e-6, "shown as 0.78.0 saved it: {saved}");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.78.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 10_886.709_493_037).abs() < 1e-6, "{rebuilt}");
+}

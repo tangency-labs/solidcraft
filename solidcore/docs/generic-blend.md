@@ -1384,6 +1384,12 @@ the margin is the tangency tolerance (#43614). Test:
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
+Along a lone edge whose two faces both end in a sharp edge before the ball touches them, the ball
+rests on both those edges however little it is past either face: each contact lies off its own face,
+so the fan has no margin at that face's normal, only the centre not past it (`held_by_edge`), and the
+tangency tolerance at the far one. An L's inside corner with both legs a hair shorter than the radius
+is one; with the tangency tolerance at both ends it was refused up to 10 degrees past a face. Test:
+`blend.rs` `a_round_larger_than_both_legs_of_an_l_rests_on_both_their_outer_edges`.
 A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
 the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
 beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
