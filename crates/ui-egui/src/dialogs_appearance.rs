@@ -255,8 +255,8 @@ pub struct Ap {
     /// The undo step of the live preview (a swatch or colour change): the next change replaces it
     /// and Cancel takes it back, so OK leaves one undo step.
     pub live: Option<StepId>,
-    /// An earlier preview stays: other edits followed it, so it can no longer be taken back alone.
-    kept: bool,
+    /// The steps of previews left in place: other edits followed them.
+    kept: Vec<StepId>,
     /// What the last drop or Apply did.
     pub note: Option<String>,
     /// The "In This Design" list, kept until the document or its evaluated bodies are replaced.
@@ -313,7 +313,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 remove_override: false,
                 applied: None,
                 live: None,
-                kept: false,
+                kept: Vec::new(),
                 note: None,
                 used: None,
             }),
@@ -576,21 +576,24 @@ fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
     });
 }
 
-/// Undo the live preview when its step is still the newest. Undone already, there is nothing to
-/// take back; with other edits after it, Undo would take back the last of those instead.
+/// Undo the live preview when Undo would take exactly its step: the newest one of what is in
+/// front, the open drawing or the model. Otherwise it would take back something else, so the
+/// preview stays.
 fn take_back(app: &mut SolveApp, k: &mut Ap) {
     let Some(preview) = k.live.take() else { return };
-    if app.session.undo.last().is_some_and(|step| step.id == preview) {
-        let _ = app.run("edit.undo", json!({}));
-    } else if app.session.undo.iter().any(|step| step.id == preview) {
-        k.kept = true;
+    let part = app.session.history_part();
+    let next = app.session.undo.iter().rev().find(|step| step.part == part).map(|step| step.id);
+    if next != Some(preview) || app.run("edit.undo", json!({})).is_err() {
+        k.kept.push(preview);
     }
 }
 
 /// Cancel: takes back the live preview.
 pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
     take_back(app, k);
-    if std::mem::take(&mut k.kept) {
+    // Only while one is still there: it may have been undone by hand since.
+    let kept = std::mem::take(&mut k.kept);
+    if app.session.undo.iter().any(|step| kept.contains(&step.id)) {
         app.set_status(tr!(app, "appearance.preview_kept").to_owned(), false);
     }
 }
@@ -1494,6 +1497,67 @@ mod tests {
                 assert!(h.app.session.doc.appearances.bodies.contains_key("Body1"), "the preview under it stays");
             }
         }
+    }
+
+    /// A box, the Appearance window and a gold preview on the box's body; `drawing`: with a
+    /// drawing made first.
+    fn previewing_gold(drawing: bool) -> crate::scenario::Harness {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        if drawing {
+            h.app.session.execute("drawing.create", &json!({})).unwrap();
+            // Back to the model, where the look is picked.
+            h.app.session.model_focus = true;
+        }
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(3);
+        let Kind::Appearance(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("appearance editor") };
+        k.search = "starter.metal.gold-warm".into();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"appearance:preset:starter.metal.gold-warm"}})).unwrap();
+        assert!(h.app.session.doc.appearances.bodies.contains_key("Body1"), "the preview shows");
+        h
+    }
+
+    /// The preview is taken back by the Undo of its own history: an edit of the open drawing is
+    /// another one, which Cancel leaves alone in either workspace.
+    #[test]
+    fn cancel_takes_back_the_preview_and_never_a_drawing_edit() {
+        for in_front in ["model", "drawing"] {
+            let mut h = previewing_gold(true);
+            h.app.session.model_focus = false;
+            h.app.session.execute("drawing.sheet.add", &json!({})).unwrap();
+            let drawing = h.app.session.open_drawing;
+            assert!(drawing.is_some());
+            let drawing_steps = |h: &crate::scenario::Harness| h.app.session.undo.iter().filter(|step| step.part == drawing).count();
+            let steps = drawing_steps(&h);
+            assert!(steps > 0, "the sheet is a step of the drawing");
+            h.app.session.model_focus = in_front == "model";
+            let Some(mut d) = h.app.dialog.take() else { panic!("appearance editor") };
+            let Kind::Appearance(k) = &mut d.kind else { panic!("appearance editor") };
+            cancelled(&mut h.app, k);
+            assert_eq!(drawing_steps(&h), steps, "{in_front}: the drawing's edit stays");
+            // With the model in front, Undo's next step is the preview.
+            assert_eq!(h.app.session.doc.appearances.bodies.is_empty(), in_front == "model", "{in_front}");
+        }
+    }
+
+    /// The message says Undo takes the preview back, so it shows only while the preview is there.
+    #[test]
+    fn a_preview_undone_by_hand_is_not_said_to_stay() {
+        let mut h = previewing_gold(false);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        // Another look: the first preview stays under the parameter.
+        h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
+        for _ in 0..3 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!(h.app.session.doc.appearances.bodies.is_empty());
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        assert_ne!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!(h.app, "appearance.preview_kept")));
+        assert_eq!(h.app.session.doc.features.len(), 1);
     }
 
     /// The dialog has no control for a glow, so changing the colour of a glowing look keeps it.
