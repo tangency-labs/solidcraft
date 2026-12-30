@@ -5,6 +5,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use solidcraft_geom::PlaneGeom as _;
 use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::{SmlibCheck, box_solid, validity};
 
