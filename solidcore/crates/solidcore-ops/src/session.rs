@@ -498,7 +498,10 @@ const HELD_BEFORE: f64 = 30.0;
 /// lie within the tolerance an edge of the result has, and so can a lost one. In place of a refusal it is
 /// taken only where no dip is left in doubt: nothing was left out in it, and `shown` tells that it is
 /// right at every dip and halfway from there to the plane. A dip too close to the plane to be placed
-/// is in doubt: a part that lost it is off by its volume, and nothing says so.
+/// is in doubt: a part that lost it is off by its volume, and nothing says so. An answer that is not
+/// wrong at those dips, but that `shown` does not tell to be right there either, has one that only the
+/// tolerance of an edge excuses: the two are made then too, and the first that is shown right at every
+/// one of those points is taken in its place, or else it stays (tangency-labs/solidcraft#37415).
 pub fn settling_contacts_held<T>(
     attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
@@ -596,7 +599,10 @@ fn settled_withheld<T>(
     let there_too =
         |answer: &T, points: Vec<[f64; 3]>| refuted(answer, &[&points, deep, &noted].concat());
     let stood = stands(&answer);
-    if stood && there_too(&answer, deeper_than(HELD, &withheld, true)).is_none() {
+    let asked = deeper_than(HELD, &withheld, true);
+    let passes = stood && there_too(&answer, asked.clone()).is_none();
+    // (a dip that the tolerance of an edge there excuses is not shown wrong, nor shown right)
+    if passes && (asked.is_empty() || shown(&answer, &asked)) {
         return answer;
     }
     // (the first that is right at the dips, but not halfway from there to the plane)
@@ -612,7 +618,12 @@ fn settled_withheld<T>(
                 more.withheld().is_empty() && shown(&other, &deeper_than(0.0, &dips, true))
             }
         };
-        if stands(&other) && right() {
+        if passes {
+            let there = || there_too(&other, deeper_than(HELD, &dips, true)).is_none();
+            if stands(&other) && shown(&other, &asked) && there() {
+                return other;
+            }
+        } else if stands(&other) && right() {
             if !stood || there_too(&other, deeper_than(HELD, &dips, true)).is_none() {
                 return other;
             }
@@ -625,6 +636,9 @@ fn settled_withheld<T>(
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
+    if passes {
+        return answer;
+    }
     let than = if second { HELD } else { HELD_WITHOUT };
     let lost = [deeper_than(than, &withheld, second), noted].concat();
     refuted(&answer, &lost).unwrap_or(answer)

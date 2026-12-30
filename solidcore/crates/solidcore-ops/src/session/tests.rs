@@ -1463,6 +1463,45 @@ fn an_answer_wrong_at_a_dip_is_made_again_with_the_thin_crossing() {
     assert_eq!(run(500.0, &[1, 2], &[]), 1);
 }
 
+/// tangency-labs/solidcraft#37415: an answer that stands with a dip of a withheld curve only excused, not
+/// shown right there, gives way to one with the thin crossing, or with the touches, that is shown right
+/// at the dip. Where neither is, it stays; where it is shown right itself, or no dip is deep enough to
+/// ask about, nothing is made again.
+#[test]
+fn an_answer_with_a_dip_only_excused_gives_way_to_one_shown_right_there() {
+    use solidcore::kernel::Dip;
+    let run = |tolerances: f64, falls: &[u8], wrong: &[u8], shown: &[u8]| {
+        let mut ran = 0_u8;
+        let answer = settling_contacts_held(
+            || {
+                ran += 1;
+                if ran == 1 {
+                    CONTACTS.with(|c| {
+                        c.borrow().crossings().note_withheld(&[Dip {
+                            at: [0.0; 3],
+                            middle: [1.0; 3],
+                            tolerances,
+                        }]);
+                    });
+                }
+                ran
+            },
+            |r| !falls.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+            |r, _| shown.contains(r),
+        );
+        (answer, ran)
+    };
+    assert_eq!(run(500.0, &[], &[], &[1, 2, 3]), (1, 1));
+    assert_eq!(run(500.0, &[], &[], &[2, 3]), (2, 2));
+    assert_eq!(run(500.0, &[], &[], &[3]), (3, 3));
+    assert_eq!(run(500.0, &[2], &[], &[2, 3]), (3, 3));
+    assert_eq!(run(500.0, &[], &[2], &[2, 3]), (3, 3));
+    assert_eq!(run(500.0, &[], &[], &[]), (1, 3));
+    assert_eq!(run(5000.0, &[], &[], &[]), (1, 3));
+    assert_eq!(run(50.0, &[], &[], &[2, 3]), (1, 1));
+}
+
 /// #35484: work tried again because the body check refused it does not settle for the answer
 /// without the added crossings, which nothing holds against the dips here: its refusal stands.
 #[test]
