@@ -11,12 +11,12 @@ use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::dimension::{ModelPoint, Reference, Status};
 use solidcraft_doc::drawing::fields::{FieldState, Values, no_field};
 use solidcraft_doc::drawing::note::{Anchor, Branch, End, Note, Resolved, leaders_refused};
+use solidcraft_doc::drawing::view::kept_turn;
 use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::drawing_view::{Exploded, Pose};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::paper::Scene;
-use solidcraft_geom::paper::line::LineKind;
 use solidcraft_kernel::api::Vec2;
 use solidcraft_sketch::PaperFonts;
 
@@ -57,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "anchor: {sheet: id or name}, {view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority)}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
              takes it; its leader ends there), or {centre: {view, centre: {mark}, {line}, {line_end: {line, end: a or b}} or {circle}}} (a centre \
              annotation of the view by id; its leader ends on the mark's or circle's centre, the line's own end, or the line's middle); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
-             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge}, \
+             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; rotation?: degrees its text is turned anticlockwise about `at` (default 0: level), to run along an edge or a fold line; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge}, \
              {corner} or {centre: a centre annotation as the anchor names one}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
              for it. Saved by name, never the point picked; on a view of another configuration it is picked on a scratch copy of the \
              design in that configuration, the design left as it is; an edge or a corner on a part its view doesn't \
@@ -77,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
+            "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, rotation?: degrees anticlockwise about `at`, 0 for level, branches?: {remove?: [numbers from 0 \
              as the list is now, each once], add?: [{edge}, {corner} or {centre}], after those that stay}} → {note, changed: [fields]}. What it \
              belongs to stays: to point at something else, add a new one. One undo step, none when nothing changes; only a branch added on a view of another configuration evaluates, a scratch copy of the design.",
         ),
@@ -132,6 +132,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         cap_mm: request.cap_mm,
         wrap_mm: request.wrap_mm,
         align,
+        rotation: request.rotation.map_or(0.0, kept_turn),
         branches,
         hardware: None,
         format: false,
@@ -282,6 +283,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(align) = request.set.align.filter(|align| note.align != Some(*align)) {
             note.align = Some(align);
             changed.push("align".to_string());
+        }
+        if let Some(rotation) = request.set.rotation.map(kept_turn).filter(|rotation| *rotation != note.rotation) {
+            note.rotation = rotation;
+            changed.push("rotation".to_string());
         }
         if let Some(branches) = branches.filter(|branches| *branches != note.branches) {
             note.branches = branches;
@@ -439,8 +444,14 @@ pub(crate) fn alone_on_view(
     let on = view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT).map_err(|why| why.to_string())?;
     let tips = note_tips(s, d, note, r, &on.frame, INSPECT);
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let paper =
-        note_group(note, text, &tips, LineKind::Thin.width_mm(on.line_group), d.view_terminator(view), &PaperFonts::new(&d.font, &d.language, false));
+    let paper = note_group(
+        note,
+        text,
+        &tips,
+        on.line_group.width_mm(solidcraft_geom::paper::line::Pen::Dimension),
+        d.view_terminator(view),
+        &PaperFonts::new(&d.font, &d.language, false),
+    );
     let alone = alone_scene(&paper, on.centre, on.size)?;
     Ok((paper, on.centre, alone))
 }

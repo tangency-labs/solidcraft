@@ -20,7 +20,8 @@ use solidcraft_kernel_solidcore::adopt;
 /// distance of zero copies the faces. Each face is the offset of the one it came from.
 /// Asked first of the kernel holding the body when the route asks it for face offsets
 /// ([`solidcraft_kernel_api::HeldKernel::offset_surface`], the faces named by its ids), else
-/// solidcore's.
+/// solidcore's. Faces that share no edge and whose offsets land on each other are put side by side
+/// by solidcore's; another kernel leaves them apart too, or refuses them.
 ///
 /// # Errors
 /// The kernel's refusal (a face it cannot offset, offsets it cannot stitch).
@@ -55,5 +56,6 @@ pub fn emboss_slab_under(
     hi: f64,
 ) -> Result<std::result::Result<Body, NoCroppedSlab>> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    crate::held_kernel::only_solidcore(&[body], solidcraft_kernel_api::OpKind::OffsetFaces.name())?;
     solidcraft_kernel_solidcore::surfaces::emboss_slab_under(body, face, at, plane, regions, lo, hi)
 }
