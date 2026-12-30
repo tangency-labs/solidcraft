@@ -2205,12 +2205,17 @@ fn saved_sides(s: &Session) -> Value {
 
 /// The design of `s` read from its saved text, `sheet_sides` first replaced by `sides`.
 fn reopened_with(s: &Session, sides: &Value) -> Session {
+    reopened(s, &|f| f["sheet_sides"] = sides.clone())
+}
+
+/// The design of `s` read from its saved text, its Midsurface first changed by `change`.
+fn reopened(s: &Session, change: &dyn Fn(&mut Value)) -> Session {
     let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap_or_else(|e| panic!("{e}"));
     let features = doc.get_mut("features").and_then(Value::as_array_mut).unwrap_or_else(|| panic!("no features"));
     for f in features.iter_mut().filter(|f| f.get("sheet_sides").is_some()) {
-        f["sheet_sides"] = sides.clone();
+        change(f);
     }
-    let doc = solidcraft_doc::Document::from_json(&doc.to_string()).unwrap_or_else(|e| panic!("{sides}: {e}"));
+    let doc = solidcraft_doc::Document::from_json(&doc.to_string()).unwrap_or_else(|e| panic!("{e}"));
     let mut opened = crate::session();
     *opened.doc_mut() = doc;
     opened.refresh();
@@ -2340,6 +2345,19 @@ fn sides_that_contradict_each_other_are_said() {
     assert_eq!((faces_up(&same, 1.0), faces_up(&turned, 1.0)), (up, !up));
     let both = reopened_with(&s, &json!([other(&sides[0]), other(&sides[1])]));
     assert_eq!((faces_up(&both, 1.0), halfway_warning(&both).as_str()), (!up, ""));
+
+    // The first pair there twice, as only a damaged file has it, the second time with its points swapped: its
+    // sheet goes as the first of the two sides says. The same side given both ways round is no contradiction.
+    for (again, contradict) in [(json!(sides[0]), true), (other(&sides[0]), false)] {
+        let twice = reopened(&s, &|f| {
+            let first = [f["faces"][1].clone(), f["faces"][0].clone()];
+            for list in ["faces", "sheet_sides"] {
+                let more: Vec<Value> = if list == "faces" { first.to_vec() } else { vec![again.clone()] };
+                f[list].as_array_mut().unwrap_or_else(|| panic!("no {list}")).extend(more);
+            }
+        });
+        assert_eq!((faces_up(&twice, 1.0), halfway_warning(&twice).contains("is there twice")), (up, contradict), "{again}");
+    }
 }
 
 /// An edit of the Midsurface keeps the side each sheet faces, for a pair given in the other order too: a
