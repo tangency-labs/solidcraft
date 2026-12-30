@@ -9094,6 +9094,12 @@ pub struct Document {
     /// ([`crate::face_anchor::KeptFace`]).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub kept_faces: std::collections::BTreeMap<String, crate::face_anchor::KeptFace>,
+    /// Per body kept as it was saved (by the base feature that brings it in), the bodies behind it
+    /// that are not built at the moment, as while their feature is suppressed: whether each is
+    /// hidden or stands on its own when it comes back. Written by a save, since only the session
+    /// still knows ([`crate::face_anchor::KeptPieces`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kept_pieces: std::collections::BTreeMap<u64, crate::face_anchor::KeptPieces>,
     /// The flat face per body (by body name) that a slicer export lays on the print bed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub print_faces: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
@@ -9881,6 +9887,7 @@ impl Document {
             massless_bodies: Default::default(),
             body_masses: Default::default(),
             kept_faces: Default::default(),
+            kept_pieces: Default::default(),
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
@@ -10418,6 +10425,7 @@ impl Document {
             materials,
             file_materials,
             kept_faces,
+            kept_pieces,
             print_faces,
             plugin_screens,
             collision_shapes,
@@ -10515,6 +10523,7 @@ impl Document {
             && *materials == other.materials
             && *file_materials == other.file_materials
             && *kept_faces == other.kept_faces
+            && *kept_pieces == other.kept_pieces
             && *print_faces == other.print_faces
             && *plugin_screens == other.plugin_screens
             && *collision_shapes == other.collision_shapes

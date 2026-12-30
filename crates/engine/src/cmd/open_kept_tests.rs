@@ -1197,6 +1197,54 @@ fn a_piece_beside_a_kept_body_comes_back_with_its_cut() {
     crate::wait_for_kept_designs();
 }
 
+/// What a kept body holds already stays hidden behind it when it comes back, whether it is a body
+/// a join took in or a piece a later join and Move no longer mark as split off: every feature of
+/// these designs saved by 0.70.0 is suppressed and brought back, twice, and once more with the
+/// design saved and opened in between.
+#[test]
+fn what_a_kept_body_holds_does_not_come_back_beside_it() {
+    for (name, bytes) in [
+        ("joined pin", &include_bytes!("../tests/fixtures/hex-pin-through-sleeve-0.70.0.sc")[..]),
+        ("merged targets", &include_bytes!("../tests/fixtures/join-targets-merged-0.70.0.sc")[..]),
+        ("joined piece", &include_bytes!("../tests/fixtures/notch-tip-parted-then-joined-0.70.0.sc")[..]),
+        ("moved piece", &include_bytes!("../tests/fixtures/notch-tip-parted-then-joined-and-moved-0.70.0.sc")[..]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("design.sc");
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(s.design().kept_pieces.is_empty(), "{name}: everything is built, so there is nothing to write down");
+        let kept = s.kept_as_saved();
+        let first = kept.iter().map(|k| s.doc.feature_index(k.remove.unwrap_or(k.base)).unwrap()).min().expect("a body kept as saved");
+        let opened = volumes(&s);
+        let steps: Vec<u64> = s.doc.features[..first].iter().map(|f| f.id).collect();
+        for step in steps {
+            let same = |s: &Session, when: &str| {
+                let now = volumes(s);
+                let same = |(a, b): (&(String, f64), &(String, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6 * b.1;
+                assert!(now.len() == opened.len() && now.iter().zip(&opened).all(same), "{name}, step {step}, {when}: {now:?}, opened {opened:?}");
+            };
+            for round in ["once", "twice"] {
+                for suppressed in [true, false] {
+                    s.execute("timeline.suppress", &json!({"feature": step, "suppressed": suppressed})).unwrap();
+                }
+                same(&s, round);
+            }
+            s.execute("timeline.suppress", &json!({"feature": step, "suppressed": true})).unwrap();
+            let off = dir.path().join(format!("without-{step}.sc"));
+            s.execute("file.save_as", &json!({"path": off})).unwrap();
+            let mut again = Session::default();
+            again.execute("doc.open", &json!({"path": off})).unwrap();
+            for s in [&mut s, &mut again] {
+                s.execute("timeline.suppress", &json!({"feature": step, "suppressed": false})).unwrap();
+                same(s, "saved without it");
+            }
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// Two bodies are kept as saved, and a piece is hidden behind the second. A size changed and set
 /// back takes it away and brings it back: it is not taken for one that stood alone beside the first.
 #[test]
@@ -1216,6 +1264,23 @@ fn a_piece_hidden_behind_one_kept_body_does_not_stand_beside_another() {
     let now = volumes(&s);
     let same = |(a, b): (&(String, f64), &(String, f64))| a.0 == b.0 && (a.1 - b.1).abs() < 1e-6 * b.1;
     assert!(now.len() == opened.len() && now.iter().zip(&opened).all(same), "{now:?}, opened {opened:?}");
+    crate::wait_for_kept_designs();
+}
+
+/// Another cut takes the name of the piece while its own cut is suppressed. The piece still comes
+/// back once that one is suppressed too.
+#[test]
+fn a_piece_comes_back_after_another_cut_had_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = bars_cut_in_two(dir.path());
+    s.execute("timeline.suppress", &json!({"feature": "Box1", "suppressed": true})).unwrap();
+    s.execute("timeline.rollback", &json!({"position": 4})).unwrap();
+    let slit = json!({"corner": [-3.4, -6, -1], "length": 0.4, "width": 12, "height": 12, "operation": "cut", "targets": ["P"], "name": "Slit"});
+    s.execute("solid.box", &slit).unwrap();
+    s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+    s.execute("timeline.suppress", &json!({"feature": "Slit", "suppressed": true})).unwrap();
+    s.execute("timeline.suppress", &json!({"feature": "Box1", "suppressed": false})).unwrap();
+    both_pieces(&s, "after another cut");
     crate::wait_for_kept_designs();
 }
 

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
-use solidcraft_doc::face_anchor::KeptFace;
+use solidcraft_doc::face_anchor::{KeptFace, KeptPieces};
 use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody};
 
 use super::CommandSpec;
@@ -119,12 +119,13 @@ struct Hidden {
     known: bool,
 }
 
-/// Which pieces cut off a rebuilt body are not hidden with it. Kept while the cut is suppressed or
-/// makes them no longer, so a piece that comes back is not taken for a new one (#44174).
+/// Which bodies are hidden with a rebuilt body, and which pieces cut off it are not. Kept while the
+/// feature that makes them is suppressed or makes them no longer, so one that comes back is not
+/// taken for a new one (#44174).
 #[derive(Clone, Debug, Default)]
 struct Pieces {
-    /// Those that stand as bodies of their own, by name and the feature that cuts them off.
-    own: BTreeSet<(String, u64)>,
+    /// Built now or not: a save writes those that are not ([`Document::kept_pieces`]).
+    known: KeptPieces,
     /// The features before the kept body that have been suppressed since it was first looked at:
     /// whether a piece that comes with one of them stood on its own was never seen.
     off: BTreeSet<u64>,
@@ -265,6 +266,27 @@ impl Session {
     }
 }
 
+impl Session {
+    /// What a save writes into [`Document::kept_pieces`]: of what this session knows of the bodies
+    /// behind each kept one, those not built now. The others can be read from the design.
+    pub(crate) fn kept_pieces_to_save(&self) -> BTreeMap<u64, KeptPieces> {
+        if self.model.is_stale() {
+            return self.doc.kept_pieces.clone();
+        }
+        let one = |k: KeptBody| {
+            let Some(pieces) = self.kept_watch.pieces.get(&k.base) else {
+                return self.doc.kept_pieces.get(&k.base).cloned().map(|known| (k.base, known));
+            };
+            let state = self.model.state_before(k.remove.unwrap_or(k.base));
+            let gone = |all: &BTreeSet<(String, u64)>| all.iter().filter(|(name, _)| state.body(name).is_none()).cloned().collect();
+            let known = KeptPieces { hidden: gone(&pieces.known.hidden), own: gone(&pieces.known.own) };
+            (known != KeptPieces::default()).then_some((k.base, known))
+        };
+        // One whose base feature is suppressed is not looked behind, and keeps what was saved.
+        find_kept(&self.doc, true).into_iter().filter_map(one).collect()
+    }
+}
+
 /// The name the body `k` brings in is shown under, which `timeline.use_rebuilt` takes: one kept
 /// again by a later pair has that one's.
 pub fn shown_name<'a>(kept: &'a [KeptBody], k: &'a KeptBody) -> &'a str {
@@ -334,7 +356,7 @@ impl Session {
             let saved = self.model.result(k.base).filter(|r| !r.skipped && !r.stale).and_then(|r| r.state.body(&k.body));
             let brought_back = pieces.is_some_and(|p| p.off.iter().any(|id| self.model.result(*id).is_some_and(|r| !r.skipped)));
             let stands = |b: &ModelBody| {
-                pieces.is_some_and(|p| p.own.contains(&(b.name.clone(), b.feature)))
+                pieces.is_some_and(|p| p.known.own.contains(&(b.name.clone(), b.feature)))
                     || brought_back && saved.is_some_and(|saved| !lies_in(&b.body, &saved.body))
             };
             // With the rebuilt body gone there is nothing its Remove could keep out.
@@ -346,11 +368,19 @@ impl Session {
             if !now.iter().any(|b| b.0 == k.rebuilt) {
                 now.push(BodyName(k.rebuilt.clone()));
             }
+            // One that was hidden and comes back, a piece or not.
+            let back =
+                |b: &&ModelBody| !seen.names.contains(&b.name) && pieces.is_some_and(|p| p.known.hidden.contains(&(b.name.clone(), b.feature)));
+            for body in state.bodies.iter().filter(back) {
+                if !now.iter().any(|n| n.0 == body.name) {
+                    now.push(BodyName(body.name.clone()));
+                }
+            }
             loop {
                 let split = state.bodies.iter().find(|b| {
                     !seen.names.contains(&b.name)
                         && !now.iter().any(|n| n.0 == b.name)
-                        && b.split_from.as_ref().is_some_and(|parent| now.iter().any(|n| n.0 == *parent))
+                        && self.split_from(b).is_some_and(|parent| now.iter().any(|n| n.0 == *parent))
                         && !stands(b)
                 });
                 let Some(split) = split else { break };
@@ -369,6 +399,13 @@ impl Session {
             }
         }
         self.refresh();
+    }
+
+    /// The body that `piece` was cut off. A later feature that joins to a piece or moves it does not
+    /// carry that on (#40814), so where it is gone it is read where the piece was made.
+    fn split_from(&self, piece: &ModelBody) -> Option<String> {
+        let made = || self.model.result(piece.feature)?.state.body(&piece.name).filter(|b| b.feature == piece.feature)?.split_from.clone();
+        piece.split_from.clone().or_else(made)
     }
 
     /// A saved body the features before it no longer built has no Remove feature. When an edit makes
@@ -510,15 +547,15 @@ impl Session {
         self.kept_watch.pieces.retain(|base, _| kept.iter().any(|k| k.base == *base));
         self.kept_watch.ignored.retain(|body| kept.iter().any(|k| k.body == *body));
         self.kept_watch.noted().retain(|base, _| kept.iter().any(|k| k.base == *base));
-        // One that any of them hides does not stand on its own behind another.
-        let hidden: BTreeSet<&str> = kept
-            .iter()
-            .filter_map(|k| match &self.doc.feature(k.remove?)?.kind {
-                FeatureKind::Remove { bodies, .. } => Some(bodies.iter().map(|b| b.0.as_str())),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        // One that any of them hides does not stand on its own behind another. By name and maker: a
+        // name can be another cut's piece while its own is not built.
+        let made = |b: &ModelBody| (b.name.clone(), b.feature);
+        let mut hidden = BTreeSet::new();
+        for remove in kept.iter().filter_map(|k| k.remove) {
+            let Some(FeatureKind::Remove { bodies, .. }) = self.doc.feature(remove).map(|f| &f.kind) else { continue };
+            let state = self.model.state_before(remove);
+            hidden.extend(bodies.iter().filter_map(|b| state.body(&b.0)).map(made));
+        }
         let mut changed = Vec::new();
         for k in &kept {
             // With no rebuilt body to use, there is nothing to switch to, until an edit builds one.
@@ -534,14 +571,21 @@ impl Session {
                 _ => vec![k.rebuilt.as_str()],
             };
             // Looked at even where nothing before the body changed: the Remove's list may have.
-            let off = || earlier.iter().filter(|r| r.skipped).map(|r| r.id).collect();
-            let pieces = self.kept_watch.pieces.entry(k.base).or_insert_with(|| Pieces { own: BTreeSet::new(), off: off() });
-            pieces.off.retain(|id| earlier.iter().any(|r| r.id == *id && r.skipped));
-            let own = &mut pieces.own;
-            own.retain(|(name, _)| !hidden.contains(name.as_str()));
             let state = self.model.state_before(remove);
-            let standing = state.bodies.iter().filter(|b| b.split_from.is_some() && !hidden.contains(b.name.as_str()));
-            own.extend(standing.map(|b| (b.name.clone(), b.feature)));
+            let (with, others): (Vec<&ModelBody>, Vec<&ModelBody>) = state.bodies.iter().partition(|b| listed.contains(&b.name.as_str()));
+            let standing: Vec<&ModelBody> = others.into_iter().filter(|b| !hidden.contains(&made(b))).collect();
+            let own: Vec<_> = standing.iter().filter(|b| self.split_from(b).is_some()).map(|b| made(b)).collect();
+            let off = || earlier.iter().filter(|r| r.skipped).map(|r| r.id).collect();
+            let pieces = self
+                .kept_watch
+                .pieces
+                .entry(k.base)
+                .or_insert_with(|| Pieces { known: self.doc.kept_pieces.get(&k.base).cloned().unwrap_or_default(), off: off() });
+            pieces.off.retain(|id| earlier.iter().any(|r| r.id == *id && r.skipped));
+            pieces.known.own.retain(|one| !hidden.contains(one));
+            pieces.known.own.extend(own);
+            pieces.known.hidden.retain(|one| !standing.iter().any(|b| made(b) == *one));
+            pieces.known.hidden.extend(with.into_iter().map(made));
             if self.kept_watch.hidden.get(&k.base).is_some_and(|seen| seen.inputs == inputs && seen.known) {
                 continue;
             }

@@ -4827,6 +4827,11 @@ impl Session {
         if !kept_faces.is_empty() {
             design.to_mut().kept_faces.extend(kept_faces);
         }
+        // Nor is which bodies behind it were hidden, once they are not built.
+        let kept_pieces = self.kept_pieces_to_save();
+        if kept_pieces != design.kept_pieces {
+            design.to_mut().kept_pieces = kept_pieces;
+        }
         // A sketch edited with the timeline rolled to it: the file holds the position the edit
         // returns to, not the temporary rollback (#14010).
         if let Some(marker) = self.sketch_restore_marker() {
