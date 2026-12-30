@@ -231,6 +231,7 @@ mod measurement_ui_tests;
 #[cfg(test)]
 mod menu_tests;
 pub(crate) mod mesh_lod;
+pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
@@ -684,8 +685,10 @@ pub struct UiState {
     pub lasso_select: bool,
     /// What a click on the model picks (#4255, `select.mode`).
     pub pick_mode: solidcraft_engine::PickMode,
-    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
+    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges, 4: shaded with sharp edges, 5: shaded with faint tangents.
     pub visual_style: u8,
+    /// Use the visual styles saved on individual bodies. This switch lasts for the session.
+    pub use_body_styles: bool,
     /// The shading to restore when leaving Wireframe. A view opened in Wireframe
     /// starts with Shaded with edges as its return style.
     #[serde(skip)]
@@ -718,7 +721,7 @@ pub struct UiState {
 impl UiState {
     fn shaded_style(&self) -> u8 {
         match self.visual_style {
-            0 | 1 | 3 => self.visual_style,
+            0 | 1 | 3 | 4 | 5 => self.visual_style,
             _ => self.last_shaded_style,
         }
     }
@@ -789,6 +792,7 @@ impl Default for UiState {
             lasso_select: false,
             pick_mode: Default::default(),
             visual_style: 0,
+            use_body_styles: true,
             last_shaded_style: 0,
             drag_scope: Default::default(),
             forms_cage: false,
@@ -1348,6 +1352,8 @@ pub struct SolveApp {
     pub status_use_rebuilt: bool,
     /// The bodies it names, to switch those alone; empty for every kept one.
     pub(crate) status_rebuilt_bodies: Vec<String>,
+    /// The mesh body the status message refuses: the toast offers Convert Mesh on it ([`mesh_refusal`]).
+    pub(crate) status_refused_mesh: Option<String>,
     /// The design (by session and revision) last looked at for an edit a kept body ignores.
     pub(crate) kept_seen: Option<(u64, u64)>,
     /// The status message that came at this time stays until it is dismissed, instead of going
@@ -1892,6 +1898,7 @@ impl SolveApp {
             status_save_sc: false,
             status_use_rebuilt: false,
             status_rebuilt_bodies: Vec::new(),
+            status_refused_mesh: None,
             kept_seen: None,
             status_sticky_at: None,
             status_clock_ms: None,
@@ -2406,7 +2413,7 @@ impl SolveApp {
             self.autosave_minutes = m.clamp(0.0, 600.0);
         }
         if let Some(s) = v.get("visual_style").and_then(Value::as_u64) {
-            self.ui.set_visual_style(u8::try_from(s.min(3)).unwrap_or(0));
+            self.ui.set_visual_style(u8::try_from(s.min(navigation_slots::VISUAL_STYLES.len() as u64 - 1)).unwrap_or(0));
         }
         // Browser folders the user opened or closed.
         (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
@@ -3180,6 +3187,11 @@ impl SolveApp {
                     let active = self.ui.visual_style == wire;
                     if v.get("on").and_then(Value::as_bool).unwrap_or(!active) != active {
                         self.ui.set_visual_style(if active { self.ui.last_shaded_style } else { wire });
+                    }
+                }
+                "view.body_styles" => {
+                    if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                        self.ui.use_body_styles = enabled;
                     }
                 }
                 // The command and the preference are one setting.
@@ -4206,6 +4218,10 @@ impl SolveApp {
                 return;
             }
             _ => {}
+        }
+        if id == "view.body_styles" {
+            let _ = self.run(id, json!({"enabled": !self.ui.use_body_styles}));
+            return;
         }
         // Set Current View as Home captures the on-screen camera, like the ViewCube menu's
         // `ui.setHome` action (#35165), leaving the active tool and ribbon tab untouched.
@@ -5777,7 +5793,10 @@ impl SolveApp {
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
-        self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
+        let text = s.into();
+        let mesh = if error { mesh_refusal::refused(self, &text) } else { None };
+        self.set_localized_status(i18n::tr_diagnostic(&text), error);
+        self.status_refused_mesh = mesh;
     }
 
     /// Show text exactly as built. A status that carries a file path or a name the user chose
@@ -5796,6 +5815,7 @@ impl SolveApp {
         self.status_save_sc = false;
         self.status_use_rebuilt = false;
         self.status_rebuilt_bodies.clear();
+        self.status_refused_mesh = None;
         self.notice_frame.status_history = self.undo_history();
     }
 
@@ -5822,6 +5842,13 @@ impl SolveApp {
     /// one, so it is not offered over another tab's design (#39411).
     pub(crate) fn offers_save_sc(&self) -> bool {
         self.status_save_sc && self.notice_frame.status_history.0 == self.session.uid
+    }
+
+    /// The mesh body the status message offers Convert Mesh on now: only while the design it is
+    /// about is the one open and the body in it is still a mesh.
+    pub(crate) fn offers_convert_mesh(&self) -> Option<&str> {
+        let body = self.status_refused_mesh.as_deref()?;
+        (self.notice_frame.status_history.0 == self.session.uid && mesh_refusal::offered(self, body)).then_some(body)
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -8515,6 +8542,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
+    "view.body_styles",
     "view.layout",
     "view.origin_axes_across_view",
     "view.perspective",

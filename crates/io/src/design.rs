@@ -4667,6 +4667,65 @@ mod tests {
         Ok(())
     }
 
+    /// W206: a weld's bead that cannot be stored is left out, and nothing is encoded again for it: a part, the
+    /// bead that fails and a sound one are three encodings. The part and the sound bead are kept, and the
+    /// model's own states lack nothing to tell of.
+    #[test]
+    fn a_bead_that_cannot_be_stored_encodes_nothing_twice_w558() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let bead = |weld, body| SavedBeads { weld, bodies: vec![body], notices: Vec::new(), region: Vec::new(), touches: Default::default() };
+        let model = saved_model(vec![cube(10.)?]).with_weld_beads(vec![bead(1, unencodable_box()), bead(2, cube(5.)?)]);
+        take_last_cache_partial();
+        let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+        let (manifest, _) = native_cache::encode_model(&model, b"{}", usize::MAX)?;
+        assert_eq!(native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, 3);
+        assert!(take_last_cache_partial().is_none(), "no state of the model is left out");
+        let manifest: Value = serde_json::from_slice(&manifest).map_err(invalid)?;
+        assert_eq!(manifest["model"]["features"][0]["state"], json!(0));
+        assert_eq!([&manifest["bodies"], &manifest["slices"]].map(|l| l.as_array().map(Vec::len)), [Some(2); 2]);
+        let beads = manifest["model"]["weld_beads"].as_array().ok_or_else(|| invalid("beads"))?;
+        assert_eq!(beads.iter().map(|b| (&b["weld"], &b["bodies"])).collect::<Vec<_>>(), [(&json!(2), &json!([1]))]);
+        Ok(())
+    }
+
+    /// A weld of two beads, one that cannot be stored: the sound one is left out with it, and its bytes, kept
+    /// for the next save, stay whole. The second save, of the same model, writes the same; a third one,
+    /// with that bead a body of its own, takes the kept bytes and they open as the solid they were.
+    #[test]
+    fn a_bead_left_out_of_one_save_is_whole_in_the_next() -> Result<()> {
+        use solidcraft_doc::weld_beads::SavedBeads;
+        let cube = |size: f64| solidcraft_kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(size, 20., 30.));
+        let saved = |model: &solidcraft_doc::SavedModel| -> Result<(usize, (Vec<u8>, Vec<u8>))> {
+            let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+            let written = native_cache::encode_model(model, b"{}", usize::MAX)?;
+            Ok((native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, written))
+        };
+        let (part, sound) = (cube(10.)?, cube(5.)?);
+        let beads = SavedBeads {
+            weld: 1,
+            bodies: vec![unencodable_box(), sound.clone()],
+            notices: Vec::new(),
+            region: Vec::new(),
+            touches: Default::default(),
+        };
+        let model = saved_model(vec![part.clone()]).with_weld_beads(vec![beads]);
+        let (first, written) = saved(&model)?;
+        let manifest: Value = serde_json::from_slice(&written.0).map_err(invalid)?;
+        assert_eq!((first, manifest["bodies"].as_array().map(Vec::len)), (3, Some(1)), "the part alone is stored");
+        let (second, again) = saved(&model)?;
+        assert_eq!(second, 1, "only the bead that cannot be stored is tried again");
+        assert!(again == written, "and the same bytes are written");
+
+        let alone = saved_model(vec![part, sound]);
+        assert_eq!(saved(&alone)?.0, 0, "both are kept from the save before");
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&alone))?;
+        let opened = DesignContainerReader::new(Cursor::new(&bytes))?.geometry().ok_or_else(|| invalid("missing cache"))?;
+        let volumes: Vec<_> = opened.bodies.iter().map(|b| b.volume_at(1e-9).unwrap_or(0.).round()).collect();
+        assert_eq!(volumes, [6000., 3000.]);
+        Ok(())
+    }
+
     #[test]
     fn a_second_save_encodes_only_the_bodies_changed_since_the_first() -> Result<()> {
         use cad_values::Vec3;

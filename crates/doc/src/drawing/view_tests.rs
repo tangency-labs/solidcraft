@@ -2373,7 +2373,8 @@ fn a_flipped_section_keeps_its_numbers_and_what_its_leaders_end_on() {
             let controls = Controls::Axis(AxisPick::Face { face: face.clone(), end: place() });
             let zone = Zone { value_mm: 0.05, shape: ZoneShape::Diameter, material: None, projected_height_mm: None };
             let characteristic = Characteristic::Position;
-            d.feature_frames.add([Arc::new(FeatureFrame { id, view, controls, at: place(), characteristic, zone, datums: Vec::new() })]);
+            let (tolerance_text, datums) = (String::new(), Vec::new());
+            d.feature_frames.add([Arc::new(FeatureFrame { id, view, controls, at: place(), characteristic, zone, tolerance_text, datums })]);
             (view, id)
         });
         // What each says about the model: numbers, then places and directions in the design's frame.
