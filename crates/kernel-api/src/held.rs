@@ -1454,11 +1454,13 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The faces `faces` of `body` (ids in its topology) copied out as one surface body, each
-    /// onto its surface's offset by `distance` along its outward normal and stitched where the
-    /// offsets meet within `tolerance` (neighbours meeting smoothly stay joined; across a sharp
-    /// edge they come apart); a distance of zero copies the faces. Held by this kernel, with its
-    /// history over `[body]` (each face the offset of the face it came from). `None`: the router
-    /// runs solidcore's.
+    /// onto its surface's offset by `distance` along its outward normal; a distance of zero copies
+    /// the faces. Sewn only along edges the faces share in `body`, where the two offsets of that
+    /// edge lie within `tolerance` (neighbours meeting smoothly stay joined; across a sharp edge
+    /// they come apart). Faces or edges that only come to lie on each other are not sewn: they are
+    /// left apart, or the offset is refused by a kernel that can't hold them so. The caller must
+    /// take either. Held by this kernel, with its history over `[body]` (each face the offset of
+    /// the face it came from). `None`: the router runs solidcore's.
     fn offset_surface(
         &self,
         _body: &dyn HeldBody,

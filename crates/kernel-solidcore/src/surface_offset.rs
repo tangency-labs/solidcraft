@@ -34,9 +34,7 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 /// # Errors
 /// A mesh body, a distance or tolerance out of range, no face, or a face `body` doesn't have.
 pub fn offset_surface_picks(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
-    if body.is_mesh() {
-        body.require_brep("offset")?;
-    }
+    body.refuse_mesh("offset")?;
     picks(body, faces, distance, tolerance)
 }
 

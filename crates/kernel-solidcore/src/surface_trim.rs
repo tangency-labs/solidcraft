@@ -85,11 +85,8 @@ pub struct SheetTrimOps<'a> {
 /// nearest a point, refused where two are as near within the bodies' tolerance; beside a solid, a
 /// region's side at a point inside each of its faces. The result's history is over `[body]`.
 pub fn trim_sheet_keep_with(body: &Body, sheet: &Body, keep: TrimKeep, ops: &SheetTrimOps<'_>) -> Result<Body> {
-    for (b, what) in [(body, "trim"), (sheet, "a trim tool")] {
-        if b.is_mesh() {
-            b.require_brep(what)?;
-        }
-    }
+    body.refuse_mesh("trim")?;
+    sheet.refuse_mesh("a trim tool")?;
     check_trim(body, sheet, &keep)?;
     let boundary;
     let cutter = if sheet.is_surface() {
@@ -128,7 +125,8 @@ pub fn trim_sheet_keep_with(body: &Body, sheet: &Body, keep: TrimKeep, ops: &She
 }
 
 /// For each of `regions`, whether a point of `at` picks it: the region nearest the point, refused
-/// where the next is as near within the bodies' tolerance (the point is on the cut).
+/// where the next is as near within the bodies' tolerance (the point is on the cut), or a distance
+/// isn't a finite number.
 fn regions_picked(regions: &[Body], sheet: &Body, at: &[Vec3]) -> Result<Vec<bool>> {
     let tolerance = regions.iter().map(Body::tolerance).fold(sheet.tolerance(), f64::max);
     let mut kept = vec![false; regions.len()];
@@ -138,6 +136,7 @@ fn regions_picked(regions: &[Body], sheet: &Body, at: &[Vec3]) -> Result<Vec<boo
         for (region, kept) in regions.iter().zip(&mut kept) {
             let (distance, _) = region
                 .nearest_face(*p)
+                .filter(|(distance, _)| distance.is_finite())
                 .ok_or_else(|| KernelError::Failed("trim: the kernel can't measure the distance from a keep point to the surface's faces".into()))?;
             match &nearest {
                 Some((least, _)) if *least <= distance => next = next.min(distance),

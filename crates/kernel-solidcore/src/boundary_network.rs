@@ -983,6 +983,9 @@ pub fn boundary_join(target: &Body, made: &Body) -> Result<Body> {
 /// [`boundary_join`], the two sewn by `stitch` within the tolerance it is given (the router's, for
 /// bodies another kernel holds: that kernel sews them).
 pub fn boundary_join_with(target: &Body, made: &Body, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
+    for body in [target, made] {
+        body.refuse_mesh("join")?;
+    }
     let joined = stitch(&[target, made], CROSS_TOLERANCE)?;
     if joined.edge_count() == target.edge_count() + made.edge_count() {
         return Err(KernelError::Invalid("the surface shares no edge with the body it joins".into()));

@@ -766,6 +766,11 @@ mod tests {
         out.push(("trim_sheet_keep, below", 35.0, 1, trimmed(&knife, TrimKeep::Side(low))));
         out.push(("trim_sheet_keep, above", 65.0, 1, trimmed(&knife, TrimKeep::Regions(&[high]))));
         out.push(("trim_sheet_keep, both", 100.0, 2, trimmed(&knife, TrimKeep::Regions(&[low, high]))));
+        // The square in three by two walls, x = 3 and x = 6: the outer two kept, 30 and 40, apart.
+        let wall_at = |x: f64| vec![Seg2::Line { a: at(x, -5.0), b: at(x, 15.0) }];
+        let walls = given(&|| crate::extrude_sheet(&Plane::XY, &[wall_at(3.0), wall_at(6.0)], -5.0, 5.0).expect("two walls"));
+        let outer = TrimKeep::Regions(&[v(1.0, 5.0, 0.0), v(8.0, 5.0, 0.0)]);
+        out.push(("trim_sheet_keep, two apart", 70.0, 2, trimmed(&walls, outer)));
         // The same square cut by a block over x < 4.
         let tool = boxed(v(-1.0, -1.0, -1.0), v(4.0, 11.0, 1.0));
         out.push(("trim_sheet_keep, in the block", 40.0, 1, trimmed(&tool, TrimKeep::Side(v(1.0, 1.0, 0.5)))));
@@ -792,7 +797,8 @@ mod tests {
             let mass = crate::measure::measure_mass(body).unwrap_or_else(|e| panic!("{what}: {e}"));
             let got = if body.is_surface() { mass.area } else { mass.volume };
             assert!((got - want).abs() < 1e-9 * want, "{what}: {got}, by hand {want}");
-            assert_eq!(body.face_count(), *faces, "{what}");
+            let shells = if *what == "trim_sheet_keep, two apart" { 2 } else { 1 };
+            assert_eq!((body.face_count(), body.shell_count()), (*faces, shells), "{what}");
         }
     }
 
@@ -846,12 +852,14 @@ mod tests {
             stitch_split(&[&square], f64::NAN),
             offset_surface(&square, &[7], 1.0, 0.01),
             offset_surface(&square, &[], 1.0, 0.01),
+            // A block's top and bottom moved onto the plane half way between them.
+            offset_surface(&tool, &[facing(&tool, v(0.0, 0.0, 1.0)), facing(&tool, v(0.0, 0.0, -1.0))], -1.0, 0.01),
         ];
         trims.into_iter().map(|r| r.err().map_or_else(|| "made".to_owned(), |e| e.to_string())).collect()
     }
 
     /// The operations made of routed ones refuse the same on another kernel's bodies as on
-    /// solidcore's, in the same words.
+    /// solidcore's, in the same words; where the kernel itself fails, its name is put before them.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn operations_made_of_routed_ones_refuse_the_same_on_another_kernel() {
@@ -859,6 +867,39 @@ mod tests {
         let want = refused_of_routed(|b| b);
         assert!(want.iter().all(|w| w != "made"), "{want:?}");
         let work = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel));
-        assert_eq!(work.run(|| refused_of_routed(hold)), want);
+        let got = work.run(|| refused_of_routed(hold));
+        assert_eq!(got.len(), want.len());
+        for (got, want) in got.iter().zip(&want) {
+            if want.starts_with("invalid input") {
+                assert_eq!(got, want);
+            } else {
+                assert!(got.contains("the kernel loopback failed") && got.contains(want.as_str()), "{got:?}, not {want:?}");
+            }
+        }
+    }
+
+    /// Outside work on one kernel a mesh body can stand beside a body another kernel holds: the
+    /// operations that sew exact faces refuse it, as they do beside solidcore's.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_mesh_beside_a_held_body_is_refused() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let corners = [v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)];
+        let mesh = mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).expect("a mesh");
+        let sheet = hold(flat([0.0, 0.0], [10.0, 10.0], 0.0));
+        crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
+            let keep = TrimKeep::Side(v(5.0, 5.0, 0.0));
+            for refused in [
+                boundary_join(&mesh, &sheet),
+                boundary_join(&sheet, &mesh),
+                stitch_split(&[&sheet, &mesh], 1e-6),
+                trim_sheet_keep(&sheet, &mesh, keep),
+                trim_sheet_keep(&mesh, &sheet, keep),
+            ] {
+                let words = refused.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(words.contains("mesh bodies can only be moved"), "{words:?}");
+            }
+        });
     }
 }

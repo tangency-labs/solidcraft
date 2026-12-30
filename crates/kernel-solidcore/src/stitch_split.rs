@@ -36,6 +36,9 @@ pub fn stitch_split(bodies: &[&Body], tolerance: f64) -> Result<Body> {
 /// counted from the bodies' topology; no record of them is read.
 pub fn stitch_split_with(bodies: &[&Body], tolerance: f64, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
     check_inputs(bodies, tolerance)?;
+    for body in bodies {
+        body.refuse_mesh("split and stitch")?;
+    }
     let count = |of: fn(&Body) -> usize| bodies.iter().map(|b| of(b)).fold(0usize, usize::saturating_add);
     let vertices = count(Body::vertex_count);
     if vertices > MAX_VERTICES {
