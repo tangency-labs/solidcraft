@@ -1197,7 +1197,7 @@ mod sectioned_side_by_side {
     }
 
     fn planes(s: &Session, section: Value) -> Vec<Plane> {
-        section_planes(s, &json!({ "section": section })).unwrap()
+        section_planes(CMD, s, &json!({ "section": section })).unwrap()
     }
 
     /// The lines of `world` seen from the front, hidden ones included, to the bit.
@@ -1236,7 +1236,7 @@ mod sectioned_side_by_side {
         let counted = [Counted::default(), Counted::default()];
         let (old_planes, new_planes) = (planes(&a, section.clone()), planes(&b, section.clone()));
         let old = one_at_a_time(a.world_state().unwrap(), &old_planes, |body| shown(&a, body), |body, plane| counted[0].cut(body, plane));
-        let new = sectioned(b.world_state().unwrap(), &new_planes, |body| shown(&b, body), |body, plane| counted[1].cut(body, plane));
+        let new = sectioned(CMD, b.world_state().unwrap(), &new_planes, |body| shown(&b, body), |body, plane| counted[1].cut(body, plane));
         (outcome(&a, old), outcome(&b, new), counted)
     }
 
@@ -1279,7 +1279,7 @@ mod sectioned_side_by_side {
         // No planes: the world as it is.
         let s = row(2);
         let world = s.world_state().unwrap();
-        let (same, meshes) = sectioned(world.clone(), &[], |b| visible(&s, b), ModelBody::section).unwrap();
+        let (same, meshes) = sectioned(CMD, world.clone(), &[], |b| visible(&s, b), ModelBody::section).unwrap();
         assert!(Arc::ptr_eq(&world, &same) && meshes == 0);
     }
 
@@ -1294,7 +1294,7 @@ mod sectioned_side_by_side {
         }
         let (a, b) = (row(8), row(8));
         let old = one_at_a_time(a.world_state().unwrap(), &planes(&a, through.clone()), |body| visible(&a, body), fails).unwrap_err().to_string();
-        let new = sectioned(b.world_state().unwrap(), &planes(&b, through), |body| visible(&b, body), fails).unwrap_err().to_string();
+        let new = sectioned(CMD, b.world_state().unwrap(), &planes(&b, through), |body| visible(&b, body), fails).unwrap_err().to_string();
         assert_eq!(old, new);
         assert!(new.contains("the section can't cut Block 4: ") && new.contains("no cut for Block 4"), "{new}");
         // Cancelled: every cut stops, on the workers too, and the first body's error is the one given.
@@ -1313,7 +1313,7 @@ mod sectioned_side_by_side {
             one_at_a_time(old_world, &old_planes, |body| visible(&a, body), ModelBody::section).map(|_| ())
         });
         let new = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || {
-            sectioned(new_world, &new_planes, |body| visible(&b, body), ModelBody::section).map(|_| ())
+            sectioned(CMD, new_world, &new_planes, |body| visible(&b, body), ModelBody::section).map(|_| ())
         });
         let (old, new) = (old.unwrap_err().to_string(), new.unwrap_err().to_string());
         assert_eq!(old, new);

@@ -14,6 +14,8 @@ mod progress;
 mod projection;
 mod scene;
 
+pub(crate) use coincide::drawn_once;
+pub(crate) use coincide::run_length;
 pub(crate) use coincide::sketch_off_lines;
 pub(crate) use meshes::Ask;
 pub(crate) use meshes::EdgeClip;
@@ -28,6 +30,7 @@ pub(crate) use meshes::prepare_placed;
 pub(crate) use meshes::prepare_placed_kept;
 pub(crate) use meshes::{every_core, heaviest_first};
 pub(crate) use progress::Stage;
+pub(crate) use projection::Drawing;
 pub(crate) use projection::Origin;
 pub(crate) use projection::Owner;
 pub(crate) use projection::Part;

@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{BodyNames, ExportViewDxfParams, SilhouetteCamera, SilhouetteParams, SilhouetteResult, ViewDxfResult};
+use super::{BodyNames, ExportViewDxfParams, ExportViewSvgParams, SilhouetteCamera, SilhouetteParams, SilhouetteResult, ViewDxfResult};
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 const SIL: &str = "inspect.silhouette";
 const DXF: &str = "file.export_view_dxf";
+const SVG: &str = "file.export_view_svg";
 
 fn camera() -> Value {
     json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 0})
@@ -31,6 +32,10 @@ fn matches(schema: schemars::Schema, id: &str, reply: &Value) {
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SilhouetteParams>(), &["bodies", "camera", "rows", "view"]);
     assert_keys(input_schema_for::<ExportViewDxfParams>(), &["camera", "curves", "hidden", "path", "section", "tangent_edges", "tolerance", "zero"]);
+    assert_keys(
+        input_schema_for::<ExportViewSvgParams>(),
+        &["camera", "hidden", "margin", "path", "section", "stroke_width", "tangent_edges", "tolerance"],
+    );
 }
 
 /// Strict gives the handlers' messages for the calls they refuse for a key (a missing `camera`
@@ -86,6 +91,16 @@ fn strict_keeps_todays_errors() {
         (DXF, json!({"camera": camera(), "path": 5})),
         (DXF, json!({"camera": camera(), "path": null})),
         (DXF, json!({"camera": camera(), "path": "x".repeat(4096)})),
+        (SVG, json!({})),
+        (SVG, json!({"camera": {}})),
+        (SVG, json!({"camera": camera(), "hidden": "solid"})),
+        (SVG, json!({"camera": camera(), "tolerance": 0})),
+        (SVG, json!({"camera": camera(), "stroke_width": 0})),
+        (SVG, json!({"camera": camera(), "stroke_width": "1"})),
+        (SVG, json!({"camera": camera(), "stroke_width": null})),
+        (SVG, json!({"camera": camera(), "margin": -1})),
+        (SVG, json!({"camera": camera(), "margin": 1001})),
+        (SVG, json!({"camera": camera(), "path": " "})),
     ]);
 }
 
@@ -138,6 +153,9 @@ fn the_types_read_each_key_as_the_handlers_do() {
         (DXF, json!({"camera": camera(), "hidden": "omit"})),
         (DXF, json!({"camera": camera(), "hidden": "dashed", "tolerance": 1})),
         (DXF, json!({"camera": camera(), "tolerance": 0.0001})),
+        (SVG, json!({"camera": camera()})),
+        (SVG, json!({"camera": camera(), "hidden": "dashed", "stroke_width": 0.01, "margin": 0, "tolerance": 1, "tangent_edges": false})),
+        (SVG, json!({"camera": camera(), "stroke_width": 10, "margin": 1000, "section": []})),
         (DXF, json!({"camera": camera(), "tolerance": 1.0})),
         (DXF, json!({"camera": camera(), "path": file})),
     ];

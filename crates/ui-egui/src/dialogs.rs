@@ -799,6 +799,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Leave out the edges where two faces run smoothly into each other (#37109).
                 omit_tangent: bool,
             },
+            ViewSvg(crate::dialogs_view_svg::Options),
             /// Insert SVG / DXF: where the picked drawing goes (`dialogs_insert_drawing`).
             InsertDrawing(crate::dialogs_insert_drawing::Place),
             /// Insert Airfoil: how the picked section goes in (`dialogs_insert_airfoil`).
@@ -2235,6 +2236,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_surface::start(app, id))
                     .or_else(|| crate::dialogs_save_mesh::start(app, id))
                     .or_else(|| crate::dialogs_view_dxf::start(app, id))
+                    .or_else(|| crate::dialogs_view_svg::start(id))
                     .or_else(|| crate::view_gizmo::start(app, id))
                     .or_else(|| crate::dialogs_plastic::start(app, id))
                     .or_else(|| crate::dialogs_frame::start(app, id))
@@ -5889,6 +5891,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::IgesExport { .. } => "iges_export.title",
         Kind::Package(_) => "cmd.file.package",
         Kind::ViewDxf { .. } => "Export Current View as DXF",
+        Kind::ViewSvg(_) => "Export Current View as SVG",
         Kind::ViewNavigator(_) => "CUSTOM VIEW NAVIGATOR",
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::title(p),
         Kind::InsertAirfoil(_) => crate::dialogs_insert_airfoil::title(),
@@ -9120,6 +9123,7 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
         Kind::IgesExport { .. } => ("iges_export.button", "Cancel"),
         Kind::Package(_) => ("package.button", "Cancel"),
         Kind::ViewDxf { .. } | Kind::Sheet(crate::dialogs_sheet::Sm::ExportDxf { .. }) => ("Export DXF…", "Cancel"),
+        Kind::ViewSvg(_) => ("svg.button", "Cancel"),
         // A new section is kept by Save or thrown away by Done; a section opened again is
         // changed by Save or left as it was by Cancel.
         Kind::Section { add: true, .. } => ("Save", "Done"),
@@ -10155,6 +10159,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Pipe { .. }
             | Kind::Emboss { .. }
             | Kind::ViewDxf { .. }
+            | Kind::ViewSvg(_)
             | Kind::SketchModify(_)
             | Kind::Sheet(
                 crate::dialogs_sheet::Sm::Perforate { .. }
@@ -10304,6 +10309,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
         // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
         (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
+        (Kind::ViewSvg(o), Kind::ViewSvg(fresh)) => o.tangent = fresh.tangent,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
         // picked on that Combine's bodies, so a new Combine picks its own (#23542).
         (Kind::Combine { placement, .. }, Kind::Combine { placement: fresh, .. }) => placement.rules = fresh.rules.clone(),
@@ -11694,6 +11700,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     if let Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } = &d.kind {
         return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin, *omit_tangent);
+    }
+    if let Kind::ViewSvg(options) = &d.kind {
+        return crate::dialogs_view_svg::run(app, options);
     }
     if let Kind::ViewNavigator(form) = &d.kind {
         return crate::view_gizmo::run_dialog(app, form, &d.inputs);
@@ -14580,6 +14589,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         | Kind::IgesExport { .. }
         | Kind::Package(_)
         | Kind::ViewDxf { .. }
+        | Kind::ViewSvg(_)
         | Kind::ViewNavigator(_)
         | Kind::InsertDesign(_) => {
             return Ok(Vec::new());

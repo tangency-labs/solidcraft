@@ -996,6 +996,7 @@ component.move_sketches           assemblies: sketches moved between components
 component.revert_position         assemblies: a placement reverted
 file.export_face_dxf              writes a flat face's outline as a drawing; the numbers are checked in crates/engine/src/cmd/face_dxf_tests.rs
 file.export_view_dxf              drawings: the projection of the model a view DXF holds
+file.export_view_svg              drawings: the projection of the model a view SVG holds, tested in crates/engine/src/cmd/view_svg_tests.rs
 inspect.draft                     inspect: the number or curves it reports
 inspect.parameter_sweep           inspect: results rebuilt over a parameter range
 inspect.section                   inspect: the number or curves it reports

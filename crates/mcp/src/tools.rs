@@ -3663,6 +3663,7 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.export_sdf"
             | "file.export_mjcf"
             | "file.export_view_dxf"
+            | "file.export_view_svg"
             | "file.copy"
             | "file.move"
             | "file.trash"

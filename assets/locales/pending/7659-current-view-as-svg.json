@@ -1,0 +1,110 @@
+{
+  "ar": {
+    "Export Current View as SVG": "تصدير العرض الحالي بصيغة SVG",
+    "file_menu.view_svg": "العرض الحالي بصيغة SVG…",
+    "home.export_view_svg": "تصدير العرض الحالي بصيغة SVG…",
+    "svg.button": "تصدير SVG…",
+    "svg.cancelled": "أُلغي تصدير SVG",
+    "svg.exporting": "جارٍ تصدير SVG",
+    "svg.help": "الأجسام الظاهرة والرسومات المعروضة فقط. تُكتب الحواف وحدود الأسطح المنحنية والرسومات في مجموعات منفصلة، والمنحنيات كمنحنيات ملساء.",
+    "svg.hidden": "الحواف المخفية بخطوط متقطعة",
+    "svg.line_width": "سُمك الخط",
+    "svg.progress.write": "كتابة SVG (5/5)"
+  },
+  "de": {
+    "Export Current View as SVG": "Aktuelle Ansicht als SVG exportieren",
+    "file_menu.view_svg": "Aktuelle Ansicht als SVG…",
+    "home.export_view_svg": "Aktuelle Ansicht als SVG exportieren…",
+    "svg.button": "SVG exportieren…",
+    "svg.cancelled": "SVG-Export abgebrochen",
+    "svg.exporting": "SVG wird exportiert",
+    "svg.help": "Nur sichtbare Körper und angezeigte Skizzen. Kanten, Umrisse gekrümmter Flächen und Skizzen stehen in eigenen Gruppen, Kurven als glatte Kurven.",
+    "svg.hidden": "Verdeckte Kanten gestrichelt",
+    "svg.line_width": "Linienbreite",
+    "svg.progress.write": "SVG schreiben (5/5)"
+  },
+  "en": {
+    "Export Current View as SVG": "Export Current View as SVG",
+    "file_menu.view_svg": "Current View as SVG…",
+    "home.export_view_svg": "Export Current View as SVG…",
+    "svg.button": "Export SVG…",
+    "svg.cancelled": "SVG export canceled",
+    "svg.exporting": "Exporting SVG",
+    "svg.help": "Visible bodies and shown sketches only. Edges, outlines of curved faces and sketches are in groups of their own, and curves are written as smooth curves.",
+    "svg.hidden": "Hidden edges as dashed lines",
+    "svg.line_width": "Line width",
+    "svg.progress.write": "Writing SVG (5/5)"
+  },
+  "fr": {
+    "Export Current View as SVG": "Exporter la vue actuelle en SVG",
+    "file_menu.view_svg": "Vue actuelle en SVG…",
+    "home.export_view_svg": "Exporter la vue actuelle en SVG…",
+    "svg.button": "Exporter en SVG…",
+    "svg.cancelled": "Export SVG annulé",
+    "svg.exporting": "Export SVG en cours",
+    "svg.help": "Corps visibles et esquisses affichées uniquement. Les arêtes, les contours des faces courbes et les esquisses sont dans des groupes séparés, et les courbes restent des courbes lisses.",
+    "svg.hidden": "Arêtes cachées en pointillés",
+    "svg.line_width": "Épaisseur des traits",
+    "svg.progress.write": "Écriture du SVG (5/5)"
+  },
+  "he": {
+    "Export Current View as SVG": "ייצוא התצוגה הנוכחית כ־SVG",
+    "file_menu.view_svg": "התצוגה הנוכחית כ־SVG…",
+    "home.export_view_svg": "ייצוא התצוגה הנוכחית כ־SVG…",
+    "svg.button": "ייצוא SVG…",
+    "svg.cancelled": "ייצוא ה־SVG בוטל",
+    "svg.exporting": "ייצוא SVG",
+    "svg.help": "גופים גלויים וסקיצות מוצגות בלבד. מקצועות, קווי מתאר של פאות עקומות וסקיצות נכתבים בקבוצות נפרדות, ועקומות נכתבות כעקומות חלקות.",
+    "svg.hidden": "מקצועות נסתרים בקווים מקווקווים",
+    "svg.line_width": "עובי קו",
+    "svg.progress.write": "כתיבת SVG (5/5)"
+  },
+  "ja": {
+    "Export Current View as SVG": "現在の表示をSVGでエクスポート",
+    "file_menu.view_svg": "現在のビューをSVGとして…",
+    "home.export_view_svg": "現在の表示をSVGでエクスポート…",
+    "svg.button": "SVGをエクスポート…",
+    "svg.cancelled": "SVG出力をキャンセルしました",
+    "svg.exporting": "SVGを出力中",
+    "svg.help": "表示中のボディとスケッチのみを出力します。エッジ、曲面の輪郭、スケッチは別々のグループに分かれ、曲線は滑らかな曲線として書き出されます。",
+    "svg.hidden": "隠線を破線で表示",
+    "svg.line_width": "線の太さ",
+    "svg.progress.write": "SVGを書き込み中 (5/5)"
+  },
+  "ko": {
+    "Export Current View as SVG": "현재 뷰를 SVG로 내보내기",
+    "file_menu.view_svg": "현재 뷰를 SVG로…",
+    "home.export_view_svg": "현재 뷰를 SVG로 내보내기…",
+    "svg.button": "SVG 내보내기…",
+    "svg.cancelled": "SVG 내보내기를 취소했습니다",
+    "svg.exporting": "SVG 내보내는 중",
+    "svg.help": "표시된 바디와 스케치만 내보냅니다. 모서리, 곡면의 윤곽선, 스케치는 각각 별도의 그룹으로, 곡선은 매끄러운 곡선으로 기록됩니다.",
+    "svg.hidden": "숨겨진 모서리를 파선으로",
+    "svg.line_width": "선 두께",
+    "svg.progress.write": "SVG 쓰는 중 (5/5)"
+  },
+  "vi": {
+    "Export Current View as SVG": "Xuất góc nhìn hiện tại dạng SVG",
+    "file_menu.view_svg": "Góc nhìn hiện tại dưới dạng SVG…",
+    "home.export_view_svg": "Xuất góc nhìn hiện tại dạng SVG…",
+    "svg.button": "Xuất SVG…",
+    "svg.cancelled": "Đã hủy xuất tệp SVG",
+    "svg.exporting": "Đang xuất tệp SVG",
+    "svg.help": "Chỉ các thân khối và phác thảo đang hiển thị. Cạnh, đường bao của mặt cong và phác thảo nằm trong các nhóm riêng, còn đường cong được ghi thành đường cong mượt.",
+    "svg.hidden": "Nét khuất bằng nét đứt",
+    "svg.line_width": "Độ dày nét",
+    "svg.progress.write": "Đang ghi tệp SVG (5/5)"
+  },
+  "zh": {
+    "Export Current View as SVG": "将当前视图导出为SVG",
+    "file_menu.view_svg": "当前视图为 SVG…",
+    "home.export_view_svg": "将当前视图导出为SVG…",
+    "svg.button": "导出 SVG…",
+    "svg.cancelled": "SVG 导出已取消",
+    "svg.exporting": "正在导出 SVG",
+    "svg.help": "仅导出可见实体和显示的草图。边、曲面的轮廓线和草图各自成组，曲线写为平滑曲线。",
+    "svg.hidden": "隐藏线显示为虚线",
+    "svg.line_width": "线宽",
+    "svg.progress.write": "正在写入 SVG (5/5)"
+  }
+}

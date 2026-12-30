@@ -125,11 +125,13 @@ fn arc_angles(c: Vec2, a: Vec2, b: Vec2) -> (f64, f64) {
     (start, if sweep < 1e-12 { TAU } else { sweep })
 }
 
-/// A coordinate or length, with at most nine decimals, as the DXF writer gives. An arc is written
+/// The decimals of a coordinate or length, as the DXF writer gives. An arc is written
 /// by its ends and radius, so a half turn's centre moves by the square root of the radius times
 /// their rounding: at four decimals, a tenth of a millimetre for a hole in an inch drawing.
+const PLACES: usize = 9;
+
 fn num(v: f64) -> String {
-    decimals(v, 9)
+    decimals(v, PLACES)
 }
 
 /// A number with at most `places` decimals and no trailing zeros; `-0` is `0`.
@@ -144,15 +146,17 @@ struct Page {
     left: f64,
     top: f64,
     k: f64,
+    /// The most decimals a coordinate is written with.
+    places: usize,
 }
 
 impl Page {
     fn xy(&self, p: Vec2) -> String {
-        format!("{} {}", num((p.x - self.left) * self.k), num((self.top - p.y) * self.k))
+        format!("{} {}", decimals((p.x - self.left) * self.k, self.places), decimals((self.top - p.y) * self.k, self.places))
     }
 
     fn len(&self, v: f64) -> String {
-        num(v * self.k)
+        decimals(v * self.k, self.places)
     }
 
     /// An arc's `A` command to `to`; SVG's sweep flag is 1 for clockwise on the page, which is a
@@ -287,7 +291,7 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
     if w <= 0.0 || h <= 0.0 {
         return Err(IoError::Invalid("the visible curves have no width or no height, so the SVG would have no size".into()));
     }
-    let page = Page { left: b.min.x, top: b.max.y, k: per_mm };
+    let page = Page { left: b.min.x, top: b.max.y, k: per_mm, places: PLACES };
     // The size of the page, which nothing is measured from, stays short.
     let (ws, hs) = (decimals(w, 4), decimals(h, 4));
     let mut out = String::new();
@@ -348,6 +352,65 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
     Ok(out)
 }
 
+/// One group of a view's drawing: its id, and its curves, each a run of pieces end to end.
+#[derive(Clone, Debug)]
+pub struct ViewSvgGroup {
+    /// The group's `id`, which drawing programs show as the layer's name. A plain word: it is
+    /// written as it is.
+    pub id: &'static str,
+    /// Drawn dashed.
+    pub dashed: bool,
+    /// The curves in millimetres, Y up; one that ends where it starts is closed.
+    pub paths: Vec<Vec<Seg2>>,
+}
+
+/// A view's drawing as an SVG document in millimetres at 1:1 and its width and height, `margin`
+/// and half the lines' `stroke` left free on every side: one `<path>` a curve, one `<g>` a group,
+/// on no background. Coordinates have four decimals, a tenth of a micrometre.
+///
+/// Refused with nothing to draw, or for a number that is not finite.
+pub fn write_view_svg(groups: &[ViewSvgGroup], stroke: f64, margin: f64) -> Result<(String, [f64; 2])> {
+    let mut b = Bounds::new();
+    // The curves themselves, not points along them: a cubic's top lies between those.
+    for seg in groups.iter().flat_map(|g| &g.paths).flatten() {
+        let round = seg.bounds();
+        b.add(round.min);
+        b.add(round.max);
+    }
+    if !b.any {
+        return Err(IoError::Invalid("nothing to export: the view has no lines".into()));
+    }
+    let sheet = cad_geom::box2::Box2 { min: b.min, max: b.max }.inflated(margin + stroke / 2.0);
+    let size = [sheet.size().x, sheet.size().y];
+    if !(size.iter().all(|v| v.is_finite() && *v > 0.0) && stroke > 0.0 && margin >= 0.0) {
+        return Err(IoError::Invalid("the view has a coordinate that is not a finite number".into()));
+    }
+    let page = Page { left: sheet.min.x, top: sheet.max.y, k: 1.0, places: 4 };
+    let [w, h] = size.map(|v| page.len(v));
+    let mut out = String::new();
+    let _ = writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    let _ = writeln!(out, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}mm\" height=\"{h}mm\" viewBox=\"0 0 {w} {h}\">");
+    for group in groups {
+        // Dashes of twelve widths and gaps of six, which stay apart under the round ends.
+        let dashes =
+            if group.dashed { format!(" stroke-dasharray=\"{} {}\"", page.len(12.0 * stroke), page.len(6.0 * stroke)) } else { String::new() };
+        let _ = writeln!(
+            out,
+            "<g id=\"{}\" fill=\"none\" stroke=\"#000000\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dashes}>",
+            group.id,
+            page.len(stroke)
+        );
+        for path in &group.paths {
+            let ends = path.first().map(Seg2::start).zip(path.last().map(Seg2::end));
+            let close = if path.len() > 1 && ends.is_some_and(|(a, b)| a == b) { "Z" } else { "" };
+            let _ = writeln!(out, "<path d=\"{}{close}\"/>", page.segs_d(path));
+        }
+        let _ = writeln!(out, "</g>");
+    }
+    let _ = writeln!(out, "</svg>");
+    Ok((out, size))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +428,15 @@ mod tests {
         assert!(svg.contains("width=\"30mm\" height=\"20mm\" viewBox=\"0 0 30 20\""), "{svg}");
         // Y is flipped: the sketch's lower left (0, 0) is the page's (0, 20).
         assert!(svg.contains("<path d=\"M0 20L30 20L30 0L0 0L0 20Z\"/>"), "{svg}");
+    }
+
+    /// The page holds the whole curve: this cubic's y is 51 t - 49.5 t^2, at most 51^2 / 198.
+    #[test]
+    fn a_views_page_reaches_to_the_top_of_a_cubic() {
+        let curve = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(1.0 / 3.0, 17.0), p2: Vec2::new(2.0 / 3.0, 17.5), p3: Vec2::new(1.0, 1.5) };
+        let group = ViewSvgGroup { id: "edges", dashed: false, paths: vec![vec![curve]] };
+        let (_, [width, height]) = write_view_svg(&[group], 0.01, 0.0).unwrap();
+        assert!((width - 1.01).abs() < 1e-9 && (height - (2601.0 / 198.0 + 0.01)).abs() < 1e-9, "{width} {height}");
     }
 
     #[test]

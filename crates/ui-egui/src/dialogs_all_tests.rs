@@ -3035,6 +3035,7 @@ fn remaining_dialogs_keep_kit_chrome_and_cancel_restores_preview() {
         "inspect.socket_reach",
         "file.save_mesh",
         "file.export_view_dxf",
+        "file.export_view_svg",
         "sheet.flat_pattern",
     ] {
         let mut h = fixture();
@@ -3076,6 +3077,7 @@ fn top_dialog_buttons_keep_every_cards_states_handles_and_close() {
         "inspect.socket_reach",
         "file.save_mesh",
         "file.export_view_dxf",
+        "file.export_view_svg",
         "sheet.flat_pattern",
     ] {
         let mut seen = Vec::new();

@@ -84,15 +84,11 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool, 
         app.preferences.view_dxf_zero = if zero_origin { "origin" } else { "target" }.into();
     }
     let camera = export_camera(app);
-    // The view as it is shown: cut by Section Analysis, or by a sketch's Slice (#22913).
-    let section: Vec<_> = crate::viewport::section_planes(app)
-        .iter()
-        .map(|plane| json!({"origin": [plane.origin.x, plane.origin.y, plane.origin.z], "normal": [plane.normal.x, plane.normal.y, plane.normal.z]}))
-        .collect();
+    let section = section(app);
     app.pick_save(&format!("{}-view.dxf", app.session.doc.name), &["dxf"], move |app, path| {
         if let Some(path) = path {
             let params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","tangent_edges":!omit_tangent,"section":section,"path":path});
-            let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
+            let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportView { svg: false });
             request.options = params.as_object().cloned().unwrap_or_default();
             let _ = crate::file_load::begin_request(app, request);
         }
@@ -100,12 +96,23 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool, 
     Ok(())
 }
 
-pub(crate) fn progress_text(work: Option<(&str, usize, usize)>) -> String {
+/// The view as it is shown: the planes of Section Analysis, or of a sketch's Slice, that cut it
+/// (#22913).
+pub(crate) fn section(app: &SolveApp) -> Vec<serde_json::Value> {
+    crate::viewport::section_planes(app)
+        .iter()
+        .map(|plane| json!({"origin": [plane.origin.x, plane.origin.y, plane.origin.z], "normal": [plane.normal.x, plane.normal.y, plane.normal.z]}))
+        .collect()
+}
+
+/// `svg`: the file being written is an SVG drawing, not a DXF.
+pub(crate) fn progress_text(work: Option<(&str, usize, usize)>, svg: bool) -> String {
     let (stage, done, total) = work.unwrap_or(("dxf_meshes", 0, 1));
     let label = match stage {
         "dxf_index" => "dxf.progress.index",
         "dxf_projection" => "dxf.progress.projection",
         "dxf_occlusion" => "dxf.progress.occlusion",
+        "dxf_write" if svg => "svg.progress.write",
         "dxf_write" => "dxf.progress.write",
         _ => "dxf.progress.meshes",
     };
@@ -113,7 +120,7 @@ pub(crate) fn progress_text(work: Option<(&str, usize, usize)>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cad_values::Vec3;
     use solidcraft_viewport::StandardView;
@@ -246,7 +253,7 @@ mod tests {
         assert!(near(lo, -20., -15.) && near(hi, 0., 15.), "half the plate: {lo:?} {hi:?}");
         // A script's export with no planes of its own runs on the export worker, cut the same way.
         let path = h.dir.join("script.dxf").to_string_lossy().into_owned();
-        let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
+        let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportView { svg: false });
         request.options = json!({"camera": h.app.cam, "path": path}).as_object().cloned().unwrap_or_default();
         let _ = crate::file_load::begin_request(&mut h.app, request);
         wait_for_export(&mut h);
@@ -365,7 +372,7 @@ mod tests {
         (p.0 - x).abs() < 1e-3 && (p.1 - y).abs() < 1e-3
     }
 
-    fn wait_for_export(h: &mut crate::scenario::Harness) {
+    pub(crate) fn wait_for_export(h: &mut crate::scenario::Harness) {
         let began = std::time::Instant::now();
         loop {
             h.frames(1);

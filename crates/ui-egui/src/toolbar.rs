@@ -849,6 +849,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
     cad.push(row("export_iges_options", tr!(app, "file_menu.iges_options"), "", "export", shown && FileAction::Export("igs").enabled(app)));
     cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
+    cad.push(row("file.export_view_svg", tr!(app, "file_menu.view_svg"), &key("file.export_view_svg"), "export", shown));
     let mut exports = vec![
         visible_only,
         Item::sep(),
@@ -1015,6 +1016,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_3mf" => FileAction::Command("file.export_3mf").run(app),
         "file.export_step" => FileAction::Command("file.export_step").run(app),
         "file.export_view_dxf" => FileAction::Command("file.export_view_dxf").run(app),
+        "file.export_view_svg" => FileAction::Command("file.export_view_svg").run(app),
         "file.export_obj" => FileAction::Command("file.export_obj").run(app),
         "file.export_urdf" => FileAction::Command("file.export_urdf").run(app),
         "file.export_mjcf" => FileAction::Command("file.export_mjcf").run(app),
@@ -5595,6 +5597,7 @@ mod header_report_tests {
             "file.export_step",
             "export_iges",
             "file.export_view_dxf",
+            "file.export_view_svg",
             "file.export_3mf",
             "file.export_stl",
             "file.export_obj",
@@ -5618,6 +5621,7 @@ mod header_report_tests {
             "file.export_step",
             "export_iges",
             "file.export_view_dxf",
+            "file.export_view_svg",
             "export_glb",
             "export_usd",
             "file.export_urdf",
