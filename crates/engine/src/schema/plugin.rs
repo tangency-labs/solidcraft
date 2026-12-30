@@ -140,12 +140,25 @@ pub struct MeshParams {
     /// Chord tolerance in mm. Default: 0.05; must be finite and positive.
     #[serde(default = "mesh_tolerance")]
     pub tolerance: f64,
+    /// First triangle of a bounded page; omission preserves the whole-mesh contract.
+    pub first: Option<usize>,
+    /// Return only triangle_count, without transferring geometry.
+    #[serde(default)]
+    pub count_only: bool,
 }
 fn mesh_tolerance() -> f64 {
     0.05
 }
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct MeshResult {
+#[serde(untagged)]
+pub enum MeshResult {
+    Geometry(MeshGeometry),
+    Count { triangle_count: usize },
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshGeometry {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub page: Option<MeshPage>,
     pub body: String,
     pub component: u64,
     pub frame: String,
@@ -153,6 +166,12 @@ pub struct MeshResult {
     pub triangles: Vec<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeshPage {
+    pub triangle_count: usize,
+    pub next: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
