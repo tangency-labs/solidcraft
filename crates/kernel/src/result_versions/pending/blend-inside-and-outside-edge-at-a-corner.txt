@@ -1,1 +1,0 @@
-blend: rounds on an inside and an outside edge that lie opposite each other at a corner of four edges are built, where they were refused together at every radius
