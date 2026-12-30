@@ -58,8 +58,8 @@ fn a_shell_0_69_0_refused_past_thin_rounds_at_a_tangent_edge_builds() {
 /// 12 faces. Rebuilt, the cavity is the box 48 x 28 x 19 with sharp corners, and the tray has 17
 /// faces: the bottom gone, the rim under the walls and the cavity's 5 faces added.
 ///
-/// The design opens as saved, the note says Tray came out differently, and Undo shows the shelled
-/// tray.
+/// The design opens as saved, then shows the shelled tray, the note naming the step that builds now,
+/// and Undo shows it as saved.
 #[test]
 fn a_shell_0_73_0_refused_on_a_box_with_one_upright_rounded_builds() {
     use std::f64::consts::PI;
@@ -70,9 +70,9 @@ fn a_shell_0_73_0_refused_on_a_box_with_one_upright_rounded_builds() {
     let saved = [("Tray", outside, 12)];
     holds(&mut s, "shown as saved", &saved);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Tray came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Tray");
     holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Tray", outside - 48.0 * 28.0 * 19.0, 17)]);
 }
