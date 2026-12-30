@@ -1,1 +1,0 @@
-blend: a lone chamfer wider than a low step's side, asked to keep edges, keeps the step's foot instead of carrying the side on under it (rolled past, the default for saved designs and app chamfers, is unchanged)

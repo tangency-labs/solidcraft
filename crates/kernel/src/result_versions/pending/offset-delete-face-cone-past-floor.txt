@@ -1,1 +1,0 @@
-offset: Delete Face on a chamfered blind hole's wall trims the chamfer's cone by the other faces it reaches past the floor, where it ran through them (#36310)

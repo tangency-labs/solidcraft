@@ -7,7 +7,7 @@
 use super::*;
 use crate::math::det;
 use crate::math::Vec3;
-use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::primitive::api_primitives::{create_cylinder, create_plane, create_sphere};
 use crate::topology::Brep;
 
@@ -130,6 +130,58 @@ fn a_circle_round_a_cylinder_offsets_to_the_circles_above_and_below() {
         (zs[0] - 3.0).abs() <= 1e-5 && (zs[1] - 7.0).abs() <= 1e-5,
         "{zs:?}"
     );
+}
+
+/// A line running on into an arc in one spline, on a plane: the line's offset is as long as the
+/// line and the arc's shorter than the arc, so the offset's own speed jumps where they meet. It
+/// is fitted apart either side of there, to one direction (#41333).
+#[test]
+fn a_line_running_on_into_an_arc_offsets_to_the_parallel_line_and_arc() {
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 40.0, 40.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    // along y = 10 to (15, 10), then the quarter about (15, 20) to (25, 20)
+    let source = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[
+                Vec3::new(5.0, 10.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+                Vec3::new(15.0, 10.0, 0.0),
+                Vec3::new(25.0, 10.0, 0.0),
+                Vec3::new(25.0, 20.0, 0.0),
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 2, 3],
+            knots: &[0.0, 0.7, 2.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0, 1.0, 1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]),
+            trim: None,
+        })
+        .unwrap(),
+    );
+    let ivl = source.natural_interval();
+    let tol = 1e-6;
+    for (side, radius) in [(Side::Left, 7.0), (Side::Right, 13.0)] {
+        let o = geodesic_offset(&k, &s, &dom, &source, &ivl, 3.0, side, tol).unwrap();
+        assert!(o.worst <= tol, "{side:?}: {}", o.worst);
+        assert!(geodesic_offset_between(&k, &s, &dom, &source, &o, 3.0, side, tol).unwrap() <= tol);
+        for p in along(&k, &o.curve) {
+            let off = if p.x < 15.0 {
+                p.y - (20.0 - radius)
+            } else {
+                det::hypot(p.x - 15.0, p.y - 20.0) - radius
+            };
+            assert!(off.abs() <= tol, "{side:?}: {off} at {p:?}");
+        }
+        // one direction where they meet
+        let at = |from_left| {
+            let d = o.curve.evaluate(&k, 0.7, 1, from_left, false).unwrap();
+            d[1].unitize().unwrap()
+        };
+        assert!(at(true).distance(at(false)) <= 1e-9);
+    }
 }
 
 /// On a sphere of radius 10 the equator offset 3 along the surface is the latitude 0.3 rad
@@ -841,4 +893,105 @@ fn the_quarter_points_read_a_bulge_the_middles_miss() {
     }
     let gap = gap_at_quarters(&k, &line, &params, truth).unwrap();
     assert!((gap - 0.01).abs() <= 1e-12, "{gap}");
+}
+
+/// On the cylinder of radius 5 the arc of radius 2 about (5, 0, 5) from straight down to round
+/// the cylinder (+y) is the quarter of the unrolled circle: at the angle `t` turned, 2 sin t
+/// round the wall and 2 cos t down, so `(5 cos(2 sin t / 5), 5 sin(2 sin t / 5), 5 - 2 cos t)`.
+#[test]
+fn an_arc_about_a_point_on_a_cylinder_is_the_unrolled_circle() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let g = geodesic_arc(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 5.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        2.0,
+        1e-7,
+    )
+    .unwrap();
+    assert!(g.worst <= 1e-7, "{}", g.worst);
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let ivl = g.curve.natural_interval();
+    assert!(
+        ivl.min().abs() <= 1e-12 && (ivl.max() - half_pi).abs() <= 1e-12,
+        "{ivl:?}"
+    );
+    for i in 0..=64 {
+        let t = half_pi * f64::from(i) / 64.0;
+        let p = g.curve.evaluate_point(&k, t).unwrap();
+        let round = 2.0 * det::sin(t) / 5.0;
+        let want = Vec3::new(
+            5.0 * det::cos(round),
+            5.0 * det::sin(round),
+            5.0 - 2.0 * det::cos(t),
+        );
+        assert!(p.distance(want) <= 1e-6, "{t}: {p:?} vs {want:?}");
+    }
+}
+
+/// On the sphere of radius 10 the arc of radius 3 about (10, 0, 0) lies on the small circle 0.3
+/// rad round that point (geodesics are great circles): every point 10 from the centre and
+/// `10 cos 0.3` along the x axis. From north (+z) to +y the short way is the quarter.
+#[test]
+fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
+    let mut k = Kernel::default();
+    let b = create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    let g = geodesic_arc(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        3.0,
+        1e-7,
+    )
+    .unwrap();
+    let x = 10.0 * det::cos(0.3_f64);
+    for p in along(&k, &g.curve) {
+        assert!((p.x - x).abs() <= 1e-6, "{p:?}: x {x}");
+        assert!((p.length() - 10.0).abs() <= 1e-6, "{p:?}");
+        assert!(
+            p.y >= -1e-9 && p.z >= -1e-9,
+            "the quarter between +z and +y: {p:?}"
+        );
+    }
+    let ends = [
+        g.curve.natural_interval().min(),
+        g.curve.natural_interval().max(),
+    ]
+    .map(|t| g.curve.evaluate_point(&k, t).unwrap());
+    let (r, h) = (10.0 * det::sin(0.3_f64), x);
+    assert!(
+        ends[0].distance(Vec3::new(h, 0.0, r)) <= 1e-6,
+        "{:?}",
+        ends[0]
+    );
+    assert!(
+        ends[1].distance(Vec3::new(h, r, 0.0)) <= 1e-6,
+        "{:?}",
+        ends[1]
+    );
+}
+
+/// Directions the same or opposite have no short way round; a radius or tolerance that is not
+/// positive is refused.
+#[test]
+fn an_arc_with_no_short_way_round_or_bad_inputs_is_refused() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let c = Vec3::new(5.0, 0.0, 5.0);
+    let (down, up) = (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 0.0, 1.0));
+    let round = Vec3::new(0.0, 1.0, 0.0);
+    assert!(geodesic_arc(&k, &s, &dom, c, down, down, 2.0, 1e-7).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, up, 2.0, 1e-7).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 0.0, 1e-7).is_err());
+    assert!(geodesic_arc(&k, &s, &dom, c, down, round, 2.0, f64::NAN).is_err());
+    // the normal: no part along the surface
+    assert!(geodesic_arc(&k, &s, &dom, c, Vec3::new(1.0, 0.0, 0.0), round, 2.0, 1e-7).is_err());
 }

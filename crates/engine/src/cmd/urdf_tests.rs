@@ -815,8 +815,13 @@ fn a_chain_reached_from_its_b_side_keeps_each_values_dynamics() {
 #[test]
 fn hand_edited_dynamics_are_ignored_with_a_warning() {
     let mut s = hinge();
-    let bad =
-        solidcraft_doc::joints::JointDynamics { effort: Some(f64::NAN), velocity: Some(-1.0), damping: Some(f64::INFINITY), friction: Some(-2.0) };
+    let bad = solidcraft_doc::joints::JointDynamics {
+        effort: Some(f64::NAN),
+        velocity: Some(-1.0),
+        damping: Some(f64::INFINITY),
+        friction: Some(-2.0),
+        ..Default::default()
+    };
     if let Some(j) = s.doc_mut().assembly.joints.first_mut() {
         j.dynamics = vec![Some(bad); 5];
     }
@@ -1244,9 +1249,9 @@ fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (cad_values::Vec3
     let mut out = [[0.0; 3]; 3];
     for (x, row) in out.iter_mut().enumerate() {
         for (y, cell) in row.iter_mut().enumerate() {
-            for a in 0..3 {
-                for b in 0..3 {
-                    *cell += r(x, a) * i.inertia[a][b] * r(y, b);
+            for (a, inertia) in i.inertia.iter().enumerate() {
+                for (b, about) in inertia.iter().enumerate() {
+                    *cell += r(x, a) * about * r(y, b);
                 }
             }
         }
@@ -1346,9 +1351,20 @@ fn physical_override_refuses_hostile_values() {
         json!({"component": "B", "mass": 1.0, "inertia": [0, 1, 1, 0, 0, 0]}),
         json!({"component": "B", "com": [1, 2, 3]}),
         json!({"component": "Nobody", "mass": 1.0}),
+        // A number a design file cannot hold (more than 1e9 either way) saved, and the design
+        // then did not open again: "damaged design: the number 10000000000 is out of range".
+        json!({"component": "B", "mass": 1.0, "com": [1e10, 5, 5]}),
+        json!({"component": "B", "mass": 1.0, "com": [0, -1e300, 0]}),
+        json!({"component": "B", "mass": 1.0, "inertia": [1e10, 1, 1, 0, 0, 0]}),
+        json!({"component": "B", "mass": 1.0, "inertia": [1, 1, 1, 0, -1e10, 0]}),
     ] {
+        let saved = s.doc.to_json();
         assert!(s.execute("component.physical_override", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), saved, "{p}: a refused call changed the design");
     }
+    // The file's own limit is a number it holds.
+    run(&mut s, "component.physical_override", json!({"component": "B", "mass": 1.0, "com": [1e9, -1e9, 0], "inertia": [1e9, 1, 1, 0, -1e9, 0]}));
+    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "a design with the override at the limit opens again");
 }
 
 #[test]

@@ -44,8 +44,9 @@ fn a_match_folded_across_a_gap_saved_by_0_69_0_is_rebuilt_flat() {
         let line = said.iter().find(|line| line.starts_with(&format!("{name} came out differently"))).unwrap_or_else(|| panic!("{name}: {said:?}"));
         assert!(line.contains("366.441 mm² saved, 300.000 mm² rebuilt") && line.contains("Undo shows the rebuilt one"), "{line}");
     }
-    // The saved face kept in Skin's place has no name to carry its colour: that is said too.
-    assert_eq!(said.iter().filter(|line| line.contains("came out differently")).count(), 2, "{said:?}");
+    // The saved face kept in Skin's place still has its colour, so nothing else is said.
+    assert_eq!(said.len(), 2, "{said:?}");
+    holds(&mut opened, "kept as saved", saved);
     run(&mut opened, "edit.undo", json!({}));
     holds(&mut opened, "rebuilt", flat);
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);

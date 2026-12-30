@@ -29,7 +29,7 @@ fn ground_shadow_selector_is_shared_persistent_and_cancelable_without_changing_a
         h.call("ui.click", json!({"x":p.x,"y":p.y}));
     }
     assert_eq!(ground_shadow_mode(&h.app), "projected");
-    assert!(!h.app.preferences.ambient_occlusion);
+    assert!(h.app.preferences.ambient_occlusion, "the shadow's style leaves it as it is");
     // Close the View menu before opening another window, as a normal click outside does.
     h.call("ui.key", json!({"key":"Escape"}));
     h.call("ui.prefs", json!({"open":"Graphics","language":"en"}));

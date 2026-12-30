@@ -15,8 +15,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use cad_values::Vec2;
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
+use cad_values::{Vec2, Vec3};
+use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, DrivenReadings, Hold, Sketch, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
 
@@ -66,8 +66,8 @@ enum Path {
     /// A conic's `rho` follows the cursor, read off its position between the chord's midpoint
     /// and the apex (see [`solidcraft_sketch::conic_rho_from_point`]). `a`, `b` and `apex` stay
     /// put; only the curve's fullness changes, the way an ellipse's outline changes its minor
-    /// radius rather than sliding the ellipse.
-    ConicRho { c: usize, from: f64, to: f64 },
+    /// radius rather than sliding the ellipse. `cs` is the grabbed conic and its mirror images.
+    ConicRho { cs: Vec<usize>, from: f64, to: f64 },
 }
 
 impl Path {
@@ -111,9 +111,11 @@ impl Path {
                     *r = from + (to - from) * t;
                 }
             }
-            Path::ConicRho { c, from, to } => {
-                if let Some(CurveKind::Conic { rho, .. }) = sk.curves.get_mut(*c).map(|x| &mut x.kind) {
-                    *rho = from + (to - from) * t;
+            Path::ConicRho { cs, from, to } => {
+                for c in cs {
+                    if let Some(CurveKind::Conic { rho, .. }) = sk.curves.get_mut(*c).map(|x| &mut x.kind) {
+                        *rho = from + (to - from) * t;
+                    }
                 }
             }
         }
@@ -131,16 +133,20 @@ impl Path {
 /// the design's remaining freedom, retaining only corrected, feasible poses. For other entities,
 /// when none past it solves, the first failed step stays placed but unsolved:
 /// the edit's ordinary, non-strict solve that follows (seeded on the last solved state, see
-/// [`Left::MovedFrom`]) then pulls it back (fully constrained geometry) or leaves the sketch
-/// unsolved for the user to see. A step that would sweep an arc through its own start is undone
-/// and the drag ends there. Returns how far it got and what it leaves for the edit's solve
-/// ([`Left::Solved`]: the retained pose satisfies the design constraints, even without progress).
+/// [`Left::MovedFrom`]) then pulls it onto the constraints, or puts the last solved state back.
+/// Only a sketch that doesn't solve from there either (it failed before the drag) keeps the step.
+/// A step that would sweep an arc through its own start is undone and the drag ends there.
+/// Returns how far it got and what it leaves for the edit's solve ([`Left::Solved`]: the retained
+/// pose satisfies the design constraints, even without progress).
 ///
 /// `with`: the rest of a selection dragged by one of its entities; all of it slides by the
 /// cursor's move as one (see [`plan_group`]).
 ///
 /// `live`: one frame of an interactive drag, whose held solves and cursor correction share
 /// one frame's work budget ([`Budget::frame`]); otherwise each has a solve's own.
+///
+/// A circle or arc grabbed on its edge whose radius the constraints hold (see [`held_radius`])
+/// is dragged by its centre instead, moved by `to - from`; an arc's free ends go along.
 ///
 /// `solved`: the sketch as last evaluated. When it is unchanged and solved, a grabbed entity it
 /// determined is not dragged.
@@ -168,9 +174,32 @@ pub(super) fn drag_entity(
     }) {
         return (Dragged::default(), Left::Solved);
     }
-    let Some((path, hold, n, short)) = prepare(sk, e, with, from, to) else {
+    // With its radius held the edge can only move with the centre: the drag is a drag of the
+    // centre, by the pointer's way, so the grabbed place stays under the pointer. Chosen here,
+    // once for all the drag's steps.
+    let held = if with.is_empty() { held_radius(sk, e) } else { None };
+    let (e, from, to, ends) = match held.and_then(|(centre, ends)| Some((centre, sk.point(centre)?, ends))) {
+        Some((centre, at, ends)) => (Ent::Point(centre), at, at + (to - from), ends),
+        None => (e, from, to, Vec::new()),
+    };
+    let Some((mut path, hold, n, short)) = prepare(sk, e, with, from, to) else {
         return (Dragged::default(), Left::Unsolved);
     };
+    // A point dragged alone that ends tangent lines: each step first tries with their other ends
+    // held too, and only when that can't be solved lets them move. Unheld, the solver spread its
+    // correction over every free point, so the line's far end moved (towards the dragged one)
+    // where the curve it is tangent to could have taken the change, as holding that end by hand
+    // showed.
+    let mut keep = keep_line_ends(sk, e, with, &hold);
+    // The grab is followed by the points dragged, not by an arc's ends that go along.
+    let moving: Vec<_> = path.points().filter_map(|q| Some((q, sk.point(q)?))).collect();
+    // An arc's ends move with its centre, held there too where the constraints allow it.
+    if let Path::Slide { pts, .. } = &mut path
+        && !ends.is_empty()
+    {
+        keep.get_or_insert_with(|| hold.clone()).points.extend(ends.iter().copied());
+        pts.extend(ends.iter().filter_map(|&q| Some((q, sk.point(q)?))));
+    }
     // Splines whose tangent handles nobody turned stay the natural curve through their moved fit
     // points: their handles follow each step. Dragging a handle itself turns it.
     let natural: Vec<usize> = {
@@ -183,15 +212,8 @@ pub(super) fn drag_entity(
     // A turned spline's fit point carries its own tangent handle: both arms of its guide keep
     // their direction and length, so the curve keeps its shape round the point.
     let carried = sk.carried_spline_handles(path.points(), &natural);
-    // A point dragged alone that ends tangent lines: each step first tries with their other ends
-    // held too, and only when that can't be solved lets them move. Unheld, the solver spread its
-    // correction over every free point, so the line's far end moved (towards the dragged one)
-    // where the curve it is tangent to could have taken the change, as holding that end by hand
-    // showed.
-    let keep = keep_line_ends(sk, e, with, &hold);
     #[cfg(test)]
     let (n, short) = (n.min(step_cap::get()), short.min(step_cap::get()));
-    let moving: Vec<_> = path.points().filter_map(|q| Some((q, sk.point(q)?))).collect();
     let line_grab = if with.is_empty() { LineGrab::new(sk, e, from) } else { None };
     let start = line_grab.and_then(|g| g.point(sk)).or_else(|| if let Ent::Point(q) = e { sk.point(q) } else { None });
     let mut frame = live.then(frame_budget);
@@ -453,7 +475,7 @@ pub(super) fn drag_entity(
         // The failed step is left placed for the edit's solve, seeded on the last solved state.
         Some(t) => {
             path.apply(sk, t);
-            Left::MovedFrom(last.pos)
+            Left::MovedFrom(last)
         }
         None if good > 0.0 => Left::Solved,
         None => Left::Unsolved,
@@ -668,22 +690,33 @@ impl LineGrab {
 }
 
 /// The geometry a step changes (point positions; curves, for radii and the arc ends a solve
-/// may swap), kept to undo a step. Its buffers are reused from step to step.
+/// may swap) and what the driven dimensions read there ([`DrivenReadings`]), kept to undo a step.
+/// Its buffers are reused from step to step.
 #[derive(Default)]
-struct Geometry {
-    pos: Vec<Vec2>,
+pub(in crate::cmd) struct Geometry {
+    pub(super) pos: Vec<Vec2>,
     curves: Vec<(CurveKind, bool)>,
+    /// Closed-group text/pattern metadata synced by `solve_inner`: captured only when groups carry
+    /// texts or patterns so a rejected drag step restores them without leaving stale mutations.
+    group_sync: Option<(Vec<solidcraft_sketch::SketchPattern>, Vec<solidcraft_sketch::Constraint>, Vec<solidcraft_sketch::Link>)>,
+    driven: DrivenReadings,
 }
 
 impl Geometry {
-    fn take(&mut self, sk: &Sketch) {
+    pub(super) fn take(&mut self, sk: &Sketch) {
         self.pos.clear();
         self.pos.extend(sk.points.iter().map(|p| p.pos));
         self.curves.clear();
         self.curves.extend(sk.curves.iter().map(|c| (c.kind.clone(), c.reversed)));
+        if sk.groups.iter().any(|b| !b.is_open() && (!b.texts.is_empty() || !b.patterns.is_empty())) {
+            self.group_sync = Some((sk.patterns.clone(), sk.constraints.clone(), sk.links.clone()));
+        } else {
+            self.group_sync = None;
+        }
+        self.driven.take(sk);
     }
 
-    fn restore(&self, sk: &mut Sketch) {
+    pub(super) fn restore(&self, sk: &mut Sketch) {
         for (p, at) in sk.points.iter_mut().zip(&self.pos) {
             p.pos = *at;
         }
@@ -691,6 +724,12 @@ impl Geometry {
             c.kind = kind.clone();
             c.reversed = *reversed;
         }
+        if let Some((patterns, constraints, links)) = &self.group_sync {
+            sk.patterns.clone_from(patterns);
+            sk.constraints.clone_from(constraints);
+            sk.links.clone_from(links);
+        }
+        self.driven.restore(sk);
     }
 
     /// Did the step press a line to (nearly) no length: under 1/1000 of what it had when this
@@ -745,6 +784,48 @@ impl Geometry {
             _ => false,
         })
     }
+}
+
+/// The centre and the free ends of `e`, a circle or arc whose radius can't change while its
+/// centre stays where it is: a radius or diameter dimension on it, an Equal to a dimensioned
+/// circle, or anything else the constraints determine it by. `None` for a free radius (the edge
+/// drag sets it), a centre that can't move, and other entities.
+fn held_radius(sk: &Sketch, e: Ent) -> Option<(usize, Vec<usize>)> {
+    let Ent::Curve(c) = e else { return None };
+    let (centre, mut ends) = match sk.curves.get(c)?.kind {
+        CurveKind::Circle { c: centre, .. } => (centre, Vec::new()),
+        CurveKind::Arc { c: centre, a, b } => (centre, vec![a, b]),
+        _ => return None,
+    };
+    if sk.curve_locked(c) || sk.point_locked(centre) {
+        return None;
+    }
+    let driving = || sk.constraints.iter().filter(|k| !k.driven).map(|k| &k.kind);
+    let dimensioned = driving().any(|k| matches!(*k, ConstraintKind::Radius { c: of, .. } | ConstraintKind::Diameter { c: of, .. } if of == c));
+    // Without a dimension, the rank is compared only when something can hold the radius at all.
+    let bound = || {
+        ends.iter().any(|&q| sk.point_locked(q))
+            || driving().any(|k| k.indices().1.contains(&c) || sk.constraint_points(k).iter().any(|p| ends.contains(p)))
+    };
+    if !(dimensioned || (bound() && radius_determined(sk, c, centre))) {
+        return None;
+    }
+    ends.retain(|&q| !sk.point_locked(q));
+    Some((centre, ends))
+}
+
+/// Whether the constraints determine the radius of circle or arc `c` with its centre held: a
+/// radius dimension added to them then takes no degree of freedom away.
+fn radius_determined(sk: &Sketch, c: usize, centre: usize) -> bool {
+    let hold = Hold { points: vec![centre], radii: Vec::new() };
+    let mut probe = sk.clone();
+    let before = counted_solve(&mut probe, &hold, None, Analysis::Freedom, None);
+    let Some(value) = probe.radius(c) else { return false };
+    if !before.ok() || probe.add_constraint(ConstraintKind::Radius { c, value }, None).is_err() {
+        return false;
+    }
+    let after = counted_solve(&mut probe, &hold, None, Analysis::Freedom, None);
+    after.ok() && after.dof == before.dof
 }
 
 /// The held solves dragging `e` from `from` to `to` takes (0 when it cannot move): the plan
@@ -886,7 +967,14 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
                     let (pa, px, pb) = (sk.point(a)?, sk.point(apex)?, sk.point(b)?);
                     hold.points.extend([a, b, apex]);
                     let to_rho = conic_rho_from_point(pa, px, pb, to);
-                    Path::ConicRho { c, from: rho, to: to_rho }
+                    let cs = mirror_images(sk, c);
+                    // An image that is fixed, projected or a pattern's copy keeps its shape, and so
+                    // does the conic that mirrors it.
+                    let copied = |id: &String| sk.patterns.iter().flat_map(|p| &p.instances).any(|i| i.curves.contains(id));
+                    if cs.iter().any(|&c| sk.curve_locked(c) || sk.curves.get(c).is_some_and(|x| copied(&x.id))) {
+                        return None;
+                    }
+                    Path::ConicRho { cs, from: rho, to: to_rho }
                 }
                 k => {
                     // Lines and splines slide with the cursor. An ellipse's construction axis
@@ -914,6 +1002,56 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
         }
     };
     Some((path, hold))
+}
+
+/// Whether point `p` lies on line `l`.
+fn on_line(sk: &Sketch, p: usize, l: usize) -> bool {
+    let Some(&CurveKind::Line { a, b }) = sk.curves.get(l).map(|x| &x.kind) else { return false };
+    let (Some(p), Some(a), Some(b)) = (sk.point(p), sk.point(a), sk.point(b)) else { return false };
+    let flat = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
+    a != b && cad_geom::vec_geom::line_point_distance(flat(a), flat(b) - flat(a), flat(p)) < 1e-6
+}
+
+/// Conic `c` and the conics that mirror it, directly or through another image. `sketch.mirror`
+/// ties their points with Symmetric constraints, but `rho` is not a point the solver moves, so
+/// whatever reshapes one of them has to give the others the same `rho`.
+fn mirror_images(sk: &Sketch, c: usize) -> Vec<usize> {
+    let conic = |i: usize| match sk.curves.get(i).map(|x| &x.kind) {
+        Some(&CurveKind::Conic { a, b, apex, .. }) => Some((a, b, apex)),
+        _ => None,
+    };
+    let mut tied = std::collections::HashSet::new();
+    for k in &sk.constraints {
+        if let ConstraintKind::Symmetric { p, q, l } = k.kind {
+            tied.insert((p, q, l));
+            tied.insert((q, p, l));
+        }
+    }
+    let mut lines: Vec<usize> = tied.iter().map(|t| t.2).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let mut found = vec![c];
+    let mut next = 0;
+    while let Some(&x) = found.get(next) {
+        next += 1;
+        let Some((a, b, apex)) = conic(x) else { continue };
+        for d in 0..sk.curves.len() {
+            let Some((a2, b2, apex2)) = conic(d) else { continue };
+            // Two conics on the same three points are no images of each other.
+            let same = apex == apex2 && ((a == a2 && b == b2) || (a == b2 && b == a2));
+            // A point on the mirror line is its own image, so the two conics share it.
+            let mirrored = !same
+                && !found.contains(&d)
+                && lines.iter().any(|&l| {
+                    let image = |u: usize, v: usize| tied.contains(&(u, v, l)) || (u == v && on_line(sk, u, l));
+                    image(apex, apex2) && ((image(a, a2) && image(b, b2)) || (image(a, b2) && image(b, a2)))
+                });
+            if mirrored {
+                found.push(d);
+            }
+        }
+    }
+    found
 }
 
 /// A selection dragged by one of its entities (`e`, the rest `with`): every free point of all of

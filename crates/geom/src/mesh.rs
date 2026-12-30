@@ -244,6 +244,10 @@ pub trait MeshGeom {
     /// Pieces of one surface joined across hidden seams, including `face` itself.
     fn surface_patch(&self, face: usize) -> Vec<usize>;
 
+    /// The seams' face links, read once over every edge, for [`MeshGeom::surface_patch`] of many
+    /// faces: asked one face at a time, each read every edge again (#34268).
+    fn surface_patches(&self) -> SurfacePatches;
+
     /// A complete circular rim may be split into several kernel edges. Keep its pieces
     /// together for picking, without joining other tangent curves or changing edge indices.
     fn circular_rim(&self, edge: usize) -> Vec<usize>;
@@ -418,11 +422,14 @@ impl MeshGeom for Mesh {
     }
 
     fn surface_patch(&self, face: usize) -> Vec<usize> {
+        self.surface_patches().patch(face)
+    }
+
+    fn surface_patches(&self) -> SurfacePatches {
         if self.seams.is_empty() || self.edge_faces.is_empty() {
-            return vec![face];
+            return SurfacePatches::default();
         }
-        let adj = seam_face_adj(self);
-        surface_patch_from_adj(&adj, face)
+        SurfacePatches { adj: seam_face_adj(self) }
     }
 
     fn circular_rim(&self, edge: usize) -> Vec<usize> {
@@ -438,8 +445,20 @@ impl MeshGeom for Mesh {
         let radius = center.dist(a);
         let normal = n.normalized().unwrap_or(Vec3::ZERO);
         let tol = (radius * 1e-6).max(1e-9);
+        if !radius.is_finite() {
+            return single;
+        }
+        let on_circle = |q: &Vec3| q.is_finite() && (q.dist(center) - radius).abs() <= tol && (*q - center).dot(normal).abs() <= tol;
+        // The chain reads the whole mesh, so it is asked only of an edge that can be a piece of a
+        // rim: one that lies on its circle, with another edge that does as well. A thread's crest
+        // in hundreds of pieces read the mesh for each of them, seconds in one frame (#7961).
+        // Pinned by `a_helix_piece_is_told_from_a_rim_without_its_chain`.
+        let another = |(i, points): (usize, &Vec<Vec3>)| i != edge && !points.is_empty() && points.iter().all(on_circle);
+        if !p.iter().all(on_circle) || !self.edges.iter().enumerate().any(another) {
+            return single;
+        }
         let mut rim = self.tangent_chain(edge, TANGENT_CHAIN);
-        if rim.len() < 2 || !radius.is_finite() {
+        if rim.len() < 2 {
             return single;
         }
         // The two surfaces an edge separates, seam-split pieces counted as one surface.
@@ -484,7 +503,7 @@ impl MeshGeom for Mesh {
                 return single;
             }
             let Some(points) = self.edges.get(i) else { return single };
-            if points.iter().any(|q| !q.is_finite() || (q.dist(center) - radius).abs() > tol || (*q - center).dot(normal).abs() > tol) {
+            if !points.iter().all(on_circle) {
                 return single;
             }
             for end in [points.first(), points.last()].into_iter().flatten() {
@@ -706,6 +725,19 @@ impl MeshGeom for Mesh {
 
     fn inside_index(&self) -> InsideIndex<'_> {
         InsideIndex::new(self)
+    }
+}
+
+/// A mesh's faces linked across its hidden seams ([`MeshGeom::surface_patches`]).
+#[derive(Clone, Debug, Default)]
+pub struct SurfacePatches {
+    adj: std::collections::HashMap<usize, Vec<usize>>,
+}
+
+impl SurfacePatches {
+    /// [`MeshGeom::surface_patch`] of `face`.
+    pub fn patch(&self, face: usize) -> Vec<usize> {
+        surface_patch_from_adj(&self.adj, face)
     }
 }
 

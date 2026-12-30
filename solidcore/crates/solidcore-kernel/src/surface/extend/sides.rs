@@ -154,7 +154,7 @@ impl Surface {
         how: Continuity,
         distance: f64,
     ) -> Result<ExtendedSides> {
-        self.extended_sides_with(k, asked, how, distance, false, &[])
+        self.extended_sides_with(k, asked, how, distance, false, &[], true)
     }
 
     /// [`Surface::extended_sides`] of a cone, cylinder, sphere or torus (a revolved circle arc
@@ -187,7 +187,7 @@ impl Surface {
                 "a run's points or its distance beyond are not finite",
             ));
         }
-        self.extended_sides_with(k, asked, how, distance, false, runs)
+        self.extended_sides_with(k, asked, how, distance, false, runs, true)
     }
 
     /// [`Surface::extended_sides`] for a caller that keeps the face's UV trims on the result
@@ -206,9 +206,29 @@ impl Surface {
         how: Continuity,
         distance: f64,
     ) -> Result<ExtendedSides> {
-        self.extended_sides_with(k, asked, how, distance, true, &[])
+        self.extended_sides_with(k, asked, how, distance, true, &[], true)
     }
 
+    /// As [`Surface::extended_sides_keeping_parameters`], without searching for the longest
+    /// shorter reachable distance on an [`ExtendRefusal::NotExact`] refusal (for callers that
+    /// fall back immediately when the requested margin cannot be met, avoiding up to
+    /// [`NAMING_TRIES`] redundant multi-side retries).
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::extended_sides_keeping_parameters`], with `distance` left as reported by
+    /// the single failed pass.
+    pub fn extended_sides_keeping_parameters_no_naming(
+        &self,
+        k: &Kernel,
+        asked: &[BoxSide],
+        how: Continuity,
+        distance: f64,
+    ) -> Result<ExtendedSides> {
+        self.extended_sides_with(k, asked, how, distance, true, &[], false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn extended_sides_with(
         &self,
         k: &Kernel,
@@ -217,6 +237,7 @@ impl Surface {
         distance: f64,
         keeping: bool,
         runs: &[AxisRun],
+        name_reach: bool,
     ) -> Result<ExtendedSides> {
         // a label its form does not prove is dropped (owner 22254, as a face's read label is,
         // `face_surface::labelled`): the surface is its exact NURBS, extended as one. A body
@@ -225,7 +246,7 @@ impl Surface {
         if !AnalyticSupport::label_stands(k, self)? {
             if let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, self)? {
                 return Surface::from(form.into_owned())
-                    .extended_sides_with(k, asked, how, distance, keeping, runs);
+                    .extended_sides_with(k, asked, how, distance, keeping, runs, name_reach);
             }
         }
         // a ball patch as its sphere (`ball`)
@@ -247,7 +268,7 @@ impl Surface {
                 operation,
                 refusal: ExtendRefusal::NotExact,
                 distance: reached,
-            }) if reached.is_none() || asked.len() > 1 => {
+            }) if name_reach && (reached.is_none() || asked.len() > 1) => {
                 // A reach measured for one side may be too far for a later side. Check the
                 // complete operation, using a shorter certified reach when a side gives one.
                 let mut tried = reached

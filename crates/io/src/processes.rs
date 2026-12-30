@@ -19,6 +19,9 @@ pub struct Process {
     pub args: Vec<OsString>,
     /// The program's name as the system lists it (`Claude`, `Cursor.exe`).
     pub name: String,
+    /// When it started (seconds since 1970, 0 when the system doesn't say): with the id, which
+    /// the system gives again to a later program, it names this one ([`crate::at_work`]).
+    pub started: u64,
 }
 
 /// Every program the system lets this user see.
@@ -33,12 +36,16 @@ pub fn list() -> Vec<Process> {
         .values()
         // A zombie has ended and only waits to be collected: it holds no files.
         .filter(|p| p.status() != ProcessStatus::Zombie)
+        // On Linux the system lists each thread as well, under its own id with its process's
+        // program and command line: one would read as another SolidCraft program.
+        .filter(|p| p.thread_kind().is_none())
         .map(|p| Process {
             pid: p.pid().as_u32(),
             parent: p.parent().map(|p| p.as_u32()),
             exe: p.exe().map(PathBuf::from),
             args: p.cmd().to_vec(),
             name: p.name().to_string_lossy().into_owned(),
+            started: p.start_time(),
         })
         .collect()
 }
@@ -121,7 +128,29 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert_eq!(found.exe.map(|e| std::fs::canonicalize(e).unwrap()), Some(std::fs::canonicalize(exe).unwrap()));
         assert!(!found.args.is_empty());
+        assert!(found.started > 0);
         assert!(running(me));
+    }
+
+    /// Threads are not programs: none of this process's own is listed (Linux lists them).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn threads_are_not_listed_as_programs() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let waiting = std::thread::spawn(move || rx.recv());
+        let me = std::process::id();
+        // A thread's own status names the process it belongs to (Tgid) under another id.
+        let thread_of = |pid: u32| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let tgid = status.lines().find_map(|l| l.strip_prefix("Tgid:")).and_then(|t| t.trim().parse::<u32>().ok());
+            tgid.is_some_and(|tgid| tgid != pid)
+        };
+        let listed = list();
+        assert!(listed.iter().any(|p| p.pid == me));
+        let threads: Vec<u32> = listed.iter().map(|p| p.pid).filter(|&pid| thread_of(pid)).collect();
+        assert!(threads.is_empty(), "threads listed as programs: {threads:?}");
+        tx.send(()).unwrap();
+        waiting.join().unwrap().unwrap();
     }
 
     #[cfg(unix)]

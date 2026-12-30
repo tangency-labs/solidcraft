@@ -1,1 +1,0 @@
-offset: a closed inward shell whose offset is not certified no longer leaves a feature wider than two walls solid, so it is refused as in 0.69.0; where 0.69.0 left one solid it still does, and says where the wall is thicker than asked (#36479)
