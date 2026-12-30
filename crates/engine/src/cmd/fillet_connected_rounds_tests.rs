@@ -983,11 +983,11 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
 }
 
 /// #26082: cutting a target with a tab whose rounded rod tongue carries an exact-round cylinder
-/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (`12` faces,
-/// closed) and match its `solid.mirror` image's volume.
+/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (one closed
+/// body) and match its `solid.mirror` image's volume.
 #[test]
 fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
-    let build_and_cut = |use_mirror: bool| -> (f64, u64, bool) {
+    let build_and_cut = |use_mirror: bool| -> (f64, [f64; 3]) {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 4.6, "width": 6.4, "height": 3.0, "corner": [16.5, 5.55, 0.0], "body_name": "Tab"}));
         run(
@@ -1031,20 +1031,32 @@ fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Ear", "profiles": [0], "operation": "join", "targets": ["Disc"], "distance": "4 mm"}));
         run(&mut s, "solid.combine", json!({"target": "Disc", "tools": [tool_name], "operation": "cut", "keep_tools": true}));
-        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
-        let body = &m["bodies"][0];
-        (body["volume_mm3"].as_f64().unwrap(), body["faces"].as_u64().unwrap(), body["closed"].as_bool().unwrap())
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}))["bodies"][0].clone();
+        assert!(measured["closed"] == true, "the cut result must be closed, mirrored: {use_mirror}");
+        let center = [0, 1, 2].map(|i| measured["center_of_mass"][i].as_f64().unwrap());
+        (valid_volume(&mut s, "Disc"), center)
     };
 
     solidcraft_kernel::rigor::following_designs(|| {
-        let (vol, faces, closed) = build_and_cut(false);
-        let (mir_vol, mir_faces, mir_closed) = build_and_cut(true);
-        assert!(closed, "cut result must be closed");
-        assert!(mir_closed, "mirrored cut result must be closed");
-        assert_eq!(faces, 12, "cut result face count");
-        assert_eq!(mir_faces, 9, "mirrored cut result face count");
-        assert!((vol - 2858.306).abs() < 1e-2, "expected ~2858.306 mm³, got {vol}");
+        let ((vol, center), (mir_vol, mir_center)) = (build_and_cut(false), build_and_cut(true));
+        // The disc and the ear, 4 high, less what the tab takes. The ear's slanted edges touch the disc
+        // at (x, y), so the two share the disc's segment beyond that chord. The tab's box only
+        // touches the ear; the tongue, 1.7 x 1.7 x 0.85 with every edge rounded 0.85, is half a ball.
+        use std::f64::consts::PI;
+        let (x, y) = (8.018_636_363_540_313_f64, 11.476_126_126_411_692_f64);
+        let ear = (16.5 - x) * (y + 5.55) + 4.6 * 11.1;
+        let shared = 14.0 * 14.0 * y.det_atan2(x) - x * y;
+        let half_ball = 2.0 / 3.0 * PI * 0.85 * 0.85 * 0.85;
+        let want = 4.0 * (14.0 * 14.0 * PI - shared + ear) - half_ball;
+        // a thousandth of the half ball, 1.2862
+        assert!((vol - want).abs() < 1e-3 * half_ball, "expected {want} mm³, got {vol}");
         assert!((vol - mir_vol).abs() < 1e-4, "original volume {vol} must match mirrored volume {mir_vol}");
+        // The disc and its ear are the same on both sides of y = 0. The half ball's own centre lies 3/8
+        // of its radius inside the ear, so the first cut moves the centre off y = 0 by -0.002354 mm and
+        // the mirrored one by as much the other way.
+        let off = half_ball * (5.55 - 0.375 * 0.85) / want;
+        assert!((center[1] + off).abs() < 1e-6 && (mir_center[1] - off).abs() < 1e-6, "{center:?} and {mir_center:?}, {off} off y = 0");
+        assert!((center[0] - mir_center[0]).abs() < 1e-6 && (center[2] - mir_center[2]).abs() < 1e-6, "{center:?} and {mir_center:?}");
     });
 }
 
