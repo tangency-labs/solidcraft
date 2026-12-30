@@ -8526,7 +8526,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let sketches = if through { st.sketches.iter().map(|s| s.feature).collect() } else { visible_sketches(app) };
     // A body no face, edge or vertex of is picked: one not shown, unless the pick sees through,
     // and what the open Weld panel draws that is no part ([`weld_ghost`]), whichever the pick.
-    let passed_over = |name: &str| if through { weld_ghost(app, name) } else { !body_shown(app, name) };
+    let passed_over = |name: &str| {
+        app.dialog.as_ref().is_some_and(|d| crate::dialogs_align::cumulative::skip_body(d, name))
+            || if through { weld_ghost(app, name) } else { !body_shown(app, name) }
+    };
     let mut hits = Vec::new();
     let (o, d) = proj.ray(pos);
     // MID is an idle sketch selection target. Tools and dialogs keep their existing picks.

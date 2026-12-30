@@ -74,6 +74,144 @@ fn cumulative_snap_clears_the_preview_without_changing_the_design() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// Two bores 30 mm apart on a copy turned a quarter turn. The seat can face either way
+/// without changing either centreline. A datum, in contrast, has an explicit direction.
+#[test]
+fn two_bores_and_a_seat_in_every_order() {
+    use super::cumulative::with_axis_senses;
+    use cad_geom::affine::{IDENTITY, apply_point};
+    use cad_geom::rigid_match::{Reference::*, fit_from, holds};
+    let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+    let bores = [(Line([0.; 3], z), Line([50., 20., 0.], z)), (Line([30., 0., 0.], z), Line([50., 50., 0.], z))];
+    for normal in [z, [0., 0., -1.]] {
+        let seat = (Plane([0., 0., 5.], z), Plane([50., 20., 22.], normal));
+        let refs = [bores[0], bores[1], seat];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut start = IDENTITY;
+            let mut pairs = Vec::new();
+            let mut axes = Vec::new();
+            for index in order {
+                if index != 2 {
+                    axes.push(pairs.len());
+                }
+                pairs.push(refs[index]);
+                let (p, _) = with_axis_senses(&mut pairs, &axes, &|trial| {
+                    let result = fit_from(&start, trial, [x, y], 1e-7, 1e-5)?;
+                    assert!(holds(&result.0.matrix, trial, 1e-7, 1e-5));
+                    Some(result)
+                })
+                .unwrap();
+                start = p.matrix;
+                assert_eq!(p.slides, usize::from(!pairs.contains(&seat)) + 2 * usize::from(axes.is_empty()));
+                assert_eq!(p.turns, usize::from(axes.len() < 2));
+            }
+            for (point, want) in [([0., 0., 5.], [50., 20., 22.]), ([30., 0., 5.], [50., 50., 22.]), ([0., 0., 6.], [50., 20., 22. + normal[2]])] {
+                let got = apply_point(&start, point);
+                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-7), "{order:?} {got:?}");
+            }
+        }
+    }
+    let fit = |p: &[_]| fit_from(&IDENTITY, p, [x, y], 1e-7, 1e-5);
+    let mut wrong_spacing = [bores[0], (bores[1].0, Line([50., 51., 0.], z))];
+    assert!(with_axis_senses(&mut wrong_spacing, &[0, 1], &fit).is_none());
+    let mut directed = [bores[0], (Plane([0.; 3], z), Plane([0.; 3], z).reversed())];
+    assert!(with_axis_senses(&mut directed, &[], &fit).is_none());
+}
+
+/// Every ordered triple of point, axis and plane pairs, with the copy tipped far enough
+/// that a model edge's canonical direction can change sign. Check every prefix, too.
+#[test]
+fn matching_a_rotated_copy_keeps_each_prefix() {
+    use super::cumulative::with_axis_senses;
+    use cad_geom::affine::{self, IDENTITY};
+    use cad_geom::rigid_match::{Reference::*, fit_from, holds};
+    let (x, y, z) = ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]);
+    let turn = affine::rotation([0.; 3], [2., -3., 1.], 2.4).unwrap();
+    let copy = affine::then(&turn, &affine::translation_of([50., 20., 17.])).unwrap();
+    let picks = |p, d| [Point(p), Line(p, d), Plane(p, d)];
+    for a in picks([2., 7., 6.], z) {
+        for b in picks([21., 24., 16.], x) {
+            for c in picks([10., -3., 11.], y) {
+                let mut start = IDENTITY;
+                let mut pairs = Vec::new();
+                let mut axes = Vec::new();
+                for from in [a, b, c] {
+                    let to = match from.moved(&copy) {
+                        Line(p, d) => {
+                            axes.push(pairs.len());
+                            Line(p, affine::canonical_axis_direction(d))
+                        }
+                        other => other,
+                    };
+                    pairs.push((from, to));
+                    start = with_axis_senses(&mut pairs, &axes, &|trial| {
+                        let (pose, _) = fit_from(&start, trial, [x, y], 1e-7, 1e-5)?;
+                        assert!(holds(&pose.matrix, trial, 1e-7, 1e-5));
+                        Some(pose.matrix)
+                    })
+                    .unwrap_or_else(|| panic!("no fit for {pairs:?}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_next_pick_reaches_the_other_plate_and_flip_keeps_both_bores() {
+    use super::cumulative::skip_body;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":5,"body_name":"Plate"})).unwrap();
+    for x in [15, 45] {
+        h.app.run("solid.cylinder", json!({"radius":4,"height":7,"base":[x,20,-1],"operation":"cut"})).unwrap();
+    }
+    let reply = h.app.run("solid.move", json!({"bodies":["Plate"],"copy":true,"matrix":[0,-1,0,120,1,0,0,0,0,0,1,20]})).unwrap();
+    let copy = reply["created_bodies"][0].as_str().unwrap();
+    h.app.cam.distance = 280.;
+    h.settle();
+    h.app.session.selection.clear();
+    h.app.start("solid.align");
+    align_click(&mut h, "Cumulative snap");
+    let undo = h.app.session.undo.len();
+    for y in [15., 45.] {
+        click_edge(&mut h, Vec3::new(y + 4., 20., 5.));
+        assert_eq!(h.app.dialog.as_ref().unwrap().active, 2);
+        // Mix a circular rim and a cylindrical wall on the second bore.
+        if y == 15. {
+            click_edge(&mut h, Vec3::new(104., y, 25.));
+        } else {
+            pick_body_face(&mut h, 2, copy, Vec3::new(104., y, 22.));
+        }
+        align_click(&mut h, "action:keep_match");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.active, 1);
+        assert!(skip_body(d, copy));
+        assert!(!skip_body(d, "Plate"));
+    }
+    let triad = super::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(triad.rings, [false; 3]);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.awaiting_pick = true;
+    assert!(super::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).is_none());
+    pick_body_face(&mut h, 1, "Plate", Vec3::new(30., 10., 5.));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.active, 2);
+    assert!(skip_body(d, "Plate"));
+    assert!(!skip_body(d, copy));
+    pick_body_face(&mut h, 2, copy, Vec3::new(110., 30., 25.));
+    let extent = [Vec3::new(15., 20., 0.), Vec3::new(45., 20., 5.)];
+    assert_box(placed(&h, extent), [100., 15., 25.], [100., 45., 30.]);
+    align_click(&mut h, "Flip");
+    assert_box(placed(&h, extent), [100., 15., 20.], [100., 45., 25.]);
+    align_click(&mut h, "action:keep_match");
+    align_click(&mut h, "action:flip_kept_3");
+    assert_box(placed(&h, extent), [100., 15., 25.], [100., 45., 30.]);
+    align_click(&mut h, "ok");
+    h.settle();
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_box(bounds_of(&h, "Plate"), [0., 0., 0.], [60., 40., 5.]);
+}
+
 /// The Undo or Redo key while the dialog is open.
 fn undo_key(h: &mut Harness, key: &str) {
     h.step(&json!({"key": key, "cmd": true})).unwrap();
@@ -285,7 +423,11 @@ fn cumulative_snap_uses_browser_frames_and_flips_only_compatible_matches() {
     align_click(&mut h, "action:undo_match");
     assert_ne!(matrix(&h)[0], indexed[0]);
     align_click(&mut h, "action:undo_match");
-    assert_eq!(matrix(&h), axis);
+    // Match 1 was flipped and flipped back. Each flip turns the part half way round from where it
+    // is, and in floating point the sine of a whole turn is off 0 by 2.4e-16.
+    let numbers = |m: serde_json::Value| serde_json::from_value::<Vec<f64>>(m).unwrap();
+    let (now, was) = (numbers(matrix(&h)), numbers(axis));
+    assert!(now.len() == was.len() && now.iter().zip(&was).all(|(a, b)| (a - b).abs() < 1e-9), "{now:?}, not {was:?}");
 }
 
 #[test]
@@ -381,6 +523,338 @@ fn cumulative_snap_moves_only_the_picked_occurrences_in_one_undo_step() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(origins(&h), [0., 40., 80.]);
+}
+
+/// Types `text` into the dialog's field `label` in place of what is there, then leaves it.
+fn type_free(h: &mut Harness, label: &str, text: &str) {
+    align_click(h, label);
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": text})).unwrap();
+    h.frames(2);
+    h.ctx.memory_mut(|m| m.stop_text_input());
+    h.frames(3);
+}
+
+/// The plate and a 10 x 4 x 2 tab with its corner at the origin, as bodies.
+fn plate_and_tab() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 4, "height": 2, "body_name": "Tab", "operation": "new_body"})).unwrap();
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h.app.session.selection.clear();
+    h.app.start("solid.align");
+    h.frames(2);
+    h
+}
+
+fn pick_body_face(h: &mut Harness, input: usize, body: &str, at: Vec3) {
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let index = (0..st.body(body).unwrap().body.face_count())
+        .find(|i| st.body(body).unwrap().body.point_lies_on_face(*i, at, 1e-6).ok().flatten().is_some())
+        .unwrap_or_else(|| panic!("no face of {body} at {at:?}"));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = input;
+    d.pick(&h.app.session, Sel::Face { body: body.into(), index, point: at });
+}
+
+/// Where the dialog would put a box with these corners now.
+fn placed(h: &Harness, [min, max]: [Vec3; 2]) -> [Vec3; 2] {
+    let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let m: Vec<f64> = serde_json::from_value(p["matrix"].clone()).unwrap();
+    let at = |p: Vec3| [0, 4, 8].map(|r| m[r] * p.x + m[r + 1] * p.y + m[r + 2] * p.z + m[r + 3]);
+    let (a, b) = (at(min), at(max));
+    [Vec3::from(std::array::from_fn::<f64, 3, _>(|i| a[i].min(b[i]))), Vec3::from(std::array::from_fn::<f64, 3, _>(|i| a[i].max(b[i])))]
+}
+
+fn assert_box([min, max]: [Vec3; 2], a: [f64; 3], b: [f64; 3]) {
+    assert!((min - Vec3::from(a)).length() < 1e-6 && (max - Vec3::from(b)).length() < 1e-6, "{min:?} {max:?}, not {a:?} {b:?}");
+}
+
+const PEG: [Vec3; 2] = [Vec3::new(96., 16., 0.), Vec3::new(104., 24., 6.)];
+const TAB: [Vec3; 2] = [Vec3::new(0., 0., 0.), Vec3::new(10., 4., 2.)];
+
+/// #39481: a kept axis leaves a slide and a turn along it. The part has handles and fields for
+/// these two alone, and OK is still one Move and one Undo.
+#[test]
+fn a_kept_axis_lets_the_part_slide_and_turn_along_it() {
+    let mut h = plate_and_peg();
+    let steps = h.app.session.undo.len();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104., 20., 6.));
+    h.frames(3);
+    assert!(crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).is_none(), "nothing is kept yet");
+    click_edge(&mut h, Vec3::new(49., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    assert_box(placed(&h, PEG), [41., 16., 0.], [49., 24., 6.]);
+    let triad = |h: &Harness| crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap());
+    let t = triad(&h).unwrap();
+    assert_eq!((t.axes, t.rings), ([false, false, true], [false, false, true]));
+    for (field, shown) in [("U", false), ("V", false), ("W", true), ("Turn about U", false), ("Turn about V", false), ("Turn about W", true)] {
+        assert_eq!(crate::scenario::handle_at(&format!("dialog:{field}")).is_some(), shown, "{field}");
+    }
+    type_free(&mut h, "W", "4");
+    assert_box(placed(&h, PEG), [41., 16., 4.], [49., 24., 10.]);
+    type_free(&mut h, "Turn about W", "90");
+    assert_box(placed(&h, PEG), [41., 16., 4.], [49., 24., 10.]);
+    // A number that loses the match's accuracy is refused, and OK with it.
+    type_free(&mut h, "W", "1e300 * 1e300");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    undo_key(&mut h, "Z");
+    // A pick for the next match takes the handles away: they would cover the faces.
+    pick_edge(&mut h, 1, Vec3::new(104., 20., 0.));
+    h.frames(3);
+    assert!(triad(&h).is_none());
+    undo_match_picks(&mut h);
+    align_click(&mut h, "ok");
+    h.settle();
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    // The peg's mesh need not have a corner where the cylinder reaches farthest along X and Y, so
+    // its box can fall short there by a facet's sag, as much on one side as on the other: its
+    // middle is on the axis. The flat ends are exact.
+    let [min, max] = bounds_of(&h, "Peg");
+    let (cx, cy) = ((min.x + max.x) / 2., (min.y + max.y) / 2.);
+    assert!((cx - 45.).abs() < 1e-6 && (cy - 20.).abs() < 1e-6, "{min:?} {max:?}");
+    assert!((min.z - 4.).abs() < 1e-6 && (max.z - 10.).abs() < 1e-6, "{min:?} {max:?}");
+}
+
+/// An imported part can keep a flat face as a B-spline. Cumulative snap takes it as the plane it is,
+/// facing out, as Align without it does (Codex on #39559). Each side of a 10 x 4 x 2 box is written
+/// again as the same plane in B-spline form, a bilinear patch through the corners of its domain.
+#[test]
+fn a_flat_face_kept_as_a_b_spline_is_matched_as_a_plane() {
+    use cad_geom::rigid_match::Reference;
+    use solidcraft_kernel::api::record::brep::Surface;
+    let size = Vec3::new(10., 4., 2.);
+    let solid = solidcraft_kernel::box_solid(Vec3::ZERO, size).unwrap();
+    let mut record = solid.try_record().unwrap().clone();
+    for face in &mut record.faces {
+        let (o, u, v) = match &face.surface {
+            Surface::Plane { origin, u_axis, v_axis } => (Vec3::from(*origin), Vec3::from(*u_axis), Vec3::from(*v_axis)),
+            Surface::PlaneThrough { origin, u_point, v_point } => {
+                let o = Vec3::from(*origin);
+                (o, Vec3::from(*u_point) - o, Vec3::from(*v_point) - o)
+            }
+            other => panic!("a side of a box is a plane, not {other:?}"),
+        };
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let at = |a: f64, b: f64| <[f64; 3]>::from(o + u * a + v * b);
+        face.surface = Surface::Spline {
+            u_knots: vec![u0, u0, u1, u1],
+            v_knots: vec![v0, v0, v1, v1],
+            points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+        };
+    }
+    let splines = solidcraft_kernel::Body::from_record(record).unwrap();
+    let mut out: Vec<[i32; 3]> = Vec::new();
+    for face in 0..splines.face_count() {
+        let Some(Reference::Plane(point, normal)) = crate::dialogs_align::cumulative::face_reference(&splines, face) else {
+            panic!("face {face} is no plane")
+        };
+        let (point, normal) = (Vec3::from(point), Vec3::from(normal));
+        // Along its normal a side of the box from 0 to `size` is at its size there, or at 0.
+        let reach = size.dot(normal).max(0.);
+        assert!((point.dot(normal) - reach).abs() < 1e-9, "face {face}: {point:?} {normal:?}");
+        out.push([normal.x, normal.y, normal.z].map(|n| n.round() as i32));
+    }
+    out.sort();
+    assert_eq!(out, [[-1, 0, 0], [0, -1, 0], [0, 0, -1], [0, 0, 1], [0, 1, 0], [1, 0, 0]]);
+}
+
+/// Turned on about U, the angles about all three axes change, and one can come back to where it
+/// began while the drag goes on: it is written too, not left as the last frame had it (review of
+/// #39559). What was typed stays where it still says the angle.
+#[test]
+fn a_ring_drag_writes_every_angle_and_keeps_what_was_typed() {
+    use crate::gizmo::{Change, Drag, Handle};
+    let mut h = plate_and_tab();
+    align_click(&mut h, "Cumulative snap");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Vertex { body: "Tab".into(), point: Vec3::ZERO }];
+    d.inputs[2].items = vec![Sel::Vertex { body: "Plate".into(), point: Vec3::new(60., 40., 10.) }];
+    align_click(&mut h, "action:keep_match");
+    assert_box(placed(&h, TAB), [60., 40., 10.], [70., 44., 12.]);
+    // A quarter turn about V takes X down: (x, y, z) from the corner goes to (z, y, -x).
+    type_free(&mut h, "Turn about V", "90.0");
+    let typed = ([60., 40., 0.], [62., 44., 10.]);
+    assert_box(placed(&h, TAB), typed.0, typed.1);
+    let ring = |h: &mut Harness, axis: usize, degrees: f64, started: bool, done: bool| {
+        let mut d = h.app.dialog.take().unwrap();
+        let change = Change::Rotate { axis, angle: degrees.to_radians() };
+        crate::dialogs_align::cumulative::drag(&h.app, &mut d, Drag { handle: Handle::Ring(axis), change, started, done }, 1.);
+        h.app.dialog = Some(d);
+    };
+    let state = |h: &Harness| format!("{:?}", h.app.dialog.as_ref().unwrap().align_matches);
+    let before = state(&h);
+    ring(&mut h, 0, 0., true, true);
+    assert_eq!(state(&h), before, "a click on a ring changes nothing");
+    // On by 90 deg about U, (x, y, z) goes to (x, -z, y): the angles are 90, 0 and 90 deg.
+    ring(&mut h, 0, 0., true, false);
+    ring(&mut h, 0, 90., false, false);
+    assert_box(placed(&h, TAB), [60., 40., 10.], [62., 50., 14.]);
+    // On by 180 deg, it goes to (x, -y, -z): 180, -90 and 0 deg, W where it began.
+    ring(&mut h, 0, 180., false, false);
+    assert_box(placed(&h, TAB), [60., 36., 10.], [62., 40., 20.]);
+    ring(&mut h, 0, 0., false, true);
+    assert_eq!(state(&h), before, "dragged back, the fields are as they were typed");
+    // A turn about W adds to its own angle: V's text is left alone.
+    ring(&mut h, 2, 90., true, true);
+    let turned = state(&h);
+    let want = before.replacen("\"0 deg\"]", "\"90 deg\"]", 1);
+    assert_eq!(turned, want);
+}
+
+/// Take the picks for the next match out again.
+fn undo_match_picks(h: &mut Harness) {
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items.clear();
+    d.inputs[2].items.clear();
+    d.active = 1;
+    h.frames(3);
+}
+
+/// The next match starts where the part is: a slide it does not touch stays.
+#[test]
+fn a_slide_stays_when_the_next_match_leaves_it_free() {
+    let mut h = plate_and_tab();
+    align_click(&mut h, "Cumulative snap");
+    pick_body_face(&mut h, 1, "Tab", Vec3::new(5., 2., 0.));
+    pick_body_face(&mut h, 2, "Plate", Vec3::new(30., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    assert_box(placed(&h, TAB), [0., 0., 10.], [10., 4., 12.]);
+    type_free(&mut h, "U", "20");
+    assert_box(placed(&h, TAB), [20., 0., 10.], [30., 4., 12.]);
+    type_free(&mut h, "Turn about W", "90");
+    assert_box(placed(&h, TAB), [23., -3., 10.], [27., 7., 12.]);
+    undo_key(&mut h, "Z");
+    assert_box(placed(&h, TAB), [20., 0., 10.], [30., 4., 12.]);
+    // The back faces flush: the same way, so the seating pair is flipped.
+    pick_body_face(&mut h, 1, "Tab", Vec3::new(5., 4., 1.));
+    pick_body_face(&mut h, 2, "Plate", Vec3::new(30., 40., 5.));
+    align_click(&mut h, "Flip");
+    assert_box(placed(&h, TAB), [20., 36., 10.], [30., 40., 12.]);
+    align_click(&mut h, "action:keep_match");
+    let t = crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!((t.axes, t.rotate), ([true, false, false], false));
+    assert!(crate::scenario::handle_at("dialog:U:V").is_none(), "one way to flip is left");
+    // Flipped, the tab is on the other side of that face, and its handles are there too.
+    align_click(&mut h, "action:flip_kept_2");
+    assert_box(placed(&h, TAB), [20., 40., 10.], [30., 44., 12.]);
+    let t = crate::dialogs_align::cumulative::triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!((t.center - Vec3::new(25., 42., 10.)).length() < 1e-6, "{:?}", t.center);
+    undo_key(&mut h, "Z");
+    assert_box(placed(&h, TAB), [20., 36., 10.], [30., 40., 12.]);
+    align_click(&mut h, "ok");
+    h.settle();
+    assert_box(bounds_of(&h, "Tab"), [20., 36., 10.], [30., 40., 12.]);
+}
+
+/// Flip about U and Flip about V leave a part in different places, each from where it is now.
+#[test]
+fn a_part_turns_over_about_u_or_v() {
+    use crate::test_support::click;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    let part = h.app.run("component.create", json!({"name": "Tab", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 4, "height": 2, "operation": "new_body"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.session.selection.clear();
+    h.app.start("occurrence.align");
+    align_click(&mut h, "Cumulative snap");
+    click(&mut h, &format!("row:occurrence:{part}"));
+    pick_face(&mut h, 2, Vec3::new(30., 20., 10.));
+    align_click(&mut h, "Flip");
+    align_click(&mut h, "action:keep_match");
+    let start = ([0., 0., 10.], [10., 4., 12.]);
+    assert_box(placed(&h, TAB), start.0, start.1);
+    align_click(&mut h, "action:flip_kept");
+    assert_box(placed(&h, TAB), [0., -4., 8.], [10., 0., 10.]);
+    undo_key(&mut h, "Z");
+    assert_box(placed(&h, TAB), start.0, start.1);
+    align_click(&mut h, "Flip about:V");
+    align_click(&mut h, "action:flip_kept");
+    assert_box(placed(&h, TAB), [-10., 0., 8.], [0., 4., 10.]);
+    align_click(&mut h, "action:flip_kept");
+    assert_box(placed(&h, TAB), start.0, start.1);
+    // From where the part is now: slid and turned first.
+    type_free(&mut h, "U", "20");
+    type_free(&mut h, "Turn about W", "90");
+    assert_box(placed(&h, TAB), [16., 0., 10.], [20., 10., 12.]);
+    align_click(&mut h, "action:flip_kept");
+    assert_box(placed(&h, TAB), [20., 0., 8.], [24., 10., 10.]);
+}
+
+/// Flip about is a step of its own: Ctrl+Z took back the step before it as well (review of #39559).
+#[test]
+fn undo_takes_back_flip_about_and_leaves_the_step_before_it() {
+    let mut h = plate_and_tab();
+    align_click(&mut h, "Cumulative snap");
+    pick_body_face(&mut h, 1, "Tab", Vec3::new(5., 2., 0.));
+    pick_body_face(&mut h, 2, "Plate", Vec3::new(30., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    type_free(&mut h, "U", "20");
+    let state = |h: &Harness| format!("{:?}", h.app.dialog.as_ref().unwrap().align_matches);
+    let slid = state(&h);
+    align_click(&mut h, "Flip about:V");
+    let about_v = state(&h);
+    assert_ne!(about_v, slid);
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), slid, "only the axis goes back, the slide stays");
+    undo_key(&mut h, "Y");
+    assert_eq!(state(&h), about_v);
+    // The axis already chosen, clicked again, is no step.
+    align_click(&mut h, "Flip about:V");
+    undo_key(&mut h, "Z");
+    assert_eq!(state(&h), slid);
+    undo_key(&mut h, "Z");
+    assert_box(placed(&h, TAB), [0., 0., 10.], [10., 4., 12.]);
+}
+
+/// Undo goes back through a drag, a typed value, a flip and the match, one by one, and reaches the
+/// design only after them. All that is typed into a field in one go is one step.
+#[test]
+fn undo_takes_back_drags_values_and_flips_between_matches_one_by_one() {
+    let mut h = plate_and_tab();
+    align_click(&mut h, "Cumulative snap");
+    pick_body_face(&mut h, 1, "Tab", Vec3::new(5., 2., 0.));
+    pick_body_face(&mut h, 2, "Plate", Vec3::new(30., 20., 10.));
+    let design = h.app.session.undo.len();
+    align_click(&mut h, "action:keep_match");
+    let mut seen = vec![placed(&h, TAB)];
+    h.settle();
+    let from = h.at(&json!({"handle": "move_x"})).unwrap();
+    let to = [from[0] + 60., from[1] + 10.];
+    h.step(&json!({"drag": [from, to]})).unwrap();
+    h.frames(3);
+    let dragged = placed(&h, TAB);
+    let by = dragged[0] - seen[0][0];
+    assert!(by.x.abs() > 1. && by.y.abs() < 1e-9 && by.z.abs() < 1e-9, "the arrow slides along U alone: {by:?}");
+    seen.push(dragged);
+    type_free(&mut h, "V", "12.5");
+    seen.push(placed(&h, TAB));
+    type_free(&mut h, "Turn about W", "30");
+    seen.push(placed(&h, TAB));
+    align_click(&mut h, "action:flip_kept");
+    let last = placed(&h, TAB);
+    for want in seen.iter().rev() {
+        undo_key(&mut h, "Z");
+        let [min, max] = placed(&h, TAB);
+        assert_box([min, max], want[0].into(), want[1].into());
+    }
+    assert_eq!(h.app.session.undo.len(), design);
+    for _ in 0..seen.len() {
+        undo_key(&mut h, "Y");
+    }
+    let [min, max] = placed(&h, TAB);
+    assert_box([min, max], last[0].into(), last[1].into());
+    for _ in 0..seen.len() {
+        undo_key(&mut h, "Z");
+    }
+    undo_key(&mut h, "Z");
+    assert_eq!(h.app.session.undo.len(), design, "Keep match goes back in the dialog");
+    assert!(h.app.dialog.as_ref().unwrap().align_matches.as_deref().unwrap().is_empty());
 }
 
 /// A 60 x 40 x 10 plate with a hole of radius 4 through it at (45, 20), and a peg of the hole's

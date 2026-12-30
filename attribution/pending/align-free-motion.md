@@ -1,0 +1,1 @@
+| `assets/locales/pending/align-free-motion.json` | SolidCraft contributors | Original Align fields and messages for moving and turning a part between matches, and their translations | MIT OR Apache-2.0 |
