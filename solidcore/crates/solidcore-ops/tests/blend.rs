@@ -56996,3 +56996,176 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
         }
     }
 }
+
+/// SolidCraft #44305: a rolling-ball round between a leaning plane and a 5 mm trough near the
+/// largest radius that fits (`0.885..=0.920 mm`, and at 2x scale `1.76..=1.83 mm`) must change
+/// smoothly in both total area and end-edge length, without jumping when `rational_spine_parts`
+/// subdivides a spine segment to unfold its control net.
+#[test]
+fn a_surface_round_near_its_largest_radius_changes_smoothly_across_radii() {
+    use solidcore_ops::blend::{blend_ordered, Blend, BlendOptions, Corners, EdgeOverflow, Turn};
+    use solidcore_ops::boolean::imprint;
+    use solidcore_ops::stitch::sew;
+    use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
+    use solidcore_ops::trim::remove_faces;
+    all_fixes();
+
+    let build_sewn = |scale: f64| -> (Body, usize) {
+        let trough = extrude(
+            &[Curve::Arc {
+                center: [0.0, 8.0 * scale, 0.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 5.0 * scale,
+                start: -std::f64::consts::FRAC_PI_2,
+                end: 0.0,
+            }],
+            [0.0, -1.0, 0.0],
+            6.0 * scale,
+            0.0,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap();
+        let sheet = planar_faces(&[
+            Curve::Line {
+                start: [0.0, 2.0 * scale, -scale],
+                end: [5.498_979_485_566_355 * scale, 2.0 * scale, -scale],
+            },
+            Curve::Line {
+                start: [5.498_979_485_566_355 * scale, 2.0 * scale, -scale],
+                end: [4.6 * scale, 8.0 * scale, -3.0 * scale],
+            },
+            Curve::Line {
+                start: [4.6 * scale, 8.0 * scale, -3.0 * scale],
+                end: [0.0, 8.0 * scale, -3.0 * scale],
+            },
+            Curve::Line {
+                start: [0.0, 8.0 * scale, -3.0 * scale],
+                end: [0.0, 2.0 * scale, -scale],
+            },
+        ])
+        .unwrap();
+        let keep_piece = |target: &Body, tool: &Body, keep_pt: [f64; 3]| -> Body {
+            let (imp, _) = imprint(target.copy().unwrap(), tool.copy().unwrap()).unwrap();
+            let (rec, order) = imp.to_record().unwrap();
+            let keep_face = imp.face_at(&order, keep_pt, 1e-3 * scale).unwrap().unwrap();
+            let drop: Vec<usize> = (0..rec.faces.len()).filter(|&i| i != keep_face).collect();
+            remove_faces(&imp, &order, &drop).unwrap()
+        };
+        let sheet_kept = keep_piece(&sheet, &trough, [1.0 * scale, 5.0 * scale, -2.0 * scale]);
+        let trough_kept = keep_piece(
+            &trough,
+            &sheet,
+            [1.0 * scale, 5.0 * scale, -4.898_979_485_566_356 * scale],
+        );
+        let sewn = sew(&[&sheet_kept, &trough_kept], 1e-6 * scale)
+            .unwrap()
+            .body;
+        let (rec, _) = sewn.to_record().unwrap();
+        let seam_idx = (0..rec.edges.len())
+            .find(|&ei| rec.edges[ei].uses.len() == 2)
+            .unwrap();
+        (sewn, seam_idx)
+    };
+
+    let mut areas_1x = Vec::new();
+    let (sewn_1x, seam_1x) = build_sewn(1.0);
+    let mut prev_area = f64::INFINITY;
+    let mut prev_step: Option<f64> = None;
+    let mut prev_end_len = 0.0_f64;
+    for r in [0.885, 0.890, 0.895, 0.900, 0.905, 0.910, 0.915, 0.920] {
+        let b1 = sewn_1x.copy().unwrap();
+        let (_, o1) = b1.to_record().unwrap();
+        let opts = BlendOptions {
+            turn: Turn::Mitre,
+            edge_overflow: EdgeOverflow::KeepEdges,
+            ..BlendOptions::default()
+        };
+        blend_ordered(
+            &b1,
+            &o1,
+            Blend::Round,
+            &[seam_1x],
+            &[r],
+            &[],
+            Corners::Filled,
+            opts,
+        )
+        .unwrap();
+        let area = b1.area(1e-9).unwrap();
+        let (_, bo) = b1.to_record().unwrap();
+        let e3_len = b1.edge_length(&bo, 3, 1e-6).unwrap();
+        if prev_area.is_finite() {
+            let step = prev_area - area;
+            assert!(
+                step > 0.05 && step < 0.08,
+                "1x r={r:.3}: non-smooth area step {step:.4} (prev={prev_area:.4}, area={area:.4})"
+            );
+            if let Some(ps) = prev_step {
+                assert!(
+                    (step - ps).abs() < 0.01,
+                    "1x r={r:.3}: second difference jump {step:.4} vs {ps:.4}"
+                );
+            }
+            assert!(
+                e3_len > prev_end_len && e3_len - prev_end_len < 0.05,
+                "1x r={r:.3}: end-edge length jump {prev_end_len:.4} -> {e3_len:.4}"
+            );
+            prev_step = Some(step);
+        }
+        prev_area = area;
+        prev_end_len = e3_len;
+        areas_1x.push((r, area));
+    }
+
+    // 2x scaled check (`1.76..=1.83`): smooth steps and exact 4x area scaling where radii match.
+    let (sewn_2x, seam_2x) = build_sewn(2.0);
+    let mut prev_area = f64::INFINITY;
+    let mut prev_step: Option<f64> = None;
+    for r in [1.76, 1.77, 1.78, 1.79, 1.80, 1.81, 1.82, 1.83] {
+        let b2 = sewn_2x.copy().unwrap();
+        let (_, o2) = b2.to_record().unwrap();
+        let opts = BlendOptions {
+            turn: Turn::Mitre,
+            edge_overflow: EdgeOverflow::KeepEdges,
+            ..BlendOptions::default()
+        };
+        blend_ordered(
+            &b2,
+            &o2,
+            Blend::Round,
+            &[seam_2x],
+            &[r],
+            &[],
+            Corners::Filled,
+            opts,
+        )
+        .unwrap();
+        let area = b2.area(1e-9).unwrap();
+        if prev_area.is_finite() {
+            let step = prev_area - area;
+            assert!(
+                step > 0.20 && step < 0.32,
+                "2x r={r:.2}: non-smooth area step {step:.4} (prev={prev_area:.4}, area={area:.4})"
+            );
+            if let Some(ps) = prev_step {
+                assert!(
+                    (step - ps).abs() < 0.04,
+                    "2x r={r:.2}: second difference jump {step:.4} vs {ps:.4}"
+                );
+            }
+            prev_step = Some(step);
+        }
+        if let Some(&(_, a1)) = areas_1x
+            .iter()
+            .find(|&&(r1, _)| (2.0 * r1 - r).abs() < 1e-9)
+        {
+            assert!(
+                (area - 4.0 * a1).abs() < 1e-3,
+                "2x r={r:.2}: scale mismatch {area:.4} vs 4 * {a1:.4}"
+            );
+        }
+        prev_area = area;
+    }
+}

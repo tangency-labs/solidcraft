@@ -2799,6 +2799,50 @@ mod tests {
         assert!((area(&cold, "A") - got).abs() < 1e-6);
     }
 
+    /// SolidCraft #44305: Surface Fillet between a leaning flat sheet and a 5 mm trough near the
+    /// largest radius that fits must decrease smoothly in area across `0.885..=0.920 mm`, without
+    /// jumping at radii where the rational spine subdivides a segment to unfold its control net.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn surface_fillet_near_largest_radius_changes_smoothly_across_radii() {
+        let mut prev_area = f64::INFINITY;
+        let mut prev_step: Option<f64> = None;
+        for r in [0.885, 0.890, 0.895, 0.900, 0.905, 0.910, 0.915, 0.920] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "S1", "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [0.0, -5.0], "sweep": 90, "id": "arc1"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S1", "curves": ["arc1"], "distance": 6, "body_name": "Trough"}));
+            run(
+                &mut s,
+                "sketch.create",
+                json!({"name": "SS", "plane": {"origin": [0, 2, -1], "x_dir": [1, 0, 0], "y_dir": [0, 0.9486832980505138, -0.31622776601683794]}}),
+            );
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": [[0, 0], [5.498979485566355, 0], [4.6, 6.324555320336759], [0, 6.324555320336759]], "closed": true}),
+            );
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "SS", "body_name": "Sheet"}));
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "Sheet", "point": [1.0, 5.0, -2.0]}, "b": {"body": "Trough", "point": [1, 5, -4.898979485566356]}, "radius": r, "extend": true}),
+            );
+            let got = area(&s, "Sheet");
+            if prev_area.is_finite() {
+                let step = prev_area - got;
+                assert!(step > 0.05 && step < 0.08, "r={r:.3}: non-smooth area step {step:.4} (prev={prev_area:.4}, got={got:.4})");
+                if let Some(ps) = prev_step {
+                    assert!((step - ps).abs() < 0.01, "r={r:.3}: second difference jump {step:.4} vs {ps:.4}");
+                }
+                prev_step = Some(step);
+            }
+            prev_area = got;
+        }
+    }
+
     /// Surface Fillet with a hold line (#30367): the sheets of
     /// `surface_fillet_rounds_the_seam_of_two_crossing_sheets` (A in XY, B in XZ, kept at y > 0 and
     /// z > 0), the round held to the line y = 2 + (x + 10) / 10 on A, drawn from x = -10 to 10. A
