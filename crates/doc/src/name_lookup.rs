@@ -313,10 +313,10 @@ fn finds_by_other_means(name: &str) -> bool {
 
 /// Whether a body with these faces has no face that could answer to the face name `part`: none has
 /// a name of the feature that made it ([`Names::answers_to`]). `false` where the name says no
-/// feature, has a face's number (`:face:`), or is of a converted mesh (`:mesh:`): those find a face
-/// by other means too.
+/// feature. For a name [`finds_by_other_means`] does not tell: the caller asks that of the whole
+/// edge or corner name once, as a long name has many parts.
 fn no_face_answers_to(faces: &Names, part: &str) -> bool {
-    !finds_by_other_means(part) && crate::persistent_name::made_by(part).is_some_and(|maker| !faces.answers_to(maker))
+    crate::persistent_name::made_by(part).is_some_and(|maker| !faces.answers_to(maker))
 }
 
 /// Whether the edge name `wanted` (without its number) cannot be on a body with these faces, so
