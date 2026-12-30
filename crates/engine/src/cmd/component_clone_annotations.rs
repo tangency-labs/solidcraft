@@ -242,7 +242,7 @@ pub(super) fn drop_lost(scratch: &mut Session, from: usize, source: &Document, c
     let mut kept = Vec::new();
     let mut gone = BTreeSet::new();
     for plane in scratch.doc.annotations.planes.iter().skip(from) {
-        let found = |controls: &ModelControls| matches!(scratch.doc.resolve_model_controls(&scratch.model, plane, controls).0, Status::Ok);
+        let found = |controls: &ModelControls| matches!(scratch.doc.model_controls_status(&scratch.model, plane, controls), Status::Ok);
         if !matches!(scratch.doc.annotation_plane_status(&scratch.model, plane), Status::Ok) {
             left.push(stays(&format!("annotation plane {}, with what is on it,", plane.name)));
             gone.insert(plane.id);
