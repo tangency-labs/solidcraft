@@ -14427,7 +14427,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The picture goes under the other views. What follows lies over them, so what this view draws on
     // its model stops at them; only the window's own notes run across.
     let window_painter = painter;
-    let own = app.viewport.over_picture.take().unwrap_or(paint);
+    let over_picture = app.viewport.over_picture.take();
+    let own = over_picture.unwrap_or(paint);
     let painter = window_painter.with_clip_rect(window_painter.clip_rect().intersect(own));
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
     let card = app.viewport.card;
@@ -16080,6 +16081,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.boxsel_origin = None;
     }
     crate::select_other::show_area_chips(app, ui.ctx());
+    // The handles on the model take presses only where they are painted, not under another view.
+    // The value boxes and menus they open are areas of their own, which this clip does not cut.
+    let window_clip = ui.clip_rect();
+    if let Some(own) = over_picture {
+        ui.set_clip_rect(window_clip.intersect(own));
+    }
     crate::preview::paint_sketches(app, &painter, &proj);
     crate::ref_images::show(app, ui, &painter, &proj);
     crate::browser_canvas::paint_marks(app, &painter, &proj);
@@ -16156,6 +16163,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(tl) = app.tool.as_ref() {
         crate::tools::number_picks(app, tl, &painter, &proj);
     }
+    ui.set_clip_rect(window_clip);
     if !card {
         crate::select_other::show(app, ui.ctx());
         app.record_viewport_module(ui.ctx(), "viewport_overlay");
