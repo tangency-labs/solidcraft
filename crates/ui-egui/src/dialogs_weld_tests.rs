@@ -54,6 +54,8 @@ fn saved_unplaced(s: &mut Session, p: &Value) -> u64 {
 #[test]
 fn formulas_typed_in_the_weld_panel_are_in_the_designs_unit() {
     let mut app = app();
+    // (its sizes are in mm, so it is made before the design is in inches)
+    let foot = tee(&mut app, 0);
     app.run("document.units", json!({"units":"in"})).unwrap();
     app.run("parameters.add", json!({"name":"w","expression":"1/8"})).unwrap();
     let settings = |app: &SolveApp, d: &Dialog| app.session.weld_settings(&request_in_unit(&app.session, d).unwrap()).unwrap();
@@ -109,7 +111,7 @@ fn formulas_typed_in_the_weld_panel_are_in_the_designs_unit() {
         p.size_by_leg = true;
         p.size.z = "w + 1/8".into();
     });
-    d.inputs[0].items = tee(&mut app, 0);
+    d.inputs[0].items = foot;
     let p = request_in_unit(&app.session, &d).unwrap();
     app.run("weld.create", p).unwrap();
     let weld = |app: &SolveApp| app.session.doc.welds[0].settings.clone();
