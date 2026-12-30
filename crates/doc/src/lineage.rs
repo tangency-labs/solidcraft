@@ -1206,6 +1206,20 @@ pub(crate) fn reconstructed_primitives_tool(body: Body, positions: &[Vec3], tria
 /// Each face of a body rebuilt from a mesh named `mesh:<digest>:face:<k>`, the digest of the
 /// method (`prefix`, `order` and `kind`), the tolerance and the mesh.
 fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
+    let digest = conversion_digest(prefix, order, kind, positions, triangles, tolerance);
+    let roles = (0..body.face_count()).map(|face| vec![format!("mesh:{digest}:face:{face}")]).collect();
+    Traced::made(body, Some(roles))
+}
+
+/// The digests that solidcore's face order (version 1) gave the Standard conversion of this mesh
+/// at this tolerance, by how it represented the mesh. A saved name with one of them is of the same
+/// conversion; the face it counts is another one here.
+pub(crate) fn digests_on_solidcore(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> [String; 2] {
+    [0, 1].map(|kind| conversion_digest(b"solidcraft-mesh-reconstruction-v6", 1, kind, positions, triangles, tolerance))
+}
+
+/// The digest in the names of [`mesh_faces_named`].
+fn conversion_digest(prefix: &[u8], order: u32, kind: u8, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(prefix);
@@ -1224,9 +1238,7 @@ fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: 
             hash.update(index.to_le_bytes());
         }
     }
-    let digest = format!("{:x}", hash.finalize());
-    let roles = (0..body.face_count()).map(|face| vec![format!("mesh:{digest}:face:{face}")]).collect();
-    Traced::made(body, Some(roles))
+    format!("{:x}", hash.finalize())
 }
 
 /// How far a Reduce Mesh goes, as the user set it.

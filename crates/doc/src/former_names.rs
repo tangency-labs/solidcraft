@@ -185,6 +185,19 @@ fn piece_of_a_blend(name: &str) -> bool {
     numbered(name) && FaceName::parse(name).is_ok_and(|f| matches!(f.base, Base::Blend { .. }))
 }
 
+/// Whether `name` is on a face of a converted mesh: told by its place in a conversion that a digest
+/// of its mesh, its tolerance and the order of its faces tells from every other.
+fn of_converted_mesh(name: &str) -> bool {
+    !name.starts_with(LEGACY_MARK) && name.contains(":mesh:")
+}
+
+/// Whether the face `name` is told by a count of its feature's faces: `F2:face:4`, and also a frame
+/// member's `F2:l2:face:7`, whichever piece of it.
+fn counted(name: &str) -> bool {
+    let count = strip_piece(name).rsplit_once(":face:").filter(|(of, _)| !of.contains('(') && !of.starts_with(LEGACY_MARK));
+    count.is_some_and(|(_, count)| !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()))
+}
+
 /// Whether `name` tells a face by its place alone ([`placed_by`]).
 fn by_place(name: &str) -> bool {
     !placed_by(name).is_empty()
@@ -247,7 +260,7 @@ impl Pass {
     /// leaves it.
     fn takes(self, name: &str) -> Option<(usize, &str)> {
         match self {
-            Pass::All(set) => (numbered(name) || (set == 0 && by_place(name))).then_some((set, name)),
+            Pass::All(set) => (numbered(name) || (set == 0 && (by_place(name) || of_converted_mesh(name)))).then_some((set, name)),
             Pass::Waiting => match Marked::of(name)? {
                 Marked::Waiting(set) if set < NUMBERINGS.len() => legacy_name(name).map(|bare| (set, bare)),
                 _ => None,
@@ -274,7 +287,7 @@ fn may_be_lost(text: &str) -> bool {
 fn may_hold(text: &str, pass: Pass) -> bool {
     text.contains("\\u")
         || match pass {
-            Pass::All(set) => numbered(text) || (set == 0 && by_place(text)),
+            Pass::All(set) => numbered(text) || (set == 0 && (by_place(text) || of_converted_mesh(text))),
             Pass::Waiting => text.contains("\"???"),
             Pass::Lost => may_be_lost(text),
         }
@@ -297,7 +310,8 @@ struct Saved<'a> {
     /// A pick of a round or chamfer that runs on along each edge's tangent chain.
     chained: bool,
     /// Of a face attachment, whose certificate says which face it is ([`crate::config::FaceCertificate`]):
-    /// by its place in the imported file, say. None is made on a face that only its place tells.
+    /// by its place in the imported file, say. One on a face that a count tells goes by the plane it
+    /// was saved in ([`attach_in_saved_planes`]).
     certified: bool,
     /// On another body than the one its feature changes: a trim's tool face.
     elsewhere: bool,
@@ -1475,7 +1489,8 @@ fn rewrite(
 ) -> crate::Result<Option<Model>> {
     let mut holding: Vec<usize> = Vec::new();
     for (i, part) in design.features.iter().enumerate() {
-        if may_hold(part, pass) && holds(&DesignText::value(part)?, pass, |v, f| visit_feature(v, &[], f)) {
+        let attached = pass == Pass::All(0) && part.contains("\"anchor\"") && part.contains(":face:");
+        if attached || (may_hold(part, pass) && holds(&DesignText::value(part)?, pass, |v, f| visit_feature(v, &[], f))) {
             holding.push(i);
         }
     }
@@ -1559,6 +1574,7 @@ fn rewrite(
         .collect();
     let lifted: RefCell<Option<Timeline>> = RefCell::default();
     let mut own = Timeline::new(doc);
+    let conversions = Conversions::default();
     let mut learnt = 0;
     let mut stops = holding;
     if !sections.is_empty() || !drawn.is_empty() {
@@ -1644,7 +1660,7 @@ fn rewrite(
         let mut one = |what: &str, s: Saved<'_>| {
             let seams = seams.as_ref().filter(|_| s.chained);
             let certified = s.certified;
-            let unsure = |set: usize, bare: &str| set == 0 && !certified && places.unsure(bare);
+            let unsure = |set: usize, bare: &str| set == 0 && !certified && (places.unsure(bare) || conversions.same(&states, doc, bare));
             let taken = if beside.get() { None } else { pass.takes(s.name).filter(|(set, bare)| numbered(bare) || unsure(*set, bare)) };
             if taken.is_none() && !(beside.get() && seams.is_some()) {
                 return;
@@ -1742,9 +1758,19 @@ fn rewrite(
         };
         if index < end {
             let (what, picks) = own.doc.features.get(index).map(|f| (f.name.clone(), faces_at(&f.kind))).unwrap_or_default();
-            let (mut turned, mut whole) = (false, None);
+            let (mut turned, mut whole, mut attached) = (false, None, false);
+            let in_plane = |plane: &crate::PlaneRef| {
+                let crate::PlaneRef::Face { plane, at, anchor: Some(anchor), .. } = plane else { return None };
+                let name = &anchor.target.name;
+                if of_converted_mesh(name) && !conversions.same(&states, doc, name) {
+                    return None;
+                }
+                let body = state.body(&anchor.target.body).filter(|b| !failing(None, b))?;
+                doc.counted_face_in_plane(anchor, doc.features.get(index)?.component, &state, body, (plane, *at))
+            };
             design.edit(index, |slot| {
                 let held = kept_walls(slot);
+                attached = pass == Pass::All(0) && attach_in_saved_planes(slot, &in_plane);
                 along_piece.set(slot.as_object().and_then(runs_on) == Some(false));
                 // One law along all the pieces of an edge is that edge's, picked once.
                 whole = seams.as_ref().and_then(|s| whole_law(slot, &states, s, &gone_since));
@@ -1769,7 +1795,7 @@ fn rewrite(
             if turned {
                 warnings.push(older_reader(&what));
             }
-            changed |= whole.is_some();
+            changed |= whole.is_some() || attached;
             if changed && let Some(Ok(mut feature)) = design.features.get(index).map(|part| crate::format::typed_feature(part)) {
                 // Marked on the document alone, as reading marks it.
                 if let Some(marked) = own.doc.features.get(index) {
@@ -1805,6 +1831,73 @@ fn rewrite(
         }
     }
     Ok(Some(own.model))
+}
+
+/// Names anew each face attachment in `v` whose face a count tells ([`counted`]), where `face` gives
+/// the face it is on ([`Document::counted_face_in_plane`]). Gives whether it named any.
+fn attach_in_saved_planes(v: &mut Value, face: &dyn Fn(&crate::PlaneRef) -> Option<(String, String)>) -> bool {
+    match v {
+        Value::Array(a) => a.iter_mut().fold(false, |any, v| attach_in_saved_planes(v, face) || any),
+        Value::Object(o) => {
+            let told = o.get("anchor").and_then(|a| a.pointer("/target/name")).and_then(Value::as_str);
+            if told.is_some_and(counted)
+                && let Ok(plane) = serde_json::from_value::<crate::PlaneRef>(Value::Object(o.clone()))
+                && let Some((name, target)) = face(&plane)
+            {
+                if let Some(held) = o.get_mut("name") {
+                    *held = name.into();
+                }
+                if let Some(held) = o.get_mut("anchor").and_then(|a| a.pointer_mut("/target/name")) {
+                    *held = target.into();
+                }
+                return true;
+            }
+            o.values_mut().fold(false, |any, v| attach_in_saved_planes(v, face) || any)
+        }
+        _ => false,
+    }
+}
+
+/// The digests solidcore gave the Convert Mesh features of a design ([`crate::lineage::digests_on_solidcore`]),
+/// each worked out once.
+#[derive(Default)]
+struct Conversions(RefCell<HashMap<u64, Option<[String; 2]>>>);
+
+impl Conversions {
+    /// Whether `name` is on faces of converted meshes, each saved on solidcore from the mesh and the
+    /// tolerance that its feature has here. An edit of either since makes other faces, and a name
+    /// that says what a reduced or repaired mesh was made from goes by that
+    /// ([`crate::name_lookup::reconverted_face_on`]).
+    fn same(&self, states: &States<'_>, doc: &Document, name: &str) -> bool {
+        if !of_converted_mesh(name) {
+            return false;
+        }
+        let Ok(read) = EdgeName::parse(name) else { return false };
+        let mut found = false;
+        for face in &read.faces {
+            let Some((digest, inputs)) = crate::name_lookup::conversion_of(face) else { continue };
+            let Some(feature) = face.made_by().filter(|_| inputs.is_none()).map(|f| f.0) else { return false };
+            let mut known = self.0.borrow_mut();
+            let digests = known.entry(feature).or_insert_with(|| Self::digests(states, doc, feature));
+            if !digests.as_ref().is_some_and(|digests| digests.iter().any(|d| d == digest)) {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
+
+    fn digests(states: &States<'_>, doc: &Document, feature: u64) -> Option<[String; 2]> {
+        let crate::FeatureKind::MeshConvert { body, tolerance, method: crate::MeshConvertMethod::Standard, repair: false, .. } =
+            &doc.feature(feature)?.kind
+        else {
+            return None;
+        };
+        let before = (states.before)(feature)?;
+        let (positions, triangles) = before.bodies.iter().find(|b| &b.name == body)?.body.triangle_mesh()?;
+        let tolerance = crate::eval::val(&doc.param_values().0, tolerance, crate::expr::Kind::Length).ok()?;
+        Some(crate::lineage::digests_on_solidcore(positions, triangles, tolerance))
+    }
 }
 
 /// The marks reading gives a feature's kind and no step does, of `marked` on `kind`, the same

@@ -2017,6 +2017,15 @@ Each entry says:
 - **To come:** 1e-5 where the rails touch the sections that closely, 1e-4 where they don't.
 - **Decided:** the port coordinator, 2026-12-29.
 
+### 240. A sketch on a face that is told by a count stays in the plane it was saved in
+- **SolidCraft's main:** names some faces by a count of the feature's faces: a frame member's (`F2:l2:face:7`), a wedge's, a converted mesh's. Its count goes by solidcore's order of the faces.
+- **In scx:** the same faces come in another order, so the saved count is another face, or none. A sketch or plane attached to one was lost, or went to the wrong face, because an attachment was never looked for by its place.
+- **Now:** opening a design last saved on solidcore looks at the plane saved with the attachment. The attachment is on the one face that the same feature made, that lies in that plane facing the same way, and that holds the picked point. It is never the nearest one. Where no face fits, or two do, the pick stays lost with its message.
+- **Converted meshes:** the name also holds a digest of the mesh, the tolerance and solidcore's order of the faces. That digest is worked out again. Only where it is the same is the conversion the same, and the face is looked for; with another mesh or tolerance the pick stays lost.
+- **Existing designs:** the file's bytes stay until it is saved. Then it holds the new names.
+- **Decided:** the port coordinator, 2026-12-29 (APP-156 to APP-161).
+- **Tests:** doc `a_sketch_on_a_counted_face_stays_in_the_plane_it_was_saved_in`, `a_sketch_on_a_converted_mesh_saved_on_solidcore_stays_only_on_the_same_conversion`.
+
 ### 241. A closed edge is found where the seams of the faces beside it end
 - **The case:** where two tori cross, the saved point of the circle between them is its start. The seams of both tori can end there too, so three edges are at the point, and the pick of a round was lost.
 - **Now:** a seam has the same face on both its sides, so it is never the edge between two faces. The seams are left out where exactly one edge remains and the same two features made its faces. In every other case the point tells nothing, and the pick stays lost with its message.

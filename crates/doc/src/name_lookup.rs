@@ -6150,7 +6150,7 @@ pub(crate) fn saved_point_tolerance(body: &ModelBody) -> f64 {
 
 /// The mesh digest and the digest of the inputs, where it has one, of a face of a converted mesh
 /// (`F7:mesh:<digest>:from:<inputs>:face:<k>`): `None` for any other face.
-fn conversion_of(name: &FaceName) -> Option<(&str, Option<&str>)> {
+pub(crate) fn conversion_of(name: &FaceName) -> Option<(&str, Option<&str>)> {
     let Base::Made { role: Role::Other(role), .. } = &name.base else { return None };
     let (mesh, _) = role.strip_prefix("mesh:")?.split_once(":face:")?;
     Some(mesh.split_once(":from:").map_or((mesh, None), |(mesh, inputs)| (mesh, Some(inputs))))
