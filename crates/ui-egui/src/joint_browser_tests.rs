@@ -3027,7 +3027,7 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
 fn annotated_plate(order: [&str; 3]) -> (Harness, u64) {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.ui.show_browser = true;
+    h.app.ui.show_browser = false;
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
     let hole = json!({"radius": 5, "height": 12, "base": [20, 15, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
     h.app.run("solid.cylinder", hole).unwrap();
@@ -3043,7 +3043,10 @@ fn annotated_plate(order: [&str; 3]) -> (Harness, u64) {
                        "diameter": true, "datums": datums});
     h.app.run("annotation.frame.add", frame).unwrap();
     h.step(&json!({"camera": {"yaw": -0.3, "pitch": 1.0}})).unwrap();
-    h.app.run("view.fit", json!({})).unwrap();
+    // Far enough away to see the annotations beside the plate too.
+    h.app.cam_anim = None;
+    h.app.cam.target = cad_values::Vec3::new(25.0, 25.0, 5.0);
+    h.app.cam.distance = 230.0;
     h.frames(30);
     (h, plane)
 }
@@ -3063,12 +3066,15 @@ fn of_plate(h: &Harness, what: &str) -> AnnotationId {
 
 /// Where the view draws annotation `what`: its box, or its dimension's value.
 fn drawn_at(h: &Harness, what: &str) -> egui::Pos2 {
-    match of_plate(h, what) {
+    let at = match of_plate(h, what) {
         AnnotationId::Frame(id) | AnnotationId::Datum(id) => crate::model_annotations::drawn_rect(id).expect("its box is drawn").center(),
         AnnotationId::Dimension { constraint, .. } => {
             crate::dim_view::model_drawn().into_iter().find(|d| d.1 == constraint).expect("its value is drawn").2
         }
-    }
+    };
+    let view = h.app.viewport.rect.unwrap();
+    assert!(view.contains(at) && !crate::shell::covered(&h.app, at), "{what} at {at:?} is out of sight in {view:?}");
+    at
 }
 
 fn click_at(h: &mut Harness, at: egui::Pos2) {
@@ -3086,7 +3092,7 @@ fn click_on(h: &mut Harness, what: &str) {
 
 /// The pointer over nothing.
 fn away(h: &mut Harness) {
-    h.step(&json!({"move": {"world": [100, 100, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [-40, -40, 0]}})).unwrap();
     h.frames(2);
 }
 
@@ -3199,6 +3205,8 @@ fn a_selected_face_lights_its_annotations() {
 #[test]
 fn an_annotations_row_selects_lights_and_opens_it() {
     let (mut h, _) = annotated_plate(["A", "B", "C"]);
+    h.app.ui.show_browser = true;
+    h.frames(3);
     let rows = crate::browser::drawn_rows();
     let row = |start: &str| rows.iter().find(|r| r.0.starts_with(start)).unwrap_or_else(|| panic!("{start} in {rows:?}")).1.center();
     let (frame, datum, size) = (row("Position"), row("[A]"), row("⌀10"));
@@ -3242,6 +3250,10 @@ fn a_hidden_annotation_is_counted_and_shown_on_request() {
     click_on(&mut h, "position");
     assert_eq!(crate::annotation_lights::hidden_count(&h.app), 1);
     let show = line(&mut h).expect("1 more is hidden");
+    let (view, pill) = (h.app.viewport.rect, crate::scenario::rect_of("annotation:line").unwrap());
+    assert!(!crate::shell::covered(&h.app, pill.center()), "{pill:?} is under a panel");
+    let bar = crate::canvas::nav_bar_in(&h.ctx, view.unwrap()).expect("the navigation bar");
+    assert!(!bar.intersects(pill), "{pill:?} over the navigation bar {bar:?}");
     assert_lit(
         &h,
         "B hidden",
@@ -3309,8 +3321,7 @@ fn a_hundred_annotations_dont_slow_the_pointer() {
         let frame = json!({"plane": plane, "controls": {"face": [50, 30, 10]}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.1});
         h.app.run("annotation.frame.add", frame).unwrap();
     }
-    h.app.run("view.fit", json!({})).unwrap();
-    h.frames(30);
+    h.frames(3);
     let sweep = |h: &mut Harness| {
         let start = std::time::Instant::now();
         for i in 0..60 {

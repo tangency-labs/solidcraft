@@ -1049,6 +1049,35 @@ fn every_mode_keeps_colours_apart_for_its_eye() {
     }
 }
 
+/// #44980: the datums' leaders, rings and Browser bars stand out from what is behind them in every
+/// colour vision setting, and stay apart from each other.
+#[test]
+fn datum_lines_stand_out_and_stay_apart_in_every_mode() {
+    use crate::annotation_lights::Light;
+    let mut faults = Vec::new();
+    for dark in [false, true] {
+        for mode in [ColorVision::Off].into_iter().chain(MODES) {
+            let t = Tokens::themed(dark, mode);
+            let lines = [0, 1, 2].map(|place| Light::Datum(place).colour(&t));
+            for (i, line) in lines.iter().enumerate() {
+                for (ground, g) in [("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom), ("panel", t.panel)] {
+                    let c = solidcraft_theme::contrast_ratio(*line, g);
+                    if c < 2.5 {
+                        faults.push(format!("{mode:?} dark={dark} datum {} on {ground}: contrast {c:.2}", i + 1));
+                    }
+                }
+                for (j, other) in lines.iter().enumerate().skip(i + 1) {
+                    let d = if mode == ColorVision::Off { normal(rgb(*line), rgb(*other)) } else { worst(mode, rgb(*line), rgb(*other)) };
+                    if d < FLOOR {
+                        faults.push(format!("{mode:?} dark={dark} datums {} and {}: {d:.1}", i + 1, j + 1));
+                    }
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
 /// Badge meaning must survive each simulation even for subtle default tints (which
 /// the general groups check may otherwise skip when they are close for normal vision).
 #[test]

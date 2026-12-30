@@ -336,7 +336,7 @@ fn paint_datum_cells(painter: &egui::Painter, rect: Rect, layout: &gdt::Layout, 
     let t = Tokens::get();
     // The characteristic and the tolerance come first.
     for (place, cell) in layout.compartments.iter().skip(2).enumerate() {
-        let colour = crate::annotation_lights::datum_colour(&t, place).gamma_multiply(fade);
+        let colour = crate::annotation_lights::Light::Datum(place).colour(&t).gamma_multiply(fade);
         let at = |p: Vec2| pos2(rect.left() + p.x as f32 * scale, rect.bottom() - p.y as f32 * scale);
         let cell = Rect::from_two_pos(at(cell.min), at(cell.max));
         painter.rect_filled(cell, 0.0, colour.gamma_multiply(DATUM_CELL_TINT));

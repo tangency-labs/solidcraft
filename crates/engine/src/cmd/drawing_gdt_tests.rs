@@ -1,6 +1,8 @@
 use super::*;
+use crate::{AnnotationLink, AnnotationOn, LinkedPart, annotation_links, annotations_on};
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
+use solidcraft_doc::annotations::AnnotationId;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::{drawing_view::NamedView, prelude::*};
@@ -1702,7 +1704,7 @@ fn a_query_finds_a_distance_between_corners_of_a_face_projected_whole_by_the_fac
 }
 
 /// 400 cubes of 10 along X, and after them `Cleat` (step 401), 50 × 20 × 20 from (0, 100, 0): so late
-/// that its faces are named only by their place on it (`Cleat:face:0`).
+/// that its faces are named from its own history alone (`F401:+z`).
 fn past_the_naming_depth() -> Session {
     let cube = |id: u64, name: String, corner: [u64; 3], size: [&str; 3]| {
         let [length, width, height] = size;
@@ -1719,8 +1721,8 @@ fn past_the_naming_depth() -> Session {
     Session::new(doc)
 }
 
-/// #36555: past 400 steps a face is named only by its place on its body (`Cleat:face:0`), which says
-/// no step. What is saved on it is then the step's that made the body, also while that is suppressed:
+/// #36555: past 400 steps a face is named from its body's own history (`F401:+z`). What is saved on it
+/// is the step's that made the body, also while that is suppressed:
 /// a datum, the length of an edge, a height between two faces, and a distance between two corners that
 /// runs between no faces.
 #[test]
@@ -1739,7 +1741,7 @@ fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
     let all = run(&mut s, "annotation.query", json!({"members": true}));
     assert_eq!(all["total"], 4, "{all}");
     for target in all["items"].as_array().unwrap().iter().flat_map(|item| item["targets"].as_array().unwrap()) {
-        assert!(target["name"].as_str().unwrap().starts_with("Cleat:face:"), "{target}");
+        assert!(target["name"].as_str().unwrap().starts_with("F401:"), "{target}");
         assert_eq!(target["made_by"], 401, "{target}");
     }
     let of = |s: &mut Session, step: &str| ids(&run(s, "annotation.query", json!({"feature": step})));
@@ -1747,7 +1749,7 @@ fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
     assert!(of(&mut s, "B0").is_empty());
     run(&mut s, "timeline.suppress", json!({"feature": "Cleat"}));
     assert_eq!(of(&mut s, "Cleat"), ids(&all), "suppressed");
-    // Each waits for the step, though none of the names says which one that is.
+    // Each waits for the step.
     let waiting = run(&mut s, "annotation.query", json!({"status": "suppressed"}));
     assert_eq!(ids(&waiting), ids(&all), "{waiting}");
     for target in waiting["items"].as_array().unwrap().iter().flat_map(|item| item["targets"].as_array().unwrap()) {
@@ -1755,8 +1757,7 @@ fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
     }
 }
 
-/// #36555: a body made anew under a deleted one's name has the same names on its faces past 400 steps,
-/// and is another body: asking for its top or an edge of that gives what is saved on it, and not what
+/// #36555: a body made anew under a deleted one's name past 400 steps is another body: asking for its top or an edge of that gives what is saved on it, and not what
 /// was on the old one, which is listed as lost.
 #[test]
 fn a_query_for_a_body_made_anew_past_the_naming_depth_leaves_out_what_was_on_the_old_one() {
@@ -1790,7 +1791,7 @@ fn a_query_for_a_body_made_anew_past_the_naming_depth_leaves_out_what_was_on_the
     }
     annotate(&mut s);
     let (new_top, new_edge) = (asked(&mut s, &top), asked(&mut s, &edge));
-    assert_eq!((names(&new_top), names(&new_edge)), (names(&on_top), names(&on_edge)), "the names are the same");
+    assert!(names(&new_top) != names(&on_top) && names(&new_edge) != names(&on_edge), "named after the new step: {new_top}, {new_edge}");
     assert_eq!((new_top["total"].as_u64(), new_edge["total"].as_u64()), (Some(2), Some(1)), "{new_top}, {new_edge}");
     let new = [ids(&new_top), ids(&new_edge)].concat();
     assert!(new.iter().all(|id| !ids(&old).contains(id)), "{new:?}");

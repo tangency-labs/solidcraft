@@ -34,6 +34,9 @@ use crate::viewport::Proj;
 /// egui's own reach of a double-click.
 const DOUBLE_CLICK_DRIFT: f32 = 6.0;
 
+/// The least contrast of a lit line with the view or panel behind it.
+const LINE_CONTRAST: f64 = 2.5;
+
 /// The colour something lights in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Light {
@@ -44,12 +47,14 @@ pub(crate) enum Light {
 }
 
 impl Light {
-    /// Its colour for a line or a box over the model.
+    /// Its colour for a line or a box over the view, or a bar in a panel: a datum's as on its face, moved
+    /// towards the text's until it stands out from what is behind.
     pub(crate) fn colour(self, t: &Tokens) -> Color32 {
-        match self {
-            Light::Selected => t.accent,
-            Light::Datum(place) => datum_colour(t, place),
-        }
+        let Light::Datum(place) = self else { return t.accent };
+        let base = datum_colour(t, place);
+        let reads =
+            |c: &Color32| [t.viewport_top, t.viewport_bottom, t.panel].iter().all(|b| solidcraft_theme::contrast_ratio(*c, *b) >= LINE_CONTRAST);
+        (0..=20).map(|step| base.lerp_to_gamma(t.text, step as f32 / 20.0)).find(reads).unwrap_or(t.text)
     }
 
     /// Its colour on a face, or along an edge.
@@ -63,7 +68,7 @@ impl Light {
 }
 
 /// The colour of the datum at `place` of a frame. A frame has three at most.
-pub(crate) fn datum_colour(t: &Tokens, place: usize) -> Color32 {
+fn datum_colour(t: &Tokens, place: usize) -> Color32 {
     t.datums().get(place).copied().unwrap_or(t.datum_3)
 }
 
@@ -512,7 +517,10 @@ fn line(app: &mut SolveApp, ui: &mut egui::Ui, view: egui::Rect, lights: &Lights
         return;
     }
     let t = Tokens::get();
-    let free = crate::shell::workspace_content(app, view);
+    let mut free = crate::shell::bottom_readout_rect(app, crate::shell::workspace_content(app, view));
+    if let Some(bar) = crate::canvas::nav_bar_in(ui.ctx(), free).filter(|bar| bar.center().y > free.center().y) {
+        free.max.y = bar.top().max(free.top());
+    }
     let container = Container::new(ui.ctx(), Surface::ViewportStatus);
     let mut clicked = false;
     let shown = container
@@ -528,7 +536,8 @@ fn line(app: &mut SolveApp, ui: &mut egui::Ui, view: egui::Rect, lights: &Lights
                     crate::ui_kit::text(ui, why, crate::ui_kit::Text::Note("annotation:lost"));
                 }
                 if count > 0 {
-                    ui.horizontal(|ui| {
+                    let row = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), t.control_height), row, |ui| {
                         let text = if count == 1 {
                             tr!(app, "ui.annotation_one_hidden").to_owned()
                         } else {
