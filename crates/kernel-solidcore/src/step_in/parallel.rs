@@ -1121,8 +1121,6 @@ fn unsewn_part(ex: &Exchange, solid: (u64, Units, &[u64]), pieces: &[(u64, Body)
     } else {
         None
     };
-    let mut notes = Vec::new();
-    let mut split_edges = 0;
     let joined: std::collections::HashSet<u64> = sewn.iter().flat_map(|part| part.face_origin.iter().copied()).collect();
     let alone: Vec<&(u64, Body)> = pieces.iter().filter(|(face, _)| !joined.contains(face)).collect();
     let out: Vec<u64> = alone.iter().map(|(face, _)| *face).collect();
@@ -1135,32 +1133,28 @@ fn unsewn_part(ex: &Exchange, solid: (u64, Units, &[u64]), pieces: &[(u64, Body)
             // A solid, not surfaces: only the notes say what it is without.
             return Ok((Part { refused: None, unsewn: Some(refused.clone()), ..solid }, alone.iter().map(out).collect()));
         }
-        Some(part) => vec![(part.face_origin, part.body)],
+        Some(part) => vec![(part.face_origin, Joined::sewn(part.body))],
         None => {
             let bodies: std::collections::HashMap<u64, &Body> = pieces.iter().map(|(face, body)| (*face, body)).collect();
             let sew = |faces: &[u64]| {
                 let some: Vec<(u64, Body)> = faces.iter().filter_map(|face| Some((*face, (*bodies.get(face)?).clone()))).collect();
                 match stitched_part(&some, file_faces, &refused.msg) {
-                    Ok(part) => Ok(Some((part.face_origin, part.body))),
+                    Ok(part) => Ok(Some((part.face_origin, Joined::sewn(part.body)))),
                     Err(e) if stopped(&e) => Err(e),
                     Err(_) => Ok(None),
                 }
             };
-            let read = |faces: &[u64]| {
-                Ok(joined_by_edges(ex, solid, faces)?.map(|(part, said)| {
-                    notes.extend(said);
-                    split_edges += part.split_edges;
-                    (part.face_origin, part.body)
-                }))
-            };
-            sewn_apart(ex, &held, &crowding, sew, read)?
+            sewn_apart(ex, &held, &crowding, sew, |faces| joined_by_edges(ex, solid, faces), |piece| piece.fails.is_none())?
         }
     };
     let joined: std::collections::HashSet<u64> = sewn.iter().flat_map(|(faces, _)| faces.iter().copied()).collect();
     let alone: Vec<&(u64, Body)> = pieces.iter().filter(|(face, _)| !joined.contains(face)).collect();
     let loose: Vec<u64> = alone.iter().map(|(face, _)| *face).collect();
     let why = why_in_pieces(&refused.msg, &loose, pieces.len(), sewn.len());
-    let groups: Vec<(Vec<u64>, Body)> = sewn.into_iter().chain(alone.into_iter().map(|(face, body)| (vec![*face], body.clone()))).collect();
+    let notes = notes_of_pieces(&sewn);
+    let split_edges = sewn.iter().map(|(_, piece)| piece.split_edges).sum();
+    let sewn = sewn.into_iter().map(|(faces, piece)| (faces, piece.body));
+    let groups: Vec<(Vec<u64>, Body)> = sewn.chain(alone.into_iter().map(|(face, body)| (vec![*face], body.clone()))).collect();
     // Each group is a shell at least: too many are refused before they are put together.
     few_sheets(groups.len())?;
     let (body, from) = crate::surfaces::sheets_beside(&groups.iter().map(|(_, body)| body).collect::<Vec<_>>())?;
@@ -1170,19 +1164,62 @@ fn unsewn_part(ex: &Exchange, solid: (u64, Units, &[u64]), pieces: &[(u64, Body)
         .map(|&(group, face)| groups.get(group).and_then(|(faces, _)| faces.get(face)).copied())
         .collect::<Option<Vec<u64>>>()
         .ok_or_else(|| KernelError::Failed("a face from no piece".into()))?;
-    // All in one piece, it is the sheet the file has: nothing is unsewn.
-    let unsewn = (groups.len() > 1).then(|| refused.clone());
+    let unsewn = Some(refused.clone());
     Ok((Part { body, closed: false, file_faces, face_origin, face_numbers: None, refused: Some(why), split_edges, unsewn }, notes))
+}
+
+/// A piece of a solid's faces in one surface body.
+struct Joined {
+    body: Body,
+    /// What the read of a piece joined by the file's edges said of it.
+    said: Vec<String>,
+    /// Why such a piece needs repair: SMLib's check fails it. The sewing gives none the check fails.
+    fails: Option<String>,
+    split_edges: usize,
+}
+
+impl Joined {
+    fn sewn(body: Body) -> Joined {
+        Joined { body, said: Vec::new(), fails: None, split_edges: 0 }
+    }
+}
+
+/// The notes on the `pieces` joined by the file's edges, those that need repair first: what is said
+/// of several alike but for its figures is said of the first, with how many more there are.
+fn notes_of_pieces(pieces: &[(Vec<u64>, Joined)]) -> Vec<Note> {
+    let mut found: Vec<(String, String, bool, usize)> = Vec::new();
+    let mut say = |text: String, repair: bool| {
+        let kind = text.replace(|c: char| c.is_ascii_digit(), "");
+        match found.iter_mut().find(|(known, ..)| *known == kind) {
+            Some((.., more)) => *more += 1,
+            None => found.push((kind, text, repair, 0)),
+        }
+    };
+    let piece = |faces: &[u64]| {
+        let distinct: std::collections::HashSet<u64> = faces.iter().copied().collect();
+        format!("a piece of {} faces joined by the file's edges", distinct.len())
+    };
+    for (faces, joined) in pieces {
+        if let Some(why) = &joined.fails {
+            say(format!("{} needs repair before it can be modelled: {why}", piece(faces)), true);
+        }
+    }
+    for (faces, joined) in pieces {
+        joined.said.iter().for_each(|said| say(format!("{}: {said}", piece(faces)), false));
+    }
+    let note = |(_, text, repair, more): (String, String, bool, usize)| {
+        let text = if more > 0 { format!("{text} (and {more} more like it)") } else { text };
+        if repair { Note::NeedsRepair(text) } else { Note::Repaired(text) }
+    };
+    found.into_iter().map(note).collect()
 }
 
 /// The faces `piece` of the solid `item`, whose faces are `all`, as one surface body joined by the
 /// edges the file has them share: for a piece the sewing refuses, which pairs edges by where they
 /// lie, so that two edges the file keeps apart on one line are one to it (#43736). `None` where they
 /// cannot be read so, or not each of them; an error where the read was stopped.
-///
-/// The notes are the read's own, and that the piece needs repair where SMLib's check fails it: the
-/// import checks no part it was refused as a solid.
-fn joined_by_edges(ex: &Exchange, (item, units, all): (u64, Units, &[u64]), piece: &[u64]) -> crate::Result<Option<(Part, Vec<Note>)>> {
+/// SMLib's check of it is run here: the import checks no part it was refused as a solid.
+fn joined_by_edges(ex: &Exchange, (item, units, all): (u64, Units, &[u64]), piece: &[u64]) -> crate::Result<Option<(Vec<u64>, Joined)>> {
     use solidcore_step::topology::{read_solid_as_sheets, read_solid_without};
     let trims = &solidcraft_smlib::pcurves::SmlibImportTrims;
     let piece: std::collections::HashSet<u64> = piece.iter().copied().collect();
@@ -1198,31 +1235,28 @@ fn joined_by_edges(ex: &Exchange, (item, units, all): (u64, Units, &[u64]), piec
     };
     // Not of the faces that are in the solid's other pieces, nor the splines [`carried_on`] counts.
     let ours = |note: &String| !note.contains(solidcore_step::topology::LEFT_OUT_ON_PURPOSE) && !note.contains(solidcore_step::topology::CARRIED_ON);
-    let mut notes: Vec<Note> = said.into_iter().filter(ours).map(Note::Repaired).collect();
-    if let Some(why) = super::checks::check_fails(&part.body)? {
-        notes.push(Note::NeedsRepair(format!(
-            "a piece of {} faces joined by the file's edges needs repair before it can be modelled: {why}",
-            piece.len()
-        )));
-    }
-    Ok(Some((part, notes)))
+    let fails = super::checks::check_fails(&part.body)?;
+    Ok(Some((part.face_origin, Joined { body: part.body, said: said.into_iter().filter(ours).collect(), fails, split_edges: part.split_edges })))
 }
 
 /// What can be sewn of the faces `held` of a shell where all of them without `aside` cannot be in
 /// one: each piece that hangs together by its edges for itself, one that cannot be sewn as `read`
 /// gives it, and one that cannot be read either once more without the faces on the shell's crowded
-/// edges. So a spot with too many faces on an
-/// edge leaves only those round it loose. A piece that is bad elsewhere stays loose as a whole, and
-/// faces on edges of their own hang together with none.
+/// edges. So a spot with too many faces on an edge leaves only those round it loose. That is done
+/// too for a piece as read that is not `sound`, where most of its faces come in sound so; else it is
+/// kept as it is. A piece that can be had in no way stays loose as a whole, and faces on edges of
+/// their own hang together with none.
 ///
 /// `sew` and `read` give the faces they have joined, and their body; `None` where they cannot. Gives
-/// each piece joined, none of one face. An error, before any is sewn, where there will be too many sheets.
+/// each piece joined, none of one face. An error where one of them was stopped, and, before any is
+/// sewn, where there will be too many sheets.
 pub(super) fn sewn_apart<T>(
     ex: &Exchange,
     held: &[u64],
     aside: &std::collections::HashSet<u64>,
     mut sew: impl FnMut(&[u64]) -> crate::Result<Option<(Vec<u64>, T)>>,
     mut read: impl FnMut(&[u64]) -> crate::Result<Option<(Vec<u64>, T)>>,
+    sound: impl Fn(&T) -> bool,
 ) -> crate::Result<Vec<(Vec<u64>, T)>> {
     use solidcore_step::topology::{faces_on_crowded_edges, pieces_by_edges};
     let crowded = faces_on_crowded_edges(ex, held);
@@ -1244,16 +1278,27 @@ pub(super) fn sewn_apart<T>(
             sewn.push(part);
             continue;
         }
-        // Not two faces: a wall written twice on the same edges would be one flat double sheet.
-        if piece.len() > 2
-            && let Some(part) = read(&piece)?
-        {
-            sewn.push(part);
-            continue;
-        }
         let clear = without(&piece, &crowded);
-        if clear.len() < piece.len() {
-            todo.extend(pieces_by_edges(ex, &clear));
+        let clear = if clear.len() < piece.len() { pieces_by_edges(ex, &clear) } else { Vec::new() };
+        // Not two faces: a wall written twice on the same edges would be one flat double sheet.
+        let Some(whole) = (if piece.len() > 2 { read(&piece)? } else { None }) else {
+            todo.extend(clear);
+            continue;
+        };
+        let mut parts = Vec::new();
+        if !sound(&whole.1) {
+            for some in clear.iter().filter(|some| some.len() > 1) {
+                let part = match sew(some)? {
+                    None if some.len() > 2 => read(some)?.filter(|(_, part)| sound(part)),
+                    part => part,
+                };
+                parts.extend(part.map(|part| (some.len(), part)));
+            }
+        }
+        if 2 * parts.iter().map(|(faces, _)| faces).sum::<usize>() > piece.len() {
+            sewn.extend(parts.into_iter().map(|(_, part)| part));
+        } else {
+            sewn.push(whole);
         }
     }
     sewn.reverse();

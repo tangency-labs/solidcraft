@@ -6870,6 +6870,7 @@ fn a_piece_that_cannot_be_sewn_is_tried_without_its_crowded_edge() {
                 Ok((!faces.contains(&ids[2])).then(|| (faces.to_vec(), ())))
             },
             |_| Ok(None),
+            |()| true,
         );
         let mut sewn: Vec<Vec<u64>> = sewn.unwrap().into_iter().map(|(faces, ())| faces).collect();
         sewn.sort_unstable();
@@ -6881,10 +6882,39 @@ fn a_piece_that_cannot_be_sewn_is_tried_without_its_crowded_edge() {
     let many: Vec<Flat> = (0..1100).map(|i| square(40 * i)).collect();
     let (solid, ids) = flat_solid(&many);
     let ex = p21::parse(&box_file(&solid)).unwrap();
-    assert!(sewn_apart::<()>(&ex, &ids, &HashSet::new(), |_| panic!("sewn"), |_| panic!("read")).is_err());
+    assert!(sewn_apart::<()>(&ex, &ids, &HashSet::new(), |_| panic!("sewn"), |_| panic!("read"), |()| true).is_err());
     assert_eq!(why_in_pieces("open", &[], 12, 2), "open; its faces are in 2 pieces joined to no other");
     assert_eq!(why_in_pieces("open", &[], 12, 1), "open");
     assert_eq!(why_in_pieces("open", &[7, 9], 12, 2), "open; faces joined to no other: 2 of 12 (#7, #9)");
+}
+
+/// A piece the sewing refuses that comes in by the file's edges but fails the check gives way to its
+/// faces without those on the crowded edge, where most of them are sound so, and else is kept
+/// (#43736): the strip of six squares with a wall on the edge between the third and the fourth. A
+/// stop in either way is given on.
+#[test]
+fn a_joined_piece_that_fails_the_check_gives_way_to_sound_ones() {
+    use super::parallel::sewn_apart;
+    let square = |x: i32| -> Flat { (vec![[x, 0, 0], [x + 20, 0, 0], [x + 20, 20, 0], [x, 20, 0]], [0, 0, 1]) };
+    let wall: Flat = (vec![[60, 0, 0], [60, 20, 0], [60, 20, 20], [60, 0, 20]], [1, 0, 0]);
+    let (solid, ids) = flat_solid(&(0..6).map(|i| square(20 * i)).chain([wall]).collect::<Vec<_>>());
+    let ex = p21::parse(&box_file(&solid)).unwrap();
+    let aside = solidcore_step::topology::faces_crowding_edges(&ex, &ids);
+    // Whether the pieces of two squares can be sewn, and whether the six joined pass the check.
+    for (pairs, passes, expected) in [
+        (true, true, vec![(ids[..6].to_vec(), "joined")]),
+        (true, false, vec![(ids[..2].to_vec(), "sewn"), (ids[4..6].to_vec(), "sewn")]),
+        (false, false, vec![(ids[..6].to_vec(), "joined")]),
+    ] {
+        let sew = |faces: &[u64]| Ok((pairs && faces.len() == 2).then(|| (faces.to_vec(), "sewn")));
+        let read = |faces: &[u64]| Ok(Some((faces.to_vec(), "joined")));
+        let mut found = sewn_apart(&ex, &ids, &aside, sew, read, |how| *how == "sewn" || passes).unwrap();
+        found.sort_unstable();
+        assert_eq!(found, expected, "{pairs} {passes}");
+    }
+    let stop = || crate::KernelError::Stopped("stopped".into());
+    let stopped = sewn_apart::<()>(&ex, &ids, &aside, |_| Ok(None), |_| Err(stop()), |()| true);
+    assert_eq!(stopped.err(), Some(stop()));
 }
 
 /// A shell with several damaged spots apart from each other, which cannot be sewn in one even
@@ -6949,7 +6979,8 @@ fn a_piece_with_edges_on_each_other_is_joined_by_the_files_edges() {
         assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
         let open = &imp.bodies[0];
         assert!(open.body.is_surface() && !open.closed && open.file_faces == 22, "{:?}", imp.warnings);
-        // Only the second copy of the box's face is loose.
+        // Only the second copy of the box's face is loose, and nothing is said to be missing.
+        assert!(!imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
         let said = format!("; faces joined to no other: 1 of 22 (#{})", ids[21]);
         assert!(imp.warnings.iter().any(|w| w.contains(&said)), "{:?}", imp.warnings);
         let mut shells: Vec<Vec<u64>> = (open.body.record().shells.iter())
