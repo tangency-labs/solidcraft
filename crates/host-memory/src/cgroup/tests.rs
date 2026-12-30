@@ -46,6 +46,25 @@ fn v1(limit: u64, free: u64, group: &str, files: &[(&str, &str)]) -> Option<u64>
     available(limit, free, group, V1_MOUNT, files)
 }
 
+/// `mountinfo` writes a space, a tab, a line feed and a backslash in octal, in the root of a mount
+/// and in where it is mounted; `/proc/self/cgroup` writes the group's path as it is. An escaped
+/// backslash before digits is no other escape.
+#[test]
+fn a_group_is_found_under_a_mount_with_escaped_names() {
+    for (escaped, plain) in [("a\\040b", "a b"), ("a\\011b", "a\tb"), ("a\\134b", "a\\b"), ("a\\134040b", "a\\040b"), ("\\040\\134\\040", " \\ ")] {
+        let mounts = format!("36 25 0:32 /{escaped} /sys/fs/cgroup rw - cgroup2 cgroup rw\n");
+        let (_, mount, group) = own_group(&format!("0::/{plain}/run\n"), &mounts).unwrap_or_else(|| panic!("root {escaped}"));
+        assert_eq!((mount, group), (PathBuf::from("/sys/fs/cgroup"), PathBuf::from("/sys/fs/cgroup/run")), "root {escaped}");
+        let mounts = format!("36 25 0:32 / /mnt/{escaped} rw - cgroup cgroup rw,memory\n");
+        let (_, mount, group) = own_group("5:memory:/run\n", &mounts).unwrap_or_else(|| panic!("mount {escaped}"));
+        let want = Path::new("/mnt").join(plain);
+        assert_eq!((&mount, &group), (&want, &want.join("run")), "mount {escaped}");
+    }
+    // A group's name cannot hold a line feed, a mount's place can.
+    let (_, mount, group) = own_group("0::/\n", "36 25 0:32 / /mnt/a\\012b rw - cgroup2 cgroup rw\n").unwrap();
+    assert_eq!((mount, group), (PathBuf::from("/mnt/a\nb"), PathBuf::from("/mnt/a\nb")));
+}
+
 #[test]
 fn a_v2_group_full_of_file_cache_has_all_of_it_to_give() {
     let files = [

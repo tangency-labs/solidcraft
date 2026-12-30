@@ -120,12 +120,19 @@ fn own_group(groups: &str, mounts: &str) -> Option<(Version, PathBuf, PathBuf)> 
             return None;
         }
         let mut place = place.split_ascii_whitespace().skip(3);
-        let root = place.next()?.strip_prefix('/')?;
-        let mount = PathBuf::from(place.next()?);
+        let root = unescaped(place.next()?);
+        let root = root.strip_prefix('/')?;
+        let mount = PathBuf::from(unescaped(place.next()?));
         let below = Path::new(path).strip_prefix(root).ok()?;
         let group = if below.as_os_str().is_empty() { mount.clone() } else { mount.join(below) };
         Some((version, mount, group))
     })
+}
+
+/// A path as `mountinfo` writes it, with a space, a tab, a line feed or a backslash in octal. The
+/// backslash goes last: the one it makes starts no other of them.
+fn unescaped(path: &str) -> String {
+    [("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")].into_iter().fold(path.to_owned(), |path, (from, to)| path.replace(from, to))
 }
 
 /// The top of a v2 hierarchy has no limit file. A container's own top is a group like any other, and
