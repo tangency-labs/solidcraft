@@ -1788,7 +1788,7 @@ fn clear_order(cs: &[(usize, Vec3, f64)]) -> Option<Vec<usize>> {
     if (0..3).any(|k| k != widest && sides[widest] - sides[k] <= 4.0 * reach) {
         return None;
     }
-    // Far enough out, `along_axis`'s grid numbers end at the largest whole number they are held in:
+    // Far enough out, `ordered_along`'s grid numbers end at the largest whole number they are held in:
     // pieces there share it, and keep the order they came in. (`grid`: the finest it can be.)
     let grid = (sides[widest] - 2.0 * reach).max(1.0) * 1e-9;
     if !cs.iter().all(|&(_, c, r)| [c.x, c.y, c.z][widest].abs() + r < 9e18 * grid) {
@@ -2073,7 +2073,8 @@ pub(crate) fn legacy_rim_edge(b: &ModelBody, name: &str) -> Option<usize> {
         let start = if forward { from } else { to };
         corners.push((place, b.body.vertex_point(start as usize)?));
     }
-    let first = *along_axis(corners, Axis::X).first()?;
+    let [x, ..] = WORLD_AXES;
+    let first = *ordered_along(corners, x).first()?;
     Some(rim.get((first + k) % count)?.0 as usize)
 }
 
@@ -2896,7 +2897,7 @@ mod tests {
         assert!(clear > 300, "only {clear} were clear");
     }
 
-    /// Pieces so far out that the numbers of [`along_axis`]'s grid run out keep the order they came
+    /// Pieces so far out that the numbers of [`ordered_along`]'s grid run out keep the order they came
     /// in: that is left to it, and a little nearer, where the numbers still tell them apart, is not.
     #[test]
     fn pieces_past_the_grids_numbers_are_left_to_the_mesh() {

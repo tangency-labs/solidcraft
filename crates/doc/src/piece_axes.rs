@@ -275,7 +275,7 @@ mod tests {
         let at = serde_json::to_value(Vec3::ZERO).unwrap();
         let mut kind: crate::FeatureKind = serde_json::from_value(serde_json::json!({"type": "align", "bodies": [], "from": at, "to": at})).unwrap();
         let crate::FeatureKind::Align { to_frame, .. } = &mut kind else { panic!("{kind:?}") };
-        let snap = crate::joints::Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F2:top#2".into()), x: None };
+        let snap = crate::joints::Snap::FaceCenter { pick: Vec3::ZERO, face: Some("F2:top#2".into()), x: None, mesh_centre: false };
         *to_frame = Some(crate::AlignFrame::Origin { origin: Box::new(crate::joints::JointOrigin::new(0, snap)) });
         let mut doc = crate::Document::new("Align");
         let id = doc.add_feature(kind, None).unwrap();

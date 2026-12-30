@@ -835,6 +835,12 @@ impl PlaneRef {
         }
         match self {
             Self::Offset { base, .. } | Self::Flipped { base, .. } => base.walk_names(f, depth + 1),
+            Self::Attached { base, attachment } => {
+                base.walk_names(f, depth + 1);
+                for g in attachment.refs() {
+                    g.walk_names(f, depth + 1);
+                }
+            }
             Self::ThroughPoint { base, point } => {
                 base.walk_names(f, depth + 1);
                 point.walk_names(f, depth + 1);
