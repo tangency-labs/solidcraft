@@ -1384,9 +1384,10 @@ impl SurfaceSheet {
     /// On a hole's edge, the hole's loop is followed (see [`edge_loop`]). The outline is followed only
     /// while it runs into the panel: where it turns along the edge or back out before the line, the
     /// end is as far along as it got, which at a rounded inside corner is the edge's own end (#43317).
-    /// `None` at an end beside a straight edge that is square, leaves outward, or reaches
-    /// `depth = start`, where the bend starts on the edge, or where the outline beside a rounded
-    /// corner doesn't cross the line on lines and arcs.
+    /// `None` at an end beside a straight edge that is square, leaves outward, reaches
+    /// `depth = start` or ends a set-back flange's strip (see `is_set_back_end`, #34074), where the
+    /// bend starts on the edge, or where the outline beside a rounded corner doesn't cross the line
+    /// on lines and arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64, sharp: f64) -> (Option<(f64, f64, f64)>, Option<(f64, f64, f64)>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
@@ -1440,7 +1441,7 @@ impl SurfaceSheet {
             if let Seg2::Line { a: x, b: y } = *at(1)? {
                 let far = if back { x } else { y };
                 let far_depth = depth(far);
-                if slant_of(x, y) == 0.0 || far_depth <= 1e-9 || far_depth >= start - 1e-9 {
+                if slant_of(x, y) == 0.0 || far_depth <= 1e-9 || far_depth >= start - 1e-9 || self.is_set_back_end(i, x, y) {
                     return None;
                 }
                 // Short slanted straight edge entering the panel and stopping before `start`:
@@ -7671,6 +7672,31 @@ mod tests {
             sheet.slant_open_sides(sides)?;
         }
         Ok(made.into_iter().flatten().collect())
+    }
+
+    /// #34074 and #40695 together: at a corner of 60 degrees, the end of the strip a set-back flange's
+    /// edge moved out by is a short slanted side that runs into the panel, as a small chamfer
+    /// does. It is no side of the plate: the flange beside it ends square at the corner, and isn't
+    /// carried along the strip onto the other flange. The strip is R = 1 long, so it ends
+    /// cos 60 = 0.5 inside the second edge, short of that bend's start 3 inside.
+    #[test]
+    fn a_set_back_flanges_strip_end_at_a_sharp_corner_is_no_chamfer() {
+        let v = Vec2::new;
+        let top = 60.0 * (PI / 3.0).det_sin();
+        let plate = [v(0.0, 0.0), v(100.0, 0.0), v(100.0, top), v(30.0, top)];
+        let (mut sheet, edges) = plate_with_edges(&plate, &[], &[v(50.0, 0.0), v(15.0, top / 2.0)]);
+        let hair = FlangeEnds { setback: (1e-7, 1e-7), extension: (0.0, 0.0) };
+        let run = [(WHOLE_EDGE.0, WHOLE_EDGE.1, 20.0, PI / 2.0, false)];
+        sheet.flanges_on(edges[0], &run, 1.0, "outside", 0.0, hair, HeightFrom::Outer).unwrap();
+        // The outline's own edge: the set-back moved its end by a hair.
+        let on_edge = |s: &&Seg2| s.point_at(0.5).dist(edges[1].a.lerp(edges[1].b, 0.5)) < 1e-6;
+        let side = sheet.sheet.panels[0].region.outer.segs.iter().find(on_edge).unwrap();
+        let (a, b) = (side.start(), side.end());
+        let d = (b - a).normalized().unwrap();
+        let (p, q) = sheet.moved_ends(0, (a, b, d), 0.0, 3.0);
+        let (from, to) = if a.length() < b.length() { (a, p) } else { (b, q) };
+        assert!(from.length() < 1e-6, "the corner is an end of the edge: {a:?} {b:?}");
+        assert!(from.dist(to) < 1e-6, "the bend ends at the corner, not {} mm along from it", from.dist(to));
     }
 
     /// The area the flat's pieces (each panel less its trims, the bends' zones, their tabs, as
