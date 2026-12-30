@@ -262,7 +262,7 @@ impl CutFrames {
             let piece = |plane: &PlaneRef| -> Option<String> {
                 let Some(PlaneRef::Face { at, .. }) = face_of(plane) else { return None };
                 let face = author.and_then(|author| trimming::target_plane(&self.doc, &vals, author, &self.state, plane, &mut None).ok());
-                let at = face.map_or(*at, |face| *at - face.normal() * (*at - face.origin).dot(face.normal()));
+                let at = face.map_or(*at, |face| cad_geom::circle_points::onto_plane(*at, face.origin, face.normal()));
                 let [_, now] = seen.as_ref()?;
                 on.nearest(now, at).map(str::to_string)
             };
@@ -405,11 +405,7 @@ impl OnFrame<'_> {
         // Where the end is now, on the line that was cut.
         let [before, now] = self.seen?;
         let (a, b) = line_of(before, &self.cut.line)?;
-        let steep = (b - a).dot(plane.normal());
-        if steep.abs() < 1e-9 {
-            return None;
-        }
-        let at = a + (b - a) * ((plane.origin - a).dot(plane.normal()) / steep);
+        let at = plane.intersect_ray(a, b - a)?;
         let piece = self.nearest(now, at)?;
         if !alone && end.is_auto() {
             let (a, b) = line_of(now, piece)?;
@@ -490,7 +486,7 @@ fn place(before: &Sketch, line: &str, after: &Sketch, piece: &str) -> Option<f64
     }
     let wire = |sk: &Sketch, id: &str| wire_line(sk.wires.get(sk.wire_index(id)?)?).ok().flatten();
     let ((a, b), (c, d)) = (wire(before, line)?, wire(after, piece)?);
-    Some(((c + d) * 0.5 - a).dot(b - a))
+    Some(cad_geom::vector::distance_along(((c + d) * 0.5).into(), a.into(), (b - a).into()))
 }
 
 /// The ends of straight curve `id`, planar or in 3D.
