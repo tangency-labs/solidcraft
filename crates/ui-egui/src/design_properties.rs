@@ -14,6 +14,8 @@
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
 //! of mass in the view with the principal axes standing out of it.
 
+mod placement_bom;
+
 use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
@@ -325,7 +327,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 pub fn open_object(app: &mut SolveApp, command: &str, params: &Value, fallback: String) {
     close_object(app);
     app.menu.props_follows = Some(app.session.selection.clone());
-    app.menu.props_of = Some(Asked { command: command.to_string(), params: params.clone(), fallback: fallback.clone(), design: design(app) });
+    app.menu.props_of = Some(Asked {
+        command: command.to_string(),
+        params: params.clone(),
+        fallback: fallback.clone(),
+        design: design(app),
+        bom: Default::default(),
+    });
     // A large assembly takes seconds to measure, which froze the window (#5203): measured on a
     // copy beside it, the card shows when done. Headless and in tests (no wait set), here.
     // The worker reports how many bodies it has measured, and stops when the card closes (#8706).
@@ -370,6 +378,7 @@ pub struct Asked {
     params: Value,
     fallback: String,
     design: (String, usize, u64),
+    bom: std::cell::OnceCell<Option<placement_bom::Placement>>,
 }
 
 /// The design as the quick readout keys its measurement: the document, its address and the
@@ -386,6 +395,10 @@ fn follow_design(app: &mut SolveApp) {
         return;
     }
     let Some(asked) = app.menu.props_of.as_ref().filter(|asked| asked.design != design(app)) else { return };
+    if asked.command == "occurrence.properties" && asked.design.0 != app.session.document_id {
+        close_object(app);
+        return;
+    }
     let (command, params, fallback) = (asked.command.clone(), asked.params.clone(), asked.fallback.clone());
     // A deleted component's window closes: the number it was asked by could else be read as
     // the name of another component.
@@ -876,6 +889,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
     let mut copied = false;
+    let mut bom_change = None;
     let heading = window_title(&title, &v);
     let (closed, action) =
         ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
@@ -893,6 +907,15 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
             }
             if let Some(placement) = &placement {
                 copied |= show_placement(app, ui, placement, &copy_hint);
+                if let Some(asked) = app.menu.props_of.as_ref().filter(|a| a.command == "occurrence.properties")
+                    && let Some(id) = v["occurrence"].as_u64()
+                {
+                    ui_kit::section(ui, "sc_props_bom", tr!("cmd.assembly_bom"), true, |ui| {
+                        if let Some(item) = asked.bom.get_or_init(|| placement_bom::Placement::read(app, &asked.params, id)) {
+                            bom_change = item.show(ui, app);
+                        }
+                    });
+                }
             }
             if let Some(first) = &first {
                 let name = format!("{first_label}: {first}");
@@ -946,6 +969,8 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
+    } else if let Some(params) = bom_change {
+        let _ = app.run("occurrence.bom_type", params);
     }
 }
 

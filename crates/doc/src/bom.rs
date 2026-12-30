@@ -851,7 +851,7 @@ impl<'a> Tree<'a> {
     /// Component `id` is a part a configuration switches off (it places nothing and has no bodies,
     /// and a feature of its own is suppressed), or a subassembly a suppressed link does. Lists leave
     /// it out unless they ask for it ([`Request::suppressed_parts`]).
-    fn switched_off(&self, id: u64) -> bool {
+    pub fn switched_off(&self, id: u64) -> bool {
         self.assemblies_off.contains(&id) || !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
     }
 
