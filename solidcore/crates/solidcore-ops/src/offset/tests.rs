@@ -11,7 +11,8 @@ use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
     offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
-    shell_with, thicken, thicken_closed, transform_face, transform_face_with, Motion,
+    shell_with, thicken, thicken_closed, thicken_with, transform_face, transform_face_with, Motion,
+    ShellRules,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
@@ -1046,6 +1047,67 @@ fn crossing_bosses_shell_but_at_the_wall_where_their_insets_touch() {
     if let Err(e) = shell(&b, &order(&b), &[], -0.999994) {
         assert!(!parted(&e), "{e:?}");
     }
+}
+
+/// solidcraft#18284: a cylinder D 100, h 50 with bosses r 10, h 20 in a row on top, each
+/// overlapping the next, shelled closed by a wall as thick as their radius or a little thicker.
+/// No point of the bosses lies deeper than 10 under their sides, so they hold no hollow and
+/// stay solid. Two of them, sides and tops, are more than half of the body's few faces, so they
+/// come off only where they are proved thin. That proof measured the sides by their control
+/// hulls, which reach past the radius, and across the axes and the foot's chords only: every
+/// such shell with a wall under about 1.02 radii was refused, and thicker ones too where the row
+/// was turned. By hand: the cylinder, 125000 pi, and the bosses, 20 U, less the cylinder's
+/// hollow, pi (50 - t)^2 (50 - 2t). U is the area of the discs, each lens counted once: with
+/// L(d) = 200 acos(d / 20) - d sqrt(400 - d^2) / 2, U = 200 pi - L(d) for two, 300 pi - 2 L(18)
+/// for three 18 apart.
+#[test]
+#[allow(clippy::disallowed_methods)] // the turn places the test bodies, not ops geometry
+fn thin_bosses_that_overlap_in_a_row_stay_solid_on_a_round_body() {
+    all_fixes();
+    let row = |n: usize, apart: f64, turn: f64| {
+        let (sin, cos) = det::sin_cos(turn);
+        let mut b = make_cylinder([0.0; 3], 50.0, 50.0).unwrap();
+        for i in 0..n {
+            // about the middle of the row
+            let at = apart * (i as f64 - (n - 1) as f64 / 2.0);
+            let boss = make_cylinder([at * cos, at * sin, 50.0], 10.0, 20.0).unwrap();
+            b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    };
+    for (n, apart, discs) in [
+        (2, 18.0, 616.573_349_342_438_3),
+        (2, 19.9999, 628.318_526_501_590_4),
+        (3, 18.0, 918.987_433_325_897_2),
+    ] {
+        for turn in [0.0, 0.7] {
+            for t in [10.0, 10.1, 13.0] {
+                let b = row(n, apart, turn);
+                let want =
+                    125_000.0 * PI + 20.0 * discs - PI * (50.0 - t) * (50.0 - t) * (50.0 - 2.0 * t);
+                shells_to(
+                    &b,
+                    &[],
+                    t,
+                    want,
+                    &format!("{n} bosses {apart} apart, turned {turn}"),
+                );
+            }
+        }
+    }
+    // three about one point, 9 from it: that point is 10.76 from their sides, deeper than the
+    // wall, so they are not proved thin
+    let mut b = make_cylinder([0.0; 3], 50.0, 50.0).unwrap();
+    for turn in [0.0, 2.0 * PI / 3.0, 4.0 * PI / 3.0] {
+        let (sin, cos) = det::sin_cos(turn);
+        let boss = make_cylinder([9.0 * cos, 9.0 * sin, 50.0], 10.0, 20.0).unwrap();
+        b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+    }
+    assert!(shell(&b, &order(&b), &[], -10.0).is_err());
 }
 
 /// solidcraft#18284: overlapping bosses on a round body D 100, h 50, whose insets the wall
@@ -5179,33 +5241,30 @@ fn a_shell_moves_a_balls_rim_past_its_poles() {
 }
 
 /// A ball r 5 centred on a corner of the block of
-/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined: placed about its rims'
-/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, and gives no
-/// such body: the two faces whose offsets part, and a gap past what the kernel joins
-/// (solidcraft#37063).
+/// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined, is placed about its rims'
+/// axis. That left its old poles on its face as vertices no edge ends at, 1 mm off the face once
+/// it moved, and the shell was refused (solidcraft#37063); they go with the old seam
+/// (solidcraft#41978).
+///
+/// The wall is what lies within 1 of the outside, so the room is the block less 1 all round and
+/// the ball of radius 4 about the same corner. With the ball's centre as the origin that block is
+/// the octant from (1, 1, 1) out, and the ball reaches no other side of it. A ball of radius `r`
+/// takes from the octant from `(a, a, a)` out, summed over its flat sections of radius
+/// `q = sqrt(r^2 - w^2)`, `(q^2 (asin(t / q) - asin(a / q))) / 2 - a (t - a)`, `t = sqrt(q^2 - a^2)`:
+/// an eighth of it for `a = 0`, and 7.342830159573 for `r = 4`, `a = 1` (Gauss's rule, the same at 80
+/// and at 200 points).
 #[test]
-fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
+fn a_ball_on_the_corner_of_a_block_shells_to_its_volume() {
     all_fixes();
     let blk = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]).unwrap();
     let ball = make_sphere([30.0, -20.0, 30.0], 5.0).unwrap();
     let b = crate::boolean::boolean(blk, ball, crate::BooleanOp::Union)
         .unwrap()
         .unwrap();
-    let e = shell_with(&b, &order(&b), &[], -1.0, Contract::Closed).unwrap_err();
-    assert!(
-        matches!(
-            &e,
-            Error::OffsetRefused {
-                face: Some(face),
-                why: crate::OffsetRefusal::LoopGapOpen {
-                    beside: Some(beside),
-                    off,
-                    tolerance,
-                },
-            } if face != beside && off > tolerance
-        ),
-        "{e}"
-    );
+    let whole = |r: f64| 4.0 / 3.0 * PI * r * r * r;
+    let outside = 72000.0 + whole(5.0) * 7.0 / 8.0;
+    let room = 58.0 * 38.0 * 28.0 + whole(4.0) - 7.342_830_159_573;
+    shells_to(&b, &[], 1.0, outside - room, "a ball on the corner");
 }
 
 /// The half space `n . (p - at) >= 0` as a box, `n` being `(1, 0, -lean)` turned by `turn`
@@ -5791,6 +5850,54 @@ fn a_box_with_a_rounded_top_edge_open_at_its_top_keeps_its_bridged_rim() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
     let want = solid - 8.0 * (156.0 + PI);
     assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+}
+
+/// The block of [`a_box_with_a_rounded_top_edge_open_at_its_top_keeps_its_bridged_rim`] shelled
+/// outward, at three sizes, with one, two and four of its top edges rounded and a wall thinner
+/// and thicker than the round (solidcraft#42675). The step between the open top and the round's
+/// offset ends on the moved end faces, past the block's own; it stopped at the block's ends,
+/// and the shell was refused.
+///
+/// The body with its wall is, below the rounds' centres, the block grown by the wall all round
+/// but at its top, and above them a slab over the flat top with a quarter cylinder of radius
+/// 3 + wall along each rounded edge.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_box_with_rounded_top_edges_open_at_its_top_is_shelled_outward() {
+    all_fixes();
+    for size in [2.0, 5.0, 20.0] {
+        for (rounds, wall) in [(1, 1.0), (2, 1.0), (1, 4.0)] {
+            let b = make_box([0.0; 3], [20.0, 10.0, 10.0].map(|x| x * size)).unwrap();
+            let rims: Vec<_> = [20.0, 0.0][..rounds]
+                .iter()
+                .map(|x| edge_at(&b, [x * size, 5.0 * size, 10.0 * size]))
+                .collect();
+            let radii = vec![3.0 * size; rounds];
+            blend(&b, Blend::Round, &rims, &radii, &[], Corners::Filled).unwrap();
+            let solid = volume(&b);
+            let o = order(&b);
+            let top = face(&b, &o, |bx| {
+                (bx.min().z - 10.0 * size).abs() < 1e-9 && (bx.max().z - 10.0 * size).abs() < 1e-9
+            });
+            shell(&b, &o, &[top], wall * size).unwrap();
+            assert!(b.is_manifold_solid().unwrap());
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+            let round = 3.0 + wall;
+            let (flat, corners) = if rounds == 1 {
+                (17.0 + wall, 1.0)
+            } else {
+                (14.0, 2.0)
+            };
+            let below = (20.0 + 2.0 * wall) * (7.0 + wall);
+            let across = below + flat * 3.0 + corners * PI * round * round / 4.0;
+            let want = across * (10.0 + 2.0 * wall) * size * size * size - solid;
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{size} {rounds} {wall}: {} {want}",
+                volume(&b)
+            );
+        }
+    }
 }
 
 /// The capsule with its bottom rim rounded r 2, shelled 1 inward and open at both its dome
@@ -20043,9 +20150,9 @@ fn a_box_barely_inside_a_plates_round_end_shells() {
 
 /// solidcraft#40370: a block whose top falls by a degree along y, joined with a post in its corner
 /// that stands 4e-6 proud of the side x = 0 and 9e-6 proud of y = 0, shelled 1.081 inward open at
-/// its bottom. Along x the post's offset touches the curves where the old corner drops onto them,
-/// as on a level block, but the two faces of the edge do not stand square: an edge that ends at
-/// that touch parts from the others there, and the shell is refused.
+/// its bottom. The two faces of the edge along x do not stand square, so the post's offset touches
+/// it off the old corner's drop, by the wall times the tangent of the slope; all edges there have to
+/// end at that touch, or they part from each other and the shell is refused.
 ///
 /// The volume is the block's under its mean height and the post's over it, less the inset's:
 /// the top's offset lies its distance over the slope's cosine below it.
@@ -20085,6 +20192,130 @@ fn a_post_barely_proud_under_a_sloping_top_still_shells() {
     let (measured, want) = (volume(&b), outside - inset);
     assert!(rel(measured, want) <= 1e-9, "{measured} not {want}");
     assert_eq!(b.counts().unwrap()[0], 17);
+}
+
+/// How far the vertices of `b` within 0.05 of `p` are from it.
+#[allow(clippy::disallowed_methods)] // a test's measurement, not ops geometry
+fn vertices_about(b: &Body, p: [f64; 3]) -> Vec<f64> {
+    use solidcore::topology::vertex;
+    let mut about = session::read_body("vertices about", b, |_, brep| {
+        let mut out = Vec::new();
+        for &v in brep.vertex_list() {
+            out.push(
+                vertex::point(brep, v)?.distance(solidcore::math::Vec3::new(p[0], p[1], p[2])),
+            );
+        }
+        Ok(out)
+    })
+    .unwrap();
+    about.retain(|&d| d < 0.05);
+    about
+}
+
+/// solidcraft#40621: the block and post of [`a_post_barely_proud_of_a_blocks_side_shells`], the
+/// post in the corner and the top open. The post's offset dips through the side's by the 1e-6 it
+/// stands proud, and in the open top's plane their two edges leave the touch along each other
+/// and cross once more a hundredth of a millimetre on. That crossing is no corner: all of it lies
+/// within the body's tolerance.
+///
+/// The volume is worked out by hand: the block's walls and floor, the post's wall over the top
+/// and its end, and the lid over the corner of the top the post cuts off, narrower on one side
+/// by what the post stands proud. The dip itself changes it by less than 1e-6. So are the counts. Outside there are the block's 12 edges and 8 corners, the
+/// post's foot cut at its two touches, its seam and the two places where the hollow's rim passes
+/// under it, and its seam and end: 21 edges, 14 vertices. The hollow has 23 and 14: 4 edges round
+/// its floor and 4 upright, 6 along its rim, 3 round the lid's underside, 2 from there to the
+/// rim, and the post's foot (cut at the seam), seam and end. The faces are 8 outside, 8 inside,
+/// the rim, and the underside of the post's wall over the opening. The hollow's rim has one
+/// vertex where the two touch, and none at the crossing.
+#[test]
+fn a_post_barely_proud_in_a_corner_of_the_open_top_shells() {
+    all_fixes();
+    let (outer, inner) = (PI * 16.0, PI * 12.25);
+    let walls = 20.0 * 40.0 * 20.0 - 19.0 * 39.0 * 19.5;
+    let mut wrong = Vec::new();
+    for out in [0.0, 2e-6, 5e-6, 8e-6] {
+        let lid = 0.5 * (3.5 * (3.5 - out) - inner / 4.0);
+        let want = walls + 2.0 * (outer - inner) + 0.5 * inner + lid;
+        let (b, o) = block_with_post_at_its_side(out, 4.0, 0.0, 22.0);
+        let top = through(&b, &o, [10.0, 30.0, 20.0]);
+        if let Err(e) = shell(&b, &o, &[top], -0.5) {
+            wrong.push(format!("{out:e} proud: {e}"));
+            continue;
+        }
+        b.check_solid().unwrap();
+        assert!(b.is_manifold_solid().unwrap(), "{out:e} proud");
+        let (measured, counts) = (volume(&b), b.counts().unwrap());
+        if rel(measured, want) > 1e-9 || counts != [18, 44, 28] {
+            wrong.push(format!("{out:e} proud: {measured} not {want}, {counts:?}"));
+        }
+        assert_eq!(b.solid_count().unwrap(), 1);
+        let touch = vertices_about(&b, [0.5, 4.0, 20.0]);
+        assert!(matches!(touch[..], [d] if d < 1e-5), "{out:e}: {touch:?}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// solidcraft#40621: a block whose top rises by two degrees along y, joined with a post at the
+/// middle of its side x = 0 that stands a few 1e-6 proud of it, shelled 0.5 inward open at its
+/// bottom. The post's offset dips through the side's, and its foot, an ellipse on the top's offset,
+/// crosses the side on both sides of the touch, 0.0053 from it. Neither crossing is a corner.
+///
+/// The volume is the block's under its mean height and the post's over it, less the inset's: the
+/// top's offset lies its distance over the slope's cosine below it. By hand the part has 8 faces,
+/// 18 edges and 12 vertices: the block's 6, 12 and 8, the touch, which splits an edge of the top,
+/// the post's wall, end, seam and end circle, and its foot. That is an ellipse, cut at the touch,
+/// at the seam and at an end of its long axis, where the curve begins. The hollow has a copy of
+/// every edge, vertex and face, but the rim for the open one: 15, 36 and 24. One vertex of it is
+/// at the touch.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_post_barely_proud_of_a_side_under_a_sloping_top_shells() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [0.0, 40.0, 0.0],
+        [0.0, 40.0, 21.4],
+        [0.0, 0.0, 20.0],
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let (mean, at_post) = (20.7, 20.0 + 0.035 * 15.0);
+    let below = 0.5 * (1.0_f64 + 0.035 * 0.035).sqrt();
+    let outside = 20.0 * 40.0 * mean + PI * 16.0 * (24.0 - at_post);
+    let inset = 19.0 * 39.0 * (mean - below) + PI * 12.25 * (23.5 - at_post + below);
+    let want = outside - inset;
+    let mut wrong = Vec::new();
+    for out in [0.0, 2e-6, 4e-6, 5e-6, 8e-6] {
+        let along_x = [1.0, 0.0, 0.0];
+        let block = extrude(&sides, along_x, 20.0, 0.0, DraftCorner::default(), true).unwrap();
+        let post = turned_cylinder([4.0 - out, 15.0, 0.0], 4.0, 24.0);
+        let joined = crate::boolean::union_copies(&block, &post)
+            .unwrap()
+            .unwrap();
+        let (record, _) = joined.to_record().unwrap();
+        let (b, o) = Body::from_record(&record, true).unwrap();
+        assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+        let bottom = through(&b, &o, [10.0, 30.0, 0.0]);
+        if let Err(e) = shell(&b, &o, &[bottom], -0.5) {
+            wrong.push(format!("{out:e} proud: {e}"));
+            continue;
+        }
+        b.check_solid().unwrap();
+        assert!(b.is_manifold_solid().unwrap(), "{out:e} proud");
+        let (measured, counts) = (volume(&b), b.counts().unwrap());
+        if rel(measured, want) > 1e-9 || counts != [15, 36, 24] {
+            wrong.push(format!("{out:e} proud: {measured} not {want}, {counts:?}"));
+        }
+        assert_eq!(b.solid_count().unwrap(), 1);
+        let touch = vertices_about(&b, [0.5, 15.0, at_post - below]);
+        assert!(matches!(touch[..], [d] if d < 1e-5), "{out:e}: {touch:?}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// solidcraft#31742: the 60 x 40 x 25 block with its upright edges rounded off by a ball about
@@ -22004,6 +22235,79 @@ fn a_circle_to_long_rectangle_loft_sheet_thickens_into_a_solid() {
             .fold(f64::INFINITY, f64::min);
         assert!(d < 1e-6, "{p:?} at {d} from the thickened sheet's faces");
     }
+}
+
+/// The sheet between a regular polygon of `sides` corners, `outline` from its centre, and the
+/// circle of `radius` 40 above it: a wall ruled from each side to its arc. Beside a corner two
+/// walls meet sharply at the polygon and touch at the circle.
+#[allow(clippy::disallowed_methods)] // the test's corners, not ops geometry
+fn polygon_to_circle(sides: usize, outline: f64, radius: f64) -> Body {
+    let angle = |i: usize| std::f64::consts::TAU * i as f64 / sides as f64;
+    let corner = |i: usize| [outline * angle(i).cos(), outline * angle(i).sin(), 0.0];
+    let low = (0..sides)
+        .map(|i| crate::sweep::Curve::Line {
+            start: corner(i),
+            end: corner((i + 1) % sides),
+        })
+        .collect();
+    let high = (0..sides)
+        .map(|i| crate::sweep::Curve::Arc {
+            center: [0.0, 0.0, 40.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: angle(i),
+            end: angle(i + 1),
+        })
+        .collect();
+    crate::sweep::loft_sheet(&[low, high], 1).unwrap().0
+}
+
+/// tangency-labs/solidcraft#41241: the walls of a loft from a polygon to a circle, 1 thick, by the
+/// rules for walls that touch. Their offsets cross in two branches where the walls touch, and a
+/// wall came out with a rim that turned from the one onto the other within the tolerance.
+///
+/// Each volume is the walls' slabs by Steiner's formula, the integral of
+/// `(d - H d^2 + K d^3 / 3) |S_u x S_v|` over each wall. Outward, the wedges where the slabs open
+/// at the edges come on top, the integral of `d^2 tan(theta / 2)` along each (theta the angle
+/// between the walls' normals); that takes the offsets' tangent planes for the offsets. Inward,
+/// each slab ends at the mirror planes through its edges.
+#[test]
+fn a_loft_from_a_polygon_to_a_circle_thickens_by_the_rules_for_touching_walls() {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    for (sides, radius, t, want) in [
+        (6, 15.0, -1.0, 4136.198),
+        (7, 12.0, 1.0, 4021.9873 + 76.5068),
+        (7, 17.0, 1.0, 4604.4210 + 68.7290),
+        (8, 12.0, 1.0, 4051.8296 + 75.7511),
+    ] {
+        let what = format!("{sides} sides to {radius}, by {t}");
+        let sheet = polygon_to_circle(sides, 20.0, radius);
+        assert!(sheet.faces_touch_at_edge_end().unwrap(), "{what}");
+        // the sheet faces inward, so a wall `t` outward is a thickness of -t
+        thicken_with(&sheet, -t, false, false, ShellRules::TouchingWalls)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        assert!(sheet.is_manifold_solid().unwrap(), "{what}");
+        // the walls, their offsets, and a side wall at the outline and at the circle of each
+        assert_eq!(sheet.counts().unwrap()[0], 4 * sides, "{what}");
+        let v = volume(&sheet);
+        assert!(rel(v, want) < 2e-5, "{what}: {v} vs {want}");
+    }
+}
+
+/// Flat walls touch nowhere, so the rules for touching walls are not theirs to ask for.
+#[test]
+fn walls_that_touch_nowhere_have_no_rules_for_touching_walls() {
+    let sheet = flat_walls(
+        &[[20.0, 0.0, 0.0], [20.0, 20.0, 0.0], [0.0, 20.0, 0.0]],
+        &[[22.0, 0.0, 20.0], [22.0, 21.0, 20.0], [0.0, 21.0, 20.0]],
+    );
+    assert!(!sheet.faces_touch_at_edge_end().unwrap());
+    let refused = thicken_with(&sheet, 1.0, false, false, ShellRules::TouchingWalls);
+    assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
 }
 
 /// The sheet of flat walls between two polylines of as many points, ruled from `low` to `high`.

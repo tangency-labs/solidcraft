@@ -65,7 +65,8 @@ does the same.
 **Move/Copy** (M) can move several parts in succession. Select a body or component, position it
 and click **Apply**. The window stays open with the selection cleared, ready for the next part.
 To move the same part again, select it again. **Done** applies the last move and closes the
-window. **Cancel** discards the current preview and keeps moves and copies already applied.
+window. **Cancel** discards the current preview and keeps moves and copies already applied. In the
+History, a step made with **Create Copy** is named Copy/Move1, one without it Move1.
 
 **Identification Color** lets you mark machining steps. Right-click the stock body in the
 Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
@@ -825,6 +826,9 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   way. **Flip** hides the other side of the plane being edited and leaves it where it is.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
+  hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
+  still changes the side, and turning the view afterwards doesn't. The choice is remembered.
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
 - Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,
