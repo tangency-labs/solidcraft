@@ -63,6 +63,11 @@ pub(crate) fn stitch_imported(body: &Body, tolerance: f64) -> Result<(Body, bool
     stitch_by(body, tolerance, solidcore_ops::stitch::stitch_imported)
 }
 
+/// `body` sewn as a whole, for the order of its faces ([`solidcore_ops::stitch::stitch_whole`]).
+pub(crate) fn stitch_whole(body: &Body, tolerance: f64, requested: bool, sheets: bool) -> Result<Option<Body>> {
+    ops_as("SmBrep::StitchFaces", &[("brep", body)], not_sewn, || solidcore_ops::stitch::stitch_whole(body.copy()?, tolerance, requested, sheets))
+}
+
 /// Where a solid of the sewn `body` cuts into another ([`solidcore_ops::stitch::solids_that_cross`]).
 pub(crate) fn solids_that_cross(body: &Body) -> Result<Option<[f64; 3]>> {
     ops_as("stitch::solids_that_cross", &[("brep", body)], super::blend::refused, || solidcore_ops::stitch::solids_that_cross(body))

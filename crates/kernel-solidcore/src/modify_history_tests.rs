@@ -1195,6 +1195,41 @@ fn a_face_moved_on_its_own_solid_keeps_the_solid_beside_it() {
     assert!(stop.within(|| moved(top, 2.5)).is_err());
 }
 
+/// #43775: solids that lie on each other, each sewn alone, have their faces and edges in the order that
+/// sewing them all in one go gives. So of two walls on each other a pick by a point means the same one.
+#[test]
+fn touching_solids_are_numbered_as_sewn_in_one_go() {
+    let block = |[x, y, z]: [f64; 3], [l, w, h]: [f64; 3]| box_solid(Vec3::new(x, y, z), Vec3::new(x + l, y + w, z + h)).unwrap();
+    let cubes = [block([0.0; 3], [10.0; 3]), block([10.0, 0.0, 0.0], [10.0; 3])];
+    let small = [block([0.0; 3], [10.0; 3]), block([10.0, 0.0, 0.0], [5.0; 3])];
+    let floors = [block([0.0; 3], [20.0, 25.0, 6.0]), block([0.0, 0.0, 6.0], [20.0, 25.0, 9.0])];
+    let three = [block([0.0; 3], [20.0, 25.0, 5.0]), block([0.0, 0.0, 5.0], [20.0, 25.0, 7.0]), block([0.0, 0.0, 12.0], [20.0, 25.0, 3.0])];
+    for (what, solids) in [("cubes", &cubes[..]), ("a small one", &small[..]), ("floors", &floors[..]), ("three", &three[..])] {
+        for last_first in [false, true] {
+            let mut sheets: Vec<Body> = solids.iter().flat_map(|s| crate::unstitch(s, &[]).unwrap().0).collect();
+            if last_first {
+                sheets.reverse();
+            }
+            let sheets: Vec<&Body> = sheets.iter().collect();
+            let apart = crate::surfaces::stitch_at_requested_tolerance(&sheets, 1e-4).unwrap();
+            let whole = crate::surfaces::stitch(&sheets, 1e-4).unwrap();
+            assert_eq!(apart.material_region_count(), solids.len(), "{what}, last first {last_first}");
+            let faces = |b: &Body| b.history().unwrap().faces.iter().map(|f| f.origins.clone()).collect::<Vec<_>>();
+            assert_eq!(faces(&apart), faces(&whole), "{what}, last first {last_first}");
+            let middles = |b: &Body| {
+                let middle = |e| {
+                    let curve = b.edge_curve(e).unwrap();
+                    let [t0, t1] = curve.interval();
+                    let p = curve.point(0.5 * (t0 + t1)).unwrap();
+                    [p.x, p.y, p.z].map(|x| (x * 1e6).round())
+                };
+                (0..b.edge_count()).map(middle).collect::<Vec<_>>()
+            };
+            assert_eq!(middles(&apart), middles(&whole), "{what}, last first {last_first}");
+        }
+    }
+}
+
 /// #41711: a 40 x 20 x 10 block with a 40 x 10 x 5 rib along its whole side, the rib's underside 0.5
 /// above the block's. Either underside goes past the other one, by Offset Face and by Move Face: the
 /// wall between them turns round, and the volume changes by the face's area times the distance.

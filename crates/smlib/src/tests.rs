@@ -274,6 +274,7 @@ const ANSWERING: &[&str] = &[
     "stitch_at_requested_tolerance",
     "stitch_copy",
     "stitch_as_surface",
+    "stitch_whole",
     "stitch_sheets_at_requested_tolerance",
     "stitch_uncovered",
     "stitch_imported",
@@ -512,6 +513,7 @@ fn every_entry_point_answers() {
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_copy", sheet.stitch_copy(0.1, false));
     says("stitch_as_surface", sheet.stitch_as_surface(0.1, true, false));
+    says("stitch_whole", sheet.stitch_whole(0.1, true, false));
     says("stitch_sheets_at_requested_tolerance", sheet.stitch_sheets_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("stitch_imported", sheet.stitch_imported(0.1));

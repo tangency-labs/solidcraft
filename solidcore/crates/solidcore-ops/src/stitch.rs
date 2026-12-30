@@ -92,7 +92,9 @@ use crate::history::{self, History, Made};
 use crate::measure::{locate_points, Located};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::session::{note, note_back, read_body, run_on, run_taking, with_body};
+use crate::session::{
+    failed_so_far, failure_back, note, note_back, read_body, run_on, run_taking, with_body,
+};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
@@ -232,6 +234,45 @@ pub fn stitch_as_surface(
     stitch_with(body, how)
 }
 
+/// `body` sewn as a whole, as [`stitch_at_requested_tolerance`] (without `requested`,
+/// [`stitch_copy`]) sews one with no solids whose faces lie on each other; with `sheets`, joined at a
+/// seam as [`stitch_sheets`] does. `None` where that call tells no solids of `body` apart, so sews it
+/// as a whole itself, and where the whole is refused.
+///
+/// For the order of the faces alone: a design keeps its picks by a point, and of two walls that lie
+/// on each other a point means the first. The shape is the other call's.
+///
+/// # Errors
+/// [`Error::Argument`] for a tolerance that is not finite and positive; the kernel's stop.
+#[allow(clippy::needless_pass_by_value)]
+pub fn stitch_whole(
+    body: Body,
+    tolerance: f64,
+    requested: bool,
+    sheets: bool,
+) -> Result<Option<Body>> {
+    if !positive(tolerance) {
+        return Err(Error::Argument);
+    }
+    let how = How {
+        requested,
+        sheets,
+        ..How::construction(tolerance)
+    };
+    run_taking("SmBrep::StitchFaces", &[("body", &body)], |k| {
+        let shells = shells_apart(k, &mut body.lock(), tolerance)?;
+        if !matches!(shells, Shells::Apart(_)) {
+            return Ok(None);
+        }
+        // a sewing tried for its order is no refusal of the one that is kept
+        let (noted, failed) = (note(), failed_so_far());
+        let whole = unless_stopped(taken_sewn(k, &body, how))?;
+        note_back(noted);
+        failure_back(failed);
+        Ok(whole.and_then(|r| r.ok()).map(|(whole, _)| whole))
+    })
+}
+
 /// How [`stitch_with`] sews.
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)] // independent switches of the sewing
@@ -313,14 +354,7 @@ fn taken_sewn(k: &mut Kernel, body: &Body, how: How) -> solidcore::Result<Out<(B
     };
     let touching = shells != Shells::Alone;
     if let Shells::Apart(shells) = shells {
-        let tagged = history::tag_all(&mut b);
-        if let Some(mut all) = touching_shells_sewn(k, &mut b, shells, how)? {
-            if tagged.is_ok() {
-                listed_as_sewn_whole(k, &mut all, b, how)?;
-            }
-            if let Err(e) = history::clear(&mut all) {
-                return Ok(Err(e));
-            }
+        if let Some(all) = touching_shells_sewn(k, &mut b, shells, how)? {
             return match completed(k, all, how)? {
                 Ok(brep) => {
                     let all = Sheets {
@@ -332,9 +366,6 @@ fn taken_sewn(k: &mut Kernel, body: &Body, how: How) -> solidcore::Result<Out<(B
                 }
                 Err(e) => Ok(Err(e)),
             };
-        }
-        if let Err(e) = history::clear(&mut b) {
-            return Ok(Err(e));
         }
     }
     // the sheets as they came, to sew again: two alone share no seam with a third
@@ -591,99 +622,6 @@ fn touching_shells_sewn(
         put_in(k, &mut all, beside, None)?;
     }
     Ok(Some(all))
-}
-
-/// The faces, edges and vertices of `all`, solids that touch and were each sewn alone
-/// ([`touching_shells_sewn`]), listed in the order that sewing `b`, the body they came from, as a
-/// whole gives them; whether they are. Of two walls that lie on each other a pick by a point means
-/// the first listed, so a design saved before the solids were told apart keeps the one it had.
-///
-/// The whole sewing gives the order and nothing else: shape and refusals are `all`'s. An entity is
-/// known in both by its tag ([`history::tag_all`]), an edge or vertex sewn from several by the first
-/// of them. `all` keeps its own order, of everything, where the whole is not sewn or one entity is
-/// not found in it.
-fn listed_as_sewn_whole(
-    k: &mut Kernel,
-    all: &mut Brep,
-    b: Brep,
-    how: How,
-) -> solidcore::Result<bool> {
-    let how = How {
-        cover: false,
-        imported: false,
-        ..how
-    };
-    // a sewing tried for its order alone is no refusal of this one
-    let noted = note();
-    let whole = unless_stopped(sewn(k, b, how, &[]));
-    note_back(noted);
-    let Some(Ok(Sheets { brep: whole, .. })) = whole? else {
-        return Ok(false);
-    };
-    let faces = listed_as(
-        all,
-        all.face_list(),
-        &whole,
-        whole.face_list(),
-        EntityRef::Face,
-    );
-    let edges = listed_as(
-        all,
-        all.edge_list(),
-        &whole,
-        whole.edge_list(),
-        EntityRef::Edge,
-    );
-    let vertices = listed_as(
-        all,
-        all.vertex_list(),
-        &whole,
-        whole.vertex_list(),
-        EntityRef::Vertex,
-    );
-    let (Some(faces), Some(edges), Some(vertices)) = (faces, edges, vertices) else {
-        return Ok(false);
-    };
-    // a face is never sewn from two, so each has one of its own there
-    let one_each = faces.len() == whole.face_list().len()
-        && faces
-            .iter()
-            .enumerate()
-            .all(|(at, &(place, _))| at == place);
-    if !one_each {
-        return Ok(false);
-    }
-    all.set_face_list(faces.into_iter().map(|(_, f)| f).collect())?;
-    all.set_edge_list(edges.into_iter().map(|(_, e)| e).collect())?;
-    all.set_vertex_list(vertices.into_iter().map(|(_, v)| v).collect())?;
-    Ok(true)
-}
-
-/// `ids`, entities of `all`, by the place in `theirs`, those of `whole`, of the first that carries
-/// one of its tags; `None` where one has no such place.
-fn listed_as<T: Copy>(
-    all: &Brep,
-    ids: &[T],
-    whole: &Brep,
-    theirs: &[T],
-    entity: fn(T) -> EntityRef,
-) -> Option<Vec<(usize, T)>> {
-    let mut places: BTreeMap<usize, usize> = BTreeMap::new();
-    for (place, &id) in theirs.iter().enumerate() {
-        for tag in history::tags(whole, entity(id)) {
-            places.entry(tag).or_insert(place);
-        }
-    }
-    let place = |id: T| {
-        let tags = history::tags(all, entity(id));
-        tags.iter().filter_map(|tag| places.get(tag)).min().copied()
-    };
-    let mut listed = ids
-        .iter()
-        .map(|&id| Some((place(id)?, id)))
-        .collect::<Option<Vec<_>>>()?;
-    listed.sort_by_key(|&(place, _)| place);
-    Some(listed)
 }
 
 /// `piece` put in `all`, unsewn, its outer space being the region `outside` of `all` (`None`: the
@@ -2999,71 +2937,6 @@ mod tests {
                         sewn.map(|(b, closed)| (b.volume(1e-6), closed))
                     );
                 }
-            }
-        }
-    }
-
-    /// Solids sewn each alone are listed as sewing them all in one go lists them, faces, edges and
-    /// vertices, so of two walls that lie on each other a pick means the same one either way.
-    #[test]
-    fn touching_solids_are_listed_as_sewn_in_one_go() {
-        all_fixes();
-        let wide = |z: f64, h: f64| block([0.0, 0.0, z], [20.0, 25.0, h]);
-        let cube = |x: f64, d: f64| block([x, 0.0, 0.0], [d, d, d]);
-        for (what, parts) in [
-            ("low on high", vec![wide(0.0, 6.0), wide(6.0, 9.0)]),
-            ("high on low", vec![wide(0.0, 12.0), wide(12.0, 5.0)]),
-            ("two cubes", vec![cube(0.0, 10.0), cube(10.0, 10.0)]),
-            ("a small cube", vec![cube(0.0, 10.0), cube(10.0, 5.0)]),
-            (
-                "three",
-                vec![wide(0.0, 5.0), wide(5.0, 7.0), wide(12.0, 3.0)],
-            ),
-            (
-                "rod in tube",
-                vec![tube(0.0, 5.0, 0.0, 9.0), tube(5.0, 8.0, 0.0, 9.0)],
-            ),
-        ] {
-            for last_first in [false, true] {
-                let loose = taken_apart(&parts, last_first);
-                let how = How {
-                    requested: true,
-                    apart: true,
-                    ..How::construction(1e-4)
-                };
-                let lists = |b: &Brep, entities: Vec<EntityRef>| -> Vec<usize> {
-                    let first = |e| history::tags(b, e).into_iter().min().unwrap();
-                    entities.into_iter().map(first).collect()
-                };
-                let faces = |b: &Brep| {
-                    let faces = b.face_list().iter().map(|&f| EntityRef::Face(f)).collect();
-                    lists(b, faces)
-                };
-                session::run("touching_solids_are_listed_as_sewn_in_one_go", |k| {
-                    let mut b = loose.lock();
-                    let Shells::Apart(shells) = shells_apart(k, &mut b, how.tolerance)? else {
-                        panic!("{what}, last first {last_first}: not told apart");
-                    };
-                    history::tag_all(&mut b).unwrap();
-                    let whole = brep_copy(k, &b)?;
-                    let whole = sewn(k, whole, how, &[])?.unwrap().brep;
-                    let mut all = touching_shells_sewn(k, &mut b, shells, how)?.unwrap();
-                    let copy = brep_copy(k, &b)?;
-                    let own = faces(&all);
-                    let taken = listed_as_sewn_whole(k, &mut all, copy, how)?;
-                    assert!(taken, "{what}, last first {last_first}: kept its own order");
-                    assert_eq!(
-                        faces(&all),
-                        faces(&whole),
-                        "{what}, last first {last_first}"
-                    );
-                    println!(
-                        "{what}, last first {last_first}: changed {}",
-                        own != faces(&all)
-                    );
-                    Ok(())
-                })
-                .unwrap();
             }
         }
     }

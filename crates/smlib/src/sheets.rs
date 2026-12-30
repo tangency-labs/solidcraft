@@ -54,6 +54,17 @@ impl Brep {
         r
     }
 
+    /// This body sewn as a whole, as [`Brep::stitch_at_requested_tolerance`] (without `requested`,
+    /// [`Brep::stitch_copy`]) would without telling solids apart whose faces lie on each other, for
+    /// the order it gives their faces. `None` where that call tells none apart, and where the whole
+    /// is refused.
+    pub fn stitch_whole(&self, tolerance: f64, requested: bool, sheets: bool) -> Result<Option<Brep>> {
+        let r = core::merge::stitch_whole(self.core(), tolerance, requested, sheets).map(|b| b.map(Brep::made_core));
+        let args = || json!({"tolerance": tolerance, "requested": requested, "sheets": sheets});
+        trace::call("stitch_whole", &[self], &r, |b| b.iter().map(|b| b.id).collect(), args);
+        r
+    }
+
     /// Where a solid of this sewn body cuts into another
     /// ([`solidcore_ops::stitch::solids_that_cross`]).
     pub fn solids_that_cross(&self) -> Result<Option<[f64; 3]>> {
