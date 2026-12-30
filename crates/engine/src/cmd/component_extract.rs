@@ -997,7 +997,7 @@ fn shareable(s: &Session, c: u64) -> bool {
 
 /// The bodies `after` has that `before` did not have the same, and those it lost: what a feature
 /// built, changed, moved to another component or used up.
-fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
+pub(in crate::cmd) fn touched(doc: &Document, before: &ModelState, after: &ModelState) -> BTreeSet<String> {
     // Each state's bodies by name, the first of a name kept, as `ModelState::body` finds it: a
     // search along the state for every body made each call cost the square of the bodies.
     fn by_name(state: &ModelState) -> std::collections::HashMap<&str, &ModelBody> {
@@ -1891,7 +1891,7 @@ fn sentence(e: EngineError) -> String {
 /// under that path or another name for it. A link the design-path rule refuses (a network
 /// location, a device) is compared by its text alone, so nothing connects to it.
 pub(in crate::cmd) fn file_in_use(s: &Session, file: &Path) -> Option<String> {
-    let own = s.path.as_deref();
+    let own = s.design_path();
     if own.is_some_and(|own| same_file(Path::new(own), file)) {
         return Some("choose another file than this design's own".to_string());
     }
@@ -2172,7 +2172,9 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             .doc
             .links
             .iter()
-            .filter(|(_, l)| l.configuration.is_none() && same_link_target(&link_target(&resolve(s.path.as_deref(), &l.path)), &target))
+            .filter(|(_, l)| {
+                l.configuration.is_none() && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &l.path)), &target)
+            })
             .map(|(c, _)| *c)
             .collect();
         let existing = to_file.iter().copied().min_by_key(|c| kept_refusal(s, *c).is_some());

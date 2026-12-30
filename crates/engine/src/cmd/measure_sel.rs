@@ -15,7 +15,7 @@ use super::measure_shape::{Shape, Slot, add_round, centre};
 use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
 use crate::schema::inspect::{
-    EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
+    EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, PartOffsets, Spacing,
     SpacingPattern,
 };
 use crate::{Result, Sel, Session};
@@ -1670,6 +1670,7 @@ pub(super) fn measure_items(
             out.center_delta = Some((c.to - c.from).into());
         }
         out.measure = Some(if c.is_some() { MeasureKind::Center } else { MeasureKind::Min });
+        out.part_offsets = part_offsets(s, &world, &sels, &out);
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
             let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
@@ -1691,6 +1692,54 @@ fn is_mesh_item(st: &solidcraft_doc::ModelState, item: &Item) -> bool {
         Some(Exact::Body { body } | Exact::Faces { body, .. } | Exact::Edges { body, .. }) => st.body(body).is_some_and(|b| b.body.is_mesh()),
         _ => false,
     }
+}
+
+/// Two bodies may belong to one part. Two copies of it, even if coincident,
+/// have different paths. Body names alone cannot tell which frame to use.
+fn part_offsets(s: &Session, world: &solidcraft_doc::ModelState, sels: &[Sel], out: &MeasuredItems) -> Option<PartOffsets> {
+    let [Sel::Face { body: a, .. }, Sel::Face { body: b, .. }] = sels else { return None };
+    if s.doc.occurrences.is_empty() {
+        return None;
+    }
+    let paths = solidcraft_doc::world_body_paths(&s.doc, &s.model.state());
+    // A stand-in for a section cut adds a body with no occurrence.
+    if paths.len() != world.bodies.len() {
+        return None;
+    }
+    let path_of = |name: &str| {
+        let mut matches = world.bodies.iter().zip(&paths).filter(|(body, _)| body.name == name);
+        let (_, path) = matches.next()?;
+        matches.next().is_none().then_some(path)
+    };
+    let path = path_of(a)?;
+    if path.is_empty() || (a != b && path_of(b)? != path) {
+        return None;
+    }
+    // Include pending moves and parents, but not a body's own modelling offset.
+    let placed = s.shown_occurrence_placement(path).ok()?;
+    if ![a, b].iter().all(|name| placed.bodies.iter().any(|body| &body.world == *name)) {
+        return None;
+    }
+    offsets_in_part(placed.path, placed.name, &placed.world, out)
+}
+
+fn offsets_in_part(path: Vec<u64>, name: String, frame: &solidcraft_doc::Mat, out: &MeasuredItems) -> Option<PartOffsets> {
+    if !solidcraft_doc::is_composed_placement(frame, path.len()) {
+        return None;
+    }
+    let inverse = solidcraft_doc::mat_inverse(&solidcraft_doc::exact_placement(frame)?)?;
+    // Rotate the signed displacement, so the translation cannot change a distance.
+    let local = |delta: [f64; 3]| {
+        let v = solidcraft_doc::apply_vector(&inverse, delta.into());
+        v.is_finite().then_some(v.into())
+    };
+    let delta = out.delta.and_then(local);
+    let max_delta = out.max_delta.and_then(local);
+    let center_delta = out.center_delta.and_then(local);
+    if delta.is_none() && max_delta.is_none() && center_delta.is_none() {
+        return None;
+    }
+    Some(PartOffsets { path, name, delta, max_delta, center_delta })
 }
 
 impl MeasuredItems {
