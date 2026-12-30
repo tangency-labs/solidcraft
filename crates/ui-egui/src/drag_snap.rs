@@ -58,9 +58,9 @@ impl Snap {
 }
 
 /// Snap distances, in screen pixels.
-const POINT_PX: f64 = 8.0;
+pub(crate) const POINT_PX: f64 = 8.0;
 const CURVE_PX: f64 = 6.0;
-const ALIGN_PX: f64 = 6.0;
+pub(crate) const ALIGN_PX: f64 = 6.0;
 /// Maximum distance from the mouse cursor for a drag snap candidate to activate.
 const CURSOR_PX: f64 = 24.0;
 
@@ -474,7 +474,8 @@ pub fn moving_points<'a>(sk: &Sketch, entities: impl IntoIterator<Item = &'a str
                 vec![p]
             } else {
                 match sk.curve_index(entity).and_then(|c| sk.curves.get(c)) {
-                    // Only lines slide whole; a circle or arc grabbed on its edge changes its radius.
+                    // Only lines slide whole; a circle or arc grabbed on its edge changes its radius (or,
+                    // with the radius held, moves its centre, which is not snapped here).
                     Some(c) if matches!(c.kind, CurveKind::Line { .. }) => c.kind.point_ids(),
                     _ => Vec::new(),
                 }

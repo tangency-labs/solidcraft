@@ -704,21 +704,13 @@ pub fn relaunch_with_version_compat() -> Result<bool, String> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-/// Windows with OpenGL without a child surface host (e.g. eframe runner): the window keeps the
-/// system title bar (#2063). The window without OS decorations keeps its caption style while
-/// having no frame, and some OpenGL drivers (older Intel HD/UHD) then show the picture a caption's
-/// height lower than the window, so it no longer lines up with the pointer. With `child_surface_host`
-/// (our own runner), the OpenGL surface lives inside a borderless child `HWND` (`native_frame`),
-/// avoiding the offset while keeping the application bar as the title bar.
-/// `backends` are the ones wgpu starts: OpenGL alone is decided before the window opens.
-pub fn system_title_bar(windows: bool, backends: eframe::wgpu::Backends, child_surface_host: bool) -> bool {
-    use eframe::wgpu::Backends;
-    windows && !child_surface_host && backends.contains(Backends::GL) && !backends.intersects(Backends::DX12 | Backends::VULKAN)
-}
-
 /// Windows with OpenGL, decided once the window is open: the adapter wgpu picked draws with
-/// `backend`. When `child_surface_hosted` is false (eframe runner, or creating the borderless
-/// child `HWND` failed), an OpenGL window switches to the system title bar (#22530, #2063).
+/// `backend`. The OpenGL surface lives inside a borderless child `HWND` (`native_frame`), so the
+/// application bar stays the title bar. When that child could not be made (`child_surface_hosted`
+/// is false), the window switches to the system title bar (#22530, #2063): without OS decorations
+/// it keeps its caption style while having no frame, and some OpenGL drivers (older Intel HD/UHD)
+/// then show the picture a caption's height lower than the window, so it no longer lines up with
+/// the pointer.
 pub fn system_title_bar_for_adapter(windows: bool, backend: eframe::wgpu::Backend, child_surface_hosted: bool) -> bool {
     windows && !child_surface_hosted && backend == eframe::wgpu::Backend::Gl
 }
@@ -1493,7 +1485,13 @@ mod tests {
             });
             let writers: Vec<_> = [&long, &short, &long, &short]
                 .into_iter()
-                .map(|kv| s.spawn(|| (0..40).for_each(|_| crate::settings_file::save(&path, kv))))
+                .map(|kv| {
+                    s.spawn(|| {
+                        for _ in 0..40 {
+                            crate::settings_file::save(&path, kv);
+                        }
+                    })
+                })
                 .collect();
             writers.into_iter().for_each(|w| w.join().unwrap());
             saving.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1514,7 +1512,8 @@ mod tests {
         let path = d.join("app.ron");
         // A folder with something in it can't be replaced by a file, so every rename fails.
         std::fs::create_dir_all(path.join("inside")).unwrap();
-        crate::settings_file::save(&path, &std::collections::HashMap::from([("k".to_string(), "v".to_string())]));
+        let saved = crate::settings_file::save(&path, &std::collections::HashMap::from([("k".to_string(), "v".to_string())]));
+        assert!(!saved, "the save says it failed");
         assert!(path.join("inside").is_dir(), "what was there stays");
         let names: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names, ["app.ron"], "no temporary files are left");
@@ -1552,28 +1551,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[test]
-    fn only_opengl_on_windows_without_child_host_gets_the_system_title_bar() {
-        use eframe::wgpu::Backends;
-        assert!(system_title_bar(true, Backends::GL, false));
-        assert!(!system_title_bar(true, Backends::GL, true), "child surface host keeps SolidCraft's title bar");
-        for b in [Backends::DX12, Backends::VULKAN, Backends::DX12 | Backends::GL, Backends::VULKAN | Backends::GL, Backends::all()] {
-            assert!(!system_title_bar(true, b, false), "{b:?}");
-            assert!(!system_title_bar(true, b, true), "{b:?}");
-        }
-        for b in [Backends::GL, Backends::VULKAN, Backends::METAL] {
-            assert!(!system_title_bar(false, b, false), "{b:?}");
-            assert!(!system_title_bar(false, b, true), "{b:?}");
-        }
-    }
-
     /// #22530: the standard startup starts every backend, and the adapter it then picks on an
-    /// older Intel GPU is OpenGL; without a hosted child surface (eframe or child creation failure)
+    /// older Intel GPU is OpenGL; without a hosted child surface (its creation failed)
     /// that window gets the system title bar too, while a hosted child surface keeps ours.
     #[test]
     fn an_opengl_adapter_picked_among_all_backends_gets_the_system_title_bar_only_without_child_host() {
-        use eframe::wgpu::{Backend, Backends};
-        assert!(!system_title_bar(true, Backends::all(), false), "decided only once the adapter is known");
+        use eframe::wgpu::Backend;
         assert!(system_title_bar_for_adapter(true, Backend::Gl, false));
         assert!(!system_title_bar_for_adapter(true, Backend::Gl, true), "hosted child surface avoids the caption offset");
         for b in [Backend::Dx12, Backend::Vulkan, Backend::Metal, Backend::BrowserWebGpu, Backend::Noop] {

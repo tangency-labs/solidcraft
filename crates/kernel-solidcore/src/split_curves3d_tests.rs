@@ -115,6 +115,91 @@ fn an_arc_on_the_sheet_halves_it() {
     assert!(rel(a[0], whole() / 2.0) < 1e-6 && rel(a[1], whole() / 2.0) < 1e-6, "{a:?}");
 }
 
+/// The sheet's cross-section at y = 15 as a 3D arc that stops 0.005 mm short of each straight
+/// edge (#37174): lengthened to the edges, the cut is one edge. The sheet's two straight edges are
+/// each cut in two, its two end arcs stay, and the cut is one: 7 edges. An arc stopping 1 mm short
+/// on purpose is carried on by a line as before, so its cut is three edges: 9. Both halve the sheet.
+#[test]
+fn an_arc_stopping_just_short_of_the_edges_cuts_as_one_edge() {
+    let s = sheet();
+    for (short, edges) in [(0.005, 7), (1.0, 9)] {
+        let t = half() - short / R;
+        let a = Vec3::new(-R * t.det_sin(), 15.0, R * t.det_cos() - 21.0);
+        let arc = vec![PathSeg::Arc { a, center: Vec3::new(0.0, 15.0, -21.0), axis: Vec3::Y, angle: 2.0 * t }];
+        let split = split_by(&s, &[0], vec![arc], None).unwrap();
+        assert_eq!(split.face_count(), 2, "{short} mm short");
+        assert_eq!(split.edge_count(), edges, "{short} mm short");
+        let a = areas(&split);
+        assert!(rel(a[0], whole() / 2.0) < 1e-6 && rel(a[1], whole() / 2.0) < 1e-6, "{a:?}");
+    }
+}
+
+/// A 3D quadratic span on a box's 40 × 30 top from x = 0.005 to 39.995, short of both side edges
+/// (#37174). Its x runs evenly and y = 5 + 20 t (1 − t), so its own extension reaches the edges:
+/// the box's 12 edges, the two side edges each cut in two, and one cut make 15. Under it lie
+/// 39.99 · (5 + 20 / 6) = 333.25 mm² and 0.005 · 5 at each end: 333.30 mm².
+#[test]
+fn a_spline_stopping_just_short_of_the_edges_cuts_as_one_edge() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let top = b.face_within(Vec3::new(20.0, 15.0, 20.0), 1e-6).unwrap().unwrap();
+    let ctrl = [
+        HPoint::weighted(Vec3::new(0.005, 5.0, 20.0), 1.0),
+        HPoint::weighted(Vec3::new(20.0, 15.0, 20.0), 1.0),
+        HPoint::weighted(Vec3::new(39.995, 5.0, 20.0), 1.0),
+    ];
+    let spline = vec![PathSeg::Bezier(SpaceBezier::new(&ctrl).unwrap())];
+    let tool = curves3d_tool(&b, &[top], vec![spline], None).unwrap();
+    let (split, from) = split_faces_with_map(&b, &[top], &tool).unwrap();
+    assert_eq!(split.face_count(), 7);
+    assert_eq!(split.edge_count(), 15);
+    let form = split.ops_body().unwrap();
+    let mut a: Vec<f64> =
+        (0..split.face_count()).filter(|f| from.get(*f) == Some(&top)).map(|f| form.0.face_area(&form.1, f, 1e-9).unwrap()).collect();
+    a.sort_by(f64::total_cmp);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(rel(a[0], 333.3) < 1e-5 && rel(a[1], 1200.0 - 333.3) < 1e-5, "{a:?}");
+}
+
+/// Ends of a spline on a box's 40 × 30 top that the full padding does not suit (#37174).
+///
+/// The first curve's end slows down: its last span runs x = 0, 39.945, 39.995 in control points,
+/// so carried on it turns back at x = 39.99506, before the edge. It is left as it is and continued
+/// by the line along its end, which makes one more edge: 12 + 2 + 2 = 16. With `u = 1 - t` it lies
+/// `0.1 · u²` below y = 15 and `dx = 2 (39.945 · u + 0.05 · t) du`, so the area under it is
+/// `15 · 39.995 - 0.1 · (39.945 / 2 + 0.05 / 6) = 597.92692`, and the line adds `0.005 · 15 =
+/// 0.075`. It bends to a radius of 0.05 at its end, where it is slowest; a radius near the
+/// tolerance the kernel's check takes for a kink.
+///
+/// The second ends in a span only 0.01 long, which can be carried on by its own length and no
+/// further: enough for the 0.005 to the edge. A line and that span cut: 12 + 2 + 2 = 16 again, with
+/// no third piece.
+#[test]
+fn a_short_end_is_lengthened_only_where_its_own_curve_reaches_the_edge() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let top = b.face_within(Vec3::new(20.0, 15.0, 20.0), 1e-6).unwrap().unwrap();
+    let span = |points: [[f64; 2]; 3]| {
+        let ctrl = points.map(|[x, y]| HPoint::weighted(Vec3::new(x, y, 20.0), 1.0));
+        PathSeg::Bezier(SpaceBezier::new(&ctrl).unwrap())
+    };
+    let cut = |wire: Vec<PathSeg>| {
+        let tool = curves3d_tool(&b, &[top], vec![wire], None).unwrap();
+        split_faces_with_map(&b, &[top], &tool).unwrap()
+    };
+    let (split, from) = cut(vec![span([[0.0, 14.9], [39.945, 15.0], [39.995, 15.0]])]);
+    assert_eq!((split.face_count(), split.edge_count()), (7, 16));
+    let form = split.ops_body().unwrap();
+    let least = (0..split.face_count())
+        .filter(|f| from.get(*f) == Some(&top))
+        .map(|f| form.0.face_area(&form.1, f, 1e-9).unwrap())
+        .fold(f64::INFINITY, f64::min);
+    assert!(rel(least, 598.001_917) < 1e-6, "{least}");
+
+    let to = Vec3::new(39.985, 14.999, 20.0);
+    let line = PathSeg::Line { a: Vec3::new(0.0, 14.0, 20.0), b: to };
+    let (split, _) = cut(vec![line, span([[39.985, 14.999], [39.99, 15.0], [39.995, 15.0]])]);
+    assert_eq!((split.face_count(), split.edge_count()), (7, 16));
+}
+
 /// A closed 3D circle of radius 5 on a box's top, swept along the top's normal (the default):
 /// the disc and the rest, the disc named inside the loop.
 #[test]
@@ -252,4 +337,101 @@ fn a_sweep_along_the_face_and_a_curve_that_misses_are_refused() {
     assert!(curves3d_tool(&s, &[0], vec![vec![]], None).is_err());
     let quarter = vec![PathSeg::Arc { a: Vec3::new(-20.0, 15.0, 0.0), center: Vec3::new(0.0, 15.0, -21.0), axis: Vec3::Y, angle: FRAC_PI_2 * 5.0 }];
     assert!(split_by(&s, &[0], vec![quarter], None).is_err(), "more than a turn");
+}
+
+/// A loop on the front of a cylinder of radius 40 and height 100: where the cylinder of radius
+/// `r` about the x axis at mid height meets the front, as `n` lines short enough to lie on it.
+fn loop_on_the_front(r: f64, n: usize) -> Vec<PathSeg> {
+    let at = |i: usize| {
+        let t = TAU * (i % n) as f64 / n as f64;
+        let (y, z) = (r * t.det_cos(), r * t.det_sin());
+        Vec3::new((1600.0 - y * y).sqrt(), y, 50.0 + z)
+    };
+    (0..n).map(|i| PathSeg::Line { a: at(i), b: at(i + 1) }).collect()
+}
+
+/// A closed curve lying on the front of a cylinder cuts one patch out of the side, not the same
+/// one out of the back as well (#37175). The patch is the polygon's seen along x, each strip
+/// stretched by 40 / sqrt(1600 − y²): ∫ 2 sqrt(15² − y²) · 40 / sqrt(1600 − y²) dy = 719.99 for
+/// the circle, less under 0.2 % for the polygon. The tool left as it was made still cuts both.
+#[test]
+fn a_loop_on_the_front_of_a_cylinder_leaves_the_back_whole() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
+    let side = b.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
+    let through = curves3d_tool(&b, &[side], vec![loop_on_the_front(15.0, 96)], Some(Vec3::X)).unwrap();
+    let held = curves3d_on_faces(&b, &[side], &through).unwrap().unwrap();
+    let SplitTool::Curves3d { wires } = &held else { panic!("a 3D curve tool") };
+    let [lo, hi] = wires[0].span.unwrap();
+    // The far side is nearest behind the loop's widest points, 2 sqrt(1600 − 225) away.
+    assert!((lo + (1600.0f64 - 225.0).sqrt()).abs() < 1e-6 && hi == f64::INFINITY, "{lo} {hi}");
+
+    let patches = |tool: &SplitTool| {
+        let (split, from) = split_faces_with_map(&b, &[side], tool).unwrap();
+        let pieces: Vec<usize> = (0..split.face_count()).filter(|f| from.get(*f) == Some(&side)).collect();
+        let form = split.ops_body().unwrap();
+        let mut a: Vec<(f64, usize)> = pieces.iter().map(|f| (form.0.face_area(&form.1, *f, 1e-9).unwrap(), *f)).collect();
+        a.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let faces: Vec<usize> = a.iter().map(|x| x.1).collect();
+        let sides = split_piece_sides(&split, &faces, tool).unwrap().sides;
+        (a.iter().map(|x| x.0).collect::<Vec<_>>(), sides, split)
+    };
+    let (areas, _, _) = patches(&through);
+    assert_eq!(areas.len(), 3, "swept through, the back is cut too: {areas:?}");
+    let (areas, sides, split) = patches(&held);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!(areas[0] < 719.99 && areas[0] > 719.99 * 0.998, "{areas:?}");
+    assert!(rel(areas[0] + areas[1], 80.0 * PI * 100.0) < 1e-6, "{areas:?}");
+    assert_eq!(sides, vec![vec![Some(true)], vec![Some(false)]], "the patch is inside the loop, the rest outside");
+    assert!(split.face_within(Vec3::new(-40.0, 0.0, 50.0), 1e-6).unwrap() == split.face_within(Vec3::new(-40.0, 0.0, 5.0), 1e-6).unwrap());
+}
+
+/// Only a closed curve on the faces that its sweep meets again gets a span: a circle on a flat
+/// top, an open line along the front of a cylinder and a loop held off it are swept as before.
+#[test]
+fn a_curve_that_needs_no_span_keeps_its_whole_sweep() {
+    let spanned =
+        |b: &Body, f: usize, w: Vec<PathSeg>| curves3d_on_faces(b, &[f], &curves3d_tool(b, &[f], vec![w], Some(Vec3::X)).unwrap()).unwrap().is_some();
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let end = b.face_within(Vec3::new(40.0, 15.0, 10.0), 1e-6).unwrap().unwrap();
+    let circle = vec![PathSeg::Arc { a: Vec3::new(40.0, 20.0, 10.0), center: Vec3::new(40.0, 15.0, 10.0), axis: Vec3::X, angle: TAU }];
+    assert!(!spanned(&b, end, circle));
+    let c = cylinder(Vec3::ZERO, Vec3::Z, 40.0, 100.0).unwrap();
+    let side = c.face_within(Vec3::new(40.0, 0.0, 50.0), 1e-6).unwrap().unwrap();
+    let line = vec![PathSeg::Line { a: Vec3::new(40.0, 0.0, 10.0), b: Vec3::new(40.0, 0.0, 90.0) }];
+    assert!(!spanned(&c, side, line));
+    let off = vec![PathSeg::Arc { a: Vec3::new(45.0, 20.0, 50.0), center: Vec3::new(45.0, 0.0, 50.0), axis: Vec3::X, angle: TAU }];
+    assert!(!spanned(&c, side, off));
+    // Corners on the cylinder, chords through it: no curve on the face, though its ends are.
+    let x = 79.0f64.sqrt();
+    let corners = [[40.0, 0.0, 20.0], [x, 39.0, 20.0], [x, 39.0, 80.0], [x, -39.0, 80.0], [x, -39.0, 20.0]].map(|[x, y, z]| Vec3::new(x, y, z));
+    let chords = (0..5).map(|i| PathSeg::Line { a: corners[i], b: corners[(i + 1) % 5] }).collect();
+    assert!(!spanned(&c, side, chords));
+    // Two rulings joined by arcs lie on it all the way round.
+    let arc = |a: [f64; 3], z: f64, axis: Vec3| PathSeg::Arc {
+        a: Vec3::new(a[0], a[1], a[2]),
+        center: Vec3::new(0.0, 0.0, z),
+        axis,
+        angle: 2.0 * 0.6f64.det_asin(),
+    };
+    let ruling = |y: f64, a: f64, b: f64| PathSeg::Line { a: Vec3::new(32.0, y, a), b: Vec3::new(32.0, y, b) };
+    let strip =
+        vec![arc([32.0, -24.0, 20.0], 20.0, Vec3::Z), ruling(24.0, 20.0, 80.0), arc([32.0, 24.0, 80.0], 80.0, -Vec3::Z), ruling(-24.0, 80.0, 20.0)];
+    assert!(spanned(&c, side, strip));
+}
+
+/// The circle along the top of a ring (major radius 30, minor 10) goes round it: cut only where it
+/// lies, the ring's side still divides (at the curve and the face's own seam), and the bottom,
+/// which the whole sweep cuts too, is left whole. The pieces add up to 4π² · 30 · 10.
+#[test]
+fn a_loop_round_a_ring_is_cut_along_its_top_only() {
+    let b = torus(Vec3::ZERO, 30.0, 10.0).unwrap();
+    assert_eq!(b.face_count(), 1);
+    let top = vec![PathSeg::Arc { a: Vec3::new(30.0, 0.0, 10.0), center: Vec3::new(0.0, 0.0, 10.0), axis: Vec3::Z, angle: TAU }];
+    let through = curves3d_tool(&b, &[0], vec![top], None).unwrap();
+    let on = curves3d_on_faces(&b, &[0], &through).unwrap().unwrap();
+    let (all, one) = (split_faces(&b, &[0], &through).unwrap(), split_faces(&b, &[0], &on).unwrap());
+    assert!(one.face_count() > 1 && one.face_count() < all.face_count(), "{} and {}", one.face_count(), all.face_count());
+    for s in [&all, &one] {
+        assert!(rel(areas(s).iter().sum(), 4.0 * PI * PI * 300.0) < 1e-6, "{:?}", areas(s));
+    }
 }

@@ -18,7 +18,8 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 | Length decimals | Stepper (56 wide, aria "Length decimals") with the live sample "12.50 mm" | `Prefs.length_decimals` | `2` | none | none | |
 | Angle decimals | Stepper (aria "Angle decimals") with the live sample "45.0 deg" | `Prefs.angle_decimals` | `1` | none | none | |
 | Parameter list rows | Stepper (aria "Rows") | `Prefs.parameter_list_rows` (5 to 200, `PARAMETER_LIST_ROWS`) | `50` | "The most parameters Down arrow lists in an empty expression box." | none | |
-| Step values with arrows and wheel | Checkbox | `Prefs.step_values` | `false` | "Up/Down and the wheel over a value field change its number." | none | |
+| Step values with arrows and wheel | Checkbox and segmented choice | `Prefs.step_values`, `Prefs.wheel_focused_only` | Both `false` | "Up/Down and the wheel over a value field change its number." | none | When enabled, choose On hover or Focused only. Focused only requires the pointer over the field being edited. |
+| Key for fine steps | Segmented choice Alt, Shift, Ctrl, under the stepping row | `Prefs.fine_step_key` | `alt` | "Hold it for steps ten times smaller. Shift makes them ten times larger." | none | Shown with stepping off too, as the dimension window always steps. With Shift chosen, Alt makes the larger steps (#37117). |
 | Show values beside their handles | Checkbox | `Prefs.value_boxes_in_view` | `true` | "Extrude's Distance, Fillet's Radius... as a box in the view." | none | |
 
 ## Orientation
@@ -41,6 +42,12 @@ profile" tag. Source today: Design page (`prefs/design.rs`).
 | Origin plane names | Segmented: "XY . XZ . YZ" / "Top . Front . Right" | `Prefs.origin_plane_names` (`OriginPlaneNames`: Xyz, TopFrontRight) | Xyz | none | none | Moves from Interface. |
 | Origin visibility | Segmented: Shown, Automatic, Hidden | `Prefs.hide_origin` (`OriginDisplay`) | Automatic: hides as the first sketch starts or the first body is made | none | none | |
 | Origin axes across the whole view | Checkbox | `Prefs.origin_axes_across_view` | `false` | "Draw the X, Y and Z origin axes through the origin to the edges of the view, in both directions. Off: short axes at the origin." | none | Off by default: short solid-then-dashed axes. Also available in the bottom bar's Display menu. |
+
+## Drawings
+
+| Label | Control | Edits | Default | Hover | Figure | Notes |
+|---|---|---|---|---|---|---|
+| Say when an opened drawing uses the other projection | Checkbox | `Prefs.warn_other_projection` | `false` | "First and third angle put the side views on opposite sides. A drawing read the wrong way gives a mirrored part." | none | Compares with Projection of new drawings. Once for each drawing while its design is open. |
 
 ## Linked designs
 

@@ -4,7 +4,7 @@ use super::{
     ExportScope, ExportSpec, FormatReader, FormatSpec, FormatWriter, ImportSpec, ImportTarget, Imported, ReadOptions, Role, SourceFile, WriteKind,
     WriteRequest,
 };
-use crate::{MeshFailures, Result};
+use crate::{MeshFailures, PartsAs, Result};
 
 pub static FORMAT: FormatSpec = FormatSpec {
     id: "3mf",
@@ -57,11 +57,13 @@ impl FormatWriter for Writer {
         // The Save As Mesh dialog passes every body the user selected, including Select All.
         // Reject an incomplete selection before a caller writes the file.
         let failures = if what.bodies.is_empty() { MeshFailures::KeepSuccessfulBodies } else { MeshFailures::RequireAllSelected };
-        let (items, notes) = crate::per_placed_body(&sel, failures, |b, body| crate::mesh_object(b, body, self.tagged, what.quality))?;
-        let (kept, objects): (Vec<_>, Vec<_>) = items.into_iter().unzip();
-        let index = |n: &String| kept.iter().position(|b| &b.name == n);
+        // Face tags promise a mesh per body with no transform (docs/formats/3mf-face-tags.md),
+        // and a file sent to a slicer keeps each body an object of its own mesh (#28199).
+        let share = !self.tagged && what.parts_as == PartsAs::Components;
+        let (objects, copies, notes) = crate::threemf_objects(&sel, failures, self.tagged, share, what.quality)?;
+        let index = |n: &String| objects.iter().position(|o| &o.name == n);
         let parts: Vec<(String, Vec<usize>)> = what.parts.iter().map(|(p, names)| (p.clone(), names.iter().filter_map(index).collect())).collect();
-        let bytes = crate::write_3mf_parts_as(&objects, &parts, &crate::threemf_metadata(what.meta), what.thumbnail, what.parts_as)?;
+        let bytes = crate::threemf::write_3mf_placed(&objects, &copies, &parts, &crate::threemf_metadata(what.meta), what.thumbnail, what.parts_as)?;
         Ok((bytes, notes))
     }
 }
