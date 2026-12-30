@@ -545,6 +545,31 @@ token = (Path.home() / ".local/share/solidcraft/control/7878.token").read_text()
 sock.sendall((json.dumps({"id": 1, "method": "ui.inspect", "params": {}, "token": token}) + "\n").encode())
 ```
 
+#### Access for a second user
+
+An MCP client can run as another user on the same computer, for example under a service account.
+That user can't read the token file. An ACL entry that lets them in doesn't last: each start sets
+the folder back to `0700` and writes a new `0600` file, which masks the entry. A folder that
+`SOLIDCRAFT_CONTROL_DIR` names is treated the same way.
+
+Give both users the same token instead. It keeps working when the app restarts:
+
+1. Make one token, for example with `openssl rand -hex 32`. The app ignores a token shorter than
+   32 characters and makes its own.
+2. Start the app with `SOLIDCRAFT_CONTROL_TOKEN` set to that token.
+3. Start the other user's client with `SOLIDCRAFT_CONTROL_TOKEN` set to the same token, and name
+   the app's port: `solidcraft-cli mcp --connect 127.0.0.1:PORT`. Without `--connect` the client
+   doesn't find the app and runs a session of its own.
+
+Whoever has the token controls the app, and can read and write files through it as the app's user.
+Give each user their own copy in a file that only they can read (`0600`). Don't put it on a command
+line, which other users can see. To end the access, change the token and restart the app.
+
+The two users also need a shared folder for files. `screenshot` without a `path` fails, because the
+app can't write to the client's private scratch folder. Make a folder where both users can read and
+write each other's files, start the client with `--allow-path DIR`, and give `screenshot` a `path`
+in that folder.
+
 ### Limits
 
 The channel is untrusted input. A request line may be at most 16 MiB; a longer one is answered

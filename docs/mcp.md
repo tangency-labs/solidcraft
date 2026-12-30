@@ -245,7 +245,9 @@ even when the setting is off. With the setting off and no flag, the app listens 
 Bridged, the server finds the app's control token in the token file the app wrote for that port
 ([control-protocol.md](control-protocol.md#token)); `--token T` or `SOLIDCRAFT_CONTROL_TOKEN` give
 it explicitly when the app runs in a sandbox whose data folder the server can't see (prefer the
-variable: command-line arguments are visible to other users in the process list).
+variable: command-line arguments are visible to other users in the process list). A client that
+runs as another user needs the variable too
+([Access for a second user](control-protocol.md#access-for-a-second-user)).
 
 A bridged server starts even when no app listens on that port yet, so an MCP client that
 launches it before the app (or after the app was closed) keeps its tools. The server's
