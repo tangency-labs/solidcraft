@@ -1171,11 +1171,18 @@ fn sketch_move_drag(
     }
     let v0: [f64; 4] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let arrow_from = match g.handle {
+        crate::gizmo::Handle::Axis(axis) if axis < 3 => v0.get(axis).copied(),
+        _ => None,
+    };
     let fmt_drag = |mm: f64| {
         if crate::tool_modifiers::manipulator_free() {
-            format_len(&app.session.doc, mm)
-        } else {
-            format_len_triad_drag(&app.session.doc, mm, snap_step(app.cam.half_height(), grid_ctx), app.preferences.length_decimals)
+            return format_len(&app.session.doc, mm);
+        }
+        let step = snap_step(app.cam.half_height(), grid_ctx);
+        match arrow_from {
+            Some(from) => format_len_arrow_drag(&app.session.doc, from, mm, step, app.preferences.length_decimals),
+            None => format_len_triad_drag(&app.session.doc, mm, step, app.preferences.length_decimals),
         }
     };
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, three_d, .. }) = &mut d.kind else { return };
@@ -1253,6 +1260,14 @@ pub(crate) fn format_len_triad_drag(doc: &solidcraft_engine::doc::Document, v: f
     let trimmed = number.trim_end_matches('0').trim_end_matches('.');
     let clean = if trimmed == "-0" || trimmed.is_empty() { "0" } else { trimmed };
     format!("{clean} {unit}")
+}
+
+/// [`format_len_triad_drag`] for a drag along one arrow from `from`. A start with more digits than
+/// that writes (a typed distance) keeps them: the drag adds whole steps to it (#44496).
+pub(crate) fn format_len_arrow_drag(doc: &solidcraft_engine::doc::Document, from: f64, v: f64, step: f64, decimals: u8) -> String {
+    let start = format_len_triad_drag(doc, from, step, decimals);
+    let kept = doc.eval(&start, ValueKind::Length).is_ok_and(|mm| (mm - from).abs() < 1e-9);
+    if kept { format_len_triad_drag(doc, v, step, decimals) } else { format_len(doc, v) }
 }
 
 pub(crate) fn format_len(doc: &solidcraft_engine::doc::Document, v: f64) -> String {
@@ -1628,7 +1643,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // An offset plane shows where it will be: at the distance, or through the picked point.
-    if let Some((at, n)) = offset_plane_shown(app, d, base, dir)
+    if !d.previews()
+        && let Some((at, n)) = offset_plane_shown(app, d, base, dir)
         && let Some(q) = offset_plane_quad(proj, at, n, half_height * 0.25)
     {
         painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.2, t.origin_plane_edge)));
@@ -5276,11 +5292,11 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
     // A construction plane's or axis's dialog: the way each plane it makes or moves faces, or
     // each axis points, so Reverse normal or Reverse direction shows what it turns (#30164).
     if d.command().is_some_and(crate::dialogs::reversible) {
-        // Offset Plane has no preview of the model: its new plane is drawn from the window's
+        // A plain Offset Plane has no model preview. Its new plane is drawn from the window's
         // values (`draw`), and its arrow from the same.
         // Its arrow stands beside the Distance arrow, inside the outline, toward the left of the
         // screen: the Distance box sits right of the plane's point, so the two never overlap.
-        if matches!(d.kind, Kind::OffsetPlane { .. }) {
+        if matches!(d.kind, Kind::OffsetPlane { .. }) && !d.previews() {
             let shown = anchor(app, d).and_then(|(base, dir)| offset_plane_shown(app, d, base, dir));
             return shown
                 .and_then(|(at, n)| {

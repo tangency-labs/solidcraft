@@ -2267,10 +2267,18 @@ fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
 /// exact curve, then at the point the name found: a pick at an end of the edge (a corner of the
 /// panel) is as near the edge beside it, and read there it could take that one, whatever the name
 /// said. The middle is read only where the body's edge of that index passes through the point the
-/// name found (the mesh's edges are the B-rep's, in its order).
+/// name found (the mesh's edges are the B-rep's, in its order), and only when it lies between the
+/// ends of the free edge there: at an end (the named edge spans both halves of a doubled sheet,
+/// and the middle is their seam) the picked point picks the half.
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
     let (mid, at) = named_edge_at(st, sk, name, near)?;
-    mid.and_then(|mid| sk.free_edge_at(mid).ok().flatten()).or_else(|| sk.free_edge_at(at).ok().flatten())
+    if let Some(mid) = mid
+        && let Ok(Some(edge)) = sk.free_edge_at(mid)
+        && !sk.free_edge_end_at(&edge, mid)
+    {
+        return Some(edge);
+    }
+    sk.free_edge_at(at).ok().flatten()
 }
 
 /// Refuses an edge flange's pick at `p`, by its saved `name` where it has one, that is on an edge
@@ -2514,7 +2522,7 @@ fn convert_to_sheet(
     let none = vec![None; source.body.face_count()];
     let before = match &plain {
         Some((p, traced)) => {
-            crate::lineage::SheetBefore { name: &mb.name, body: &p.body, faces: p.body.face_count(), parts: &none, made: Some(traced) }
+            crate::lineage::SheetBefore { name: &mb.name, body: &p.body, model: &mb, faces: p.body.face_count(), parts: &none, made: Some(traced) }
         }
         None => crate::lineage::SheetBefore::found(&mb, &none),
     };
@@ -3882,6 +3890,7 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
     let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
+    sk.mirror_join = None;
     st.surface_sheets.set(i, sk);
     Ok(())
 }
@@ -4213,6 +4222,22 @@ fn sheet_eval_ending(
                 }
                 picks.push((edge, runs));
                 place.push(k);
+            }
+            // A named edge of the joined body can span both halves of a doubled sheet, while the
+            // sheet's free edges are each half's own: bending there bends only the half picked.
+            for (k, (edge, _)) in picks.iter().enumerate() {
+                let Some(name) = f.edge_names.get(k).filter(|n| !n.is_empty()) else { continue };
+                let Some((Some(mid), _)) = named_edge_at(st, &before, name, edges[k].point.0) else { continue };
+                if before.free_edge_end_at(edge, mid) {
+                    let at = edges[k].point.0;
+                    append_warning(
+                        warning,
+                        format!(
+                            "the edge at ({:.3}, {:.3}, {:.3}) is shared with the mirrored half: this flange bends only the half it was picked on",
+                            at.x, at.y, at.z
+                        ),
+                    );
+                }
             }
             // The corner relief these flanges ask for in place of the rule's, at the corners
             // their bends make.
@@ -4808,10 +4833,7 @@ fn sheet_eval_ending(
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
                 if let (Some(at), false) = (fixed, *refold) {
-                    let flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
-                    let p = flat.inverse().point(at.0);
-                    sk.flat = flat;
-                    sk.held = Some(Vec2::new(p.x, p.y));
+                    sk.hold_flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
                 }
                 sk.unfolded = !*refold;
             }

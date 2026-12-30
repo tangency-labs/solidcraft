@@ -3206,7 +3206,7 @@ fn ui_view_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg
 
 /// Commands that require the design tab to be active (window chrome, tab switches, file loaders,
 /// viewport picking, live playback, or foreground GPU render workspace preparation).
-fn background_only_refusal(id: &str) -> Option<String> {
+pub(crate) fn background_only_refusal(id: &str) -> Option<String> {
     let foreground_only = solidcraft_engine::panels::commands::is_command(id)
         || LOADS_A_FILE.contains(&id)
         || SWITCHES_DESIGN.contains(&id)

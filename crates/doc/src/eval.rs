@@ -6029,6 +6029,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And those predating modelled thread records on the copies.
         "body-copy-modelled-threads".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Mirror { bodies, combine: true, .. } if !bodies.is_empty()) {
+        // A sheet metal body joined to its own mirror used to keep the joined solid and refuse the
+        // flat pattern (#32967); the sheet now holds both halves, and the flat pattern, the DXF
+        // and the bend table are written. Every combined mirror of named bodies rebuilds once: the
+        // document does not say which bodies are sheets, and a mirror of solids rebuilds to the
+        // same body.
+        "mirror-sheet-flat-32967".hash(&mut h);
+        // And those predating the mirror's doubled faces keeping their names through a later
+        // rebuild of the sheet (the provenance record is written afresh on the mirror).
+        "mirror-sheet-provenance".hash(&mut h);
+    }
     if let FeatureKind::Pattern { features, bodies, pattern: PatternKind::Path { .. }, .. } = &f.kind
         && bodies.is_empty()
         && !features.is_empty()
@@ -9816,6 +9827,7 @@ fn fixed_plane(plane: &PlaneRef) -> bool {
         // is read too, as `plane_reads_geometry` says.
         PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => false,
         PlaneRef::Offset { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => fixed_plane(base),
+        PlaneRef::Attached { base, attachment } => attachment.refs().next().is_none() && fixed_plane(base),
         _ => false,
     }
 }
@@ -10754,7 +10766,10 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
         l.history.faces.iter().all(|face| !face.origins.is_empty())
             && l.operands.iter().all(|operand| match operand.as_ref() {
                 Operand::Made(roles) | Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
-                Operand::Grown { faces, unnamed_before, .. } => unnamed_before.is_empty() && faces.iter().all(Option::is_some),
+                Operand::Grown { faces, names, unnamed_before, .. } => {
+                    unnamed_before.is_empty() && faces.iter().all(Option::is_some) && names.as_ref().is_none_or(|n| n.iter().all(Option::is_some))
+                }
+                Operand::Halves { faces } => faces.iter().all(Option::is_some),
                 Operand::Stage(stage) => exact(&stage.lineage),
                 Operand::Body(_) | Operand::Historical(_) | Operand::Copy { .. } | Operand::Inner(_) => true,
             })
@@ -11609,6 +11624,12 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
                 geo_datum_paths(g, out);
             }
         }
+        PlaneRef::Attached { base, attachment } => {
+            plane_datum_paths(base, out);
+            for point in attachment.refs() {
+                geo_datum_paths(point, out);
+            }
+        }
         PlaneRef::ThroughPoint { base, point } => {
             plane_datum_paths(base, out);
             geo_datum_paths(point, out);
@@ -11662,6 +11683,12 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
             }
             if let Some(g) = pivot {
                 geo_construction_owners(doc, comp, g, out);
+            }
+        }
+        PlaneRef::Attached { base, attachment } => {
+            plane_construction_owners(doc, comp, base, out);
+            for point in attachment.refs() {
+                geo_construction_owners(doc, comp, point, out);
             }
         }
         PlaneRef::ThroughPoint { base, point } => {
@@ -11766,13 +11793,14 @@ fn gusset_placements_digest(
 }
 
 /// Whether the outer wrappers of `plane` (outside an inner `PlaneRef::Face`) read model geometry
-/// from the framed state (`ThroughPoint`, `AtAngle` with a line or pivot). Plain `Face`, `Offset`,
+/// from the framed state (`Attached` with picks, `ThroughPoint`, `AtAngle` with a line or pivot). Plain `Face`, `Offset`,
 /// `Flipped`, and plain `AtAngle` resolve solely from the anchored face.
 pub(crate) fn plane_outer_reads_geometry(plane: &PlaneRef) -> bool {
     match plane {
         PlaneRef::Face { .. } => false,
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane_outer_reads_geometry(base),
         PlaneRef::AtAngle { base, line, pivot, .. } => line.is_some() || pivot.is_some() || plane_outer_reads_geometry(base),
+        PlaneRef::Attached { base, attachment } => attachment.refs().next().is_some() || plane_outer_reads_geometry(base),
         PlaneRef::ThroughPoint { .. } => true,
         _ => plane_reads_geometry(plane),
     }
@@ -17931,6 +17959,7 @@ fn absorb_sheet_cuts(
         if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
         }
+        sk.mirror_join = None;
         after.surface_sheets.set(i, sk);
     }
     note_press_in_hardware(doc, before, after, f, warning);
@@ -17943,6 +17972,7 @@ fn leave_on_body(after: &mut ModelState, i: usize, f: &Feature, warning: &mut Op
     // Its body is no longer as it built it: what it said of the body's faces is gone.
     if let Some(sk) = after.surface_sheets.get_mut(i) {
         sk.parts.clear();
+        sk.mirror_join = None;
     }
     if let Some(sk) = after.surface_sheets.get_mut(i).filter(|sk| sk.altered_by.is_none()) {
         sk.altered_by = Some(f.name.clone());
@@ -18051,6 +18081,7 @@ fn settle_saved_sheet(after: &mut ModelState, f: &Feature) {
         } else {
             // What it says of its own body's faces is not the saved one's.
             sk.parts.clear();
+            sk.mirror_join = None;
         }
     }
 }
@@ -30821,6 +30852,129 @@ fn scale_sheet_holes(st: &mut ModelState, bodies: &[crate::BodyName], m: &crate:
             }
         }
     }
+}
+
+/// `sheet` with the mirror `m`'s copy of its body beside it (see [`SurfaceSheet::doubled`]),
+/// where the sheet's build of it is the body the mirror `joined`: its volume and centroid alike
+/// to the millionth of its size. (Its area is not: the two halves touch where the mirror's plane
+/// cut them, and the join takes their facing walls away while the sheet keeps each half's own, a
+/// wall that is no face of the joined body.) None otherwise, so a mirror the sheet can't hold
+/// stays refused as before.
+///
+/// Only the sheet is doubled: the model body stays the joined solid, as the mirror made it, so
+/// what is built on it after (a fillet along the seam, a cut across it, an export) sees the same
+/// body it always did. The sheet is the model's own, and its flat pattern reads both halves.
+fn doubled_sheet(
+    sheet: &crate::SurfaceSheet,
+    source: &crate::ModelBody,
+    joined: &Body,
+    joined_lineage: Option<&crate::lineage::Lineage>,
+    feature: u64,
+    m: &crate::Mat,
+) -> Option<crate::SurfaceSheet> {
+    let (mut doubled, copy_parts) = sheet.doubled(m)?;
+    let built = doubled.build().ok()?;
+    let (a, b) = (solidcraft_kernel::measure_mass(&built).ok()?, solidcraft_kernel::measure_mass(joined).ok()?);
+    let far = b.bbox.size().len().max(1.0);
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-6 * y.abs().max(1.0);
+    let at = |p: Vec3, q: Vec3| p.dist(q) <= 1e-6 * far;
+    if !(near(a.volume, b.volume) && a.centroid.dist(b.centroid) <= 1e-6 * far && at(a.bbox.min, b.bbox.min) && at(a.bbox.max, b.bbox.max)) {
+        return None;
+    }
+    // Record how the doubled build's faces came from the two halves and where the joined body
+    // keeps them, so the first later rebuild of the sheet keeps the names it had.
+    if let Some(join) = mirror_join_of(sheet, &doubled, &copy_parts, source, joined_lineage, feature) {
+        doubled.mirror_join = Some(join);
+    }
+    Some(doubled)
+}
+
+/// The mirror provenance of `doubled`, a sheet a combined mirror `feature` doubled from `sheet`:
+/// each face of its build matched to the original or copy half's parts (`copy_parts`), and to the
+/// face of the joined body its lineage says it came from. None unless every face maps.
+fn mirror_join_of(
+    sheet: &crate::SurfaceSheet,
+    doubled: &crate::SurfaceSheet,
+    copy_parts: &[Option<crate::sheet_surface_convert::SheetFace>],
+    source: &crate::ModelBody,
+    joined_lineage: Option<&crate::lineage::Lineage>,
+    feature: u64,
+) -> Option<crate::sheet_surface_convert::MirrorJoin> {
+    use crate::lineage::FaceName;
+    use crate::sheet_surface_convert::{MirrorJoin, MirrorJoinFace, SheetFace};
+    let original: Vec<(usize, &SheetFace)> = sheet.parts.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
+    let copy: Vec<(usize, &SheetFace)> = copy_parts.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
+    let source_names = crate::naming::names(source);
+    let suffix = format!("@F{feature}.1");
+    // Where the joined body has each original or copy half's face. A joined face merged across
+    // the seam has origins from both halves; each origin finds that joined face.
+    let mut joined_at: std::collections::HashMap<(bool, usize), Option<usize>> = std::collections::HashMap::new();
+    if let Some(lineage) = joined_lineage {
+        for (jf, face) in lineage.history.faces.iter().enumerate() {
+            for origin in &face.origins {
+                if let solidcraft_kernel::history::FaceOrigin::Face { operand, face } = *origin {
+                    let copy_side = match operand {
+                        0 => Some(false),
+                        1 => Some(true),
+                        _ => None,
+                    };
+                    if let Some(copy_side) = copy_side {
+                        joined_at
+                            .entry((copy_side, face))
+                            .and_modify(|slot| {
+                                if *slot != Some(jf) {
+                                    *slot = None;
+                                }
+                            })
+                            .or_insert(Some(jf));
+                    }
+                }
+            }
+        }
+    }
+    let mut faces = Vec::with_capacity(doubled.parts.len());
+    let mut names = Vec::with_capacity(doubled.parts.len());
+    for part in &doubled.parts {
+        let Some(part) = part.as_ref() else {
+            faces.push(None);
+            names.push(None);
+            continue;
+        };
+        let orig_hit: Vec<usize> = original.iter().filter(|(_, p)| *p == part).map(|(i, _)| *i).collect();
+        let copy_hit: Vec<usize> = copy.iter().filter(|(_, p)| *p == part).map(|(i, _)| *i).collect();
+        let (at, is_copy) = match (orig_hit.as_slice(), copy_hit.as_slice()) {
+            ([source], []) => (*source, false),
+            ([], [source]) => (*source, true),
+            _ => return None,
+        };
+        let joined = joined_at.get(&(is_copy, at)).copied().flatten();
+        faces.push(Some(MirrorJoinFace { source: at, copy: is_copy, joined }));
+        let info = source_names.info.get(at)?;
+        let name = source_names.faces.get(at)?;
+        let add = |s: &str| format!("{s}{suffix}");
+        names.push(Some(if is_copy {
+            FaceName {
+                name: format!("{name}{suffix}"),
+                aliases: info.aliases.iter().map(|a| add(a)).collect(),
+                synonyms: info.synonyms.iter().map(|a| add(a)).collect(),
+                verified: info.verified,
+                former: info.former.as_ref().map(|f| add(f)),
+            }
+        } else {
+            FaceName {
+                name: name.clone(),
+                aliases: info.aliases.clone(),
+                synonyms: info.synonyms.clone(),
+                verified: info.verified,
+                former: info.former.clone(),
+            }
+        }));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if faces.iter().flatten().any(|f| !seen.insert((f.copy, f.source))) {
+        return None;
+    }
+    Some(MirrorJoin { feature, instance: 1, faces, names })
 }
 
 /// Whether scaling a body about `origin` by effective factors `eff` leaves `t` unmoved and
@@ -44318,11 +44472,14 @@ fn eval_feature_kind(
             // On a body face: follow the face as it is now, as a sketch on that face does.
             let pl = match crate::face_anchor::plane_face_anchor(plane) {
                 Some(anchor) => {
-                    let fst = if plane_outer_reads_geometry(plane) {
+                    let mut fst = if plane_outer_reads_geometry(plane) {
                         crate::state_in_face_anchor_frame(doc, st, anchor, f.component)?
                     } else {
                         crate::anchor_frame::state_for_face_anchor_only(doc, st, anchor, f.component)?
                     };
+                    if matches!(plane, PlaneRef::Attached { .. }) {
+                        plane.frame_attachment(doc, &mut fst, f.component, &anchor.author_frame(doc, f.component)?)?;
+                    }
                     let (pl, note) = doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?;
                     if let Some(note) = note {
                         append_warning(warning, note);
@@ -44343,7 +44500,10 @@ fn eval_feature_kind(
                 // Picks on bodies of other (moved) components are where those bodies are shown.
                 None => {
                     let framed = construction_planes_in_frame(doc, st, f.component, plane)?;
-                    let cst = construction_state(doc, st, f.component)?;
+                    let mut cst = construction_state(doc, st, f.component)?;
+                    if f.component != 0 && matches!(plane, PlaneRef::Attached { .. }) {
+                        plane.frame_attachment(doc, &mut cst, f.component, &doc.component_transform(f.component))?;
+                    }
                     let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(&cst))?;
                     if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
                         append_warning(warning, note);
@@ -45114,6 +45274,17 @@ fn eval_feature_kind(
                             copy_modelled_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             st.threads.extend(threads);
                             let mut outputs = vec![p.mb.name.clone()];
+                            // A sheet metal body joined to its own mirror: where the copy lies in
+                            // the sheet's flat, the sheet holds both halves (see
+                            // `SurfaceSheet::doubled`). The body stays the joined solid; only the
+                            // sheet record grows.
+                            let doubled = if parts.len() == 1 {
+                                st.surface_sheets.iter().position(|s| s.body == p.mb.name).and_then(|i| {
+                                    doubled_sheet(st.surface_sheets.get(i)?, &p.mb, &parts[0].0, parts[0].1.as_ref(), f.id, &p.own).map(|s| (i, s))
+                                })
+                            } else {
+                                None
+                            };
                             for (k, (piece, lineage)) in parts.into_iter().enumerate() {
                                 if k == 0 {
                                     if let Some(slot) = st.bodies.get_mut(p.index) {
@@ -45129,6 +45300,9 @@ fn eval_feature_kind(
                                     st.bodies.push(body);
                                     output += 1;
                                 }
+                            }
+                            if let Some((i, sheet)) = doubled {
+                                st.surface_sheets.set(i, sheet);
                             }
                             joined_threads(st, std::slice::from_ref(&p.mb.name), &outputs)?;
                         }
@@ -45173,6 +45347,15 @@ fn eval_feature_kind(
                     copy_modelled_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     st.threads.extend(threads);
                     let mut outputs = vec![mb.name.clone()];
+                    // The same doubling as a unique target's mirror (see above).
+                    let doubled = if pieces.len() == 1 {
+                        st.surface_sheets.iter().position(|s| s.body == mb.name).and_then(|i| {
+                            doubled_sheet(st.surface_sheets.get(i)?, &mb, &pieces[0], lineages.first().and_then(|l| l.as_ref()), f.id, &p.own)
+                                .map(|s| (i, s))
+                        })
+                    } else {
+                        None
+                    };
                     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
                         if k == 0 {
                             if let Some(slot) = st.bodies.get_mut(p.index) {
@@ -45188,6 +45371,9 @@ fn eval_feature_kind(
                             st.bodies.push(body);
                             output += 1;
                         }
+                    }
+                    if let Some((i, sheet)) = doubled {
+                        st.surface_sheets.set(i, sheet);
                     }
                     joined_threads(st, std::slice::from_ref(&mb.name), &outputs)?;
                     // Only after the union names each record's output body can a reflected copy be matched to the record it lands on.
@@ -46649,16 +46835,28 @@ fn eval_sketch(
         Some(Err(_)) => fst,
         None => with_placed_copies(doc, st, fst, &doc.component_transform(f.component), &named),
     };
+    // A projected construction point is placed by the link itself. Only the support
+    // sees attachment references already brought into the sketch's frame.
+    let mut support = std::borrow::Cow::Borrowed(fst.as_ref());
+    if matches!(plane, PlaneRef::Attached { .. }) {
+        let frame = match anchor {
+            Some(anchor) => anchor.author_frame(doc, f.component)?,
+            None => doc.component_transform(f.component),
+        };
+        plane.frame_attachment(doc, &mut support, f.component, &frame)?;
+    }
+    let translated = |(plane, warning): (Plane, _)| -> Result<(Plane, _)> { Ok((crate::project::translated_sketch_plane(plane, sketch)?, warning)) };
     let (plane, face_warning) = match (anchor, plane) {
-        (Some(_), plane) => doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?,
+        (Some(_), plane) => translated(doc.resolve_attached_plane_noted(vals, plane, f.component, st, &support)?)?,
         // A flat face of a sheet by an older sheet name for it.
-        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => legacy_sheet_plane(doc, vals, &fst, plane, f.component)?,
-        (None, PlaneRef::Face { plane: picked, at, name, anchor: None, .. }) => face_plane(&fst, picked, *at, name.as_deref())?,
+        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => translated(legacy_sheet_plane(doc, vals, &support, plane, f.component)?)?,
+        (None, PlaneRef::Face { plane: picked, at, name, anchor: None, .. }) => translated(face_plane(&support, picked, *at, name.as_deref())?)?,
         (None, other) => {
-            (doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, other)?, 0, f.component, Some(&fst))?, None)
+            let other = construction_planes_in_frame(doc, st, f.component, other)?;
+            (doc.resolve_sketch_plane_in(vals, &other, sketch, f.component, Some(&support))?, None)
         }
     };
-    let plane = crate::project::translated_sketch_plane(plane, sketch)?;
+    drop(support);
     let mut sk = {
         let _sp = solidcraft_profile::span("sketch", "clone");
         sketch.clone()
@@ -47337,6 +47535,7 @@ fn plane_is_fixed(plane: &PlaneRef) -> bool {
         PlaneRef::Origin { .. } | PlaneRef::Custom { .. } | PlaneRef::Placed { .. } => true,
         PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => false,
         PlaneRef::Offset { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => plane_is_fixed(base),
+        PlaneRef::Attached { base, attachment } => attachment.refs().next().is_none() && plane_is_fixed(base),
         _ => false,
     }
 }
@@ -47348,6 +47547,7 @@ fn plane_reads_geometry(plane: &PlaneRef) -> bool {
         PlaneRef::Origin { .. } | PlaneRef::Custom { .. } | PlaneRef::Datum { .. } | PlaneRef::Placed { .. } | PlaneRef::Construction { .. } => false,
         PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => true,
         PlaneRef::Offset { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => plane_reads_geometry(base),
+        PlaneRef::Attached { base, attachment } => attachment.refs().next().is_some() || plane_reads_geometry(base),
         PlaneRef::ThroughPoint { .. }
         | PlaneRef::Midplane { .. }
         | PlaneRef::TwoEdges { .. }
@@ -48595,9 +48795,11 @@ pub(crate) fn construction_planes_in_frame<'a>(
     fn foreign(doc: &Document, comp: u64, plane: &PlaneRef) -> bool {
         match plane {
             PlaneRef::Construction { feature, placement } => placement.is_none() && owner_of(doc, feature.0).is_some_and(|owner| owner != comp),
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                foreign(doc, comp, base)
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => foreign(doc, comp, base),
             _ => false,
         }
     }
@@ -48618,9 +48820,11 @@ pub(crate) fn construction_planes_in_frame<'a>(
                     *plane = PlaneRef::Custom { plane: placed_plane(&m, pl)? };
                 }
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                map(doc, st, comp, base)?
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => map(doc, st, comp, base)?,
             _ => {}
         }
         Ok(())

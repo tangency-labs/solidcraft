@@ -25,6 +25,7 @@ use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
 use crate::viewport::Hit;
 use solidcraft_theme::Tokens;
 
+pub(crate) mod attachment;
 #[path = "dialogs_auto.rs"]
 mod auto;
 #[path = "dialogs_dense.rs"]
@@ -1066,6 +1067,7 @@ pub(crate) struct Preselection {
 #[derive(Clone, Debug)]
 pub struct Dialog {
     pub kind: Kind,
+    pub(crate) attachment: Option<Box<attachment::Form>>,
     /// The Line tool paused for a fillet of its last two segments.
     pub(crate) line_corner: Option<std::sync::Arc<crate::sketch_line_arc::LineCorner>>,
     /// Preview copies of the dialog share the original selection until Cancel or Apply.
@@ -1653,7 +1655,7 @@ impl Dialog {
     /// An Edit Feature form with a method chosen in its Type row (#30164): its rows take the
     /// picks, and keep what they saved, rather than the picks choosing the method again.
     fn rows_take_picks(&self) -> bool {
-        self.editing.is_some() && self.auto.as_ref().is_some_and(auto::Auto::method_asked)
+        self.attachment_pick(self.active) || (self.editing.is_some() && self.auto.as_ref().is_some_and(auto::Auto::method_asked))
     }
 
     pub(crate) fn command(&self) -> Option<&'static str> {
@@ -1677,6 +1679,7 @@ impl Dialog {
         let chain_applied = matches!(kind, Kind::Fillet { chain: true, .. });
         Dialog {
             kind,
+            attachment: None,
             line_corner: None,
             inputs,
             active: 0,
@@ -2849,6 +2852,7 @@ impl Dialog {
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
+                || (index == 1 && self.attachment.is_some() && matches!(self.kind, Kind::OffsetPlane { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
@@ -2879,6 +2883,9 @@ impl Dialog {
     /// Does this dialog make a feature that can be previewed live?
     pub fn previews(&self) -> bool {
         match &self.kind {
+            // The distance handle draws a plain offset directly. An attached plane needs
+            // the evaluated origin and normal, just like the other construction methods.
+            Kind::OffsetPlane { .. } => return self.attachment.is_some(),
             Kind::Assembly(k) => return k.previews(),
             Kind::Sheet(k) => return k.previews(),
             Kind::Surface(_) => return true,
@@ -4022,7 +4029,9 @@ impl Dialog {
             coil_diameter_from_pick(s, &mut self.kind, &sel);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, self.active);
-        if let Kind::PathPlane { sketch, .. } = &mut self.kind {
+        if self.active == 0
+            && let Kind::PathPlane { sketch, .. } = &mut self.kind
+        {
             *sketch = None;
             self.extra.remove("path");
         }
@@ -4120,7 +4129,12 @@ impl Dialog {
         }
         let picked_at = self.active;
         if !inp.multi && !inp.items.is_empty() && self.active + 1 < count {
-            self.advance();
+            if self.attachment_pick(picked_at) {
+                // A local origin leads to the direction, even on a support with optional picks.
+                self.active += 1;
+            } else {
+                self.advance();
+            }
         }
         // Move by points or about an axis: once a body is in, go on to the empty From, Point or
         // Axis (#6170), so the next click picks it instead of another body. Free Move's Pivot is
@@ -4270,7 +4284,9 @@ impl Dialog {
             self.extra.remove(key);
         }
         crate::dialogs_cell_grid::input_touched(&self.kind, &mut self.extra, self.active);
-        if let Kind::PathPlane { sketch, .. } = &mut self.kind {
+        if self.active == 0
+            && let Kind::PathPlane { sketch, .. } = &mut self.kind
+        {
             *sketch = None;
             self.extra.remove("path");
         }
@@ -9475,9 +9491,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let heading = if d.editing.is_some() { tr!("dialog.edit_title", title = translated_title) } else { translated_title.to_string() };
     let frame = crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
     // OK is offered once the inputs make a feature.
-    let has_ok = !matches!(d.kind, Kind::Sketch | Kind::Measure { .. });
+    let has_ok = !matches!(d.kind, Kind::Measure { .. }) && (!matches!(d.kind, Kind::Sketch) || d.attachment.is_some());
     let valid = match &d.kind {
-        Kind::Sketch => false,
+        Kind::Sketch => d.attachment.is_some() && apply_commands(app, &d).is_ok(),
         // The last text is kept and the next is not placed yet: nothing to apply.
         Kind::Text(k) if k.waiting() => false,
         // Nothing picked is an answer too: OK adds no pill.
@@ -9908,39 +9924,29 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // press above already)
         cancel = !cleared;
     }
-    // A plane picked for a new sketch starts it right away.
+    // Keep the one-click start unless the user asked to position the local frame.
     let mut then_start = None;
-    if matches!(d.kind, Kind::Sketch)
-        && d.extra.remove("fixed_plane").and_then(|v| v.as_bool()).unwrap_or(false)
-        && let Some(sel) = d.inputs.first().and_then(|i| i.items.first())
-        && let Some(mut plane) = crate::sketch_attachment_ui::face_plane(app, sel)
-    {
-        plane["fixed"] = json!(true);
-        let before = app.settled_cam();
-        let mut params = json!({"plane":plane});
-        if app.preferences.sketch_face_activates_part {
-            params["activate_part"] = json!(true);
-        }
-        match app.run("sketch.create", params) {
-            Ok(_) => {
-                app.look_at_opened_sketch(before);
-                cancel = true;
-                then_start = d.then_start;
+    if matches!(d.kind, Kind::Sketch) && !cancel {
+        let fixed = d.extra.remove("fixed_plane") == Some(Value::Bool(true));
+        let start = fixed || if d.attachment.is_some() { ok } else { d.error.is_none() };
+        ok = false;
+        if start && let Some(sel) = sels(&d, 0).first() {
+            let result = sketch_params(app, sel).and_then(|mut params| {
+                if fixed && params["plane"].is_object() {
+                    params["plane"]["fixed"] = json!(true);
+                }
+                if let Some(value) = d.attachment_value(app)? {
+                    params["attachment"] = value;
+                }
+                open_sketch(app, sel, params)
+            });
+            match result {
+                Ok(()) => {
+                    cancel = true;
+                    then_start = d.then_start;
+                }
+                Err(error) => d.refuse(app, error),
             }
-            Err(error) => d.refuse(app, error),
-        }
-    }
-    if matches!(d.kind, Kind::Sketch)
-        && !cancel
-        && d.error.is_none()
-        && let Some(sel) = d.inputs.first().and_then(|i| i.items.first()).cloned()
-    {
-        match start_sketch(app, &sel) {
-            Ok(()) => {
-                cancel = true;
-                then_start = d.then_start;
-            }
-            Err(error) => d.refuse(app, error),
         }
     }
     crate::plugin_menu::settle_docked_card(ctx, grow_key, grow_key);
@@ -10424,14 +10430,22 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *at = fresh_at.clone();
         }
         (
-            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, z, .. }),
-            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d: fresh, .. }),
+            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, coordinates, x, y, z, .. }),
+            Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation {
+                three_d: fresh, coordinates: fresh_coordinates, x: fresh_x, y: fresh_y, ..
+            }),
         ) => {
             // 3D Sketch is the sketch's option, not the last dialog's, and a plane sketch shows no
             // z(t) row: a recalled formula there could neither be seen nor cleared (#12662).
             *three_d = *fresh;
             if !*fresh {
                 z.clear();
+                // Nor are there spherical coordinates on the plane (#35574).
+                if *coordinates == 2 {
+                    *coordinates = *fresh_coordinates;
+                    x.clone_from(fresh_x);
+                    y.clone_from(fresh_y);
+                }
             }
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
@@ -10558,7 +10572,8 @@ fn make_new_body(d: &mut Dialog) {
 }
 
 fn enter_applies(d: &Dialog) -> bool {
-    !matches!(d.kind, Kind::Sketch | Kind::Measure { .. } | Kind::ConfirmDelete { .. })
+    (!matches!(d.kind, Kind::Sketch) || d.attachment.is_some())
+        && !matches!(d.kind, Kind::Measure { .. } | Kind::ConfirmDelete { .. })
         && !matches!(&d.kind, Kind::Motion(k) if k.wide())
         && !matches!(&d.kind, Kind::Material { editor, .. } if editor.editing())
 }
@@ -10693,7 +10708,7 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     let Some(input) = d.inputs.get(index) else { return false };
-    if !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) {
+    if d.attachment_pick(index) || !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) {
         return false;
     }
     // A list parameter takes everything picked: `feature_commands` never falls back for it.
@@ -11418,6 +11433,14 @@ pub(crate) fn sketch_on_double_click(app: &mut SolveApp, name: &str) -> bool {
 
 /// A pen stroke belongs to the view it was pressed in, even before that view takes focus.
 pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u64>) -> Result<(), String> {
+    let mut params = sketch_params(app, sel)?;
+    if let Some(view) = view {
+        params["view"] = json!(view);
+    }
+    open_sketch(app, sel, params)
+}
+
+fn sketch_params(app: &SolveApp, sel: &Sel) -> Result<Value, String> {
     let mut params = match sel {
         Sel::Plane { name, feature } => json!({ "plane": shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))) }),
         Sel::Face { .. } => json!({
@@ -11431,9 +11454,10 @@ pub(crate) fn start_sketch_in_view(app: &mut SolveApp, sel: &Sel, view: Option<u
     {
         params["flip"] = json!(flip);
     }
-    if let Some(view) = view {
-        params["view"] = json!(view);
-    }
+    Ok(params)
+}
+
+fn open_sketch(app: &mut SolveApp, sel: &Sel, params: Value) -> Result<(), String> {
     let before = app.settled_cam();
     app.run("sketch.create", params).map_err(|error| crate::friendly_error("sketch.create", &error))?;
     let turned = app.look_at_opened_sketch(before);
@@ -12923,6 +12947,12 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
 
 fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     let mut cmds = feature_commands(app, d, preview)?;
+    if let Some((command, params)) = cmds.first_mut()
+        && (command.starts_with("construct.plane.") || command == "sketch.create")
+        && let Some(value) = d.attachment_value(app)?
+    {
+        params["attachment"] = value;
+    }
     if d.reverse {
         for (command, p) in &mut cmds {
             if let Some(p) = p.as_object_mut().filter(|_| reversible(command)) {
@@ -14775,6 +14805,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 .ok_or_else(|| "select geometry or bodies that can be projected".to_string())?;
             ("sketch.project", json!({"refs": refs, "projection_link": projection_link, "construction": construction}))
         }
+        Kind::Sketch if d.attachment.is_some() => {
+            need(0, "a plane")?;
+            return Ok(vec![("sketch.create".into(), sketch_params(app, sels(d, 0).first().ok_or("select a plane")?)?)]);
+        }
         Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
@@ -16109,7 +16143,7 @@ pub(crate) fn one_axis_angle_plane(s: &Session, d: &Dialog) -> Option<cad_values
     let Some((id, _)) = d.editing else { return Some(cad_values::Plane::XY) };
     let f = s.doc.feature(id)?;
     let FeatureKind::ConstructionPlane { plane } = &f.kind else { return None };
-    let PlaneRef::AtAngle { base, auto_base: true, .. } = plane.unreversed().0 else { return None };
+    let PlaneRef::AtAngle { base, auto_base: true, .. } = attachment::support(plane).unreversed().0 else { return None };
     let xy = match &**base {
         PlaneRef::Custom { plane } => *plane,
         _ => cad_values::Plane::XY,
@@ -16123,7 +16157,9 @@ pub(crate) fn one_axis_angle_plane(s: &Session, d: &Dialog) -> Option<cad_values
 /// saved from a plane and an axis whose plane is gone never turns into this kind of plane.
 pub(crate) fn one_line_angle_plane(s: &Session, d: &Dialog) -> bool {
     let saved_from_one_line = |id: u64| {
-        s.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if plane.unreversed().0.one_line().is_some()))
+        s.doc.feature(id).is_some_and(
+            |f| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if attachment::support(plane).unreversed().0.one_line().is_some()),
+        )
     };
     matches!(d.kind, Kind::AnglePlane { .. })
         && sels(d, 0).is_empty()
@@ -16302,7 +16338,7 @@ pub(crate) fn turning_dir(app: &SolveApp, d: &Dialog, sel: &Sel, drawn: Vec3) ->
     use solidcraft_engine::doc::construct::GeoRef;
     let kept = || {
         let FeatureKind::ConstructionPlane { plane } = &app.session.doc.feature(d.editing?.0)?.kind else { return None };
-        let PlaneRef::AtAngle { line: Some(line), .. } = plane.unreversed().0 else { return None };
+        let PlaneRef::AtAngle { line: Some(line), .. } = attachment::support(plane).unreversed().0 else { return None };
         let GeoRef::SketchCurve { sketch, curve } = line.as_ref() else { return None };
         (crate::selection::curve_pick(curve, *sketch, app.session.active_sketch) == *sel).then(|| plane.along_line(line)).flatten()
     };
@@ -16778,6 +16814,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
     pattern_to_world(s, &mut f);
+    // Restore the underlying construction method before refilling its independent local frame.
+    let attached = if let FeatureKind::ConstructionPlane { plane } = &mut f.kind
+        && let PlaneRef::Attached { base, attachment } = plane
+    {
+        let form = attachment::Form::from_saved(s, attachment, &feature_frame(s, f.component));
+        *plane = *base.clone();
+        Some(form)
+    } else {
+        None
+    };
     if f.component != 0 && matches!(f.kind, FeatureKind::Rib { growth: Some(_), .. }) {
         f.kind.transform_geometry(&feature_frame(s, f.component));
     }
@@ -19000,6 +19046,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     d.reverse = reverse;
     // A construction plane, axis or point: its tool's Type row (#30164).
     auto::for_edit(&mut d);
+    if let Some(form) = attached {
+        d.add_attachment(form);
+    }
     Some(d)
 }
 

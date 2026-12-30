@@ -9233,6 +9233,44 @@ fn unfold_keeps_the_panel_at_fixed_where_it_is() {
     assert!(off.is_err_and(|e| e.to_string().contains("no flat panel")), "a point off the sheet unfolds");
 }
 
+/// Unfold keeps an edge flange at `fixed` too. The plate is 100 × 60 with a 20 flange up its
+/// y = 0 side and a 10 flange down its x = 100 side. With T 2.5, R 2.5 and K 0.44 each setback
+/// is 5 and each bend (π/2)·3.6 long, so the blank is 75.65 wide from the first flange's far
+/// edge and 105.65 from the second's side of the plate. Held, a flange stays in
+/// its own plane and the blank runs on from its far edge.
+#[test]
+fn unfold_keeps_an_edge_flange_at_fixed_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0], "p1":[100,60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch":"Base", "body_name":"Panel"}));
+    run(&mut s, "sheet.flange", json!({"edges":[[50,0,2.5]], "height":20}));
+    run(&mut s, "sheet.flange", json!({"edges":[[100,30,2.5]], "height":10, "flip":true}));
+    let (v0, b0) = (volume(&mut s), bbox(&mut s));
+    let bend = PI / 2.0 * (2.5 + 0.44 * 2.5);
+    let (along, across) = (15.0 + bend + 55.0, 95.0 + bend + 5.0);
+    let n = |v: &Value, k: &str, i: usize| v[k][i].as_f64().unwrap_or(f64::NAN);
+    // The fixed point, then (axis, min, max) of the flat along the flange's thickness and along
+    // the way the blank runs from the flange.
+    for (fixed, thin, long) in
+        [([50.0, 1.0, 15.0], (1, 0.0, 2.5), (2, 20.0 - along, 20.0)), ([99.0, 30.0, -6.0], (0, 97.5, 100.0), (2, -7.5, -7.5 + across))]
+    {
+        run(&mut s, "sheet.unfold", json!({"fixed": fixed}));
+        let b = bbox(&mut s);
+        for (axis, min, max) in [thin, long] {
+            assert!((n(&b, "min", axis) - min).abs() < 1e-6 && (n(&b, "max", axis) - max).abs() < 1e-6, "{fixed:?} axis {axis}: {b}");
+        }
+        run(&mut s, "sheet.refold", json!({}));
+        assert!(rel(volume(&mut s), v0) < 1e-9, "{fixed:?}: {} vs {v0}", volume(&mut s));
+        let b1 = bbox(&mut s);
+        assert!(
+            (0..3).all(|i| (n(&b1, "min", i) - n(&b0, "min", i)).abs() < 1e-6 && (n(&b1, "max", i) - n(&b0, "max", i)).abs() < 1e-6),
+            "{b1} vs {b0}"
+        );
+    }
+}
+
 /// A C on XY pushed 40 along z. Its lips are 18 and 12 wide, its walls 24 high,
 /// and its back 54 wide. With T=2, R=1 all four outer setbacks are 3: the straight
 /// lengths total 18+24+54+24+12 - 8*3 = 108. Each flat bend is (pi/2)*1.8 long.
@@ -13467,30 +13505,179 @@ fn a_mirrored_or_patterned_sheet_body_is_sheet_metal_with_its_flat_pattern() {
     }
 }
 
-/// A mirror combined into a sheet, or a block extruded onto it and joined, makes a part its
-/// flat pattern does not have (the mirrored half, the block): the flat pattern, the DXF and the
-/// bend table are refused with the feature's name instead of writing the sheet without it. (A
-/// tab joined in the sheet's own plane becomes part of it: `a_join_in_the_flat_is_kept_like_a_cut`.)
+/// A mirror combined into a sheet across a plane square to its flat (the plane that completes
+/// half a part) joins the copy to the sheet's own model: the sheet holds both halves, and its
+/// flat pattern, DXF and bend table are written with both halves side by side (#3353).
 #[test]
-fn a_mirror_or_a_join_into_a_sheet_refuses_its_flat_pattern_naming_the_feature() {
+fn a_mirror_combined_into_a_sheet_holds_both_halves_in_its_flat_pattern() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20}));
+    let half = volume(&mut s);
+    let body = s.model.state().surface_sheets[0].body.clone();
+    let out = run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ", "combine": true}));
+    assert!(out["warning"].as_str().is_none_or(str::is_empty), "{out}");
+    assert!(rel(volume(&mut s), 2.0 * half) < 1e-9, "{} vs twice {half}", volume(&mut s));
+    // The model body is the joined solid, as it was: one closed manifold body, its faces the
+    // join's, not the sheet's own build (which keeps each half's facing wall where the join took
+    // them away). Whatever is built on the part after the mirror sees that body.
+    {
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "{:?}", st.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
+        let body = &st.bodies[0];
+        assert!(body.is_closed() && body.body.validity().is_empty(), "{:?}", body.body.validity());
+        assert_eq!(body.body.lumps().expect("one solid").len(), 1);
+        let mut doubled = st.surface_sheets[0].clone();
+        let built = doubled.build().expect("the doubled sheet builds").topology().face_count();
+        assert!(
+            body.body.topology().face_count() < built,
+            "the model body is the sheet's build, not the join's: {} faces vs {built}",
+            body.body.topology().face_count()
+        );
+    }
+    // The mirrored half lies beside the half the sheet was: 200 across where the half was 100,
+    // its flange on the same side.
+    let blank = flat(&mut s);
+    assert!((blank["flat_size_mm"][0].as_f64().unwrap_or(0.0) - 200.0).abs() < 1e-6, "{blank}");
+    let one = {
+        let mut s = Session::default();
+        base(&mut s, 100.0, 60.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20}));
+        flat(&mut s)["flat_size_mm"][1].as_f64().unwrap_or(0.0)
+    };
+    assert!((blank["flat_size_mm"][1].as_f64().unwrap_or(0.0) - one).abs() < 1e-6, "{blank}");
+    assert!(flat_exports(&mut s).into_iter().all(|r| r.is_ok()));
+    // The two halves are one blank: both flanges are bends of it, each across its own half.
+    let bends = bends_of(&blank);
+    assert_eq!(bends.len(), 2, "{blank}");
+    assert!(bends.iter().all(|b| (b.0 - 100.0).abs() < 1e-6), "{blank}");
+    // A mirror across a plane along the flat lays the copy over the sheet, which the flat has no
+    // room for: it stays refused, naming the feature.
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    let body = s.model.state().surface_sheets[0].body.clone();
+    let out = run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "XY", "combine": true}));
+    assert!(out["warning"].as_str().unwrap_or_default().contains("is sheet metal: its flat pattern, DXF and bend table"), "{out}");
+    for result in flat_exports(&mut s) {
+        let error = result.expect_err("a mirrored layer the flat pattern lacks");
+        assert!(error.contains("not supported yet: the flat pattern of") && error.contains("can't include Mirror1"), "{error}");
+    }
+    // Renamed, the mirror is refused under its new name.
+    run(&mut s, "timeline.rename", json!({"feature": "Mirror1", "name": "Twin"}));
+    for result in flat_exports(&mut s) {
+        let error = result.expect_err("a mirrored layer the flat pattern lacks");
+        assert!(error.contains("can't include Twin") && !error.contains("Mirror1"), "{error}");
+    }
+}
+
+/// A flange added after a combined mirror bends on the half picked, on the long edge of the
+/// joined body, not on the seam between the halves: the doubled sheet's free edges leave out the
+/// seam, and a name for a merged edge reads the half the pick lies on. 100 x 60 x 2 mm, mirrored
+/// across YZ, then a 12 mm flange on the y = 0 edge: 200 x 68.52 mm blank, one 100 mm bend, and
+/// the same from a converted plate.
+#[test]
+fn a_flange_after_a_combined_mirror_bends_the_picked_half_not_the_seam() {
+    for converted in [false, true] {
+        for pick_x in [50.0, -50.0] {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "Two", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.44", "active": true}));
+            if converted {
+                run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+                run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, 2]}));
+            } else {
+                base(&mut s, 100.0, 60.0);
+            }
+            let body = s.model.state().surface_sheets[0].body.clone();
+            let out = run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ", "combine": true}));
+            assert!(out["warning"].as_str().is_none_or(str::is_empty), "converted={converted}, x={pick_x}: {out}");
+            let out = run(&mut s, "sheet.flange", json!({"edges": [[pick_x, 0, 2]], "height": 12}));
+            let warning = out["warning"].as_str().unwrap_or_default();
+            assert!(warning.contains("shared with the mirrored half"), "converted={converted}, x={pick_x}: {out}");
+            let v = volume(&mut s);
+            assert!((v - 25742.478).abs() < 0.01, "converted={converted}, x={pick_x}: volume {v}");
+            let blank = flat(&mut s);
+            let w = blank["flat_size_mm"][0].as_f64().unwrap_or(f64::NAN);
+            let h = blank["flat_size_mm"][1].as_f64().unwrap_or(f64::NAN);
+            assert!((w - 200.0).abs() < 1e-6 && (h - 68.5239).abs() < 1e-3, "converted={converted}, x={pick_x}: {blank}");
+            let bends = bends_of(&blank);
+            assert_eq!(bends.len(), 1, "converted={converted}, x={pick_x}: {blank}");
+            assert!((bends[0].0 - 100.0).abs() < 1e-6, "converted={converted}, x={pick_x}: {blank}");
+            assert!(flat_exports(&mut s).into_iter().all(|r| r.is_ok()), "converted={converted}, x={pick_x}");
+        }
+    }
+}
+
+/// The design #32967 reports: a 120.457 x 58.526 base flange with a 10 mm edge flange on two of
+/// its edges (as the issue's own design has them), mirrored with combine across the plane through
+/// its own edge, square to the flat. One body, and the blank is the half's width with twice its
+/// height: one closed outline, and both halves' flanges are bends of it — four, two per half.
+#[test]
+fn a_sheet_with_edge_flanges_mirrored_across_its_own_edge_holds_four_bends() {
+    let mut s = Session::default();
+    base(&mut s, 120.457, 58.526);
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 29.263, 2.5], [60.2285, 58.526, 2.5]], "height": 10, "position": "inside"}));
+    let half_volume = volume(&mut s);
+    let half = flat(&mut s);
+    let half_w = half["flat_size_mm"][0].as_f64().unwrap_or(f64::NAN);
+    let half_h = half["flat_size_mm"][1].as_f64().unwrap_or(f64::NAN);
+    let body = s.model.state().surface_sheets[0].body.clone();
+    let out = run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "XZ", "combine": true}));
+    assert!(out["warning"].as_str().is_none_or(str::is_empty), "{out}");
+    assert!(rel(volume(&mut s), 2.0 * half_volume) < 1e-9, "{} vs twice {half_volume}", volume(&mut s));
+    // The half's width, twice its height.
+    let blank = flat(&mut s);
+    assert!((blank["flat_size_mm"][0].as_f64().unwrap_or(0.0) - half_w).abs() < 1e-6, "{blank}");
+    assert!((blank["flat_size_mm"][1].as_f64().unwrap_or(0.0) - 2.0 * half_h).abs() < 1e-6, "{half} {blank}");
+    // One closed outline: the two halves are one blank, not two beside each other.
+    assert_eq!(blank["outline"].as_array().map(Vec::len), Some(1), "{blank}");
+    // Both halves' flanges are bends of it: four, all square.
+    let bends = bends_of(&blank);
+    assert_eq!(bends.len(), 4, "{blank}");
+    assert!(bends.iter().all(|b| (b.1 - 90.0).abs() < 1e-9), "{blank}");
+    assert!(flat_exports(&mut s).into_iter().all(|r| r.is_ok()));
+}
+
+/// A design saved before the doubling (#32967) keeps a combined sheet mirror's old result: the
+/// mirror's cached fingerprint is not the one this build hashes for it (see `fingerprint`'s
+/// `mirror-sheet-flat-32967`), so opening the design evaluates the mirror again and its flat
+/// pattern holds both halves. Opening the model it then saves takes that cache.
+#[test]
+fn a_combined_sheet_mirror_saved_before_the_doubling_rebuilds_once() {
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20}));
     let body = s.model.state().surface_sheets[0].body.clone();
-    let out = run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ", "combine": true}));
-    assert!(out["warning"].as_str().unwrap_or_default().contains("is sheet metal: its flat pattern, DXF and bend table"), "{out}");
-    for result in flat_exports(&mut s) {
-        let error = result.expect_err("a mirrored half the flat pattern lacks");
-        assert!(error.contains("not supported yet: the flat pattern of") && error.contains("can't include Mirror1"), "{error}");
-    }
+    run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ", "combine": true}));
+    let doc = (*s.doc).clone();
+    let mut saved = s.model.saved(&s.doc).expect("the model is saved with the design");
+    let features = saved.records["features"].as_array_mut().expect("the feature records");
+    let at = features.len() - 1;
+    assert_eq!(features[at]["id"].as_u64(), Some(s.doc.features[at].id), "the last record is the mirror's");
+    // What an earlier build wrote for the mirror: the state before it (the half) and a fingerprint
+    // this build's salt does not make.
+    let before = features[at - 1]["state"].clone();
+    features[at]["state"] = before;
+    features[at]["fingerprint"] = json!("0000000000000000");
+    let mut opened = Session::opened(doc.clone(), Some(&saved));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    // The mirror was evaluated again: the half's cached state is not what the design opens with.
+    let blank = flat(&mut opened);
+    assert!((blank["flat_size_mm"][0].as_f64().unwrap_or(0.0) - 200.0).abs() < 1e-6, "{blank}");
+    assert_eq!(bends_of(&blank).len(), 2, "{blank}");
+    // The model this build saves for it is taken as it is: the second open evaluates nothing.
+    let resaved = opened.model.saved(&opened.doc).expect("the rebuilt model is saved");
+    assert_ne!(resaved.records["features"][at]["fingerprint"], json!("0000000000000000"));
+    let mut again = Session::opened(doc, Some(&resaved));
+    assert!(again.model.saved(&again.doc).is_some());
+    assert!((flat(&mut again)["flat_size_mm"][0].as_f64().unwrap_or(0.0) - 200.0).abs() < 1e-6);
+}
 
-    // Renamed, the mirror is refused under its new name.
-    run(&mut s, "timeline.rename", json!({"feature": "Mirror1", "name": "Twin"}));
-    for result in flat_exports(&mut s) {
-        let error = result.expect_err("a mirrored half the flat pattern lacks");
-        assert!(error.contains("can't include Twin") && !error.contains("Mirror1"), "{error}");
-    }
-
+/// A block extruded onto a sheet and joined makes a part its flat pattern does not have (the
+/// block): the flat pattern, the DXF and the bend table are refused with the feature's name
+/// instead of writing the sheet without it. (A tab joined in the sheet's own plane becomes part
+/// of it: `a_join_in_the_flat_is_kept_like_a_cut`.)
+#[test]
+fn a_join_into_a_sheet_refuses_its_flat_pattern_naming_the_feature() {
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "Block"}));

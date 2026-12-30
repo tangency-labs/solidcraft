@@ -558,10 +558,10 @@ struct BodyRevealSource {
 }
 
 /// What is picked in the browser (parts, canvases, joints, motion links, a section, timeline
-/// folders) and the timeline's Shift-click range start, parked with their design in its tab slot while another
-/// design is shown (#6990). They name things by numbers every design reuses, so another design
-/// must never see them; and a design shown only to draw its view window gives them back as they
-/// were.
+/// folders), the timeline's Shift-click range start and the open Edit Point Cloud card, parked with
+/// their design in its tab slot while another design is shown (#6990). They name things by numbers
+/// every design reuses, so another design must never see them; and a design shown only to draw its
+/// view window gives them back as they were.
 #[derive(Default)]
 pub(crate) struct BrowserPicks {
     session: Option<u64>,
@@ -572,6 +572,7 @@ pub(crate) struct BrowserPicks {
     section: Option<(u64, crate::section_look_at::Section)>,
     timeline_groups: Vec<ObjectId>,
     timeline_anchor: Option<String>,
+    cloud_panel: Option<CloudPanel>,
 }
 
 /// The picks of the design shown until now, leaving none.
@@ -586,6 +587,7 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
         section: t.picked_section.take(),
         timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
         timeline_anchor: t.timeline_anchor.take(),
+        cloud_panel: t.cloud_panel.take(),
     }
 }
 
@@ -615,6 +617,7 @@ pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
     t.picked_section = picks.section;
     t.picked_timeline_groups = picks.timeline_groups;
     t.timeline_anchor = picks.timeline_anchor;
+    t.cloud_panel = picks.cloud_panel;
 }
 
 /// Pending presentation requests parked alongside their session in a bounded document slot.
