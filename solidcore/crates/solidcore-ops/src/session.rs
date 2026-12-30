@@ -2045,6 +2045,7 @@ plain!(
     Vec<u8>,
     Vec<usize>,
     Vec<solidcore::query::brep::FaceHit>,
+    Vec<solidcore::mass::loop_area::LoopArea>,
     Vec<Vec<[f64; 3]>>,
     Brep,
 );
@@ -2701,6 +2702,10 @@ fn with_body_proof_erased(
 /// the body is then exactly the one that came in, as [`with_body`] leaves it; a ray that
 /// edits nothing copies nothing. Everything else is [`with_body`]'s: the proof and the
 /// template dropped, a failure reported as any call's is.
+///
+/// A point asked on a face ([`Body::point_on_face`], [`Body::point_within_face_outline`]) goes
+/// this way too, without using the slot: its lazy edits are the ones a ray's solve makes, which
+/// the kept structure is checked against before it is used again.
 ///
 /// # Errors
 /// As [`with_body`].

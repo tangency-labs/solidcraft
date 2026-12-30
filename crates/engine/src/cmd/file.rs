@@ -5001,7 +5001,7 @@ impl Session {
         }
         // The kernel route it is saved on, when not all solidcore (`kernel_stamp`): what the
         // design records, never what it was opened with.
-        let kernel = solidcraft_doc::kernel_stamp::stamp(&self.model);
+        let kernel = self.doc.runs_on.run(|| solidcraft_doc::kernel_stamp::stamp(&self.model));
         if design.kernel != kernel {
             design.to_mut().kernel = kernel;
         }
@@ -16226,6 +16226,30 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!((rebuilt["faces"].as_u64(), rebuilt["closed"].as_bool()), (Some(5), Some(true)), "{rebuilt}");
         let volume = rebuilt["volume_mm3"].as_f64().unwrap();
         assert!((volume - 2000.37904).abs() < 1e-3, "{volume}");
+    }
+
+    /// `faceted-hair-step-0.75.0.sc`, saved by the 0.75.0 release with its STEP file: a
+    /// FACETED_BREP of a 10 mm cube whose top steps up by 0.002 mm along y = 5, in a file stating
+    /// 0.1 mm (#13795). That release left out the three faces with a side 0.002 mm long and saved
+    /// five open ones. Opened, they are shown as saved; the rebuild reads all eight, says the body
+    /// came out differently and keeps it, and Undo shows the closed solid of
+    /// 10³ + 10 · 5 · 0.002 = 1000.1 mm³.
+    #[test]
+    fn a_faceted_solid_imported_by_0_75_0_without_its_short_sides_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/faceted-hair-step-0.75.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
+        let saved = body(&mut opened);
+        assert_eq!((saved["kernel"]["faces"].as_u64(), saved["closed"].as_bool()), (Some(5), Some(false)), "{saved}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert_eq!(body(&mut opened)["kernel"]["faces"], 5, "kept as saved");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        let rebuilt = body(&mut opened);
+        assert_eq!((rebuilt["kernel"]["faces"].as_u64(), rebuilt["closed"].as_bool()), (Some(8), Some(true)), "{rebuilt}");
+        let volume = rebuilt["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 1000.1).abs() < 1e-6, "{volume}");
     }
 
     /// #31265: `hole-to-split-cut-face-0.62.0.sc`, saved by the 0.62.0 release with its model: a

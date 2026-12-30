@@ -1700,6 +1700,10 @@ given.
   three quarters of the equal rounds' radius on at some drafts, where the check for a round that
   breaks through a wall looks for the ball past the end of theirs): the Setback would take off more
   than the ball does, without a word.
+  Others are the uprights between two whole rims of unequal radii, square to both faces and rounded
+  no smaller than either rim: the uprights go first, and a rim of the upright's own radius closes
+  the corner with a ball, a smaller one with a torus. Holes in the two faces don't matter. All
+  the uprights picked have to be such, or none is built so.
   One more is built in two passes only where the single pass and every other route refuse the
   selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
   the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
@@ -1728,7 +1732,10 @@ given.
 - **A boss or cut standing inside a round's band is kept** (its walls carried down to the round),
   as the "keep features" option of common practice; letting the round take it is a future option.
 - **A partly selected tangent chain** rounds exactly the selected edges and ends at the smooth vertex
-  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Where
+  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Not where
+  three straight edges meet there at a flat end face, and the bend and the blended edge's angle with
+  that face are both more than the 2 degrees a tangent chain runs on over: the blend ends on that face,
+  as at a sharper bend, wherever that End fits on the edges (`blend_corner::end::bend`). At a smooth vertex, where
   the edge it runs on into turns towards the blend, the blend runs on past the vertex and out of the
   part instead, ending on the end face. Not where the bend first takes that edge to the far side of
   the blended edge continued, deeper than the face's zone tolerance: the part there stands across

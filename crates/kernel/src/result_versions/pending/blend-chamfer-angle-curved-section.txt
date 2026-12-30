@@ -1,1 +1,0 @@
-blend: a distance-and-angle chamfer that misses a curved face reports the distance that fits where it silently built at another size

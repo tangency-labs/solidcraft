@@ -17,6 +17,8 @@ as OK.
 
 **1. Extrude.** Click **Extrude**, then the sketch's profile: a preview appears with an arrow.
 Drag the arrow, or type the distance (12) and press Enter.
+Tick **Follow Sketch** to take everything drawn in the sketch, also what you draw later; without it
+the feature keeps the profiles you picked. Revolve has it too.
 
 <video src="../media/features/extrude.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Extruding the sketch's profile: clicking it, dragging the arrow, then typing 12 and pressing Enter"></video>
 
@@ -271,6 +273,55 @@ stops at neither. **Extrude arrow stops at faces** (Preferences › Tools, on by
 the face stops off; the arrow then moves in round steps only, as before. The distance stays a number; to follow the face when the model changes, use
 **To Object** or **Through All**.
 
+While the window of a **Box**, **Cylinder**, **Sphere**, **Torus**, **Cone**, **Wedge** or **Coil**
+is open, for a new shape or in Edit Feature, an arrow stands on each wall a size moves. Pull it and
+the wall follows the pointer in the same round steps. Hold Ctrl (Cmd on a Mac) to pull freely, or
+Alt while **Alt / Option also frees manipulator arrows** (Preferences › Sketch) is on, as it is by
+default.
+
+| Shape | Arrows | What stays |
+| --- | --- | --- |
+| Box | Length, Width, Height | The corner, or the center when that places the box |
+| Cylinder | Diameter or Radius, Height | The axis and the bottom |
+| Sphere | Diameter or Radius | The center |
+| Cone | Both diameters or radii, Height | The axis and the bottom |
+| Torus | Major radius, Minor radius | The center |
+| Wedge | Length, Width, Height, and the four sides of the small face | The corner |
+| Coil | Diameter, and Pitch or Height, as **Size by** says | The axis, the start and the revolutions |
+
+A coil sized by height and pitch keeps its pitch and changes its revolutions. A coil with a sketch
+profile has only the arrow for its pitch or height. Revolutions and Section size are typed.
+
+The value shows beside the arrow, where you can type it too, and Esc during a pull puts it back. A
+size that holds a parameter's name or a formula has no arrow, so a pull never replaces it. An arrow
+that would lie on another one stands a little further out.
+
+**Shell**, **Dome** and **Bounding Solid** have one such arrow, with its value beside it from the
+start:
+
+| Feature | Arrow | Where it stands |
+| --- | --- | --- |
+| Shell | Thickness | Across the wall at the rim of the opening: inward for Inside, outward for Outside, both ways for Both. For a closed hollow, or when the first face picked is curved, on the largest flat face that stays |
+| Dome | Height | On the middle of the picked face, the way the dome rises |
+| Bounding Solid | Margin | On the middle of the top of the box; all six sides move together, down to 0 for a tight box |
+
+When one of these three holds just a parameter's name, a pull changes the parameter: the field shows
+`wall = 3 mm` until OK, then `wall` again, and one Undo takes back the feature and the parameter
+together. A formula has no arrow.
+
+**Circular Pattern** and **Pattern on Path** have a handle too, for a new pattern and in Edit Feature:
+
+| Pattern | Handle | What a drag sets |
+| --- | --- | --- |
+| Circular Pattern | A grip at the end of the arc the copies cover | Total angle, in 5° steps up to 360° |
+| Pattern on Path | A mark on the path, at the second copy for Spacing and at the last copy for Distance | Spacing or Distance, in round steps |
+
+Ctrl (Cmd on a Mac) or Alt drags freely, and Esc during a drag puts the value back. With many
+copies the handle and the value follow at once, and the copies as soon as they are ready. If the
+field holds only a parameter's name, the drag changes that parameter when you click OK. A formula
+has no handle, and neither has a pattern spread evenly along its path. While **Instances to skip** is
+on, its markers take the handle's place. Quantity is typed.
+
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making
 the far end smaller. For example, a 10 × 10 mm square extruded 10 mm with `taper: "5 deg"`
@@ -422,6 +473,28 @@ Type a distance in either place and the hole moves so its centre is that far fro
 measured in the face's plane. Moving the hole measures the distances again. The hole keeps its
 distances when the part changes: it follows its edges, and the distances are parameters like its
 diameter.
+
+While the **Hole** window is open, for a new hole or in Edit Feature, its sizes have handles in the
+model beside the arrow of its depth. Pull one and the wall follows the pointer in round steps. Hold
+Ctrl (Cmd on a Mac) to pull freely, or Alt while **Alt / Option also frees manipulator arrows**
+(Preferences › Sketch) is on, as it is by default.
+
+| Hole Type | Handles | What stays |
+| --- | --- | --- |
+| Simple | Diameter, Depth | The centre |
+| Counterbore | Also its diameter, at its edge, and its depth, at its floor, in a second colour | The hole |
+| Countersink | Also its diameter, at its edge, and its angle, on an arc between the two sides, in a second colour | The hole; the angle also keeps the diameter |
+
+A pull stops where the hole could no longer be made: a counterbore stays wider than its hole and
+above its bottom. The diameter of a tapped hole or a clearance hole comes from its list and has no
+arrow. With several holes the handles are at the first one, and a pull changes them all.
+
+A size that is a parameter's name keeps the name: the pull gives the parameter a new value, with
+everything else that reads it, once you click OK. The field shows both until then, such as
+`bore = 10 mm`. A formula has no handle, so a pull never replaces it.
+
+Seen from so far away that two grips would lie on each other, only the size whose box has the
+keyboard shows its grip, or else Diameter and Depth. Zoom in and all are back.
 
 A **Cylinder** placed on a planar face takes reference edges the same way. Select the face, then
 start **Cylinder**: it stands where you clicked, and the window has **Reference 1** and
@@ -840,6 +913,8 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and **Distance** move the cut. A positive distance cuts more away: into the part from a face,
   against the normal of a plane (below XY, for instance). A negative one moves the cut the other
   way. **Flip** hides the other side of the plane being edited and leaves it where it is.
+  While you type in **Distance** or use another field, the view offers no other plane or points,
+  and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
 - **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut

@@ -1,1 +1,0 @@
-blend: preserve the fill above posts beside a touching hole by reopening only floor cycles with material below them (#42189)
