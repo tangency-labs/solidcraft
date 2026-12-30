@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 use cad_geom::csg::{self, Facets, Solid};
 use cad_geom::ring::Ring;
 use cad_values::Seg2;
+use solidcraft_sketch::PatternAlignment;
 
 use super::*;
 use crate::expr::scad::{FUNCTIONS, Scad, number, translated};
@@ -183,6 +184,10 @@ struct Writer<'a> {
     bare: expr::Defaults,
     /// The parameters: their values and what stands for them.
     known: BTreeMap<String, (Value, Scad)>,
+    /// The parameters each variable is made of, itself among them, and those each module of code
+    /// reads, by their places in the file. A module of facets reads none: it follows nothing.
+    variables: BTreeMap<String, BTreeSet<usize>>,
+    reads: BTreeMap<String, BTreeSet<usize>>,
     modules: Vec<Module>,
     /// Modules of facets, which go to the end of the file.
     facets: Vec<Module>,
@@ -212,6 +217,8 @@ pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<
         doc,
         bare: expr::Defaults { len: doc.evaluation_values().get(DESIGN_LEN).map_or(1.0, |v| v.v), ..expr::Defaults::default() },
         known: BTreeMap::new(),
+        variables: BTreeMap::new(),
+        reads: BTreeMap::new(),
         modules: Vec::new(),
         facets: Vec::new(),
         names: BTreeSet::new(),
@@ -325,6 +332,15 @@ fn about(there: &[Scad; 3], axis: Vec3, turn: &Scad) -> String {
     }
     let back = there.clone().map(Scad::negated);
     format!("translate({}) {turn} translate({})", list(there), list(&back))
+}
+
+/// A pattern, with the line a circular one turns about as the model has it now.
+type Layout<'p> = (&'p PatternKind, Option<Vec3>);
+
+/// The count of a loop over the copies. Centred copies go to both sides by turns, which one loop does
+/// not say, so theirs stays a number.
+fn looped(count: Scad, side: PatternAlignment) -> Scad {
+    if side == PatternAlignment::Center { count.value().into() } else { count }
 }
 
 /// Copies at equal steps, one way or two, as code: how the loop over them runs, and what places
@@ -541,6 +557,9 @@ impl Writer<'_> {
                 name.push('_');
             }
             let comment = p.comment.lines().next().filter(|c| !c.trim().is_empty()).map(|c| format!("  // {}", c.trim())).unwrap_or_default();
+            let mut behind = self.behind(&says.to_string());
+            behind.insert(out.len());
+            self.variables.insert(name.clone(), behind);
             out.push((name.clone(), format!("{name} = {says};{comment}")));
             self.known.insert(p.name.clone(), (value, Scad::Variable(name, says.value())));
         }
@@ -565,6 +584,35 @@ impl Writer<'_> {
         let says = self.point(vals, e).unwrap_or_else(|_| nought());
         let same = values(&says).iter().zip([at.x, at.y, at.z]).all(|(a, b)| (a - b).abs() < 1e-9);
         if same { says } else { coordinates(at) }
+    }
+
+    /// The parameters that this code follows, through all it names.
+    fn behind(&self, code: &str) -> BTreeSet<usize> {
+        let named: BTreeSet<(&str, bool)> = names(code).collect();
+        named.into_iter().filter_map(|(w, called)| if called { self.reads.get(w) } else { self.variables.get(w) }).flatten().copied().collect()
+    }
+
+    /// Where a hole along `dir` starts, `at` now. Its depths count from the face it enters, wherever
+    /// along the hole its place is given. So the coordinate along it is written by its expression only
+    /// when the bodies read a parameter of it too, as the thickness of a plate: else the face stays,
+    /// and the hole with it.
+    fn entry(&self, vals: &BTreeMap<String, Value>, e: &crate::PointExpr, at: Vec3, dir: Vec3) -> [Scad; 3] {
+        let along = [dir.x, dir.y, dir.z].map(|d| d.abs() > 1e-9);
+        // A slanted hole keeps its line only when all three go together.
+        if along.iter().filter(|a| **a).count() != 1 {
+            return self.stays(vals, e, at);
+        }
+        let says = self.point(vals, e).unwrap_or_else(|_| nought());
+        let bodies: BTreeSet<usize> =
+            self.changing.iter().filter_map(|(name, _)| self.now.get(name)).flat_map(|(_, body)| self.behind(&body.code)).collect();
+        let mut out = coordinates(at);
+        for ((now, says), along) in out.iter_mut().zip(says).zip(along) {
+            let goes = !along || !self.behind(&says.to_string()).is_disjoint(&bodies);
+            if goes && (says.value() - now.value()).abs() < 1e-9 {
+                *now = says;
+            }
+        }
+        out
     }
 
     fn module_name(&mut self, wanted: &str) -> String {
@@ -623,6 +671,7 @@ impl Writer<'_> {
             let shape = match found {
                 Some((shape, way)) => {
                     self.made.entry(f.id).or_insert_with(|| way.clone());
+                    self.reads.insert(name.clone(), self.behind(&shape.code));
                     self.modules.push(Module { name: name.clone(), comment, code: shape.code });
                     self.plain.insert(body.name.clone(), name.clone());
                     let depth = shape.solid.depth();
@@ -778,10 +827,15 @@ impl Writer<'_> {
         there: &dyn Fn(Shape, Scad) -> Option<Shape>,
     ) -> Option<Shape> {
         let [bottom, top] = radii;
-        let on = |r: &Scad, by: f64, wider: bool| match (by == 0.0, wider) {
-            (true, _) => r.clone(),
-            (false, true) => r.clone().plus(Scad::from(by).times(steep.clone())),
-            (false, false) => r.clone().less(Scad::from(by).times(steep.clone())),
+        let on = |r: &Scad, by: f64, wider: bool| {
+            if by == 0.0 {
+                return r.clone();
+            }
+            let more = Scad::from(by).times(steep.clone());
+            let r = if wider { r.clone().plus(more) } else { r.clone().less(more) };
+            // OpenSCAD draws nothing for a radius below nought, which another value may give. A tip
+            // there is one again, less than `PROUD` past its place.
+            if r.follows() { Scad::call("max", vec![0.0.into(), r]) } else { r }
         };
         let reach = [on(bottom, PROUD, !up), on(top, PROUD, *up)].map(|r| r.value());
         let widest = reach.into_iter().fold(bottom.value().max(top.value()), f64::max);
@@ -1237,7 +1291,7 @@ impl Writer<'_> {
     }
 
     fn hole(&self, f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Result<Vec<Shape>> {
-        let FeatureKind::Hole { at, points, references, diameter, depth, hole, to: None, to_ref: None, far: None, .. } = &f.kind else {
+        let FeatureKind::Hole { at, points, references, diameter, depth, hole, to: None, to_ref: None, far: None, measure_from, .. } = &f.kind else {
             return Ok(Vec::new());
         };
         let (spots, dir, _) = hole_spots(self.doc, vals, st, f)?;
@@ -1276,7 +1330,11 @@ impl Writer<'_> {
         let Some(turn) = csg::axis_frame(Vec3::ZERO, dir) else { return Ok(Vec::new()) };
         // By the expressions it was placed with; a sketch's points and a place off edges are found on the model.
         let given = at.as_ref().filter(|_| points.is_none() && references.is_empty());
-        let place = |spot: Vec3| given.map_or_else(|| coordinates(spot), |e| self.stays(vals, e, spot));
+        let place = |spot: Vec3| match (given, measure_from) {
+            (None, _) => coordinates(spot),
+            (Some(e), crate::HoleMeasure::EntryFace) => self.entry(vals, e, spot, dir),
+            (Some(e), crate::HoleMeasure::Position) => self.stays(vals, e, spot),
+        };
         Ok(spots.iter().filter_map(|s| drill.placed(&place(s.at), &turn)).collect())
     }
 
@@ -1319,6 +1377,7 @@ impl Writer<'_> {
         if mats.is_empty() {
             return Ok(Step::default());
         }
+        let pattern = pattern.map(|p| (p, pattern_axis(self.doc, vals, st, f.component, p).ok().map(|(_, line)| line)));
         let shapes: Vec<&Shape> = bodies.iter().filter_map(|b| self.now.get(b.trim())).map(|(_, s)| s).collect();
         if !shapes.is_empty() {
             // Each copy is a body of its own, whose place follows the pattern's spacing.
@@ -1345,7 +1404,7 @@ impl Writer<'_> {
 
     /// Tools at each of the placements, as a loop. They stand out of the body only when every copy
     /// comes out where the first one does.
-    fn repeated_tool(&self, vals: &BTreeMap<String, Value>, seeds: &[Shape], mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Shape> {
+    fn repeated_tool(&self, vals: &BTreeMap<String, Value>, seeds: &[Shape], mats: &[crate::Mat], pattern: Option<Layout<'_>>) -> Option<Shape> {
         let tool = self.loops(vals, &Shape::union(seeds), mats, pattern)?;
         let out: Vec<[Vec3; 2]> = seeds
             .iter()
@@ -1362,11 +1421,11 @@ impl Writer<'_> {
     }
 
     /// `shape` at each of the placements, as a loop.
-    fn loops(&self, vals: &BTreeMap<String, Value>, shape: &Shape, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Shape> {
+    fn loops(&self, vals: &BTreeMap<String, Value>, shape: &Shape, mats: &[crate::Mat], pattern: Option<Layout<'_>>) -> Option<Shape> {
         let copies = mats.iter().map(|m| shape.at(m)).collect::<Option<Vec<Shape>>>()?;
         let only = <&[Shape; 1]>::try_from(copies.as_slice()).ok();
         // One copy is a loop too where its count or its step may change.
-        let repeats = only.is_none() || matches!(pattern, Some(PatternKind::Rectangular { .. } | PatternKind::Circular { .. }));
+        let repeats = only.is_none() || matches!(pattern, Some((PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, _)));
         let head = repeats.then(|| self.repeat(vals, mats, pattern)).flatten().map(|r| r.every());
         if let (None, Some([only])) = (&head, only) {
             return Some(only.clone());
@@ -1384,12 +1443,12 @@ impl Writer<'_> {
         Some(Shape::new(format!("{head}\n{}", inner(&shape.code)), Solid::Union(copies.into_iter().map(|c| c.solid).collect())))
     }
 
-    fn repeat<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Repeat<'r>> {
+    fn repeat<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<Layout<'_>>) -> Option<Repeat<'r>> {
         self.row(vals, mats, pattern).or_else(|| self.ring(vals, mats, pattern))
     }
 
     /// A row or a grid: placements that only move, by whole steps of one or two.
-    fn row<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Repeat<'r>> {
+    fn row<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<Layout<'_>>) -> Option<Repeat<'r>> {
         let first = mats.first()?;
         let there = csg::Moves::new(mats);
         let step = |m: &crate::Mat| [m[3][0], m[3][1], m[3][2]];
@@ -1416,13 +1475,15 @@ impl Writer<'_> {
         }
         // The count and the spacing by their expressions, where they say the same.
         let mut written = [(across, one, None, None), (down, two, None, None)];
-        if let Some(PatternKind::Rectangular { dir1, count1, spacing1, dir2, count2, spacing2, .. }) = pattern {
+        if let Some((PatternKind::Rectangular { dir1, count1, spacing1, alignment, dir2, count2, spacing2, alignment2, .. }, _)) = pattern {
             // Each way by its own direction: two ways that agree now need not agree later. Two
             // along one line cannot be told apart, so they stay numbers.
             let runs = |a: &crate::Dir, b: [f64; 3]| cad_geom::affine::directions_parallel(a.0.into(), b, 1e-6);
             let one_line = dir2.as_ref().is_some_and(|d| runs(dir1, d.0.into()));
             for (n, by, count, spacing) in &mut written {
-                for (d, c, s) in [(Some(dir1), Some(count1), Some(spacing1)), (dir2.as_ref(), count2.as_ref(), spacing2.as_ref())] {
+                for (d, c, s, side) in
+                    [(Some(dir1), Some(count1), Some(spacing1), alignment), (dir2.as_ref(), count2.as_ref(), spacing2.as_ref(), alignment2)]
+                {
                     let (Some(d), Some(c), Some(s)) = (d, c, s) else { continue };
                     if one_line || !runs(d, *by) {
                         continue;
@@ -1431,7 +1492,7 @@ impl Writer<'_> {
                     let along =
                         by.iter().filter(|v| **v != 0.0).count() == 1 && by.iter().any(|v| (v.abs() - s.value().abs()).abs() < 1e-9 && *v != 0.0);
                     if count.is_none() && along && c.value() == *n as f64 + 1.0 {
-                        (*count, *spacing) = (Some(c), Some(s));
+                        (*count, *spacing) = (Some(looped(c, *side)), Some(s));
                     }
                 }
             }
@@ -1461,15 +1522,15 @@ impl Writer<'_> {
     }
 
     /// Placements that turn about one axis by whole steps.
-    fn ring<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<&PatternKind>) -> Option<Repeat<'r>> {
-        let Some(PatternKind::Circular { origin, axis, count, angle, .. }) = pattern else { return None };
-        let (axis, step) = csg::turn_about(mats.first()?, axis.0)?;
+    fn ring<'r>(&self, vals: &BTreeMap<String, Value>, mats: &[crate::Mat], pattern: Option<Layout<'_>>) -> Option<Repeat<'r>> {
+        let Some((PatternKind::Circular { origin, count, angle, alignment, reversed, .. }, Some(line))) = pattern else { return None };
+        let (axis, step) = csg::turn_about(mats.first()?, line)?;
         let at = super::point(vals, origin).ok()?;
         let turned = |n: usize| crate::rigid(Vec3::ZERO, at, axis, step * n as f64);
         if !mats.iter().enumerate().all(|(i, m)| csg::same_placement(m, &turned(i + 1))) {
             return None;
         }
-        let count = self.read(vals, count, Kind::Unitless).ok().filter(|c| c.value() == mats.len() as f64 + 1.0);
+        let count = self.read(vals, count, Kind::Unitless).ok().filter(|c| c.value() == mats.len() as f64 + 1.0).map(|c| looped(c, *alignment));
         // The step as the design works it out: a whole turn is shared by all of them, less of one by
         // the gaps between the first and the last.
         let total = self.read(vals, angle, Kind::Angle).ok();
@@ -1488,8 +1549,10 @@ impl Writer<'_> {
         // The placement tells the step only up to whole turns: one of 270 degrees reads as -90.
         let now = step.to_degrees();
         let same = |s: f64| (s - now - 360.0 * ((s - now) / 360.0).round()).abs() < 1e-7;
+        // Half a turn is the same placement both ways round: there the pattern says which way it goes.
+        let back = alignment.multiplier(1, *reversed) < 0.0;
         let by = match shared {
-            Some(s) if same(s.value()) => s,
+            Some(s) if same(s.value()) && !(back && same(-s.value())) => s,
             Some(s) if same(-s.value()) => s.negated(),
             _ => now.into(),
         };
