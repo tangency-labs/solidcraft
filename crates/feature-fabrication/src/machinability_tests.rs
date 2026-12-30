@@ -575,6 +575,44 @@ fn slabs_the_index_cannot_bucket_are_read_pair_by_pair() {
     }
 }
 
+/// Every normal points the same way, so no pair ever gets as far as a point or ray query.
+/// Stop on the second poll, while the first slab still has partners left to compare.
+#[test]
+fn rejected_slab_pairs_still_notice_cancellation() {
+    use solidcraft_kernel::watch::{Watch, watching};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Default)]
+    struct StopAfterFirstPoll(AtomicUsize);
+    impl Watch for StopAfterFirstPoll {
+        fn cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed) >= 1
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let record = plate(1.0, 0.0);
+    let query = Query::new(&record);
+    let slabs: Vec<_> = (0..1024).map(|_| Slab { face: 0, normal: Vec3::Z, point: Vec3::ZERO }).collect();
+    let gaps = || gaps_with(&query, &slabs, &[], &[], &[], 3.0, production());
+    let walls = || super::super::thin_walls_scan(&query, &slabs, &[], 1.5, production());
+    probe::reset();
+    let (found, checked) = watching(Arc::new(StopAfterFirstPoll::default()), gaps);
+    assert!(!checked && found.is_empty());
+    assert_eq!(probe::rays(), 0);
+    let (found, checked) = watching(Arc::new(StopAfterFirstPoll::default()), walls);
+    assert!(!checked && found.is_empty());
+    assert!((1..slabs.len() - 1).contains(&probe::pairs()));
+    assert!(gaps().1, "the next check has its own watch");
+
+    let stopped = watching(Arc::new(StopAfterFirstPoll::default()), || analyse(&query, &[Vec3::Z], 1.5, 3.0));
+    assert!(matches!(stopped, Err(e) if e.kind == crate::RefusedKind::Failed && e.reason == "cancelled"));
+    assert!(analyse(&query, &[Vec3::Z], 1.5, 3.0).is_ok());
+}
+
 #[test]
 fn the_pair_budget_counts_the_pairs_of_the_full_scan() {
     // 14200 planar faces make 100 694 900 pairs, over the 100 000 000 the full scan allows. The

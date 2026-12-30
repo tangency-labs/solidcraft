@@ -76,9 +76,20 @@ impl Draft {
         }
     }
 
+    pub(crate) fn has_choice(&self) -> bool {
+        self.chosen.is_some()
+    }
+
+    pub(crate) fn clear_choice(&mut self) {
+        self.chosen = None;
+    }
+
     fn invalidate(&mut self) {
         self.stale |= self.design.take().is_some();
-        self.job = None;
+        // A copy of the dialog can still hold the job. Stop it before starting another check.
+        if let Some(job) = self.job.take() {
+            job.progress.cancel();
+        }
         self.report = None;
         self.chosen = None;
         self.pages = [0; 4];
@@ -113,6 +124,10 @@ impl Draft {
 
     fn poll(&mut self) {
         let Some(job) = &self.job else { return };
+        if job.progress.is_cancelled() {
+            self.invalidate();
+            return;
+        }
         let result = match job.reply.lock().ok().map(|r| r.try_recv()) {
             Some(Err(mpsc::TryRecvError::Empty)) => return,
             Some(Ok(value)) => value,

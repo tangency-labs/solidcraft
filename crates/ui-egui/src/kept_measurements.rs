@@ -350,7 +350,11 @@ fn wanted(value: &str) -> std::ops::RangeInclusive<usize> {
 pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let count = app.session.doc.measurements.len();
     let mut draft = std::mem::take(&mut d.kept_measurements);
-    if !app.session.doc.measurements.iter().any(|m| draft.chosen.as_ref().is_some_and(|c| c.id == m.id)) {
+    // Milling rows run first. A new choice in either list releases the other,
+    // even when the picks in Measure have stayed the same.
+    if d.milling.as_ref().is_some_and(|m| m.has_choice())
+        || !app.session.doc.measurements.iter().any(|m| draft.chosen.as_ref().is_some_and(|c| c.id == m.id))
+    {
         draft.chosen = None;
     }
     let picks: Vec<Sel> = d.inputs.first().map(|input| input.items.clone()).unwrap_or_default();
@@ -425,6 +429,9 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
         host.request_repaint();
     } else if let Some(kept) = clicked.and_then(|i| design.measurements.get(i)) {
         draft.error.clear();
+        if let Some(milling) = &mut d.milling {
+            milling.clear_choice();
+        }
         let again = picked == Some(kept.id);
         draft.chosen = (!again).then(|| Chosen { id: kept.id, name: kept.name.clone(), beside: picks.to_vec(), picking: false, shown: None });
         host.request_repaint();

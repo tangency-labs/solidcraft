@@ -1456,17 +1456,22 @@ fn milling(h: &Harness) -> &crate::machinability::Draft {
 #[cfg(feature = "solidcore")]
 fn mill_action(h: &mut Harness, name: &str) {
     let key = if name == "tools" { String::from("dialog:mill_tools") } else { format!("dialog:action:mill_{name}") };
+    press_in_measure(h, &key);
+}
+
+#[cfg(feature = "solidcore")]
+fn press_in_measure(h: &mut Harness, key: &str) {
     // Only the visible part of an action is clickable. Bring it into the card.
     for _ in 0..24 {
         let body = crate::scenario::rect_of("dialog:body:viewport").unwrap();
-        let at = crate::scenario::rect_of(&key).unwrap().center();
+        let at = crate::scenario::rect_of(key).unwrap().center();
         if body.contains(at) {
             break;
         }
         h.call("ui.scroll", json!({"x":body.center().x,"y":body.center().y,"delta":if at.y<body.top(){100}else{-100}}));
         h.frames(20);
     }
-    press(h, &key);
+    press(h, key);
 }
 
 #[cfg(feature = "solidcore")]
@@ -1513,6 +1518,44 @@ fn milling_a_reachable_plate_still_shows_both_sides_of_the_thin_wall() {
     h.step(&json!({"text":"3 6 10"})).unwrap();
     h.frames(3);
     assert!(milling(&h).result().is_none(), "a cutter edit expires even a clean report");
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn milling_and_kept_measurements_give_the_highlight_to_the_last_row_clicked() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":1280,"height":920}));
+    h.app.run("solid.box", json!({"length":24,"width":12,"height":1,"body_name":"Plate"})).unwrap();
+    let side = json!({"type":"face","body":"Plate","at":[0,6,0.5]});
+    h.app.run("measurement.add", json!({"value":"area","items":[side]})).unwrap();
+    let id = h.app.session.doc.measurements[0].id;
+    let kept = format!("dialog:list:kept_{id}");
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+    h.app.start("inspect.measure");
+    crate::kept_measurements::settle(&mut h);
+    press(&mut h, "dialog:section:Check Machinability");
+    check_milling(&mut h);
+    let picks = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    let wall = "dialog:list:mill_2_0";
+    for _ in 0..2 {
+        press_in_measure(&mut h, wall);
+        assert_eq!(crate::kept_measurements::chosen(&h), None);
+        let faces = milling(&h).lit(&h.app.session).unwrap();
+        assert_eq!(faces.len(), 2);
+        assert_eq!(h.app.highlighted(), faces);
+
+        press_in_measure(&mut h, &kept);
+        assert_eq!(crate::kept_measurements::chosen(&h), Some(id));
+        assert!(milling(&h).lit(&h.app.session).is_none());
+        let lit = h.app.highlighted();
+        assert!(matches!(lit.as_slice(), [Sel::Face { body, index, .. }] if body == "Plate"
+            && !faces.iter().any(|f| matches!(f, Sel::Face { index: wall, .. } if wall == index))));
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picks);
+    }
+    press_in_measure(&mut h, &kept);
+    assert_eq!(crate::kept_measurements::chosen(&h), None);
+    assert!(milling(&h).lit(&h.app.session).is_none());
 }
 
 #[cfg(feature = "solidcore")]

@@ -43,14 +43,29 @@
 use crate::{Refused, Result};
 use cad_values::Vec3;
 use solidcraft_feature_holes::hole_stacks::{edge_points, frame_axis};
-use solidcraft_kernel::Body;
 use solidcraft_kernel::api::record::brep::{Curve, Surface};
 use solidcraft_kernel::api::topology::{TopoLoop, TopoShell};
 use solidcraft_kernel::query::Query;
+use solidcraft_kernel::{Body, watch};
 use solidcraft_math::prelude::*;
 
 /// What [`analyse_body`] names in its refusals.
 const OP: &str = "machinability";
+
+/// The window installs a kernel watch around the command. Cancellation is sticky:
+/// passes can drop their work, but the caller must never publish a partial report.
+fn checkpoint() -> Result<()> {
+    if watch::cancelled() {
+        return Err(Refused { kind: crate::RefusedKind::Failed, operation: OP, reason: "cancelled".into() });
+    }
+    Ok(())
+}
+
+/// Bound work between polls even for samples or pairs that need no kernel query.
+fn stop_scan(done: usize) -> bool {
+    done.is_multiple_of(256) && watch::cancelled()
+}
+
 /// Most faces one call reads; a larger body is refused rather than answered slowly.
 const MAX_FACES: usize = 20_000;
 /// Most setups one call takes.
@@ -277,6 +292,7 @@ impl Shape {
         // and a face between two shells is read here from the last.
         let mut uses: Vec<Option<[bool; 2]>> = vec![None; topology.face_count()];
         for shell in topology.shells() {
+            checkpoint()?;
             if let TopoShell::Faces { faces, .. } = shell {
                 for (face, forward) in faces {
                     if let Some(slot) = uses.get_mut(face as usize) {
@@ -289,7 +305,8 @@ impl Shape {
             .into_iter()
             .enumerate()
             .map(|(f, used)| {
-                let loops = topology.face_loops(f)?;
+                checkpoint()?;
+                let loops = topology.face_loops(f).ok_or_else(|| invalid("a body with a face that cannot be read"))?;
                 let points = loops
                     .iter()
                     .filter_map(|l| match l {
@@ -298,11 +315,12 @@ impl Shape {
                     })
                     .collect();
                 let forward = used.and_then(|[first, last]| Some(body.face_sense(f)? != (first != last)));
-                Some(Side { surface: body.face_exact(f)?.surface, loops, forward, points })
+                let exact = body.face_exact(f).ok_or_else(|| invalid("a body with a face that cannot be read"))?;
+                Ok(Side { surface: exact.surface, loops, forward, points })
             })
-            .collect::<Option<Vec<Side>>>()
-            .ok_or_else(|| invalid("a body with a face that cannot be read"))?;
+            .collect::<Result<Vec<Side>>>()?;
         let straight = (0..topology.edge_count())
+            .take_while(|_| !watch::cancelled())
             .filter_map(|edge| {
                 let faces = topology.edge_face_pair(edge).filter(|[a, b]| a != b)?.map(|f| f as usize);
                 let exact = body.edge_exact(edge)?;
@@ -311,6 +329,7 @@ impl Shape {
                 matches!(curve, Curve::Line { .. }).then_some(Straight { edge, faces, curve, interval })
             })
             .collect();
+        checkpoint()?;
         Ok(Shape { faces, edges: topology.edge_count(), straight })
     }
 }
@@ -320,7 +339,7 @@ impl Shape {
 /// (mm) and air gaps up to `max_gap` (mm) reported.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] with `operation` `machinability` for no setups or more than
+/// A cancelled check fails without a report. Invalid input includes no setups or more than
 /// [`MAX_SETUPS`], a setup with no direction, a wall or gap limit that is not in 0…10⁶, a body
 /// of more than 20000 faces. (Too many planar faces to compare for thin walls or gaps is no error:
 /// the pass is skipped and [`Report::thin_walls_checked`] / [`Report::gaps_checked`] is false.)
@@ -344,20 +363,28 @@ fn analyse(query: &Query, shape: impl FnOnce() -> Result<Shape>, setups: &[Vec3]
     if !(max_gap.is_finite() && (0.0..=MAX_GAP).contains(&max_gap)) {
         return Err(invalid("the gap limit must be from 0 to 2×10⁶ mm"));
     }
+    checkpoint()?;
     let shape = shape()?;
     let samples: Vec<Vec<Vec3>> = (0..shape.edges)
+        .take_while(|_| !watch::cancelled())
         .map(|e| {
             query.edge_points(e, SAG).map(|pts| pts.into_iter().map(|(_, p)| p).filter(|p| p.is_finite()).collect::<Vec<Vec3>>()).unwrap_or_default()
         })
         .collect();
-    let bounds: Vec<Vec<Vec3>> = shape.faces.iter().map(|f| boundary(&f.loops, &f.points, &samples)).collect();
+    checkpoint()?;
+    let bounds: Vec<Vec<Vec3>> = shape.faces.iter().take_while(|_| !watch::cancelled()).map(|f| boundary(&f.loops, &f.points, &samples)).collect();
+    checkpoint()?;
     let shadows = shape.faces.len().saturating_mul(shape.faces.len()).saturating_mul(units.len()) <= MAX_RAY_WORK;
     let failed = std::cell::Cell::new(false);
     let reach = reachability(query, &shape, &bounds, &samples, &units, shadows, &failed);
+    checkpoint()?;
     let slabs = collect_slabs(&shape, &bounds);
+    checkpoint()?;
     let (thin_walls, thin_walls_checked) = thin_walls(query, &slabs, &bounds, min_wall);
+    checkpoint()?;
     let (gaps, gaps_checked) = gaps(query, &slabs, &bounds, &units, &reach, max_gap);
-    Ok(Report {
+    checkpoint()?;
+    let report = Report {
         rounds: rounds(&shape, &bounds, &units, &reach),
         corners: corners(&shape, &units, &reach),
         undercuts: undercuts(&reach, &bounds),
@@ -369,7 +396,9 @@ fn analyse(query: &Query, shape: impl FnOnce() -> Result<Shape>, setups: &[Vec3]
         reach,
         shadows: shadows && !failed.get(),
         setups: units,
-    })
+    };
+    checkpoint()?;
+    Ok(report)
 }
 
 /// The refusal for a call this module cannot read.
@@ -517,11 +546,16 @@ fn reachability(
 ) -> Vec<Option<Row>> {
     let far = farthest(shape.faces.iter().map(|f| &f.surface), samples, bounds);
     // The lowest level of the body along each setup, from every edge's samples.
-    let lowest: Vec<f64> = setups.iter().map(|d| samples.iter().flatten().map(|p| p.dot(*d)).fold(f64::INFINITY, f64::min)).collect();
+    let lowest: Vec<f64> = setups
+        .iter()
+        .take_while(|_| !watch::cancelled())
+        .map(|d| samples.iter().flatten().map(|p| p.dot(*d)).fold(f64::INFINITY, f64::min))
+        .collect();
     shape
         .faces
         .iter()
         .enumerate()
+        .take_while(|_| !watch::cancelled())
         .map(|(f, face)| {
             let points = bounds.get(f).map_or(&[][..], Vec::as_slice);
             let (Some(forward), Some(first)) = (face.forward, points.first()) else {
@@ -530,7 +564,10 @@ fn reachability(
             let skin = skin_of(&face.surface, forward)?;
             // How far each setup runs along the face's normal at its least.
             let mut least = vec![f64::INFINITY; setups.len()];
-            for p in points {
+            for (i, p) in points.iter().enumerate() {
+                if stop_scan(i) {
+                    return None;
+                }
                 let Some(n) = skin.normal_at(*p) else {
                     continue;
                 };
@@ -547,6 +584,7 @@ fn reachability(
                     .iter()
                     .zip(setups)
                     .zip(&lowest)
+                    .take_while(|_| !watch::cancelled())
                     .map(|((l, d), low)| {
                         // The underside: a plane square to the setup, at the lowest level.
                         let base = matches!(skin, Skin::Plane(n) if n.dot(*d) <= -PARALLEL) && first.dot(*d) <= *low + LEVEL;
@@ -588,6 +626,9 @@ fn shaded(query: &Query, sight: Option<(Vec3, Vec3)>, d: Vec3, far: f64, failed:
 fn rounds(shape: &Shape, bounds: &[Vec<Vec3>], setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Round> {
     let mut out = Vec::new();
     for (f, face) in shape.faces.iter().enumerate() {
+        if watch::cancelled() {
+            break;
+        }
         let Surface::Cylinder { frame, radius } = &face.surface else {
             continue;
         };
@@ -651,6 +692,9 @@ fn wall(shape: &Shape, f: usize, e: usize, edge: Vec3) -> Option<(Vec3, Vec3)> {
 fn corners(shape: &Shape, setups: &[Vec3], reach: &[Option<Row>]) -> Vec<Corner> {
     let mut out = Vec::new();
     for Straight { edge: e, faces: [a, b], curve, interval } in &shape.straight {
+        if watch::cancelled() {
+            break;
+        }
         let (e, a, b) = (*e, *a, *b);
         let Some(([start, end], _)) = edge_points(Some(curve), *interval) else {
             continue;
@@ -741,6 +785,9 @@ fn extent(points: &[Vec3], u: Vec3, v: Vec3) -> [[f64; 2]; 2] {
 fn collect_slabs(shape: &Shape, bounds: &[Vec<Vec3>]) -> Vec<Slab> {
     let mut slabs = Vec::new();
     for (f, face) in shape.faces.iter().enumerate() {
+        if watch::cancelled() {
+            break;
+        }
         let (Some(forward), Some(point)) = (face.forward, bounds.get(f).and_then(|b| b.first())) else {
             continue;
         };
@@ -804,6 +851,9 @@ fn thin_walls_scan(query: &Query, slabs: &[Slab], bounds: &[Vec<Vec3>], min_wall
     let (mut pairs, mut checks) = (0usize, 0usize);
     for (i, a) in slabs.iter().enumerate() {
         for b in slabs.iter().skip(i + 1) {
+            if stop_scan(pairs) {
+                return (Vec::new(), false);
+            }
             pairs += 1;
             if pairs > limits.max_pairs {
                 return (Vec::new(), false);
@@ -831,8 +881,14 @@ fn thin_walls_indexed(
     let mut checks = 0usize;
     let mut partners: Vec<usize> = Vec::new();
     for (i, (a, d_a)) in slabs.iter().zip(&index.offsets).enumerate() {
+        if watch::cancelled() {
+            return (Vec::new(), false);
+        }
         index.partners(i, a.normal, *d_a, min_wall, &mut partners);
-        for j in &partners {
+        for (n, j) in partners.iter().enumerate() {
+            if stop_scan(n) {
+                return (Vec::new(), false);
+            }
             let Some(b) = slabs.get(*j) else {
                 continue;
             };
@@ -1038,6 +1094,9 @@ fn gaps_with(
         // What is learned about a point of wall `a` serves only the pairs `a` leads.
         sights.points.clear();
         for b in slabs.iter().skip(i + 1) {
+            if stop_scan(pairs) {
+                return (Vec::new(), false);
+            }
             pairs += 1;
             if pairs > limits.max_pairs {
                 return (Vec::new(), false);
@@ -1115,7 +1174,7 @@ fn gap_overlap(
     for i in CENTER_OUT {
         for j in CENTER_OUT {
             *checks += 1;
-            if *checks > max_checks {
+            if *checks > max_checks || watch::cancelled() {
                 return Err(());
             }
             let s = grid.lo[0] + (grid.hi[0] - grid.lo[0]) * ((i as f64 + 0.5) / GRID as f64);
@@ -1227,7 +1286,7 @@ fn overlap(query: &Query, a: &Slab, b: &Slab, grid: &Grid, checks: &mut usize, m
     for i in 0..GRID {
         for j in 0..GRID {
             *checks += 1;
-            if *checks > max_checks {
+            if *checks > max_checks || watch::cancelled() {
                 return Err(());
             }
             let s = grid.lo[0] + (grid.hi[0] - grid.lo[0]) * ((i as f64 + 0.5) / GRID as f64);

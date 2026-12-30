@@ -87,6 +87,24 @@ mod tests {
     }
 
     #[test]
+    fn invalidating_a_shared_check_discards_even_a_queued_reply() {
+        use super::super::{Draft, Job};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let mut draft = Draft::new(&[]);
+        let (send, reply) = mpsc::channel();
+        let job = Arc::new(Job { progress: Default::default(), reply: Mutex::new(reply) });
+        draft.job = Some(job.clone());
+        let mut snapshot = draft.clone();
+        send.send(Ok(json!({"issues":[], "unjudged_faces":[]}))).unwrap();
+        draft.invalidate();
+        assert!(job.progress.is_cancelled());
+        assert!(draft.job.is_none());
+        snapshot.poll();
+        assert!(snapshot.job.is_none() && snapshot.report.is_none());
+    }
+
+    #[test]
     fn separate_tool_fit_from_unreachable_walls_and_unchecked_faces() {
         let report = Report::new(json!({"issues":[{"kind":"thin_wall","face":3,"faces":[3,7]},
             {"kind":"undercut","face":2},{"kind":"narrow_gap","faces":[8,9]},{"kind":"high_ld_ratio","face":1},
