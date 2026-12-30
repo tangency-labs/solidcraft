@@ -11194,7 +11194,7 @@ fn a_shaded_view_still_right_after_closing_exports_and_one_out_of_date_is_refuse
             run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
             run(&mut s, "solid.hole", hole(depth));
             let feature = if feature == "Hole" { s.doc.features.last() } else { s.doc.features.first() }.unwrap().id;
-            let drawing = run(&mut s, "drawing.create", json!({"name": "D1"}))["drawing"].clone();
+            run(&mut s, "drawing.create", json!({"name": "D1"}));
             let view = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150], "visual_style": style});
             let view = ids::decode(run(&mut s, "drawing.view.base", view)["view"].as_str().unwrap()).unwrap();
             let svg = json!({"sheet": "Sheet 1", "format": "svg"});
@@ -11202,7 +11202,7 @@ fn a_shaded_view_still_right_after_closing_exports_and_one_out_of_date_is_refuse
             run(&mut s, "drawing.set", json!({"updates": "deferred"}));
             run(&mut s, "drawing.close", json!({}));
             run(&mut s, "timeline.edit", json!({"feature": feature.to_string(), "set": set}));
-            run(&mut s, "drawing.open", json!({"drawing": drawing}));
+            run(&mut s, "drawing.open", json!({"drawing": "D1"}));
             if right {
                 assert_eq!(shaded_svg_image(&run(&mut s, "drawing.export", svg), view), before, "{style} {set}");
             } else {
