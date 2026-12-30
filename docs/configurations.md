@@ -246,8 +246,15 @@ Rules recompute on configured edits, **Apply**, and **Preview Row**. An ordinary
 runs only the rules that switch a feature's suppression and whose condition reads a parameter whose
 value changed (or a feature such a rule just switched), in their order, so a switch parameter alone
 turns its features on and off; `parameters.change` lists them as `switched`. It does not drive
-parameters or enforce restrictions: those, and a matching configuration, wait for an edit of the
-configuration or an activation.
+parameters, and by default it does not enforce restrictions: those, and a matching configuration,
+wait for an edit of the configuration or an activation.
+
+A range or allowed-values rule can opt in to checking ordinary edits too, with
+`"enforce_on_edit": true` on the rule. Then a `parameters.change` that leaves a matching rule's
+restriction broken is refused and the message names the rule; an edit inside the limit is
+accepted. Without the flag the same edit is accepted, and the limit is only checked at
+**Apply**, **Activate** and **Preview Row**. To try it, add `"enforce_on_edit":true` to the
+`width-range` rule in the example below.
 Cross-unit drives store effective numeric lengths; their saved source expressions reevaluate
 on the next Apply or Preview rather than following later ordinary parameter edits live.
 Saved source cells are preserved: disabling a drive restores the row's original choice.
