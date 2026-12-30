@@ -1876,30 +1876,31 @@ fn a_pairs_distance_and_angle_rows_take_turns() {
     measure_only(&mut h, items);
     h.call("ui.view", json!({"view":"iso"}));
     h.call("ui.view", json!({"view":"fit"}));
-    let says = |h: &mut Harness, what: &str| painted_text(h).iter().any(|s| s == what);
+    // The panel lists a pair's own values too: the label is the second place that says one.
+    let says = |h: &mut Harness, what: &str| painted_text(h).iter().filter(|s| *s == what).count();
     let numbered = || crate::scenario::rect_of("measure:item:1").is_some();
     assert!(label_shown() && numbered() && drawn_as(&h).is_none(), "the distance shows without a click");
     choose(&mut h, "angle");
-    assert!(says(&mut h, "90.00°"), "the angle's label");
+    assert_eq!(says(&mut h, "90.000°"), 2, "the angle's label");
     let Some(solidcraft_engine::MeasureDrawing::Arc { mark, meets: true, .. }) = drawn_as(&h) else { panic!("an arc where they meet") };
     assert!(mark.centre.y.abs() < 1e-9 && (mark.centre.z - 10.0).abs() < 1e-9, "on the common edge: {mark:?}");
     choose(&mut h, "angle");
-    assert!(!label_shown(), "clicked again it hides, and the distance does not come back by itself");
+    assert!(!label_shown() && says(&mut h, "90.000°") == 1, "clicked again it hides, and the distance does not come back by itself");
     choose(&mut h, "distance");
     assert!(label_shown() && drawn_as(&h).is_none(), "the distance's row shows it");
     choose(&mut h, "distance");
     assert!(!label_shown(), "and hides it");
     // One item's own value, of a pair.
     choose(&mut h, "measure_item_0_0");
-    assert!(says(&mut h, "2316.095 mm²"));
+    assert_eq!(says(&mut h, "2316.095 mm²"), 1, "the row says it with its name");
     // Other picks start as they always did, with the distance.
     let items = vec![plate_pick(&h, TOP.0, TOP.1), plate_pick(&h, "face", [30.0, 20.0, 0.0])];
     measure_only(&mut h, items);
-    assert!(says(&mut h, "10.000 mm") && drawn_as(&h).is_none(), "{:?}", painted_text(&mut h));
+    assert!(says(&mut h, "10.000 mm") >= 2 && drawn_as(&h).is_none(), "{:?}", painted_text(&mut h));
 }
 
 /// The labels stay in the view in a small window, close up and looking straight along what they
-/// are of, and each can be dragged away and put back.
+/// are of, not under the Measure window, and each can be dragged away and put back.
 #[test]
 fn every_drawn_values_label_stays_in_the_view_and_drags_away() {
     let mut h = rounded_plate();
@@ -1907,6 +1908,8 @@ fn every_drawn_values_label_stays_in_the_view_and_drags_away() {
     for ((kind, at), row, along) in
         [(LONG_EDGE, 0, "right"), (CORNER_ARC, 2, "front"), (CORNER_ARC, 3, "front"), (HOLE_WALL, 0, "right"), (TOP, 0, "front"), (TOP, 1, "top")]
     {
+        // A fresh window each time: the value chosen last would show already.
+        h.app.dialog = None;
         let items = vec![plate_pick(&h, kind, at)];
         measure_only(&mut h, items);
         choose(&mut h, &format!("measure_item_0_{row}"));
@@ -1935,6 +1938,17 @@ fn every_drawn_values_label_stays_in_the_view_and_drags_away() {
             assert!(h.app.viewport.rect.unwrap().contains_rect(label()), "{kind} {row}: close up");
         }
     }
+    h.app.dialog = None;
+    let top = vec![plate_pick(&h, TOP.0, TOP.1)];
+    measure_only(&mut h, top);
+    choose(&mut h, "measure_item_0_0");
+    h.call("ui.resize", json!({"width": 800, "height": 600}));
+    // The face runs under the window here, and the label of its value would too.
+    h.call("ui.camera", json!({"yaw": -1.05, "pitch": 0.62, "distance": 125, "target": [30, 18, 5]}));
+    h.frames(3);
+    let (label, window) = (crate::scenario::rect_of("measure:label").unwrap(), h.app.viewport.dialog_rect.unwrap());
+    assert!(h.app.viewport.rect.unwrap().contains_rect(label));
+    assert!(!label.intersects(window), "{label:?} is under {window:?}");
 }
 
 /// The drawn value follows the design and the units: a wider hole's line reaches the new wall.

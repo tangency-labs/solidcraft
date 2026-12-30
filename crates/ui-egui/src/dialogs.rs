@@ -8943,9 +8943,17 @@ fn shown_value(r: &Value, which: Shown) -> Option<(Reading, f64)> {
     Some((reading, value.filter(|value| value.is_finite())?))
 }
 
+/// The angle between a pair, as the panel and its label say it.
+pub(crate) fn pair_angle(degrees: f64) -> String {
+    format!("{degrees:.3}°")
+}
+
 /// What the label of a value that is no distance says.
 pub(crate) fn shown_text(app: &SolveApp, r: &Value, which: Shown, dual: bool) -> Option<String> {
     let (reading, value) = shown_value(r, which)?;
+    if which == Shown::Angle {
+        return Some(pair_angle(value));
+    }
     Some(crate::measure_drawing::text(app, reading, value, dual))
 }
 

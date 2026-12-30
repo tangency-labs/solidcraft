@@ -4235,6 +4235,15 @@ fn label_in_view(proj: &Proj, moved: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(min, moved.size())
 }
 
+/// `label` inside the view, and beside the open window where it would be under it and there is room.
+pub(crate) fn label_in_sight(app: &SolveApp, proj: &Proj, label: egui::Rect) -> egui::Rect {
+    let label = label_in_view(proj, label);
+    let Some(window) = app.viewport.dialog_rect.filter(|window| window.intersects(label)) else { return label };
+    let beside =
+        [window.left() - 4.0 - label.width(), window.right() + 4.0].map(|x| egui::Rect::from_min_size(egui::pos2(x, label.top()), label.size()));
+    beside.into_iter().find(|label| label_in_view(proj, *label) == *label).unwrap_or(label)
+}
+
 /// The value of a measurement shown on the model: a line between the ends of the shown distance
 /// (the centres for centre to centre, the closest or farthest points), or any other value as what
 /// it is (#44972, `drawn`), with its label. The labels can be dragged away from the part; a moved
@@ -4257,25 +4266,27 @@ fn measure_line(
         return;
     };
     // Only a distance has two numbered ends and offsets along the axes.
+    let line;
     let (text, drawing, ends) = match crate::dialogs::shown_distance(r, Some(which)).filter(|(of, ..)| *of == which) {
         Some((_, d, a, b)) => {
             if !d.is_finite() {
                 return;
             }
-            (crate::prefs::show_measure(app, d, 1, dual), MeasureDrawing::Span { from: a, to: b }, Some((a, b)))
+            line = MeasureDrawing::Span { from: a, to: b };
+            (crate::prefs::show_measure(app, d, 1, dual), &line, Some((a, b)))
         }
         None => {
-            let Some(drawing) = drawn.filter(|drawn| drawn.of == which).and_then(|drawn| drawn.drawing.clone()) else { return };
+            let Some(drawing) = drawn.filter(|drawn| drawn.of == which).and_then(|drawn| drawn.drawing.as_ref()) else { return };
             let Some(text) = crate::dialogs::shown_text(app, r, which, dual) else { return };
             (text, drawing, None)
         }
     };
     let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), t.text);
-    let Some(place) = crate::measure_drawing::paint(painter, proj, &drawing, galley.size() + vec2(10.0, 6.0)) else { return };
+    let Some(place) = crate::measure_drawing::paint(painter, proj, drawing, galley.size() + vec2(10.0, 6.0)) else { return };
     let crate::measure_drawing::Place { at, beside, leads } = place;
     // Close up, what is measured can be near the view's edge or past it: the label stays in the view,
     // and is dragged from where it shows.
-    let own = if ends.is_some() { beside } else { label_in_view(proj, beside) };
+    let own = if ends.is_some() { beside } else { label_in_sight(app, proj, beside) };
     let rect = moved_label(proj, own, labels.offset(0));
     let on_screen = ends.and_then(|(a, b)| Some((proj.to_screen(a)?, proj.to_screen(b)?)));
     if let Some((sa, sb)) = on_screen {

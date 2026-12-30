@@ -3467,7 +3467,7 @@ fn measure_rows(
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| items.len() == 2) {
-        let formatted = format!("{angle:.3}°");
+        let formatted = pair_angle(angle);
         rows.push((
             "angle".to_owned(),
             solidcraft_ui_text::tr_label("Angle").to_owned(),

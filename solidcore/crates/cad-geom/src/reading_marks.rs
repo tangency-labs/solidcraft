@@ -151,7 +151,7 @@ pub enum Slope {
 pub struct AngleSide {
     /// Its direction.
     pub slope: Slope,
-    /// A point of its line or plane.
+    /// A point of its line or plane, best on the thing itself.
     pub through: Vec3,
     /// Where it was picked: a point of the thing itself.
     pub picked: Vec3,
@@ -177,10 +177,12 @@ pub fn angle_mark(
     let meeting = meeting_point(a, b).filter(near);
     let centre = meeting.unwrap_or(a.picked);
     let (first, second) = ways(a, b)?;
-    // Which way each picked thing lies from there.
+    // Which way each picked thing lies from there. One picked just where they meet says it by
+    // another point of its own.
     let lies = |side: &AngleSide| {
-        (side.picked - meeting.unwrap_or(side.picked))
-            .normalized()
+        let from = |p: Vec3| meeting.and_then(|meeting| unit_above(p - meeting, MEETS));
+        from(side.picked)
+            .or_else(|| from(side.through))
             .unwrap_or(Vec3::ZERO)
     };
     let (on_a, on_b) = (lies(a), lies(b));
@@ -224,12 +226,11 @@ fn ways(a: &AngleSide, b: &AngleSide) -> Option<(Vec3, Vec3)> {
         (Slope::Line(d), Slope::Line(e)) => (d.normalized()?, e.normalized()?),
         (Slope::Plane(n), Slope::Plane(m)) => {
             let (n, m) = (n.normalized()?, m.normalized()?);
-            match unit_above(n.cross(m), SAME_ANGLE) {
-                Some(line) => (n.cross(line), m.cross(line)),
-                None => {
-                    let along = in_plane(n, toward).unwrap_or_else(|| n.any_perp());
-                    (along, along)
-                }
+            if let Some(line) = unit_above(n.cross(m), SAME_ANGLE) {
+                (n.cross(line), m.cross(line))
+            } else {
+                let along = in_plane(n, toward).unwrap_or_else(|| n.any_perp());
+                (along, along)
             }
         }
         (Slope::Line(d), Slope::Plane(n)) => {
@@ -417,6 +418,23 @@ mod tests {
         assert!(near.dist(v(0.0, 12.0, 1.0)) < 1e-12 && far.dist(v(0.0, 8.0, 1.0)) < 1e-12);
         assert!(tube_centre(Vec3::ZERO, Vec3::Z, 1.0, v(0.0, 0.0, 3.0)).is_none());
         assert!(across_ball(tube, 2.0, tube).is_none());
+    }
+
+    /// Two edges at 60° with one of them picked at the corner they share: the arc opens between the
+    /// edges themselves, not across the corner.
+    #[test]
+    fn an_edge_picked_at_the_shared_corner_still_opens_its_own_way() {
+        let slant = Vec3::new(0.5, 0.75_f64.sqrt(), 0.0);
+        let side = |dir: Vec3, picked: Vec3| AngleSide {
+            slope: Slope::Line(-dir),
+            through: dir * 5.0,
+            picked,
+        };
+        let (a, b) = (side(Vec3::X, Vec3::X * 3.0), side(slant, Vec3::ZERO));
+        let third = std::f64::consts::FRAC_PI_3;
+        let (mark, meets) = angle_mark(&a, &b, third, None).unwrap();
+        assert!(meets && mark.from.dist(Vec3::X) < 1e-12);
+        assert!(mark.direction(third).dist(slant) < 1e-12, "{mark:?}");
     }
 
     #[test]

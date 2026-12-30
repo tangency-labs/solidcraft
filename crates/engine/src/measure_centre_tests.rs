@@ -2359,7 +2359,7 @@ fn a_rounded_corners_arc_draws_each_of_its_values() {
     assert!(near(mark.centre, [55.0, 35.0, 10.0]) && (radius - 5.0).abs() < 1e-9 && (mark.angle - PI / 2.0).abs() < 1e-9, "{mark:?}");
     assert!(joins(mark.at(0.0, radius), mark.at(1.0, radius), [60.0, 35.0, 10.0], [55.0, 40.0, 10.0]), "{mark:?}");
     let MeasureDrawing::Edges { lines, at } = drawing(&s, &[&arc], Reading::Length) else { panic!("the edge") };
-    assert!(near(at, middle), "halfway along it: {at:?}");
+    assert!(at.dist(Vec3::from(middle)) < 1e-6, "halfway along it: {at:?}");
     let on = |p: &Vec3| (p.dist(Vec3::new(55.0, 35.0, 10.0)) - 5.0).abs() < 1e-9;
     assert!(lines.len() == 1 && lines[0].iter().all(on) && joins(lines[0][0], *lines[0].last().unwrap(), [60.0, 35.0, 10.0], [55.0, 40.0, 10.0]));
 }

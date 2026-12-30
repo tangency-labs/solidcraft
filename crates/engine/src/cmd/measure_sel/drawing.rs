@@ -175,7 +175,9 @@ fn length(st: &ModelState, item: &Item) -> Option<MeasureDrawing> {
     match (&item.exact, &item.geo) {
         (Some(Exact::Edges { body, edges }), _) => lit_edges(st.body(body)?, edges),
         // A sketch curve's own points, all of them on it.
-        (_, Geo::Points(points)) => Some(MeasureDrawing::Edges { at: *points.get(points.len() / 2)?, lines: vec![points.clone()] }),
+        (_, Geo::Points(points)) if points.len() > 1 => {
+            Some(MeasureDrawing::Edges { at: *points.get(points.len() / 2)?, lines: vec![points.clone()] })
+        }
         _ => None,
     }
 }
@@ -218,7 +220,7 @@ fn lit_edges(body: &ModelBody, edges: &[usize]) -> Option<MeasureDrawing> {
             let (length, middle) = solidcraft_kernel::curves::length_and_midpoint(curve, Some(edge.interval))?;
             let [t0, t1] = edge.interval;
             let steps = if matches!(edge.curve, Curve::Line { .. }) { 1 } else { CURVE_STEPS };
-            let at = |i: u32| solidcraft_kernel::curves::curve_point(curve, t0 + (t1 - t0) * f64::from(i) / f64::from(steps)).map(Vec3::from);
+            let at = |i: u32| solidcraft_kernel::curves::curve_point(curve, t0 + (t1 - t0) * f64::from(i) / f64::from(steps));
             Some((length, Vec3::from(middle), (0..=steps).map(at).collect::<Option<Vec<_>>>()?))
         });
         // An edge without an exact curve, such as a mesh body's, is its points.
