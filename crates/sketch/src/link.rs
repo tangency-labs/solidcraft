@@ -157,6 +157,24 @@ impl WrapRun {
         shared.is_some_and(|curve| self.runs_back(curve) != now.runs_back(curve))
     }
 
+    /// Which of the curves of `now` it starts with to start where this one did, both the way this one runs
+    /// ([`Self::runs_against`]). Only a closed one can start with another than it does. It starts with
+    /// this one's first curve; where that is gone, where this one's last curve ends, which for a closed
+    /// one is the same point; without that, with the first curve left.
+    #[must_use]
+    pub fn starts_in(&self, now: &WrapRun) -> usize {
+        if !now.closed {
+            return 0;
+        }
+        let at = |curve: &String| now.along.iter().position(|c| c == curve);
+        let after_last = || {
+            let last = self.along.last()?;
+            let i = at(last)? + usize::from(self.runs_back(last) == now.runs_back(last));
+            Some(if i < now.along.len() { i } else { 0 })
+        };
+        self.along.first().and_then(at).or_else(after_last).or_else(|| self.along.iter().find_map(at)).unwrap_or(0)
+    }
+
     /// The same curves the other way.
     #[must_use]
     pub fn reversed(&self) -> WrapRun {

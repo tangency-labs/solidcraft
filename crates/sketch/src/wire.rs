@@ -414,21 +414,31 @@ fn check_wire_budget(count: usize, points: usize) -> Result<()> {
 }
 
 /// The wire of before each wire to come is, by the sketch curves they are made of (`was` and `made`): the
-/// ones of the same curves first, then those that share some. None: a new one.
+/// ones of the same curves first, then those that share some. An outline of a text is never one of a
+/// curve that has the outline's name for its id: how they run (`ran` and `runs`, where that is known)
+/// tells them apart. None: a new one.
 #[must_use]
-pub fn kept_wires(was: &[Vec<String>], made: &[Vec<String>]) -> Vec<Option<usize>> {
+pub fn kept_wires(was: &[Vec<String>], ran: &[crate::WrapRun], made: &[Vec<String>], runs: &[crate::WrapRun]) -> Vec<Option<usize>> {
+    let of_text = |runs: &[crate::WrapRun], i: usize| runs.get(i).map(|run| run.along.is_empty());
+    let alike = |i: usize, now: usize| of_text(ran, i).zip(of_text(runs, now)).is_none_or(|(then, now)| then == now);
     let mut kept = vec![None; made.len()];
     let mut taken = vec![false; was.len()];
     for whole in [true, false] {
-        for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
+        for (now, (slot, curves)) in kept.iter_mut().zip(made).enumerate().filter(|(_, (slot, _))| slot.is_none()) {
             let same = |then: &Vec<String>| if whole { then == curves } else { then.iter().any(|c| curves.contains(c)) };
-            if let Some((i, (_, taken))) = was.iter().zip(&mut taken).enumerate().find(|(_, (then, taken))| !**taken && same(then)) {
+            if let Some((i, (_, taken))) = was.iter().zip(&mut taken).enumerate().find(|(i, (then, taken))| !**taken && same(then) && alike(*i, now))
+            {
                 *taken = true;
                 *slot = Some(i);
             }
         }
     }
     kept
+}
+
+/// Whether `id` has a character that references to a wire use, or that can't be typed in one.
+fn unfit_for_wire(id: &str) -> bool {
+    id.chars().any(|c| matches!(c, '.' | ':' | '@') || c.is_whitespace() || c.is_control())
 }
 
 impl Sketch {
@@ -535,7 +545,7 @@ impl Sketch {
     /// a new wire.
     pub fn kept_wire_ids(&self, id: &str, now: &LinkSource, count: usize) -> Vec<Option<String>> {
         let mut old: Vec<Option<String>> = self.link_wires(id).iter().map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
-        let (Some(LinkSource::WrappedOnFace { sketch: then, made: was, .. }), LinkSource::WrappedOnFace { sketch, made, .. }) =
+        let (Some(LinkSource::WrappedOnFace { sketch: then, made: was, runs: ran, .. }), LinkSource::WrappedOnFace { sketch, made, runs, .. }) =
             (self.link(id).map(|l| &l.source), now)
         else {
             old.resize(count, None);
@@ -545,13 +555,15 @@ impl Sketch {
         if then != sketch {
             return kept;
         }
-        for (slot, i) in kept.iter_mut().zip(kept_wires(was, made)) {
+        for (slot, i) in kept.iter_mut().zip(kept_wires(was, ran, made, runs)) {
             *slot = i.and_then(|i| old.get_mut(i)?.take());
         }
+        let mut given: std::collections::HashSet<String> = kept.iter().flatten().cloned().collect();
         for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
-            // One too long for a wire is left out: it gets the next free id.
+            // One that can't be a wire's, or that another wire has, is left out: it gets the next free id.
             let named = curves.first().map(|first| format!("{id}_{first}"));
-            *slot = named.filter(|name| name.len() <= MAX_WIRE_ID_BYTES && !self.id_taken(name));
+            let free = |name: &String| name.len() <= MAX_WIRE_ID_BYTES && !unfit_for_wire(name) && !self.id_taken(name);
+            *slot = named.filter(|name| free(name) && given.insert(name.clone()));
         }
         kept
     }
@@ -657,7 +669,7 @@ impl Sketch {
             if id.len() > MAX_WIRE_ID_BYTES {
                 return Err(SketchError::Invalid(format!("a 3D sketch id must fit in {MAX_WIRE_ID_BYTES} UTF-8 bytes")));
             }
-            if id.chars().any(|c| matches!(c, '.' | ':' | '@') || c.is_whitespace() || c.is_control()) {
+            if unfit_for_wire(id) {
                 return Err(SketchError::Invalid("a 3D sketch id cannot contain dots, colons, @, whitespace or control characters".into()));
             }
         }
@@ -1232,6 +1244,36 @@ mod tests {
         assert_eq!(kept, [was[1].clone(), None]);
         sk.set_link_wires_as(&id, &pts, kept).unwrap();
         sk.validate_wires().unwrap();
+        // One whose id would not read in `<wire>.start`.
+        assert_eq!(sk.kept_wire_ids(&id, &wrap(1, &["c2", "a.b"]), 2)[1], None);
+    }
+
+    /// The first outline of text `j1` is called `j1_1`, and so may a curve be: they are two wires, and each
+    /// stays the one it is.
+    #[test]
+    fn a_text_outline_and_a_curve_of_one_name_are_two_wires() {
+        let runs = |source: LinkSource, texts: &[bool]| {
+            let LinkSource::WrappedOnFace { sketch, curves, body, at, place, made, .. } = source else { panic!("a wrap") };
+            let run =
+                |(made, text): (&Vec<String>, &bool)| crate::WrapRun { along: if *text { Vec::new() } else { made.clone() }, ..Default::default() };
+            let runs = made.iter().zip(texts).map(run).collect();
+            LinkSource::WrappedOnFace { sketch, curves, body, at, place, made, runs }
+        };
+        let pts = |n: usize| -> Vec<Vec<Vec3>> { (0..n).map(|i| vec![Vec3::ZERO, Vec3::new(1.0, i as f64, 0.0)]).collect() };
+        let none = |n: usize| vec![Vec::new(); n];
+        let mut sk = Sketch::new();
+        let id = sk.add_link_with_wires(LinkKind::Include, runs(wrap(1, &["c0"]), &[false]), &[], &pts(1)).unwrap();
+        let now = runs(wrap(1, &["c0", "j1_1", "j1_1"]), &[false, true, false]);
+        sk.reread_link_wires(&id, &now, true, &pts(3), &none(3)).unwrap();
+        sk.validate_wires().unwrap();
+        let ids: Vec<String> = sk.wires.iter().map(|w| w.id.clone()).collect();
+        assert_eq!((ids.len(), &ids[1]), (3, &format!("{id}_j1_1")));
+        // The text goes: the curve keeps its own wire.
+        let left = runs(wrap(1, &["c0", "j1_1"]), &[false, false]);
+        assert_eq!(sk.kept_wire_ids(&id, &left, 2), [Some(ids[0].clone()), Some(ids[2].clone())]);
+        // Saved before it was known how they run, they are told by their order.
+        sk.set_link_source(&id, wrap(1, &["c0", "j1_1", "j1_1"]));
+        assert_eq!(sk.kept_wire_ids(&id, &now, 3), ids.into_iter().map(Some).collect::<Vec<_>>());
     }
 
     /// The way a wrap's 3D curve runs is told by the end that is left, whichever curve it is found from.
@@ -1261,6 +1303,16 @@ mod tests {
         assert!(round.runs_against(&run(&["b", "c", "d"], &[], false)));
         assert!(!round.runs_against(&run(&["a", "b", "c"], &[], false)));
         assert!(round.runs_against(&run(&["d", "c", "b", "a"], &["a", "b", "c", "d"], true)));
+        // It starts where it did, found from any of its curves; the first gone, where the last one ends,
+        // whichever way that runs now; both gone, with the first left. An open one starts at its end.
+        assert_eq!(round.starts_in(&run(&["c", "d", "a", "b"], &[], true)), 2);
+        assert_eq!(round.starts_in(&round), 0);
+        assert_eq!(round.starts_in(&run(&["c", "d", "e", "b"], &[], true)), 2);
+        assert_eq!(round.starts_in(&run(&["b", "c", "e", "d"], &["d"], true)), 3);
+        assert_eq!(round.starts_in(&run(&["e", "b", "c", "d"], &[], true)), 0);
+        assert_eq!(round.starts_in(&run(&["e", "b", "c"], &[], true)), 1);
+        assert_eq!(round.starts_in(&run(&["b", "a"], &[], false)), 0);
+        assert_eq!(run(&[], &[], false).starts_in(&round), 0);
         // One made before it was saved, or a text's, keeps the way it is found.
         assert!(!run(&[], &[], false).runs_against(&left));
         // The sketch curve itself turned round: the wire stays.

@@ -432,6 +432,130 @@ fn a_joint_to_a_closed_outline_stays_at_its_corner() {
     assert!(near(pieces(&s, &w[0])[0][0], corner));
 }
 
+/// `doc` without how its wraps run, as a build before that was saved wrote it.
+fn without_runs(doc: &solidcraft_doc::Document) -> solidcraft_doc::Document {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(fields) => {
+                if fields.get("made").is_some_and(Value::is_array) {
+                    fields.remove("runs");
+                }
+                fields.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut json: Value = serde_json::from_str(&doc.to_json()).unwrap();
+    strip(&mut json);
+    let doc = solidcraft_doc::Document::from_json(&json.to_string()).unwrap();
+    let marks = doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+    let link = doc.sketch(marks).unwrap().links[0].source.clone();
+    assert!(matches!(link, LinkSource::WrappedOnFace { runs, .. } if runs.is_empty()));
+    doc
+}
+
+/// A closed outline of a spline and three lines keeps the point it starts at and the way it runs, and what
+/// is joined there, when the spline is reversed, when the outline is found from another of its curves, and
+/// when the spline is drawn anew. As it was, one saved without how it runs is the same curve too.
+#[test]
+fn a_joint_to_a_closed_outline_stays_wherever_it_is_found_from() {
+    let mut s = crate::session();
+    bar(&mut s);
+    let spline = json!({"points": [[0, 0], [2, 1], [5, 0]]});
+    let mut ids = Vec::new();
+    flat(&mut s, |s| {
+        run(s, "sketch.spline.fit_point", spline.clone());
+        run(s, "sketch.line", json!({"points": [[5, 0], [5, 5], [0, 5], [0, 0]]}));
+        let id = s.active_sketch.unwrap();
+        ids = s.doc.sketch(id).unwrap().curves.iter().map(|c| c.id.clone()).collect();
+    });
+    assert_eq!(ids.len(), 4);
+    let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20], "curves": ids}));
+    let w = wires(&r);
+    assert_eq!(w.len(), 1, "{r}");
+    joined(&mut s, &w[0], "start");
+    let corners = [(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0)].map(|(x, y)| on_bar(10.0, x, y));
+    let same = |s: &Session, when: &str| {
+        let all = pieces(s, &w[0]);
+        assert!(near(all[0][0], corners[0]) && near(all[all.len() - 1][1], corners[0]), "{when}: {all:?}");
+        // The corners in turn: the spline may be several pieces, the lines are one each.
+        let last: Vec<Vec3> = all[all.len() - 3..].iter().map(|piece| piece[0]).collect();
+        assert!(last.iter().zip(&corners[1..]).all(|(a, b)| near(*a, *b)), "{when}: {all:?}");
+        assert!(near(joint(s), corners[0]), "{when}: {:?}", joint(s));
+    };
+    same(&s, "as made");
+    // Found from each of the others.
+    for k in 1..4 {
+        let mut listed = ids.clone();
+        listed.rotate_left(k);
+        let p = json!({"source": "Flat", "face": [10, 0, 20], "curves": listed, "link": r["link"]});
+        assert_eq!(wires(&run(&mut s, "sketch.wrap_to_face", p)), w);
+        same(&s, &format!("found from curve {k}"));
+    }
+    let p = json!({"source": "Flat", "face": [10, 0, 20], "link": r["link"]});
+    run(&mut s, "sketch.wrap_to_face", p);
+    run(&mut s, "sketch.finish", json!({}));
+    same(&s, "finished");
+    let mut old = crate::session_new(without_runs(&s.doc));
+    old.refresh();
+    same(&old, "saved without how it runs");
+    for when in ["reversed", "reversed back", "reversed again"] {
+        run(&mut s, "sketch.spline.reverse", json!({"sketch": "Flat", "curve": ids[0]}));
+        same(&s, when);
+    }
+    run(&mut s, "sketch.edit", json!({"sketch": "Flat"}));
+    run(&mut s, "sketch.delete", json!({"entities": [ids[0]]}));
+    run(&mut s, "sketch.spline.fit_point", spline);
+    run(&mut s, "sketch.finish", json!({}));
+    same(&s, "the spline drawn anew");
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    again.refresh();
+    same(&again, "opened again");
+}
+
+/// A curve may have the name a text's outline goes by: drawn after the wrap, they are two 3D curves, the
+/// design opens again, and with the text gone the curve is still its own.
+#[test]
+fn a_curve_named_as_a_text_outline_is_a_3d_curve_of_its_own() {
+    let mut s = crate::session();
+    bar(&mut s);
+    flat(&mut s, |s| {
+        run(s, "sketch.line", json!({"points": [[0, 10], [5, 10]]}));
+    });
+    run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Flat"}));
+    let text = run(&mut s, "sketch.text", json!({"text": "I", "at": [0, 0], "height": 5}));
+    let named = format!("{}_1", text["link"].as_str().unwrap());
+    run(&mut s, "sketch.line", json!({"points": [[0, 14], [5, 14]], "ids": [named]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // An edit of the wrapped sketch stores its 3D curves.
+    run(&mut s, "sketch.edit", json!({"sketch": "Marks"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.point3d", json!({"point": [30, 0, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wrapped = |s: &Session| -> Vec<String> {
+        let sk = sketch(s, "Marks");
+        sk.validate_wires().unwrap();
+        sk.wires.iter().filter(|w| w.link.is_some()).map(|w| w.id.clone()).collect()
+    };
+    let ids = wrapped(&s);
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    let high = |s: &Session| -> String {
+        let at = on_bar(10.0, 0.0, 14.0);
+        wrapped(s).into_iter().find(|id| near(pieces(s, id)[0][0], at)).unwrap()
+    };
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    again.refresh();
+    assert_eq!(wrapped(&again), ids);
+    let line = high(&again);
+    run(&mut again, "sketch.edit", json!({"sketch": "Flat"}));
+    run(&mut again, "sketch.delete", json!({"entities": [text["link"]]}));
+    run(&mut again, "sketch.finish", json!({}));
+    assert_eq!((wrapped(&again).len(), high(&again)), (2, line));
+}
+
 /// A wrapped spline reversed in its sketch: the 3D curve runs on the way it did, and what is joined to it stays.
 #[test]
 fn a_reversed_spline_does_not_turn_its_wrap() {

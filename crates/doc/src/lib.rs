@@ -105,6 +105,7 @@ pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
 pub mod lost_edge;
+pub mod lost_wrap;
 pub mod markup_image;
 pub mod measured_face;
 mod merged_side_names;

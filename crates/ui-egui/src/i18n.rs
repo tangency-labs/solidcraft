@@ -518,6 +518,48 @@ fn shell_opening_notes(locale: Locale, text: &str) -> Option<String> {
     over.or(thin)
 }
 
+/// What a sketch says whose wrapped sketches lost a pick ([`solidcraft_engine::doc::lost_wrap`]), the
+/// bodies and features named as given.
+fn lost_wraps(locale: Locale, text: &str) -> Option<String> {
+    use solidcraft_engine::doc::lost_wrap::{LostWrap, WrapLoss, WrapRepair};
+    let (feature, wraps) = LostWrap::read_message(text)?;
+    let says = |wrap: &LostWrap<'_>| {
+        let wrong = match wrap.loss {
+            WrapLoss::FaceUnnamed => "diagnostic.wrap_face_unnamed",
+            WrapLoss::FaceGone => "diagnostic.wrap_face_gone",
+            WrapLoss::FaceSeveral => "diagnostic.wrap_face_several",
+            WrapLoss::CornerGone => "diagnostic.wrap_corner_gone",
+            WrapLoss::EdgeGone => "diagnostic.wrap_edge_gone",
+            WrapLoss::PointGone => "diagnostic.wrap_point_gone",
+            WrapLoss::CornerSeveral => "diagnostic.wrap_corner_several",
+            WrapLoss::EdgeOff => "diagnostic.wrap_edge_off",
+            WrapLoss::UpLost => "diagnostic.wrap_up_lost",
+            WrapLoss::FacesAlong => "diagnostic.wrap_faces_along",
+            WrapLoss::RightAlong => "diagnostic.wrap_right_along",
+            WrapLoss::PastTip => "diagnostic.wrap_past_tip",
+            WrapLoss::CornerPastTip => "diagnostic.wrap_corner_past_tip",
+            WrapLoss::PointPastTip => "diagnostic.wrap_point_past_tip",
+            WrapLoss::CornerOnAxis => "diagnostic.wrap_corner_on_axis",
+            WrapLoss::PointOnAxis => "diagnostic.wrap_point_on_axis",
+        };
+        let then = match wrap.loss.then() {
+            WrapRepair::PickFace => "diagnostic.wrap_then_face",
+            WrapRepair::PickAnother => "diagnostic.wrap_then_another",
+            WrapRepair::PlaceIt => "diagnostic.wrap_then_place",
+            WrapRepair::ChooseUp => "diagnostic.wrap_then_up",
+        };
+        let wrong = locale.format(wrong, &[("body", wrap.body)]);
+        let id = if wrap.from.is_empty() { "diagnostic.wrap_lost" } else { "diagnostic.wrap_lost_made_by" };
+        locale.format(id, &[("wrong", wrong.as_str()), ("features", wrap.from), ("then", locale.text(then))])
+    };
+    let said = wraps.iter().map(says).collect::<Vec<_>>().join("; ");
+    if feature.is_empty() {
+        return Some(said);
+    }
+    let feature = locale.given_name(feature);
+    Some(locale.format("diagnostic.wrap_lost_in", &[("feature", feature.as_str()), ("lost", &said)]))
+}
+
 fn shell_opening_note(locale: Locale, text: &str, id: &str) -> Option<String> {
     let english = Locale::new(&ENGLISH).text(id);
     let (start, end) = english.split_once("{point}")?;
@@ -821,9 +863,11 @@ impl LocaleNames for Locale {
                 Some(LostTip::Replace) => tr!(self, "diagnostic.tspline_lost_face", message = &message),
             };
         }
-        // What a wrapped sketch asks for beside them is in the engine's words.
         if let Some((projections, picks)) = solidcraft_engine::doc::lost_projections_then_picks(text) {
-            return format!("{}; {picks}", self.diagnostic(projections));
+            return format!("{}; {}", self.diagnostic(projections), lost_wraps(self, picks).unwrap_or_else(|| picks.to_string()));
+        }
+        if let Some(message) = lost_wraps(self, text) {
+            return message;
         }
         if let Some(lost) = solidcraft_engine::doc::lost_projection_parts(text) {
             let feature = self.given_name(lost.feature);
@@ -2382,10 +2426,41 @@ mod tests {
                 assert!(translated.contains(feature) && translated.contains(shown), "{language}: {translated}");
                 assert!(!translated.contains(" more"), "the count of the rest is translated too: {language}: {translated}");
                 // Beside a wrapped sketch that lost a pick they are translated the same.
-                let mixed = Locale::for_language(language).diagnostic(&format!("{message}; the face the sketch lies on is gone"));
-                assert_eq!(mixed, format!("{translated}; the face the sketch lies on is gone"), "{language}");
+                let wrap = solidcraft_engine::doc::lost_wrap::LostWrap {
+                    loss: solidcraft_engine::doc::lost_wrap::WrapLoss::EdgeGone,
+                    body: "My bar",
+                    from: "",
+                };
+                let mixed = format!("{message}; {}", wrap.sentence());
+                assert_eq!(Locale::for_language("en").diagnostic(&mixed), mixed);
+                let locale = Locale::for_language(language);
+                assert_eq!(locale.diagnostic(&mixed), format!("{translated}; {}", locale.diagnostic(&wrap.sentence())), "{language}");
             }
         }
+    }
+
+    /// Everything a wrapped sketch says of a lost pick, alone, under its sketch and in the error of a
+    /// feature built from it: in English word for word, else translated with the names as given.
+    #[test]
+    fn a_lost_wrap_reads_in_the_interface_language() {
+        install();
+        use solidcraft_engine::doc::lost_wrap::{LostWrap, WrapLoss};
+        for &loss in WrapLoss::ALL {
+            for from in ["", "Cut the slot, My fillet"] {
+                let one = LostWrap { loss, body: "My bar", from }.sentence();
+                for message in [one.clone(), format!("My marks: {one}; {one}"), format!("sketch `My marks` failed: My marks: {one}")] {
+                    assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+                    for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                        let translated = Locale::for_language(language).diagnostic(&message);
+                        assert!(!translated.contains("wrap"), "{language}: {translated}");
+                        assert!(translated.contains("`My bar`") && translated.contains(from), "{language}: {translated}");
+                        assert!(!message.contains("My marks") || translated.contains("My marks"), "{language}: {translated}");
+                    }
+                }
+            }
+        }
+        let other = "Marks: the face the sketch wrapped round `Bar` lies on is gone";
+        assert_eq!(Locale::for_language("de").diagnostic(other), other);
     }
 
     #[test]
