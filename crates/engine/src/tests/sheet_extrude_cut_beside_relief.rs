@@ -96,6 +96,27 @@ fn an_extrude_cut_that_takes_the_metal_beside_a_relief_leaves_it_open() {
     }
 }
 
+/// A triangle elsewhere in the plate, 10 wide and 8 high, cut out by the same Extrude: its slanted
+/// edges have no say about the relief, whichever of the two is drawn first.
+#[test]
+fn a_slanted_hole_elsewhere_leaves_the_relief_open_in_either_order() {
+    let corner = json!([[-5, 33], [4, 33], [4, 45], [-5, 45]]);
+    let triangle = json!([[25, 10], [35, 10], [30, 18]]);
+    for shape in ["rectangular", "obround"] {
+        let want = by_hand(shape).0 - 2.0 * (4.0 * 7.0 + 40.0);
+        for (what, profiles) in [("the corner first", [&corner, &triangle]), ("the triangle first", [&triangle, &corner])] {
+            let mut s = plate(shape);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -5, "name": "Cut"}));
+            for points in profiles {
+                run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 30, "operation": "cut"}));
+            near(&mut s, want, &format!("{shape}, {what}"));
+        }
+    }
+}
+
 /// A cut that only opens into the relief from below, x = 5 to 9 up to y = 35.5, leaves the plate
 /// running on past the relief, and the relief as it was: a flange made afterwards on the side beside
 /// it, which moves the plate's outline there, gives the part it gives when it is made first.
