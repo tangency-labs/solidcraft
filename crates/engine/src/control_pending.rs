@@ -68,6 +68,7 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "engine.commands"
                 | "engine.describe"
                 | "browser.find"
+                | "annotation.graphics.read"
                 | "component.links"
                 | "render.status"
                 | "render.backends"
@@ -90,6 +91,10 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     }
     if id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false))) {
         return Effect::Changes;
+    }
+    // One file for each part, into a `folder`.
+    if id == "file.export_parts" {
+        return if params.get("dry_run").and_then(Value::as_bool) == Some(true) { Effect::ReadsOnly } else { Effect::WritesFile };
     }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
@@ -167,9 +172,11 @@ mod tests {
             ("engine.execute", json!({"command": "doc.info"})),
             ("engine.execute", json!({"command": "engine.describe", "params": {"command": "solid.box"}})),
             ("engine.execute", json!({"command": "browser.find", "params": {"text": "Plate"}})),
+            ("engine.execute", json!({"command": "annotation.graphics.read", "params": {"feature": 7}})),
             ("engine.execute", json!({"command": "component.links", "params": {}})),
             ("engine.execute", json!({"command": "parameters.export", "params": {"format": "csv"}})),
             ("engine.execute", json!({"command": "tolerance.study.evaluate"})),
+            ("engine.execute", json!({"command": "file.export_parts", "params": {"folder": "/tmp/parts", "dry_run": true}})),
         ] {
             assert!(reads_only(m, &p), "{m} {p}");
             assert_eq!(effect(m, &p), Effect::ReadsOnly, "{m} {p}");
@@ -209,6 +216,7 @@ mod tests {
     fn file_writers_are_told_apart() {
         for (m, p) in [
             ("engine.execute", json!({"command": "file.export", "params": {"path": "/tmp/a.step"}})),
+            ("engine.execute", json!({"command": "file.export_parts", "params": {"folder": "/tmp/parts"}})),
             ("engine.execute", json!({"command": "file.save", "params": {}})),
             ("engine.execute", json!({"command": "file.save_as", "params": {"path": "/tmp/a.solidcraft"}})),
             ("engine.execute", json!({"command": "file.save_mesh", "params": {"path": "/tmp/a.stl"}})),

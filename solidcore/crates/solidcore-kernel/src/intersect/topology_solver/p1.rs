@@ -166,6 +166,10 @@ pub(super) fn no_object(operation: &'static str) -> SolidError {
 /// call (upstream reaches these through casts of `SmObject*` and the
 /// `SmVertex`/`SmEdge`/`SmFace`/`SmSurface` members).
 pub trait TopologyObjects<O> {
+    /// Observe a ray hit inside a face's trim before sorting can drop it in
+    /// favour of a slightly nearer hit. Only the point classifier needs these.
+    fn ray_face_hit(&self, _face: O, _distance: f64) {}
+
     /// Optional owning-face cache service for surface solves.
     fn surface_solve_context(
         &self,
@@ -597,6 +601,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
     /// [`SolidError::InvalidInput`] for a missing optional vector, and for
     /// [`SolverOperation::Rayfire`] a ray vector shorter than `SM_EFF_ZERO` or an
     /// undefined second box (upstream then reads uninitialised values).
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
     pub fn may_contain_answer(&self, box1: &Extent3d, box2: &Extent3d) -> Result<bool> {
         let s = &self.base;
         let tol = s.tolerance_3d;
@@ -771,11 +776,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
                     dist_to = -dist_to;
                 }
                 let min_dist = dist_to - s1.radius - s2.radius - tol;
-                if min_dist * min_dist.abs() > s.best_answer_so_far_sq {
-                    return Ok(false);
-                }
-
-                Ok(true)
+                Ok(!(min_dist * min_dist.abs() > s.best_answer_so_far_sq))
             }
 
             // SM_SO_NORMALIZE, SM_SO_FIND: no optimization here yet; the rest are
@@ -1713,6 +1714,9 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
                 *sol.start.param_mut(1)? = sol.start.param(2)?;
 
                 // add solution to output m_rTopologySolver.m_pSolutions if appropriate
+                if op == SolverOperation::Rayfire {
+                    objects.ray_face_hit(face, sol.start.solution_value);
+                }
                 ts.add_sorted_solution(&sol, SortKey::BySolutionValue, true)?;
             } // end for each solution
         } else if ts.base.projected_operation {
@@ -2026,6 +2030,10 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
                 },
             )?
         };
+
+        if let Some(bound) = solutions.least_unproved() {
+            ts.base.solutions.note_unproved(bound);
+        }
 
         // A face standing in for one of its silhouette curves (no edge of its
         // own) is measured through that traced curve, so a certified Single
