@@ -201,23 +201,18 @@ pub(super) fn awaits_plane(s: &Session, d: &Dialog) -> bool {
     matches!(d.kind, Kind::Section { .. }) && base(s, d, false).is_err()
 }
 
-/// Whether the view offers picks for this dialog's active input. A Section Analysis offers them
-/// only while Plane is the active field, or while Follow reference or the pivot waits for a pick
-/// (#44065); every other dialog offers them all along.
-pub(crate) fn offers_picks(d: &Dialog) -> bool {
+/// Whether the view offers picks for this dialog's active input, and a click or a marquee there
+/// takes them. A Section Analysis does only while Plane is the active field, while Follow reference
+/// or the pivot waits for a pick (#44065), or while there is no plane yet, whichever field has the
+/// keyboard (#44803); every other dialog does all along.
+pub(crate) fn offers_picks(s: &Session, d: &Dialog) -> bool {
     let Kind::Section { placement, .. } = &d.kind else { return true };
-    placement.waits_for_pick() || !d.picks_idle
+    placement.waits_for_pick() || !d.picks_idle || awaits_plane(s, d)
 }
 
 /// Whether the pivot's Pick choice waits for a point.
 pub(crate) fn picks_pivot(d: &Dialog) -> bool {
     matches!(&d.kind, Kind::Section { placement, .. } if placement.target != 0)
-}
-
-/// Whether a click or a marquee in the view picks for this Section Analysis: while the view offers
-/// picks, and until there is a plane. Otherwise the plane would change with nothing to show it first.
-pub(crate) fn takes_picks(s: &Session, d: &Dialog) -> bool {
-    offers_picks(d) || awaits_plane(s, d)
 }
 
 pub(super) fn remove(s: &Session, d: &mut Dialog, row: usize) {
@@ -393,7 +388,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
 /// A ghost is deliberately separate from the clipping state. Clipping a bore on
 /// hover could remove the very rim under the pointer before the click arrives.
 pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
-    if d.list_hover.is_some() || !offers_picks(d) {
+    if d.list_hover.is_some() || !offers_picks(&app.session, d) {
         return None;
     }
     d.candidate(&app.session, app.viewport.hover.as_ref()?)
@@ -402,7 +397,8 @@ pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
 pub(crate) fn ghost(s: &Session, d: &Dialog, item: &Sel) -> Option<(Plane, bool)> {
     let Kind::Section { placement, offset, flip, slice, .. } = &d.kind else { return None };
     let distance = if placement.reattach { follow::replacement_offset(placement).unwrap_or(offset) } else { offset };
-    let depth = crate::length_input::eval(&s.doc, distance, ValueKind::Length).ok()?;
+    // An emptied Distance is zero, as for the cut itself.
+    let depth = crate::length_input::eval_or_zero(&s.doc, distance, ValueKind::Length).ok()?;
     let cut = if placement.reattach {
         super::section_turn(s, d, follow::ghost(s, d, item)?).ok()?.0.offset(-depth)
     } else if placement.target != 0

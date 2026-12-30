@@ -3011,6 +3011,59 @@ fn section_opens_with_plane_active_until_it_has_a_plane() {
     }
 }
 
+/// Until there is a plane, the view offers what a click picks, whichever field has the keyboard:
+/// the points, the plane a click would give, and the rows of Select Other. An emptied Distance is
+/// zero for that plane too. With the plane made, a value in use ends the offers (#44803).
+#[test]
+fn section_without_a_plane_offers_its_picks_from_any_field() {
+    use crate::dialogs::section;
+    for (field, text) in [("Distance", None), ("Distance", Some("")), ("X Angle", None)] {
+        let case = format!("{field}, typed {text:?}");
+        let mut h = bore_block();
+        h.app.preferences.snap_points = true;
+        h.call("ui.camera", json!({"yaw":-1.05,"pitch":0.36,"distance":125,"target":[30,18,15]}));
+        h.app.start("inspect.section");
+        h.frames(5);
+        h.step(&json!({"click":{"handle":format!("dialog:{field}")}})).unwrap();
+        if let Some(text) = text {
+            set_offset(&mut h, text);
+        }
+        h.frames(3);
+        assert!(h.app.dialog.as_ref().unwrap().picks_idle, "{case}: the value has the keyboard");
+        // One bore's axis is no plane yet, so the second pick is offered as the first is.
+        for (rim, centre) in [(RIM, [60., 10., 10.]), ([60., 26., 16.], [60., 26., 20.])] {
+            point_at(&mut h, rim);
+            let points = offered(&h).0;
+            assert!(points.iter().any(|p| p.dist(centre.into()) < 1e-8), "{case}, over {rim:?}: {points:?}");
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let rows = crate::select_other::rows(&h.app, &proj, proj.to_screen(rim.into()).unwrap());
+            assert!(!rows.is_empty(), "{case}, over {rim:?}");
+            if section_dialog(&h).2.is_empty() {
+                point_at(&mut h, FACE);
+            }
+            assert!(offered(&h).1, "{case}: the plane a click would give is drawn");
+            point_at(&mut h, rim);
+            let shown = section::hover(&h.app, h.app.dialog.as_ref().unwrap());
+            assert!(shown.is_some(), "{case}, over {rim:?}");
+            let had = section_dialog(&h).2.len();
+            h.step(&json!({"click":{"world":rim}})).unwrap();
+            h.step(&json!({"click":{"handle":format!("dialog:{field}")}})).unwrap();
+            h.frames(3);
+            let picked = section_dialog(&h).2;
+            assert_eq!((picked.len(), picked.last()), (had + 1, shown.as_ref()), "{case}: the click takes what was offered");
+        }
+        assert!(crate::dialogs::section_cut(&h.app.session, h.app.dialog.as_ref().unwrap()).is_ok(), "{case}: a plane");
+        let before = section_dialog(&h);
+        for at in [RIM, FACE, [60., 32., 5.]] {
+            point_at(&mut h, at);
+            assert_eq!(offered(&h), (vec![], false), "{case}, over {at:?}: a plane is there, and the value has the keyboard");
+        }
+        h.step(&json!({"click":{"world":FACE}})).unwrap();
+        h.frames(3);
+        assert_eq!(section_dialog(&h), before, "{case}: and a click leaves it");
+    }
+}
+
 /// Follow reference and the pivot's picks ask for a pick of their own: what they take is offered
 /// while they wait for it, whichever field has the keyboard, and no longer (#44065).
 #[test]

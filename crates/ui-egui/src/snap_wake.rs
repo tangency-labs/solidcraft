@@ -79,12 +79,12 @@ pub(crate) fn is_face_snap(s: &solidcraft_engine::Session, face: &Sel, pick: &Se
 }
 
 /// Whether the active dialog input takes snap points (Move, Align, Measure, joints, a section's
-/// plane while that is the active field).
+/// plane while that is the active field or still missing).
 /// Not a joint origin's while the selection filter leaves Vertices out: its points could not be
 /// picked (#18255).
 fn input_takes(app: &SolveApp) -> bool {
     let Some(d) = app.dialog.as_ref() else { return false };
-    if !crate::dialogs::section::offers_picks(d) {
+    if !crate::dialogs::section::offers_picks(&app.session, d) {
         return false;
     }
     let joint = crate::dialogs_assembly::takes_snaps(d);

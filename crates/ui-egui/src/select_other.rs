@@ -520,7 +520,7 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
     let section = app
         .dialog
         .as_ref()
-        .is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }) && crate::dialogs::section::takes_picks(&app.session, d));
+        .is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }) && crate::dialogs::section::offers_picks(&app.session, d));
     if section {
         // A partly cut rim's centre can lie in the half the section removes.
         let cut = crate::viewport::section_planes(app);
