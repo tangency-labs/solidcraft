@@ -1,0 +1,1 @@
+make: a mirrored body keeps its edges' curves on each face and the numbers of its round faces, instead of making both again (#41017)

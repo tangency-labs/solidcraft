@@ -40,6 +40,16 @@ pub fn made_from(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
     .map(|made| made.inherit_split_lines(&[body]))
 }
 
+/// A body the registered kernel made from `body` in a later step of the operation that made `body`
+/// itself from no operands (a loft kept between two of its sections), held, with its history
+/// carried back to what `body` was made from, as solidcore's own step has it.
+///
+/// # Errors
+/// The history the kernel gives does not check.
+pub fn made_on(made: Arc<dyn HeldBody>, body: &Body) -> Result<Body> {
+    Ok(crate::record::after(made_from(made, body)?, body, &[]))
+}
+
 /// A body the registered kernel made from all of `bodies` (a stitch of them, say), held, with its
 /// history renumbered and checked over `bodies`.
 ///
@@ -53,6 +63,93 @@ pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
         None => Ok(result),
     }
     .map(|made| made.inherit_split_lines(bodies))
+}
+
+/// What the registered kernel found for `prism` run To Next among those of `bodies` it was asked
+/// about (`given`: their positions in `bodies`, least first), as [`crate::extrude_to_next`] gives it:
+/// every body by its position in `bodies` and every face by its index, and the kept solid's history
+/// over `[prism, bodies…]`, all of them.
+///
+/// # Errors
+/// The kernel names a body it was not asked about or a face that body doesn't have, or the history
+/// it gives does not check.
+pub fn to_next(
+    found: solidcraft_kernel_api::HeldToNextEnd,
+    kernel: &str,
+    prism: &Body,
+    bodies: &[&Body],
+    given: &[usize],
+) -> Result<crate::ToNextEnd> {
+    use crate::ToNextEnd;
+    use solidcraft_kernel_api::HeldToNextEnd as Found;
+    let position = |k: usize| {
+        given.get(k).copied().ok_or_else(|| crate::KernelError::Failed(format!("the kernel {kernel} names a body To Next that it was not given")))
+    };
+    let on = |k: usize, id: u64| {
+        let at = position(k)?;
+        let face = bodies.get(at).and_then(|body| (0..body.face_count()).find(|&f| face_ids(body, kernel, &[f]).is_some_and(|ids| ids == [id])));
+        face.map(|face| (at, face))
+            .ok_or_else(|| crate::KernelError::Failed(format!("the kernel {kernel} names a face To Next that its body doesn't have")))
+    };
+    Ok(match found {
+        Found::Stopped { body, hit, inside } => {
+            let asked: Vec<&Body> = std::iter::once(prism).chain(given.iter().filter_map(|&at| bodies.get(at).copied())).collect();
+            let all: Vec<&Body> = std::iter::once(prism).chain(bodies.iter().copied()).collect();
+            let mut kept = Body::held(body).with_color(prism.color());
+            if let Some(history) = kept.kernel_history(Some(&asked)) {
+                // Operand 0 is the prism, the others the bodies the kernel was given.
+                let operand = |k: usize| k.checked_sub(1).and_then(|k| given.get(k)).map_or(k, |at| at + 1);
+                let history = history?;
+                let history = crate::history::History {
+                    operands: all.len(),
+                    faces: history
+                        .faces
+                        .into_iter()
+                        .map(|f| crate::history::FaceProv { origins: f.origins.into_iter().map(|o| o.map_operand(operand)).collect(), ..f })
+                        .collect(),
+                    edges: history
+                        .edges
+                        .into_iter()
+                        .map(|e| crate::history::EdgeProv { origins: e.origins.iter().map(|o| o.map_operand(operand)).collect(), ..e })
+                        .collect(),
+                };
+                kept = kept.with_history(history, &all)?;
+            }
+            ToNextEnd::Stopped { body: Box::new(kept), hit: hit.into_iter().map(position).collect::<Result<_>>()?, inside }
+        }
+        Found::Missed { near } => ToNextEnd::Missed { near },
+        Found::RunsOnPast { body, face } => {
+            let (body, face) = on(body, face)?;
+            ToNextEnd::RunsOnPast { body, face }
+        }
+        Found::Unproved { body, face } => {
+            let (body, face) = on(body, face)?;
+            ToNextEnd::Unproved { body, face }
+        }
+        Found::Mixed => ToNextEnd::Mixed,
+        Found::NoBody => ToNextEnd::NoBody,
+    })
+}
+
+/// A straight wall the registered kernel made ([`solidcraft_kernel_api::HeldKernel::straight_wall`]),
+/// held, with what each of its faces is, in face order. It has no history: these say what its faces
+/// are.
+///
+/// # Errors
+/// The kernel doesn't say what each face is, once.
+pub fn wall(made: &solidcraft_kernel_api::HeldWall, kernel: &str) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>)> {
+    let body = Body::held(made.wall.clone());
+    let what = |f: usize| {
+        let ids = face_ids(&body, kernel, &[f])?;
+        let mut named = made.faces.iter().filter(|(id, _)| ids == [*id]);
+        let (_, face) = named.next()?;
+        named.next().is_none().then_some(*face)
+    };
+    let faces = (0..body.face_count()).map(what).collect::<Option<Vec<_>>>();
+    match faces.filter(|faces| faces.len() == made.faces.len()) {
+        Some(faces) => Ok((body, faces)),
+        None => Err(crate::KernelError::Failed(format!("the kernel {kernel} doesn't say what each face of a wall is, once"))),
+    }
 }
 
 /// Another kernel's join of `bodies` (apart from each other) into one body of several pieces
