@@ -1426,6 +1426,7 @@ mod tests {
             "tab.view.move_to_window",
             "tab.view.open",
             "tab.view.pop_out",
+            "tab.view.preview_selection",
             "tab.view.rename",
             "tab.view.reopen",
             "tab.view.reset_cameras",
