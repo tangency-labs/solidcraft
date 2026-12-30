@@ -16,7 +16,6 @@ drawing.center_mark.align
 drawing.center_style.set
 form.prototype.cage_check
 form.prototype.edit_curve
-form.prototype.fit_circle
 form.prototype.merge_edge
 form.prototype.slide_edge
 frame.joint_plate.joints
