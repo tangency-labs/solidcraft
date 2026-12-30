@@ -1379,6 +1379,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         prepared.coalesce_undo("Align");
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
+    } else if matches!(d.kind, Kind::OffsetFaces { .. }) && faces_by_body(&app.session, sels(d, 0)).len() > 1 {
+        // One feature for each body (#36833), one Undo for all of them.
+        prepared.coalesce_undo("Offset Face");
     } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }))
         && crate::sketch_modify_ui::several_destinations(&d.inputs, &d.extra)
     {
@@ -13967,11 +13970,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 })
                 .collect();
             let faces = faces.ok_or("select faces first")?;
-            let mut bodies: Vec<&str> =
-                sels(d, 0).iter().filter_map(|sel| if let Sel::Face { body, .. } = sel { Some(body.as_str()) } else { None }).collect();
+            let mut bodies: Vec<&str> = faces_by_body(s, sels(d, 0)).into_iter().map(|(body, _)| body).collect();
             bodies.sort_unstable();
-            bodies.dedup();
-            if bodies.len() > 1 {
+            // New, it makes one feature per body (below); an edit changes one feature.
+            if bodies.len() > 1 && d.editing.is_some() {
                 return Err(tr!("ui.offset_face_several_bodies", bodies = &bodies.join(", ")));
             }
             ("solid.offset_face", with_single_body(json!({"faces": faces}), sels(d, 0)))
@@ -14759,7 +14761,59 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 .collect();
         }
     }
+    if matches!(d.kind, Kind::OffsetFaces { .. }) && single_body(sels(d, 0)).is_none() {
+        return Ok(offset_faces_by_body(cmd, &params, faces_by_body(s, sels(d, 0))));
+    }
     Ok(vec![(cmd.to_string(), params)])
+}
+
+/// The bodies the picked faces are on, in the order they were picked, each by the name of its first
+/// picked placement with the places of its faces in `picks`. The placements of one part are one body.
+fn faces_by_body<'a>(s: &Session, picks: &'a [Sel]) -> Vec<(&'a str, Vec<usize>)> {
+    let world = crate::open_meshing::session_world(s);
+    let own = |body: &str| world.body(body).map_or((0, body.to_string()), |b| (s.doc.model_body_component(b), b.definition_name().to_string()));
+    let mut groups: Vec<((u64, String), (&str, Vec<usize>))> = Vec::new();
+    for (i, pick) in picks.iter().enumerate() {
+        let Sel::Face { body, .. } = pick else { continue };
+        let own = own(body);
+        match groups.iter_mut().find(|(o, _)| *o == own) {
+            Some((_, (_, faces))) => faces.push(i),
+            None => groups.push((own, (body.as_str(), vec![i]))),
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+/// An Offset Face of the faces of `groups` ([`faces_by_body`]): one command per body with that body's
+/// faces, each once (#36833). `params` names the faces in the order they were picked. A distance
+/// typed as `l = 5` makes the parameter with the first, and the others take `l`.
+fn offset_faces_by_body(cmd: &str, params: &Value, groups: Vec<(&str, Vec<usize>)>) -> Vec<(String, Value)> {
+    let defined = params["distance"].as_str().and_then(solidcraft_engine::doc::expr::definition).map(|(name, _)| json!(name));
+    let of_body = |(i, (body, faces)): (usize, (&str, Vec<usize>))| {
+        let mut p = params.clone();
+        if i > 0
+            && let Some(name) = &defined
+        {
+            p["distance"] = name.clone();
+        }
+        // One name is for one feature: of several made at once, the first takes it.
+        if i > 0
+            && let Some(map) = p.as_object_mut()
+        {
+            map.remove("name");
+        }
+        let mut names: Vec<Value> = Vec::new();
+        for face in faces {
+            // The same face picked on two placements is one face.
+            if !names.contains(&params["faces"][face]) {
+                names.push(params["faces"][face].clone());
+            }
+        }
+        p["faces"] = Value::Array(names);
+        p["body"] = json!(body);
+        (cmd.to_string(), p)
+    };
+    groups.into_iter().enumerate().map(of_body).collect()
 }
 
 /// The corner of a box placed at `p`: standing on a face whose normal is along an axis (centred

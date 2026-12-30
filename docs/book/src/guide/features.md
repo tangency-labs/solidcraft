@@ -1094,7 +1094,9 @@ canvases). It runs as one undoable step and lists the features that would go wit
 
 **Press Pull** (Q) on a flat face of a solid moves the whole face, as Offset Face does: the faces
 beside it follow, so a flat cut along a round pin stays on the round. To stand straight walls on the
-face's outline instead, use **Extrude** (E). A profile, a flat face of an open body, and flat faces of several bodies are extruded;
+face's outline instead, use **Extrude** (E). Flat faces of several bodies move together, each on its
+own body: OK makes one Offset Face for each, and one Undo takes them all back. **Offset Face** does the
+same. A profile and a flat face of an open body are extruded;
 a curved face is offset, an edge gets a fillet, and a fillet's or chamfer's face opens that
 feature. The script command `solid.press_pull` extrudes a flat face; `solid.offset_face` moves it.
 
