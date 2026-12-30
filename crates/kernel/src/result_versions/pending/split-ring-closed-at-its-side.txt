@@ -1,1 +1,0 @@
-split: a split that cuts an offset or fitted face in a ring closes that ring where it was traced from a point beside the other surface (#39719)

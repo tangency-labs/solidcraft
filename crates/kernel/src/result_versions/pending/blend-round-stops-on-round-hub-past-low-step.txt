@@ -1,0 +1,1 @@
+blend: a round or chamfer along a flat side that runs onto a round hub standing on that side, past a step lower than the blend, builds cut off by the hub carried on, instead of being refused as running into the material
