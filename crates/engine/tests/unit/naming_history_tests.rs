@@ -1840,7 +1840,7 @@ fn assert_on_the_ears_round(s: &Session, at: i32) {
     assert_eq!(error(s, "Later"), None, "at {at} mm");
     let state = s.model.state();
     let sketch = &state.sketch(id(s, "Later")).unwrap().sketch;
-    assert!(sketch.points.iter().any(|p| (p.pos.x - 620.0).hypot(p.pos.y + 8.0) < 1e-3), "at {at} mm: {:?}", sketch.points);
+    assert!(sketch.points.iter().any(|p| cad_geom::det::hypot(p.pos.x - 620.0, p.pos.y + 8.0) < 1e-3), "at {at} mm: {:?}", sketch.points);
 }
 
 /// One fillet on two corners names each round after its own edge however far an edit moves them
