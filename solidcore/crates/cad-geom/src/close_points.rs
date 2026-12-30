@@ -4,6 +4,21 @@
 //! against the points in its own cube and the 26 around it, never against all the others.
 use std::collections::HashMap;
 
+use cad_values::Vec3;
+
+use crate::vec_geom::Vec3Geom;
+
+/// Whether two points of one of `pairs` lie apart by more than `over` and by no more than `within`:
+/// points that are two, and that joining at the distance `within` would make one. Of a surface's
+/// edges, given by their ends, such a pair is an edge that sewing at `within` would lose.
+#[must_use]
+pub fn joined_within(pairs: impl IntoIterator<Item = [Vec3; 2]>, over: f64, within: f64) -> bool {
+    pairs.into_iter().any(|[a, b]| {
+        let apart = a.dist(b);
+        apart > over && apart <= within
+    })
+}
+
 /// The cube `p` lies in, for cubes `width` wide. A coordinate too far out for an `i64` cube number
 /// takes the last number on its side.
 #[must_use]
@@ -68,6 +83,34 @@ pub fn groups_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The side of a cone of half angle 89°, its edges 2 long, turned by 50° and moved out by 0.1:
+    /// the point opens into an arc of radius 0.1 cos 89° = 0.0017452, whose ends lie
+    /// 2 · 0.0017452 · sin 25° = 0.0014752 apart. Joining at 0.01 would make them one, at 0.001 not,
+    /// nor are they two for a face made to 0.002. Ends in one place are one already.
+    #[test]
+    fn the_ends_of_a_small_arc_are_joined_within_a_wider_distance() {
+        let r = 0.1 * crate::det::cos(89f64.to_radians());
+        let end = |t: f64| Vec3::new(crate::det::cos(t), crate::det::sin(t), 0.0);
+        let turn = 50f64.to_radians();
+        let (a, b) = (end(0.0), end(turn));
+        let edges = |r: f64| {
+            [
+                [a * r, a * 2.0],
+                [a * 2.0, b * 2.0],
+                [b * 2.0, b * r],
+                [b * r, a * r],
+            ]
+        };
+        assert!(joined_within(edges(r), 1e-6, 0.01));
+        assert!(!joined_within(edges(r), 1e-6, 0.001));
+        assert!(!joined_within(edges(r), 0.002, 0.01));
+        assert!(!joined_within(edges(0.0), 1e-6, 0.01));
+        // Both limits: just over the first, and the second itself.
+        let pair = |d: f64| [[Vec3::ZERO, Vec3::X * d]];
+        assert!(!joined_within(pair(0.25), 0.25, 0.5) && joined_within(pair(0.5), 0.25, 0.5));
+        assert!(!joined_within([], 0.0, 1.0));
+    }
 
     #[test]
     fn neighbouring_cells_at_integer_limits_do_not_wrap() {

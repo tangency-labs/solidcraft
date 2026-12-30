@@ -768,13 +768,17 @@ pub(crate) struct ViewPre {
     /// them again after the view's background and model, which would otherwise cover them.
     gizmo: Vec<egui::epaint::ClippedShape>,
 }
-/// The Form's part of the main view before its camera input (`viewport::show_view`).
-pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) -> ViewPre {
-    let busy = app.forms_prototype.pending.is_some()
+/// Whether the Form waits for work under way, so its insert tool takes nothing.
+fn busy(app: &SolveApp) -> bool {
+    app.forms_prototype.pending.is_some()
         || app.forms_prototype.interchange.is_some()
         || extrusion::released(app)
         || transform_job::released(app)
-        || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
+        || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some())
+}
+/// The Form's part of the main view before its camera input (`viewport::show_view`).
+pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) -> ViewPre {
+    let busy = busy(app);
     face_press::before_input(app, ui);
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let drag_id = transform_drag_id(app, ui);
@@ -1063,6 +1067,9 @@ pub(crate) fn shortcut(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
     if app.session.forms_prototype.is_none() {
         return false;
     }
+    if mods.is_none() && tools::active(app) && !busy(app) && tools::key(app, ctx, key) {
+        return true;
+    }
     if (tools::active(app) || tool_panel::active(app) || transform_job::active(app))
         && (matches!(key, egui::Key::Delete | egui::Key::Backspace) || (mods.command && matches!(key, egui::Key::A | egui::Key::Z | egui::Key::Y)))
     {
@@ -1273,6 +1280,7 @@ fn oriented_triad(app: &SolveApp) -> Option<crate::gizmo::Triad> {
 pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
     app.session.forms_prototype.is_some()
         && (face_press::owns_pointer(app)
+            || tool_panel::owns_pointer(app, proj, pos)
             || surface::nearest(app, proj, pos).is_some()
             || oriented_triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, pos)))
 }
