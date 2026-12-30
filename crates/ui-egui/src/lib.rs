@@ -373,6 +373,7 @@ pub mod open_elsewhere;
 pub(crate) mod open_meshing;
 pub mod operations;
 pub mod panel_runtime;
+mod parameter_hover;
 pub mod params_dialog;
 pub mod parts_gallery;
 pub mod parts_library;

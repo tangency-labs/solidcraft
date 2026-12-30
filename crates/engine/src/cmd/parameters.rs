@@ -1442,9 +1442,11 @@ fn namespace_prefixes(s: &Session) -> Vec<String> {
 }
 
 /// Cache the full catalogue once per document revision. The public command's
-/// 200-row limit must not prevent typing a more specific prefix in a large design.
-pub fn completion_catalog(s: &Session) -> Vec<Completion> {
-    matching(&completion_rows(s), "", &namespace_prefixes(s), true).suggestions
+/// 200-row limit must not prevent typing a more specific prefix in a large design. With it come
+/// the parameters it was made from, for their values.
+pub fn completion_catalog(s: &Session) -> (Vec<Completion>, Vec<solidcraft_doc::ParamRow>) {
+    let rows = completion_rows(s);
+    (matching(&rows, "", &namespace_prefixes(s), true).suggestions, rows)
 }
 
 /// Trailing expression token before the caret, measured in the original text.
