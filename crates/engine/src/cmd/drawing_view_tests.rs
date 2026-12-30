@@ -869,6 +869,86 @@ fn a_base_view_fits_its_sheet_and_saves_the_scale() {
     assert_box(&placeholder, [200.0, 138.5], [220.0, 158.5]);
 }
 
+/// A base view of a named view looks the way that view does, its roll included, and the snapshot
+/// draws the same. The camera is yaw 30°, pitch 20°, roll 10°, looking from the front turned right and
+/// up: worked out by hand from the orbit camera's definition, not read back from it.
+#[test]
+fn a_base_view_looks_along_a_named_view() {
+    let mut s = block_drawing();
+    let (yaw, pitch, roll) = (30.0_f64.to_radians(), 20.0_f64.to_radians(), 10.0_f64.to_radians());
+    let camera = json!({"target": [7, 8, 9], "yaw": yaw, "pitch": pitch, "roll": roll, "distance": 300, "fov": 0.6});
+    run(&mut s, "view.save", json!({"name": "Detail", "camera": camera}));
+    let right = Vec3::new(yaw.det_cos(), -yaw.det_sin(), 0.0);
+    let back = Vec3::new(-yaw.det_sin() * pitch.det_cos(), -yaw.det_cos() * pitch.det_cos(), pitch.det_sin());
+    let level = back.cross(right);
+    let x = right * roll.det_cos() + level * roll.det_sin();
+    let y = level * roll.det_cos() - right * roll.det_sin();
+    let looks = |s: &Session, id: u64| s.drawing("test").unwrap().resolve_view(id).unwrap().basis;
+    let (_, view) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": {"saved": "Detail"}, "scale": "1:1"}));
+    let basis = looks(&s, view);
+    assert!((basis.x - x).len() < EPS && (basis.y - y).len() < EPS, "{basis:?} is not {x:?}, {y:?}");
+    let snapped = snap(&mut s, json!({"view": {"saved": "Detail"}, "scale": "1:1"}));
+    let across = 100.0 * x.x.abs() + 50.0 * x.y.abs() + 20.0 * x.z.abs();
+    let up = 100.0 * y.x.abs() + 50.0 * y.y.abs() + 20.0 * y.z.abs();
+    assert!((boundary(&snapped).0 - Vec2::new(across, up)).len() < EPS, "the block's box seen that way: {snapped}");
+
+    // An edit turns another base view to it, and standard views start from it.
+    let (_, other) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let edited = edit_view(&mut s, other, json!({"view": {"saved": "Detail"}}));
+    assert_eq!(edited["changed"], json!(["view"]));
+    assert_eq!(looks(&s, other), basis);
+    let standard = run(&mut s, "drawing.view.standard", json!({"sheet": "Sheet 1", "view": {"saved": "Detail"}, "scale": "1:5"}));
+    assert_eq!(looks(&s, ids::decode(standard["view"].as_str().unwrap()).unwrap()), basis);
+
+    // The drawing keeps the direction: deleting the named view leaves it as it is.
+    run(&mut s, "view.delete", json!({"view": "Detail"}));
+    assert_eq!(looks(&s, view), basis);
+}
+
+/// A named view saved from a standard view is that standard view exactly, so its lines lie on exact
+/// axes; one saved a hundredth of a degree off keeps its own direction.
+#[test]
+fn a_named_view_saved_from_a_standard_view_draws_as_it() {
+    let mut s = block_drawing();
+    let iso = NamedView::IsoFrontRight;
+    for (from, named) in
+        [("front", NamedView::Front), ("top", NamedView::Top), ("right", NamedView::Right), ("bottom", NamedView::Bottom), ("iso", iso)]
+    {
+        let camera = run(&mut s, "view.apply", json!({"view": from}))["camera"].clone();
+        run(&mut s, "view.save", json!({"name": from.to_uppercase() + " saved", "camera": camera}));
+        let p = json!({"sheet": "Sheet 1", "view": {"saved": from.to_uppercase() + " saved"}, "scale": "1:5"});
+        let (_, id) = create(&mut s, BASE, p);
+        let ViewKind::Base { view, .. } = saved(&s, id).kind else { panic!("a base view") };
+        assert_eq!(view, ViewDirection::Named(named), "{from}");
+    }
+    let camera = json!({"target": [0, 0, 0], "yaw": 0.01_f64.to_radians(), "pitch": 0, "distance": 100});
+    run(&mut s, "view.save", json!({"name": "Nearly front", "camera": camera}));
+    let (_, id) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": {"saved": "Nearly front"}, "scale": "1:5"}));
+    let ViewKind::Base { view: ViewDirection::Looking(near), .. } = saved(&s, id).kind else { panic!("its own direction") };
+    assert!((near.direction[0] - 0.01_f64.to_radians().det_sin()).abs() < EPS, "{near:?}");
+}
+
+/// A name the design has no view of, or anything that isn't a name alone, is refused by every
+/// command that takes a direction, and changes nothing.
+#[test]
+fn a_named_view_the_design_lacks_is_refused() {
+    let mut s = block_drawing();
+    let (_, id) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let gone = json!({"saved": "Gone"});
+    for (cmd, p) in [
+        (CMD, json!({"view": gone})),
+        (BASE, json!({"sheet": "Sheet 1", "view": gone})),
+        ("drawing.view.standard", json!({"sheet": "Sheet 1", "view": gone})),
+        (EDIT, json!({"view": ids::encode(id), "set": {"view": gone}})),
+    ] {
+        let why = create_refused(&mut s, cmd, p);
+        assert!(why.contains("no named view `Gone`"), "{cmd}: {why}");
+    }
+    for bad in [json!({"saved": 5}), json!({"saved": null}), json!({"saved": "Gone", "up": [0, 0, 1]}), json!({})] {
+        create_refused(&mut s, BASE, json!({"sheet": "Sheet 1", "view": bad}));
+    }
+}
+
 /// On a sheet with a scale, a base view given none follows it, saved without one of its own, and
 /// changes with it; a scale of its own holds until it is taken away again, which a sheet with no
 /// scale refuses.
@@ -2834,7 +2914,7 @@ fn a_views_source_and_hide_choose_its_copies() {
         assert!((size.x - 10.0).abs() < 1e-6, "{p}: {v}");
     }
     let e = refused(&mut s, json!({"source": {"occurrences": [[first]]}, "hide": [[first]]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
 }
 
 /// The empty path takes the design's own bodies only: the block made at the top of the design and
@@ -3719,6 +3799,80 @@ fn two_views_one_posed_draw_differently_and_both_come_back() {
     run(&mut opened, "drawing.open", json!({"drawing": drawing}));
     assert!((height(&mut opened, designed) - 40.0).abs() < 1e-6);
     assert!((height(&mut opened, posed) - 20.0).abs() < 1e-6);
+}
+
+/// The position of view `id` and its overlays, each as the first joint's saved values: none for the
+/// design's position.
+fn posed(s: &Session, id: u64) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let values = |pose: &Pose| if let Pose::Joints(joints) = pose { joints[0].values.clone() } else { Vec::new() };
+    let set = saved(s, id).settings;
+    (set.pose.as_ref().map(values).unwrap_or_default(), set.overlays.iter().flat_map(|o| o.iter()).map(values).collect())
+}
+
+/// A joint's type changes and the view's position means what it meant: the leaf turned up stays up
+/// on the cylindrical joint and does not become a slide, and the slide goes on as the slider's
+/// (#44105). A turn the slider has not got is named in the reply. Undo gives it back and Redo takes
+/// it again, though a drawing keeps its own history.
+#[test]
+fn a_views_position_follows_its_joints_type() {
+    let (mut s, view, _) = hinge_pair();
+    let (up, half) = (std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_4);
+    let drawing = s.drawing("test").unwrap().name.clone();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}]}));
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
+    assert!((height(&mut s, view) - 20.0).abs() < 1e-6, "the leaf still stands up");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(posed(&s, view).0, [up]);
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
+
+    let overlays = json!(["designed", [{"joint": "Hinge", "values": [45, 10]}]]);
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90, 20]}], "overlays": overlays}));
+    let both = (vec![up, 20.0], vec![vec![], vec![half, 10.0]]);
+    let slid = (vec![20.0], vec![vec![], vec![10.0]]);
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider"}));
+    let lines = ["position", "overlay"]
+        .map(|place| format!("drawing {drawing}, view Top: the angle of Hinge in its {place} is dropped, as the joint is now slider"));
+    assert_eq!(reply["warnings"], json!(lines), "{reply}");
+    assert_eq!(posed(&s, view), slid);
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(posed(&s, view), both, "Undo gives back the turn the slider has not got");
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view), slid);
+}
+
+/// A view whose position has nothing the joint's new type knows draws the design's, and an overlay
+/// goes: the reply says both. A step of the drawing undone after the change gives the position it
+/// had as the joint now reads it.
+#[test]
+fn a_position_with_nothing_left_is_the_designs_and_a_drawings_undo_reads_the_new_type() {
+    let (mut s, view, _) = hinge_pair();
+    let up = std::f64::consts::FRAC_PI_2;
+    let drawing = s.drawing("test").unwrap().name.clone();
+    edit_view(&mut s, view, json!({"pose": [{"joint": "Hinge", "values": [90]}], "overlays": [[{"joint": "Hinge", "values": [0]}]]}));
+    let before = saved(&s, view).settings;
+    let reply = in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "slider"}));
+    let lost = "is dropped, as the joint is now slider";
+    let lines = [
+        format!("drawing {drawing}, view Top: the angle of Hinge in its position {lost}; the view now draws the design's position"),
+        format!("drawing {drawing}, view Top: the angle of Hinge in its overlay {lost}; the overlay is gone"),
+    ];
+    assert_eq!(reply["warnings"], json!(lines), "{reply}");
+    let now = saved(&s, view).settings;
+    assert_eq!((now.pose.clone(), now.overlays.as_deref().map(<[Pose]>::len)), (Some(Pose::Designed), Some(0)));
+    assert!((height(&mut s, view) - 40.0).abs() < 1e-6, "the leaf lies flat, as in the design");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s, view).settings, before);
+
+    edit_view(&mut s, view, json!({"scale": "1:2"}));
+    in_the_model(&mut s, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s, view).settings.scale, before.scale, "the drawing's step is undone");
+    assert_eq!(posed(&s, view), (vec![up, 0.0], vec![vec![0.0, 0.0]]), "in the joint's type of now");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(posed(&s, view).0, [up, 0.0]);
 }
 
 /// An overlay grows its view's boundary to hold the parts it draws (#13048): the hinge turned up is
@@ -8075,6 +8229,48 @@ fn a_large_flange_at_full_size_is_hatched_within_the_hatchers_budget() {
     assert!(!flange.filled && flange.strokes.len() > 1000, "{} strokes", flange.strokes.len());
 }
 
+/// A thin dome, 180 mm across, 60 mm high and 10 mm thick, turned from two splines of `degree`.
+fn spline_dome(degree: u8) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 60], [50, 60], [90, 40], [90, 0]], "degree": degree}));
+    run(&mut s, "sketch.line", json!({"points": [[90, 0], [80, 0]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[80, 0], [80, 34], [44, 50], [0, 50]], "degree": degree}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 50], [0, 60]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let revolve = json!({"sketch": "S", "profiles": "all", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Dome"});
+    run(&mut s, "solid.revolve", revolve);
+    s
+}
+
+/// #39111: a section through a body turned from splines is hatched. Its outline comes as thousands of
+/// sampled points, which used up the hatcher's budget. Each line still ends on the outline.
+#[test]
+fn a_section_through_a_spline_dome_is_hatched_up_to_its_outline() {
+    use crate::drawing_view::FLATTEN_MM;
+    for (degree, scale) in [(3, "1:2"), (3, "1:1"), (2, "1:1")] {
+        let (mut s, cut) = front_section(spline_dome(degree), &[[0.0, -80.0], [0.0, 20.0]]);
+        edit_view(&mut s, cut, json!({"scale": scale}));
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let dome = hatch_of(&set, &hatches, "Dome");
+        assert!(!dome.filled && dome.strokes.len() > 30, "degree {degree} at {scale}: {} strokes", dome.strokes.len());
+        assert_hatching_inside(dome);
+        for p in dome.strokes.iter().map(stroke_ends).flat_map(|(a, b)| [a, b]) {
+            let off = off_outline(p, &dome.regions);
+            assert!(off <= FLATTEN_MM + 1e-9, "degree {degree} at {scale}: a hatch line ends {off} mm off the outline at {p:?}");
+        }
+        // Its wall is too thin for the spacing at 1:10: filled, or hatched where the section asks for it.
+        edit_view(&mut s, cut, json!({"scale": "1:10"}));
+        let (set, hatches) = drawn_hatches(&s, cut);
+        assert!(hatch_of(&set, &hatches, "Dome").filled, "degree {degree}: a thin wall is filled");
+        edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let dome = hatch_of(&set, &hatches, "Dome");
+        assert!(!dome.filled && !dome.strokes.is_empty(), "degree {degree}: a thin wall is hatched on request");
+        assert_hatching_inside(dome);
+    }
+}
+
 /// Every hatch line of the 100 mm flange ends on its cut face's true outline, to within the
 /// flattening the hatcher is given: under the outline's own line.
 #[test]
@@ -8366,7 +8562,7 @@ fn a_snapshots_hide_bodies_leaves_out_one_body() {
     let e = refused(&mut s, json!({"hide_bodies": [{"path": [7], "body": "Door"}]}));
     assert!(e.contains("hide_bodies: no body `Door` at occurrence path [7]"), "{e}");
     let e = refused(&mut s, json!({"hide_bodies": [{"body": "Door"}, {"body": "Carcass"}]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
     for (p, why) in [
         (json!({"hide_bodies": [{"body": ""}]}), "named in 1 to 128 characters"),
         (json!({"hide_bodies": [{"body": "D".repeat(129)}]}), "named in 1 to 128 characters"),
@@ -8421,7 +8617,7 @@ fn a_saved_views_hide_bodies_follows_its_chain() {
     let e = edit_refused(&mut s, view, json!({"hide_bodies": [{"body": "Lid"}]}));
     assert!(e.contains("hide_bodies: no body `Lid` among the design's own bodies"), "{e}");
     let e = edit_refused(&mut s, view, json!({"hide_bodies": [{"body": "Door"}, {"body": "Carcass"}]}));
-    assert!(e.contains("the source and hide leave no bodies to draw"), "{e}");
+    assert!(e.contains("a view must show at least one body"), "{e}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
     let e = create_refused(&mut s, BASE, json!({"sheet": sheet, "hide_bodies": [{"path": [9], "body": "Door"}]}));
     assert!(e.contains("hide_bodies: no body `Door` at occurrence path [9]"), "{e}");
