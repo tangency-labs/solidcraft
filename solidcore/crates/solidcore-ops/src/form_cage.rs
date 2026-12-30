@@ -7,6 +7,7 @@ use solidcore_record::Vec3;
 pub mod pull;
 
 pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
+pub use kernel::chain_curve::MAX_HANDLES as MAX_CURVE_HANDLES;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
 pub use kernel::smooth::{SmoothLevel, Smoothing};
@@ -132,6 +133,79 @@ where
     })
 }
 
+/// A chain of points on the curve that carries it (Edit by Curve).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChainCurve {
+    /// The handles, which the curve passes through in this order.
+    pub handles: Vec<Vec3>,
+    /// For each handle, the index in the chain of the point whose parameter it sits at.
+    pub stations: Vec<usize>,
+    /// Where each point of the chain goes, in the chain's order.
+    pub points: Vec<Vec3>,
+    /// The curve as a polyline to draw; a closed curve ends where it begins.
+    pub curve: Vec<Vec3>,
+    /// How far each point of the chain is from where it was given (mm), in the chain's order.
+    pub moves: Vec<f64>,
+}
+
+fn record_chain_curve(curve: kernel::chain_curve::ChainCurve) -> ChainCurve {
+    let record = |points: Vec<solidcore::Vec3>| points.into_iter().map(record_vec3).collect();
+    ChainCurve {
+        handles: record(curve.handles),
+        stations: curve.stations,
+        points: record(curve.points),
+        curve: record(curve.curve),
+        moves: curve.moves,
+    }
+}
+
+/// The points of a chain of `points` points that `handles` handles of its curve sit at, in the
+/// chain's order: spread evenly by count. `closed`: the chain goes on from its last point to its
+/// first. `image[i]` is the place in the chain of the point that the chain's symmetry takes
+/// point `i` onto (`None`: none of its points onto another); the handles then sit at points
+/// that are images of each other. Refused in words for a count that the chain does not take.
+pub fn chain_curve_stations(
+    points: usize,
+    closed: bool,
+    handles: usize,
+    image: Option<&[usize]>,
+) -> solidcore::Result<Vec<usize>> {
+    kernel::chain_curve::stations(points, closed, handles, image)
+}
+
+/// The smooth curve of `handles` handles nearest the points of `chain` (least squares), and
+/// the chain with it, which stays as it is. `closed` and `image` as for
+/// [`chain_curve_stations`], which places the handles.
+pub fn fitted_chain_curve(
+    chain: &[Vec3],
+    closed: bool,
+    handles: usize,
+    image: Option<&[usize]>,
+) -> solidcore::Result<ChainCurve> {
+    let chain = checked_controls(chain)?;
+    kernel::chain_curve::fitted(&chain, closed, handles, image).map(record_chain_curve)
+}
+
+/// The smooth curve through `handles`, and where the points of `chain` go with it: each by as
+/// much as the curve has moved at its place along the chain from the curve through `rest`, or
+/// with `on_curve` onto the curve at that place. `rest` are the handles of the curve the chain
+/// lies along as it is: the fitted ones, or those made images of each other by the chain's
+/// symmetry.
+pub fn chain_curve_through(
+    chain: &[Vec3],
+    closed: bool,
+    image: Option<&[usize]>,
+    rest: &[Vec3],
+    handles: &[Vec3],
+    on_curve: bool,
+) -> solidcore::Result<ChainCurve> {
+    let chain = checked_controls(chain)?;
+    let rest = checked_controls(rest)?;
+    let handles = checked_controls(handles)?;
+    kernel::chain_curve::through(&chain, closed, image, &rest, &handles, on_curve)
+        .map(record_chain_curve)
+}
+
 /// Bridge: the points of the rings between two openings that `strands` join with `segments`
 /// rows of faces, ring by ring from the first opening, one point per strand. Each strand's
 /// points lie on a curve that leaves and arrives the way the cage's `faces` reach its two ends,
@@ -193,20 +267,53 @@ pub fn radial_box(size: f64, spans: usize) -> solidcore::Result<CageGeometry> {
     kernel::radial_box(size, spans).map(record_cage)
 }
 
-/// Offset existing cage controls along their incident face normals.
-pub fn offset_controls(
+/// Where Thicken aims the limit point of each of the first `count` points of a subdivided
+/// cage's limit points (`solidcore::form_cage::offset_aims`): along the normal, or the mitre of
+/// two sides that the fully sharp edges `sharp` part.
+pub fn offset_aims(
     points: &[Vec3],
     faces: &[Vec<usize>],
+    sharp: &[[usize; 2]],
+    count: usize,
     distance: f64,
 ) -> solidcore::Result<Vec<Vec3>> {
-    if points.len() > MAX_POINTS || faces.len() > MAX_FACES {
+    if points.len() > solidcore::form_subdivision::MAX_STEP_POINTS {
         return Err(solidcore::SolidError::InvalidInput {
             operation: "form cage",
             reason: "control normal budget exceeded",
         });
     }
     let points = points.iter().copied().map(vec3).collect::<Vec<_>>();
-    kernel::offset_controls(&points, faces, distance)
+    kernel::offset_aims(&points, faces, sharp, count, distance)
+        .map(|result| result.into_iter().map(record_vec3).collect())
+}
+
+/// The aims of a sheet's controls kept within what its cage allows
+/// (`solidcore::form_cage::bound_aims`).
+pub fn bound_aims(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    sharp: &[[usize; 2]],
+    aims: &[Vec3],
+    distance: f64,
+) -> solidcore::Result<Vec<Vec3>> {
+    let points = checked_controls(points)?;
+    let aims = aims.iter().copied().map(vec3).collect::<Vec<_>>();
+    kernel::bound_aims(&points, faces, sharp, &aims, distance)
+        .map(|result| result.into_iter().map(record_vec3).collect())
+}
+
+/// A sheet's controls moved so that its limit points move by `aims`
+/// (`solidcore::form_cage::offset_limit`); `rows` is its limit-point map.
+pub fn offset_limit(
+    points: &[Vec3],
+    rows: &[Vec<(usize, f64)>],
+    aims: &[Vec3],
+    distance: f64,
+) -> solidcore::Result<Vec<Vec3>> {
+    let points = checked_controls(points)?;
+    let aims = aims.iter().copied().map(vec3).collect::<Vec<_>>();
+    kernel::offset_limit(&points, rows, &aims, distance)
         .map(|result| result.into_iter().map(record_vec3).collect())
 }
 
