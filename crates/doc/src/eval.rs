@@ -32046,6 +32046,11 @@ fn hole_targets<'a>(st: &'a ModelState, f: &Feature) -> Vec<&'a ModelBody> {
     st.bodies.iter().filter(|b| is_hole_target(st, f, b)).collect()
 }
 
+/// The names of the bodies hole `f` cuts ([`hole_targets`]): those its saved position can lie on.
+pub fn hole_target_names(st: &ModelState, f: &Feature) -> Vec<String> {
+    hole_targets(st, f).into_iter().map(|b| b.name.clone()).collect()
+}
+
 /// The names of the bodies a hole's cut takes material from, read as the cut reads them
 /// ([`boolean_targets`]): `targets`, else `f`'s participants (a target joined since into another
 /// body is that body), else `f`'s default scope. Empty, for every body, where they can't be named.

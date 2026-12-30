@@ -15017,6 +15017,16 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel_on(s, None, p0)
 }
 
+/// [`face_sel`] of the saved position `p` of hole `f`: on a body the hole cuts, where one has a face
+/// there. The position is in that body's own frame, where a body of another part can have a face at
+/// the same place.
+pub(crate) fn hole_face_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> Option<Sel> {
+    let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
+    let world = crate::open_meshing::session_world(s);
+    let mut own = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name()));
+    own.find_map(|b| face_sel_on(s, Some(&b.name), p)).or_else(|| face_sel(s, p))
+}
+
 /// [`face_sel`] of a point already where the model shows it (a saved point a feature's own frame
 /// has placed), so a refill does not place it again.
 pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
@@ -16566,8 +16576,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         // The mounting hole of press-in hardware is edited in the Hardware window, which keeps the hardware.
-        hole @ FeatureKind::Hole { hardware: Some(_), .. } => {
-            let (kind, inputs, extra) = crate::dialogs_sheet::for_feature(app, hole)?;
+        hole @ FeatureKind::Hole { hardware: Some(_), position, points, .. } => {
+            let (kind, mut inputs, extra) = crate::dialogs_sheet::for_feature(app, hole)?;
+            if points.is_none()
+                && let Some(input) = inputs.first_mut()
+                && let Some(pick) = hole_face_sel(s, &f, position.0)
+            {
+                input.items = vec![pick];
+            }
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
             d
@@ -16773,7 +16789,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;
-                        inp.items = vec![face_sel(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
+                        // The sketch is read where the model shows it: another part can have a face at
+                        // the same place in its own frame, and must not take the hole.
+                        inp.items = vec![face_sel_shown(s, at).unwrap_or(Sel::Face { body: String::new(), index: 0, point: at })];
                     }
                     d.extra.insert("direction".into(), pt_expr(direction));
                     d.extra.insert("single_point".into(), json!({"point": pt3(at), "sketch": sp.sketch.0, "id": id}));
@@ -16799,13 +16817,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         // direction when the body moves; seed the Face pick there too (#10689).
                         // Keep `position_exprs.point` as the stored value so expressions stay only
                         // when the pick is still that point (a moved face drops them for numbers).
+                        // The stored point is in its body's own frame, as the unplaced model is.
                         let on_face = solidcraft_engine::doc::hole_start(
-                            &crate::open_meshing::session_world(s),
+                            &s.model.state(),
                             &f,
                             position.0,
                             axis_now(s, &pt_expr(direction)).unwrap_or(-Vec3::Z),
                         );
-                        face_sel(s, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })
+                        hole_face_sel(s, &f, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })
                     };
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
