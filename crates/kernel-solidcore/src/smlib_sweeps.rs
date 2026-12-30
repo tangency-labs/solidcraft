@@ -4461,7 +4461,7 @@ mod imp {
                 let what = format!("r {r}, arc {radius}, {corner} deg, turn {turn}");
                 let (plane, pieces, path) = kinked_tube(r, radius, corner, turn);
                 let body = sweep(&plane, &pieces, &path, false).unwrap();
-                let runs = smooth_runs(&path).unwrap();
+                let (runs, _) = smooth_runs(&path).unwrap();
                 let mitred = cornered_by(&plane, &pieces, &path, &runs, false, false).unwrap();
                 let faces = body.face_count();
                 assert!(faces == 4 || faces == mitred.face_count(), "{what}: {faces} faces, mitred {}", mitred.face_count());
