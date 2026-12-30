@@ -19,13 +19,13 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use cad_values::Vec2;
+use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::{Drawing, Updates};
 use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Clip, Group, Item, ObjectKind, Picture, Pictures, Scene};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
-use solidcraft_geom::{Aabb2, Seg2, Seg2Geom as _};
+use solidcraft_geom::{Aabb2, Seg2Geom as _, Vec2Geom as _};
 use solidcraft_render::job::{
     BodyRole, CancelToken, MAX_PICTURE_PIXEL_TESTS, OrthoFrame, Phase, PicturePoll, PictureRequest, PictureTask, PixelWindow, Projection, Supersample,
 };
