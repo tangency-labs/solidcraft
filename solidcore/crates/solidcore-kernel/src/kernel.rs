@@ -2009,6 +2009,7 @@ pub struct WorkCounters {
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
     blend_knot_line_checks: Cell<u64>,
+    blend_certificate_pieces: Cell<u64>,
     surface_control_net_weight_passes: Cell<u64>,
     rational_surface_approximation_rounds: Cell<u64>,
     boundary_solve_cache_copies: Cell<u64>,
@@ -2747,6 +2748,13 @@ impl WorkCounters {
         self.blend_knot_line_checks.get()
     }
 
+    /// Pieces of its spans a blend's certificate enclosed ([`crate::blend::fillet_section`]): the
+    /// work of its proof, the same on every machine.
+    #[must_use]
+    pub fn blend_certificate_pieces(&self) -> u64 {
+        self.blend_certificate_pieces.get()
+    }
+
     /// Bisection pieces evaluated while certifying trim-image gaps across rigid moves
     /// (`topology::edgeuse::p3::cover_moved_trims`, through `query::curve_surface_gap`),
     /// so a far-origin boolean test can catch regressions back to `MAX_PIECES` pole-trim
@@ -3044,6 +3052,7 @@ impl WorkCounters {
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
         self.blend_knot_line_checks.set(0);
+        self.blend_certificate_pieces.set(0);
         self.surface_control_net_weight_passes.set(0);
         self.rational_surface_approximation_rounds.set(0);
         self.boundary_solve_cache_copies.set(0);
@@ -3249,6 +3258,15 @@ impl WorkCounters {
     pub(crate) fn add_blend_knot_line_check(&self) {
         self.blend_knot_line_checks
             .set(self.blend_knot_line_checks.get().saturating_add(1));
+    }
+
+    /// Counts pieces a blend's certificate enclosed.
+    pub(crate) fn add_blend_certificate_pieces(&self, pieces: usize) {
+        self.blend_certificate_pieces.set(
+            self.blend_certificate_pieces
+                .get()
+                .saturating_add(pieces as u64),
+        );
     }
 
     /// Counts one UV trim curve built.
@@ -3660,6 +3678,7 @@ impl WorkCounters {
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
+            blend_certificate_pieces,
             surface_control_net_weight_passes,
             rational_surface_approximation_rounds,
             boundary_solve_cache_copies,
@@ -3774,6 +3793,7 @@ impl WorkCounters {
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
+            blend_certificate_pieces,
             surface_control_net_weight_passes,
             rational_surface_approximation_rounds,
             boundary_solve_cache_copies,

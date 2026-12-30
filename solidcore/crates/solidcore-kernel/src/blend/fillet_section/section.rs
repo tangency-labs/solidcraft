@@ -194,6 +194,27 @@ const GN_COARSE_ROUNDS: u32 = 4;
 /// more: on 128 first spans that is 4,096 spans together, where [`GN_MAX_STATIONS`] stops it.
 const GN_COARSE_SPANS: usize = 128;
 
+/// The halvings up to which the halves of an unproved span are cut to [`GN_COARSE_FINEST`], not to
+/// the certificate's own level (#11848), for a proof on `first` spans: half of what
+/// [`GN_HALVING_BUDGET`] and [`GN_HALVINGS_PER_SPAN`] let it make.
+///
+/// A span that none of its levels proves, up to 64 pieces, has a place where no piece that long is
+/// proved: beside an edge that turns back, where the wall bends within a few thousandths of a
+/// millimetre. One of its halves has that place too, and a level takes the feet's Taylor models of
+/// its pieces (6 ms each), so to try up to 64 pieces on each half again took minutes. Cut to 4, the
+/// halves close in on the place instead, and the spans beside it are proved on few pieces.
+///
+/// A half that 64 pieces would prove and 4 do not costs a halving more. They come out of the first
+/// half of the budget, so a proof that needs no more than the other half still has it. The rounds
+/// measured halve 4 to 8 times per first span, all told. Not for a radius law, whose proof is given
+/// up by how many spans its rounds leave unproved ([`UnprovedRounds`]).
+const fn gn_coarse_halvings(first: usize) -> usize {
+    first
+        .saturating_mul(GN_HALVINGS_PER_SPAN)
+        .saturating_add(GN_HALVING_BUDGET)
+        / 2
+}
+
 /// The pieces the short proofs ([`GnSectionFsg::proving_shortly`]) of one fillet enclose before
 /// they are given up, all its edges and tries together ([`crate::blend::fillet_law::ProofWork`]).
 /// The three-edge chain #32976 reports needs 2,262, its hardest single edge 1,870. Of the 165
@@ -2839,14 +2860,19 @@ impl GnSectionFsg {
         let mut stalled: Vec<u32> = vec![0; bounds.len()];
         // the halving rounds taken so far
         let mut rounds = 0_u32;
+        // the halvings up to which an unproved span's halves are cut coarsely
+        let most_coarse = gn_coarse_halvings(bounds.len());
         loop {
             let mut all = true;
             let mut unproved = 0_usize;
             // the finest level span `j` is cut to this round: not coarsely where the halving
             // before it left its bound stalled, which a finer level may still bring down
             let coarse = coarse_first && rounds < GN_COARSE_ROUNDS;
-            let finest_of = |stalled: u32| {
-                if coarse && stalled == 0 {
+            // the halves of an unproved span
+            let coarse_halves = !net_law && halvings <= most_coarse;
+            let finest_of = |stalled: u32, parent: Option<f64>| {
+                let unproved = coarse_halves && parent.is_some_and(|bound| !bound.is_finite());
+                if (coarse && stalled == 0) || unproved {
                     Some(GN_COARSE_FINEST)
                 } else {
                     self.short.map(|_| GN_SHORT_FINEST)
@@ -2864,7 +2890,13 @@ impl GnSectionFsg {
                     .zip(&stalled)
                     .enumerate()
                     .filter(|&(_, ((&bj, _), _))| bj < 0.0)
-                    .map(|(j, ((_, lj), &uj))| (j, lj.clone(), finest_of(uj)))
+                    .map(|(j, ((_, lj), &uj))| {
+                        (
+                            j,
+                            lj.clone(),
+                            finest_of(uj, parents.get(j).copied().flatten()),
+                        )
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -2939,7 +2971,10 @@ impl GnSectionFsg {
                         inherit: lj.as_deref(),
                         start: hint,
                         over_is_halved: true,
-                        finest: finest_of(stalled.get(j).copied().unwrap_or(0)),
+                        finest: finest_of(
+                            stalled.get(j).copied().unwrap_or(0),
+                            parents.get(j).copied().flatten(),
+                        ),
                         ..SpanReuse::default()
                     };
                     let reads = reuse.reads_start(a.s, b.s);
@@ -2988,6 +3023,7 @@ impl GnSectionFsg {
                         reuse.first
                     };
                     *pieces = pieces.saturating_add(reuse.pieces);
+                    k.work_counters.add_blend_certificate_pieces(reuse.pieces);
                     if self.short.is_some_and(|most| *pieces > most) {
                         return Err(SolidError::blend(
                             OP_CERTIFY,
