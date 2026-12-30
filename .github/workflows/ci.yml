@@ -244,6 +244,8 @@ jobs:
       solidcore: ${{ steps.paths.outputs.solidcore }}
       # solidcore/** changed in a push to main its batch tested: its test build only, for the disk.
       solidcore_warm: ${{ steps.paths.outputs.solidcore_warm }}
+      # The same with a cache key changed: SolidCore's other jobs that save a cache compile too.
+      solidcore_caches: ${{ steps.paths.outputs.solidcore_caches }}
       # The SolidCore checks (matrix) this run needs, as a JSON list; empty for none.
       solidcore_checks: ${{ steps.paths.outputs.solidcore_checks }}
       # A pull request that tests SolidCore: its lint runs first, beside Native Linux Clippy.
@@ -494,8 +496,8 @@ jobs:
                 | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
             fi
             # Tested by its batch: main tests nothing again. The build jobs still compile (`warm`, below), which
-            # saves the caches, also under a new key; so does SolidCore's test build, and the two SolidCore
-            # checks whose caches pull requests restore when SolidCore's own key changed.
+            # saves the caches, also under a new key; so does SolidCore's test build, and its other jobs that
+            # keep a cache when SolidCore's own key changed.
             if [ "${tested:-0}" -gt 0 ]; then
               if [ "$solidcore" = true ]; then
                 solidcore=false
@@ -850,7 +852,7 @@ jobs:
           elif [ "$solidcore" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm", "deny", "publish dry run"]'
           elif [ "$solidcore_caches" = true ]; then
-            solidcore_checks='["fmt and clippy", "kernel rig"]'
+            solidcore_checks='["fmt and clippy", "kernel rig", "wasm"]'
           fi
           # What Native Linux tests runs. The clients' tests, the naming corpus and the STEP export test
           # are part of that job: with one of them there is something to test.
@@ -905,6 +907,7 @@ jobs:
             echo "solidcore_filter=$solidcore_filter"
             echo "solidcore_split=$solidcore_split"
             echo "solidcore_warm=$solidcore_warm"
+            echo "solidcore_caches=$solidcore_caches"
           } >> "$GITHUB_OUTPUT"
 
   # The cheap gate, on pull requests: this job, Native Linux Clippy (`clippy`) and SolidCore's lint
@@ -1544,7 +1547,8 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then
             cargo nextest list "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --profile "$profile" \
               --ignore-default-filter -E "$filter" --message-format json > "$RUNNER_TEMP/tests.json"
-            python3 -I scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" $PACKAGES
+            read -ra changed <<< "$PACKAGES"
+            python3 -I scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" "${changed[@]}"
           fi
           if [ "$profile" = ci-merge ] && [ "$WARM_DISK" = true ]; then
             # A batch runs the whole workspace: start the tests of the finished binaries while the
@@ -2524,7 +2528,7 @@ jobs:
     name: SolidCore builds on its own
     needs: [changes, checks, clippy, solidcore-lint]
     # Not on a pull request: its batch runs this before it lands.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && (needs.changes.outputs.solidcore == 'true' || needs.changes.outputs.solidcore_caches == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
     env:
@@ -2874,20 +2878,21 @@ jobs:
             part=()
           fi
           archive=(--archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite)
-          # A changed crate whose tests the filter does not find is an error, not a pass. Finding no test at
-          # all is one too, but for a pull request that changes no crate (documentation, a lockfile).
+          # A changed crate whose tests the filter does not find is an error, not a pass (the first machine
+          # checks it). A pull request may otherwise find none: documentation, a lockfile, a crate without tests.
           if [ "$SHARD" = 1 ] && [ -n "$CHANGED" ]; then
             cargo nextest list "${archive[@]}" -E "$FILTER" --message-format json > "$RUNNER_TEMP/tests.json"
-            python3 -I ../scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" $CHANGED
+            read -ra changed <<< "$CHANGED"
+            python3 -I ../scripts/ci/affected.py --require-tests "$RUNNER_TEMP/tests.json" "${changed[@]}"
           fi
-          if [ "$FILTER" = 'none()' ]; then part+=(--no-tests=pass); fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then part+=(--no-tests=pass); fi
           cargo nextest run "${archive[@]}" -E "$FILTER" "${part[@]}" --no-fail-fast
 
   solidcore-tests-extras:
     name: SolidCore tests (profile feature)
     needs: [changes, checks, clippy, solidcore-lint]
     # Not on a pull request: its batch runs this before it lands.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && (needs.changes.outputs.solidcore == 'true' || needs.changes.outputs.solidcore_caches == 'true') }}
     # 8 vCPU: mostly one crate at a time compiles here; 16 were only 33 seconds faster.
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
@@ -2931,10 +2936,15 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
       - name: Tests of the profile feature
+        env:
+          # A push to main its batch tested compiles them for the cache only.
+          ONLY_BUILD: ${{ needs.changes.outputs.solidcore_warm }}
         run: |
-          cargo nextest run --no-tests=fail -p solidcore-ops --features profile --test ops \
+          how=(--no-tests=fail)
+          if [ "$ONLY_BUILD" = true ]; then how=(--no-run); fi
+          cargo nextest run "${how[@]}" -p solidcore-ops --features profile --test ops \
             -E 'test(/^(check_cost|proof_reuse|profile_hook|prism)::/)'
-          cargo nextest run --no-tests=fail -p solidcore-kernel --features profile --lib \
+          cargo nextest run "${how[@]}" -p solidcore-kernel --features profile --lib \
             -E 'test(/^profile::/) | test(/::the_memo_off_switch_runs_every_search$/)'
 
   solidcore-tests:
