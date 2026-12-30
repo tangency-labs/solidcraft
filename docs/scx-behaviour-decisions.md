@@ -2128,3 +2128,15 @@ these ends only, where Run on was refused.
 - **Existing designs:** the same rule; the port has built them so since scx 0.3.0 at the latest. A design saved by SolidCraft that differs is reported as come out differently.
 - **Decided:** scx, 2026-12-30.
 - **Tests:** engine `a_spline_wall_the_end_meets_twice_keeps_its_lip` (still red for two moves of the end that scx refuses because the result doesn't close).
+
+### 256. An inside round longer than both legs of a corner is refused (APP-193, scx #2624)
+- **Before:** where scx refuses an inside round as too large, SolidCraft carries one of the two faces on, rounds again and cuts the round off where the face ends. With both faces shorter than the radius the ball touched neither, and the round came out higher at one end than at the other, with nothing said.
+- **Now:** such a round is refused with scx's own reason and the radius that fits. SolidCraft's main refuses it too.
+- **Example:** an L with 35 mm free on both legs, 5 thick and 20 long. Radius 36 gave 13052.574 mm³; now it says that a radius of 35 mm builds, which gives 12757.745.
+- **Unchanged:**
+  - A round longer than one leg only: the ball rolls over the short leg's end. With legs of 35 and 60, radius 36 gives 15552.663.
+  - Chamfers, and rounds given by their chord width, keep their section and are cut off at both ends alike: a chamfer of 36 gives 20440.000, the round with the chord of radius 36 gives 13062.294.
+- **Still built:** a radius up to about 0.4 % larger than the legs (35.15 on legs of 35). scx counts a round as rolled off only when it meets the end at more than 0.25°. The two ends differ there by up to 0.0004 mm.
+- **Existing designs:** the same rule: rebuilt, such a round is refused with that message.
+- **Decided:** the port coordinator, 2026-12-30.
+- **Tests:** kernel `a_round_longer_than_both_legs_is_refused_and_names_the_one_that_fits`, `a_round_longer_than_one_leg_builds`, `a_chamfer_and_a_chord_round_longer_than_both_legs_are_cut_off_at_both_ends`.
