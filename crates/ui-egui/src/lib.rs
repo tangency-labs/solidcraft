@@ -351,6 +351,7 @@ mod joint_drive_ahead_tests;
 mod module_host;
 mod modules;
 pub mod mouse_gesture;
+mod move_keys;
 #[cfg(test)]
 mod split_face_dialog_tests;
 use solidcraft_ui_kit::nav_bar;

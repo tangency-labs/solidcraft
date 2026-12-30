@@ -1217,6 +1217,8 @@ pub struct Dialog {
     pub(crate) legacy_closed_sheet: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
+    /// Move/Copy: the axis X, Y or Z holds its drag to, and the number typed over it (#18122).
+    pub(crate) move_hold: Option<crate::move_keys::Hold>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1723,6 +1725,7 @@ impl Dialog {
             new_sketch: false,
             legacy_closed_sheet: false,
             drag_undo: Default::default(),
+            move_hold: None,
             loft_shape: Default::default(),
             path_plane_grip: None,
             path_plane_box: None,
