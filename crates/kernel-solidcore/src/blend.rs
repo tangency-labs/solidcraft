@@ -2668,13 +2668,44 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
         }
         sized.push((pts, r));
     }
-    let past_low_wall = sized.iter().any(|(pts, r)| !walls_to_carry_on(body, pts, *r).is_empty());
-    let in_turn = if past_low_wall { rounds_in_turn(body, &sized, turn).ok() } else { None };
-    match in_turn.map_or_else(|| fillet_each(body, edges, &radii, turn), Ok) {
+    match fitted_groups(body, edges, &radii, &sized, turn) {
         Ok(b) => Ok(Some((radii, b))),
         Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => one(),
         Err(e) => Err(e),
     }
+}
+
+/// The fillet of each edge at the radius a search gave it (`radii` in `edges`' order, from
+/// [`fillet_max_each`]), as that search built it: a wall lower than a round's contact line is carried
+/// on where the fillet rolls past, which [`fillet_each`] never does. Edges that share a face here and
+/// had none in common where the search ran may have two radii: they are rounded in turn, as there.
+///
+/// # Errors
+/// As [`fillet_each`].
+pub fn fillet_fitted(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    if radii.len() != edges.len() {
+        return fillet_each(body, edges, radii, turn);
+    }
+    let mut sized: Vec<(Vec<Vec3>, f64)> = Vec::new();
+    for group in interacting_groups(body, edges).unwrap_or_default() {
+        let mut own: Vec<(Vec<Vec3>, f64)> = Vec::new();
+        for (p, r) in group.iter().filter_map(|i| Some((*edges.get(*i)?, *radii.get(*i)?))) {
+            match own.iter_mut().find(|(_, x)| x.to_bits() == r.to_bits()) {
+                Some((pts, _)) => pts.push(p),
+                None => own.push((vec![p], r)),
+            }
+        }
+        sized.append(&mut own);
+    }
+    fitted_groups(body, edges, radii, &sized, turn)
+}
+
+/// `edges` rounded at `radii`, which `groups` of them share: in turn ([`rounds_in_turn`]) where one
+/// lies beside a wall to carry on, otherwise or where that fails in one blend.
+fn fitted_groups(body: &Body, edges: &[Vec3], radii: &[f64], groups: &[(Vec<Vec3>, f64)], turn: FilletTurn) -> Result<Body> {
+    let past_low_wall = groups.iter().any(|(pts, r)| !walls_to_carry_on(body, pts, *r).is_empty());
+    let in_turn = if past_low_wall { rounds_in_turn(body, groups, turn).ok() } else { None };
+    in_turn.map_or_else(|| fillet_each(body, edges, radii, turn), Ok)
 }
 
 /// Each of `groups` of `body`'s edges rounded in turn at its radius ([`exact_round`]), the

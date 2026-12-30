@@ -646,6 +646,46 @@ fn every_copy_of_a_round_past_a_low_wall_carries_its_wall_on() {
     }
 }
 
+/// Every copy of a round reduced to fit beside a low wall is the round the original got, blended with
+/// the other copies (a pattern of 4) or alone: rolling past it carries the wall on, and with the
+/// other choices, or at a radius given for the edge, it ends on the wall's top edge. A block 1.5 from
+/// the wall limits the round.
+#[test]
+fn every_copy_of_a_reduced_round_past_a_low_wall_is_the_originals() {
+    let reduced = json!({"radius": 2, "fit": "reduce"});
+    let given = json!({"radius": 2, "edge_radii": [1.25]});
+    for (overflow, size, section) in [
+        ("roll_past", &reduced, carried_on_section as fn(f64, f64) -> f64),
+        ("roll_past_keep_wall_edges", &reduced, edge_contact_section),
+        ("keep_edges", &reduced, edge_contact_section),
+        ("roll_past", &given, edge_contact_section),
+    ] {
+        let sources = ["Step", "Block", "Round"];
+        for (copies, copy, params) in [
+            (2.0, "solid.pattern.rectangular", json!({"features": sources, "dir1": [1, 0, 0], "count1": 2, "spacing1": 50})),
+            (4.0, "solid.pattern.rectangular", json!({"features": sources, "dir1": [1, 0, 0], "count1": 4, "spacing1": 50})),
+            (2.0, "solid.mirror", json!({"features": sources, "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}})),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 200, "width": 24, "height": 5, "body_name": "Main"}));
+            for (name, length, height, x) in [("Step", 15.0, 1.0, 0.0), ("Block", 2.0, 3.0, 16.5)] {
+                let size = json!({"length": length, "width": 24, "height": height, "corner": [x, 0, 5], "operation": "join", "targets": ["Main"], "name": name});
+                run(&mut s, "solid.box", size);
+            }
+            let mut fillet = json!({"edges": [[15, 12, 5]], "tangent_chain": false, "overflow": overflow, "name": "Round"});
+            fillet.as_object_mut().unwrap().extend(size.as_object().unwrap().clone());
+            let sharp = volume(&mut s);
+            let reply = run(&mut s, "solid.fillet", fillet);
+            let r = if size == &given { 1.25 } else { reply["radius_applied"].as_f64().unwrap() };
+            let round = volume(&mut s) - sharp;
+            assert!(r > 1.0 && r < 2.0 && (round - 24.0 * section(r, 1.0)).abs() < 1e-6, "{overflow}, {size}: {round} at {r}");
+            run(&mut s, copy, params);
+            let (got, want) = (volume(&mut s), 24_000.0 + copies * (360.0 + 144.0 + round));
+            assert!((got - want).abs() < 1e-6, "{overflow}, {size}, {copy} to {copies}: {got} vs {want}");
+        }
+    }
+}
+
 /// `fillet-keep-edge-convex-0.55.0.sc`, saved by the 0.55.0 release (format 78) with its model from
 /// the commands `solid.box` 40 x 30 x 10 and `solid.fillet` of the top front edge (20, 0, 10), r 15,
 /// `fit: keep_edge`. The round is bigger than the 10 mm front face; 0.55.0 rolled past it and saved

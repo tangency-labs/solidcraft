@@ -8,7 +8,7 @@
 //! [`extrude_tapered_between`]. Revolutions: [`revolve`], [`revolve_whole`],
 //! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`]. Fillets and chamfers:
 //! [`fillet`], [`fillet_removing`], [`fillet_removing_rolled`], [`fillet_each`],
-//! [`fillet_setback`], [`chamfer`], [`chamfer_sides`], [`chamfer_carrying_face`],
+//! [`fillet_fitted`], [`fillet_setback`], [`chamfer`], [`chamfer_sides`], [`chamfer_carrying_face`],
 //! [`chamfer_sides_carrying_face`]. Shells and face moves: [`shell`], [`thicken`],
 //! [`offset_faces`], [`transform_face`], [`draft`]. Splits
 //! and trims: [`split_faces_with_map`], [`split_faces_where_crossed`], [`split_faces`],
@@ -465,6 +465,25 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
     }
     match which(OpKind::Fillet) {
         Which::Solidcore => crate::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet_each(body, edges, radii, turn)),
+    }
+}
+
+/// [`fillet_each`] at the radii a search gave ([`crate::fillet_max_each`]), each round built as the
+/// search built it ([`solidcraft_kernel_solidcore::fillet_fitted`]); as [`fillet_each`] by a
+/// registered or a foreign kernel.
+///
+/// # Errors
+/// As [`fillet`].
+pub fn fillet_fitted(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    if let Some(made) = held_body(body, OpKind::Fillet, |k, h| k.fillet_each(h, edges, radii, turn)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::fillet_each(body, edges, radii, turn)) {
+        return made;
+    }
+    match which(OpKind::Fillet) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Fillet.name(), || solidcraft_kernel_solidcore::fillet_fitted(body, edges, radii, turn)),
     }
 }
 

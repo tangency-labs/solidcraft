@@ -1871,7 +1871,7 @@ fn without_unusable_fit(why: &str, limit: f64) -> String {
 fn fillet_as_saved(body: &kernel::Body, edges: &[Vec3], saved: &[f64], turn: kernel::FilletTurn) -> Result<Option<kernel::Body>> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
-    match kernel::validating(kernel::Validation::EachStep, || kernel::fillet_each(body, edges, saved, turn)).0 {
+    match kernel::validating(kernel::Validation::EachStep, || kernel::fillet_fitted(body, edges, saved, turn)).0 {
         Ok(b) => Ok(Some(b)),
         // A stopped evaluation is not a radius that does not build.
         Err(e) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(e.into()),
@@ -16177,6 +16177,21 @@ mod largest_fit_tests {
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
     }
 
+    /// A reduced round kept at the radius it was saved with is the round the search built: rolling past
+    /// a wall 1 high, 1.5 from a block, it carries the wall on.
+    #[test]
+    fn a_reduced_round_kept_as_saved_carries_its_low_wall_on() {
+        let block = |x: [f64; 2], z: [f64; 2]| kernel::box_solid(Vec3::new(x[0], 0.0, z[0]), Vec3::new(x[1], 24.0, z[1])).unwrap();
+        let join = |a: &kernel::Body, b: &kernel::Body| kernel::boolean(a, b, kernel::BoolOp::Union).unwrap().unwrap();
+        let body = join(&join(&block([0.0, 40.0], [0.0, 5.0]), &block([0.0, 15.0], [5.0, 6.0])), &block([16.5, 18.5], [5.0, 8.0]));
+        let foot = [Vec3::new(15.0, 12.0, 5.0)];
+        let _overflow = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
+        let (radii, searched) = kernel::fillet_max_each(&body, &foot, 2.0, kernel::FilletTurn::Mitre, None).unwrap().unwrap();
+        let kept = fillet_as_saved(&body, &foot, &radii, kernel::FilletTurn::Mitre).unwrap().unwrap();
+        let volume = |b: &kernel::Body| kernel::measure(b).unwrap().volume;
+        assert!(radii[0] < 2.0 && (volume(&kept) - volume(&searched)).abs() < 1e-6, "{radii:?}: {} vs {}", volume(&kept), volume(&searched));
+    }
+
     /// A refusal naming 0 mm as the largest radius that fits names no size at all: the clause is
     /// dropped, and the rest of the refusal is kept. A size a round can have stays.
     #[test]
@@ -21952,6 +21967,20 @@ fn blend_body(
     Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&from]), used, tapered))
 }
 
+/// A copy of the fillet `src` on `body` at the radii its original was built with: given ones
+/// (`edge_radii`) in one blend, as there, and fitted ones as their search built the original, under
+/// the fillet's overflow choice, its feature's own scope having ended.
+fn fitted_copy(src: &Feature, body: &kernel::Body, edges: &[Vec3], radii: &[f64]) -> Result<kernel::Body> {
+    let FeatureKind::Fillet { turn, overflow, edge_radii, .. } = &src.kind else {
+        return Err(DocError::Invalid("only a fillet has fitted radii".into()));
+    };
+    if !edge_radii.is_empty() {
+        return Ok(kernel::fillet_each(body, edges, radii, turn.kernel())?);
+    }
+    let _overflow = kernel::fillet_overflow_scope(overflow.rolling_past().kernel());
+    Ok(kernel::fillet_fitted(body, edges, radii, turn.kernel())?)
+}
+
 /// The blended body of [`blend_body`], with the stage its last blend started from (the input,
 /// or the body after the edges before the last for a blend made one edge at a time), the radii a
 /// fitted fillet used and the edges it tapered. Every type, fit, corner and setback of `f` is
@@ -21976,7 +22005,7 @@ fn blend_raw(
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
         // A fillet's only where it rolls past and carries a low wall on (#27370). One keeping the
         // edges is left to the scope around the feature: its retry holds another choice there. Its
-        // copies, and those of the other choices, build the same with none held.
+        // copies are built with none held, so they roll past.
         FeatureKind::Fillet { overflow: crate::FilletOverflow::RollPast, .. } => {
             Some(kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast))
         }
@@ -36638,11 +36667,11 @@ fn replay_planned(
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
-                    (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                    (FeatureKind::Fillet { .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
                         fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                            Ok(Some(mb.traced().then(fitted_copy(src, &mb.body, pts, &all)?)))
                         })
                         .map_err(|e| copied_edge_missing(e, src, f))?
                     }
@@ -36731,10 +36760,9 @@ fn replay_planned(
                     };
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
-                        (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                        (FeatureKind::Fillet { .. }, Some(used)) => {
                             let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                            mb.traced().then(fitted_copy(src, &mb.body, &moved, &used).map_err(|e| copied_edge_missing(e, src, f))?)
                         }
                         // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
                         (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {

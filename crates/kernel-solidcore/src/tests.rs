@@ -793,6 +793,52 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre, None).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
 }
 
+/// The radii of a reduced fillet build again the body the search built, where a wall 1 high is
+/// carried on past the round of its foot (rolling past) and where the round ends on the wall's top
+/// edge. A block 1.5 from the wall limits that round; the edge at the plate's far bottom keeps its 2.
+#[test]
+fn the_radii_of_a_reduced_fillet_build_the_searchs_body_again() {
+    let block = |x: [f64; 2], z: [f64; 2]| box_solid(Vec3::new(x[0], 0.0, z[0]), Vec3::new(x[1], 24.0, z[1])).unwrap();
+    let join = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let body = join(&join(&block([0.0, 40.0], [0.0, 5.0]), &block([0.0, 15.0], [5.0, 6.0])), &block([16.5, 18.5], [5.0, 8.0]));
+    let edges = [Vec3::new(15.0, 12.0, 5.0), Vec3::new(40.0, 12.0, 0.0)];
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    for (overflow, carried) in [(FilletOverflow::RollPast, true), (FilletOverflow::RollPastKeepWallEdges, false), (FilletOverflow::KeepEdges, false)]
+    {
+        let _overflow = fillet_overflow_scope(overflow);
+        for picks in [&edges[..1], &edges[..]] {
+            let (radii, searched) = fillet_max_each(&body, picks, 2.0, FilletTurn::Mitre, None).unwrap().unwrap();
+            let r = radii[0];
+            assert!(r > 1.0 && r < 2.0 && radii[1..].iter().all(|r| *r == 2.0), "{overflow:?}: {radii:?}");
+            let again = fillet_fitted(&body, picks, &radii, FilletTurn::Mitre).unwrap();
+            assert!(again.validity().is_empty(), "{overflow:?}: {:?}", again.validity());
+            assert!((volume(&again) - volume(&searched)).abs() < 1e-6, "{overflow:?}: {} vs {}", volume(&again), volume(&searched));
+            let strip = if carried { 24.0 * (r - (r * r - (r - 1.0) * (r - 1.0)).sqrt()) } else { 0.0 };
+            let on_the_edge = fillet_each(&body, picks, &radii, FilletTurn::Mitre).unwrap();
+            assert!((volume(&again) - volume(&on_the_edge) - strip).abs() < 1e-6, "{overflow:?}: {} over {}", volume(&again), volume(&on_the_edge));
+        }
+    }
+    assert!(fillet_fitted(&body, &edges, &[1.0], FilletTurn::Mitre).is_err(), "one radius per edge");
+}
+
+/// Two feet on one floor at two radii, as copies of rounds whose originals stood on floors of their
+/// own are: both low walls are carried on.
+#[test]
+fn fitted_rounds_of_two_radii_on_one_floor_both_carry_their_low_walls_on() {
+    let block = |x: [f64; 2], z: [f64; 2]| box_solid(Vec3::new(x[0], 0.0, z[0]), Vec3::new(x[1], 24.0, z[1])).unwrap();
+    let join = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let body = join(&join(&block([0.0, 60.0], [0.0, 5.0]), &block([0.0, 15.0], [5.0, 6.0])), &block([45.0, 60.0], [5.0, 6.0]));
+    let feet = [Vec3::new(15.0, 12.0, 5.0), Vec3::new(45.0, 12.0, 5.0)];
+    let _overflow = fillet_overflow_scope(FilletOverflow::RollPast);
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    let alone = |foot: Vec3, r: f64| volume(&fillet_fitted(&body, &[foot], &[r], FilletTurn::Mitre).unwrap()) - volume(&body);
+    let both = fillet_fitted(&body, &feet, &[1.5, 2.0], FilletTurn::Mitre).unwrap();
+    assert!(both.validity().is_empty(), "{:?}", both.validity());
+    let (got, want) = (volume(&both) - volume(&body), alone(feet[0], 1.5) + alone(feet[1], 2.0));
+    let ended = volume(&fillet_each(&body, &feet, &[1.5, 2.0], FilletTurn::Mitre).unwrap()) - volume(&body);
+    assert!((got - want).abs() < 1e-6 && got > ended + 1.0, "{got} vs {want}, on the walls' top edges {ended}");
+}
+
 /// R21 on an edge of a 20 mm cube overflows on its tangent sides, which a round may, taking all
 /// of both faces beside the edge: its circle about (y, z) = (21, 21) meets them only at 21, past
 /// the cube. What is left is the square [0, 20]² inside that circle, with u = 21 − y,
