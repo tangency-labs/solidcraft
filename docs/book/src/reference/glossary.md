@@ -984,8 +984,9 @@ A camera kept in the design under a name, so the model can be looked at from the
 keep which PMI it shows: dimensions, feature control frames and datums on the model. It holds
 references to them, so several views can show the same item, and deleting a view deletes none.
 
-- **In SolidCraft:** `view.save`, `view.apply`, `view.rename`, `view.delete`, `view.list`; the Named Views
-  folder in the Browser and its views' **Include PMI**; the `named_views` design-file key.
+- **In SolidCraft:** `view.save`, `view.apply`, `view.rename`, `view.delete`, `view.list`, `view.pmi.add`,
+  `view.pmi.remove`; the Named Views folder in the Browser and its views' **Include PMI**, **Show in View** in the
+  menu of a PMI item; the `named_views` design-file key.
 - **Don't use:** display state (that would be what is hidden and how bodies look, without a camera).
 - **Elsewhere:** saved view, annotation view.
 - **For translators:** a way of looking at the model, not a view on a drawing sheet.

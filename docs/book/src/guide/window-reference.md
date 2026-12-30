@@ -157,6 +157,18 @@ their plane, or all together with **Hide Dimensions** in the folder's menu. Then
 tick **Include PMI**. Restoring the view shows these items again and hides the other PMI, in one undo
 step. **Update to Current View** takes the camera and the PMI that show now.
 
+The arrow beside a view opens the list of the PMI it shows, and the number is how many items that are.
+To change it item by item, right-click a dimension, frame or datum on the model or in the Browser, or a
+whole annotation plane, and choose **Show in View**: a tick stands beside each view that shows it, and a
+click adds it or takes it out. **New Named View** in the same list keeps the camera as a view that shows
+only this. **Remove from View** or Delete on a row under a view takes it out of that view. It never
+deletes the item. A view that keeps only its camera has no number; the first item you give it makes it
+show that item alone.
+
+The view you restored last is marked. A dimension, frame or datum you add now joins it, if it keeps PMI,
+also after you turned the model. Restore a view without PMI or a standard one to add an item to no view.
+PMI that no view shows is listed under **Not in a View**, below the views.
+
 A view only points at its PMI. Two views can show the same dimension, a change to it shows in both,
 and deleting a view deletes no PMI. Notes, weld symbols and sections are not part of it and stay as they
 are. To show again what a view left out, use **Show Dimensions**, **Show Frames** or **Show Datums** in the
