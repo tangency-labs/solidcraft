@@ -2601,6 +2601,7 @@ fn check_body_never_calls_a_body_sound_that_the_kernel_cannot_check() {
 
 /// A body another kernel holds and cannot give has nothing here to measure. It is not checked, with
 /// that kernel's reason: neither sound nor at fault, and nothing is said of its edges.
+#[cfg(feature = "solidcore")]
 #[test]
 fn check_body_never_calls_a_body_sound_that_its_kernel_cannot_give() {
     use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody};
