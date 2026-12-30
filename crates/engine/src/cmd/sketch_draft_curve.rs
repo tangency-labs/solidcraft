@@ -4,8 +4,8 @@
 //! (`solidcraft_kernel::draft_curves`), reached through the link's resolution in the document
 //! (`solidcraft_doc::project::draft_curve`).
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_geom::prelude::Vec3;
 use solidcraft_kernel::FaceDraft;
 use solidcraft_sketch::{LinkKind, LinkSource};
 
@@ -64,10 +64,11 @@ fn draft_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let src = LinkSource::DraftCurve { body, faces, pull, angle };
     // What each face has, in the order given, with its name: the names are worked out only here, not
     // each time the link is read again.
-    let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| {
+    type Report = (Vec<(FaceDraft, String)>, Vec<Vec3>);
+    let report = |st: &solidcraft_doc::ModelState, src: &LinkSource| -> solidcraft_doc::Result<Report> {
         let found = solidcraft_doc::project::draft_curve(st, src)?;
         let names = found.source.bodies().first().and_then(|b| st.body(b)).map(solidcraft_doc::naming::face_names).unwrap_or_default();
-        let faces: Vec<(FaceDraft, String)> = found.faces.iter().map(|(has, i)| (*has, names.get(*i).cloned().unwrap_or_default())).collect();
+        let faces = found.faces.iter().map(|(has, i)| (*has, names.get(*i).cloned().unwrap_or_default())).collect();
         Ok((faces, found.unclear))
     };
     let (made, (faces, unclear)) = match link {

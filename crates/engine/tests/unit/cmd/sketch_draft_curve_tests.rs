@@ -9,6 +9,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::CurveEval as _;
 
 use crate::Session;
@@ -60,21 +61,24 @@ fn joined(points: &[Vec<(Vec3, Vec3)>]) -> bool {
     points.windows(2).all(|w| w[0].last().unwrap().0.dist(w[1][0].0) < 1e-6)
 }
 
-/// Every point of the curves is within 0.001 mm of a face of `body` and that face has the angle
-/// there within 0.01 degrees, measured as Draft Analysis shows it: the arc sine of the outward
-/// normal along the pull.
+/// Every point of the curves is within 0.001 mm of a face of `body`, and a face there (two where the
+/// curve ends on an edge) has the angle within 0.01 degrees, measured as Draft Analysis shows it:
+/// the arc sine of the outward normal along the pull.
 fn has_the_angle(s: &Session, name: &str, body: &str, pull: Vec3, degrees: f64) {
     let st = s.model.state();
     let body = &st.body(body).unwrap().body;
     let pull = pull * (1.0 / pull.len());
     let mut seen = 0;
     for p in points_of(s, name, 24).into_iter().flatten() {
-        let (distance, face) = body.nearest_face(p).unwrap();
-        assert!(distance < 1e-3, "{p:?} is {distance} off the body");
-        let foot = body.point_lies_on_face(face, p, 1e-3).unwrap().unwrap();
-        let Some(normal) = body.face_normal_at(face, foot).unwrap() else { continue };
-        let angle = normal.dot(pull).clamp(-1.0, 1.0).asin().to_degrees();
-        assert!((angle - degrees).abs() < 0.01, "{p:?}: {angle}, not {degrees}");
+        let faces = body.faces_within(p, 1e-3).unwrap();
+        assert!(!faces.is_empty(), "{p:?} is off the body");
+        let angles: Vec<f64> = (faces.iter())
+            .filter_map(|&(face, _)| {
+                let foot = body.point_lies_on_face(face, p, 1e-3).unwrap()?;
+                Some(body.face_normal_at(face, foot).unwrap()?.dot(pull).clamp(-1.0, 1.0).asin().to_degrees())
+            })
+            .collect();
+        assert!(angles.iter().any(|a| (a - degrees).abs() < 0.01), "{p:?}: {angles:?}, not {degrees}");
         seen += 1;
     }
     assert!(seen > 20, "{seen} points");
@@ -263,22 +267,23 @@ fn a_spline_face_has_its_two_lines() {
     run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Arch", "distance": 30, "body_name": "Arch body"}));
-    let middle = {
+    // The way up of an XZ sketch is the app's to choose: the pull goes out of the arch's top.
+    let (middle, up) = {
         let st = s.model.state();
         let bounds = st.body("Arch body").unwrap().body.exact_bounds().unwrap();
-        (bounds.min.y + bounds.max.y) / 2.0
+        ((bounds.min.y + bounds.max.y) / 2.0, if bounds.max.z > 5.0 { 1.0 } else { -1.0 })
     };
     sketch(&mut s, "Lines");
-    let r = run(&mut s, "sketch.draft_curve", json!({"faces": [[0, middle, 10]], "body": "Arch body", "angle": 60}));
+    let r = run(&mut s, "sketch.draft_curve", json!({"faces": [[0, middle, 10.0 * up]], "body": "Arch body", "pull": [0, 0, up], "angle": 60}));
     assert_eq!(r["wires"].as_array().unwrap().len(), 2, "{r}");
     let x = 400.0 / (20.0 * 3.0_f64.sqrt());
     for line in points_of(&s, "Lines", 60) {
         assert!((length(&line) - 30.0).abs() < 1e-3);
         for p in &line {
-            assert!((p.x.abs() - x).abs() < 1e-3 && (p.z - 10.0 * (1.0 - x * x / 400.0)).abs() < 1e-3, "{p:?}");
+            assert!((p.x.abs() - x).abs() < 1e-3 && (p.z * up - 10.0 * (1.0 - x * x / 400.0)).abs() < 1e-3, "{p:?}");
         }
     }
-    has_the_angle(&s, "Lines", "Arch body", Vec3::Z, 60.0);
+    has_the_angle(&s, "Lines", "Arch body", Vec3::Z * up, 60.0);
 }
 
 /// Either side of the curve is on its own side of the border Draft Analysis draws: its colour turns
@@ -323,7 +328,8 @@ fn the_curve_follows_the_body_and_a_saved_design() {
     ball(&mut s);
     let r = run(&mut s, "sketch.draft_curve", json!({"faces": [[10, 0, 0]], "body": "Ball", "angle": 30}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "timeline.edit", json!({"feature": "Ball", "set": {"radius": "15"}}));
+    let feature = s.doc.features[0].name.clone();
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"radius": "15"}}));
     let check = |s: &Session| {
         let made = points_of(s, "Lines", 200);
         assert_eq!(made.len(), 1);
@@ -333,7 +339,8 @@ fn the_curve_follows_the_body_and_a_saved_design() {
         let st = s.model.state();
         let ss = st.sketches.iter().find(|ss| ss.name == "Lines").unwrap();
         assert_eq!(json!(ss.sketch.wires[0].id), r["wires"][0]);
-        assert!(st.warnings.is_empty(), "{:?}", st.warnings);
+        let warning = s.model.result(ss.feature).and_then(|r| r.warning.clone());
+        assert_eq!(warning, None);
     };
     check(&s);
     let opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Draft angle curve</title>
-  <circle cx="32" cy="41" r="20" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55"/>
+  <circle cx="32" cy="41" r="20" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M47.81 28.75L48.65 30.09L49.16 31.48L49.32 32.90L49.13 34.31L48.59 35.70L47.72 37.03L46.53 38.27L45.05 39.41L43.31 40.41L41.33 41.26L39.17 41.94L36.86 42.43L34.46 42.73L32.00 42.84L29.54 42.73L27.14 42.43L24.83 41.94L22.67 41.26L20.69 40.41L18.95 39.41L17.47 38.27L16.28 37.03L15.41 35.70L14.87 34.31L14.68 32.90L14.84 31.48L15.35 30.09L16.19 28.75" fill="none" stroke="#ffffff" stroke-width="6.65" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M47.81 28.75L48.65 30.09L49.16 31.48L49.32 32.90L49.13 34.31L48.59 35.70L47.72 37.03L46.53 38.27L45.05 39.41L43.31 40.41L41.33 41.26L39.17 41.94L36.86 42.43L34.46 42.73L32.00 42.84L29.54 42.73L27.14 42.43L24.83 41.94L22.67 41.26L20.69 40.41L18.95 39.41L17.47 38.27L16.28 37.03L15.41 35.70L14.87 34.31L14.68 32.90L14.84 31.48L15.35 30.09L16.19 28.75" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M32 16L32 4M26.5 9.5L32 4L37.5 9.5" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>

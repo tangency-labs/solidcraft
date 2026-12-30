@@ -6,8 +6,8 @@ use solidcore_ops::draft_curve as ops;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::op_values::{DraftCurves, FaceDraft};
 
-use crate::body::{Body, guard};
-use crate::{KernelError, Result};
+use crate::body::Body;
+use crate::{KernelError, Result, guard};
 
 /// The curves along which the faces `faces` of `body` have the draft angle `angle` (radians) to
 /// `pull`: the angle whose sine is the outward normal's part along the pull, 0 on a wall along the
@@ -22,7 +22,10 @@ pub fn draft_curves(body: &Body, faces: &[usize], pull: Vec3, angle: f64, tolera
         return Err(KernelError::Invalid("a draft angle curve needs faces of a solid or surface body, not a mesh".into()));
     };
     let (held, order) = &*form;
-    let found = guard("draft angle curve", || Ok(ops::draft_curves(held, order, faces, [pull.x, pull.y, pull.z], angle, tolerance)?))?;
+    let what = "draft angle curve";
+    let found = guard(what, || {
+        ops::draft_curves(held, order, faces, [pull.x, pull.y, pull.z], angle, tolerance).map_err(|e| crate::body::ops_failure(what, e))
+    })?;
     Ok(DraftCurves {
         wires: found.wires,
         faces: (found.faces.iter())

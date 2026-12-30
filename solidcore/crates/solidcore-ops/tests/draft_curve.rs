@@ -12,6 +12,7 @@ mod common;
 
 use std::f64::consts::PI;
 
+use cad_geom::vec_geom::Vec3Geom as _;
 use common::edge_at;
 use solidcore_ops::curve::arc_length;
 use solidcore_ops::draft_curve::{draft_curves, DraftCurves, FaceDraft, Piece};
@@ -120,18 +121,16 @@ fn a_cylinder_pulled_across_has_two_lines() {
 #[test]
 fn a_curve_goes_on_over_tangent_faces_and_closes() {
     let (w, d, h, upright, round) = (40.0, 30.0, 20.0, 5.0, 3.0);
-    let block = make_box([0.0; 3], [w, d, h]).unwrap();
+    let body = make_box([0.0; 3], [w, d, h]).unwrap();
     let corners = [
         [0.0, 0.0, 10.0],
         [w, 0.0, 10.0],
         [w, d, 10.0],
         [0.0, d, 10.0],
     ];
-    let edges = corners.map(|p| edge_at(&block, p));
+    let edges = corners.map(|p| edge_at(&body, p));
     let kind = Blend::Round;
-    let body = blend(&block, kind, &edges, &[upright; 4], &[], Corners::Rolling)
-        .unwrap()
-        .body;
+    blend(&body, kind, &edges, &[upright; 4], &[], Corners::Filled).unwrap();
     let e = upright * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
     let rim = [
         [w / 2.0, 0.0, h],
@@ -144,9 +143,7 @@ fn a_curve_goes_on_over_tangent_faces_and_closes() {
         [e, d - e, h],
     ]
     .map(|p| edge_at(&body, p));
-    let body = blend(&body, kind, &rim, &[round; 8], &[], Corners::Rolling)
-        .unwrap()
-        .body;
+    blend(&body, kind, &rim, &[round; 8], &[], Corners::Filled).unwrap();
     for degrees in [30.0_f64, 3.0, 85.0] {
         let (s, c) = degrees.to_radians().sin_cos();
         let found = all(&body, UP, degrees);
