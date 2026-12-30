@@ -31,7 +31,8 @@ fn a_round_taper_at_a_tip_saved_by_0_77_0_is_rebuilt_with_its_curved_seam() {
     let step = 1.0 / 2000.0;
     let sum: f64 = (0..2000).map(|i| f64::from(i) * step).map(|s| of(s) + 4.0 * of(s + 0.5 * step) + of(s + step)).sum();
     let rebuilt = volume(&mut s);
-    assert!(rel(rebuilt, sum * step / 6.0) < 1e-9, "{rebuilt}");
+    // (the sketch gives the arc's middle to seven digits)
+    assert!(rel(rebuilt, sum * step / 6.0) < 1e-7, "{rebuilt}");
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!((&m["bodies"][0]["faces"], &m["bodies"][0]["edges"], &m["bodies"][0]["vertices"]), (&json!(7), &json!(15), &json!(10)), "{m}");
 }
