@@ -500,6 +500,7 @@ motion.export                     writes a study's results to a file
 motion.export_animation           writes an animation
 motion.list                       a listing of motion studies
 motion.load_case                  read-only part loads over a simulated motion; hand-checked cases in crates/engine/src/cmd/motion_load_case_tests.rs
+motion.motor_check                read-only motors and their supply over a simulated motion; hand-worked cases in crates/engine/src/cmd/motion_motor_check_tests.rs
 motion.simulate                   read-only sampled rigid-body motion; six analytical, unchanged-design and refusal cases in crates/engine/src/cmd/motion_simulate_tests.rs
 named_selection.apply             selection only: crates/engine/tests/unit/cmd/named_selection_tests.rs
 named_selection.delete            selection only: crates/engine/tests/unit/cmd/named_selection_tests.rs

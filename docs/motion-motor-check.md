@@ -53,6 +53,11 @@ An instant is infeasible when `|V|` is above `max_duty · supply voltage`, or `|
 0.4 N·m at 100 rad/s take 4 A and 18 V; from 12 V there is 1 A, which makes 0.1 N·m, 10 W at the
 shaft and 2 W in the winding.
 
+Turned faster than its voltage holds, a motor carries at least a braking current: at 200 rad/s from
+12 V, 4 A to 16 A. Where no current in the direction asked for keeps both limits (0.1 N·m of braking
+there with a peak current of 1 A), `available_current_a` and `available_torque_nm` are null, their
+CSV columns empty, and a warning says from when to when.
+
 Kt and Ke are the same number in these units. Data sheets often give Ke in V per 1000 rpm: divide by
 104.72. The check warns when the two are more than 1 % apart.
 
@@ -77,8 +82,9 @@ A stretch starts and ends where the straight line between two instants passes th
 missed: choose an `output_interval` well below the shortest pulse.
 
 `heat` gives a thermal analysis what it needs: the motor and its part, the duty period, and the
-winding's loss, in W over time in `samples[].copper_loss_w`. At a stall that loss is there with no
-shaft power at all.
+winding's loss. Its loss in W over time is in `axes[].samples[].copper_loss_w`, which the reply has
+only with `include_samples: true`; a file written with `output_path` always has it. At a stall that
+loss is there with no shaft power at all.
 
 `assumptions` lists what was taken as ideal, `unchecked` the checks that need an input that was not
 given. A number the check can't do without is an error that names every one missing.
@@ -94,3 +100,6 @@ time_s,motor,joint_effort,joint_velocity,speed_rad_s,torque_nm,available_torque_
 `joint_effort` and `joint_velocity` are N·m and deg/s for an angle, N and mm/s for a length. The
 rows of the supply have `supply` as their motor and leave a motor's own columns empty; its current
 is negative while it takes power back.
+
+Every motor needs a name of its own, and none can be called `supply`. A motor without a
+`motor.name` has its joint's, so two axes on one joint need names.

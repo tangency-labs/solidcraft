@@ -265,6 +265,117 @@ fn braking_energy_goes_to_another_axis_or_a_supply_that_takes_it() {
     near(&r["supply"]["rejected_j"], 0.0, 0.0);
 }
 
+/// An axis taking 12 W at 0 s and giving 8 W back at 1 s crosses zero at 12/20 = 0.6 s: 3.6 J are
+/// drawn and 8 · 0.4 / 2 = 1.6 J come back, from 0.6 s on. Alone it shares nothing.
+#[test]
+fn power_that_changes_sign_between_two_instants_is_split_where_it_does() {
+    use super::{State, Supply, supply_result};
+    let axis = |powers: [f64; 2]| powers.map(|supply_power| State { supply_power, ..State::default() }).to_vec();
+    let result = |accepts, axes: &[Vec<State>]| {
+        let supply = Supply { voltage: 12.0, peak_current: Some(0.5), continuous_current: None, accepts };
+        supply_result(&supply, &[0.0, 1.0], axes, 1.0, &mut super::Notes::default())
+    };
+    let is = |v: f64, want: f64| assert!((v - want).abs() < 1e-12, "{v} is not {want}");
+    for accepts in [Some(false), None] {
+        let r = result(accepts, &[axis([12.0, -8.0])]);
+        is(r.drawn_j, 3.6);
+        is(r.rejected_j, 1.6);
+        is(r.returned_j, 0.0);
+        is(r.shared_j, 0.0);
+        let [back] = r.regeneration.as_slice() else { panic!("{:?}", r.regeneration) };
+        is(back.start_s, 0.6);
+        is(back.end_s, 1.0);
+        is(back.required, 8.0);
+        assert_eq!((back.first_sample, back.last_sample), (1, 1));
+        // 1 A at 0 s falls to 0.5 A, 6 W, after 6/20 of the second.
+        is(r.infeasible.first().map_or(f64::NAN, |i| i.end_s), 0.3);
+    }
+    let r = result(Some(true), &[axis([12.0, -8.0])]);
+    is(r.returned_j, 1.6);
+    is(r.rejected_j, 0.0);
+    is(r.shared_j, 0.0);
+    assert!(r.regeneration.is_empty(), "{:?}", r.regeneration);
+    // A second axis that takes 8 W throughout uses all of it: 12 + 8 to 0 W, 10 J.
+    let r = result(Some(false), &[axis([12.0, -8.0]), axis([8.0, 8.0])]);
+    is(r.shared_j, 1.6);
+    is(r.drawn_j, 10.0);
+    is(r.rejected_j, 0.0);
+    assert!(r.regeneration.is_empty(), "{:?}", r.regeneration);
+}
+
+/// Held back with 0.1 N·m at 200 rad/s from 12 V a motor needs 4 A to 16 A of braking current. With
+/// a peak of 1 A there is none: the 1 A the torque takes would need 18 V.
+#[test]
+fn a_motor_with_no_current_within_its_limits_says_so() {
+    let mut s = rotors("revolute", 1);
+    let mut sim = spinning(0.01, &[json!(-0.1)]);
+    sim["drives"][0]["profile"]["rate"] = json!(2.0 * HUNDRED);
+    let mut a = axis(1);
+    a["motor"]["peak_current"] = json!(1);
+    let mut p = json!({"simulation": sim, "axes": [a], "supply": {"voltage": 12}, "include_samples": true});
+    let r = run(&mut s, CMD, p.clone());
+    assert_eq!(r["feasible"], json!(false));
+    for sample in r["axes"][0]["samples"].as_array().unwrap() {
+        near(&sample["current_a"], -1.0, 1e-8);
+        near(&sample["voltage_v"], 18.0, 1e-7);
+        assert_eq!((sample.get("available_current_a"), sample.get("available_torque_nm")), (Some(&Value::Null), Some(&Value::Null)));
+    }
+    assert!(text(&r["warnings"]).contains("between 0 s and 0.01 s it turns too fast"), "{}", r["warnings"]);
+
+    let path = std::env::temp_dir().join(format!("solidcraft-motor-check-none-{}.csv", std::process::id()));
+    p["output_path"] = json!(path.to_string_lossy());
+    run(&mut s, CMD, p.clone());
+    let file = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let columns: Vec<&str> = file.lines().next().unwrap().split(',').collect();
+    let row: Vec<&str> = file.lines().nth(1).unwrap().split(',').collect();
+    for name in ["available_current_a", "available_torque_nm"] {
+        assert_eq!(row[columns.iter().position(|c| *c == name).unwrap()], "", "{file}");
+    }
+
+    // 5 A are enough of a peak to brake at that speed.
+    p["axes"][0]["motor"]["peak_current"] = json!(5);
+    p.as_object_mut().unwrap().remove("output_path");
+    let r = run(&mut s, CMD, p);
+    near(&r["axes"][0]["samples"][3]["available_current_a"], -5.0, 1e-9);
+    assert!(!text(&r["warnings"]).contains("too fast"), "{}", r["warnings"]);
+}
+
+/// The file tells the motors and the supply apart by name, so names that are the same are refused:
+/// two axes of one joint, two motors given one name, and a motor called `supply`.
+#[test]
+fn motors_are_named_apart_from_each_other_and_from_the_supply() {
+    let mut s = rotors("cylindrical", 1);
+    let drive = |index: usize| json!({"joint": "Axis 1", "index": index, "profile": {"type": "linear", "rate": 10}});
+    let sim = json!({"duration": 0.01, "gravity": [0, 0, 0], "drives": [drive(0), drive(1)]});
+    let on = |index: usize, name: Option<&str>| {
+        let mut a = axis(1);
+        a["index"] = json!(index);
+        if let Some(name) = name {
+            a["motor"]["name"] = json!(name);
+        }
+        a
+    };
+    let check = |axes: [Value; 2]| {
+        let mut axes = axes;
+        // The one of the two values that is a length has a lead.
+        for a in &mut axes {
+            if a["index"] == json!(1) {
+                a["transmission"] = json!({"lead": 5});
+            }
+        }
+        json!({"simulation": sim, "axes": axes, "supply": {"voltage": 12}})
+    };
+    let e = refused(&mut s, check([on(0, None), on(1, None)]));
+    assert!(e.contains("`axes[0]` and `axes[1]` are both named `Axis 1`") && e.contains("motor.name"), "{e}");
+    let e = refused(&mut s, check([on(0, Some("Lift")), on(1, Some("Lift"))]));
+    assert!(e.contains("both named `Lift`"), "{e}");
+    let e = refused(&mut s, check([on(0, Some("Turn")), on(1, Some("supply"))]));
+    assert!(e.contains("`axes[1]`: a motor can't be named `supply`"), "{e}");
+    let r = run(&mut s, CMD, check([on(0, Some("Turn")), on(1, None)]));
+    assert_eq!((&r["axes"][0]["name"], &r["axes"][1]["name"]), (&json!("Turn"), &json!("Axis 1")));
+}
+
 /// Lifting the rotor's 0.0222912 kg at 10 mm/s by a screw of 5 mm a turn and 50 %: the force is its
 /// weight, the shaft turns twice a second and takes `F · lead / 2π / 0.5`, and a converter of 80 %
 /// draws a quarter more than the motor gets.

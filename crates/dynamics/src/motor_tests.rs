@@ -27,10 +27,10 @@ fn twelve_volts_give_a_quarter_of_the_torque_eighteen_give() {
     let s = state(&MOTOR, &DIRECT, &ideal(12.0), &demand(0.4, 100.0));
     near(s.current, 4.0);
     near(s.voltage, 18.0);
-    near(s.available_current, 1.0);
-    near(s.available_torque, 0.1);
+    near(s.available_current.unwrap(), 1.0);
+    near(s.available_torque.unwrap(), 0.1);
     near(s.voltage_excess(&ideal(12.0)), 0.5);
-    let there = state(&MOTOR, &DIRECT, &ideal(12.0), &demand(s.available_torque, 100.0));
+    let there = state(&MOTOR, &DIRECT, &ideal(12.0), &demand(s.available_torque.unwrap(), 100.0));
     near(there.shaft_power, 10.0);
     near(there.copper_loss, 2.0);
     near(there.voltage, 12.0);
@@ -39,7 +39,7 @@ fn twelve_volts_give_a_quarter_of_the_torque_eighteen_give() {
     for way in [1.0, -1.0] {
         let s = state(&MOTOR, &DIRECT, &ideal(18.0), &demand(0.4 * way, 100.0 * way));
         assert!(!exceeds(s.voltage_excess(&ideal(18.0))));
-        near(s.available_torque, 0.4 * way);
+        near(s.available_torque.unwrap(), 0.4 * way);
         near(s.supply_power, 72.0);
     }
 }
@@ -53,9 +53,9 @@ fn a_stalled_motor_heats_without_shaft_power() {
     near(s.terminal_power, 18.0);
     near(s.voltage, 6.0);
     // 12 V over 2 Ω, or the peak current when that is less.
-    near(s.available_current, 6.0);
+    near(s.available_current.unwrap(), 6.0);
     let limited = Motor { peak_current: Some(5.0), ..MOTOR };
-    near(state(&limited, &DIRECT, &ideal(12.0), &demand(-0.3, 0.0)).available_current, -5.0);
+    near(state(&limited, &DIRECT, &ideal(12.0), &demand(-0.3, 0.0)).available_current.unwrap(), -5.0);
     near(s.current_excess(2.0), 0.5);
 }
 
@@ -71,7 +71,7 @@ fn braking_gives_back_what_the_winding_does_not_take() {
     near(s.terminal_power, -8.0);
     near(s.supply_power, -6.4);
     // The back-EMF helps a brake: (24 + 10)/2 A.
-    near(s.available_current, -17.0);
+    near(s.available_current.unwrap(), -17.0);
     // Driving, the same converter takes 72/0.8 W, and its standing loss on top.
     let converter = Converter { standing_loss: 1.5, ..converter };
     near(state(&MOTOR, &DIRECT, &converter, &demand(0.4, 100.0)).supply_power, 91.5);
@@ -83,8 +83,30 @@ fn a_motor_faster_than_its_supply_is_past_the_voltage_at_no_torque() {
     for way in [1.0, -1.0] {
         let s = state(&MOTOR, &DIRECT, &ideal(12.0), &demand(0.0, 150.0 * way));
         near(s.voltage_excess(&ideal(12.0)), 0.25);
-        near(s.available_torque, 0.0);
+        assert_eq!((s.available_current, s.available_torque), (None, None), "0 A takes 15 V");
     }
+}
+
+/// Held back with 0.1 N·m at 200 rad/s from 12 V: against 20 V of back-EMF the voltage holds from
+/// (20 − 12)/2 = 4 A to (20 + 12)/2 = 16 A of braking. A peak current of 1 A allows none of them,
+/// one of 5 A allows 5 A, and 1 A alone would take 18 V.
+#[test]
+fn a_motor_too_fast_to_brake_gently_has_no_current_within_a_low_peak() {
+    for way in [1.0, -1.0] {
+        let at = |peak| state(&Motor { peak_current: peak, ..MOTOR }, &DIRECT, &ideal(12.0), &demand(-0.1 * way, 200.0 * way));
+        let s = at(Some(1.0));
+        near(s.current, -way);
+        near(s.voltage, 18.0 * way);
+        assert_eq!((s.available_current, s.available_torque), (None, None));
+        near(at(None).available_current.unwrap(), -16.0 * way);
+        near(at(Some(5.0)).available_current.unwrap(), -5.0 * way);
+        near(at(Some(4.0)).available_torque.unwrap(), -0.4 * way);
+    }
+    // Driving it on at that speed asks for a current the other way.
+    let s = state(&MOTOR, &DIRECT, &ideal(12.0), &demand(0.1, 200.0));
+    assert_eq!(s.available_current, None);
+    // At the speed its voltage just holds, it idles.
+    near(state(&MOTOR, &DIRECT, &ideal(12.0), &demand(0.1, 120.0)).available_current.unwrap(), 0.0);
 }
 
 /// A 5:1 reduction of 80 %, turned round, lifting and lowering 2 N·m at 10 rad/s: 50 rad/s at the
