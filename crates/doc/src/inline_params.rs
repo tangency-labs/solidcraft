@@ -110,13 +110,13 @@ impl Document {
         })
     }
 
-    /// Whether `e` is the same length in a parameter of unit `a` as in one of unit `b`: every number in
-    /// it that is a length has a unit of its own (`0.25 in`; not `5`).
+    /// Whether `e` is the same length in a parameter of unit `a` as in one of unit `b`, whatever its
+    /// parameters are: every number in it that is a length has a unit of its own (`0.25 in`; not `5`).
     fn same_length(&self, e: &str, a: &str, b: &str) -> bool {
         let length = |unit: &str| expr::unit_info(unit).is_some_and(|(kind, _)| kind == Kind::Length);
         let values = self.param_values().0;
         let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
-        length(a) && length(b) && expr::eval_with_units_given(e, &look).is_some_and(|v| v.kind() == Some(Kind::Length))
+        length(a) && length(b) && expr::length_needs_no_unit(e, &look)
     }
 
     /// Store every value typed as `name = expression`: the user parameter `name` with that

@@ -1179,6 +1179,7 @@ fn a_definition_typed_again_reuses_a_parameter_of_the_same_length_in_another_uni
         let mut s = Session::default();
         run(&mut s, "document.units", json!({"units":"in"}));
         run(&mut s, "parameters.add", json!({"name":"w","expression":"2 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"n","expression":"1","unit":""}));
         run(&mut s, "parameters.add", json!({"name":"gap","expression":saved,"unit":"in"}));
         run(&mut s, "sketch.create", json!({"plane":"XY"}));
         run(&mut s, "sketch.circle.center", json!({"id":"seed","center":[0,0],"radius":1}));
@@ -1192,7 +1193,7 @@ fn a_definition_typed_again_reuses_a_parameter_of_the_same_length_in_another_uni
         (s, out)
     };
     for key in ["spacing", "extent1", "spacing_list1"] {
-        for (text, mm) in [("0.25 in", 6.35), ("w + 1 mm", 3.0), ("2 * w", 4.0)] {
+        for (text, mm) in [("0.25 in", 6.35), ("w + 1 mm", 3.0), ("2 * w", 4.0), ("w + (n - 1) * 1 mm", 2.0)] {
             let (mut s, out) = again(text, &format!("gap = {text}"), key);
             let out = out.unwrap_or_else(|e| panic!("{key} {text}: {e}"));
             assert!(out.get("defined").is_none(), "{key} {text}: nothing new is defined: {out}");
@@ -1203,7 +1204,8 @@ fn a_definition_typed_again_reuses_a_parameter_of_the_same_length_in_another_uni
             run(&mut s, "parameters.change", json!({"name":"gap","expression":"0.5 in"}));
             assert_centres(&s.world_state().unwrap().sketch(1).unwrap().sketch, &[[12.7, 0.0]]);
         }
-        for (saved, typed) in [("5", "gap = 5"), ("w + 1", "gap = w + 1"), ("0.25 in", "gap = 0.5 in")] {
+        // (`n - 1` is 0 now, so `w + (n - 1)` is 2 mm in both units, but not once `n` changes)
+        for (saved, typed) in [("5", "gap = 5"), ("w + 1", "gap = w + 1"), ("w + (n - 1)", "gap = w + (n - 1)"), ("0.25 in", "gap = 0.5 in")] {
             let (s, out) = again(saved, typed, key);
             let e = out.unwrap_err();
             assert!(e.contains("already a parameter `gap`"), "{key} {saved}: {e}");
