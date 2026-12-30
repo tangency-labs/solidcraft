@@ -41,7 +41,7 @@
 //! rounds' axes the section is `2a × (L − W + 2a)`, `a = √(r² − t²)`).
 
 use solidcore::blend::open_limit::{open_limit, OpenLimit};
-use solidcore::blend::short_edges::{groups, Size};
+use solidcore::blend::short_edges::{along, groups, Size};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
@@ -115,6 +115,22 @@ pub(super) fn picked_ends(body: &Body, edges: &[usize]) -> Result<Option<PickedE
             ends.push((vertex::point(b, from)?, vertex::point(b, to)?));
         }
         Ok(Some(ends))
+    })
+}
+
+/// Points along each picked edge ([`along`]).
+pub(super) type PickedCurves = Vec<[Vec3; 5]>;
+
+/// [`along`] of the edges at the places `edges` of `body`'s own list; `None` where one is not
+/// there or has no curve.
+pub(super) fn picked_curves(body: &Body, edges: &[usize]) -> Result<Option<PickedCurves>> {
+    read_body("taken_whole_picked_curves", body, |k, b| {
+        let list = b.edge_list();
+        let picks: Option<Vec<_>> = edges.iter().map(|&i| list.get(i).copied()).collect();
+        match picks {
+            Some(picks) => along(k, b, &picks),
+            None => Ok(None),
+        }
     })
 }
 
@@ -370,8 +386,9 @@ fn built_apart(
 /// take all of it: built in the groups the kernel lays out ([`groups`]), each on a copy of the part,
 /// and the copies intersected. `body` takes the result; the faces the blends made, by index in its
 /// face list. `None`, `body` untouched, where no edge is that short, the kernel lays out no groups,
-/// one of them is refused or an intersection gives nothing, or the picks no longer end where they did
-/// when the refused call began (`ends`, as [`OpenLimitAsked::ends`]).
+/// one of them is refused or an intersection gives nothing, or the picks no longer run where they did
+/// when the refused call began (`curves`, [`picked_curves`], `None` where an `order` names them).
+/// Unlike [`OpenLimitAsked::ends`] that is the whole edge, for arcs are taken too.
 ///
 /// # Errors
 /// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -383,7 +400,7 @@ pub(super) fn apart_at_short_edges(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
-    ends: Option<&PickedEnds>,
+    curves: Option<&PickedCurves>,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -403,7 +420,7 @@ pub(super) fn apart_at_short_edges(
         let (copy, seen) = body.copy_counted()?;
         (copy, None, seen)
     };
-    if ends.is_some() && picked_ends(&snapshot, edges)?.as_ref() != ends {
+    if curves.is_some() && picked_curves(&snapshot, edges)?.as_ref() != curves {
         return Ok(None);
     }
     let planned = with_body("apart_at_short_edges", &snapshot, |k, b| {
@@ -433,6 +450,8 @@ pub(super) fn apart_at_short_edges(
     // the caller's judge is asked of the body it keeps ([`done`] in [`finished`])
     let inner = BlendOptions {
         judge: None,
+        // a group of one edge rolls past a face lower than its size, as the edges asked together do
+        edge_overflow: EdgeOverflow::RollPast,
         ..options
     };
     let copied = (&snapshot, copied_order.as_ref());
@@ -659,5 +678,74 @@ mod tests {
         // 300, less two bevels of 1 / 2 x 15 and the end's, but for the corners they share
         let left = 300.0 - 15.0 - 1.0 / 3.0;
         assert!((body.volume(1e-12).unwrap() - left).abs() < 1e-9);
+    }
+
+    /// The upper edges of a 30 x 20 x 10 block with a 1 mm chamfer on one upright and an arc for its
+    /// right side, rounded by 2: where the picks ran along another arc between the same ends when
+    /// they were read, the arc there now isn't taken for the one picked, and the part stays as it is.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the outline of the part, not ops geometry
+    fn a_picked_arc_is_not_mistaken_for_another_between_the_same_ends() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        // the right side bulges by 1 in its middle
+        let body = {
+            let out = 1.0;
+            let corners = [
+                (1.0, 0.0),
+                (30.0, 0.0),
+                (30.0, 20.0),
+                (0.0, 20.0),
+                (0.0, 1.0),
+            ];
+            let point = |(x, y): (f64, f64)| Vec2::new(x, y);
+            let radius = (100.0 + out * out) / (2.0 * out);
+            let half = solidcore::math::det::asin(10.0 / radius);
+            let mut segs = Vec::new();
+            for (i, &from) in corners.iter().enumerate() {
+                segs.push(if i == 1 {
+                    Seg2::Arc {
+                        center: Vec2::new(30.0 + out - radius, 10.0),
+                        radius,
+                        start: -half,
+                        sweep: 2.0 * half,
+                    }
+                } else {
+                    Seg2::Line {
+                        a: point(from),
+                        b: point(corners[(i + 1) % 5]),
+                    }
+                });
+            }
+            let region = Region2 {
+                outer: Loop2 { segs },
+                holes: Vec::new(),
+            };
+            crate::prism::extrude_planar_regions(&Plane::XY, &[region], 0.0, 10.0).unwrap()
+        };
+        let count = read_body("the part's edges", &body, |_, b| {
+            Ok(Some(b.edge_list().len()))
+        })
+        .unwrap();
+        let all: Vec<usize> = (0..count.unwrap()).collect();
+        let on_top = |curve: &[Vec3; 5]| curve.iter().all(|p| p.z > 9.0);
+        let curves = picked_curves(&body, &all).unwrap().unwrap();
+        let edges: Vec<usize> = all.into_iter().filter(|&i| on_top(&curves[i])).collect();
+        assert_eq!(edges.len(), 5);
+        let curves = picked_curves(&body, &edges).unwrap().unwrap();
+        let rounded = |curves: &PickedCurves| {
+            let options = BlendOptions::default();
+            let round = Blend::Round;
+            apart_at_short_edges(&body, None, round, &edges, &[2.0; 5], options, Some(curves))
+                .unwrap()
+        };
+        let mut other = curves.clone();
+        let arc = other.iter_mut().find(|along| along[2].x > 30.5).unwrap();
+        for at in &mut arc[1..4] {
+            at.x += 0.5;
+        }
+        let before = body.volume(1e-10).unwrap();
+        assert!(rounded(&other).is_none());
+        assert!((body.volume(1e-10).unwrap() - before).abs() < 1e-9);
+        assert!(rounded(&curves).is_some());
     }
 }

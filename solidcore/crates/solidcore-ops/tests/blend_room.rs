@@ -2261,6 +2261,59 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
     }
 }
 
+/// tangency-labs/solidcraft#17995: a block with a small chamfer on an upright edge, the chamfer's
+/// top edge and its two neighbours blended by more than it takes, and in the same call the top
+/// edge of a step lower than the size, away from them. The four are built in two groups, the
+/// step's edge alone in one, and it still rolls past the step's foot as it does among several: a
+/// round takes [`step_round_taken`] there and a chamfer `d^2 / 2`, by the step's 20, over what the
+/// three take without it. (Keeping the foot, the step's edge alone would take less.)
+#[test]
+fn a_low_step_s_edge_blended_apart_from_a_short_edge_s_rolls_past_its_foot() {
+    all_fixes();
+    let (h, size) = (0.5, 1.0);
+    let part = || {
+        // the outline in xy, with the chamfer at the origin, extruded 10 up
+        let block = [
+            (0.5, 0.0),
+            (30.0, 0.0),
+            (30.0, 20.0),
+            (0.0, 20.0),
+            (0.0, 0.5),
+        ];
+        let block = prism(&block, 10.0);
+        let ledge = make_box([25.0, 0.0, 0.0], [25.0, 20.0, 5.0]).unwrap();
+        let floor = make_box([45.0, 0.0, 0.0], [25.0, 20.0, 5.0 - h]).unwrap();
+        let both = boolean::boolean(ledge, floor, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        boolean::boolean(block, both, BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let near_the_chamfer = [[15.0, 0.0, 10.0], [0.25, 0.25, 10.0], [0.0, 10.0, 10.0]];
+    let step = [50.0, 10.0, 5.0];
+    for (kind, along) in [
+        (Blend::Round, step_round_taken(size, h, false)),
+        (Blend::Chamfer, 0.5 * size * size),
+    ] {
+        let taken = |at: &[[f64; 3]]| {
+            let b = part();
+            let before = b.volume(1e-12).unwrap();
+            let edges: Vec<usize> = at.iter().map(|&p| edge_at(&b, p)).collect();
+            blend(&b, kind, &edges, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{kind:?}: {report}");
+            before - b.volume(1e-12).unwrap()
+        };
+        let three = taken(&near_the_chamfer);
+        let mut all = near_the_chamfer.to_vec();
+        all.push(step);
+        let (got, want) = (taken(&all), three + 20.0 * along);
+        assert!((got - want).abs() < 1e-6, "{kind:?}: {got} vs {want}");
+    }
+}
+
 /// SolidCraft #36045: a round on a block's upright edge, wide enough to reach over a boss that
 /// stands on the block's end face across its front edge. The boss's opening splits that front
 /// edge into edges on one line, and the round's rail ends on the line in the gap between them,

@@ -36,6 +36,7 @@ use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::Result;
 use crate::kernel::Kernel;
+use crate::math::Point3;
 use crate::topology::{edge, vertex, Brep, EdgeId, VertexId};
 
 /// The cosine under which two edges leaving a vertex run smoothly into each other: ten degrees
@@ -62,6 +63,28 @@ pub enum Size {
     Radius(f64),
     /// A chamfer of this distance along both faces.
     Distance(f64),
+}
+
+/// Five points of each of `picks`, evenly along its curve's parameter from end to end, by which it is
+/// known again though its ends stay where they are (an arc in the place of another); `None` where
+/// one has no curve.
+///
+/// # Errors
+/// The kernel's errors from the edge lookups and the evaluations.
+pub fn along(k: &Kernel, b: &Brep, picks: &[EdgeId]) -> Result<Option<Vec<[Point3; 5]>>> {
+    let mut found = Vec::with_capacity(picks.len());
+    for &e in picks {
+        let record = b.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            return Ok(None);
+        };
+        let mut points = [Point3::ZERO; 5];
+        for (at, t) in points.iter_mut().zip([0.0, 0.25, 0.5, 0.75, 1.0]) {
+            *at = curve.evaluate_point(k, record.interval.evaluate(t))?;
+        }
+        found.push(points);
+    }
+    Ok(Some(found))
 }
 
 /// How far the blend of `e` reaches from the edge along its faces at `v`; `None` where `e` is not

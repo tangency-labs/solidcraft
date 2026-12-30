@@ -7219,6 +7219,11 @@ fn blend_routes(
     } else {
         None
     };
+    let picked_curves = if picked_ends.is_some() && edges.len() >= 3 {
+        taken_whole::picked_curves(body, edges).ok().flatten()
+    } else {
+        None
+    };
     if in_turn == InTurn::No
         && corners == Corners::Filled
         && setbacks.is_empty()
@@ -8332,15 +8337,15 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
-                && (order.is_some() || picked_ends.is_some())
+                && (order.is_some() || picked_curves.is_some())
                 && (refused.is_no_room()
                     || matches!(refused, Error::TooLarge { .. } | Error::BlendFailed { .. }));
             if short_edge {
-                let note = crate::session::note();
+                let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
                 match crate::attempts::run_opt("ops.blend.apart_at_short_edges", || {
-                    let ends = picked_ends.as_ref();
+                    let curves = picked_curves.as_ref();
                     taken_whole::apart_at_short_edges(
-                        body, order, kind, edges, &each, options, ends,
+                        body, order, kind, edges, &each, options, curves,
                     )
                 }) {
                     Ok(Some(made)) => {
@@ -8353,7 +8358,10 @@ fn blend_routes(
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
-                    Ok(None) | Err(_) => crate::session::note_back(note),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             let full_round = in_turn == InTurn::No
