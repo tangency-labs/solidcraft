@@ -296,6 +296,7 @@ mod thread_tests;
 mod tolerance_heal;
 mod topo;
 pub mod topology;
+mod touching_edges;
 mod tspline;
 #[cfg(test)]
 mod untouched_faces_tests;
@@ -1021,6 +1022,7 @@ pub use topo::running_on_vertices;
 pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
+pub use touching_edges::edges_of_touching_solids;
 pub use tspline::fitted_nurbs_region_sheet;
 pub use tspline::fitted_nurbs_sheet;
 pub use tspline::nurbs_region_sheet;

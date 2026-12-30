@@ -223,6 +223,11 @@ pub(crate) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<EdgesNear>>
     imp::edges_near(body, points)
 }
 
+/// The point of edge `i` of `body` halfway along its curve, the one a blend picks it by.
+pub(crate) fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
+    imp::exact_middle(body, i)
+}
+
 /// The edges `picks` select, as [`picked_edges`], and the point halfway along each, on its curve:
 /// the point a blend picks it by.
 pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
@@ -488,6 +493,12 @@ mod imp {
         sizes_ok(what, sizes)?;
         let picked = resolve(body, edges)?;
         let sizes_of = |group: &[usize]| -> Vec<f64> { group.iter().filter_map(|&i| sizes.get(i).copied()).collect() };
+        let each = crate::touching_edges::blended_on_each_solid(body, &picked.edges, &picked.hidden, |solid, group, at| {
+            blend_dropping(solid, what, kind, at, &sizes_of(group), square_walls)
+        })?;
+        if let Some(done) = each {
+            return Ok(done);
+        }
         let closing = crate::blend::closing_groups(body, &picked.edges)?;
         let turns = in_turns(body, &picked, closing, |b, group, at| blend_dropping(b, what, kind, at, &sizes_of(group), square_walls))?;
         if let Some(done) = turns {

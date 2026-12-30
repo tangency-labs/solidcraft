@@ -1,0 +1,1 @@
+blend: a round or chamfer on an edge that two solids touching in one body share is made on both; it was refused, or made on one of them (#43775)

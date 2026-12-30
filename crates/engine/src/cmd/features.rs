@@ -4280,6 +4280,23 @@ pub(crate) fn edge_reach(size: f64) -> f64 {
     size * 0.05 + 1e-3
 }
 
+/// Whether the blend `p` asks `cmd` for is made on every solid of a body that has an edge at its
+/// pick, where solids touch: a round of one size, a chord or a curvature round, and a chamfer of
+/// equal distances.
+fn blends_each_solid(p: &Value, cmd: &str) -> bool {
+    let word = |key: &str| str_(p, key).map(str::to_ascii_lowercase);
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    match cmd {
+        "solid.fillet" => {
+            matches!(word("type").as_deref(), None | Some("constant" | "rolling_ball" | "chord" | "chord_length" | "curvature" | "g2"))
+                && word("corner").as_deref() != Some("g2")
+                && p.get("setbacks").and_then(Value::as_array).is_none_or(Vec::is_empty)
+        }
+        "solid.chamfer" => !given("distance2") && !given("angle"),
+        _ => false,
+    }
+}
+
 /// Edge references → points on the edges, each in the frame of the body it lies on.
 ///
 /// A point is looked up where it was picked, on every placed body, shown or hidden: a part
@@ -4303,6 +4320,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
     let chained = matches!(cmd, "solid.fillet" | "solid.chamfer")
         && bool_(p, "tangent_chain").unwrap_or(true)
         && !matches!(str_(p, "type").map(str::to_ascii_lowercase).as_deref(), Some("variable" | "spline"));
+    let on_each_solid = blends_each_solid(p, cmd);
     let st = s.model.state();
     // A picked point must lie on an edge (within the distance the kernel re-finds an edge from)
     // of the body the feature names, or of any body: a pick far from every edge would round
@@ -4558,10 +4576,12 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         let nearest = hit.near.iter().map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
         let mut meeting: Vec<Option<Vec3>> = Vec::new();
         let mut wholes: Vec<Vec<usize>> = Vec::new();
+        let mut tied: Vec<usize> = Vec::new();
         for (_, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
             if wholes.iter().any(|w| w.contains(i)) {
                 continue;
             }
+            tied.push(*i);
             wholes.push(
                 st.bodies.get(row.body).map_or_else(|| vec![*i], |b| running_on.entry(row.body).or_insert_with(|| b.running_on()).whole_edge(*i)),
             );
@@ -4580,6 +4600,25 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // a sliver edge a fraction of a micrometre long sits in a spline rim, its middle (all an
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
+        // Where solids that touch in one body each have an edge there, one on the other, the pick is
+        // the edge of them all, blended on each (#43775).
+        let of_touching_solids =
+            || st.bodies.get(row.body).is_some_and(|b| solidcraft_kernel::edges_of_touching_solids(&b.body, &tied).unwrap_or(false));
+        if chains > 1 && !(chained && in_one_chain()) && of_touching_solids() {
+            if !on_each_solid {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "at [{}, {}, {}] {} solids of the body touch along the edge, and this kind of blend takes one solid's edge: split the body into its solids, {verb} each, then join them again",
+                        shown.x,
+                        shown.y,
+                        shown.z,
+                        tied.len()
+                    ),
+                ));
+            }
+            chains = 1;
+        }
         if chains > 1 && !(chained && in_one_chain()) {
             return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }

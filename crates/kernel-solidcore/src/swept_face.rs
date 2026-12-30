@@ -23,7 +23,7 @@ use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::history::{EdgeOrigin, FaceOrigin, faces_of};
+use crate::history::{EdgeOrigin, FaceOrigin, History, faces_of};
 use crate::{BoolOp, KernelError, PointClass, Result};
 
 /// How closely two volumes agree, as a share of the swept space's and of the body's.
@@ -205,23 +205,34 @@ pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], on_one: impl Fn(&Bo
     if found != faces.len() {
         return Ok(None);
     }
-    for &k in &moved {
-        for (other, solid) in solids.iter().enumerate().filter(|(other, _)| *other != k && !(moved.contains(other) && *other < k)) {
+    let Some((made, history)) = solids_apart(&solids, &moved)? else { return Ok(None) };
+    Ok(Some(crate::offset_backend::moved_faces(made, history, body, faces)))
+}
+
+/// `solids`, the pieces of one body with a history over it each, as one body again after those at
+/// `changed` were changed by themselves, and its history over that body. `None` where it is not
+/// proved that no two of them share space.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn solids_apart(solids: &[Body], changed: &BTreeSet<usize>) -> Result<Option<(Body, Option<History>)>> {
+    for &k in changed {
+        for (other, solid) in solids.iter().enumerate().filter(|(other, _)| *other != k && !(changed.contains(other) && *other < k)) {
             let Some(one) = solids.get(k) else { return Ok(None) };
             if !share_no_space(one, solid)? {
-                log::debug!("solids {k} and {other}, each moved on its own, are not proved apart");
+                log::debug!("solids {k} and {other}, each changed on its own, are not proved apart");
                 return Ok(None);
             }
         }
     }
-    let Some(Some(made)) = unless_stopped(crate::ops::join_apart(&solids))? else { return Ok(None) };
+    let Some(Some(made)) = unless_stopped(crate::ops::join_apart(solids))? else { return Ok(None) };
     // (over the solids, then over the one body they all are of)
     let mut history = made.history().cloned();
     for (k, solid) in solids.iter().enumerate().rev() {
         history = history.zip(solid.history()).and_then(|(h, inner)| crate::boolean_record::composed(h.substituted(k, inner)));
     }
     let history = history.and_then(|h| crate::boolean_record::composed(h.renumbered(&vec![Some(0); solids.len()], 1)));
-    Ok(Some(crate::offset_backend::moved_faces(made, history, body, faces)))
+    Ok(Some((made, history)))
 }
 
 /// Whether the solids `a` and `b` share no space, though they may touch. Where the test of their

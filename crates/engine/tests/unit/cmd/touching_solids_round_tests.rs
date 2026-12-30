@@ -291,3 +291,54 @@ fn a_face_moved_on_one_of_two_stitched_halves_keeps_the_other_half() {
         assert_volume(&mut s, want, what);
     }
 }
+
+/// A block cut in two by a slanted plane, both halves stitched to one body, and an edge along the
+/// cut's rim blended: each half has its own edge there, and both are blended, as they are where each
+/// half is blended before the Stitch. The pick was refused as a point where two edges meet.
+#[test]
+fn an_edge_two_stitched_halves_share_is_blended_on_both() {
+    let halves = || {
+        let mut s = crate::session();
+        block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+        run(&mut s, "solid.split_body", json!({"body": "P", "plane": {"origin": [20, 15, 10], "normal": [1.0, 0.2, 0.5]}}));
+        s
+    };
+    let holds = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    // on the top face (z = 20) the cut runs through x = 15 at y = 15: the middle of its rim there
+    let rim = [15.0, 15.0, 20.0];
+    let blends = [
+        ("solid.fillet", json!({"edges": [rim], "radius": 1.5})),
+        ("solid.fillet", json!({"edges": [rim], "radius": 1.5, "tangent_chain": false})),
+        ("solid.fillet", json!({"edges": [rim], "radius": 1.5, "type": "chord"})),
+        ("solid.fillet", json!({"edges": [rim], "radius": 1.5, "type": "curvature"})),
+        ("solid.chamfer", json!({"edges": [rim], "distance": 1.5})),
+    ];
+    for (command, blend) in blends {
+        let what = format!("{command} {blend}");
+        let on = |s: &mut Session, body: &str| {
+            let mut p = blend.clone();
+            p["body"] = json!(body);
+            run(s, command, p);
+        };
+        let mut before = halves();
+        let was = holds(&mut before);
+        on(&mut before, "P");
+        let one = holds(&mut before);
+        on(&mut before, "P (1)");
+        let want = holds(&mut before);
+        assert!(was - one > 1.0 && one - want > 1.0, "{what}: each half loses its edge: {was}, {one}, {want}");
+        let mut s = halves();
+        sew(&mut s, &["P", "P (1)"], 12);
+        assert_volume(&mut s, was, &what);
+        on(&mut s, "Sewn");
+        assert_volume(&mut s, want, &what);
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_volume(&mut s, want, &format!("{what}, computed again"));
+    }
+    // a kind made on one solid alone says so, and what it says works
+    let mut s = halves();
+    sew(&mut s, &["P", "P (1)"], 12);
+    let uneven = json!({"body": "Sewn", "edges": [rim], "distance": 1.5, "distance2": 2.0});
+    let said = s.execute("solid.chamfer", &uneven).unwrap_err().to_string();
+    assert!(said.contains("2 solids of the body touch along the edge") && !said.contains("where 2 edges meet"), "{said}");
+}

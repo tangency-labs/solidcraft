@@ -3172,6 +3172,14 @@ pub fn blend_edge_groups(_body: &Body, _pts: &[Vec3]) -> Option<Vec<Vec<usize>>>
     unanswered("blend_edge_groups", None)
 }
 
+/// Whether `edges` lie on each other, each the edge of another solid of the body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn edges_of_touching_solids(_body: &Body, _edges: &[usize]) -> Result<bool> {
+    refused("the edges of touching solids")
+}
+
 /// A point on each half of `plane` either side of the axis through `origin` along `axis`: where
 /// a revolve To the plane can end.
 ///
