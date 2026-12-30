@@ -206,6 +206,8 @@ pub fn sew_touching_traced(faces: &[FaceSpec]) -> Result<(Body, Option<Vec<usize
 }
 
 /// [`solidcraft_kernel_solidcore::extrude_sheet_tapered`], marking the Extrude operation's family used.
+/// Asked first of the registered kernel the route names for a sheet extrusion, with inputs solidcore
+/// takes ([`solidcraft_kernel_solidcore::checks::extrude_sheet_tapered`]); else solidcore's.
 #[allow(clippy::too_many_arguments)]
 pub fn extrude_sheet_tapered(
     plane: &Plane,
@@ -216,7 +218,15 @@ pub fn extrude_sheet_tapered(
     taper: f64,
 ) -> Result<Body> {
     let _ = which(OpKind::Extrude);
-    solidcraft_kernel_solidcore::extrude_sheet_tapered(plane, regions, corners, start, end, taper)
+    // The router's name for it, as for a sheet with upright walls ([`crate::extrude_sheet`]).
+    let what = "extrude sheet";
+    if solidcraft_kernel_api::asked::active_for(what).is_some() {
+        let (base, tapers) = solidcraft_kernel_solidcore::checks::extrude_sheet_tapered(plane, regions, corners, start, end, taper)?;
+        if let Some(made) = crate::held_kernel::ask(what, |k| k.extrude_sheet_tapered(&base, regions, &tapers)) {
+            return made.and_then(solidcraft_kernel_solidcore::adopt::made_from_nothing);
+        }
+    }
+    crate::held_kernel::reran(what, || solidcraft_kernel_solidcore::extrude_sheet_tapered(plane, regions, corners, start, end, taper))
 }
 
 /// [`solidcraft_kernel_solidcore::split_body_not_continued`]: why Split Body by a face leaves the
