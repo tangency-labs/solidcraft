@@ -104,8 +104,12 @@ fn leg_face(part: usize) -> &'static str {
     if part == 0 { "the face the joint's edge lies against" } else { "the face rising from the joint" }
 }
 
+/// What to do about it: the legs that fit, or, where none do, as over a hole, to pick beside it.
 fn fits_words(fits: Option<f64>) -> String {
-    fits.map(|f| format!(": legs up to {f:.2} mm fit")).unwrap_or_default()
+    match fits {
+        Some(f) => format!(": legs up to {f:.2} mm fit"),
+        None => ": if there is a hole or a cut-out at the pick, pick the joint beside it".to_owned(),
+    }
 }
 
 /// A fillet weld between two parts.
