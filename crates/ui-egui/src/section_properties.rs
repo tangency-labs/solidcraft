@@ -120,11 +120,16 @@ pub(crate) fn measure(app: &SolveApp, host: &mut impl ToolBody, result: &Value, 
     } else {
         render(host, [Field::hint("section_missing", tr!(app, "section_properties.no_moments"))]);
     }
-    if let Some(area) = single_area(result) {
-        let material = match picks {
-            [Sel::Face { body, .. }] => app.session.doc.resolved_body_material(body),
-            _ => None,
-        };
+    let (area, body) = match picks {
+        [Sel::Face { body, .. }] | [Sel::Face { body, .. }, Sel::Edge { .. }] => (result["items"][0]["area_mm2"].as_f64(), Some(body)),
+        [Sel::Edge { .. }, Sel::Face { body, .. }] => (result["items"][1]["area_mm2"].as_f64(), Some(body)),
+        _ => (single_area(result), None),
+    };
+    if let Some(area) = area.filter(|v| *v > 0.0) {
+        let material = body.and_then(|name| {
+            let world = crate::open_meshing::session_world(&app.session);
+            app.session.doc.resolved_body_material(world.body(name)?.definition_name())
+        });
         measured_mass(app, host, area, text, material);
     }
     values.iter().all(Option::is_some)

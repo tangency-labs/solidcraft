@@ -6681,8 +6681,10 @@ fn measure_items_gives_a_flat_faces_second_moments_of_area() {
         near(&r["area_moments"]["y_axis"], &[0.0, 1.0, 0.0], "its Y axis");
         // A short edge turns the axes, whichever is picked first; a square one is not along the face.
         let short = json!({"type": "edge", "body": "Body1", "point": [at, 5, height]});
-        for items in [json!([top, short]), json!([short, top])] {
+        for (face, items) in [(0usize, json!([top, short])), (1, json!([short, top]))] {
             let r = run(&mut s, "inspect.measure", json!({ "items": items }));
+            assert!((r["items"][face]["area_mm2"].as_f64().unwrap() - (200.0 - hole)).abs() < 1e-6, "{r}");
+            assert!(r["items"][1 - face].get("area_mm2").is_none(), "{r}");
             near(&moments(&r), &[want[1], want[0], 0.0], "about the short edge");
             assert!(floats(&r["area_moments"]["x_axis"])[1].abs() > 1.0 - 1e-9, "{r}");
             assert!(r["distance_mm"].as_f64().unwrap().abs() < 1e-9, "the distance stays: {r}");
