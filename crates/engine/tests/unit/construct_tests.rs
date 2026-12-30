@@ -1378,7 +1378,8 @@ fn plane_tangent_to_two_cylinders() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "r", "expression": "4 mm"}));
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "body_name": "Big"}));
-    run(&mut s, "solid.cylinder", json!({"radius": "r", "height": 20, "base": [30, 0, 0], "body_name": "Small"}));
+    run(&mut s, "parameters.add", json!({"name": "y", "expression": "0 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": "r", "height": 20, "base": [30, "y", 0], "body_name": "Small"}));
     run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 9, "base": [60, 0, 0], "axis": "x", "body_name": "Lying"}));
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 10, 5]}, "reference": {"face": [30, 4, 12]}, "name": "Beside"}));
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [0, 10, 5]}, "reference": {"face": [30, -4, 12]}, "name": "Between"}));
@@ -1396,13 +1397,25 @@ fn plane_tangent_to_two_cylinders() {
     run(&mut s, "parameters.change", json!({"name": "r", "expression": "7 mm"}));
     touches(&s, "Beside", 0.1, 7.0);
     touches(&s, "Between", 17.0 / 30.0, 7.0);
+    // The small cylinder moves past the places it was picked at: each plane keeps its sides. The
+    // plane through `n * 10` has n . (30, 15) = 10 - 7 beside both and 10 + 7 between them, and
+    // stays on the left of the way from the big cylinder to the small one.
+    run(&mut s, "parameters.change", json!({"name": "y", "expression": "15 mm"}));
+    for (name, reach) in [("Beside", 3.0), ("Between", 17.0)] {
+        let p = plane(&s, name);
+        let n = Vec3::new(p.origin.x / 10.0, p.origin.y / 10.0, 0.0);
+        let small = Vec3::new(30.0, 15.0, 0.0);
+        assert!((n.len() - 1.0).abs() < 1e-9 && parallel(p.normal(), n), "{name}: {p:?}");
+        assert!((small.dot(n) - reach).abs() < 1e-9 && small.cross(n).z > 0.0, "{name}: {p:?}");
+    }
+    run(&mut s, "parameters.change", json!({"name": "y", "expression": "0 mm"}));
 
     let count = construction_planes(&s).len();
     let face = json!({"face": [0, 10, 5]});
     for (p, says) in [
         (json!({"face": face, "reference": {"face": [30, 7, 12]}, "angle": "10 deg"}), "can't be turned"),
         (json!({"face": face, "reference": {"face": [64, 0, 2]}}), "not parallel"),
-        (json!({"face": face, "reference": {"face": [0, -10, 5]}}), "same axis"),
+        (json!({"face": face, "reference": {"face": [0, -10, 5]}}), "share an axis"),
     ] {
         let e = s.execute("construct.plane.tangent", &p).unwrap_err().to_string();
         assert!(e.contains(says), "{e}");

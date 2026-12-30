@@ -91,8 +91,16 @@ pub trait Datums: Backend {
     /// The point where an analytic surface turns towards `towards`, `angle` about its axis.
     fn facing_point(&self, s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Result<Vec3, DatumRefused>;
     /// The point on cylinder `a`, at `at_a`'s height, where a plane that touches cylinder `b` as
-    /// well touches it: the plane nearest the two picks.
-    fn shared_tangent(&self, a: FaceSurface, at_a: Vec3, b: FaceSurface, at_b: Vec3) -> Result<Vec3, DatumRefused>;
+    /// well touches it, and that plane's sides ([between them, left of `a`]): the plane on `sides`,
+    /// or with none the one nearest the two picks.
+    fn shared_tangent(
+        &self,
+        a: FaceSurface,
+        at_a: Vec3,
+        b: FaceSurface,
+        at_b: Vec3,
+        sides: Option<[bool; 2]>,
+    ) -> Result<([Vec3; 2], [bool; 2]), DatumRefused>;
     /// The axis of a cylinder, cone or torus.
     fn surface_axis(&self, s: FaceSurface) -> Result<Line, DatumRefused>;
     /// The centre of a sphere or torus.

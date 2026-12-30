@@ -37,7 +37,8 @@ pub enum DatumRefusal {
     ReferenceAlongAxis,
     /// Two cylinders' axes are not parallel.
     AxesNotParallel,
-    /// No plane touches both cylinders: one lies inside the other, or they share an axis.
+    /// No plane touches both cylinders on the picked sides: they overlap, one lies inside the
+    /// other, or they share an axis.
     NoSharedTangent,
     /// A point lies behind a cone's apex: the cone has no surface at its height.
     BehindApex,
@@ -103,7 +104,7 @@ impl std::fmt::Display for DatumRefusal {
             }
             Self::AxesNotParallel => f.write_str("the cylinders' axes are not parallel"),
             Self::NoSharedTangent => {
-                f.write_str("no plane touches both cylinders: one lies inside the other")
+                f.write_str("no plane touches both cylinders on the picked sides")
             }
             Self::BehindApex => f.write_str("the point is behind the cone's apex"),
             Self::ArcLengthNotSolved => f.write_str("the arc-length solve did not converge"),

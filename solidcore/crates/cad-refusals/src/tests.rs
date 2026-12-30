@@ -32,7 +32,7 @@ fn every_datum_refusal_keeps_its_words() {
         (R::AxesNotParallel, "the cylinders' axes are not parallel"),
         (
             R::NoSharedTangent,
-            "no plane touches both cylinders: one lies inside the other",
+            "no plane touches both cylinders on the picked sides",
         ),
         (R::BehindApex, "the point is behind the cone's apex"),
         (

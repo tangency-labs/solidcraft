@@ -257,14 +257,16 @@ pub fn facing_point(s: FaceSurface, at: Vec3, towards: Vec3, angle: f64) -> Resu
 }
 
 /// The point on cylinder `a`, at `at_a`'s height, where a plane that touches cylinder `b` as well
-/// touches it: of the up to four such planes, the one nearest the two picks.
+/// touches it, and that plane's sides: whether it runs between the cylinders, and whether it touches
+/// `a` on the left of the way to `b`, seen along `a`'s axis. Of the up to four such planes it is the
+/// one on `sides`, or with none the one nearest the two picks.
 ///
 /// # Errors
 /// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
-pub fn shared_tangent(a: FaceSurface, at_a: Vec3, b: FaceSurface, at_b: Vec3) -> Result<Vec3> {
+pub fn shared_tangent(a: FaceSurface, at_a: Vec3, b: FaceSurface, at_b: Vec3, sides: Option<[bool; 2]>) -> Result<([Vec3; 2], [bool; 2])> {
     match which(OpKind::Datum) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Ok(Solidcore.shared_tangent(a, at_a, b, at_b)?),
+        Which::Solidcore => Ok(Solidcore.shared_tangent(a, at_a, b, at_b, sides)?),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("shared_tangent")),
     }

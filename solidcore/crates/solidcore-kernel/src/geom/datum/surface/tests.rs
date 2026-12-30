@@ -264,11 +264,31 @@ fn a_plane_touches_two_cylinders_on_the_picked_sides() {
         ([0.0, 5.0, 2.0], [10.0, -3.0, 9.0], [0.8, 0.6, 0.0]),
         ([0.0, -5.0, 2.0], [10.0, 3.0, 9.0], [0.8, -0.6, 0.0]),
     ] {
-        let p = shared_tangent(&a, v(at_a), &b, v(at_b), &tol()).unwrap();
+        let ([p, q], sides) = shared_tangent(&a, v(at_a), &b, v(at_b), None, &tol()).unwrap();
         assert_point(p, [5.0 * normal[0], 5.0 * normal[1], 2.0]);
         // The plane there is 3 from the other axis too.
         let off = (v([10.0, 0.0, 0.0]) - p).dot(v(normal)).abs();
         assert!((off - 3.0).abs() < 1e-12, "{off}");
+        // It touches that cylinder at the other pick's height.
+        assert!(
+            (q - p).dot(v(normal)).abs() < 1e-12 && (q.z - 9.0).abs() < 1e-12,
+            "{q:?}"
+        );
+        assert!(
+            (((q.x - 10.0).powi(2) + q.y * q.y).sqrt() - 3.0).abs() < 1e-12,
+            "{q:?}"
+        );
+        // Its sides find it again when `b` has moved past the pick: the normal turns with the
+        // line from axis to axis, here a quarter turn, to (0, 10).
+        let moved = Analytic::Cylinder {
+            origin: v([0.0, 10.0, 0.0]),
+            axis: v([0.0, 0.0, 1.0]),
+            radius: 3.0,
+        };
+        let ([p, _], again) =
+            shared_tangent(&a, v(at_a), &moved, v(at_b), Some(sides), &tol()).unwrap();
+        assert_eq!(again, sides);
+        assert_point(p, [-5.0 * normal[1], 5.0 * normal[0], 2.0]);
     }
     // The other axis may point the other way.
     let down = Analytic::Cylinder {
@@ -276,7 +296,15 @@ fn a_plane_touches_two_cylinders_on_the_picked_sides() {
         axis: v([0.0, 0.0, -1.0]),
         radius: 3.0,
     };
-    let p = shared_tangent(&a, v([0.0, 5.0, 2.0]), &down, v([10.0, 3.0, 9.0]), &tol()).unwrap();
+    let ([p, _], _) = shared_tangent(
+        &a,
+        v([0.0, 5.0, 2.0]),
+        &down,
+        v([10.0, 3.0, 9.0]),
+        None,
+        &tol(),
+    )
+    .unwrap();
     assert_point(p, [1.0, 5.0 * beside, 2.0]);
 }
 
@@ -287,7 +315,14 @@ fn two_cylinders_with_no_plane_between_them_are_refused() {
     // One inside the other, and one round the same axis.
     for x in [1.0, 0.0] {
         assert_eq!(
-            refused(shared_tangent(&a, at_a, &upright(x, 3.0), at_b, &tol())),
+            refused(shared_tangent(
+                &a,
+                at_a,
+                &upright(x, 3.0),
+                at_b,
+                None,
+                &tol()
+            )),
             Some(DatumFailure::NoSharedTangent)
         );
     }
@@ -297,12 +332,25 @@ fn two_cylinders_with_no_plane_between_them_are_refused() {
         radius: 3.0,
     };
     assert_eq!(
-        refused(shared_tangent(&a, at_a, &lying, at_b, &tol())),
+        refused(shared_tangent(&a, at_a, &lying, at_b, None, &tol())),
         Some(DatumFailure::AxesNotParallel)
     );
     // Overlapping cylinders have no plane between them: picks on opposite sides take one beside.
-    let p = shared_tangent(&a, at_a, &upright(6.0, 3.0), v([6.0, -3.0, 0.0]), &tol()).unwrap();
+    let near = upright(6.0, 3.0);
+    let ([p, _], _) = shared_tangent(&a, at_a, &near, v([6.0, -3.0, 0.0]), None, &tol()).unwrap();
     assert!((p.x - 5.0 / 3.0).abs() < 1e-12, "{p:?}");
+    // A plane between them that was asked for is refused, not swapped for one beside.
+    assert_eq!(
+        refused(shared_tangent(
+            &a,
+            at_a,
+            &near,
+            at_b,
+            Some([true, true]),
+            &tol()
+        )),
+        Some(DatumFailure::NoSharedTangent)
+    );
 }
 
 #[test]

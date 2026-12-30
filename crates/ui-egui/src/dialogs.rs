@@ -13354,8 +13354,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     json!({"face": face, "reference": clicked_face_ref(app, body, *index, *point)})
                 }
                 Some(reference) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
-                // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
-                None => json!({"face": face, "angle": null}),
+                None => match d.extra.get("reference") {
+                    Some(saved) => json!({"face": face, "reference": saved}),
+                    // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
+                    None => json!({"face": face, "angle": null}),
+                },
             };
             // A reopened plane keeps its saved point until another is picked.
             match (d.extra.get("point"), sels(d, 2).first()) {
@@ -17985,14 +17988,22 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, reference, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, at, reference, sides, .. } } => {
             let mut d = start("construct.plane.tangent")?;
             d.kind = Kind::simple_restore(&f.kind)?;
+            // Two cylinders come back where the plane touches them now, so a cylinder that moved is
+            // still picked, and the plane keeps its sides.
+            let st = s.model.state();
+            let two = reference.as_deref().and_then(|r| solidcraft_engine::doc::construct::two_cylinder_tangent(&st, (face, *at), r, *sides));
+            let (on_face, on_reference) = match two {
+                Some(([a, b], _)) => (world_sel(s, &st, a.0, a.1, a.2, false), world_sel(s, &st, b.0, b.1, b.2, false)),
+                None => (None, None),
+            };
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = geo_sel(s, face).into_iter().collect();
+                inp.items = on_face.or_else(|| geo_sel(s, face)).into_iter().collect();
             }
             if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = reference.as_deref().and_then(|r| geo_sel(s, r)).into_iter().collect();
+                inp.items = on_reference.or_else(|| reference.as_deref().and_then(|r| geo_sel(s, r))).into_iter().collect();
             }
             // The saved point, placed in the world as the command reads it, is what is sent until
             // another is picked; its pick shows it. What is selected fills none in.
@@ -18001,6 +18012,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
+            // A reference that isn't found now is kept as it was saved until another is picked, so
+            // OK never makes the plane without it.
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { reference: Some(reference), .. } } = &world
+                && selection::items(&d.inputs, 1).is_empty()
+                && let Ok(saved) = serde_json::to_value(reference)
+            {
+                d.extra.insert("reference".into(), saved);
+            }
             if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
                 && let Ok(saved) = serde_json::to_value(point)
                 && let Some(inp) = d.inputs.get_mut(2)
@@ -20983,9 +21002,10 @@ mod construct_ask_tests {
     #[test]
     fn tangent_plane_touches_two_cylinders() {
         let mut h = Harness::new();
-        for (x, radius, name) in [(0, 10, "Big"), (30, 4, "Small")] {
-            h.app.run("solid.cylinder", json!({"radius": radius, "height": 20, "base": [x, 0, 0], "body_name": name})).unwrap();
-        }
+        h.app.run("parameters.add", json!({"name": "y", "expression": "0 mm"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "body_name": "Big"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "r", "expression": "4 mm"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius": "r", "height": 20, "base": [30, "y", 0], "body_name": "Small"})).unwrap();
         h.app.run("solid.cone", json!({"radius": 5, "top_radius": 2, "height": 20, "base": [0, 60, 0], "body_name": "Cone"})).unwrap();
         // The curved face of `body` near `at`.
         let side = |app: &SolveApp, body: &str, at: Vec3| {
@@ -21019,6 +21039,24 @@ mod construct_ask_tests {
         assert!((pl.origin.dot(n) - 10.0).abs() < 1e-9 && ((pl.origin - Vec3::new(30.0, 0.0, 0.0)).dot(n) - 4.0).abs() < 1e-9, "{pl:?}");
         let reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
         assert!(matches!(reopened.inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "Small"), "{:?}", reopened.inputs[1].items);
+        // The small cylinder grows and moves past its pick: OK keeps it, and the plane's side.
+        let id = *id;
+        h.app.run("parameters.change", json!({"name": "r", "expression": "7 mm"})).unwrap();
+        h.app.run("parameters.change", json!({"name": "y", "expression": "15 mm"})).unwrap();
+        let origin = |app: &SolveApp| {
+            let planes = solidcraft_engine::view::construction_planes(&app.session);
+            planes.iter().find(|(i, ..)| *i == id).map(|(_, _, pl)| (pl.origin, pl.normal())).unwrap()
+        };
+        let before = origin(&h.app);
+        h.app.edit_feature(id);
+        assert!(matches!(h.app.dialog.as_ref().unwrap().inputs[1].items.as_slice(), [Sel::Face { body, .. }] if body == "Small"));
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "OK closes the dialog: {:?}", status_error(&h.app));
+        let after = origin(&h.app);
+        assert!(after.0.dist(before.0) < 1e-9 && after.1.cross(before.1).len() < 1e-9, "{before:?} {after:?}");
+        // 10 from the big axis and 7 from the small one, both on one side: n . (30, 15) = 10 - 7.
+        assert!((after.0.x * 30.0 + after.0.y * 15.0 - 30.0).abs() < 1e-6, "{after:?}");
     }
 
     /// #26900: a construction point in At point places the tangent plane where the point is, and

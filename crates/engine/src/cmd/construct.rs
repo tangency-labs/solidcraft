@@ -770,7 +770,11 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => Some(Box::new(pick_ref(s, p.get("point"), cmd, "point")?)),
         None => None,
     };
-    plane(s, p, PlaneRef::Tangent { face: Box::new(face), at, reference, angle, point })
+    let sides = match &reference {
+        Some(r) => solidcraft_doc::construct::two_cylinder_tangent(&*pick_names(s)?, (&face, at), r, None).map(|(_, sides)| sides),
+        None => None,
+    };
+    plane(s, p, PlaneRef::Tangent { face: Box::new(face), at, reference, angle, point, sides })
 }
 
 fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {

@@ -120,6 +120,16 @@ pub struct PlaneTrimPiece {
     pub at: Option<Position>,
 }
 
+/// Which of the up to four planes that touch two cylinders a [`PlaneRef::Tangent`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TangentSides {
+    /// It runs between the cylinders, not with both on one side of it.
+    pub between: bool,
+    /// It touches the first cylinder on the left of the way to the second, seen along the first
+    /// one's axis.
+    pub left: bool,
+}
+
 /// Where a sketch lies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -237,6 +247,10 @@ pub enum PlaneRef {
         angle: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<Box<GeoRef>>,
+        /// With a second cylinder as the `reference`: which of the planes that touch both it is
+        /// (#12563). None: the one nearest the two picks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sides: Option<TangentSides>,
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
     /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along

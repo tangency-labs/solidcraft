@@ -215,6 +215,7 @@ impl Answer for Circle {}
 impl Answer for Analytic {}
 impl Answer for Along {}
 impl Answer for (Point, f64) {}
+impl Answer for ([Point; 2], [bool; 2]) {}
 impl Answer for (Point, [f64; 3]) {}
 
 /// Refuses a number that is not finite: a datum is built from finite numbers only.
@@ -743,19 +744,27 @@ pub fn facing_point(s: &Analytic, at: Point, towards: [f64; 3], angle: f64) -> R
 /// # Errors
 /// [`DatumRefusal::AxesNotParallel`] and [`DatumRefusal::NoSharedTangent`], as the kernel gives
 /// them; a surface that is not a cylinder.
-pub fn shared_tangent(a: &Analytic, at_a: Point, b: &Analytic, at_b: Point) -> Result<Point> {
+pub fn shared_tangent(
+    a: &Analytic,
+    at_a: Point,
+    b: &Analytic,
+    at_b: Point,
+    sides: Option<[bool; 2]>,
+) -> Result<([Point; 2], [bool; 2])> {
     analytic_finite(a)?;
     analytic_finite(b)?;
     finite(&[at_a, at_b])?;
     run("datum::shared_tangent", |k| {
         let tol = kd::Tolerances::of_model(k);
-        Ok(arr(kd::surface::shared_tangent(
+        let (at, taken) = kd::surface::shared_tangent(
             &kanalytic(a)?,
             v(at_a),
             &kanalytic(b)?,
             v(at_b),
+            sides,
             &tol,
-        )?))
+        )?;
+        Ok((at.map(arr), taken))
     })
 }
 
