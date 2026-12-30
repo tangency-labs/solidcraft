@@ -919,6 +919,16 @@ where to look. Upstream merges everything within it, and points 1.4e-4 to 1.7e-4
 crossing a 0.3 mm sphere twice, each crossing fixed to 5e-6) became one vertex: the arc between them
 a loop, the boolean the sphere alone or "no radial sector of the edge takes the new edge use".
 
+On curved edges upstream makes two points one up to five times their summed tolerances apart, and it
+takes a point farther off a face than its tolerance for one outside the face. Both fail beside a
+cylinder's seam (tangency-labs/solidcraft#42578): two walls that cross midway between their seams,
+0.00005 mm from each, had the crossing made one with one seam, within reach of the other, and a seam
+vertex imprinted on the other wall stands off it by just its tolerance, or by a rounding more, and
+went to the wrong half when that wall was split. An operation that is refused after either is done
+once more with points read by their tolerances: two points one only within the sum, and a point past
+its tolerance read at its foot on the surface (`ContactReadings::points_by_tolerance`). The first
+try stays as it is: with the foot read at once, three intersections that were right were refused.
+
 Two intersection curves of one tool face can end at one point that a third runs through. A hole's
 flat floor touches the wall of a bore along a line, and that line is an edge of the floor but not of
 the bore: a narrower hole through the floor meets the bore in one closed curve, and the floor in an

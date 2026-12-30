@@ -2636,6 +2636,10 @@ pub enum FeatureKind {
         /// Designs saved before cut with a face per span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// A solid of the body that the tool passes by comes out once. Missing in older designs,
+        /// which have it once for each side of the cut, so what is built on either copy finds it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passed_by_once: bool,
     },
     /// A construction axis (CONSTRUCT axes).
     ConstructionAxis {
@@ -9064,6 +9068,10 @@ pub struct Document {
     /// differs; nothing reads it to build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<crate::kernel_stamp::DesignKernel>,
+    /// The kernel this open design runs on ([`crate::kernel_stamp::RunsOn`]): the program's unless
+    /// it was given its own. Never saved.
+    #[serde(skip)]
+    pub runs_on: crate::kernel_stamp::RunsOn,
     /// Design properties (project, author…) and other tools' data, kept as they are (#1015).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
@@ -9504,7 +9512,7 @@ pub struct NamedView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamedSelection {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json_budget::deserialize_items")]
     pub items: Vec<serde_json::Value>,
     /// The name was made by SolidCraft ("Selection3 – 4 faces"), so it follows an update; a
     /// name the user typed or renamed to stays, whatever it looks like.
@@ -9932,6 +9940,7 @@ impl Document {
             units: default_units(),
             certify_geometry: false,
             kernel: None,
+            runs_on: Default::default(),
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
@@ -10482,6 +10491,7 @@ impl Document {
             units,
             certify_geometry,
             kernel,
+            runs_on,
             metadata,
             params,
             user_parameter_groups,
@@ -10593,6 +10603,7 @@ impl Document {
             && *format_pending == other.format_pending
             && *certify_geometry == other.certify_geometry
             && *kernel == other.kernel
+            && *runs_on == other.runs_on
             && *reserved_body_names == other.reserved_body_names
             && *first_box_picks == other.first_box_picks
             && *deleted_feature_names == other.deleted_feature_names

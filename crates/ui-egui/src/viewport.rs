@@ -33,6 +33,10 @@ use solidcraft_viewport_egui::ViewportCallback;
 mod appearance_tests;
 
 #[cfg(test)]
+#[path = "viewport_grid_tests.rs"]
+mod grid_tests;
+
+#[cfg(test)]
 #[path = "viewport_navigation_cache_tests.rs"]
 mod navigation_cache_tests;
 
@@ -112,6 +116,8 @@ pub(crate) struct ViewScenes {
     sketch_slot: SceneSlot,
     sketch_key: u64,
     sketch_hold: SketchHold,
+    grid_slot: SceneSlot,
+    grid_key: u64,
     wireframe: crate::wireframe_silhouettes::Outlines,
     hl_slot: SceneSlot,
     hl_key: u64,
@@ -131,6 +137,7 @@ pub(crate) struct ViewScenes {
     instanced_at: std::sync::Mutex<std::sync::Arc<std::collections::HashMap<String, (u32, u32)>>>,
     origin_hidden: std::sync::Mutex<Option<OriginHiddenCache>>,
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
+    leader_ends: std::sync::Mutex<Option<crate::model_annotations::HiddenEnds>>,
 }
 
 #[cfg(test)]
@@ -189,6 +196,8 @@ impl ViewScenes {
         std::mem::swap(&mut self.sketch_slot, &mut vp.sketch_slot);
         std::mem::swap(&mut self.sketch_key, &mut vp.sketch_key);
         std::mem::swap(&mut self.sketch_hold, &mut vp.sketch_hold);
+        std::mem::swap(&mut self.grid_slot, &mut vp.grid_slot);
+        std::mem::swap(&mut self.grid_key, &mut vp.grid_key);
         std::mem::swap(&mut self.wireframe, &mut vp.wireframe);
         std::mem::swap(&mut self.hl_slot, &mut vp.hl_slot);
         std::mem::swap(&mut self.hl_blocks, &mut vp.hl_blocks);
@@ -207,6 +216,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.instanced_at, &mut vp.instanced_at);
         std::mem::swap(&mut self.origin_hidden, &mut vp.origin_hidden);
         std::mem::swap(&mut self.origin_hidden_postponed, &mut vp.origin_hidden_postponed);
+        std::mem::swap(&mut self.leader_ends, &mut vp.leader_ends);
     }
 }
 
@@ -290,6 +300,11 @@ pub struct ViewportState {
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     origin_hidden_evals: std::sync::atomic::AtomicUsize,
+    /// The model annotations whose leader ends behind the model, kept as `origin_hidden` is.
+    pub(crate) leader_ends: std::sync::Mutex<Option<crate::model_annotations::HiddenEnds>>,
+    /// How often they were worked out.
+    #[cfg(test)]
+    pub(crate) leader_end_evals: std::sync::atomic::AtomicUsize,
     /// Membership of the active assembly placement, shared by model and feedback rendering.
     active_bodies: std::sync::Mutex<Option<ActiveBodies>>,
     /// World names of bodies a working sketch sits on, so each body asks once per change of the
@@ -470,6 +485,9 @@ pub struct ViewportState {
     shadow: std::sync::Mutex<Option<ShadowGeometry>>,
     pub(crate) sketch_slot: SceneSlot,
     sketch_key: u64,
+    /// The grid's own scene ([`build_grid_scene`]) and its key ([`GridPlace::key`]).
+    grid_slot: SceneSlot,
+    grid_key: u64,
     /// The sketch scene kept while only the camera moves (#22709).
     sketch_hold: SketchHold,
     wireframe: crate::wireframe_silhouettes::Outlines,
@@ -973,6 +991,15 @@ impl Proj {
         }
         let t = nearest - (b.diagonal() * 0.01 + 1.0);
         if t.is_finite() && t < 0.0 { (o + d * t, d) } else { (o, d) }
+    }
+
+    /// How far to move the screen point `p` that [`Proj::to_screen`] gives a point of the model, each way, for
+    /// the [`Proj::ray`] through it to run past that point on that side. Four roundings to an f32 are between the
+    /// two: the offset in the view, its sum with the view's corner, the move, and the offset again. Each is off
+    /// by at most half of `f32::EPSILON` of a number no larger than `p` and the corner together, so by two of
+    /// it in all. The third is for the steps in f64, whose rounding is far smaller.
+    fn rounding(&self, p: Pos2) -> egui::Vec2 {
+        (p.to_vec2().abs() + self.rect.min.to_vec2().abs()) * (3.0 * f32::EPSILON)
     }
 }
 
@@ -1722,54 +1749,6 @@ fn view_keys(
     (h.finish(), thin_key)
 }
 
-/// The resolved ground-grid parameters that fully determine the drawn grid lines when no sketch
-/// plane is active: hashing these instead of the whole view-projection matrix lets orbits reuse
-/// the sketch scene whenever the snapped grid and its fade stay identical.
-fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64, u64) {
-    let half_height = app.cam.half_height();
-    // The same pixel height the lines are drawn with. A resize or a scale change rebuilds the scene.
-    let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
-    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
-    let major = grid_ctx.grid_step(half_height).1;
-    let tf = app.cam.to_frame(app.cam.target);
-    let back = app.cam.to_frame(app.cam.back());
-    let plane = if app.preferences.grid_follows_view {
-        let last = app.viewport.grid_plane.lock().map_or(GridPlane::Ground, |g| *g);
-        grid_plane(back, last)
-    } else {
-        GridPlane::Ground
-    };
-    let (u, v) = plane.axes();
-    let (n, slant) = match plane {
-        GridPlane::Ground => (Vec3::Z, back.z),
-        GridPlane::Xz => (-Vec3::Y, -back.y),
-        GridPlane::Yz => (Vec3::X, back.x),
-    };
-    let ext = grid_ext(half_height, major, slant);
-    let centre = grid_centre(tf, back, n, ext);
-    let (cu, cv) = match plane {
-        GridPlane::Ground => (centre.x, centre.y),
-        GridPlane::Xz => (centre.x, centre.z),
-        GridPlane::Yz => (centre.y, centre.z),
-    };
-    let c = u * ((cu / major).round() * major) + v * ((cv / major).round() * major);
-    let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), app.cam.from_frame(c), app.cam.from_frame(n));
-    let fade = GridFade::new(half_height, slant, ext, far_reach);
-    let plane_tag = match plane {
-        GridPlane::Ground => 0,
-        GridPlane::Xz => 1,
-        GridPlane::Yz => 2,
-    };
-    (
-        plane_tag,
-        [(c.x + 0.0).to_bits(), (c.y + 0.0).to_bits(), (c.z + 0.0).to_bits()],
-        fade.start.to_bits(),
-        fade.end.to_bits(),
-        half_height.to_bits(),
-        viewport_px.to_bits(),
-    )
-}
-
 fn selected_ink<'a>(app: &'a SolveApp, world: &'a solidcraft_engine::doc::ModelState) -> impl Iterator<Item = (u64, &'a str)> {
     app.session.selection.iter().filter_map(move |sel| {
         let (Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id }) = sel else { return None };
@@ -1832,23 +1811,10 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
         joint_motions::key(app).hash(&mut h);
         hash_shadow_casts(app, &mut h);
     }
-    // The grid this scene draws follows the view when the preference says so (#1470): turning it
-    // on or off redraws even while the camera holds still.
-    let hide_grid = active_view(app).hide_grid;
-    app.ui.show_grid.hash(&mut h);
-    hide_grid.hash(&mut h);
-    app.preferences.grid_follows_view.hash(&mut h);
-    app.preferences.grid_match_design_unit.hash(&mut h);
-    app.preferences.grid_units.hash(&mut h);
-    if app.preferences.grid_match_design_unit {
-        app.session.doc.units.hash(&mut h);
-    }
-    app.preferences.grid_subdivisions.hash(&mut h);
     app.preferences.sketch_halo.hash(&mut h);
     app.preferences.dimension_rim.hash(&mut h);
     // Sketches of other components fade while one is active, when the preference says so.
     app.preferences.fade_other_component_sketches.hash(&mut h);
-    // The grid previews the plane Create Sketch would take (#6975).
     let preview_plane = previewed_sketch_plane(app);
     preview_plane.map(|p| [p.origin, p.x, p.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits))).hash(&mut h);
     // Conflicting curves in their own colour, or as before (#7244).
@@ -1877,9 +1843,6 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
             held = Some(coarse.finish());
         }
         crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
-    } else if app.ui.show_grid && !hide_grid {
-        false.hash(&mut h);
-        ground_grid_key(app, proj).hash(&mut h);
     }
     (h.finish(), held)
 }
@@ -2976,7 +2939,7 @@ impl CameraRest {
 /// each shown body's screen-space error from its box on screen, or from the part of a long heavy
 /// body the view shows ([`crate::display_lod::seen`]), refinements planned off the UI thread and
 /// swapped in when ready. Keeps repainting while refinements are being planned.
-fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
+fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, paint: Rect) {
     #[cfg(test)]
     if app.viewport.suspend_refinement {
         return;
@@ -2991,6 +2954,8 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let camera = crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point());
     let wait = app.viewport.lod_rest.wait(camera, crate::now_ms());
     if wait > 0.0 {
+        // But nothing is drawn coarser than chosen meanwhile.
+        leave_coarser_rests(app, proj, paint, q);
         ctx.request_repaint_after(std::time::Duration::from_millis(wait as u64 + 5));
         return;
     }
@@ -2998,6 +2963,11 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     scene_key(app).hash(&mut h);
     camera.hash(&mut h);
+    for edge in [paint.left(), paint.top(), paint.right(), paint.bottom()] {
+        edge.to_bits().hash(&mut h);
+    }
+    let moved = joint_motions::moved_bodies(app);
+    moved.hash(&mut h);
     let view = h.finish();
     // While refinements are being planned, the view standing still: only collect finished ones.
     if view == app.viewport.lod_view {
@@ -3017,25 +2987,22 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let st = crate::open_meshing::shown_world(app);
     let ppp = f64::from(app.viewport.pixels_per_point());
     let lens = crate::display_lod::Lens::new(&proj.cam, f64::from(proj.rect.height()) * ppp);
-    let volume = crate::display_lod::Lens::volume(&proj.cam, f64::from(proj.rect.width() / proj.rect.height().max(1.0)));
+    let volume = crate::display_lod::Lens::volume_painted(&proj.cam, proj.rect, paint);
     let bounds = body_bounds(app, &st);
     let known = lod_bodies(app, &st, &bounds);
+    let moved: std::collections::HashSet<usize> = moved.into_iter().collect();
     let mut candidates = Vec::new();
     let mut edge_steps = Vec::new();
-    for ((b, (_, bx)), &(id, refined)) in st.bodies.iter().zip(bounds.iter()).zip(known.bodies.iter()) {
+    for (i, ((b, (_, bx)), &(id, refined))) in st.bodies.iter().zip(bounds.iter()).zip(known.bodies.iter()).enumerate() {
         if !refined {
             continue;
         }
         let shown = app.body_drawn(&b.name) && !app.preview.effective_replaced().contains(&b.name);
-        let on_picture = screen_box(proj, bx, 0.0).filter(|_| shown);
-        let on_screen = match on_picture {
-            Some(r) => r.intersects(proj.rect).then(|| f64::from(r.width().max(r.height())) * ppp),
-            // A corner behind the eye: the view is inside or right by the box.
-            None => (shown && proj.cam.fov > 0.0 && lens.in_front(bx)).then_some(f64::INFINITY),
-        };
-        let err_px = crate::display_lod::error_px(q, b.body.size(), bx, on_screen, &lens);
-        let whole = on_picture.is_some_and(|r| proj.rect.contains_rect(r));
-        let seen = if whole { (err_px, None) } else { crate::display_lod::seen(b, bx, q, err_px, &lens, &volume) };
+        let LodView { mut err_px, mut seen, .. } = lod_view(proj, (&lens, &volume, ppp, paint), q, b, bx, shown);
+        // Drawn moved from the place this looks at: the chosen level, not a plan of a part.
+        if seen.1.is_some() && moved.contains(&i) {
+            (err_px, seen) = (0.0, (0.0, None));
+        }
         candidates.push(crate::display_lod::Candidate { body: b, id, err_px, seen, triangles: None });
         // Its edges' tolerance, from the nearest it can come to the eye as the view orbits: on or
         // off the screen alike, so orbiting needs no new edges (#16265 measured them).
@@ -3059,6 +3026,77 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     app.viewport.lod_patch = patch;
     if busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
+}
+
+/// What a view shows of one body, as the refinement asks it.
+struct LodView {
+    /// Something of it may be in the picture.
+    in_picture: bool,
+    err_px: f64,
+    seen: (f64, Option<crate::display_lod::Near>),
+}
+
+/// The view `proj` of the body `b` with the box `bx`, seen through the lens with its volume and the
+/// pixels per point, in the picture painted over `paint`; `shown`: it is drawn at all.
+fn lod_view(
+    proj: &Proj,
+    (lens, volume, ppp, paint): (&crate::display_lod::Lens, &cad_geom::view_part::ViewVolume, f64, Rect),
+    q: solidcraft_engine::doc::display_quality::DisplayQuality,
+    b: &solidcraft_engine::doc::ModelBody,
+    bx: &solidcraft_engine::geom::Aabb3,
+    shown: bool,
+) -> LodView {
+    let on_picture = screen_box(proj, bx, 0.0).filter(|_| shown);
+    let on_screen = match on_picture {
+        Some(r) => r.intersects(paint).then(|| f64::from(r.width().max(r.height())) * ppp),
+        // A corner behind the eye: the view is inside or right by the box.
+        None => (shown && proj.cam.fov > 0.0 && lens.in_front(bx)).then_some(f64::INFINITY),
+    };
+    let err_px = crate::display_lod::error_px(q, b.body.size(), bx, on_screen, lens);
+    let whole = on_picture.is_some_and(|r| paint.contains_rect(r));
+    let seen = if whole { (err_px, None) } else { crate::display_lod::seen(b, bx, q, err_px, lens, volume) };
+    LodView { in_picture: on_screen.is_some(), err_px, seen }
+}
+
+/// While the camera moves nothing is planned, and each body keeps its step, but for one whose rest is
+/// coarser than the chosen level: once the view shows more of it than its box holds, it is drawn at
+/// the chosen level. So is one that a drag draws moved on the GPU, whose box stays where the drag
+/// began (#42225 review). `paint` is all the picture covers, which may be more than the view's own
+/// rectangle. Costs nothing while no body has such a rest.
+pub(crate) fn leave_coarser_rests(app: &mut SolveApp, proj: &Proj, paint: Rect, q: solidcraft_engine::doc::display_quality::DisplayQuality) {
+    let coarser = app.viewport.lod.lock().map(|l| l.coarser_rests(q)).unwrap_or_default();
+    if coarser.is_empty() {
+        return;
+    }
+    // The bodies the picture is drawn from, and which of them it draws moved.
+    let drag_layer::DrawnFrom { world: st, boxes: bounds, moved } = drag_layer::drawn_from(app).unwrap_or_else(|| {
+        let world = crate::open_meshing::shown_world(app);
+        let boxes = body_bounds(app, &world);
+        drag_layer::DrawnFrom { world, boxes, moved: joint_motions::moved_bodies(app).into_iter().collect() }
+    });
+    let ppp = f64::from(app.viewport.pixels_per_point());
+    let lens = crate::display_lod::Lens::new(&proj.cam, f64::from(proj.rect.height()) * ppp);
+    let volume = crate::display_lod::Lens::volume_painted(&proj.cam, proj.rect, paint);
+    let known = lod_bodies(app, &st, &bounds);
+    let mut views = Vec::with_capacity(coarser.len());
+    for (i, ((b, (_, bx)), (id, _))) in st.bodies.iter().zip(bounds.iter()).zip(&known.bodies).enumerate() {
+        if !coarser.contains(id) || !app.body_drawn(&b.name) {
+            continue;
+        }
+        if moved.contains(&i) {
+            views.push((*id, None));
+            continue;
+        }
+        let view = lod_view(proj, (&lens, &volume, ppp, paint), q, b, bx, true);
+        if view.in_picture {
+            views.push((*id, view.seen.1));
+        }
+    }
+    if app.viewport.lod.lock().is_ok_and(|mut l| l.leave_coarser_rests(q, &views)) {
+        // The step is chosen again once the camera rests, also where it was chosen last.
+        app.viewport.lod_view = 0;
+        drag_layer::refinement_changed(app);
     }
 }
 
@@ -5990,7 +6028,208 @@ fn refresh_wireframe(app: &mut SolveApp, proj: &Proj, model_key: u64) {
     app.viewport.wireframe = outlines;
 }
 
-/// View-dependent geometry: grid, sketch feedback and the ground shadow's visibility.
+/// Where the grid lies in the view of one frame, and how it is spaced and fades there: all that
+/// its lines are drawn from ([`build_grid_scene`]).
+struct GridPlace {
+    /// The grid's centre and its two axes; in the camera's frame (`in_frame`) or the world.
+    centre: Vec3,
+    axes: [Vec3; 2],
+    in_frame: bool,
+    /// The centre's place along each axis, from where the plane's lines are counted: the sketch
+    /// plane's origin, or the camera frame's.
+    at: [f64; 2],
+    half_height: f64,
+    fade: GridFade,
+    ctx: solidcraft_engine::view::GridDrawContext,
+}
+
+/// The part of the world a picture shows: its projection, and its size in pixels. The picture can
+/// be larger than the view it is framed in ([`framed_in_paint`]).
+#[derive(Clone, Copy)]
+struct Picture {
+    vp: Mat4,
+    size_px: [f32; 2],
+}
+
+/// How far from its own middle a grid line can colour a pixel, in the window's pixels. It is drawn
+/// a pixel of the picture wide (`vs_line`: at least one, and no grid line is wider) and runs on half
+/// a pixel past its ends, so it covers 0.71 px round each point. A picture drawn smaller than the
+/// window while the view moves ([`supersampling`]: at 0.75) makes that 0.95 px, and filtering it to
+/// the window's size reaches one of its pixels further, 2.3 px in all. Counted in the window's own
+/// pixels, the display scale is already in it.
+const GRID_LINE_REACH_PX: f64 = 4.0;
+
+impl GridPlace {
+    /// The grid this frame draws; none where it is switched off.
+    fn new(app: &SolveApp, proj: &Proj) -> Option<Self> {
+        let st = crate::open_meshing::shown_world(app);
+        // The open sketch's plane in the model this frame shows.
+        let sketch_plane =
+            crate::sketch_view::active_sketch(app).and_then(|id| st.sketch(id)).map(|ss| ss.plane).or_else(|| previewed_sketch_plane(app));
+        // An open sketch has its grid whatever the Grid switch says, unless the sketch's own Sketch
+        // Grid option (Sketch panel) is off (#9147); outside a sketch that option is never off.
+        if !(sketch_plane.is_some() || app.ui.show_grid) || active_view(app).hide_grid {
+            return None;
+        }
+        let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+        let ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
+        let major = ctx.grid_step(app.cam.half_height()).1;
+        // An open sketch has its grid on its own plane, and so does the plane Create Sketch
+        // would take; otherwise the ground plane: XY with Z up, XZ with Y up (laid out in the
+        // camera's Z-up frame), or the upright origin plane facing the view when the ground is
+        // seen edge-on.
+        let (c, u, v, slant, ext, far_reach): (Vec3, Vec3, Vec3, f64, f64, f64) = if let Some(pl) = &sketch_plane {
+            let (c, u, v) = solidcraft_engine::view::sketch_grid_frame(pl, app.cam.target, major);
+            // How steeply the sketch's plane is seen: the grid reaches as far on it as the view
+            // is wide, so the fade with the distance does too (#4214). The sketch's plane is in
+            // the world, as the camera's direction is.
+            let n = u.cross(v);
+            let slant = app.cam.back().dot(n);
+            let ext = grid_ext(app.cam.half_height(), major, slant);
+            let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), c, n);
+            (c, u, v, slant, ext, far_reach)
+        } else {
+            let tf = app.cam.to_frame(app.cam.target);
+            // On the ground (XY) unless the Grid follows the view preference is on (#1470); then on
+            // the plane the last frame drew, so the choice is hysteretic near the thresholds (#1993).
+            let (u, v) = if app.preferences.grid_follows_view {
+                app.viewport.grid_plane.lock().map_or((Vec3::X, Vec3::Y), |mut last| {
+                    *last = grid_plane(app.cam.to_frame(app.cam.back()), *last);
+                    last.axes()
+                })
+            } else {
+                (Vec3::X, Vec3::Y)
+            };
+            // Centred where the view's axis meets the ground, the part of the ground in the middle
+            // of the view (#3087): the camera's target may lie off the ground (above a part, or
+            // below the ground after an orbit), and zoomed in, a grid round the point under the
+            // target was off screen. Seen at a slant the ground stretches across the view, so the
+            // grid reaches further.
+            let back = app.cam.to_frame(app.cam.back());
+            let n = u.cross(v);
+            let slant = back.dot(n);
+            let ext = grid_ext(app.cam.half_height(), major, slant);
+            let centre = grid_centre(tf, back, n, ext);
+            let snap = |a: Vec3| a * ((centre.dot(a) / major).round() * major);
+            let c = snap(u) + snap(v);
+            // The far plane cuts the ground, and the grid's plane is the camera's frame's.
+            let far_reach =
+                solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), app.cam.from_frame(c), app.cam.from_frame(n));
+            (c, u, v, slant, ext, far_reach)
+        };
+        let origin = sketch_plane.as_ref().map_or(Vec3::ZERO, |pl| pl.origin);
+        let half_height = app.cam.half_height();
+        let fade = GridFade::new(half_height, slant, ext, far_reach);
+        let at = [(c - origin).dot(u), (c - origin).dot(v)];
+        Some(GridPlace { centre: c, axes: [u, v], in_frame: sketch_plane.is_none(), at, half_height, fade, ctx })
+    }
+
+    /// A point of the grid's plane in the world.
+    fn world(&self, app: &SolveApp, p: Vec3) -> Vec3 {
+        if self.in_frame { app.cam.from_frame(p) } else { p }
+    }
+
+    /// Changes whenever the lines drawn for `picture` would; never 0, the key of no scene yet.
+    fn key(&self, app: &SolveApp, picture: &Picture, colours: [[u8; 4]; 2]) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        colours.hash(&mut h);
+        // In the world, so that another up axis is another place.
+        for p in [self.centre, self.centre + self.axes[0], self.centre + self.axes[1]].map(|p| self.world(app, p)) {
+            [p.x + 0.0, p.y + 0.0, p.z + 0.0].map(f64::to_bits).hash(&mut h);
+        }
+        self.at.map(|v| (v + 0.0).to_bits()).hash(&mut h);
+        [self.half_height, self.fade.start, self.fade.end, self.ctx.viewport_height_px, self.ctx.ladder.base_unit].map(f64::to_bits).hash(&mut h);
+        self.ctx.ladder.uniform_factor().hash(&mut h);
+        picture.vp.0.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
+        picture.size_px.map(f32::to_bits).hash(&mut h);
+        h.finish().max(1)
+    }
+}
+
+/// Build the grid again when the view or anything it is drawn from has changed. It is a scene of
+/// its own, so a slow sketch scene kept while the camera moves ([`SketchHold`]) does not keep an
+/// old view's grid, and only the grid is built again when nothing else follows the view.
+fn refresh_grid_scene(app: &mut SolveApp, proj: &Proj, picture: &Picture) {
+    let place = GridPlace::new(app, proj);
+    let tk = Tokens::get();
+    // Without a grid there is one empty scene.
+    let key = place.as_ref().map_or(1, |g| g.key(app, picture, [c4(tk.grid), c4(tk.grid_major)]));
+    if key == app.viewport.grid_key {
+        return;
+    }
+    let scene = place.map(|g| build_grid_scene(app, &g, Some(picture))).unwrap_or_default();
+    if let Ok(mut slot) = app.viewport.grid_slot.lock() {
+        *slot = Some(scene);
+    }
+    app.viewport.grid_key = key;
+}
+
+/// The grid's lines. With `picture`, without the pieces that lie wholly outside it, which are
+/// most of them: the grid reaches more than twice as far as the view, so that its fade shows no
+/// edge at any slant.
+fn build_grid_scene(app: &SolveApp, place: &GridPlace, picture: Option<&Picture>) -> GpuScene {
+    let tk = Tokens::get();
+    let mut sc = GpuScene::default();
+    let GridPlace { centre: c, axes: [u, v], at: [at_u, at_v], half_height, fade, ctx, .. } = *place;
+    let margin = picture.map(|p| p.size_px.map(|px| 2.0 * GRID_LINE_REACH_PX / f64::from(px.max(1.0))));
+    // The grid fades out with the distance from the middle of the view (#4214): it used to
+    // stop at a fixed distance, so its edge showed as a cut across the picture. Each line is
+    // now drawn in pieces, each as faint as the fade makes it there, and the grid is gone
+    // before its own edge, which is therefore never seen.
+    let (grid, grid_major) = (c4(tk.grid), c4(tk.grid_major));
+    // Near a switch of the spacing the outgoing and incoming levels cross-fade (#9570), each
+    // line on its own place on the plane.
+    // Two lines through the point `c + u * t`: one along v, one along u.
+    let mut minor_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
+    let mut major_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
+    let mut grid_color = |sc: &mut GpuScene, col: [u8; 4], major_share: f32, alpha: f32| {
+        let rgba = grid_colour(col, alpha);
+        if major_share == 0.0 {
+            let slot = &mut minor_colors[rgba[3] as usize];
+            *slot.get_or_insert_with(|| sc.color(rgba))
+        } else if major_share == 1.0 {
+            let slot = &mut major_colors[rgba[3] as usize];
+            *slot.get_or_insert_with(|| sc.color(rgba))
+        } else {
+            sc.color(rgba)
+        }
+    };
+    for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
+        let lines = grid_lines_with(half_height, at, fade.end, 300, ctx);
+        // These lines' direction in the world, and in the picture before the division.
+        let way = place.world(app, along) - place.world(app, Vec3::ZERO);
+        let way_in_picture = picture.map(|p| {
+            let (from, to) = (p.vp.apply(Vec3::ZERO), p.vp.apply(way));
+            std::array::from_fn(|i| to[i] - from[i])
+        });
+        for line in lines {
+            let t = line.offset;
+            // A line two levels share with different kinds blends between the minor and
+            // the major look.
+            let col = grid_blend(grid, grid_major, line.major);
+            let wd = 0.7 + 0.3 * line.major;
+            let base = place.world(app, c + across * t);
+            let (from, to) = match (picture, way_in_picture, margin) {
+                (Some(p), Some(way), Some(margin)) => solidcraft_viewport::grid::stretch_in_picture(p.vp.apply(base), way, margin),
+                _ => (f64::NEG_INFINITY, f64::INFINITY),
+            };
+            if fade.end < from || -fade.end > to {
+                continue;
+            }
+            fade.for_each_piece(t, |s0, s1, alpha| {
+                if s1 < from || s0 > to {
+                    return;
+                }
+                let col = grid_color(&mut sc, col, line.major, alpha * line.weight);
+                sc.under_line((base + way * s0).to_f32(), (base + way * s1).to_f32(), col, wd);
+            });
+        }
+    }
+    sc
+}
+
+/// View-dependent geometry: sketch feedback and the ground shadow's visibility. The grid is a
+/// scene of its own ([`build_grid_scene`]).
 pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let tk = Tokens::get();
     let mut sc = GpuScene::default();
@@ -6023,100 +6262,6 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         }
     }
     let mut fill_budget = 131_072;
-    // The open sketch's plane in the model this frame shows.
-    let sketch_plane = crate::sketch_view::active_sketch(app).and_then(|id| st.sketch(id)).map(|ss| ss.plane).or_else(|| previewed_sketch_plane(app));
-    // An open sketch has its grid whatever the Grid switch says, unless the sketch's own Sketch
-    // Grid option (Sketch panel) is off (#9147); outside a sketch that option is never off.
-    if (sketch_plane.is_some() || app.ui.show_grid) && !active_view(app).hide_grid {
-        let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
-        let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
-        let major = grid_ctx.grid_step(app.cam.half_height()).1;
-        // An open sketch has its grid on its own plane, and so does the plane Create Sketch
-        // would take; otherwise the ground plane: XY with Z up, XZ with Y up (laid out in the
-        // camera's Z-up frame), or the upright origin plane facing the view when the ground is
-        // seen edge-on.
-        let (c, u, v, slant, ext, far_reach, w3): (Vec3, Vec3, Vec3, f64, f64, f64, Box<dyn Fn(Vec3) -> [f32; 3]>) = if let Some(pl) = &sketch_plane {
-            let (c, u, v) = solidcraft_engine::view::sketch_grid_frame(pl, app.cam.target, major);
-            // How steeply the sketch's plane is seen: the grid reaches as far on it as the view
-            // is wide, so the fade with the distance does too (#4214). The sketch's plane is in
-            // the world, as the camera's direction is.
-            let n = u.cross(v);
-            let slant = app.cam.back().dot(n);
-            let ext = grid_ext(app.cam.half_height(), major, slant);
-            let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), c, n);
-            (c, u, v, slant, ext, far_reach, Box::new(|p| p.to_f32()))
-        } else {
-            let tf = app.cam.to_frame(app.cam.target);
-            // On the ground (XY) unless the Grid follows the view preference is on (#1470); then on
-            // the plane the last frame drew, so the choice is hysteretic near the thresholds (#1993).
-            let (u, v) = if app.preferences.grid_follows_view {
-                app.viewport.grid_plane.lock().map_or((Vec3::X, Vec3::Y), |mut last| {
-                    *last = grid_plane(app.cam.to_frame(app.cam.back()), *last);
-                    last.axes()
-                })
-            } else {
-                (Vec3::X, Vec3::Y)
-            };
-            // Centred where the view's axis meets the ground, the part of the ground in the middle
-            // of the view (#3087): the camera's target may lie off the ground (above a part, or
-            // below the ground after an orbit), and zoomed in, a grid round the point under the
-            // target was off screen. Seen at a slant the ground stretches across the view, so the
-            // grid reaches further.
-            let back = app.cam.to_frame(app.cam.back());
-            let n = u.cross(v);
-            let slant = back.dot(n);
-            let ext = grid_ext(app.cam.half_height(), major, slant);
-            let centre = grid_centre(tf, back, n, ext);
-            let snap = |a: Vec3| a * ((centre.dot(a) / major).round() * major);
-            let c = snap(u) + snap(v);
-            // The far plane cuts the ground, and the grid's plane is the camera's frame's.
-            let far_reach =
-                solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), app.cam.from_frame(c), app.cam.from_frame(n));
-            (c, u, v, slant, ext, far_reach, Box::new(|p| app.cam.from_frame(p).to_f32()))
-        };
-        // The grid fades out with the distance from the middle of the view (#4214): it used to
-        // stop at a fixed distance, so its edge showed as a cut across the picture. Each line is
-        // now drawn in pieces, each as faint as the fade makes it there, and the grid is gone
-        // before its own edge, which is therefore never seen.
-        let fade = GridFade::new(app.cam.half_height(), slant, ext, far_reach);
-        let (grid, grid_major) = (c4(tk.grid), c4(tk.grid_major));
-        // Near a switch of the spacing the outgoing and incoming levels cross-fade (#9570), each
-        // line on its own place on the plane: the grid's centre on each axis, from the plane's
-        // origin (the sketch plane's, or the camera frame's).
-        let origin = sketch_plane.as_ref().map_or(Vec3::ZERO, |pl| pl.origin);
-        let (at_u, at_v) = ((c - origin).dot(u), (c - origin).dot(v));
-        // Two lines through the point `c + u * t`: one along v, one along u.
-        let mut minor_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
-        let mut major_colors: [Option<crate::gpu::PaletteIndex>; 256] = [None; 256];
-        let mut grid_color = |sc: &mut GpuScene, col: [u8; 4], major_share: f32, alpha: f32| {
-            let rgba = grid_colour(col, alpha);
-            if major_share == 0.0 {
-                let slot = &mut minor_colors[rgba[3] as usize];
-                *slot.get_or_insert_with(|| sc.color(rgba))
-            } else if major_share == 1.0 {
-                let slot = &mut major_colors[rgba[3] as usize];
-                *slot.get_or_insert_with(|| sc.color(rgba))
-            } else {
-                sc.color(rgba)
-            }
-        };
-        for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
-            let lines = grid_lines_with(app.cam.half_height(), at, fade.end, 300, grid_ctx);
-            sc.under.reserve(lines.len() * 25 * crate::gpu::LINE_SIZE);
-            for line in lines {
-                let t = line.offset;
-                // A line two levels share with different kinds blends between the minor and
-                // the major look.
-                let col = grid_blend(grid, grid_major, line.major);
-                let wd = 0.7 + 0.3 * line.major;
-                let base = c + across * t;
-                fade.for_each_piece(t, |s0, s1, alpha| {
-                    let col = grid_color(&mut sc, col, line.major, alpha * line.weight);
-                    sc.under_line(w3(base + along * s0), w3(base + along * s1), col, wd);
-                });
-            }
-        }
-    }
     // While a dimension's value is typed, the open sketch as that value leaves it. Sampled past
     // the display cache, which holds the design's own solve for picking.
     let typed = crate::dim_view::preview_world(app);
@@ -14168,6 +14313,7 @@ impl ViewportState {
     pub(crate) fn invalidate_view_uploads(&mut self) {
         self.key = 0;
         self.sketch_key = 0;
+        self.grid_key = 0;
         self.hl_key = 0;
         self.lod_patch = None;
         // Blocks a camera move left are dropped with the blocks they would patch: a build follows.
@@ -14298,7 +14444,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let form = crate::forms_prototype::open(app).then(|| crate::forms_prototype::view_pre(app, ui, rect));
     // In Form mode the view takes clicks but no drags: a drag on the cage or its gizmo is the Form's.
     let sense = if form.is_some() { Sense::click() } else { Sense::click_and_drag() };
-    let resp = ui.interact(rect, ui.scope_id().with("viewport"), sense);
+    let mut resp = ui.interact(rect, ui.scope_id().with("viewport"), sense);
+    crate::canvas::size_arrows::pass_click(app, &mut resp);
     // Where the primary button went down, from its own press event: egui forgets the press origin
     // with the release (a quick click can press and let go in one frame), and its origin is that
     // of whichever button went down last.
@@ -14628,7 +14775,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
         let _ = follow_body_rename(app);
-        update_refinement(app, ui.ctx(), &proj);
+        update_refinement(app, ui.ctx(), &proj, paint.union(rect));
+    } else {
+        // All but the plans of a part, which are for the view and the place the drag began in.
+        let q = crate::prefs::drawn_quality(app);
+        leave_coarser_rests(app, &proj, paint.union(rect), q);
     }
     // Levels of detail being made: keep frames coming to draw them when they are.
     if cfg!(target_arch = "wasm32") && !layered && !occlusion {
@@ -14670,6 +14821,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             publish_levels(app);
         }
         refresh_sketch_scene_with_key(app, &proj, key, Some(ui.ctx()));
+        refresh_grid_scene(app, &proj, &Picture { vp: paint_vp, size_px });
         if app.viewport.wireframe.busy() {
             ui.ctx().request_repaint();
         }
@@ -14703,6 +14855,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             slot: app.viewport.slot.clone(),
             sketch_key: app.viewport.sketch_key,
             sketch_slot: app.viewport.sketch_slot.clone(),
+            grid_key: app.viewport.grid_key,
+            grid_slot: app.viewport.grid_slot.clone(),
             hl_key: app.viewport.hl_key,
             hl_slot: app.viewport.hl_slot.clone(),
             pv_key: app.preview.key,
@@ -16454,7 +16608,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
     paint_weld_spot(app, &painter, &proj);
-    crate::model_annotations::draw(app, &painter, &proj);
+    crate::model_annotations::draw(app, &painter, &proj, navigating);
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
@@ -17623,7 +17777,9 @@ struct OriginHiddenCache {
     hidden: bool,
 }
 
-fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
+/// What decides, with the model, whether a body covers a point of the view: the view itself, what is
+/// shown and how, the sections, and where a joint drag has its bodies.
+pub(crate) fn body_cover_key(app: &SolveApp, proj: &Proj) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
     app.ui.visual_style.hash(&mut h);
@@ -17633,6 +17789,8 @@ fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
+    // A body at 0% hides nothing.
+    display_opacity_key(app).hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     for c in section_planes(app) {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
@@ -17659,7 +17817,7 @@ fn origin_hidden_for_frame(app: &SolveApp, proj: &Proj, ctx: &egui::Context, nav
             .and_then(|cache| cache.as_ref().filter(|c| std::sync::Arc::ptr_eq(&c.state, &st)).map(|c| c.hidden))
             .unwrap_or(false);
     }
-    let key = origin_hidden_key(app, proj);
+    let key = body_cover_key(app, proj);
     if let Ok(cache) = app.viewport.origin_hidden.lock()
         && let Some(kept) = cache.as_ref()
         && std::sync::Arc::ptr_eq(&kept.state, &st)
@@ -17696,10 +17854,154 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     #[cfg(test)]
     app.viewport.origin_hidden_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (o, d) = proj.ray(at);
-    let t_origin = -o.dot(d);
-    let slack = scene_pick_slack(app);
-    if t_origin <= slack {
-        return false;
+    let t_at = cad_geom::vector::distance_along(Vec3::ZERO.into(), o.into(), d.into());
+    let covered = ray_covered(app, (o, d), t_at, scene_pick_slack(app), None, &|_, _| true, feedback);
+    if covered.is_none() {
+        // Wait to paint the dot until its occlusion is known.
+        app.viewport.origin_hidden_postponed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    covered.unwrap_or(true)
+}
+
+/// Whether the model hides the sign painted over the 3D scene at `at`, a point of face `on` (its
+/// body's name in the scene and its index there, with the unit `normal` at `at`) or of an edge, that
+/// reaches to the points `sign` on screen. A sign is hidden when a body, or a section's cut face, is in
+/// front of all of them and all round `at`: one on a face or an edge at the model's outline is seen,
+/// half over the body and half beside it or all of it over the body. Wireframe draws no faces, so
+/// nothing is hidden. None while a large body's pick index is still being built.
+///
+/// The facets of a curved face lie off it by up to the mesh's tolerance, and what borders on the face, like
+/// the front round a hole, is drawn up to them. That alone is looked for where the view draws `at` on them,
+/// which zoomed in can be farther from `at` than the sign reaches; anything else is where the sign is.
+pub(crate) fn sign_covered(
+    app: &SolveApp,
+    proj: &Proj,
+    at: Vec3,
+    sign: &[Pos2],
+    on: Option<(&str, usize)>,
+    normal: Option<Vec3>,
+    feedback: Option<&egui::Context>,
+) -> Option<bool> {
+    if uniform_wireframe(app) || sign.is_empty() {
+        return Some(false);
+    }
+    // No more than rounding: a sheet face is covered by the other side of its own thin sheet.
+    let slack = 1e-6 * (1.0 + scene_radius(app));
+    // The sign lies flat on the screen: each of its points is as deep as the plane through `at`
+    // parallel to the screen. In perspective the rays to its other points do not run beside the one to
+    // `at`, so the point of such a ray nearest `at` is in front of that plane or behind it.
+    let Some(depth) = Plane::from_normal(at, proj.cam.back()) else { return Some(false) };
+    let covered = |point: Pos2, asked: Asked| {
+        let (o, d) = proj.ray(point);
+        let Some(there) = depth.intersect_ray(o, d) else { return Some(false) };
+        let t_at = cad_geom::vector::distance_along(there.into(), o.into(), d.into());
+        Some(ray_covered(app, (o, d), t_at, slack, on, asked, feedback)? || cut_face_covers(app, (o, d), t_at - slack, asked))
+    };
+    for point in sign {
+        if !covered(*point, &|_, _| true)? {
+            return Some(false);
+        }
+    }
+    // `at` is on the model. Where that is the outline of what is in front of it, the ray to it goes along
+    // the border of a face there, and rounding alone says whether it meets the face. So it is hidden only
+    // when the rays that pass it by no more than rounding, on every side, meet something too.
+    let drawn = match on.zip(normal) {
+        Some((on, normal)) => on_facet(app, at, on, normal, feedback)?,
+        None => at,
+    };
+    let (Some(end), Some(facet)) = (proj.to_screen(at), proj.to_screen(drawn)) else { return Some(true) };
+    let round = |end: Pos2, asked: Asked| {
+        let round = Rect::from_center_size(end, proj.rounding(end) * 2.0);
+        let mut hidden = [false; 4];
+        for (hidden, beside) in hidden.iter_mut().zip([round.left_top(), round.right_top(), round.left_bottom(), round.right_bottom()]) {
+            *hidden = covered(beside, asked)?;
+        }
+        Some(hidden)
+    };
+    let beside = on.map(|on| (on.0, faces_beside(app, on)));
+    let borders =
+        |body: &str, face: Option<u32>| beside.as_ref().is_some_and(|(name, faces)| *name == body && face.is_none_or(|face| faces.contains(&face)));
+    let rest = |body: &str, face: Option<u32>| !borders(body, face);
+    let by_borders = round(facet, &borders)?;
+    // The outline of another part with the same hole goes through the same point of the facet.
+    let mut by_rest = round(facet, &rest)?;
+    let outline = by_rest.contains(&true) && by_rest.contains(&false);
+    if !outline && facet != end {
+        by_rest = round(end, &rest)?;
+    }
+    Some(by_borders.iter().zip(&by_rest).all(|(border, rest)| *border || *rest))
+}
+
+/// Which of the model is asked whether it covers a point: a face of a body, by the body's name in the scene
+/// and its index there, or a section's cut face through the body (None).
+type Asked<'a> = &'a dyn Fn(&str, Option<u32>) -> bool;
+
+/// The faces of the scene's body `body` that the view draws up to the facets of its face `face`: the ones
+/// that share an edge with it, and the face itself.
+fn faces_beside(app: &SolveApp, (body, face): (&str, usize)) -> std::collections::BTreeSet<u32> {
+    let st = crate::open_meshing::shown_world(app);
+    let Some((b, face)) = st.body(body).zip(u32::try_from(face).ok()) else { return Default::default() };
+    let (m, _) = b.mesh_in_place();
+    m.edge_faces.iter().filter(|faces| faces.contains(&face)).flatten().copied().chain([face]).collect()
+}
+
+/// Where the view draws `at`, a point of face `face` of the scene's body `body` with the unit normal `normal`
+/// there: on the nearest facet of the face along the normal. `at` itself when the face has no facet within the
+/// mesh's tolerance. None while a large body's pick index is still being built, when `feedback` is given to
+/// ask for another frame.
+fn on_facet(app: &SolveApp, at: Vec3, (body, face): (&str, usize), normal: Vec3, feedback: Option<&egui::Context>) -> Option<Vec3> {
+    let st = crate::open_meshing::shown_world(app);
+    let Some((i, b)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == body) else { return Some(at) };
+    let (m, place) = b.mesh_in_place();
+    let place = joint_motions::moved_by(app, i).map_or(place, |delta| solidcraft_engine::doc::mat_mul(&delta, &place));
+    let index = app.viewport.pick_index.of(&m);
+    if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+        return None;
+    }
+    let near = pick_slack(body_bounds(app, &st).get(i).map_or(0.0, |(_, bb)| bb.diagonal()));
+    let step = 1e-6 * (1.0 + scene_radius(app));
+    let own = |_: f64, triangle: usize| m.tri_face.get(triangle).is_some_and(|f| *f as usize == face);
+    let hit = |from: Vec3, way: Vec3| first_kept_mesh_face(&m, index.as_deref(), &place, (from, way), near, step, own).map(|(t, _)| t);
+    Some(cad_geom::ray_frame::nearest_either_way(at, normal, step, hit).unwrap_or(at))
+}
+
+/// Whether a section's cut face through a body that is `asked` is drawn before `t_at` along the view ray
+/// `o + d·t`: the ray comes into what the section keeps inside the body, as a click on the cut face finds it.
+fn cut_face_covers(app: &SolveApp, (o, d): (Vec3, Vec3), t_at: f64, asked: Asked) -> bool {
+    let section = section_planes(app);
+    let Some((t_cut, _)) = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < t_at) else { return false };
+    let st = crate::open_meshing::shown_world(app);
+    let bounds = body_bounds(app, &st);
+    // A body an Isolate left see-through can be clicked, but neither its faces nor its cut hide anything.
+    let on_ray = |i: usize| bounds.get(i).is_none_or(|(_, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some());
+    let passed: Vec<String> = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| (!app.body_drawn(&b.name) || !asked(&b.name, None)) && on_ray(*i))
+        .map(|(_, b)| b.name.clone())
+        .collect();
+    crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t_cut, true, &passed, &None).is_some()
+}
+
+/// Whether a body the frame draws covers the point at `t_at` along the view ray `o + d·t`: a nearer kept
+/// face, more than `slack` in front of it. `on` is the face the point lies on, whose facets lie off its
+/// exact surface by up to the mesh's tolerance: of those that near, the nearest to the point is the one it
+/// lies on, and does not cover it. One farther in front does (the near wall of a thin rod, for a point on
+/// its far wall), and so does the same face of another placement of the body. Only the faces `asked` cover
+/// it. None while a large body's pick index is still being built, when `feedback` is given to ask for another
+/// frame.
+fn ray_covered(
+    app: &SolveApp,
+    (o, d): (Vec3, Vec3),
+    t_at: f64,
+    slack: f64,
+    on: Option<(&str, usize)>,
+    asked: Asked,
+    feedback: Option<&egui::Context>,
+) -> Option<bool> {
+    if t_at <= slack {
+        return Some(false);
     }
     let st = crate::open_meshing::shown_world(app);
     let bounds = body_bounds(app, &st);
@@ -17709,12 +18011,12 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     // Bodies whose box the ray misses, or that lie completely behind the camera or behind the
-    // origin along the ray, cannot cover the origin: prune them at the BVH level and test the
-    // remaining candidates nearest-first so an occluder returns immediately.
-    let hit_before_origin = |bb: &solidcraft_engine::geom::Aabb3| {
-        ray_box_span(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).filter(|&(t0, t1)| t1 >= 0.0 && t0 < t_origin - slack).map(|(t0, _)| t0)
+    // point along the ray, cannot cover it: prune them at the BVH level and test the remaining
+    // candidates nearest-first so an occluder returns immediately.
+    let hit_before = |bb: &solidcraft_engine::geom::Aabb3| {
+        ray_box_span(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).filter(|&(t0, t1)| t1 >= 0.0 && t0 < t_at - slack).map(|(t0, _)| t0)
     };
-    let mut near = body_tree(app, &bounds).candidates(&bounds, |bb| hit_before_origin(bb).is_some());
+    let mut near = body_tree(app, &bounds).candidates(&bounds, |bb| hit_before(bb).is_some());
     // The bodies a joint drag moves on the GPU are looked at where the frame draws them, not
     // only where their boxes were.
     near.extend(joint_motions::moved_bodies(app).into_iter().filter(|i| *i < bounds.len()));
@@ -17726,7 +18028,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
             let t0 = if joint_motions::moved_by(app, i).is_some() {
                 f64::NEG_INFINITY
             } else {
-                bounds.get(i).and_then(|(_, bb)| hit_before_origin(bb)).unwrap_or(f64::NEG_INFINITY)
+                bounds.get(i).and_then(|(_, bb)| hit_before(bb)).unwrap_or(f64::NEG_INFINITY)
             };
             (i, t0)
         })
@@ -17741,7 +18043,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
         let moved = joint_motions::moved_by(app, i);
         if moved.is_none()
             && let Some((_, bb)) = bounds.get(i)
-            && hit_before_origin(bb).is_none()
+            && hit_before(bb).is_none()
         {
             continue;
         }
@@ -17749,26 +18051,39 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
         let place = moved.map_or(place, |delta| solidcraft_engine::doc::mat_mul(&delta, &place));
         let index = app.viewport.pick_index.of(&m);
         if postpone_triangle_scan(feedback, m.triangles.len(), index.is_some()) {
-            // Wait to paint the dot until its occlusion is known.
-            app.viewport.origin_hidden_postponed.store(true, std::sync::atomic::Ordering::Relaxed);
-            return true;
+            return None;
         }
-        // The nearest kept face along the ray: one at or behind the origin does not hide it.
+        // The face the point lies on, when it is this body's, and how near its facets may be.
+        let own = on.filter(|(body, _)| *body == b.name).map(|(_, face)| {
+            let size = bounds.get(i).map_or(0.0, |(_, bb)| bb.diagonal());
+            (face, pick_slack(size))
+        });
+        // Where the ray last met a kept facet of the point's own face in front of the point.
+        let mut own_facet: Option<f64> = None;
+        // The nearest kept face along the ray: one at or behind the point does not hide it.
         let mut from = 0.0f64;
         for _ in 0..64 {
             let Some((lo, ld)) = local_ray(&place, o + d * from, d) else { break };
-            let Some((dt, _)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
+            let Some((dt, triangle)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
             let t = from + dt;
-            if t >= t_origin - slack {
+            let off = (t - t_at).abs();
+            let itself = own.is_some_and(|(face, near)| off <= near && m.tri_face.get(triangle).is_some_and(|f| *f as usize == face));
+            if itself && own_facet.is_some_and(|before| off < t_at - before) {
+                return Some(true);
+            }
+            if t >= t_at - slack {
                 break;
             }
-            if kept(o + d * t) {
-                return true;
+            if kept(o + d * t) && asked(&b.name, m.tri_face.get(triangle).copied()) {
+                if !itself {
+                    return Some(true);
+                }
+                own_facet = Some(t);
             }
             from = t + walk_eps;
         }
     }
-    false
+    Some(false)
 }
 
 /// Screen-space dots: the origin point, and hovered or selected body vertices.
@@ -23402,14 +23717,14 @@ mod tests {
             (frame.tris.len(), frame.lines.len(), frame.hidden.len())
         };
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));
-        let initial_origin_key = origin_hidden_key(&app, &proj);
+        let initial_origin_key = body_cover_key(&app, &proj);
         let (faces, lines, hidden) = drawn(&app);
         assert!(faces > 0 && lines > 0 && hidden == 0);
         // Equal boxes contribute equal numbers of triangles and edge segments.
         app.run("body.visual_style", json!({"body":"A","style":"wireframe"})).unwrap();
         app.run("body.visual_style", json!({"body":"B","style":"shaded"})).unwrap();
         let mixed = scene_key(&app);
-        assert_ne!(initial_origin_key, origin_hidden_key(&app, &proj));
+        assert_ne!(initial_origin_key, body_cover_key(&app, &proj));
         assert_eq!(drawn(&app), (faces / 2, lines / 2, 0));
         app.run("view.body_styles", json!({"enabled":false})).unwrap();
         assert_ne!(scene_key(&app), mixed);
@@ -24656,6 +24971,8 @@ mod tests {
                     slot: slot.clone(),
                     sketch_key: 0,
                     sketch_slot: none(),
+                    grid_key: 0,
+                    grid_slot: Default::default(),
                     hl_key: 0,
                     selection_all: false,
                     hl_slot: none(),
@@ -32626,15 +32943,20 @@ mod grid_plane_tests {
         app.preferences.grid_follows_view = true;
         app.cam.yaw = 0.0;
         app.cam.pitch = 0.0;
-        let _ = build_sketch_scene(&app, &projection(&app, rect));
+        let _ = whole_grid(&app, &projection(&app, rect));
         assert_eq!(*app.viewport.grid_plane.lock().unwrap(), GridPlane::Xz, "the Front view takes the wall");
         // Wobble past the entering limit: the wall stays (before #1993 it flipped to the ground).
         app.cam.pitch = 0.23;
-        let _ = build_sketch_scene(&app, &projection(&app, rect));
+        let _ = whole_grid(&app, &projection(&app, rect));
         assert_eq!(*app.viewport.grid_plane.lock().unwrap(), GridPlane::Xz, "a wobble does not flicker");
         app.cam.pitch = 0.3;
-        let _ = build_sketch_scene(&app, &projection(&app, rect));
+        let _ = whole_grid(&app, &projection(&app, rect));
         assert_eq!(*app.viewport.grid_plane.lock().unwrap(), GridPlane::Ground, "a clear turn off the ground returns");
+    }
+
+    /// The grid of a view with every piece, also those outside the picture.
+    fn whole_grid(app: &SolveApp, proj: &Proj) -> GpuScene {
+        GridPlace::new(app, proj).map(|place| build_grid_scene(app, &place, None)).unwrap_or_default()
     }
 
     /// #6975: while Create Sketch waits for its plane, the grid lies on the origin plane under
@@ -32647,7 +32969,7 @@ mod grid_plane_tests {
         app.ui.show_grid = true;
         app.preferences.grid_follows_view = false;
         let grid = |app: &SolveApp| -> Vec<[f32; 3]> {
-            build_sketch_scene(app, &projection(app, rect))
+            whole_grid(app, &projection(app, rect))
                 .under
                 .as_chunks::<32>()
                 .0
@@ -32666,10 +32988,15 @@ mod grid_plane_tests {
         assert!(on(&app, 2), "a plane under the pointer outside Create Sketch moves nothing");
         app.start("sketch.create");
         assert!(on(&app, 1), "on XZ, under the pointer");
-        let key = sketch_scene_key(&app, &projection(&app, rect));
+        let refreshed = |app: &mut SolveApp| {
+            let proj = projection(app, rect);
+            refresh_grid_scene(app, &proj, &Picture { vp: proj.vp, size_px: [800.0, 600.0] });
+            app.viewport.grid_key
+        };
+        let key = refreshed(&mut app);
         app.viewport.hover = None;
         app.viewport.hover_plane = Some("YZ".into());
-        assert_ne!(sketch_scene_key(&app, &projection(&app, rect)), key, "the cached grid is drawn again");
+        assert_ne!(refreshed(&mut app), key, "the cached grid is drawn again");
         assert!(on(&app, 0), "on YZ, whose browser row is under the pointer");
         app.viewport.hover_plane = None;
         assert!(on(&app, 2), "back on the ground");
@@ -32689,7 +33016,7 @@ mod grid_plane_tests {
         app.ui.show_grid = true;
         app.preferences.grid_follows_view = false;
         let on = |app: &SolveApp, axis: usize| {
-            let points: Vec<[f32; 3]> = build_sketch_scene(app, &projection(app, rect))
+            let points: Vec<[f32; 3]> = whole_grid(app, &projection(app, rect))
                 .under
                 .as_chunks::<32>()
                 .0
@@ -32708,7 +33035,7 @@ mod grid_plane_tests {
         assert!(on(&app, 1), "the selected plane shows on the grid");
         // With the Grid switch off, selecting a plane brings no grid back (#28838).
         app.ui.show_grid = false;
-        assert!(build_sketch_scene(&app, &projection(&app, rect)).under.is_empty(), "the Grid switch is off");
+        assert!(whole_grid(&app, &projection(&app, rect)).under.is_empty(), "the Grid switch is off");
         app.ui.show_grid = true;
         // Deselecting it returns the grid to the ground.
         app.session.selection.clear();
@@ -32784,17 +33111,16 @@ mod grid_plane_tests {
     /// scale change that keeps the point height and doubles the pixels.
     #[test]
     fn the_ground_grid_cache_follows_the_picture_height() {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.ui.show_grid = true;
         app.ui.perspective = false;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
         let hash = |app: &SolveApp, h: f32| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, h));
-            let mut hasher = DefaultHasher::new();
-            ground_grid_key(app, &projection(app, rect)).hash(&mut hasher);
-            hasher.finish()
+            // One picture for all, so that only the spacing and the fade can differ.
+            let whole = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 800.0));
+            let picture = Picture { vp: projection(app, whole).vp, size_px: [800.0, 800.0] };
+            GridPlace::new(app, &projection(app, rect)).expect("the grid is on").key(app, &picture, [[0; 4]; 2])
         };
         assert_ne!(hash(&app, 200.0), hash(&app, 800.0), "a taller picture is a different grid");
         app.viewport.set_pixels_per_point(2.0);
@@ -32820,7 +33146,7 @@ mod grid_plane_tests {
         let back = app.cam.back();
         let mid = app.cam.target - back * (app.cam.target.z / back.z);
         assert!(mid.z.abs() < 1e-9 && (mid - app.cam.target).len() > 40.0, "{mid:?}");
-        let under = build_sketch_scene(&app, &projection(&app, rect)).under;
+        let under = whole_grid(&app, &projection(&app, rect)).under;
         let points: Vec<[f32; 3]> = under
             .as_chunks::<32>()
             .0
@@ -32850,7 +33176,7 @@ mod grid_plane_tests {
         app.cam.yaw = 0.0;
         app.cam.target = Vec3::ZERO;
         app.cam.distance = 100.0;
-        let scene = build_sketch_scene(&app, &projection(&app, rect));
+        let scene = whole_grid(&app, &projection(&app, rect));
         let under = &scene.under;
         // Each line of the grid: two points, a colour and a width.
         let segments: Vec<([f32; 3], [f32; 3], u8)> = under
@@ -32910,7 +33236,7 @@ mod grid_plane_tests {
             app.cam.target = Vec3::ZERO;
             app.cam.distance = 1.0;
             app.cam.distance = hh / app.cam.half_height();
-            let scene = build_sketch_scene(&app, &projection(&app, rect));
+            let scene = whole_grid(&app, &projection(&app, rect));
             scene
                 .under
                 .as_chunks::<32>()
@@ -32977,7 +33303,7 @@ mod grid_plane_tests {
         let scene = solidcraft_engine::view::scene(&app.session, &app.cam).unwrap();
         let picture = scene.grid.iter().flat_map(|l| l.points.iter()).map(|p| (*p - centre).len()).fold(0.0_f64, f64::max);
         // How far the window's grid reaches: the same points, as bytes.
-        let under = build_sketch_scene(&app, &projection(&app, rect)).under;
+        let under = whole_grid(&app, &projection(&app, rect)).under;
         let window = under
             .as_chunks::<32>()
             .0
@@ -33030,7 +33356,7 @@ mod grid_plane_tests {
                 crate::gpu::analysis_colors(&t.analysis),
             )
         };
-        let faded = build_sketch_scene(&app, &proj).merged();
+        let faded = whole_grid(&app, &proj).merged();
         // The same grid at full strength: every piece of it opaque.
         let mut full = faded.clone();
         let palette = std::sync::Arc::make_mut(&mut full.palette);
@@ -33109,7 +33435,7 @@ mod grid_plane_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.ui.show_grid = false;
-        let grid = |app: &SolveApp| build_sketch_scene(app, &projection(app, rect)).under;
+        let grid = |app: &SolveApp| whole_grid(app, &projection(app, rect)).under;
         assert!(grid(&app).is_empty(), "no grid outside a sketch with the switch off");
         app.run("sketch.create", json!({"plane": "XZ"})).unwrap();
         for follows in [false, true] {
@@ -33131,7 +33457,7 @@ mod grid_plane_tests {
     #[test]
     fn the_sketch_grid_option_turns_the_open_sketchs_grid_off() {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let grid = |app: &SolveApp| !build_sketch_scene(app, &projection(app, rect)).under.is_empty();
+        let grid = |app: &SolveApp| !whole_grid(app, &projection(app, rect)).under.is_empty();
         for switch in [false, true] {
             let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
             app.ui.show_grid = switch;
@@ -33153,7 +33479,7 @@ mod grid_plane_tests {
     #[test]
     fn the_view_grid_command_toggles_only_the_open_sketchs_grid() {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let grid = |app: &SolveApp| !build_sketch_scene(app, &projection(app, rect)).under.is_empty();
+        let grid = |app: &SolveApp| !whole_grid(app, &projection(app, rect)).under.is_empty();
         for switch in [false, true] {
             let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
             app.ui.show_grid = switch;
@@ -33615,8 +33941,8 @@ mod grid_plane_tests {
         assert!(previewed_sketch_plane(&h.app).is_none(), "the open sketch has its own grid");
     }
 
-    /// The sketch scene is built when what it shows changes (the camera moves its grid and the
-    /// sampling of its curves), and not again while nothing has changed.
+    /// The sketch scene is built when what it shows changes (the camera moves the sampling
+    /// of its curves), and not again while nothing has changed.
     #[test]
     fn the_sketch_scene_is_not_built_again_while_nothing_changed() {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
@@ -33636,7 +33962,7 @@ mod grid_plane_tests {
             let proj = projection(&app, rect);
             refresh_sketch_scene(&mut app, &proj);
         }
-        assert_eq!(app.viewport.sketch_scenes_built, 2, "an orbit moves the grid and the sampling");
+        assert_eq!(app.viewport.sketch_scenes_built, 2, "an orbit moves the sampling");
         {
             let proj = projection(&app, rect);
             refresh_sketch_scene(&mut app, &proj);
@@ -33726,7 +34052,7 @@ mod grid_plane_tests {
         assert_eq!(frame(&mut app, 0.56), 6, "opening a sketch builds it");
         app.viewport.sketch_hold.build_ms = 100.0;
         app.cam.yaw += 0.1;
-        assert_eq!(frame(&mut app, 0.58), 7, "the open sketch and its grid follow the camera exactly");
+        assert_eq!(frame(&mut app, 0.58), 7, "the open sketch follows the camera exactly");
     }
 
     /// The capacity hint only reserves room: the scene's bytes are those of one built without it.
@@ -33743,8 +34069,8 @@ mod grid_plane_tests {
         assert!(app.viewport.sketch_slot.lock().unwrap().is_none(), "nothing to size it by yet");
         *app.viewport.sketch_slot.lock().unwrap() = Some(plain.clone());
         let hinted = build_sketch_scene(&app, &proj);
-        assert!(!plain.under.is_empty() && !plain.overlay.is_empty());
-        assert_eq!((&plain.lines, &plain.overlay, &plain.under, &plain.trans), (&hinted.lines, &hinted.overlay, &hinted.under, &hinted.trans));
+        assert!(!plain.overlay.is_empty());
+        assert_eq!((&plain.lines, &plain.overlay, &plain.trans), (&hinted.lines, &hinted.overlay, &hinted.trans));
         assert_eq!(plain.palette.entries(), hinted.palette.entries());
     }
 
