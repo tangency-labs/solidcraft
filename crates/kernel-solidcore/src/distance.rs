@@ -800,16 +800,16 @@ pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result
         let c = ops_b.closest_to_curve(order_b, faces, to_edges, &curve).map_err(|e| failed(&e))?;
         let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
         let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: c.unproved };
-        best = Some(match best {
-            None => found,
-            Some(bd) => {
-                let least = (found.distance - found.unproved).min(bd.distance - bd.unproved);
-                let near = if found.distance < bd.distance { found } else { bd };
-                BodyDistance { unproved: near.distance - least, ..near }
-            }
-        });
+        best = Some(best.map_or(found, |bd| nearer(bd, found)));
     }
     Ok(best)
+}
+
+/// The nearer of two found distances, with how much less the least of both could still be.
+fn nearer(best: BodyDistance, found: BodyDistance) -> BodyDistance {
+    let least = (found.distance - found.unproved).min(best.distance - best.unproved);
+    let near = if found.distance < best.distance { found } else { best };
+    BodyDistance { unproved: near.distance - least, ..near }
 }
 
 /// The closest points between trimmed faces of two B-rep bodies, including their exact
@@ -958,6 +958,70 @@ pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Resu
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
+/// The wire body of `path`, one edge for each of its pieces, with its edges' order.
+fn path_wire(path: &[crate::PathSeg]) -> Result<(solidcore_ops::Body, solidcore_ops::Order)> {
+    let curves = path.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<Vec<_>>>()?;
+    let wire = solidcore_ops::body::make_wire(&curves).map_err(|e| failed(&e))?;
+    let order = wire.own_order();
+    Ok((wire, order))
+}
+
+/// The nearest of the closest points `solve` finds for each edge of `path`'s wire.
+fn nearest_of_path(
+    path: &[crate::PathSeg],
+    mut solve: impl FnMut(&solidcore_ops::EdgeCurve) -> solidcore_ops::Result<Option<solidcore_ops::MembersClosest>>,
+) -> Result<BodyDistance> {
+    let (wire, order) = path_wire(path)?;
+    let mut best: Option<BodyDistance> = None;
+    for edge in 0..path.len() {
+        let curve = wire.edge_curve(&order, edge).map_err(|e| failed(&e))?;
+        let c = solve(&curve).map_err(|e| failed(&e))?;
+        let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest points".into()))?;
+        let found = BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: c.unproved };
+        best = Some(best.map_or(found, |b| nearer(b, found)));
+    }
+    best.ok_or_else(|| KernelError::Invalid("measure: the curve has no pieces".into()))
+}
+
+/// The closest points of `path`, a connected run of exact curves (a sketch spline's pieces), and
+/// the selected faces or edges of `body`. `from` lies on the path. A mesh body gives `None`.
+///
+/// # Errors
+///
+/// [`KernelError`] when the pieces don't connect, or the kernel cannot take the body or answer
+/// the solve.
+pub fn path_closest(path: &[crate::PathSeg], body: &Body, to: Members) -> Result<Option<BodyDistance>> {
+    let Some(form) = exact_body(body)? else { return Ok(None) };
+    let (ops, order) = &*form;
+    let (faces, edges) = members(to);
+    nearest_of_path(path, |curve| ops.closest_to_curve(order, faces, edges, curve)).map(Some)
+}
+
+/// The closest points of two connected runs of exact curves. `from` lies on `a`, `to` on `b`.
+///
+/// # Errors
+///
+/// As [`path_closest`]'s.
+pub fn paths_closest(a: &[crate::PathSeg], b: &[crate::PathSeg]) -> Result<BodyDistance> {
+    let (wire, order) = path_wire(b)?;
+    let edges: Vec<usize> = (0..b.len()).collect();
+    nearest_of_path(a, |curve| wire.closest_to_curve(&order, &[], &edges, curve))
+}
+
+/// The closest points of a connected run of exact curves and the point `p`. `from` lies on the
+/// path, `to` is `p`.
+///
+/// # Errors
+///
+/// As [`path_closest`]'s.
+pub fn path_point_closest(path: &[crate::PathSeg], p: Vec3) -> Result<BodyDistance> {
+    let (wire, order) = path_wire(path)?;
+    let edges: Vec<usize> = (0..path.len()).collect();
+    let c = wire.closest_to_point(&order, &[], &edges, p.into()).map_err(|e| failed(&e))?;
+    let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
+    Ok(BodyDistance { distance: c.distance, from: Vec3::from(c.to), to: p, exact: true, unproved: 0.0 })
+}
+
 /// Certified non-boolean test for whether two solid B-rep bodies share no interior volume
 /// (pure contact or disjoint, never penetrating).
 ///
@@ -1089,7 +1153,8 @@ fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
     solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
     let mut groups: Vec<Vec<usize>> = solids.iter().map(|&(k, _)| vec![k]).collect();
     for (k, (_, void)) in voids {
-        let points: Vec<Vec3> = void.area_samples(void.size().max(1e-6) / 4.0, 64)?.points.iter().map(|p| Vec3::from(p.point)).collect();
+        let samples = void.area_samples(void.size().max(1e-6) / 4.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
+        let points: Vec<Vec3> = samples.points.iter().map(|p| Vec3::from(p.point)).collect();
         let mut around = None;
         for (group, (_, (_, solid))) in groups.iter_mut().zip(&solids) {
             if surrounds(solid, void, &points)? {
@@ -1178,7 +1243,7 @@ fn only_touch(part: &crate::MassMeasure, shared: &Body, (a, b): (&Body, &Body), 
 /// point or a point no distance.
 fn deepest(shared: &Body, solid: &Body) -> Result<f64> {
     let mut points: Vec<[f64; 3]> = shared.record().vertices.iter().map(|v| Vec3::from(v.point).into()).collect();
-    let samples = shared.area_samples(shared.size().max(1e-6) / 8.0, 64)?;
+    let samples = shared.area_samples(shared.size().max(1e-6) / 8.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
     points.extend(samples.points.iter().map(|p| p.point));
     let faces: Vec<usize> = (0..solid.face_count()).collect();
     let found: Option<Vec<f64>> = solid.closest_to_points(&faces, &points)?.into_iter().map(|c| c.map(|c| c.distance)).collect();
