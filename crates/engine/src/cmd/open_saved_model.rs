@@ -1801,7 +1801,8 @@ fn saved_beside_web_groups(
     model: &solidcraft_doc::Model,
 ) -> solidcraft_doc::Result<(Arc<ModelState>, BTreeSet<u64>)> {
     let (state, mut built) = (saved.final_state()?, saved.built_features());
-    if saved.supports_web_groups(doc) {
+    // A version without separate walls joined them all to the part: each of them is a new body.
+    if saved.supports_web_groups(doc) || !saved.supports_rib_new_body(doc) {
         return Ok((state, built));
     }
     let mut older = doc.clone();

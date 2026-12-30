@@ -2419,6 +2419,44 @@ fn a_saved_model_with_one_body_of_all_walls_keeps_its_other_bodies() {
     }
 }
 
+/// The open says how the rebuilt design differs. A version that made one body of the walls has them
+/// already. One from before separate walls joined them to the plate, so both are new bodies.
+#[test]
+fn walls_are_new_bodies_only_beside_a_version_without_separate_walls() {
+    let mut s = plate_for_dividers();
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":15,"name":"F"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,45],[35,45]],"ids":["fin"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch":"F","curves":["fin"],"direction":"normal","thickness":2,"draft":"2 deg"}));
+    let mut p = dividers(&["a", "b"]);
+    p["body_names"] = json!(["Left", "Right"]);
+    run(&mut s, "solid.web", p);
+    let web = s.doc.features.last().unwrap().id;
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[80,0,0],"operation":"new","body_name":"Block"}));
+    let block = s.doc.features.last().unwrap().id;
+    for (missing, separate) in [("rib_draft_records", true), ("rib_new_body_records", false)] {
+        let mut older = Session::new((*s.doc).clone());
+        let solidcraft_doc::FeatureKind::Rib { body_per_group, new_body, .. } = &mut older.doc_mut().feature_mut(web).unwrap().kind else {
+            panic!("a web")
+        };
+        (*body_per_group, *new_body) = (false, separate);
+        run(&mut older, "timeline.edit", json!({"feature":block,"set":{"height":"12"}}));
+        assert_eq!(older.model.state().bodies.len(), if separate { 3 } else { 2 }, "{missing}");
+        let mut saved = older.model.saved(&older.doc).unwrap();
+        saved.records.as_object_mut().unwrap().remove(missing);
+        assert_eq!((saved.supports_rib_draft(&s.doc), saved.supports_rib_new_body(&s.doc)), (!separate, separate), "{missing}");
+        assert!(!saved.supports_web_groups(&s.doc), "{missing}");
+        let mut opened = Session::new((*s.doc).clone());
+        let said = crate::cmd::open_saved_model::keep_saved_model(&mut opened, &saved);
+        assert!(said.iter().any(|line| line.contains("Block")), "{missing}: {said:?}");
+        for name in ["Left", "Right"] {
+            let new = said.iter().any(|line| line.starts_with(name) && line.contains("not in the design when it was saved"));
+            assert_eq!(new, !separate, "{missing}: {name} in {said:?}");
+            assert_eq!(said.iter().any(|line| line.contains(name)), !separate, "{missing}: {name} in {said:?}");
+        }
+    }
+}
+
 /// The first line is in free space, the second is buried in the block. Uniting
 /// the two walls first used to hide the loss of the second when cutting the block.
 #[test]
