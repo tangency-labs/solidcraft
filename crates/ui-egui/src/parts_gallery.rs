@@ -86,9 +86,9 @@ pub fn open(app: &mut SolveApp) {
     app.parts_gallery.open = true;
 }
 
-/// The filter position a design's units ask for: metric, or inch for an inch or foot design.
+/// The filter position a design's units ask for: the system `document.standards` names too.
 fn system_of(units: &str) -> usize {
-    if matches!(crate::prefs::unit_scale(units).1, "in" | "ft") { 2 } else { 1 }
+    if solidcraft_engine::cmd::first_part_system(units) == "inch" { 2 } else { 1 }
 }
 
 impl Gallery {

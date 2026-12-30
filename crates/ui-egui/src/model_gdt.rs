@@ -348,6 +348,30 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     }
 }
 
+/// A placed frame or datum of component `component`, whose editor has the component's Standard.
+fn first_of(app: &SolveApp, component: u64) -> Option<u64> {
+    let mut planes = app.session.doc.annotations.planes.iter().filter(|p| p.component == component);
+    planes.find_map(|p| p.frames.first().map(|f| f.id).or_else(|| p.datums.first().map(|d| d.id)))
+}
+
+/// Whether [`open_standard`] has a tool to open for component `component`: a new frame is the active
+/// component's, so another one needs a frame or datum of its own.
+pub(crate) fn has_standard_field(app: &SolveApp, component: u64) -> bool {
+    first_of(app, component).is_some() || app.session.active_component == component
+}
+
+/// The tool with the Standard field of component `component`: the editor of a frame or datum it has,
+/// else a new frame of the active component.
+pub(crate) fn open_standard(app: &mut SolveApp, component: u64) {
+    if let Some(id) = first_of(app, component) {
+        return edit(app, id);
+    }
+    if !app.session.selection.is_empty() {
+        let _ = app.run("select.clear", json!({}));
+    }
+    app.start(FRAME);
+}
+
 /// Delete placed frame or datum `id`, one undo step. A datum's frames stay, and need attention.
 pub(crate) fn delete(app: &mut SolveApp, id: u64) {
     let Some(plane) = plane_with(app, id) else { return };

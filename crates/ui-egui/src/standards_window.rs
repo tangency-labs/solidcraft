@@ -1,6 +1,7 @@
 //! The Standards window (#40774): what `document.standards` says about the design, for people.
-//! What doesn't match comes first, then the design's own standards, then each drawing's, each with
-//! where it comes from under it. It only shows them: a drawing's button opens the drawing.
+//! What doesn't match comes first, then the design's own standards, then each drawing's, then what is
+//! offered first for new parts, each with where it comes from under it. It only shows them: a value
+//! is a link to the place it is set at ([`place`]), and a drawing's button opens the drawing.
 //! `ui.start` of `document.standards` (its row under Document Settings) opens it;
 //! `engine.execute` still only returns the JSON. The window follows edits, undo and a switch to
 //! another design. A drawing's view of another configuration has the design built in it to say what
@@ -154,6 +155,127 @@ fn area(area: StandardArea) -> &'static str {
         StandardArea::WeldLimits => tr!("ui.standards.weld_limits"),
         StandardArea::DrawingNumbers => tr!("ui.standards.numbers"),
         StandardArea::DrawingProjection => tr!("ui.drawing_settings.projection"),
+        StandardArea::NewFasteners => tr!("ui.standards.fasteners"),
+        StandardArea::NewThreads => tr!("ui.standards.threads_holes"),
+        StandardArea::NewSheetThickness => tr!("ui.standards.sheet_thickness"),
+    }
+}
+
+/// Whether `area` is about what is offered first for new parts, not about how the design is read.
+fn for_new_parts(area: StandardArea) -> bool {
+    matches!(area, StandardArea::NewFasteners | StandardArea::NewThreads | StandardArea::NewSheetThickness)
+}
+
+/// What the row of `standard` shows as its value.
+fn shown(standard: &StandardInUse) -> String {
+    let value = match (&standard.value, standard.source) {
+        (Some(value), _) => value.as_str(),
+        (None, StandardSource::Preference) => return tr!("ui.standards.none").into(),
+        (None, _) => return tr!("ui.standards.unreadable").into(),
+    };
+    match standard.area {
+        StandardArea::NewFasteners if value == "inch" => tr!("parts.system.inch").into(),
+        StandardArea::NewFasteners => tr!("parts.system.metric").into(),
+        StandardArea::NewThreads => {
+            let series = serde_json::from_value(json!(value)).map(crate::dialogs_thread::series_label);
+            series.map_or_else(|_| value.into(), |label| solidcraft_ui_text::tr_by_id(label).into())
+        }
+        StandardArea::NewSheetThickness => {
+            let thickness = crate::dialogs::shown_expr(value, solidcraft_engine::doc::expr::Kind::Length);
+            standard.rule.as_ref().map_or_else(|| thickness.clone(), |rule| format!("{thickness}, {rule}"))
+        }
+        _ => name(value, standard.edition.as_deref()),
+    }
+}
+
+/// Where a value is set today.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    /// The design's units, as their row in the Browser opens them.
+    Units,
+    /// Preferences, at the standard new welds take.
+    WeldPreference,
+    /// The Weld panel of a weld.
+    Weld(u64),
+    /// The model's GD&T tool, which has the Standard of a component.
+    ModelStandard(u64),
+    SheetRules,
+    /// A drawing's GD&T tool, which has the Standard of the drawing.
+    DrawingStandard(u64),
+    /// Sheet Settings on the first sheet of a drawing.
+    Paper(u64),
+    DrawingSettings(u64),
+}
+
+/// The place the value of `standard`, a row of the list `all` read from `design`, is set at: a value
+/// that follows another is set where that one is. None where nobody can change it in the app, or
+/// where what it was read from is gone.
+fn place(app: &SolveApp, design: &Document, all: &[StandardInUse], standard: &StandardInUse) -> Option<Place> {
+    let drawing = standard.drawing.as_deref().and_then(ids::decode).filter(|id| app.session.doc.drawing(*id).is_some());
+    let followed = |area| {
+        let row = all.iter().find(|s| s.area == area && s.drawing == standard.drawing)?;
+        place(app, design, all, row)
+    };
+    let weld = || {
+        let id = standard.welds.first().copied().or_else(|| design.welds.first().map(|w| w.id))?;
+        app.session.doc.welds.iter().any(|w| w.id == id).then_some(Place::Weld(id))
+    };
+    match (standard.area, standard.source) {
+        (_, StandardSource::Units) => Some(Place::Units),
+        (_, StandardSource::Preference) => Some(Place::WeldPreference),
+        (_, StandardSource::Paper) => drawing.map(Place::Paper),
+        (_, StandardSource::Fixed) => None,
+        (_, StandardSource::Tolerances) => followed(StandardArea::DrawingTolerances),
+        (_, StandardSource::Numbers) => followed(StandardArea::DrawingNumbers),
+        // The Weld panel refuses another standard than the design's own, which no window sets.
+        (StandardArea::WeldSymbols, _) | (_, StandardSource::Symbols) => weld().filter(|_| design.weld_standard.is_none()),
+        (StandardArea::WeldLimits, _) => weld(),
+        (StandardArea::ModelTolerances, _) => standard.component.filter(|c| crate::model_gdt::has_standard_field(app, *c)).map(Place::ModelStandard),
+        (StandardArea::DrawingTolerances, _) => drawing.map(Place::DrawingStandard),
+        (StandardArea::DrawingProjection, _) => drawing.map(Place::DrawingSettings),
+        (StandardArea::NewSheetThickness, _) => Some(Place::SheetRules),
+        // A number style of the drawing's own is set by a template or `drawing.set`, in no window.
+        (StandardArea::DrawingNumbers | StandardArea::DrawingWeldSymbols | StandardArea::NewFasteners | StandardArea::NewThreads, _) => None,
+    }
+}
+
+/// What a link's tooltip calls the place it opens.
+fn place_name(app: &SolveApp, place: Place) -> String {
+    match place {
+        Place::Units => tr!("ui.units").into(),
+        Place::WeldPreference => tr!("ui.preferences").into(),
+        Place::Weld(id) => {
+            let weld = app.session.doc.welds.iter().find(|w| w.id == id);
+            weld.map_or_else(|| tr!("ui.weld.title").into(), |w| format!("{} {}", tr!("ui.weld.title"), w.name()))
+        }
+        Place::ModelStandard(_) | Place::DrawingStandard(_) => tr!("cmd.drawing.gdt").into(),
+        Place::SheetRules => tr!("cmd.sheet_manage_rules").into(),
+        Place::Paper(_) => tr!("cmd.drawing_sheet_set").into(),
+        Place::DrawingSettings(_) => tr!("cmd.drawing_set").into(),
+    }
+}
+
+/// Open `place`. A menu goes under the link at `link`. The model's tools don't start in Drawing, so
+/// their places go back to Design first.
+fn go(app: &mut SolveApp, place: Place, link: egui::Rect) {
+    if matches!(place, Place::Weld(_) | Place::ModelStandard(_) | Place::SheetRules)
+        && let Err(why) = crate::drawing_workspace::enter(app, false)
+    {
+        return app.set_status(why, true);
+    }
+    match place {
+        Place::Units => crate::context_menu::toggle_for(app, link, link.left_bottom(), crate::context_menu::Target::Units),
+        Place::WeldPreference => crate::prefs::open_weld_standard(app),
+        Place::Weld(id) => crate::dialogs_weld::edit(app, id),
+        Place::ModelStandard(component) => crate::model_gdt::open_standard(app, component),
+        Place::SheetRules => app.start("sheet.manage_rules"),
+        Place::Paper(id) => crate::drawing_workspace::open_first_sheet_settings(app, id),
+        Place::DrawingStandard(id) | Place::DrawingSettings(id) => {
+            if crate::drawing_workspace::show_drawing(app, id) {
+                let tool = if matches!(place, Place::DrawingStandard(_)) { "drawing.gdt" } else { "drawing.set" };
+                crate::drawing_workspace::start(app, tool);
+            }
+        }
     }
 }
 
@@ -169,6 +291,8 @@ fn source(design: &Document, standard: &StandardInUse) -> String {
         StandardSource::Numbers => tr!("ui.standards.from_numbers").into(),
         StandardSource::Symbols => tr!("ui.standards.from_symbols").into(),
         StandardSource::Preference => tr!("ui.standards.from_preference").into(),
+        StandardSource::BuiltIn => tr!("ui.standards.built_in").into(),
+        StandardSource::Fixed => tr!("ui.standards.fixed").into(),
     };
     let welds: Vec<String> = design.welds.iter().filter(|w| standard.welds.contains(&w.id)).map(|w| format!("W{}", w.number)).collect();
     if welds.is_empty() { from } else { format!("{from} ({})", welds.join(", ")) }
@@ -201,8 +325,17 @@ fn finding(design: &Document, all: &[StandardInUse], f: &StandardFinding) -> Str
     }
 }
 
-/// One standard: what it is for, its name, and under it where it comes from.
-fn row(app: &SolveApp, design: &Document, ui: &mut egui::Ui, standard: &StandardInUse) {
+/// What was clicked in the window.
+enum Clicked {
+    /// Open Drawing.
+    Drawing(u64),
+    /// A value, at its place on screen.
+    Value(Place, egui::Rect),
+}
+
+/// One standard: what it is for, its name, which links to the place it is set at, and under it where
+/// it comes from.
+fn row(app: &SolveApp, design: &Document, ui: &mut egui::Ui, all: &[StandardInUse], standard: &StandardInUse, clicked: &mut Option<Clicked>) {
     let label = match standard.component {
         // The design's own bodies, which its top row in the Browser names. Without components they are the whole design.
         Some(0) if !design.components.is_empty() => tr!("ui.standards.tolerances_of", component = &documents::tab_name(app, &app.session)),
@@ -212,17 +345,24 @@ fn row(app: &SolveApp, design: &Document, ui: &mut egui::Ui, standard: &Standard
             tr!("ui.standards.tolerances_of", component = name)
         }
     };
-    let value = match (&standard.value, standard.source) {
-        (Some(value), _) => name(value, standard.edition.as_deref()),
-        (None, StandardSource::Preference) => tr!("ui.standards.none").into(),
-        (None, _) => tr!("ui.standards.unreadable").into(),
-    };
-    ui_kit::row(ui, &label, |ui| ui_kit::text(ui, &value, ui_kit::Text::Cell));
+    let value = shown(standard);
+    ui_kit::row(ui, &label, |ui| match place(app, design, all, standard) {
+        Some(place) => {
+            let hint = tr!("ui.standards.open", place = &place_name(app, place));
+            let link = ui_kit::link_cell(ui, &value, &format!("{label}: {value}"), &hint);
+            if link.clicked() {
+                *clicked = Some(Clicked::Value(place, link.rect));
+            }
+        }
+        None => {
+            ui_kit::text(ui, &value, ui_kit::Text::Cell);
+        }
+    });
     ui_kit::caption(ui, &label, &source(design, standard));
 }
 
-/// The window's rows for the list `r` read from `design`, and the drawing whose button was clicked.
-fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResult) -> Option<u64> {
+/// The window's rows for the list `r` read from `design`, and what was clicked in them.
+fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResult) -> Option<Clicked> {
     let mut clicked = None;
     if !r.findings.is_empty() {
         ui_kit::banner(ui, ui_kit::AssistantTone::Warning, |ui| {
@@ -231,9 +371,10 @@ fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResul
             }
         });
     }
+    let all = &r.standards;
     ui_kit::section(ui, "sc_standards_model", tr!("ui.standards.design"), true, |ui| {
-        for standard in r.standards.iter().filter(|s| s.drawing.is_none()) {
-            row(app, design, ui, standard);
+        for standard in all.iter().filter(|s| s.drawing.is_none() && !for_new_parts(s.area)) {
+            row(app, design, ui, all, standard, &mut clicked);
         }
     });
     let few = design.drawings.len() <= OPEN_DRAWINGS;
@@ -241,17 +382,22 @@ fn body(app: &SolveApp, design: &Document, ui: &mut egui::Ui, r: &StandardsResul
         let id = ids::encode(drawing.id);
         let open = few || r.findings.iter().any(|f| f.drawing == id);
         ui_kit::section(ui, ("sc_standards_drawing", drawing.id), &drawing.name, open, |ui| {
-            for standard in r.standards.iter().filter(|s| s.drawing.as_ref() == Some(&id)) {
-                row(app, design, ui, standard);
+            for standard in all.iter().filter(|s| s.drawing.as_ref() == Some(&id)) {
+                row(app, design, ui, all, standard, &mut clicked);
             }
             let shown = crate::drawing_workspace::active(app) && app.session.open_drawing == Some(drawing.id);
             // One deleted since stays listed until the next list is in.
             let exists = app.session.doc.drawing(drawing.id).is_some();
             if !shown && ui_kit::icon_label_button(ui, tr!("cmd.drawing_open"), "open", exists, false).clicked() {
-                clicked = Some(drawing.id);
+                clicked = Some(Clicked::Drawing(drawing.id));
             }
         });
     }
+    ui_kit::section(ui, "sc_standards_new_parts", tr!("ui.standards.new_parts"), true, |ui| {
+        for standard in all.iter().filter(|s| for_new_parts(s.area)) {
+            row(app, design, ui, all, standard, &mut clicked);
+        }
+    });
     clicked
 }
 
@@ -283,8 +429,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     app.standards_window = Some(w);
-    if let Some(drawing) = clicked {
-        crate::drawing_workspace::show_drawing_file(app, drawing);
+    match clicked {
+        Some(Clicked::Drawing(drawing)) => crate::drawing_workspace::show_drawing_file(app, drawing),
+        Some(Clicked::Value(place, link)) => go(app, place, link),
+        None => {}
     }
 }
 
@@ -296,6 +444,8 @@ mod tests {
     use solidcraft_engine::doc::ids;
     use solidcraft_engine::schema::standards::{StandardArea, StandardFindingKind, StandardsResult};
 
+    use super::Place;
+    use crate::dialogs_sheet::Sm;
     use crate::scenario::{Harness, handle_at, rect_of};
 
     /// An inch design with a datum on its box, and a drawing on the default sheet.
@@ -541,6 +691,201 @@ mod tests {
         assert_eq!(missing(&h), Vec::<&str>::new(), "the list stays as it was read");
         settle(&mut h);
         assert_eq!(missing(&h), named, "and goes with the next one");
+    }
+
+    /// The place each row of the open list links to.
+    fn places(h: &Harness) -> Vec<(StandardArea, Option<Place>)> {
+        let (r, design) = (listed(h), &h.app.session.doc);
+        r.standards.iter().map(|s| (s.area, super::place(&h.app, design, &r.standards, s))).collect()
+    }
+
+    /// The window open on the design in `h`, in Design with no tool in hand.
+    fn opened(h: &mut Harness) {
+        if h.app.dialog.is_some() {
+            crate::dialogs::cancel(&mut h.app);
+            h.app.dialog = None;
+        }
+        crate::context_menu::close(&mut h.app);
+        crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+        super::open(&mut h.app);
+        h.settle();
+    }
+
+    fn click(h: &mut Harness, value: &str) {
+        h.step(&json!({"click": {"handle": format!("dialog:cell:{value}")}})).unwrap();
+        h.settle();
+    }
+
+    /// What new parts are offered first stands in the window as the command says it, and Insert
+    /// Part's gallery opens on that unit system.
+    #[test]
+    fn the_first_choice_for_new_parts_is_the_one_the_gallery_makes() {
+        for (units, system, filter) in [("mm", "Metric", 1), ("cm", "Metric", 1), ("m", "Metric", 1), ("in", "Inch", 2), ("ft", "Inch", 2)] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("document.units", json!({"units": units})).unwrap();
+            super::open(&mut h.app);
+            h.frames(3);
+            let command = h.app.session.execute("document.standards", &json!({})).unwrap();
+            assert_eq!(serde_json::to_value(listed(&h)).unwrap(), command);
+            for value in [system, "ISO metric coarse (M)", "2.5 mm, Steel (mm)"] {
+                assert!(rect_of(&format!("dialog:cell:{value}")).is_some(), "{units}: {value}");
+            }
+            for text in ["FIRST CHOICE FOR NEW PARTS", &format!("From the units ({units})"), "Fixed", "Built in, until the design has a rule"] {
+                assert!(says(&h, text), "{units}: {text}");
+            }
+            crate::parts_gallery::open(&mut h.app);
+            assert_eq!(h.app.parts_gallery.system, filter, "{units}");
+        }
+    }
+
+    /// A value links to the place it is set at: the design's rows from Design, a drawing's in
+    /// Drawing. Opening a place changes nothing in the design.
+    #[test]
+    fn a_value_opens_the_place_it_is_set_at() {
+        use crate::dialogs::Kind;
+        let mut h = design();
+        let drawing = h.app.session.doc.drawings[0].id;
+        opened(&mut h);
+        use StandardArea::*;
+        let want = [
+            (ModelTolerances, Some(Place::Units)),
+            (WeldSymbols, Some(Place::WeldPreference)),
+            (DrawingTolerances, Some(Place::Paper(drawing))),
+            (DrawingNumbers, Some(Place::Paper(drawing))),
+            (DrawingProjection, Some(Place::DrawingSettings(drawing))),
+            (NewFasteners, Some(Place::Units)),
+            (NewThreads, None),
+            (NewSheetThickness, Some(Place::SheetRules)),
+        ];
+        assert_eq!(places(&h), want);
+        let saved = h.app.session.doc.to_json();
+
+        for value in ["ASME Y14.5-2018", "Inch"] {
+            opened(&mut h);
+            click(&mut h, value);
+            assert_eq!(h.app.menu.target, crate::context_menu::Target::Units, "{value}");
+            assert!(h.app.viewport.context_menu.is_some(), "{value}");
+        }
+        opened(&mut h);
+        click(&mut h, "None chosen");
+        assert!(h.app.prefs_window.shell.open && h.app.prefs_window.shell.section == crate::prefs::PAGE_DESIGN);
+        crate::prefs_window::close(&mut *h.app, true);
+        opened(&mut h);
+        click(&mut h, "2.5 mm, Steel (mm)");
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Sheet(Sm::Rules { .. }))), "Sheet Metal Rules");
+        // A fixed value is no link.
+        opened(&mut h);
+        click(&mut h, "ISO metric coarse (M)");
+        assert!(h.app.dialog.is_none() && h.app.viewport.context_menu.is_none());
+
+        click(&mut h, "Third angle");
+        assert!(crate::drawing_workspace::active(&h.app) && h.app.session.open_drawing == Some(drawing));
+        assert!(rect_of("dialog:row:Projection").is_some(), "Drawing Settings");
+        opened(&mut h);
+        click(&mut h, "ISO 1101:2017, ISO 5459:2024");
+        assert!(crate::drawing_workspace::active(&h.app) && h.app.drawing_workspace.settings_open, "Sheet Settings");
+        assert_eq!(h.app.session.doc.to_json(), saved, "opening the places changed the design");
+    }
+
+    /// A standard that was chosen links to the tool that has it: a component's to the editor of its
+    /// frame or datum, a drawing's to its GD&T tool, which its numbers follow, and a weld's to the
+    /// Weld panel. A number style of the shop's own and the design's one weld standard are set by a
+    /// command only, so they are no links.
+    #[test]
+    fn a_chosen_standard_opens_the_tool_that_has_it() {
+        use crate::dialogs::Kind;
+        let mut h = design();
+        let drawing = h.app.session.doc.drawings[0].id;
+        let id = ids::encode(drawing);
+        let place_of = |h: &Harness, area| places(h).into_iter().find(|(a, _)| *a == area).unwrap().1;
+        h.app.run("annotation.standard", json!({"component": 0, "standard": "iso"})).unwrap();
+        h.app.run("drawing.open", json!({"drawing": id})).unwrap();
+        h.app.run("drawing.gdt.standard", json!({"standard": "asme"})).unwrap();
+        h.app.run("drawing.close", json!({})).unwrap();
+        opened(&mut h);
+        assert_eq!(place_of(&h, StandardArea::ModelTolerances), Some(Place::ModelStandard(0)));
+        assert_eq!(place_of(&h, StandardArea::DrawingTolerances), Some(Place::DrawingStandard(drawing)));
+        assert_eq!(place_of(&h, StandardArea::DrawingNumbers), Some(Place::DrawingStandard(drawing)));
+        // Even from Drawing, the model's row opens the model's tool.
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        h.settle();
+        click(&mut h, "ISO 1101:2017, ISO 5459:2024");
+        assert!(!crate::drawing_workspace::active(&h.app));
+        let datum = h.app.session.doc.annotations.planes[0].datums[0].id;
+        assert_eq!(crate::model_gdt::editing(&h.app), Some(datum));
+        opened(&mut h);
+        click(&mut h, "ASME Y14.5-2018");
+        assert!(crate::drawing_workspace::active(&h.app) && crate::drawing_workspace::gdt_open(&h.app));
+
+        opened(&mut h);
+        h.app.run("drawing.open", json!({"drawing": id})).unwrap();
+        let mut profile = h.app.run("drawing.inspect", json!({})).unwrap()["profile"].clone();
+        profile["id"] = json!("shop");
+        h.app.run("drawing.set", json!({"profile": profile})).unwrap();
+        h.app.run("drawing.close", json!({})).unwrap();
+        h.settle();
+        assert_eq!(place_of(&h, StandardArea::DrawingNumbers), None);
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let weld = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+        opened(&mut h);
+        assert_eq!(place_of(&h, StandardArea::WeldSymbols), Some(Place::Weld(weld)));
+        assert_eq!(place_of(&h, StandardArea::WeldLimits), Some(Place::Weld(weld)));
+        click(&mut h, "ISO 2553:2019 A");
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Weld(_))));
+        opened(&mut h);
+        h.app.run("weld.standard", json!({"standard": "iso2553_2019_a"})).unwrap();
+        h.settle();
+        assert_eq!((place_of(&h, StandardArea::WeldSymbols), place_of(&h, StandardArea::WeldLimits)), (None, None));
+    }
+
+    /// With the keyboard alone: Shift+Tab, from the end of what is on screen, reaches the last value, which a small
+    /// window scrolls into sight, and Enter opens its place.
+    #[test]
+    fn the_keyboard_opens_a_place_in_a_small_window() {
+        for (width, height) in [(1280.0, 720.0), (800.0, 600.0)] {
+            let mut h = design();
+            h.call("ui.resize", json!({"width": width, "height": height}));
+            h.step(&json!({"start": "document.standards"})).unwrap();
+            h.frames(4);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let link = "dialog:cell:2.5 mm, Steel (mm)";
+            let on = |h: &Harness| {
+                let focus = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id))?;
+                rect_of(link).filter(|rect| rect.center().distance(focus.rect.center()) < 1.0)
+            };
+            let reached = (0..25).any(|_| {
+                h.step(&json!({"key": "Tab", "shift": true})).unwrap();
+                // The list scrolls to a value that takes the focus out of sight.
+                h.frames(20);
+                on(&h).is_some()
+            });
+            assert!(reached, "{width} x {height}: Shift+Tab never reaches the last value");
+            let rect = on(&h).unwrap();
+            assert!(screen.contains_rect(rect), "{width} x {height}: {rect:?}");
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Sheet(Sm::Rules { .. }))), "{width} x {height}");
+        }
+    }
+
+    /// Opening the window and calling the command leave the design's file byte for byte the same.
+    #[test]
+    fn the_saved_file_stays_the_same() {
+        let mut h = design();
+        let path = h.dir.join("bracket.sc");
+        let save = |h: &mut Harness| {
+            h.app.run("file.save_as", json!({"path": path.to_str().unwrap()})).unwrap();
+            h.settle();
+            std::fs::read(&path).unwrap()
+        };
+        let before = save(&mut h);
+        h.step(&json!({"start": "document.standards"})).unwrap();
+        h.frames(3);
+        h.app.session.execute("document.standards", &json!({})).unwrap();
+        assert!(before == save(&mut h), "the file differs");
     }
 
     /// In a small window its card stays inside the screen, its list scrolls and Close is in reach.

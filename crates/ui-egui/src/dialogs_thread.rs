@@ -240,7 +240,7 @@ pub(crate) fn check_hole_thread(designation: &str) -> Result<(), String> {
 
 /// The Series lists' label of a series: its message, the catalogue's name for it
 /// (`thread.series.<the series' key>`).
-fn series_label(series: ThreadItem) -> &'static str {
+pub(crate) fn series_label(series: ThreadItem) -> &'static str {
     match series {
         ThreadItem::IsoMetricCoarse => "thread.series.iso_metric_coarse",
         ThreadItem::IsoMetricFine => "thread.series.iso_metric_fine",

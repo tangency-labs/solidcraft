@@ -1725,6 +1725,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("copy_cell", |ui, _| {
         copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, "Click to copy");
     }),
+    element!("link_cell", "dialog:cell:Inch", Some("dialog:cell:Inch"), |ui, _| {
+        link_cell(ui, "Inch", "Unit system: Inch", "Open Units");
+    }),
     element!("search_field", |ui, s| {
         search_field(ui, ui.scope_id().with("search"), &mut s.value, "Search");
     }),

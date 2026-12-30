@@ -348,6 +348,36 @@ fn a_drawings_numbers_are_compared_with_its_tolerances() {
     assert_eq!(kinds(&r), []);
 }
 
+/// What new parts are offered first (#40774): the unit system of the standard parts follows the
+/// design's units, threads are ISO metric in every design, and sheet metal takes the design's rule,
+/// or the built-in one, whose thickness is the same in every unit.
+#[test]
+fn new_parts_list_what_their_tools_start_on() {
+    use StandardArea::{NewFasteners, NewSheetThickness, NewThreads};
+    let sheet = |r: &StandardsResult| r.standards.iter().find(|s| s.area == NewSheetThickness).and_then(|s| s.rule.clone());
+    for (units, system) in [("mm", "metric"), ("cm", "metric"), ("m", "metric"), ("in", "inch"), ("ft", "inch")] {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": units}));
+        let r = read_all(&mut s);
+        assert_eq!(rows(&r, NewFasteners), [(Some(system), None, StandardSource::Units, None)], "{units}");
+        assert_eq!(rows(&r, NewThreads), [(Some("iso_metric_coarse"), None, StandardSource::Fixed, None)], "{units}");
+        assert_eq!(rows(&r, NewSheetThickness), [(Some("2.5 mm"), None, StandardSource::BuiltIn, None)], "{units}");
+        assert_eq!(sheet(&r).as_deref(), Some("Steel (mm)"));
+        assert!(run(&mut s, "parts.library", json!({}))["families"].as_array().unwrap().iter().any(|f| f["system"] == system));
+    }
+    // The rule new sheet metal takes is the active one, and the first where none is.
+    let mut s = box_with_a_datum("in");
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thin", "thickness": "0.06 in", "bend_radius": "0.06 in"}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "thickness": "0.125 in", "bend_radius": "0.125 in", "active": true}));
+    run(&mut s, "drawing.create", json!({}));
+    let r = read_all(&mut s);
+    assert_eq!((rows(&r, NewSheetThickness), sheet(&r).as_deref()), (vec![(Some("0.125 in"), None, StandardSource::Chosen, None)], Some("Thick")));
+    assert_eq!(s.doc.sheet_rule(None).name, "Thick");
+    // They come last, after the drawings, and none has a finding.
+    let last: Vec<_> = r.standards.iter().rev().take(3).map(|s| (s.area, s.drawing.is_none())).collect();
+    assert_eq!(last, [(NewSheetThickness, true), (NewThreads, true), (NewFasteners, true)]);
+}
+
 /// It takes no parameters: an unknown one is refused when they are checked, ignored when not.
 #[test]
 fn it_takes_no_parameters() {

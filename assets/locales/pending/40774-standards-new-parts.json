@@ -1,0 +1,74 @@
+{
+  "en": {
+    "ui.standards.built_in": "Built in, until the design has a rule",
+    "ui.standards.fasteners": "Fasteners",
+    "ui.standards.fixed": "Fixed",
+    "ui.standards.new_parts": "First choice for new parts",
+    "ui.standards.open": "Open {place}",
+    "ui.standards.sheet_thickness": "Sheet thickness",
+    "ui.standards.threads_holes": "Threads and holes"
+  },
+  "ar": {
+    "ui.standards.built_in": "مدمج، إلى أن يكون للتصميم قاعدة",
+    "ui.standards.fasteners": "عناصر التثبيت",
+    "ui.standards.fixed": "ثابت",
+    "ui.standards.new_parts": "الخيار الأول للأجزاء الجديدة",
+    "ui.standards.open": "فتح {place}",
+    "ui.standards.sheet_thickness": "سُمك الصفيحة",
+    "ui.standards.threads_holes": "اللوالب والثقوب"
+  },
+  "de": {
+    "ui.standards.built_in": "Integriert, bis die Konstruktion eine Regel hat",
+    "ui.standards.fasteners": "Verbindungselemente",
+    "ui.standards.fixed": "Fest",
+    "ui.standards.new_parts": "Erste Wahl für neue Teile",
+    "ui.standards.open": "{place} öffnen",
+    "ui.standards.sheet_thickness": "Blechdicke",
+    "ui.standards.threads_holes": "Gewinde und Bohrungen"
+  },
+  "he": {
+    "ui.standards.built_in": "מובנה, עד שלתכן יהיה כלל",
+    "ui.standards.fasteners": "מחברים",
+    "ui.standards.fixed": "קבוע",
+    "ui.standards.new_parts": "בחירה ראשונה לחלקים חדשים",
+    "ui.standards.open": "פתיחת {place}",
+    "ui.standards.sheet_thickness": "עובי הפח",
+    "ui.standards.threads_holes": "הברגות וחורים"
+  },
+  "ja": {
+    "ui.standards.built_in": "内蔵（デザインにルールができるまで）",
+    "ui.standards.fasteners": "締結部品",
+    "ui.standards.fixed": "固定",
+    "ui.standards.new_parts": "新しい部品で最初に使う規格",
+    "ui.standards.open": "{place}を開く",
+    "ui.standards.sheet_thickness": "板厚",
+    "ui.standards.threads_holes": "ねじと穴"
+  },
+  "ko": {
+    "ui.standards.built_in": "내장, 설계에 규칙이 생길 때까지",
+    "ui.standards.fasteners": "체결 부품",
+    "ui.standards.fixed": "고정",
+    "ui.standards.new_parts": "새 부품의 기본 선택",
+    "ui.standards.open": "{place} 열기",
+    "ui.standards.sheet_thickness": "판 두께",
+    "ui.standards.threads_holes": "나사산과 구멍"
+  },
+  "vi": {
+    "ui.standards.built_in": "Có sẵn, đến khi thiết kế có quy tắc",
+    "ui.standards.fasteners": "Chi tiết lắp xiết",
+    "ui.standards.fixed": "Cố định",
+    "ui.standards.new_parts": "Lựa chọn đầu tiên cho chi tiết mới",
+    "ui.standards.open": "Mở {place}",
+    "ui.standards.sheet_thickness": "Chiều dày tấm",
+    "ui.standards.threads_holes": "Ren và lỗ"
+  },
+  "zh": {
+    "ui.standards.built_in": "内置，直到设计有自己的规则",
+    "ui.standards.fasteners": "紧固件",
+    "ui.standards.fixed": "固定",
+    "ui.standards.new_parts": "新零件的首选",
+    "ui.standards.open": "打开{place}",
+    "ui.standards.sheet_thickness": "板材厚度",
+    "ui.standards.threads_holes": "螺纹和孔"
+  }
+}

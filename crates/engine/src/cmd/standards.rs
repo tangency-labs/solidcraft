@@ -1,7 +1,8 @@
 //! `document.standards` (#40774): which standard each part of the design reads by, where that comes
 //! from, and what doesn't match. Each answer is the rule's own that uses it: the model's tolerances
 //! as [`Annotations::standard_in_use`] reads them, a drawing's as [`Drawing::gdt_standard_in_use`]
-//! and [`Drawing::drafting_profile`] do, the welds' as each weld keeps them. Nothing is changed.
+//! and [`Drawing::drafting_profile`] do, the welds' as each weld keeps them, and what new parts are
+//! offered first as the tools that make them choose it. Nothing is changed.
 //!
 //! [`Annotations::standard_in_use`]: solidcraft_doc::annotations::Annotations::standard_in_use
 //! [`Drawing::gdt_standard_in_use`]: solidcraft_doc::drawing::Drawing::gdt_standard_in_use
@@ -14,6 +15,7 @@ use solidcraft_doc::annotations::AnnotationPlane;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::view::ResolvedView;
 use solidcraft_doc::drawing::weld::{AWS_PROFILE, drawn_convention};
+use solidcraft_doc::thread_forms::default_series;
 use solidcraft_doc::weld_tolerance::Family;
 use solidcraft_doc::{Document, ids};
 use solidcraft_geom::cell::Projection;
@@ -21,6 +23,7 @@ use solidcraft_geom::gdt::Standard;
 
 use super::CommandSpec;
 use super::drawing_manual_weld::standard_word as convention_word;
+use super::parts::first_part_system;
 use crate::drawing_view::{Choice, DrawnView, Filter, ViewSessions, copy_for};
 use crate::schema::drawing_gdt::standard_word;
 use crate::schema::standards::{StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsParams, StandardsResult};
@@ -37,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STANDARDS, "Standards",
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<StandardsResult>)
-    .params("→ {standards: [{area, value, edition, source, component?, drawing?, welds?}], findings: [{kind, drawing, value, against, components?, weld_symbols?, why, fix}]}: which standard each part of the design reads by. area is one of model_tolerances, weld_symbols, weld_limits, then for each drawing drawing_tolerances, drawing_numbers, drawing_projection and, when it has any, drawing_weld_symbols. source says where the value comes from: chosen (saved with the design, the weld or the drawing), units (the design's units), paper (the size of the drawing's first sheet), tolerances (the drawing's tolerances), numbers (the drawing's numbers), symbols (the welds' symbols) or preference (the design has none, value is null: a new weld takes the person's preference). A model_tolerances row with no component applies to every component that has no row of its own. findings lists what doesn't match: drawing_differs_from_model (the model has tolerances or dimensions that read by another standard than the drawing that draws them; a component that the drawing's views leave out isn't compared, a view of another configuration is compared with that configuration's parts, its overlays with the parts of theirs, and a drawing with no view yet is compared with every component), numbers_differ_from_tolerances (a drawing writes its numbers by one standard and its tolerances by another) and weld_symbols_differ_from_model (a drawing draws weld symbols, listed in weld_symbols, to another standard than the design's welds). To change one: annotation.standard, weld.standard, drawing.gdt.standard, drawing.set. Read-only.")];
+    .params("→ {standards: [{area, value, edition, source, component?, drawing?, welds?, rule?}], findings: [{kind, drawing, value, against, components?, weld_symbols?, why, fix}]}: which standard each part of the design reads by. area is one of model_tolerances, weld_symbols, weld_limits, then for each drawing drawing_tolerances, drawing_numbers, drawing_projection and, when it has any, drawing_weld_symbols, then what is offered first for new parts: new_fasteners (metric or inch), new_threads (the series a thread or a tapped hole starts on) and new_sheet_thickness (from the sheet metal rule named in rule). source says where the value comes from: chosen (saved with the design, the weld or the drawing), units (the design's units), paper (the size of the drawing's first sheet), tolerances (the drawing's tolerances), numbers (the drawing's numbers), symbols (the welds' symbols), preference (the design has none, value is null: a new weld takes the person's preference), built_in (the design has no sheet metal rule yet, so SolidCraft's own applies) or fixed (SolidCraft has one only). A model_tolerances row with no component applies to every component that has no row of its own. findings lists what doesn't match: drawing_differs_from_model (the model has tolerances or dimensions that read by another standard than the drawing that draws them; a component that the drawing's views leave out isn't compared, a view of another configuration is compared with that configuration's parts, its overlays with the parts of theirs, and a drawing with no view yet is compared with every component), numbers_differ_from_tolerances (a drawing writes its numbers by one standard and its tolerances by another) and weld_symbols_differ_from_model (a drawing draws weld symbols, listed in weld_symbols, to another standard than the design's welds). To change one: annotation.standard, weld.standard, drawing.gdt.standard, drawing.set, document.units, sheet.manage_rules. Read-only.")];
 
 fn standards(s: &mut Session, p: &Value) -> Result<Value> {
     let StandardsParams {} = crate::schema::read(STANDARDS, p)?;
@@ -57,12 +60,13 @@ fn read(s: &Session) -> StandardsResult {
         findings.extend(numbers_differ(d));
         findings.extend(weld_symbols_differ(doc, d));
     }
+    standards.extend(new_parts(doc));
     StandardsResult { standards, findings, param_warnings: Vec::new() }
 }
 
 fn row(area: StandardArea, value: Option<&str>, edition: Option<&str>, source: StandardSource) -> StandardInUse {
     let text = |t: Option<&str>| t.filter(|t| !t.is_empty()).map(str::to_owned);
-    StandardInUse { area, value: text(value), edition: text(edition), source, component: None, drawing: None, welds: Vec::new() }
+    StandardInUse { area, value: text(value), edition: text(edition), source, component: None, drawing: None, welds: Vec::new(), rule: None }
 }
 
 fn tolerances_edition(standard: Standard) -> &'static str {
@@ -173,6 +177,19 @@ fn drawing(d: &Drawing) -> Vec<StandardInUse> {
     out.extend(drawn_weld_symbols(d).into_keys().map(|word| row(StandardArea::DrawingWeldSymbols, Some(word), Some(symbols_edition(word)), Numbers)));
     let id = ids::encode(d.id);
     out.into_iter().map(|row| StandardInUse { drawing: Some(id.clone()), ..row }).collect()
+}
+
+/// What is offered first for new parts, each by the choice its tool makes: Insert Part's unit
+/// system, the series a Thread or a tapped Hole starts on, and the rule new sheet metal takes.
+fn new_parts(doc: &Document) -> [StandardInUse; 3] {
+    let series = serde_json::to_value(default_series()).ok();
+    let rule = doc.sheet_rule(None);
+    let source = if doc.sheet.rules.is_empty() { StandardSource::BuiltIn } else { StandardSource::Chosen };
+    [
+        row(StandardArea::NewFasteners, Some(first_part_system(&doc.units)), None, StandardSource::Units),
+        row(StandardArea::NewThreads, series.as_ref().and_then(Value::as_str), None, StandardSource::Fixed),
+        StandardInUse { rule: Some(rule.name), ..row(StandardArea::NewSheetThickness, Some(&rule.thickness), None, source) },
+    ]
 }
 
 /// The standards `d` draws its weld symbols to, each with the symbols drawn to it.

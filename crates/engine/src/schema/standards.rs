@@ -28,6 +28,15 @@ pub enum StandardArea {
     DrawingProjection,
     /// The weld symbols placed on a drawing. `value`: as weld_symbols.
     DrawingWeldSymbols,
+    /// The unit system Insert Part lists the standard parts of first. `value`: metric or inch, as
+    /// `parts.library` gives a family's `system`.
+    NewFasteners,
+    /// The series a new thread or tapped hole starts on. `value`: the series' id, such as
+    /// iso_metric_coarse.
+    NewThreads,
+    /// The thickness new sheet metal starts with: that of the rule it takes when it names none
+    /// (`rule`). `value`: the thickness as the rule has it, such as 2.5 mm.
+    NewSheetThickness,
 }
 
 /// Where a standard comes from.
@@ -48,6 +57,10 @@ pub enum StandardSource {
     Symbols,
     /// The design has none: a new weld takes the person's preference, which is not in the design.
     Preference,
+    /// The design has none yet: SolidCraft's own applies until it does.
+    BuiltIn,
+    /// SolidCraft has one only: nothing in the design changes it.
+    Fixed,
 }
 
 /// One area and the standard it reads by.
@@ -71,6 +84,9 @@ pub struct StandardInUse {
     /// The welds it applies to, when it doesn't apply to all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub welds: Vec<u64>,
+    /// The sheet metal rule the value is from, for `new_sheet_thickness`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
 }
 
 /// What doesn't match.
@@ -111,7 +127,8 @@ pub struct StandardFinding {
 /// What `document.standards` returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StandardsResult {
-    /// The design's areas first, then each drawing's, in the drawings' order.
+    /// The design's areas first, then each drawing's, in the drawings' order, then what is offered
+    /// first for new parts (`new_fasteners`, `new_threads`, `new_sheet_thickness`).
     pub standards: Vec<StandardInUse>,
     /// What doesn't match, in the drawings' order.
     pub findings: Vec<StandardFinding>,

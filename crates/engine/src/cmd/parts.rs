@@ -1180,6 +1180,12 @@ fn default_inch_length(d: f64) -> f64 {
     inch_lengths().into_iter().find(|l| *l >= 2.5 * d - 1e-9).unwrap_or(8.0 * INCH)
 }
 
+/// The unit system whose standard parts a design with these units is offered first: `inch` for a
+/// design in inches or feet, else `metric`, as `parts.library` gives a family's `system`.
+pub fn first_part_system(units: &str) -> &'static str {
+    if matches!(solidcraft_doc::display_units::unit_scale(units).1, "in" | "ft") { "inch" } else { "metric" }
+}
+
 fn is_inch(family: &str) -> bool {
     matches!(family, "hex_cap_screw_inch" | "hex_nut_inch" | "washer_sae" | "washer_uss")
 }

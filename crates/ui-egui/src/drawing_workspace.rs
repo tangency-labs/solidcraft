@@ -259,6 +259,26 @@ pub(crate) fn show_drawing_file(app: &mut SolveApp, id: u64) {
     }
 }
 
+/// Shows drawing `id` as [`show_drawing_file`] does, unless it is shown already, and whether it is.
+pub(crate) fn show_drawing(app: &mut SolveApp, id: u64) -> bool {
+    let shown = |app: &SolveApp| active(app) && app.session.open_drawing == Some(id);
+    if !shown(app) {
+        show_drawing_file(app, id);
+    }
+    shown(app)
+}
+
+/// Sheet Settings on drawing `id`'s first sheet.
+pub(crate) fn open_first_sheet_settings(app: &mut SolveApp, id: u64) {
+    if !show_drawing(app, id) {
+        return;
+    }
+    if let Some(sheet) = app.session.doc.drawing(id).and_then(|d| d.sheets.first()).map(|sheet| sheet.id) {
+        select_sheet(app, sheet);
+    }
+    start(app, "drawing.sheet.set");
+}
+
 /// New drawing…: closes the open drawing, which stays in the design, so the setup page shows to
 /// make another; its Back opens the drawing left again.
 pub(crate) fn new_drawing(app: &mut SolveApp) {

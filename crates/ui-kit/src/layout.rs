@@ -1441,6 +1441,31 @@ pub fn copy_cell(ui: &mut Ui, value: &str, name: &str, mono: bool, hint: &str) -
     copied
 }
 
+/// A value cell that opens the place its value is set at. It is underlined, so its colour is not the
+/// only cue. Its tooltip is `hint`, with the whole value only if the cell clips it; `name` is what it
+/// reads as, the value with what it is ("Unit system: Inch"). Enter or Space opens it, as a click does,
+/// and it scrolls into view when it takes the focus.
+/// Tokens: `form_primary, card_fill, form_ink, font_label, radius_sm`.
+pub fn link_cell(ui: &mut Ui, value: &str, name: &str, hint: &str) -> Response {
+    let t = Tokens::get();
+    let ink = ink_on(&t, t.card_fill, t.form_primary, 4.5);
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::click());
+    let font = egui::FontId::proportional(t.font_label);
+    let size = ui.painter().layout_no_wrap(value.to_owned(), font.clone(), ink).size();
+    let elided = super::text::paint_text_elided(ui, rect, value, font, ink, false);
+    let line = egui::Stroke::new(if response.hovered() { 2.0 } else { 1.0 }, ink);
+    ui.painter().hline(rect.left()..=(rect.left() + size.x).min(rect.right()), rect.center().y + size.y / 2.0, line);
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, ink), egui::StrokeKind::Inside);
+    }
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    solidcraft_ui_registry::publish_target(&format!("dialog:cell:{value}"), rect);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(if elided { format!("{value}\n{hint}") } else { hint.to_owned() })
+}
+
 fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellTooltip<'_>) -> Response {
     if super::settings_search::querying(ui) {
         let heading = matches!(style, Text::Heading(_));

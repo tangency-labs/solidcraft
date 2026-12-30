@@ -530,6 +530,10 @@ scenario identity, but owns its single tooltip: the action hint alone when the
 name fits, or the full name followed by the hint when it is clipped. Use it instead
 of adding a second hover tooltip to `Text::NameCell`.
 
+`link_cell(ui, value, name, hint)` is a cell whose value opens the place it is set at: the
+underlined value in the primary ink, with the same single tooltip and `dialog:cell:TEXT` identity.
+It takes keyboard focus and reads as a button named `name`.
+
 Examples:
 
 ```rust

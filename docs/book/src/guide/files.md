@@ -903,12 +903,20 @@ standard it says where it comes from: set in the design or the drawing, or taken
 units, from the paper size of a drawing's first sheet, or from another line of the list. A component
 with a standard of its own has its own line.
 
+**First choice for new parts** lists what the tools for new parts start on: the unit system of the
+standard parts Insert Part shows first, which follows the design's units, the series of a new thread
+or tapped hole, which is ISO metric coarse in every design, and the thickness of new sheet metal,
+from the design's sheet metal rule or, in a design without one, from the built-in rule.
+
 What doesn't match stands at the top. A new inch design reads its model by ASME, but a new drawing
 starts on ISO A3 paper and reads by ISO: with a dimension, a datum or a tolerance on the model, the
 window says so. It also says when a drawing's number style and its tolerances follow different
 standards, and when a drawing's weld symbols differ from the design's welds.
 
-The window only shows the standards. **Open Drawing** goes to a drawing; `annotation.standard`,
+The window only shows the standards. An underlined value opens the place where it is set: the
+design's units, the Standard of a feature control frame, a weld, Sheet Settings, Drawing Settings,
+Sheet Metal Rules or Preferences. A value that isn't underlined has no such place: it is fixed, or
+only a command sets it. **Open Drawing** goes to a drawing; `annotation.standard`,
 `weld.standard`, `drawing.gdt.standard` and `drawing.set` change them. Scripts and agents read the
 same list with `document.standards`. The names and editions say which rules SolidCraft follows; they
 don't certify that a design meets a standard.

@@ -1617,6 +1617,13 @@ pub(crate) fn open_import_limit(app: &mut SolveApp) {
     app.status = None;
 }
 
+/// Preferences › Design at the standard new welds take.
+pub(crate) fn open_weld_standard(app: &mut SolveApp) {
+    let label = tr!(app, "ui.weld.standard").to_string();
+    open_at(app, PAGE_DESIGN);
+    prefs_window::open_result(app, PAGE_DESIGN, &label, "prefs");
+}
+
 /// Preferences › Layout with its Save as popover open, as the tile's click opens it.
 pub(crate) fn open_save_layout(app: &mut SolveApp) {
     app.prefs_window.shell.clear_search();
