@@ -571,7 +571,7 @@ impl<'a> ExactSketchCurves<'a> {
 
     /// Whether [`Self::find_free_form`] can find any curve.
     pub(crate) fn has_free_form(&self) -> bool {
-        !self.free_form.is_empty()
+        !self.free_form.is_empty() || self.splines.is_some()
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
@@ -665,9 +665,10 @@ impl ExactSketchCurves<'_> {
             .collect()
     }
 
-    /// Whether there is no curve to match at all: a sketch of more than 2,000 curves has none here.
+    /// Whether there is no curve to match at all: a sketch of more than 2,000 curves has none here, unless its
+    /// fit splines are looked for ([`Self::for_extrude`]).
     pub(crate) fn is_empty(&self) -> bool {
-        self.segments.is_empty() && self.free_form.is_empty()
+        self.segments.is_empty() && !self.has_free_form()
     }
 
     /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
