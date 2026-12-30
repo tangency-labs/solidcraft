@@ -993,9 +993,13 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
     use solidcraft_engine::geom::drawing_sheet::FrameField;
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return false };
     let record = drawing.sheets.iter().find(|record| record.id == sheet);
-    let frame: Option<FrameField> = record
-        .and_then(|record| drawing.sheet_border_layout(record).ok().flatten())
-        .and_then(|layout| layout.frame_fields().into_iter().find(|field| field.rect.contains(point)));
+    let frame: Option<FrameField> = record.and_then(|record| {
+        let layout = drawing.sheet_border_layout(record).ok().flatten()?;
+        let field = layout.frame_fields().into_iter().find(|field| field.rect.contains(point))?;
+        // The duplicate designation is a frame field too, but editing it still names a title-block
+        // text cell: without one, offer no editor rather than sending an override validation refuses.
+        solidcraft_engine::doc::drawing::fields::overridable(record.title_block.as_ref(), layout.gost_2_104, field.name).then_some(field)
+    });
     let (name, title, target, cells) = if let Some(field) = frame {
         (
             field.name.to_string(),
@@ -2265,11 +2269,22 @@ mod tests {
         let field = layout.frame_fields().into_iter().find(|field| field.name == "frame_first_used").unwrap();
         let gost_overrides = record.title_block_overrides.clone();
         assert!(edit_title_cell(&mut h.app, sheet, field.rect.center(), egui::Pos2::ZERO));
-        assert_eq!(
-            crate::dim_view::sheet_editing(),
-            Some(crate::dim_view::SheetText::FrameCell { sheet, cell: "frame_first_used".into() })
-        );
+        assert_eq!(crate::dim_view::sheet_editing(), Some(crate::dim_view::SheetText::FrameCell { sheet, cell: "frame_first_used".into() }));
         assert_eq!(h.app.session.drawing("test").unwrap().sheets[0].title_block_overrides, gost_overrides, "opening the box types nothing");
+        crate::dim_view::cancel();
+        // Without a title block the duplicate designation has nowhere to store an override:
+        // its frame field is not offered, while the seven independent frame values remain editable.
+        h.app.run("drawing.sheet.set", json!({"sheet":"Sheet 1","title_block":null})).unwrap();
+        let drawing = h.app.session.drawing("test").unwrap().clone();
+        let record = &drawing.sheets[0];
+        let layout = drawing.sheet_border_layout(record).unwrap().unwrap();
+        let fields = layout.frame_fields();
+        let duplicate = fields.iter().find(|field| field.name == "identification_number").unwrap();
+        assert!(!edit_title_cell(&mut h.app, sheet, duplicate.rect.center(), egui::Pos2::ZERO));
+        assert!(crate::dim_view::sheet_editing().is_none());
+        let independent = fields.iter().find(|field| field.name == "frame_first_used").unwrap();
+        assert!(edit_title_cell(&mut h.app, sheet, independent.rect.center(), egui::Pos2::ZERO));
+        assert_eq!(crate::dim_view::sheet_editing(), Some(crate::dim_view::SheetText::FrameCell { sheet, cell: "frame_first_used".into() }));
         crate::dim_view::cancel();
     }
 

@@ -674,41 +674,39 @@ impl SheetLayout {
             return out;
         }
         let d = self.drawing_border;
-        if d.size().x >= GOST_DUPLICATE_WIDTH_MM && d.size().y >= GOST_DUPLICATE_HEIGHT_MM {
+        if let Some(rect) = cad_geom::drawing_frame::upper_left_cell(d, GOST_DUPLICATE_WIDTH_MM, GOST_DUPLICATE_HEIGHT_MM) {
             out.push(FrameField {
                 name: "identification_number",
                 caption: "Обозначение документа",
-                rect: Aabb2 {
-                    min: Vec2::new(d.min.x, d.max.y - GOST_DUPLICATE_HEIGHT_MM),
-                    max: Vec2::new(d.min.x + GOST_DUPLICATE_WIDTH_MM, d.max.y),
-                },
+                rect,
                 cap_mm: GOST_DUPLICATE_CAP_MM,
                 angle: std::f64::consts::PI,
                 along_mm: GOST_DUPLICATE_WIDTH_MM,
                 across_mm: GOST_DUPLICATE_HEIGHT_MM,
             });
         }
-        let value = |min: Vec2, max: Vec2, height: f64, caption: &'static str, name: &'static str| FrameField {
-            name,
-            caption,
-            rect: Aabb2 { min, max },
-            cap_mm: GOST_COLUMN_CAP_MM,
-            angle: std::f64::consts::FRAC_PI_2,
-            along_mm: height,
-            across_mm: GOST_VALUE_COLUMN_MM,
-        };
-        let (x0, x1) = (d.min.x - GOST_VALUE_COLUMN_MM, d.min.x);
-        let mut y = d.max.y;
-        for &(caption, name, height) in &GOST_TOP_CELLS {
-            let low = y - height;
-            out.push(value(Vec2::new(x0, low), Vec2::new(x1, y), height, caption, name));
-            y = low;
+        let columns = gost_columns(d);
+        for (rect, (caption, name, height)) in columns.top.iter().map(|column| column.value).zip(GOST_TOP_CELLS) {
+            out.push(FrameField {
+                name,
+                caption,
+                rect,
+                cap_mm: GOST_COLUMN_CAP_MM,
+                angle: std::f64::consts::FRAC_PI_2,
+                along_mm: height,
+                across_mm: GOST_VALUE_COLUMN_MM,
+            });
         }
-        let mut y = d.min.y;
-        for &(caption, name, height) in &GOST_BOTTOM_CELLS {
-            let high = y + height;
-            out.push(value(Vec2::new(x0, y), Vec2::new(x1, high), height, caption, name));
-            y = high;
+        for (rect, (caption, name, height)) in columns.bottom.iter().map(|column| column.value).zip(GOST_BOTTOM_CELLS) {
+            out.push(FrameField {
+                name,
+                caption,
+                rect,
+                cap_mm: GOST_COLUMN_CAP_MM,
+                angle: std::f64::consts::FRAC_PI_2,
+                along_mm: height,
+                across_mm: GOST_VALUE_COLUMN_MM,
+            });
         }
         out
     }
@@ -724,6 +722,9 @@ impl SheetLayout {
     /// the sides labelled would carry more than [`MAX_FRAME_LABELS`], are left out.
     pub fn frame_labels(&self) -> Vec<FrameLabel> {
         let mut out = Vec::new();
+        if self.gost_2_104 {
+            self.gost_frame_labels(&mut out);
+        }
         if !self.zone_labels {
             return out;
         }
@@ -766,9 +767,6 @@ impl SheetLayout {
         if room >= SIZE_CAP_MM + 2.0 * CLEAR_MM && !self.size_label.is_empty() {
             let at = Vec2::new(d.min.x + 2.0, room / 2.0);
             out.push(FrameLabel { text: self.size_label.clone(), at, cap_mm: SIZE_CAP_MM, align: LabelAlign::Left, angle: 0.0 });
-        }
-        if self.gost_2_104 {
-            self.gost_frame_labels(&mut out);
         }
         out
     }
@@ -823,28 +821,18 @@ impl SheetLayout {
             }
         }
         if self.gost_2_104 {
-            let cells = gost_label_cells(d);
-            let (left, split) = (d.min.x - GOST_COLUMNS_MM, d.min.x - GOST_VALUE_COLUMN_MM);
-            let (top_low, top_high) = (cells[1].0.min.y, cells[0].0.max.y);
-            let (bottom_low, bottom_high) = (d.min.y, cells[cells.len() - 1].0.max.y);
-            for r in [
-                Aabb2 { min: Vec2::new(left, top_low), max: Vec2::new(d.min.x, top_high) },
-                Aabb2 { min: Vec2::new(left, bottom_low), max: Vec2::new(d.min.x, bottom_high) },
-            ] {
+            let columns = gost_columns(d);
+            let corner = cad_geom::drawing_frame::upper_left_cell(d, GOST_DUPLICATE_WIDTH_MM, GOST_DUPLICATE_HEIGHT_MM);
+            let rules = cad_geom::drawing_frame::edge_rules(d, &columns, corner);
+            for r in rules.outlines {
                 grid.push(outline(r, self.drawing_border_line_mm));
             }
             let cell_line = self.drawing_border_line_mm / 2.0;
-            grid.push(line(Vec2::new(split, top_low), Vec2::new(split, top_high), cell_line));
-            grid.push(line(Vec2::new(split, bottom_low), Vec2::new(split, bottom_high), cell_line));
-            grid.push(line(Vec2::new(left, cells[1].0.max.y), Vec2::new(d.min.x, cells[1].0.max.y), cell_line));
-            for cell in &cells[2..cells.len() - 1] {
-                grid.push(line(Vec2::new(left, cell.0.max.y), Vec2::new(d.min.x, cell.0.max.y), cell_line));
+            for [a, b] in rules.dividers {
+                grid.push(line(a, b, cell_line));
             }
-            if d.size().x >= GOST_DUPLICATE_WIDTH_MM && d.size().y >= GOST_DUPLICATE_HEIGHT_MM {
-                let right = d.min.x + GOST_DUPLICATE_WIDTH_MM;
-                let low = d.max.y - GOST_DUPLICATE_HEIGHT_MM;
-                grid.push(line(Vec2::new(right, low), Vec2::new(right, d.max.y), self.drawing_border_line_mm));
-                grid.push(line(Vec2::new(d.min.x, low), Vec2::new(right, low), self.drawing_border_line_mm));
+            for [a, b] in rules.border_dividers {
+                grid.push(line(a, b, self.drawing_border_line_mm));
             }
         }
         let centring = self.centring_marks.iter().map(|&[a, b]| line(a, b, self.drawing_border_line_mm)).collect();
@@ -860,6 +848,7 @@ impl SheetLayout {
 /// GOST 2.104's additional columns, left to right: a 5 mm caption column and a 7 mm column for the
 /// entries, immediately left of the drawing border.
 const GOST_COLUMNS_MM: f64 = 12.0;
+const GOST_CAPTION_COLUMN_MM: f64 = 5.0;
 const GOST_VALUE_COLUMN_MM: f64 = 7.0;
 /// The caption height and the height both column groups need beside the drawing border.
 const GOST_COLUMN_CAP_MM: f64 = 2.5;
@@ -873,8 +862,7 @@ const GOST_DUPLICATE_HEIGHT_MM: f64 = 14.0;
 const GOST_DUPLICATE_CAP_MM: f64 = 5.0;
 /// From the top of the drawing border down: the two cells of the upper group, each with its caption,
 /// value key and height.
-const GOST_TOP_CELLS: [(&str, &str, f64); 2] =
-    [("Перв. примен.", "frame_first_used", 60.0), ("Справ. №", "frame_reference_number", 60.0)];
+const GOST_TOP_CELLS: [(&str, &str, f64); 2] = [("Перв. примен.", "frame_first_used", 60.0), ("Справ. №", "frame_reference_number", 60.0)];
 /// From the bottom of the drawing border up: the five cells of the lower group.
 const GOST_BOTTOM_CELLS: [(&str, &str, f64); 5] = [
     ("Инв. № подл.", "frame_original_inventory_number", 25.0),
@@ -895,25 +883,24 @@ pub fn gost_frame_field_names() -> impl Iterator<Item = &'static str> {
     GOST_TOP_CELLS.iter().chain(GOST_BOTTOM_CELLS.iter()).map(|(_, key, _)| *key)
 }
 
+/// The value and caption cells of GOST 2.104's additional columns, laid out beside `d`.
+fn gost_columns(d: Aabb2) -> cad_geom::drawing_frame::EdgeColumns {
+    let top = GOST_TOP_CELLS.map(|(_, _, height)| height);
+    let bottom = GOST_BOTTOM_CELLS.map(|(_, _, height)| height);
+    cad_geom::drawing_frame::edge_columns(d, GOST_CAPTION_COLUMN_MM, GOST_VALUE_COLUMN_MM, &top, &bottom)
+}
+
 /// The caption cells of GOST 2.104's additional columns, their rectangles in sheet millimetres:
 /// the upper group from the top down, then the lower group from the bottom up.
 fn gost_label_cells(d: Aabb2) -> Vec<(Aabb2, &'static str)> {
-    let x0 = d.min.x - GOST_COLUMNS_MM;
-    let x1 = d.min.x - GOST_VALUE_COLUMN_MM;
-    let mut cells = Vec::with_capacity(GOST_TOP_CELLS.len() + GOST_BOTTOM_CELLS.len());
-    let mut y = d.max.y;
-    for &(text, _, height) in &GOST_TOP_CELLS {
-        let low = y - height;
-        cells.push((Aabb2 { min: Vec2::new(x0, low), max: Vec2::new(x1, y) }, text));
-        y = low;
-    }
-    let mut y = d.min.y;
-    for &(text, _, height) in &GOST_BOTTOM_CELLS {
-        let high = y + height;
-        cells.push((Aabb2 { min: Vec2::new(x0, y), max: Vec2::new(x1, high) }, text));
-        y = high;
-    }
-    cells
+    let columns = gost_columns(d);
+    columns
+        .top
+        .iter()
+        .map(|column| column.caption)
+        .zip(GOST_TOP_CELLS.map(|(text, _, _)| text))
+        .chain(columns.bottom.iter().map(|column| column.caption).zip(GOST_BOTTOM_CELLS.map(|(text, _, _)| text)))
+        .collect()
 }
 
 /// `r`'s outline, anticlockwise from its lower-left corner.

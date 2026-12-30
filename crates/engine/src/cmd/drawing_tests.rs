@@ -1102,6 +1102,28 @@ fn a_drawings_tangent_edges_reach_its_views_and_its_templates() {
     assert!(refused(&mut s, "drawing.set", json!({"tangent_edges": "thin"})).contains("thin"));
 }
 
+/// Saving a GOST template with a frame override and creating from it with only the border changed
+/// to ISO drops the now-incompatible frame value instead of refusing the drawing.
+#[test]
+fn creating_from_a_gost_template_with_only_an_iso_border_drops_frame_overrides() {
+    let folder = Folder::new("drawing-gost-template-iso-border");
+    let (mut s, _) = crate::cmd::drawing_view::tests::three_views();
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 1", "border": "gost", "title_block": "gost-form-1", "title_block_overrides": {
+            "frame_first_used": "24-117"
+        }}),
+    );
+    let path = folder.path("gost-a3.scdwgt");
+    run(&mut s, "drawing.template.save", json!({"path": path}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.create", json!({"template": path, "first_sheet_border": "iso"}));
+    let drawing = open_one(&s);
+    assert_eq!(drawing.sheets[0].border, Some(solidcraft_geom::drawing_sheet::DrawingBorderProfile::iso()));
+    assert_eq!(drawing.sheets[0].title_block_overrides.get("frame_first_used"), None);
+}
+
 const LINE_GROUP_REFUSED: &str = "`line_group` must be one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2";
 
 /// A line group that isn't one of ISO 128's is refused in one wording, after its key, whether the

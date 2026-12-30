@@ -456,8 +456,7 @@ fn place_lines_in(
         HAlign::Right => max.x,
     };
     let y = if middle {
-        let last_offset = lines.saturating_sub(1) as f64 * pitch_mm;
-        value_box.center().y + (cap_mm + last_offset) / 2.0 - cap_mm
+        cad_geom::label_place::middle_baseline_y(value_box.center().y, lines, cap_mm, pitch_mm)
     } else if lines == 1 && !wrap {
         value_box.center().y - cap_mm / 2.0
     } else {

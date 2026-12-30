@@ -152,14 +152,16 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
             serde_json::from_value::<Orientation>(orientation.clone()).map_err(|_| bad(cmd, "`orientation` is landscape or portrait"))?;
     }
     if let Some(border) = p.get("border") {
-        // A standard border replaces the whole profile; the margins and filing flag below edit it after.
+        // A standard border replaces the whole profile; set_border below then applies any margin or filing edits.
         sheet.border = Some(match border.as_str() {
             Some("iso") => DrawingBorderProfile::iso(),
             Some("gost") => gost::border(),
             _ => return Err(bad(cmd, "`border` is \"iso\" or \"gost\"")),
         });
     }
-    let mut lost = match p.get("title_block") {
+    // Margins and filing change the frame layout the title block and overrides are checked against.
+    set_border(cmd, sheet, p)?;
+    let lost = match p.get("title_block") {
         None => Vec::new(),
         Some(Value::Null) => sheet.set_title_block(None),
         Some(Value::String(name)) if let Some(block) = template::named_block(name) => sheet.set_title_block(Some(block)),
@@ -168,14 +170,6 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
             sheet.set_title_block(Some(block))
         }
     };
-    if !sheet.gost_frame() {
-        let dropped: Vec<String> =
-            sheet.title_block_overrides.keys().filter(|name| solidcraft_geom::drawing_sheet::is_gost_frame_field(name)).cloned().collect();
-        for name in &dropped {
-            sheet.title_block_overrides.remove(name);
-        }
-        lost.extend(dropped);
-    }
     match p.get("title_block_overrides") {
         None => {}
         Some(Value::Null) => sheet.title_block_overrides.clear(),
@@ -261,7 +255,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     check_documents(s, cmd, p)?;
     let record = s.drawing(cmd)?.clone();
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
-    s.edit_drawing(cmd, |d| {
+    let lost = s.edit_drawing(cmd, |d| {
         let after = if p.get("after").is_some() { sheet_at(cmd, d, p, "after")? } else { d.sheets.len().saturating_sub(1) };
         let model = d.sheets.get(after).ok_or_else(|| bad(cmd, "the drawing has no sheet to follow"))?;
         let free = (d.sheets.len() + 1..).map(|n| format!("Sheet {n}")).find(|name| d.sheets.iter().all(|s| s.name != *name)).unwrap_or_default();
@@ -280,7 +274,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         {
             sheet.set_title_block(Some(block));
         }
-        apply(cmd, &mut sheet, p)?;
+        let mut lost = apply(cmd, &mut sheet, p)?;
         // Typed entries common to both GOST forms travel to the new sheet with the design's own
         // fields. Per-sheet data and an explicit override list in this call are its own.
         let same_forms = gost::is_gost_block(model.title_block.as_ref()) && gost::is_gost_block(sheet.title_block.as_ref());
@@ -289,18 +283,35 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let target_frame = sheet.gost_frame();
             for (cell, text) in &model.title_block_overrides {
                 let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
-                if cell != "sheet"
-                    && fields::overridable(sheet.title_block.as_ref(), target_frame, cell)
-                    && (same_forms || (frame && shared_frame))
-                {
+                if cell != "sheet" && fields::overridable(sheet.title_block.as_ref(), target_frame, cell) && (same_forms || (frame && shared_frame)) {
                     sheet.title_block_overrides.insert(cell.clone(), text.clone());
                 }
             }
         }
+        lost.extend(drop_unsupported_frame_fields(&mut sheet));
         d.sheets.insert(after + 1, Arc::new(sheet));
-        Ok(())
+        Ok(lost)
     })?;
-    answer(s, cmd, Some(id), Vec::new(), Vec::new())
+    answer(s, cmd, Some(id), Vec::new(), lost)
+}
+
+/// Drops only GOST frame-value overrides the sheet can no longer show: neither its final title
+/// block has that text cell nor its final border lays out a GOST frame. Other overrides stay for
+/// validation to name, and a title block's own text cell with a frame field's name is kept.
+fn drop_unsupported_frame_fields(sheet: &mut Sheet) -> Vec<String> {
+    let gost_frame = sheet.gost_frame();
+    let dropped: Vec<String> = sheet
+        .title_block_overrides
+        .keys()
+        .filter(|name| {
+            solidcraft_geom::drawing_sheet::is_gost_frame_field(name) && !fields::overridable(sheet.title_block.as_ref(), gost_frame, name)
+        })
+        .cloned()
+        .collect();
+    for name in &dropped {
+        sheet.title_block_overrides.remove(name);
+    }
+    dropped
 }
 
 /// A partial edit of the existing border: keep its grid, marks, line and unedited sides.
@@ -343,8 +354,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let room = |s: &Sheet| (s.sheet, s.title_block.clone(), s.border.map(|b| b.laid_out_margins()));
         let was = room(sheet);
         let was_scale = sheet.scale;
-        let lost = apply(cmd, sheet, p)?;
-        set_border(cmd, sheet, p)?;
+        let mut lost = apply(cmd, sheet, p)?;
+        lost.extend(drop_unsupported_frame_fields(sheet));
         let synced: Vec<(String, Option<PaperText>)> = if gost::is_gost_block(sheet.title_block.as_ref()) || sheet.gost_frame() {
             match p.get("title_block_overrides") {
                 Some(Value::Null) => cleared.into_iter().map(|cell| (cell, None)).collect(),
@@ -420,11 +431,8 @@ fn sync_gost_overrides(d: &mut Drawing, from: usize, edits: &[(String, Option<Pa
         let sheet = Arc::make_mut(&mut d.sheets[at]);
         for (cell, value) in edits {
             let frame = solidcraft_geom::drawing_sheet::is_gost_frame_field(cell);
-            let allowed = if same_forms {
-                fields::overridable(sheet.title_block.as_ref(), target_frame, cell)
-            } else {
-                source_frame && target_frame && frame
-            };
+            let allowed =
+                if same_forms { fields::overridable(sheet.title_block.as_ref(), target_frame, cell) } else { source_frame && target_frame && frame };
             if !allowed {
                 continue;
             }

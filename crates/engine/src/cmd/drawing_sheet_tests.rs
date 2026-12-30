@@ -559,7 +559,8 @@ fn gost_later_sheets_take_form_2a_and_share_typed_fields() {
     assert_eq!(all[1].title_block_overrides.get("sheet"), Some(&PaperText::typed("7")));
     assert_eq!(all[0].title_block_overrides.get("frame_duplicate_inventory_number"), Some(&PaperText::typed("Дубль-2")));
     let read = run(&mut s, "drawing.inspect", json!({}));
-    let duplicate = read["sheets"][0]["frame_cells"].as_array().unwrap().iter().find(|field| field["name"] == "identification_number").unwrap().clone();
+    let duplicate =
+        read["sheets"][0]["frame_cells"].as_array().unwrap().iter().find(|field| field["name"] == "identification_number").unwrap().clone();
     assert_eq!((duplicate["text"].as_str(), duplicate["value"].clone()), (Some("БС-01.02"), automatic));
 
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block_overrides": {"identification_number": null, "sheet": null}}));
@@ -581,6 +582,37 @@ fn gost_later_sheets_take_form_2a_and_share_typed_fields() {
     run(&mut s, "drawing.sheet.add", json!({"border": "iso", "title_block": "built-in"}));
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": "Ещё имя"}}));
     assert_eq!(sheets(&s)[2].title_block_overrides.get("title"), None);
+}
+
+/// Frame overrides follow the final block and border, not the settings halfway through an edit:
+/// narrowing GOST's columns drops only the frame value and reports it; a custom block's own text
+/// cell with a frame field's name keeps its override through unrelated sheet edits.
+#[test]
+fn frame_overrides_follow_the_final_margins_and_a_real_text_cell_survives() {
+    let mut s = drawing_session();
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 1", "border": "gost", "title_block": "gost-form-1", "title_block_overrides": {
+            "frame_first_used": "24-117", "title": "Plate"
+        }}),
+    );
+    let narrowed = run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "margins": {"left_mm": 10.0}}));
+    assert_eq!(narrowed["lost"], json!(["frame_first_used"]));
+    assert!(!sheets(&s)[0].gost_frame());
+    let all = sheets(&s);
+    assert_eq!(all[0].title_block_overrides.get("frame_first_used"), None);
+    assert_eq!(all[0].title_block_overrides.get("title"), Some(&PaperText::typed("Plate")));
+    assert!(!all[0].title_block_overrides.is_empty());
+
+    let mut s = drawing_session();
+    let mut block = solidcraft_geom::title_block::default_block();
+    let cell = block.cells.iter_mut().find(|cell| cell.name == "scale").unwrap();
+    cell.name = "frame_first_used".into();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block, "title_block_overrides": {"frame_first_used": "24-117"}}));
+    let changed = run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "dpi": 600}));
+    assert!(changed.get("lost").is_none(), "{changed}");
+    assert_eq!(sheets(&s)[0].title_block_overrides.get("frame_first_used"), Some(&PaperText::typed("24-117")));
 }
 
 /// A view a new block covers is listed with the ones the drawing space leaves out, and nothing

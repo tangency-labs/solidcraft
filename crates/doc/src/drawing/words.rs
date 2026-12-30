@@ -230,6 +230,11 @@ pub(super) fn set_aside(d: &Drawing) -> (Cow<'_, Drawing>, Asides) {
             }
             keep(sheet.id, &cell.name, aside);
         }
+        // A frame-only override names no cell in the title block: keep its message identity too,
+        // so reopening restores what it shows in the drawing's language.
+        for (name, said) in over {
+            keep(sheet.id, &name, Aside { value: Some(said), ..Aside::default() });
+        }
     }
     for table in out.tables.iter_mut() {
         let table = Arc::make_mut(table);
@@ -273,6 +278,11 @@ pub(super) fn take_back(d: &mut Drawing, mut asides: Asides) {
                 }
             }
             if let Some(over) = sheet.title_block_overrides.get_mut(&cell.name) {
+                unsay(over, aside.value);
+            }
+        }
+        for (name, over) in &mut sheet.title_block_overrides {
+            if let Some(aside) = asides.remove(&key(sheet.id, name)) {
                 unsay(over, aside.value);
             }
         }

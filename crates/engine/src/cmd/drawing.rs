@@ -225,6 +225,10 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         if request.omit_first_sheet_title_block {
             sheet.set_title_block(None);
         }
+        // Re-filter after every first-sheet setting (especially a border-only change) against
+        // the block and frame that remain, dropping overrides neither can show.
+        let block = sheet.title_block.clone();
+        sheet.set_title_block(block);
     }
     if let Some(language) = request.language {
         d.language = language;

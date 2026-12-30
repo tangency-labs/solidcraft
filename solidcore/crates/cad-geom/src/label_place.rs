@@ -104,6 +104,36 @@ pub fn from_frame(origin: Vec2, dir: Vec2, local: Vec2) -> Vec2 {
     origin + dir * local.x + dir.perp() * local.y
 }
 
+/// The point `local` in the frame at `origin` turned `angle` radians anticlockwise: local x runs
+/// along the baseline and local y across it.
+#[must_use]
+pub fn turned_point(origin: Vec2, angle: f64, local: Vec2) -> Vec2 {
+    let (sin, cos) = angle.sin_cos();
+    from_frame(origin, Vec2::new(cos, sin), local)
+}
+
+/// [`turned_point`] for a local point measured in a box whose own origin is `reference`: the
+/// offset from the box's origin is placed in the turned frame at `origin`.
+#[must_use]
+pub fn turned_point_about(origin: Vec2, angle: f64, reference: Vec2, local: Vec2) -> Vec2 {
+    turned_point(origin, angle, local - reference)
+}
+
+/// The first baseline of a label whose capital-height centre is `centre`, on a baseline turned
+/// `angle` radians anticlockwise: half a capital height back along the label's up direction.
+#[must_use]
+pub fn label_baseline(centre: Vec2, angle: f64, cap_height: f64) -> Vec2 {
+    turned_point(centre, angle, Vec2::new(0.0, -cap_height / 2.0))
+}
+
+/// The y coordinate of the first baseline of `lines` lines centred top to bottom on `centre_y`,
+/// each `cap` high and `pitch` apart: the block's middle is `centre_y`.
+#[must_use]
+pub fn middle_baseline_y(centre_y: f64, lines: usize, cap: f64, pitch: f64) -> f64 {
+    let last = lines.saturating_sub(1) as f64 * pitch;
+    centre_y + (cap + last) / 2.0 - cap
+}
+
 /// Whether `spot` (from an angle's vertex) lies in the middle of the angle that opens at
 /// direction `start` and turns counter-clockwise by `sweep` (radians): between a tenth and nine
 /// tenths of it, so a value put there reads as that angle's, not as a neighbour's or the reflex
@@ -197,6 +227,46 @@ mod tests {
             let length = (d.x * d.x + d.y * d.y).sqrt();
             assert!(close(polar(direction(d), length), d), "{d:?}");
         }
+    }
+
+    #[test]
+    fn turned_points_and_label_baselines_keep_their_local_axes() {
+        let close = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12;
+        // A quarter turn anticlockwise maps local x to +y and local y to -x.
+        let quarter = core::f64::consts::FRAC_PI_2;
+        assert!(close(
+            turned_point(v(10.0, 20.0), quarter, v(3.0, -2.0)),
+            v(12.0, 23.0)
+        ));
+        // Half a turn maps both local axes to their opposites.
+        assert!(close(
+            turned_point(v(10.0, 20.0), core::f64::consts::PI, v(3.0, -2.0)),
+            v(7.0, 22.0)
+        ));
+        assert!(close(
+            turned_point_about(v(10.0, 20.0), quarter, v(5.0, 1.0), v(8.0, -3.0)),
+            v(14.0, 23.0)
+        ));
+        // A caption whose capital centre is at (17.75, 250) rises to the left: its baseline is
+        // half a 2.5 mm capital height to its right, while the line stays at its middle.
+        let (centre, angle, cap) = (v(17.75, 250.0), quarter, 2.5);
+        assert!(close(label_baseline(centre, angle, cap), v(19.0, 250.0)));
+        assert!(close(turned_point(centre, angle, Vec2::ZERO), centre));
+    }
+
+    #[test]
+    fn a_middle_baseline_centres_the_whole_lines_block_on_the_box_middle() {
+        // One 2.5 mm line: its baseline sits half a cap below the middle.
+        assert!((middle_baseline_y(100.0, 1, 2.5, 4.0) - 98.75).abs() < 1e-12);
+        // Three lines, cap 2.5 and pitch 4: the first line's top and the last line's baseline
+        // sit symmetrically round the box middle.
+        let first = middle_baseline_y(100.0, 3, 2.5, 4.0);
+        let last = first - 2.0 * 4.0;
+        assert!((first - 102.75).abs() < 1e-12);
+        assert!((last - 94.75).abs() < 1e-12);
+        assert!(((first + 2.5) + last - 200.0).abs() < 1e-12);
+        // No lines keeps the first line's baseline, as the placement rule always did.
+        assert_eq!(middle_baseline_y(100.0, 0, 2.5, 4.0), 98.75);
     }
 
     fn v(x: f64, y: f64) -> Vec2 {

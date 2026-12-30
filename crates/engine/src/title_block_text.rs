@@ -115,14 +115,13 @@ pub fn shown_frame(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -> 
     };
     // The duplicate repeats what the title block's designation cell shows, which can be a custom
     // block's own text or fields. Only a block without that cell falls back to the drawing number.
-    let title_designation = sheet
-        .title_block
-        .as_ref()
-        .and_then(|block| block.cells.iter().find(|cell| cell.name == "identification_number"))
-        .and_then(|cell| match &cell.kind {
-            CellKind::Text(text) if text.image.is_none() => Some(&text.content),
-            _ => None,
-        });
+    let title_designation =
+        sheet.title_block.as_ref().and_then(|block| block.cells.iter().find(|cell| cell.name == "identification_number")).and_then(
+            |cell| match &cell.kind {
+                CellKind::Text(text) if text.image.is_none() => Some(&text.content),
+                _ => None,
+            },
+        );
     let designation = match title_designation {
         Some(content) => {
             let values = SheetValues::new(s, tree, d, at, std::iter::once(content));
@@ -930,20 +929,13 @@ fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(Pap
         let flat = text.replace('\n', " ");
         let floor = FLOOR_CAP_MM.min(field.cap_mm).min(across_room);
         lines = clipped(&flat, floor, None, along_room, fonts, &style)?;
-        (at, _) = place_lines_middle(local, lines.lines.len(), floor, lines.pitch, HAlign::Centre)
-            .map_err(|e| SketchError::Invalid(e.to_string()))?;
+        (at, _) =
+            place_lines_middle(local, lines.lines.len(), floor, lines.pitch, HAlign::Centre).map_err(|e| SketchError::Invalid(e.to_string()))?;
     }
-    // Local x runs along the baseline and local y across it; rotate those offsets into the
-    // field's own centre on the sheet.
-    let (sin, cos) = field.angle.sin_cos();
-    let along_axis = Vec2::new(cos, sin);
-    let across_axis = Vec2::new(-sin, cos);
-    let centre = field.rect.center();
-    let along_offset = at.x - along_room / 2.0;
-    let across_offset = at.y - across_room / 2.0;
-    let along_shift = along_axis * along_offset;
-    let across_shift = across_axis * across_offset;
-    let anchor = centre + along_shift + across_shift;
+    // Local x runs along the baseline and local y across it, about the field's centre on the
+    // sheet; solidcore places that offset in the field's turned frame.
+    let reference = Vec2::new(along_room / 2.0, across_room / 2.0);
+    let anchor = cad_geom::label_place::turned_point_about(field.rect.center(), field.angle, reference, at);
     Ok((lines, anchor))
 }
 
@@ -961,11 +953,9 @@ pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText]) ->
             LabelAlign::Right => TextAlign::Right,
         };
         let style = TextStyle { align, ..TextStyle::default() };
-        // The anchor is on the first baseline: move from the capitals' centre backwards along the
-        // text's own up direction, so a turned label is centred across its column too.
-        let (sin, cos) = label.angle.sin_cos();
-        let up = Vec2::new(-sin, cos);
-        let at = label.at - up * (label.cap_mm / 2.0);
+        // The anchor is on the first baseline: solidcore moves from the capitals' centre backwards
+        // along the text's own up direction, so a turned label is centred across its column too.
+        let at = cad_geom::label_place::label_baseline(label.at, label.angle, label.cap_mm);
         match Outcome::from(fonts.lines(&label.text, label.cap_mm, None, &style).map(|lines| (lines, at, label.angle))) {
             Outcome::Set(text) => out.texts.push(text),
             Outcome::Pending => out.pending = true,
@@ -973,7 +963,8 @@ pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText]) ->
         }
     }
     for field in sheet.frame_fields() {
-        let Some(text) = cells.iter().rev().find(|cell| cell.name == field.name).map(|cell| cell.text.as_str()).filter(|text| !text.is_empty()) else {
+        let Some(text) = cells.iter().rev().find(|cell| cell.name == field.name).map(|cell| cell.text.as_str()).filter(|text| !text.is_empty())
+        else {
             continue;
         };
         match Outcome::from(frame_text(&field, text, fonts).map(|(lines, at)| (lines, at, field.angle))) {
