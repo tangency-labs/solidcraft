@@ -767,6 +767,38 @@ impl JointKind {
     pub fn is_angle(self, i: usize) -> bool {
         matches!(self.dofs().get(i), Some(&("angle" | "yaw" | "pitch" | "roll" | "turn" | "spin")))
     }
+    /// The value of type `now` that takes over value `i` of this type when a joint changes from
+    /// one to the other. A slider, a revolute and a cylindrical joint move along and about one
+    /// axis, so it is the value of the same name, wherever it stands. Between other types it is the
+    /// value at the same place, when both are angles or both distances. `None`: there is none.
+    pub fn value_in(self, now: JointKind, i: usize) -> Option<usize> {
+        let on_one_axis = |kind| matches!(kind, JointKind::Slider | JointKind::Revolute | JointKind::Cylindrical);
+        if on_one_axis(self) && on_one_axis(now) {
+            let name = self.dofs().get(i)?;
+            return now.dofs().iter().position(|value| value == name);
+        }
+        (i < self.dofs().len() && i < now.dofs().len() && self.is_angle(i) == now.is_angle(i)).then_some(i)
+    }
+    /// `values` of a joint of this type as a joint of type `now` has them ([`JointKind::value_in`]):
+    /// 0 for a value this type has not got, as on a new joint. A relation starts where its parts
+    /// are, so the values after the last one carried over are left out. `None` when none is.
+    pub fn values_in(self, now: JointKind, values: &[f64]) -> Option<Vec<f64>> {
+        let mut out = vec![0.0; now.dofs().len()];
+        let mut last = None;
+        for (i, value) in values.iter().enumerate() {
+            if let Some(at) = self.value_in(now, i)
+                && let Some(slot) = out.get_mut(at)
+            {
+                *slot = *value;
+                last = last.max(Some(at));
+            }
+        }
+        let last = last?;
+        if now.is_relation() {
+            out.truncate(last + 1);
+        }
+        Some(out)
+    }
     /// A relation that only ties some directions or points (parallel, on a plane…): made where
     /// the parts are, its values start as the nearest that meet it, so B moves no more than it
     /// must.
@@ -6660,6 +6692,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A joint's values as another type has them: by name on one axis, else in place where the unit
+    /// stays; 0 for what the old type had not, but nothing past the last for a relation.
+    #[test]
+    fn a_joints_values_go_to_the_ones_of_the_same_meaning() {
+        use JointKind::*;
+        let cases: [(JointKind, &[f64], JointKind, Option<Vec<f64>>); 9] = [
+            (Slider, &[20.0], Cylindrical, Some(vec![0.0, 20.0])),
+            (Revolute, &[0.5], Cylindrical, Some(vec![0.5, 0.0])),
+            (Cylindrical, &[0.5, 20.0], Slider, Some(vec![20.0])),
+            (Cylindrical, &[0.5, 20.0], Revolute, Some(vec![0.5])),
+            (Slider, &[20.0], Revolute, None),
+            (Cylindrical, &[0.5, 20.0], Planar, Some(vec![0.0, 20.0, 0.0])),
+            (Planar, &[3.0, 4.0, 0.5], Parallel, Some(vec![3.0, 4.0])),
+            (Cylindrical, &[0.5, 20.0], Rigid, None),
+            (Rigid, &[], Slider, None),
+        ];
+        for (was, values, now, wanted) in cases {
+            assert_eq!(was.values_in(now, values), wanted, "{was:?} to {now:?}");
         }
     }
 
