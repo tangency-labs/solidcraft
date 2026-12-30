@@ -466,9 +466,9 @@ pub fn has_definition(p: &Value) -> bool {
         *budget -= 1;
         match v {
             Value::String(s) => {
-                use solidcraft_doc::expr::{definition, halved_definition};
-                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233).
-                s.len() <= 4096 && s.contains('=') && (definition(s).is_some() || halved_definition(s).is_some())
+                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233),
+                // and a diameter shown as `2 * (name = expression)`.
+                s.len() <= 4096 && s.contains('=') && solidcraft_doc::expr::defines_parameter(s)
             }
             Value::Array(a) => a.iter().any(|x| walk(x, budget)),
             Value::Object(o) => o.values().any(|x| walk(x, budget)),

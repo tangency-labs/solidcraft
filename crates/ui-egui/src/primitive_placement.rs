@@ -1,5 +1,5 @@
 //! Where a primitive goes, typed in its dialog (#5638). The Box is placed by its corner or its
-//! centre, the Cylinder and Cone by the centre of their base, the Sphere and Torus by their
+//! centre, the Cylinder, Cone and Prism by the centre of their base, the Sphere and Torus by their
 //! centre, as X, Y and Z fields that take expressions and units like the size fields. A point
 //! picked in the view (a vertex, a point on an edge or face, the origin, a point of a shown
 //! sketch or a place on its lines) fills the fields of the Box, Sphere and Torus; one selected before the window opens
@@ -27,7 +27,7 @@ fn keys(cmd: &str) -> &'static [&'static str] {
         "solid.box" => &["corner", "center"],
         "solid.wedge" => &["corner"],
         "solid.cylinder" | "solid.cone" => &["base"],
-        "solid.sphere" | "solid.torus" => &["center"],
+        "solid.sphere" | "solid.torus" | "solid.prism" => &["center"],
         _ => &[],
     }
 }
@@ -36,13 +36,13 @@ fn keys(cmd: &str) -> &'static [&'static str] {
 const BOX_PLACEMENTS: [&str; 2] = ["Corner", "Center"];
 
 /// The selection inputs of a primitive's dialog: the Box and Wedge take a point for their corner
-/// (or centre for Box), the Sphere and Torus for their centre. It takes the points of every shown
+/// (or centre for Box), the Sphere and Torus for their centre, the Prism for its base's. It takes the points of every shown
 /// sketch, each with its sketch (#9403), and hovering an edge or face wakes its snap points (a
 /// hole's centre, an edge's middle, a face's centre) to pick (#11230). A click along a sketch line
 /// takes that place on it (#37017).
 pub(crate) fn inputs(cmd: &str) -> Vec<SelInput> {
     match cmd {
-        "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge" => {
+        "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge" | "solid.prism" => {
             vec![
                 SelInput::new("Point", VERTICES | EDGES | FACES | ORIGIN | POINTS | EXTERNAL_POINTS | SNAP_POINTS | CURVE_PLACES, false)
                     .tip("dialog.primitive_point_tip"),
@@ -98,6 +98,7 @@ pub(crate) fn rows(
         render(host, [Field::choice("pr_place", "Placement", &mut choice, &BOX_PLACEMENTS)]);
     } else {
         let point = match keys(cmd) {
+            ["center"] if cmd == "solid.prism" => tr!("Base Center"),
             ["center"] => tr!("ui.center"),
             ["corner"] => tr!("ui.corner"),
             _ => tr!("Base Center"),
@@ -131,6 +132,7 @@ fn coord(s: &Session, v: f64) -> String {
 }
 
 /// Where a pick is in the world: a vertex, or a point on an edge or face, where it was picked; a
+/// shown component's origin where the component stands; a
 /// sketch point where its sketch puts it. A sketch point without a sketch of its own is the open
 /// sketch's, whose ids may have a colon too; any other names its sketch, `<sketch>:<point>`.
 pub(crate) fn world_point(s: &Session, sel: &Sel) -> Option<Vec3> {
@@ -142,6 +144,7 @@ pub(crate) fn world_point(s: &Session, sel: &Sel) -> Option<Vec3> {
     };
     match sel {
         Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => Some(*point),
+        Sel::ConstructionPoint { name, .. } => s.origin_point(name),
         Sel::PlacedSketchPoint { sketch, id, path } => s.world_state().ok()?.placed_sketch_point(*sketch, path, id).map(|(p, _)| p),
         Sel::ExternalSketchPoint { sketch, id } => in_sketch(*sketch, id),
         Sel::SketchPoint { id } => s.active_sketch.and_then(|open| in_sketch(open, id)).or_else(|| {

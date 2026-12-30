@@ -529,12 +529,12 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
-    // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
-    // the bytes from the name to its `=` are left out.
-    let named = halved_definition(s).and_then(|_| {
-        let open = s.len() - s.trim_start().len();
-        let eq = s.get(open + 1..)?.find('=')? + open + 1;
-        Some(open + 1..=eq)
+    // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233), or
+    // doubled, `2 * (name = expression)`: the bytes from the name to its `=` are left out.
+    let named = any_definition(s).filter(|(_, _, [before, _])| !before.is_empty()).and_then(|(_, _, [before, _])| {
+        let start = s.len() - s.trim_start().len() + before.len();
+        let eq = s.get(start..)?.find('=')? + start;
+        Some(start..=eq)
     });
     while let Some(&(byte, c)) = cs.get(i) {
         if named.as_ref().is_some_and(|r| r.contains(&byte)) {
@@ -904,7 +904,7 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
-    if definition(s).is_some() || halved_definition(s).is_some() {
+    if defines_parameter(s) {
         return None;
     }
     let spans = lex_spans(s).ok()?;
@@ -1199,8 +1199,38 @@ pub fn diametral_taper_ratio(expression: &str) -> Option<String> {
 /// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
 /// is then kept as `(name) / 2`. `None` for anything else.
 pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
-    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
-    // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
+    wrapped_definition(s, HALVED)
+}
+
+/// A radius typed as a definition and shown as a diameter, `2 * (name = expression)` (#15967):
+/// the definition's name and expression, as [`halved_definition`] gives them. `None` for
+/// anything else.
+pub fn doubled_definition(s: &str) -> Option<(&str, &str)> {
+    wrapped_definition(s, DOUBLED)
+}
+
+/// What stands before and after a definition kept halved or doubled.
+pub(crate) const HALVED: [&str; 2] = ["(", ") / 2"];
+pub(crate) const DOUBLED: [&str; 2] = ["2 * (", ")"];
+
+/// The definition in `s`, plain, halved or doubled: its name and expression, and what stands
+/// before and after it.
+pub(crate) fn any_definition(s: &str) -> Option<(&str, &str, [&'static str; 2])> {
+    if let Some((name, rhs)) = definition(s) {
+        return Some((name, rhs, ["", ""]));
+    }
+    [HALVED, DOUBLED].into_iter().find_map(|wrap| wrapped_definition(s, wrap).map(|(name, rhs)| (name, rhs, wrap)))
+}
+
+/// Whether `s` defines a parameter: `name = expression`, or that halved or doubled.
+pub fn defines_parameter(s: &str) -> bool {
+    any_definition(s).is_some()
+}
+
+/// The definition `s` holds between `before` and `after`.
+fn wrapped_definition<'a>(s: &'a str, [before, after]: [&str; 2]) -> Option<(&'a str, &'a str)> {
+    let inner = s.trim().strip_prefix(before)?.strip_suffix(after)?;
+    // The parenthesis `before` ends with is the one `after` closes. SolidCraft writes that
     // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
     // reads as ASCII ones (`ascii_form`), so they count here too.
     let mut depth = 0usize;
@@ -3243,6 +3273,15 @@ mod tests {
         assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
         for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
             assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
+        }
+        // A radius definition shown as a diameter, `2 * (r = 8)`, is worth twice its expression.
+        assert_eq!(ev("2 * (r = 8)").ok(), Some(16.0));
+        assert_eq!(doubled_definition("2 * (#r = (a + 4))"), Some(("r", "(a + 4)")));
+        assert_eq!(ev(" 2 * (r = (a + 4)) ").ok(), Some(16.0));
+        assert_eq!(references("2 * (r = a * 2)"), ["a"]);
+        assert_eq!(rename_reference("2 * (a = a * 2)", "a", "len"), "2 * (a = len * 2)");
+        for bad in ["3 * (r = 8)", "2 * (r = 8) + (1)", "2 * (2 = 8)", "2 * (r == 8)", "2 * (r =)"] {
+            assert!(ev(bad).is_err(), "{bad}");
         }
     }
 

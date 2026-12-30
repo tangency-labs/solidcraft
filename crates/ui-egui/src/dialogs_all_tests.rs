@@ -2809,6 +2809,21 @@ form_case!(
     "solid.wedge",
     ["ui.length", "ui.width", "ui.height", "ui.wedge_top_x_min", "ui.wedge_top_x_max", "ui.wedge_top_z_min", "ui.wedge_top_z_max", "Operation"]
 );
+form_case!(
+    prism,
+    "solid.prism",
+    [
+        "Size",
+        "ui.cell_grid.sides",
+        "ui.diameter",
+        "ui.height",
+        "ui.taper_angle",
+        "ui.prism.twist",
+        "ui.prism.tilt",
+        "ui.prism.tilt_direction",
+        "Operation"
+    ]
+);
 form_case!(coil, "solid.coil", ["ui.diameter", "ui.revolutions", "ui.pitch", "ui.section_size", "ui.direction", "Operation"]);
 form_case!(combine, "solid.combine", ["Operation"]);
 form_case!(surface_extrude, "surface.extrude", ["Distance", "Direction"]);

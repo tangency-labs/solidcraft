@@ -313,6 +313,7 @@ prefs_tools	false
 press_in_hardware	false
 presspull	false
 print_face	false
+prism	false
 project	false
 project_surface	false
 rack_pinion	false

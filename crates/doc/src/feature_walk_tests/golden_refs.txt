@@ -63,6 +63,7 @@ torus
 cone
 cone_references
 wedge
+prism
 combine
   remap_refs: tool_features[0]
   remap_bodies: target, tools[0]

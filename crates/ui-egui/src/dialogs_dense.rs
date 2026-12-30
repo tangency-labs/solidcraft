@@ -589,6 +589,12 @@ fn count_row_to(host: &mut impl ToolBody, doc: &solidcraft_engine::doc::Document
     render(host, [Field::control(id, crate::tool_form::Control::Count { label, value, range: 1..=max, evaluate: &eval })])
 }
 
+/// The number of a prism's sides (#15967), stepped within what the command takes.
+fn prism_sides_row(host: &mut impl ToolBody, doc: &solidcraft_engine::doc::Document, label: &str, value: &mut String) -> bool {
+    let eval = |text: &str| doc.eval(text.trim(), solidcraft_engine::doc::expr::Kind::Unitless).ok();
+    render(host, [Field::control("sides", crate::tool_form::Control::Count { label, value, range: 3..=64, evaluate: &eval })])
+}
+
 /// A finger count is stored as an integer on the feature, so this row follows the literal-integer
 /// rule used when the dialog submits it instead of accepting expressions the command cannot keep.
 fn finger_joint_count_row(host: &mut impl ToolBody, app: &SolveApp, value: &mut String) -> bool {
@@ -2016,11 +2022,16 @@ pub(crate) fn primitive_label(key: &str) -> &str {
         "revolutions" => "ui.revolutions",
         "pitch" => "ui.pitch",
         "section_size" => "ui.section_size",
+        "sides" => "ui.cell_grid.sides",
+        "taper" => "ui.taper_angle",
+        "twist" => "ui.prism.twist",
+        "tilt" => "ui.prism.tilt",
+        "tilt_direction" => "ui.prism.tilt_direction",
         _ => key,
     }
 }
 
-/// Cylinder, Sphere and Cone take their size as a diameter or a radius (#6609), a Cone both of its
+/// Cylinder, Sphere, Cone and Prism take their size as a diameter or a radius (#6609), a Cone both of its
 /// sizes (#37527). Switching converts the size, so the part stays as it is, and OK sends the one shown.
 fn round_size_row(host: &mut impl ToolBody, fields: &mut [(&'static str, String)]) {
     let Some((key, _)) = fields.iter().find(|(k, _)| matches!(*k, "diameter" | "radius")) else { return };
@@ -2793,7 +2804,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Primitive { cmd, fields, operation, at, .. } => {
             let from_sketch =
                 *cmd == "solid.coil" && d.inputs.first().is_some_and(|i| i.items.iter().any(|item| matches!(item, Sel::Profile { .. })));
-            if matches!(*cmd, "solid.cylinder" | "solid.sphere" | "solid.cone") {
+            if matches!(*cmd, "solid.cylinder" | "solid.sphere" | "solid.cone" | "solid.prism") {
                 round_size_row(host, fields);
             }
             let coil_by = if *cmd == "solid.coil" { coil_size_by(&d.extra) } else { 0 };
@@ -2831,6 +2842,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     // Revolutions steps by whole turns like the other counts (#7481).
                     enter |= if *k == "revolutions" {
                         count_row_to(host, &app.session.doc, k, primitive_label(k), v, MAX_COIL_REVOLUTIONS)
+                    } else if *k == "sides" {
+                        prism_sides_row(host, &app.session.doc, primitive_label(k), v)
                     } else {
                         render(host, [Field::expr(k, primitive_label(k), v, "")])
                     };

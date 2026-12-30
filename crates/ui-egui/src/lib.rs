@@ -431,6 +431,7 @@ mod primitive_placement;
 #[cfg(test)]
 mod primitive_units_tests;
 mod print_face_ui;
+mod prism_registration;
 pub(crate) mod quick_measure;
 #[cfg(test)]
 mod quick_measure_tests;
@@ -4695,7 +4696,7 @@ impl SolveApp {
         let starts_edit = solidcraft_engine_app::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
-        if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
+        if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge" | "solid.prism") = (previous_sketch, id) {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
                     // A point kept from a sketch finished before names that sketch, not this one.
@@ -4718,7 +4719,7 @@ impl SolveApp {
         // Finishing the sketch puts the timeline back and drops the selection, because a face
         // picked on a later feature would no longer exist. A profile of this sketch still does,
         // and Extrude and Revolve are started to use it (#22673); a point of this sketch likewise
-        // places Box, Sphere, Torus and Wedge (#9403).
+        // places Box, Sphere, Torus, Wedge and Prism (#9403).
         let kept_sketch_sels: Vec<_> = match (previous_sketch, id) {
             (Some(sketch), "solid.extrude" | "solid.revolve") => self
                 .session
@@ -4727,7 +4728,7 @@ impl SolveApp {
                 .filter(|sel| matches!(sel, solidcraft_engine::Sel::Profile { sketch: owner, .. } if *owner == sketch))
                 .cloned()
                 .collect(),
-            (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") => self
+            (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge" | "solid.prism") => self
                 .session
                 .selection
                 .iter()

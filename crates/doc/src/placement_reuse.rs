@@ -134,6 +134,18 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
             operation: Operation::NewBody,
             turn: _,
         }
+        | FeatureKind::Prism {
+            center: _,
+            sides: _,
+            radius: _,
+            height: _,
+            taper: _,
+            twist: _,
+            tilt: _,
+            tilt_direction: _,
+            operation: Operation::NewBody,
+            turn: _,
+        }
         | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => true,
         FeatureKind::Sketch { plane, sketch } => sketch.links.is_empty() && sketch.wires.is_empty() && local_plane(plane, 0),
@@ -625,6 +637,18 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             top_x_max: _,
             top_z_min: _,
             top_z_max: _,
+            operation,
+            turn: _,
+        }
+        | FeatureKind::Prism {
+            center: _,
+            sides: _,
+            radius: _,
+            height: _,
+            taper: _,
+            twist: _,
+            tilt: _,
+            tilt_direction: _,
             operation,
             turn: _,
         } => no_attachments(f) && boolean_targets_local(doc, components, before, f, *operation, &[]),

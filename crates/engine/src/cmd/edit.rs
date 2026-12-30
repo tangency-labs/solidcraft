@@ -6537,6 +6537,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | ("solid.torus", FeatureKind::Torus { .. })
             | ("solid.cone", FeatureKind::Cone { .. })
             | ("solid.wedge", FeatureKind::Wedge { .. })
+            | ("solid.prism", FeatureKind::Prism { .. })
             | ("solid.pipe", FeatureKind::Pipe { .. })
             | ("solid.solid_sweep", FeatureKind::SolidSweep { .. })
             | ("solid.boundary_fill", FeatureKind::BoundaryFill { .. })
@@ -7131,6 +7132,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | FeatureKind::Torus { .. }
                 | FeatureKind::Cone { .. }
                 | FeatureKind::Wedge { .. }
+                | FeatureKind::Prism { .. }
         ) && !explicit_participants
             && (has_target_features_param
                 || params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. })));
@@ -7413,10 +7415,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
     }
-    // A box or wedge moved or pasted into a turned component keeps its turn through an edit of its
+    // A box, wedge or prism moved or pasted into a turned component keeps its turn through an edit of its
     // size: the edit rebuilds it square to the component, which would swing it (and its holes) back.
     if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. })
-    | (FeatureKind::Wedge { turn: before, .. }, FeatureKind::Wedge { turn: after, .. }) = (&old.kind, &mut new.kind)
+    | (FeatureKind::Wedge { turn: before, .. }, FeatureKind::Wedge { turn: after, .. })
+    | (FeatureKind::Prism { turn: before, .. }, FeatureKind::Prism { turn: after, .. }) = (&old.kind, &mut new.kind)
     {
         *after = *before;
     }

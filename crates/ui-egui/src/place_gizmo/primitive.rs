@@ -370,6 +370,8 @@ fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
             }
         }
         "solid.torus" => circle(base, Vec3::Z, size(app, d, "major") + size(app, d, "minor")),
+        // A prism stands along Z wherever it is placed.
+        "solid.prism" => circle(base, Vec3::Z, radius(app, d)),
         _ => circle(base, n, radius(app, d)),
     }
 }

@@ -1268,6 +1268,7 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             "solid.cone" => &["radius", "diameter", "top_radius", "top_diameter", "height"],
             "solid.sphere" => &["radius", "diameter"],
             "solid.torus" => &["major", "minor"],
+            "solid.prism" => &["sides", "radius", "diameter", "height", "taper", "twist", "tilt", "tilt_direction"],
             "solid.wedge" => &["length", "width", "height", "top_x_min", "top_x_max", "top_z_min", "top_z_max"],
             // The size pulled at the arrow in the model (#41260).
             "solid.shell" => &["thickness"],

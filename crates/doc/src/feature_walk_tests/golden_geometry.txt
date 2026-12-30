@@ -77,6 +77,9 @@ cone_references
 wedge
   moves: corner[0], corner[1], corner[2]
   placement: wdg.x, wdg.y, wdg.z
+prism
+  moves: center[0], center[1], center[2]
+  placement: prs.x, prs.y, prs.z
 combine
 finger_joint
 pattern_rectangular

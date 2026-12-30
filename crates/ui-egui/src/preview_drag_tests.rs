@@ -276,6 +276,7 @@ fn coil_preview_keeps_moving_while_its_pitch_changes() {
         ("solid.sphere", "radius", 3, 5),
         ("solid.torus", "minor", 1, 2),
         ("solid.wedge", "length", 10, 12),
+        ("solid.prism", "twist", 10, 12),
     ] {
         let at = |v: i32| vec![(command.to_string(), json!({ field: v }))];
         assert!(stream_key(&at(from), 7, colors()).is_some(), "{command} {field} streams");

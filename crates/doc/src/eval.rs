@@ -1,6 +1,7 @@
 //! Timeline evaluation.
 
 use cad_geom::det::DetMath;
+use cad_geom::regular_prism;
 
 #[path = "eval_full_round.rs"]
 mod full_round;
@@ -9723,6 +9724,80 @@ fn wedge_body(vals: &BTreeMap<String, Value>, corner: &crate::PointExpr, [l, w, 
     Ok(kernel::wedge(point(vals, corner)?, size, [len(x0)?, len(x1)?], [len(z0)?, len(z1)?])?)
 }
 
+/// A Prism feature's body, turned about its centre by `turn`: one sweep of its outline
+/// straight up, slanted for a tilt, so a face keeps its name whatever the angles become. A
+/// prism without a twist has flat sides.
+fn prism_body(
+    vals: &BTreeMap<String, Value>,
+    center: Vec3,
+    turn: Option<&crate::Mat>,
+    [sides, radius, height]: [&str; 3],
+    [taper, twist, tilt, tilt_direction]: [&str; 4],
+) -> Result<Traced> {
+    let invalid = |why: String| Err(DocError::Invalid(why));
+    let n = val(vals, sides, Kind::Unitless)?;
+    if !(PRISM_SIDES.contains(&n) && n.fract() == 0.0) {
+        return invalid(format!("a prism takes a whole number of sides from 3 to 64, not {n}"));
+    }
+    let (r, h) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
+    for (size, what) in [(r, "radius"), (h, "height")] {
+        if !(size.is_finite() && size > 1e-6) {
+            return invalid(format!("the prism's {what} must be above 0"));
+        }
+    }
+    let angle = |e: &str| val(vals, e, Kind::Angle);
+    let (taper, twist, tilt, towards) = (angle(taper)?, angle(twist)?, angle(tilt)?, angle(tilt_direction)?);
+    for (a, what) in [(taper, "taper"), (tilt, "tilt")] {
+        if !(a.abs() < PRISM_LEAN) {
+            return invalid(format!("the prism's {what} must be between -89 deg and 89 deg"));
+        }
+    }
+    if !(twist.abs() <= kernel::SweepOptions::MAX_TWIST) {
+        let turns = (kernel::SweepOptions::MAX_TWIST / std::f64::consts::TAU).round();
+        return invalid(format!("the prism's twist must be within {turns} turns"));
+    }
+    let sides = n as usize;
+    let scale = regular_prism::top_scale(sides, r, h, taper);
+    if scale < kernel::SweepOptions::MIN_SCALE {
+        return invalid("the taper closes the prism before its full height: use a smaller taper, a larger radius or a lower height".into());
+    }
+    if scale > kernel::SweepOptions::MAX_SCALE {
+        return invalid("the taper makes the prism's top over 100 times as wide as its base".into());
+    }
+    let region = Region2 { outer: Loop2::polygon(&regular_prism::outline(sides, r)), holes: Vec::new() };
+    let turned = |v: Vec3| turn.map_or(v, |t| crate::apply_vector(t, v));
+    let (x, y, up) = (turned(Vec3::X), turned(Vec3::Y), turned(Vec3::Z));
+    let options = kernel::SweepOptions { twist, scale, ..Default::default() };
+    let straight = |plane: Plane, up: Vec3| -> Result<Traced> {
+        let path = [kernel::PathSeg::Line { a: plane.origin, b: plane.origin + up * h }];
+        Ok(crate::lineage::part_tool(kernel::sweep_with(&plane, &region, &path, &options)?, "prism"))
+    };
+    if tilt == 0.0 {
+        return straight(Plane { origin: center, x, y }, up);
+    }
+    // Built straight up at the origin, then put in its place with its height along the slanted
+    // line: the base and the top stay level and flat sides stay flat, with the same faces in the
+    // same order. (A sweep along the slanted line scales and twists its outline square to that
+    // line, which would tip the top.)
+    let made = straight(Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y }, Vec3::Z)?;
+    let place = regular_prism::leaning([x, y, up], center, tilt, towards);
+    Ok(Traced::step(kernel::transform_matrix(&made.body, place)?, &[&made]))
+}
+
+/// The numbers of sides a Prism feature takes.
+const PRISM_SIDES: std::ops::RangeInclusive<f64> = 3.0..=64.0;
+
+/// The most a prism's sides or its middle line lean (radians).
+const PRISM_LEAN: f64 = 89.0 * std::f64::consts::PI / 180.0 + 1e-9;
+
+/// The body of the Prism feature `f`, turned as it is stored.
+fn prism_tool(vals: &BTreeMap<String, Value>, f: &Feature) -> Result<Traced> {
+    let FeatureKind::Prism { center, sides, radius, height, taper, twist, tilt, tilt_direction, turn, .. } = &f.kind else {
+        return Err(DocError::Invalid("not a prism".into()));
+    };
+    prism_body(vals, point(vals, center)?, turn.as_ref(), [sides, radius, height], [taper, twist, tilt, tilt_direction])
+}
+
 fn numeric_tool(kind: &FeatureKind) -> bool {
     matches!(
         kind,
@@ -9732,6 +9807,7 @@ fn numeric_tool(kind: &FeatureKind) -> bool {
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
+            | FeatureKind::Prism { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
     )
 }
@@ -18070,6 +18146,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
+        | FeatureKind::Prism { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -18537,6 +18614,7 @@ pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
+        | FeatureKind::Prism { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -18575,6 +18653,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
+        | FeatureKind::Prism { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
@@ -19156,6 +19235,7 @@ fn overlap_check(f: &Feature) -> &'static str {
         FeatureKind::Torus { .. } => "check that the torus overlaps",
         FeatureKind::Cone { .. } => "check that the cone overlaps",
         FeatureKind::Wedge { .. } => "check that the wedge overlaps",
+        FeatureKind::Prism { .. } => "check that the prism overlaps",
         FeatureKind::Thicken { .. } => "check that the thickened surface overlaps",
         FeatureKind::BoundaryFill { .. } => "check that the cells overlap",
         _ => "check that the profile overlaps",
@@ -29325,6 +29405,7 @@ fn feature_tools_with_constructor(
             let b = wedge_body(vals, corner, [length, width, height], [top_x_min, top_x_max, top_z_min, top_z_max])?;
             Ok(unnamed(vec![turned_box(b, point(vals, corner)?, turn.as_ref())?]))
         }
+        FeatureKind::Prism { .. } => Ok(vec![prism_tool(vals, f)?]),
         FeatureKind::Cone { base, axis, radius, top_radius, height, .. } => {
             let axis = direction(vals, axis, "axis")?;
             Ok(vec![more::cone(
@@ -30765,7 +30846,8 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
-        | FeatureKind::Wedge { operation, .. } => (*operation, Vec::new()),
+        | FeatureKind::Wedge { operation, .. }
+        | FeatureKind::Prism { operation, .. } => (*operation, Vec::new()),
         FeatureKind::Hole { .. } => (Operation::Cut, Vec::new()),
         FeatureKind::Pipe { operation, targets, .. } | FeatureKind::SolidSweep { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Loft { operation, targets, .. } | FeatureKind::Sweep { operation, targets, .. } => (*operation, crate::plain(targets)),
@@ -43776,6 +43858,7 @@ fn eval_feature_kind(
                 | FeatureKind::Torus { operation: Operation::NewBody, .. }
                 | FeatureKind::Cone { operation: Operation::NewBody, .. }
                 | FeatureKind::Wedge { operation: Operation::NewBody, .. }
+                | FeatureKind::Prism { operation: Operation::NewBody, .. }
         ) {
         let explicit: Vec<crate::BodyName> =
             f.participants.iter().filter(|n| n.as_str() != "*" && !n.starts_with(crate::PART_SCOPE)).cloned().map(crate::BodyName).collect();
@@ -45879,6 +45962,10 @@ fn eval_feature_kind(
             let b = turned_box(b, point(vals, corner)?, turn.as_ref())?;
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_op(doc, st, f, vec![b], *operation, &[]))
         }
+        FeatureKind::Prism { operation, .. } => {
+            let tool = prism_tool(vals, f)?;
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
+        }
         FeatureKind::Cone { base, axis, radius, top_radius, height, operation, .. } => {
             let (radius, top_radius, height) =
                 (val(vals, radius, Kind::Length)?, val(vals, top_radius, Kind::Length)?, val(vals, height, Kind::Length)?);
@@ -47818,6 +47905,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Torus { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
+        | FeatureKind::Prism { operation, .. }
         | FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Loft { operation, .. }
