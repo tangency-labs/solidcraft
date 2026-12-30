@@ -949,6 +949,29 @@ fn tangent_gap_samples<B>(
 
 // ---- what the unit needs from the executive and the B-reps --------------------------------
 
+/// Not upstream (tangency-labs/solidcore#3411): for each end of an offset edge use (its start,
+/// then its end), whether it stands for the start and for the end of the original use it was
+/// matched to. The two uses may run opposite ways. An end stands for neither where the offset
+/// use is a piece of the original's offset, and for both where one vertex closes the edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchedEnds(pub(crate) [[bool; 2]; 2]);
+
+impl MatchedEnds {
+    /// Whether each end of the offset use, its start and then its end, is where the offset meets
+    /// the original's start (`at_start`) or end: an end that stands for it. Where none does, an
+    /// end that stands for neither of the original's: the offset ends there now.
+    pub(crate) fn at(self, at_start: bool) -> [bool; 2] {
+        let there = self
+            .0
+            .map(|[start, end]| if at_start { start } else { end });
+        if there == [false; 2] {
+            self.0.map(|ends| ends == [false; 2])
+        } else {
+            there
+        }
+    }
+}
+
 /// What this unit uses of the offset executive (`SmOffsetExecutive`, ported as
 /// [`crate::offset::offset_executive::p1::OffsetExecutive`]): its stored flags, the
 /// faces to shell, the relation of original edge uses to offset edge uses and its
@@ -1163,6 +1186,13 @@ pub trait OffsetExecutive<O> {
     /// `GetOffsetEdgeuse`: the offset edge use related to `original`, only when exactly
     /// one is (`m_vEUToEU` is a many-to-many `SmRelation`; none or several give `None`).
     fn offset_edgeuse(&self, original: O) -> Option<O>;
+    /// Not upstream (tangency-labs/solidcore#3411): which ends of the offset edge use of
+    /// `original` ([`Self::offset_edgeuse`]) stand for which of its own; `None` where that is
+    /// not known, as always unless the adapter says so.
+    fn matched_ends(&self, original: O) -> Option<MatchedEnds> {
+        let _ = original;
+        None
+    }
     /// Not upstream (WR-344 refinement, tangency-labs/solidcore#1795): `EdgeuseOffset`
     /// could not mate the offsets of `original`'s edge (`MateEdges` failed, which upstream
     /// only reports), so the merge must still intersect them. The default ignores it.
@@ -4849,6 +4879,37 @@ fn is_arc(k: &Kernel, c: &BSplineCurve, num_samples: u64, tol: f64) -> Result<Op
 
 // ---- the geometry creation --------------------------------------------------------------------
 
+/// The vertex edge use `eu` starts at.
+fn start_of<O: ClassObject + SolutionObject>(brep: &impl OffsetBrep<O>, eu: O) -> Result<O> {
+    brep.edgeuse_vertex(eu)?
+        .ok_or(dangling("edge use without vertex"))
+}
+
+/// Not upstream (tangency-labs/solidcore#3411): whether the offset of original edge use `eu`
+/// may meet `corner`, a vertex of `eu`'s edge, at its start and at its end
+/// ([`MatchedEnds::at`]). Both, where that is not known: the uses were not matched, or `eu` has
+/// `corner` at both its ends or at neither.
+pub(crate) fn ends_at_corner<O: ClassObject + SolutionObject>(
+    brep: &impl OffsetBrep<O>,
+    executive: &impl OffsetExecutive<O>,
+    eu: O,
+    corner: Option<O>,
+) -> Result<[bool; 2]> {
+    let Some((ends, corner)) = executive.matched_ends(eu).zip(corner) else {
+        return Ok([true; 2]);
+    };
+    let mate = brep
+        .edgeuse_mate(eu)?
+        .ok_or(dangling("edge use without mate"))?;
+    let at_start = start_of(brep, eu)? == corner;
+    let at_end = start_of(brep, mate)? == corner;
+    Ok(if at_start == at_end {
+        [true; 2]
+    } else {
+        ends.at(at_start)
+    })
+}
+
 /// The face of edge use `eu`.
 ///
 /// # Errors
@@ -7546,6 +7607,7 @@ impl OffsetGeometryCreation {
             let mut crossed: Vec<(O, O)> = Vec::new();
             let mut tan_eus: Vec<O> = Vec::new(); // list of NextEdgeuses between tangent faces
             let mut tan_uvs: Vec<Option<O>> = Vec::new(); // list of BaseCurve UVTrimCurves when NextEdgeuse is a tangent sector
+            let mut tan_corners: Vec<O> = Vec::new(); // (not upstream) the vertex each of them shares with its base edge use
 
             // the base vertex and the neighbours of each iteration
             let base_vertex: O;
@@ -7569,11 +7631,13 @@ impl OffsetGeometryCreation {
                         base_vertex,
                         base_edge,
                         bcw,
+                        base_vertex,
                         uv_curve_base,
                         tan_tol_deg,
                         curve_faces,
                         &mut tan_eus,
                         &mut tan_uvs,
+                        &mut tan_corners,
                         &mut off_adj_eus,
                         &mut crossed,
                         &mut collapsed_across,
@@ -7601,11 +7665,13 @@ impl OffsetGeometryCreation {
                             other_base_vertex,
                             other_base_edge,
                             obccw,
+                            start_of(brep, obccw)?,
                             uv_curve_other_base,
                             tan_tol_deg,
                             curve_faces,
                             &mut tan_eus,
                             &mut tan_uvs,
+                            &mut tan_corners,
                             &mut off_adj_eus,
                             &mut crossed,
                             &mut collapsed_across,
@@ -7635,11 +7701,13 @@ impl OffsetGeometryCreation {
                         base_vertex,
                         base_edge,
                         bccw,
+                        start_of(brep, bccw)?,
                         uv_curve_base,
                         tan_tol_deg,
                         curve_faces,
                         &mut tan_eus,
                         &mut tan_uvs,
+                        &mut tan_corners,
                         &mut off_adj_eus,
                         &mut crossed,
                         &mut collapsed_across,
@@ -7667,11 +7735,13 @@ impl OffsetGeometryCreation {
                             other_base_vertex,
                             other_base_edge,
                             obcw,
+                            start_of(brep, other_base)?,
                             uv_curve_other_base,
                             tan_tol_deg,
                             curve_faces,
                             &mut tan_eus,
                             &mut tan_uvs,
+                            &mut tan_corners,
                             &mut off_adj_eus,
                             &mut crossed,
                             &mut collapsed_across,
@@ -7778,6 +7848,7 @@ impl OffsetGeometryCreation {
             if executive.is_kept_pinch(base_vertex) {
                 tan_eus.clear();
                 tan_uvs.clear();
+                tan_corners.clear();
                 off_adj_eus.clear();
                 collapsed_across.clear();
             }
@@ -8015,6 +8086,7 @@ impl OffsetGeometryCreation {
                     break;
                 }
                 let tan_uv = tan_uvs.get(itry).copied().flatten();
+                let corner = tan_corners.get(itry).copied();
                 let mut uv_curve = brep.edgeuse_uv_trim_curve(tan_eu)?;
 
                 // If this has already been mated then we should just grab the point of the vertex
@@ -8031,16 +8103,22 @@ impl OffsetGeometryCreation {
                         .edgeuse_edge(tan_eu)?
                         .ok_or(dangling("edge use without edge"))?;
                     for eu in brep.edge_edgeuses(tan_edge)? {
-                        if brep.edgeuse_vertex(eu)? != Some(base_vertex) {
+                        if brep.edgeuse_vertex(eu)? != corner {
                             continue;
                         }
                         let Some(off_eu) = executive.offset_edgeuse(eu) else {
                             continue;
                         };
-                        // where its offset's curve starts (its vertex may have been moved to
-                        // the ends of the lens's own offset edges, which go)
+                        // where its offset's curve starts, or ends where the offset use runs
+                        // the other way (its vertex may have been moved to the ends of the
+                        // lens's own offset edges, which go)
+                        let at = match ends_at_corner(brep, executive, eu, corner)? {
+                            [true, _] => 0.0,
+                            [false, true] => 1.0,
+                            [false, false] => continue,
+                        };
                         let point =
-                            edgeuse_normalized_evaluate(k, brep, off_eu, 0.0, false, false, true)?;
+                            edgeuse_normalized_evaluate(k, brep, off_eu, at, false, false, true)?;
                         let sols2 = Self::point_solve(
                             k,
                             brep,
@@ -8080,59 +8158,53 @@ impl OffsetGeometryCreation {
                         let Some(off_eu) = executive.offset_edgeuse(eu) else {
                             continue;
                         };
-                        let mut v = brep
+                        // (not upstream, tangency-labs/solidcore#3411) an end that stands for
+                        // the neighbour's far corner is no end here, though it may lie on
+                        // the curve: mating the edge at one end of a face whose offset is
+                        // empty moves the corner it shares with this neighbour, and the far
+                        // corner is then the one left on the curve. Beside an edge whose new
+                        // surfaces cross, an end off the curve is a refusal (below), so both
+                        // stay candidates.
+                        let [starts, ends_there] = if crossing {
+                            [true; 2]
+                        } else {
+                            ends_at_corner(brep, executive, eu, corner)?
+                        };
+                        let v = brep
                             .edgeuse_vertex(off_eu)?
                             .ok_or(dangling("edge use without vertex"))?;
-
-                        // get point on 3DCurve closest to pOffEu->StartVertex
-                        let tol_3d = self.this_approx_tol_3d * 10.0;
-                        let point = brep.vertex_point(v)?;
-                        let sols2 = Self::point_solve(
-                            k,
-                            brep,
-                            curve_3d,
-                            SolverOperation::Minimize,
-                            point,
-                            tol_3d,
-                            Some(tol_3d),
-                            SolutionRequested::All,
-                        )?;
-
-                        // save solutions
-                        if !sols2.is_empty() {
-                            solutions.append(&sols2);
-                            found_3d_vertex = true;
-                            if let Some(ends) = crossing_ends.as_mut().filter(|_| crossing) {
-                                ends.append(&sols2);
-                            }
-                        } // end found a solution check
-
-                        // not get point on 3DCurve closest to pOffEd0->EndVertex
                         let off_edge = brep
                             .edgeuse_edge(off_eu)?
                             .ok_or(dangling("edge use without edge"))?;
-                        let Some(other_v) = brep.edge_other_vertex(off_edge, v)? else {
-                            continue; // Closed Curve Case
-                        };
-                        v = other_v;
-                        let point = brep.vertex_point(v)?;
-                        let sols2 = Self::point_solve(
-                            k,
-                            brep,
-                            curve_3d,
-                            SolverOperation::Minimize,
-                            point,
-                            tol_3d,
-                            Some(tol_3d),
-                            SolutionRequested::All,
-                        )?;
+                        // (none for a closed curve)
+                        let other_v = brep.edge_other_vertex(off_edge, v)?;
 
-                        // save solutions
-                        if !sols2.is_empty() {
-                            solutions.append(&sols2);
-                            found_3d_vertex = true;
-                            if let Some(ends) = crossing_ends.as_mut().filter(|_| crossing) {
-                                ends.append(&sols2);
+                        // get the points on 3DCurve closest to pOffEu->StartVertex and to
+                        // pOffEd0->EndVertex
+                        for v in [starts.then_some(v), other_v.filter(|_| ends_there)]
+                            .into_iter()
+                            .flatten()
+                        {
+                            let tol_3d = self.this_approx_tol_3d * 10.0;
+                            let point = brep.vertex_point(v)?;
+                            let sols2 = Self::point_solve(
+                                k,
+                                brep,
+                                curve_3d,
+                                SolverOperation::Minimize,
+                                point,
+                                tol_3d,
+                                Some(tol_3d),
+                                SolutionRequested::All,
+                            )?;
+
+                            // save solutions
+                            if !sols2.is_empty() {
+                                solutions.append(&sols2);
+                                found_3d_vertex = true;
+                                if let Some(ends) = crossing_ends.as_mut().filter(|_| crossing) {
+                                    ends.append(&sols2);
+                                }
                             }
                         }
                     }
@@ -10575,7 +10647,9 @@ impl OffsetGeometryCreation {
     /// are not tangent at the vertex, the offset of the neighbour's radial edge use
     /// goes to the adjacent list. (Not upstream, WR-346: a neighbour whose radial lies
     /// on a collapsed face gives the offset of the edge use across that face, seen from
-    /// `base_vertex`, instead.)
+    /// `base_vertex`, instead.) `corner` is the vertex the neighbour shares with the edge use
+    /// it is the neighbour of. It goes with it into the tangent lists: `base_vertex` on the base
+    /// edge, but a vertex of the other edge where the curve is mated across a face between two.
     #[allow(clippy::too_many_arguments)]
     fn collect_neighbour<O: ClassObject + SolutionObject>(
         &self,
@@ -10586,11 +10660,13 @@ impl OffsetGeometryCreation {
         vertex: O,
         base_edge: O,
         neighbour: O,
+        corner: O,
         base_uv: Option<O>,
         tan_tol_deg: f64,
         curve_faces: [Option<O>; 2],
         tan_eus: &mut Vec<O>,
         tan_uvs: &mut Vec<Option<O>>,
+        tan_corners: &mut Vec<O>,
         off_adj_eus: &mut Vec<(O, Option<O>)>,
         crossed: &mut Vec<(O, O)>,
         collapsed_across: &mut Vec<CollapsedAcross<O>>,
@@ -10621,6 +10697,7 @@ impl OffsetGeometryCreation {
         if between_faces(brep, neighbour, curve_faces)? {
             tan_eus.push(neighbour);
             tan_uvs.push(None);
+            tan_corners.push(corner);
             return Ok(());
         }
         let n_edge = brep
@@ -10636,6 +10713,7 @@ impl OffsetGeometryCreation {
             // save it and this baseEdgeuse in the Tan lists
             tan_eus.push(neighbour);
             tan_uvs.push(base_uv);
+            tan_corners.push(corner);
         } else {
             // Look for intersecting surface
             if !brep.vertex_are_edges_tangent(vertex, base_edge, n_edge, 1.0)? {

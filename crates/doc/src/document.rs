@@ -2185,9 +2185,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         hand: crate::thread_forms::ThreadHand,
         /// The tapped thread's tolerance class as written, one of the internal classes the thread
-        /// service gives the thread, such as `6H` or `2B` ([`crate::ScrewThread::check_class`]):
-        /// what a drawing's callout adds to the thread. It changes neither the drill nor a
-        /// modelled thread. None: no class given.
+        /// service gives the thread, such as `6H` or `2B`, or `internal` for a G or Rp hole, the
+        /// one tolerance its standard gives it with no class letter
+        /// ([`crate::ScrewThread::check_tapped_class`]): what a drawing's callout adds to the
+        /// thread. A drill given lies within its minor diameter limits, and a modelled thread is
+        /// made at its middle. None: no class given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_class: Option<String>,
         /// The tapped thread cut into the wall (the groove between its teeth, as a modelled
@@ -2327,8 +2329,10 @@ pub enum FeatureKind {
         #[serde(default = "crate::thread_forms::default_series", skip_serializing_if = "crate::thread_forms::is_default_series")]
         series: crate::thread_forms::ThreadItem,
         /// The thread's tolerance class as written, one the thread service gives it on the face's
-        /// side (`6g` or `2A` on a shaft, `6H` or `2B` in a hole): what a drawing's callout adds
-        /// to the thread. It changes no geometry. None: no class given.
+        /// side (`6g` or `2A` on a shaft, `6H` or `2B` in a hole, `internal` in a G or Rp hole,
+        /// the one tolerance its standard gives it with no class letter): what a drawing's callout
+        /// adds to the thread. A modelled thread is made at the middle of the class; a cosmetic
+        /// one keeps its geometry. None: no class given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class: Option<String>,
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
@@ -2795,6 +2799,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = ["-X margin", "+X margin", "-Y margin", "+Y margin", "-Z margin", "+Z margin"])]
         margins: Option<[Expr; 6]>,
+        /// Bound the bodies where their parts stand, seen from the feature's component, each
+        /// further placement in `bodies` (`Block (Part:2)`) where it stands. Off in a feature
+        /// saved without it: its box is around the bodies as their own components have them, so a
+        /// box in an old design stays where it was.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
     },
     /// A tube along a chain of sketch curves, or along a chain of a body's edges (solid, or
     /// hollow with a wall thickness).
@@ -8016,6 +8026,12 @@ pub struct Feature {
     /// keeps a face per segment, so the faces its later features picked keep their names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_whole_sides: bool,
+    /// Where a Frame Member's fitted end leaves two pieces equally far from it, the one lying higher is
+    /// kept (then the one farther along +Y, then +X, #44401), where older builds let rounding tell them
+    /// apart, which changed with the way the line was drawn. Set on a Frame Member when it is made; one
+    /// without it (saved before then) keeps the piece it was built with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub equal_piece_by_place: bool,
     /// A Trim/Extend made with several rails can follow one continuous cylinder across a
     /// pipe splice. Earlier trims used a tangent plane, whose face later features can name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -8037,6 +8053,14 @@ pub struct Feature {
     /// after the face of another body it lies on, where it lies on one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_face_history: bool,
+    /// A Stitch saved before #40540 (format 105 or older) names its faces from geometry
+    /// (`ModelBody::new`) instead of from history, preserving the spatial tie order of
+    /// multi-profile Patch facets and positional `F<stitch>:face:<k>` names (#44858). Marked as
+    /// designs of format 105 or older are read and saved with the design so later saves keep it;
+    /// Stitches from 0.77.0, 0.78.0 and new designs stay unmarked and keep exact face history
+    /// (#20633).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub geometry_face_names: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -9512,7 +9536,7 @@ pub struct NamedView {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamedSelection {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::json_budget::deserialize_items")]
     pub items: Vec<serde_json::Value>,
     /// The name was made by SolidCraft ("Selection3 – 4 faces"), so it follows an update; a
     /// name the user typed or renamed to stays, whatever it looks like.
@@ -11766,10 +11790,12 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             section_whole_sides: false,
+            equal_piece_by_place: false,
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,
             network_face_history: false,
+            geometry_face_names: false,
             closed_surface_models: reads_step,
             complex_unit_factors: reads_step,
             pattern_names_in_order: false,
