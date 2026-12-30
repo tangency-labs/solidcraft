@@ -2575,7 +2575,9 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, how: W
         Ok(None) | Err(_) => None,
     };
     let whole = |wall: Body| with_every_face(body, &|_| thickness, symmetric, wall);
-    let (refused, came_short) = match imp::thicken(body, thickness, symmetric, how.every_wall) {
+    // (each refusal's code is read at once: what is tried next may fail in the kernel too, with a
+    // code of its own)
+    let (refused, code, came_short) = match imp::thicken(body, thickness, symmetric, how.every_wall) {
         Ok(wall) => {
             let lost = loses_a_face(body, &wall);
             let missing = match whole(wall) {
@@ -2587,12 +2589,16 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, how: W
                 Err(e @ KernelError::Stopped(_)) => return Err(e),
                 Err(missing) => missing,
             };
+            let code = crate::failure::code_for(&missing);
             if let Some(done) = in_runs() {
                 return done;
             }
-            (missing, true)
+            (missing, code, true)
         }
-        Err(refused) => (refused, false),
+        Err(refused) => {
+            let code = crate::failure::code_for(&refused);
+            (refused, code, false)
+        }
     };
     // SMLib may still build with the proofs what it refused without them (a symmetric wall
     // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
@@ -2608,7 +2614,7 @@ pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, how: W
     }
     // (a wall that came out short was tried so already)
     let runs = if came_short { None } else { in_runs() };
-    runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, refused)))
+    runs.unwrap_or_else(|| Err(with_ways_out(body, symmetric, crate::failure::with_code(refused, code))))
 }
 
 /// Whether `wall`, the thickened `sheet`, has no face left of one of the sheet's faces: neither

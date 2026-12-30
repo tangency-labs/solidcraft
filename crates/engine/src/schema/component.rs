@@ -682,6 +682,11 @@ fn bodies_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct FromBodiesParams {
+    /// Take each body's history along: the features that built it, and the sketches and
+    /// construction geometry only they use, move into its component. A body whose history
+    /// something else depends on moves without it, and `notices` says why. Default: `false`.
+    #[serde(default)]
+    pub history: Option<bool>,
     // Optional in the type and required in the schema (`bodies_required`).
     /// The bodies, by name.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -696,8 +701,12 @@ pub struct BodyComponent {
     pub component: u64,
     /// The body it holds, by name.
     pub body: String,
-    /// The Body Transfer feature that moved the body, by id.
-    pub feature: u64,
+    /// The Body Transfer feature that moved the body, by id. Left out when its history moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<u64>,
+    /// With `history`: the features and sketches that moved along, by name in timeline order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<String>,
 }
 
 /// What `component.from_bodies` returns.
@@ -705,6 +714,9 @@ pub struct BodyComponent {
 pub struct FromBodiesResult {
     /// The new components, in the order of `bodies`.
     pub components: Vec<BodyComponent>,
+    /// With `history`: each body that moved without its history, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
