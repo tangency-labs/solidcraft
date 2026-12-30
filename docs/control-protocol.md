@@ -1033,6 +1033,8 @@ lines then also carries `changes`:
   `pick_names` holds the names the feature follows its picked edges and faces by: `edge_names`,
   `edge_refs` and `face_names`, as the design file stores them. A key is left out when the
   feature stores none of that kind, and `pick_names` is left out when the feature stores none.
+  Its `design_units` is the unit in which a length typed as arithmetic without a unit, such as
+  `1/4`, is read.
 - To read several features in one call, give `timeline.inspect` a list of feature ids as
   `features`, or `"all"` for every feature in timeline order. The reply is
   `{document_id, revision, features, missing}`. `document_id` and `revision` are the ones
@@ -1492,6 +1494,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `dimension_step_deg` (default 1, 0.001…180: what the dimension window's arrows, Up/Down and the wheel over its field add to an angle, in degrees)
 - `dimension_step_mm` (default 1, 0.001…1000: what the window's arrows, Up/Down and the wheel over its field add to a length, in millimetres, written in the unit the value is written in)
 - `dimension_text_scale` (default 1, 0.5…2.5: how far a sketch dimension's text is scaled; it applies in the open sketch and to Show Dimensions, #14121)
+- `drag_arrow_scale` (1…2, default 1: how large the arrows that drag a value in the view are drawn and how near a press takes them, a multiple of their usual size; Preferences › Tools › Drag arrow size, #38924)
 - `escape_twice_finishes_sketch` (default false: Esc only cancels the tool, dialog or selection and the sketch stays open until Finish Sketch; true: in a sketch, two quick presses of Esc (0.4 s apart or less) with no tool or dialog left to cancel finish it, #12069. Preferences saved before the default changed read it as false once)
 - `export_name` (string, default empty: each export offers the design's name, or a mesh its body's; otherwise the name File › Export and Save As Mesh offer, with `{design}`, `{body}` (the exported body's name), `{source}` (the name of the file it was imported from) and the design properties (`{project}`, `{part_number}`, `{revision}`, `{author}`, `{organization}`, `{description}`, `{license}`) replaced; [export file names](book/src/guide/files.md#export-file-names))
 - `exports_folder` (string, default empty: export dialogs open in the folder last used; otherwise the folder File › Export, Save As Mesh and other saved files open in, until another folder is chosen in one of them. Desktop app only; [default folders](book/src/guide/files.md#default-folders), #5522)
@@ -1501,6 +1504,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `extrude_last_distance` (string, default empty: the distance, in mm, the last new extrude was applied with; set by the app, kept when defaults are restored, read by `extrude_start` `last_used`)
 - `extrude_start` (`fixed` (default: a new Extrude opens at 10 in the design's unit, as before), `last_used` (the distance of the last new extrude applied, not through-all or to-object extents; 10 until there is one), `custom` (`extrude_custom_distance`); editing an extrude keeps its own distance)
 - `fillet_legacy_radius` (default false: a new Solid Fillet opens at the radius the tool ships with, 2 mm, shown in the design's units ("0.07874 in" in an inch design); true: it opens at the number 2 read in the design's units ("2 in"), as before, #12418)
+- `fine_step_key` (`alt` (default), `shift` or `ctrl`: the key held for steps ten times smaller while `step_values` is on, and in the dimension window; Shift makes them ten times larger, or Alt where Shift is the fine key; Preferences › Design › Key for fine steps, #37117)
 - `forget_stand_up: true` (action: forget all remembered stand-up answers; also available beside the memory checkbox in Preferences › Design)
 - `forms_drag_feedback` (Design, default true): show the submitted snapped move, rotation angle or scale factors in the frozen gesture axes. Every phase labels these as request values; acceptance and CAD fitting status are separate. Symmetry, pinned constraints and soft weights can change individual point motion, so accepted requests are not measured cap or CAD displacement. False restores the previous viewport display.
 - `forms_preserve_selection` (Design, default false): enable to keep the selected entities and custom pivot when changing a Form selection filter. With the preference off, clicking a filter button clears the selection and pivot. The Form summary counts selected points, edges, faces and whole surfaces independently of the active filter.
@@ -1520,6 +1524,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `hole_group` (default false: the holes one Hole command makes, two or more, go into a feature folder in History, closed at first)
 - `hole_last` (default null: the settings of the last new Hole applied with `hole_remember` on, in a Hole preset's form, without geometry references; set by the app, kept when defaults are restored; a row this version can't read is dropped)
 - `hole_moves` (default false: a placed Single hole has a drag handle (`hole:<n>`), and a pick on a face that has a hole moves it there)
+- `hole_off_face_points` (default false; a mode of the Hole tool, set in the Options of its dialog, not on a Preferences page: a Single hole's pick near a sketch point off the picked flat face, such as a point of a sketch on another plane or a projected circle centre, takes the point where it lands on the face along its normal, and the hole follows it; false: such a pick stays where it was clicked; kept across restarts)
 - `hole_remember` (default false; a mode of the Hole tool, set in the Options of a new Hole's dialog, not on a Preferences page: a new Hole opens with `hole_last`, the type, sizes, extent and thread or clearance of the last new hole applied, never its picks; kept across restarts; settings that don't evaluate in the open design are left out)
 - `hole_several` (default false: a face takes several Single holes; a pick elsewhere on a face that has a hole adds another, and a pick on a hole takes it out)
 - `hole_snaps` (default false: a Single hole snaps to its face's middle and round edges' centres)
@@ -1610,6 +1615,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `sketch_conflict_colour` (default true: while the open sketch's constraints conflict, the curves and points a failing constraint holds are drawn in the theme's `sketch_conflict` colour too, not only its glyph or dimension; false: only the glyphs and dimensions are red, in `error`, as before, #7244)
 - `sketch_construction_lines` (default true: show the Construction Line tool family in Sketch CREATE; false restores the earlier menu)
 - `sketch_exit_view` (`keep` (default: the view stays where it is when a sketch ends), `previous` (back to the view from before the sketch), `unless_rotated` (back unless the sketch view was turned))
+- `sketch_infer_constraints` (default true, set in the Sketch Palette under Feature Options while Line is active). Turn it off to snap line endpoints to geometry without adding automatic direction or alignment constraints. Typed dimensions and the Snap checkbox are independent.
 - `sketch_mirror_auto_line` (default true: opening Sketch Mirror uses the only preselected straight construction line of the active sketch as its reference; unselected lines do not count; false keeps manual reference selection)
 - `sketch_move_classic` (default false: Move/Copy Sketch Entities shows its X/Y/Z triad, and a drawn 3D point drags freely; true: only its X Distance arrow, and a clicked drawn 3D point gets its own arrows, as before)
 - `sketch_open_look_at` (default true: creating or editing a sketch turns the view to face it; false leaves the view as it is, and Look At faces the sketch when asked)

@@ -2284,13 +2284,14 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             let x = x_param(s, v, component, &inv, cmd)?;
             if let Some(centre) = rim_centre {
                 let z = given_z(v, &local_dir, cmd)?;
-                if let Some(Snap::CircleCenter { pick, face, end, .. }) = joints::round_ends_at(&s.doc, &st, component, centre, z).into_iter().next()
+                if let Some(Snap::CircleCenter { pick, face, end, past_chamfer, .. }) =
+                    joints::round_ends_at(&s.doc, &st, component, centre, z).into_iter().next()
                 {
-                    Snap::CircleCenter { pick, face, end, x }
+                    Snap::CircleCenter { pick, face, end, past_chamfer, x }
                 } else if let Some(Snap::Axis { axis, pick, .. }) = joints::round_edge_axis_at(&s.doc, &st, component, centre, z) {
                     Snap::Axis { axis, pick, x }
                 } else {
-                    Snap::CircleCenter { pick: centre, face: None, end: None, x }
+                    Snap::CircleCenter { pick: centre, face: None, end: None, past_chamfer: false, x }
                 }
             } else {
                 // The face's name, which it is found by from then on (a circle's is its wall's).
@@ -2310,10 +2311,14 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                     None
                 };
                 match centred {
-                    Some(Snap::CircleCenter { pick, face, end, .. }) => Snap::CircleCenter { pick, face, end, x },
+                    Some(Snap::CircleCenter { pick, face, end, past_chamfer, .. }) => Snap::CircleCenter { pick, face, end, past_chamfer, x },
                     _ => {
                         let round = what == "circle" || face_is_round;
-                        if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x, mesh_centre: false } }
+                        if round {
+                            Snap::CircleCenter { pick, face, end: None, past_chamfer: false, x }
+                        } else {
+                            Snap::FaceCenter { pick, face, x, mesh_centre: false }
+                        }
                     }
                 }
             }
@@ -2389,8 +2394,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             let candidates: Vec<JointOrigin> = joints::round_ends_at(&s.doc, &st, component, at, Some(z))
                 .into_iter()
                 .filter_map(|snap| match snap {
-                    Snap::CircleCenter { pick, face: Some(face), end, .. } => {
-                        let snap = Snap::CircleCenter { pick, face: Some(face), end, x: Some(x.clone()) };
+                    Snap::CircleCenter { pick, face: Some(face), end, past_chamfer, .. } => {
+                        let snap = Snap::CircleCenter { pick, face: Some(face), end, past_chamfer, x: Some(x.clone()) };
                         settle(s, JointOrigin::new(occurrence, snap), v, cmd).ok()
                     }
                     _ => None,
@@ -2406,12 +2411,12 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             {
                 return Ok(kept);
             }
-            let Some(Snap::CircleCenter { pick, face: Some(face), end, .. }) =
+            let Some(Snap::CircleCenter { pick, face: Some(face), end, past_chamfer, .. }) =
                 joints::round_ends_at(&s.doc, &st, component, at, Some(z)).into_iter().next()
             else {
                 return Err(bad(cmd, "secondary axis alignment needs a persistent round origin"));
             };
-            let snap = Snap::CircleCenter { pick, face: Some(face), end, x: Some(x.clone()) };
+            let snap = Snap::CircleCenter { pick, face: Some(face), end, past_chamfer, x: Some(x.clone()) };
             let kept = settle(s, JointOrigin::new(occurrence, snap), v, cmd)?;
             if !same_frame(s, &kept, at, z, allow_opposite_circle_axis) {
                 return Err(bad(cmd, "the round origin does not keep the requested axis and centre"));
@@ -2426,7 +2431,9 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
         let point = Snap::Point { point: at, z: Some(z), x: None };
         let px = joints::resolve_origin(&s.doc, &st, &JointOrigin::new(occurrence, point.clone())).ok().map(|m| Vec3::new(m[0][0], m[0][1], m[0][2]));
         let turn = |snap: Snap| match (snap, px) {
-            (Snap::CircleCenter { pick, face, end, x: None }, Some(x)) => Snap::CircleCenter { pick, face, end, x: Some(XRef::Dir(x)) },
+            (Snap::CircleCenter { pick, face, end, past_chamfer, x: None }, Some(x)) => {
+                Snap::CircleCenter { pick, face, end, past_chamfer, x: Some(XRef::Dir(x)) }
+            }
             (Snap::Axis { axis, pick, x: None }, Some(x)) => Snap::Axis { axis, pick, x: Some(XRef::Dir(x)) },
             (snap, _) => snap,
         };
@@ -2467,8 +2474,8 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             let at = rim_centre.unwrap_or_else(|| local(world));
             let x = x_param(s, v, component, &inv, cmd)?;
             for snap in joints::round_ends_at(&s.doc, &st, component, at, None) {
-                let Snap::CircleCenter { pick, face, end, .. } = snap else { continue };
-                let candidate = Snap::CircleCenter { pick, face, end, x: x.clone() };
+                let Snap::CircleCenter { pick, face, end, past_chamfer, .. } = snap else { continue };
+                let candidate = Snap::CircleCenter { pick, face, end, past_chamfer, x: x.clone() };
                 if let Ok(settled) = settle(s, JointOrigin::new(occurrence, candidate), v, cmd) {
                     return Ok(settled);
                 }
@@ -2477,8 +2484,9 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
             // so the origin follows the hole and not a point (#34468). Only when that end is the
             // circle asked for: under a curved mouth the one circle is the hole's floor.
             if let Some(face) = joints::face_name_at(&s.doc, &st, component, at, true)
-                && let Some(Snap::CircleCenter { pick, face, end, .. }) = joints::single_rim_end(&s.doc, &st, component, at, &face)
-                && let Ok(settled) = settle(s, JointOrigin::new(occurrence, Snap::CircleCenter { pick, face, end, x: x.clone() }), v, cmd)
+                && let Some(Snap::CircleCenter { pick, face, end, past_chamfer, .. }) = joints::single_rim_end(&s.doc, &st, component, at, &face)
+                && let Ok(settled) =
+                    settle(s, JointOrigin::new(occurrence, Snap::CircleCenter { pick, face, end, past_chamfer, x: x.clone() }), v, cmd)
                 && same_place(s, &settled, at)
             {
                 return Ok(settled);
@@ -2514,13 +2522,13 @@ fn given_z(v: &Value, local_dir: &dyn Fn(Vec3) -> Vec3, cmd: &str) -> Result<Opt
 /// nearer the pick, component coordinates). `None` where the pick is an end's centre already, or
 /// not on a round face.
 fn picked_end_centre(s: &Session, o: &JointOrigin, pick: Vec3, z: Vec3) -> Option<Vec3> {
-    let Snap::CircleCenter { face: Some(face), end, .. } = &o.snap else { return None };
+    let Snap::CircleCenter { face: Some(face), end, past_chamfer, .. } = &o.snap else { return None };
     let st = s.model.state();
     let component = component_of(s, o.occurrence);
     if !joints::face_is_round(&s.doc, &st, component, pick, face) || !joints::round_ends_at(&s.doc, &st, component, pick, Some(z)).is_empty() {
         return None;
     }
-    let wall = Snap::CircleCenter { pick, face: Some(face.clone()), end: end.clone(), x: None };
+    let wall = Snap::CircleCenter { pick, face: Some(face.clone()), end: end.clone(), past_chamfer: *past_chamfer, x: None };
     let m = joints::resolve_origin(&s.doc, &st, &JointOrigin::new(o.occurrence, wall)).ok()?;
     Some(Vec3::new(m[3][0], m[3][1], m[3][2]))
 }
@@ -2562,8 +2570,11 @@ fn border_pick(s: &Session, key: &str, v: Option<&Value>, o: &JointOrigin) -> Op
     others.retain(|name| {
         let (pick, face) = (*pick, Some(name.clone()));
         let round = joints::face_is_round(&s.doc, &st, component, pick, name);
-        let snap =
-            if round { Snap::CircleCenter { pick, face, end: None, x: None } } else { Snap::FaceCenter { pick, face, x: None, mesh_centre: false } };
+        let snap = if round {
+            Snap::CircleCenter { pick, face, end: None, past_chamfer: false, x: None }
+        } else {
+            Snap::FaceCenter { pick, face, x: None, mesh_centre: false }
+        };
         let other = JointOrigin { snap, ..o.clone() };
         joints::resolve_origin(&s.doc, &st, &other).is_ok() && !same_frame(s, &other, at, z, false)
     });
@@ -2623,7 +2634,11 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     let x = x_param(s, v, component, &inv, cmd)?;
     let face = Some(name.to_string());
     let round = what == "circle" || joints::face_is_round(&s.doc, &st, component, pick, name);
-    let snap = if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x, mesh_centre: false } };
+    let snap = if round {
+        Snap::CircleCenter { pick, face, end: None, past_chamfer: false, x }
+    } else {
+        Snap::FaceCenter { pick, face, x, mesh_centre: false }
+    };
     settle(s, JointOrigin::new(occurrence, snap), v, cmd)
 }
 
@@ -2632,6 +2647,13 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
 fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<JointOrigin> {
     let st = s.model.state();
     let component = component_of(s, o.occurrence);
+    if let Some(value) = v.get("past_chamfer") {
+        let flag = value.as_bool().ok_or_else(|| bad(cmd, "`past_chamfer` must be true or false"))?;
+        let Snap::CircleCenter { past_chamfer, .. } = &mut o.snap else {
+            return Err(bad(cmd, "`past_chamfer` is for a round origin (`circle`)"));
+        };
+        *past_chamfer = flag;
+    }
     if let Some(want) = v.get("end") {
         let want = want
             .as_str()
@@ -2650,6 +2672,11 @@ fn settle(s: &Session, mut o: JointOrigin, v: &Value, cmd: &str) -> Result<Joint
         }
     }
     let m = joints::resolve_origin(&s.doc, &st, &o).map_err(|e| bad(cmd, e.to_string()))?;
+    // A named wall is initially picked at its surface spot, which can be halfway down the
+    // bore. Keep the selected flat seat as the fallback pick if its named end later goes away.
+    if let Snap::CircleCenter { pick, past_chamfer: true, .. } = &mut o.snap {
+        *pick = Vec3::new(m[3][0], m[3][1], m[3][2]);
+    }
     joints::pin_end(&s.doc, &st, component, &mut o.snap);
     // A face or circle given no `x` keeps the x it has now, so its frame doesn't turn as the face
     // tilts.
@@ -5483,6 +5510,61 @@ fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKin
     }
 }
 
+/// A change of joint `id`'s type from `was` to `k` in what else keeps the joint's plain values: the
+/// positions of drawing views and the kept motion traces. Each value goes on as the one of the new
+/// type that means the same ([`JointKind::value_in`]): kept as it was, a slide's 20 mm was drawn as
+/// a turn of 20 radians (#44105). Returns a line for each value the new type has no place for.
+fn follow_joint_type(doc: &mut Document, id: u64, was: JointKind, k: JointKind) -> Vec<String> {
+    if k == was {
+        return Vec::new();
+    }
+    let joint = doc.joint(id).map_or_else(|| id.to_string(), |j| j.name.clone());
+    let kind = filter::kind_name(k);
+    let lost = doc.drawings_follow_joint_type(id, was, k);
+    let mut lines: Vec<String> = lost
+        .iter()
+        .filter_map(|(drawing, lost)| {
+            let d = doc.drawing(*drawing)?;
+            let view = d.views.iter().find(|v| v.id == lost.view)?;
+            let name = view.saved_name().map_or_else(|| super::drawing::view_label(d, view), str::to_string);
+            let (place, left) = match (lost.overlay, lost.emptied) {
+                (None, false) => ("position", ""),
+                (None, true) => ("position", "; the view now draws the design's position"),
+                (Some(_), false) => ("overlay", ""),
+                (Some(_), true) => ("overlay", "; the overlay is gone"),
+            };
+            Some(format!(
+                "drawing {}, view {name}: the {} of {joint} in its {place} is dropped, as the joint is now {kind}{left}",
+                d.name, lost.value
+            ))
+        })
+        .collect();
+    let mut detached = Vec::new();
+    doc.assembly.traces.retain_mut(|trace| {
+        // Where the trace starts from, also when another joint drives it.
+        for (_, start) in trace.seeds.iter_mut().filter(|(joint, _)| *joint == id) {
+            *start = was.values_in(k, start).unwrap_or_else(|| vec![0.0; k.dofs().len()]);
+        }
+        let solidcraft_doc::motion::TraceMotion::Joint { joint, index, .. } = &mut trace.motion else { return true };
+        if *joint != id {
+            return true;
+        }
+        let Some(at) = was.value_in(k, *index) else {
+            detached.push((trace.sketch, was.dofs().get(*index).copied().unwrap_or("value")));
+            return false;
+        };
+        *index = at;
+        true
+    });
+    for (sketch, value) in detached {
+        let name = doc.feature(sketch).map_or_else(|| sketch.to_string(), |f| f.name.clone());
+        lines.push(format!(
+            "motion trace {name}: the {value} of {joint} is dropped, as the joint is now {kind}; its curve stays and no longer updates"
+        ));
+    }
+    lines
+}
+
 /// Refuses changing joint `id` to type `k` while a motion link ties a value the new type does not
 /// have, or has in other units (an angle that would become a distance). The link would go on
 /// with its ratio read in the new units: a gear driving a slider, a link of 0.5 mm per degree
@@ -5712,6 +5794,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         if let Some(k) = kind {
             clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
             reset_session_captures(s, id, was_kind, k);
+            warnings.extend(follow_joint_type(s.doc_mut(), id, was_kind, k));
         }
         s.pending_joint_bases.remove(&id);
         let sol = resolve(s);
@@ -5801,6 +5884,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     if let Some(k) = kind {
         clear_incompatible_study_keys(s.doc_mut(), id, was_kind, k);
         reset_session_captures(s, id, was_kind, k);
+        warnings.extend(follow_joint_type(s.doc_mut(), id, was_kind, k));
     }
     // A side moved without an angle turns B as joint.create would: the least turn from where it
     // is now, keeping the turn the joint was given within a half turn (#22215). A relation's

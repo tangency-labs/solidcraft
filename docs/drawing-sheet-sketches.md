@@ -196,7 +196,7 @@ its refusals without dropping authored curves. The current PNG command uses the 
 canonical sheet scene, including these sketch groups.
 
 `drawing.scene`, `drawing.export` and the cached provider now share that adapter.
-Sheet sketches paint after views alongside sheet annotations, in stored id order,
+Sheet sketches paint after views alongside sheet annotations, from the top of the sheet down,
 before the title block. Their `sketches` status list is separate from `views`; a valid exact group
 is `drawn` even when a later writer cannot represent it. The sheet output schema
 admits exact cubic, conic and higher-degree Bézier records; projected-view schemas
