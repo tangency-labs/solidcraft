@@ -5411,7 +5411,7 @@ mod tests {
         Surface::from(BSplineSurface::from_gw_nurb(&patch))
     }
 
-    /// (#35649 review) A strip along x whose last span is 1e-10 of its range wide and runs from x = 10
+    /// (#35649 review) A flat strip along x whose last span is 8e-10 of its range wide and runs from x = 10
     /// to the side at x = 20: every foot on it is at the side by its parameter. Only a point of the side
     /// itself has a boundary row under it; for one 5 or 10 short of it the row's normals are not the
     /// edge's. By the parameter alone the row was taken for all three.
@@ -5425,10 +5425,10 @@ mod tests {
             ]
         };
         let patch = Patch::new(
-            vec![row(0.0), row(5.0), row(10.0), row(20.0)],
-            2,
+            vec![row(0.0), row(10.0), row(20.0)],
             1,
-            vec![0.0, 0.0, 0.0, 1.0 - 1e-10, 1.0, 1.0, 1.0],
+            1,
+            vec![0.0, 0.0, 1.0 - 8e-10, 1.0, 1.0],
             vec![0.0, 0.0, 1.0, 1.0],
         );
         let n = Net {
