@@ -583,6 +583,33 @@ pub fn loft_stations_fold_back(
     solidcore::sweep::loft_rails::folds_back(rows, normal, tol).map_err(refused)
 }
 
+/// How far apart the volumes are that two placings of a span's stations sweep (`rows` and
+/// `others`, each its sections and stations in order), as a share of the second
+/// ([`solidcore::sweep::loft_rails::stations_apart`]); `None` where a row is not a polygon of
+/// single lines.
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid.
+pub fn loft_stations_apart(
+    rows: &[Vec<super::LoftCurve>],
+    others: &[Vec<super::LoftCurve>],
+) -> Result<Option<f64>> {
+    solidcore::sweep::loft_rails::stations_apart(rows, others).map_err(refused)
+}
+
+/// The most two neighbouring stations turn about `normal` and change size by
+/// ([`solidcore::sweep::loft_rails::stations_step`]): each station given by the points its two
+/// rails guide, each with its rail's point. `None` where a station has no size.
+#[must_use]
+pub fn loft_stations_step(stations: &[[([f64; 3], [f64; 3]); 2]], normal: [f64; 3]) -> Option<f64> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let stations: Vec<_> = stations
+        .iter()
+        .map(|s| s.map(|(p, q)| (v(p), v(q))))
+        .collect();
+    solidcore::sweep::loft_rails::stations_step(&stations, v(normal))
+}
+
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through
 /// them, its knots spaced as the points are in order), as ops' [`Curve::Nurbs`] with unit weights.
 ///

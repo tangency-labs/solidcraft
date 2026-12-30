@@ -17,6 +17,7 @@
 //! | [`side_planes()`]    | (none) |
 //! | [`move_rail_station`] | (none; SolidCraft's `station_map` applied) |
 //! | [`span_normal`], [`folds_back`], [`Fold`] | (none) |
+//! | [`stations_apart`], [`stations_step`] | (none) |
 //! | `warp` (private)     | (none; SolidCraft's `warp_station`/`refine`, PR #12188) |
 //! | [`certificate`]      | (none) |
 //!
@@ -126,11 +127,13 @@ pub mod centerline;
 mod fold;
 mod held;
 pub mod side_planes;
+mod turned;
 mod warp;
 
 pub use fold::{folds_back, span_normal, Fold};
 pub use held::{HeldSections, SectionPoints};
 use side_planes::{directions, kept_map, side_planes, SidePlane};
+pub use turned::{stations_apart, stations_step, GuidedPair};
 use warp::{refine_column, warp_station, WARP_SPANS};
 
 use crate::blend::fillet_section::interval::Ivl;

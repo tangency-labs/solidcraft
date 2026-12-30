@@ -4598,15 +4598,17 @@ fn lofted_sheet(
     let ring = all_closed && in_one_plane(&matched);
     // The rows run as the sections were matched: last section first when `reversed`.
     let leaves = loft_shape::leaves(shape, reversed)?;
-    let (r, sources) = if lofted.contacts.is_empty() {
-        imp::lofted(&lofted.curves, leaves, reversed, shape.homogeneous_spacing)?
+    let skin = if lofted.contacts.is_empty() {
+        imp::lofted(&lofted.curves, leaves, reversed, shape.homogeneous_spacing)
     } else {
-        imp::lofted_contacts(&lofted, leaves, shape.homogeneous_spacing)?
+        imp::lofted_contacts(&lofted, leaves, shape.homogeneous_spacing)
     };
     if ring {
+        let (r, sources) = skin?;
         return flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced);
     }
-    named_sheet(r, sources, &matched, all_closed, faced)
+    // (a skin refused for its walls is named by its sections too)
+    lofted.refuse_crossed(skin.and_then(|(r, sources)| named_sheet(r, sources, &matched, all_closed, faced)), true)
 }
 
 /// Whether the matched closed sections all lie in one plane, a 3D section's its mean plane.
@@ -4757,12 +4759,13 @@ fn lofted_sheet_space(
         return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = if lofted.contacts.is_empty() {
-        imp::lofted(&lofted.curves, [Default::default(); 2], reversed, homogeneous_spacing)?
+    let skin = if lofted.contacts.is_empty() {
+        imp::lofted(&lofted.curves, [Default::default(); 2], reversed, homogeneous_spacing)
     } else {
-        imp::lofted_contacts(&lofted, [Default::default(); 2], homogeneous_spacing)?
+        imp::lofted_contacts(&lofted, [Default::default(); 2], homogeneous_spacing)
     };
     if flat {
+        let (r, sources) = skin?;
         return flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced);
     }
     if ring {
@@ -4770,6 +4773,7 @@ fn lofted_sheet_space(
         // band that may run up and down, through itself only where its pairing folds. What is looked
         // for is an edge of one face through another; faces that cross clear of every edge, or a
         // face through itself, are not found.
+        let (r, sources) = skin?;
         let band = named_sheet(r, sources, &matched, all_closed, faced)?;
         let crossed = crate::watch::under_stop(|| crate::validity::sheet_crossing(&band));
         // (a stop comes back as the check's own error, in words)
@@ -4782,7 +4786,8 @@ fn lofted_sheet_space(
             Err(why) => Err(failed(format!("surface loft: the sheet could not be checked for passing through itself: {why}"))),
         };
     }
-    named_sheet(r, sources, &matched, all_closed, faced)
+    // (a skin refused for its walls is named by its sections too)
+    lofted.refuse_crossed(skin.and_then(|(r, sources)| named_sheet(r, sources, &matched, all_closed, faced)), true)
 }
 
 /// Whether every closed section is flat: a planar one is, a 3D one where it lies within

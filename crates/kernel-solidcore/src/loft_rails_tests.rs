@@ -155,6 +155,187 @@ fn stretch_rails_build_until_their_guided_points_pass() {
     }
 }
 
+/// The volume between a polygon at z = 0 and the same one scaled and moved at z = `height`, turned
+/// and stretched in between along two straight rails, worked out by hand. At the fraction f of the
+/// height the plain section is the blend of the two, of area `A (1 - f + k f)²` for the first one's
+/// area A and the scale k. Its two guided points, at the wire parameters `g` (straight from one end
+/// to the other, on past 0 round the outline), are a apart and the rails r. Turned and stretched in
+/// its plane so that the points land on the rails it has the area times |r| / |a|, so the volume is
+/// `height integral_0^1 A (1 - f + k f)² |r| / |a| df` (the midpoint rule on 20,000 parts).
+fn stretched_volume(sections: [&[[f64; 2]]; 2], height: f64, rails: [[[f64; 2]; 2]; 2], g: [[f64; 2]; 2]) -> f64 {
+    let blend = |[p, q]: [[f64; 2]; 2], f: f64| Vec2::new(p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1]));
+    let n = sections[0].len();
+    let corner = |k: usize, f: f64| blend([sections[0][k % n], sections[1][k % n]], f);
+    let guided = |[start, end]: [f64; 2], f: f64| {
+        let at = (start + f * (end - start)).rem_euclid(n as f64);
+        let (side, along) = (at as usize, at.fract());
+        corner(side, f) * (1.0 - along) + corner(side + 1, f) * along
+    };
+    let area = |f: f64| {
+        let twice: f64 = (0..n).map(|k| (corner(k, f), corner(k + 1, f))).map(|(p, q)| p.x * q.y - p.y * q.x).sum();
+        0.5 * twice.abs()
+    };
+    let parts = 20_000;
+    let sum: f64 = (0..parts)
+        .map(|i| (f64::from(i) + 0.5) / f64::from(parts))
+        .map(|f| {
+            let between = (blend(rails[1], f) - blend(rails[0], f)).len();
+            area(f) * between / (guided(g[1], f) - guided(g[0], f)).len()
+        })
+        .sum();
+    height * sum / f64::from(parts)
+}
+
+/// The loft of [`stretched_volume`].
+fn stretched(sections: [&[[f64; 2]]; 2], height: f64, rails: [[[f64; 2]; 2]; 2]) -> crate::Body {
+    let outline = |s: &[[f64; 2]]| Loop2::polygon(&s.iter().map(|&[x, y]| Vec2::new(x, y)).collect::<Vec<_>>());
+    let sections = [(at(0.0), outline(sections[0])), (at(height), outline(sections[1]))];
+    let rails = rails.map(|[[a, b], [c, d]]| vec![Vec3::new(a, b, 0.0), Vec3::new(c, d, height)]);
+    loft_with_rails(&sections, &rails, RailFit::Stretch).unwrap()
+}
+
+/// Two lofts whose rails turn the section by 55 and 70 degrees, much of it back again near the top.
+/// Stations turned about the loft's direction, which leans 16 and 10 degrees from the sections'
+/// normal, tipped out of the sections' planes: the walls went past the top section, and the
+/// volumes were 247,402 and 52,564,986 mm³. More such stations close in on 3 % too little and
+/// 1 % too much; turned in the sections' planes they are right.
+#[test]
+fn stretch_rails_that_turn_the_loft_far_keep_its_sections_in_their_planes() {
+    let triangles: [&[[f64; 2]]; 2] = [&[[-50.0, -40.0], [50.0, -40.0], [10.0, 45.0]], &[[-61.3, -16.9], [18.7, -16.9], [-13.3, 51.1]]];
+    let squares: [&[[f64; 2]]; 2] = [
+        &[[-200.0, -200.0], [200.0, -200.0], [200.0, 200.0], [-200.0, 200.0]],
+        &[[-101.8, -201.8], [218.2, -201.8], [218.2, 118.2], [-101.8, 118.2]],
+    ];
+    let cases = [
+        // Up the third side, from 26.82 / 60 to 25.392 / 48 of it, and from 54.3 / 100 of the first
+        // side back round the corner to 27.648 / 48 of the third.
+        (
+            triangles,
+            100.0,
+            [[[-16.82, 7.005], [-38.692, 15.128]], [[4.3, -40.0], [-40.948, 11.932]]],
+            [[2.0 + 26.82 / 60.0, 2.0 + 25.392 / 48.0], [0.543, 27.648 / 48.0 - 1.0]],
+            255_221.0,
+        ),
+        // Along the first side, and from the second round the corner onto the first.
+        (
+            squares,
+            400.0,
+            [[[136.8, -200.0], [79.0, -201.8]], [[200.0, -11.2], [85.08, -201.8]]],
+            [[336.8 / 400.0, 180.8 / 320.0], [1.0 + 188.8 / 400.0, 186.88 / 320.0]],
+            51_874_191.0,
+        ),
+    ];
+    for (sections, height, rails, g, said) in cases {
+        let by_hand = stretched_volume(sections, height, rails, g);
+        assert!(close(by_hand, said, 1e-5), "by hand {by_hand}, {said}");
+        let body = stretched(sections, height, rails);
+        let got = measure(&body).unwrap().volume;
+        assert!(close(got, by_hand, 0.01), "volume {got}, by hand {by_hand}");
+        assert_eq!(crate::validity::crossing(&body).unwrap(), None, "no edge runs through a wall");
+    }
+}
+
+/// A triangle whose rails turn it by up to 0.71 radians from one even station to the next, and whose
+/// stations turned about the loft's direction would be 0.85 % off its volume: each just within its
+/// own limit. The skin through those stations would be 1.5 % off, so the loft is turned in its
+/// sections' planes, through the 31 stations at each 1/32 of the height and the one at 3/5 of it,
+/// where the second rail reaches a corner.
+#[test]
+fn stretch_rails_that_both_lean_and_turn_the_loft_keep_its_sections_in_their_planes() {
+    let sections: [&[[f64; 2]]; 2] = [&[[-60.0, 190.0], [-200.0, 40.0], [-80.0, -175.0]], &[[-59.0, 216.0], [-185.0, 81.0], [-77.0, -112.5]]];
+    // Along the first side, and from the second round the corner onto the first.
+    let rails = [[[-172.0, 70.0], [-103.1, 168.75]], [[-92.0, -153.5], [-109.4, 162.0]]];
+    let by_hand = stretched_volume(sections, 200.0, rails, [[0.8, 0.35], [1.9, 0.4]]);
+    assert!(close(by_hand, 4_758_234.19, 1e-5), "{by_hand}");
+    let body = stretched(sections, 200.0, rails);
+    let got = measure(&body).unwrap().volume;
+    assert!(close(got, by_hand, 0.005), "volume {got}, by hand {by_hand}");
+    let rows = stretched_rows([sections[0].to_vec(), sections[1].to_vec()], 200.0, rails);
+    assert_eq!((rows.curves.len(), rows.contacts.as_slice()), (34, [20].as_slice()));
+}
+
+/// The rows the loft of [`stretched_volume`] is made through, each side a curve of its own.
+fn stretched_rows(sections: [Vec<[f64; 2]>; 2], height: f64, rails: [[[f64; 2]; 2]; 2]) -> crate::loft_rails::RailedRows {
+    let section = |z: f64, s: &[[f64; 2]]| {
+        let outline = Loop2::polygon(&s.iter().map(|&[x, y]| Vec2::new(x, y)).collect::<Vec<_>>());
+        crate::loft_rails::Section::of(&at(z), &outline.segs, (0..s.len()).map(|k| vec![k]).collect()).unwrap()
+    };
+    let rails = rails.map(|[[a, b], [c, d]]| vec![Vec3::new(a, b, 0.0), Vec3::new(c, d, height)]);
+    let both = [section(0.0, &sections[0]), section(height, &sections[1])];
+    crate::loft_rails::railed_with_contacts(&both, true, false, &rails, RailFit::Stretch, false).unwrap()
+}
+
+/// The squares of [`stretch_rails_that_turn_the_loft_far_keep_its_sections_in_their_planes`], their
+/// two sides no rail meets drawn in 125 pieces each: 252 curves. Its 66 rows would be 16,632 curves,
+/// more than the 16,384 a loft takes, so it gets every other one of them. That leaves the 31 even
+/// ones without the one at 17/32, which is 0.0003 of the height from the one at 59/111, where the
+/// second rail reaches a corner, and the two sections.
+#[test]
+fn stretch_rails_add_no_more_stations_than_a_loft_takes() {
+    let drawn = |[a, b, c, d]: [[f64; 2]; 4]| {
+        let pieces =
+            |p: [f64; 2], q: [f64; 2]| (0..125).map(move |i| f64::from(i) / 125.0).map(move |f| [p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f]);
+        [a, b].into_iter().chain(pieces(c, d)).chain(pieces(d, a)).collect::<Vec<_>>()
+    };
+    let sections = [
+        drawn([[-200.0, -200.0], [200.0, -200.0], [200.0, 200.0], [-200.0, 200.0]]),
+        drawn([[-101.8, -201.8], [218.2, -201.8], [218.2, 118.2], [-101.8, 118.2]]),
+    ];
+    assert_eq!(sections[0].len(), 252);
+    let rows = stretched_rows(sections, 400.0, [[[136.8, -200.0], [79.0, -201.8]], [[200.0, -11.2], [85.08, -201.8]]]);
+    assert_eq!((rows.curves.len(), rows.contacts.as_slice()), (33, [17].as_slice()));
+}
+
+/// Where the rails turn the stretched stations over the whole height, a skin refused because its
+/// walls run through each other is refused by the names of the sections. Another refusal keeps its
+/// words, a sound loft stays, and so does everything where the rails turn nothing.
+#[test]
+fn stretched_walls_that_cross_are_refused_by_the_names_of_their_sections() {
+    let rows = |turned: Option<&str>| crate::loft_rails::RailedRows {
+        curves: Vec::new(),
+        contacts: Vec::new(),
+        numbers: Vec::new(),
+        along: Vec::new(),
+        turned: turned.map(String::from),
+    };
+    let crossed = || Err(KernelError::Failed(format!("loft: skin: {}", solidcore_ops::sweep::WALLS_CROSS)));
+    let turned = rows(Some("section 1 and section 2"));
+    for sheet in [false, true] {
+        match turned.refuse_crossed(crossed(), sheet) {
+            Err(KernelError::Invalid(m)) => assert!(m.contains("between section 1 and section 2 that its walls run through each other"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match turned.refuse_crossed(Err(KernelError::Failed("loft: another reason".into())), sheet) {
+            Err(KernelError::Failed(m)) => assert_eq!(m, "loft: another reason"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(rows(None).refuse_crossed(crossed(), sheet), Err(KernelError::Failed(_))));
+    }
+    let sound = loft(&[(at(0.0), square(10.0)), (at(40.0), square(10.0))]).unwrap();
+    assert!(turned.refuse_crossed(Ok(sound), false).is_ok());
+}
+
+/// Squares of 100 and 80 mm, 200 mm apart and 5 mm aside, turned by no more than 4 degrees. The
+/// stations are enough, so they stay as they were: the 15 even ones and the one at 4/5 of the
+/// height, where the second rail reaches a corner, turned about the loft's direction. That loft is
+/// 1,600,166 mm³, within 1/10,000 of the 1,600,022.68 mm³ by hand.
+#[test]
+fn stretch_rails_that_turn_the_loft_gently_keep_its_stations() {
+    let sections: [&[[f64; 2]]; 2] =
+        [&[[-50.0, -50.0], [50.0, -50.0], [50.0, 50.0], [-50.0, 50.0]], &[[-35.0, -40.0], [45.0, -40.0], [45.0, 40.0], [-35.0, 40.0]]];
+    let rails = [[[-30.0, -50.0], [-15.0, -40.0]], [[50.0, -30.0], [41.0, -40.0]]];
+    let by_hand = stretched_volume(sections, 200.0, rails, [[0.2, 0.25], [1.2, 0.95]]);
+    assert!(close(by_hand, 1_600_022.68, 1e-6), "{by_hand}");
+    let got = measure(&stretched(sections, 200.0, rails)).unwrap().volume;
+    assert!((got - 1_600_166.0).abs() < 20.0, "{got}");
+
+    let rows = stretched_rows([sections[0].to_vec(), sections[1].to_vec()], 200.0, rails);
+    let want: Vec<f64> = (0..=12).map(|i| f64::from(i) / 16.0).chain([0.8]).chain((13..=16).map(|i| f64::from(i) / 16.0)).collect();
+    assert_eq!(rows.contacts, [13]);
+    assert_eq!(rows.along.len(), want.len());
+    assert!(rows.along.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-9), "{:?}", rows.along);
+}
+
 /// Three squares of 20 mm, 40 mm apart. Up to the middle one both rails run straight up; from there
 /// one goes round the corner (wire parameter 0.5 + f) and the other down the side beyond it
 /// (1.75 - 0.65f), so their points pass each other at f = 25/33, where the rails are

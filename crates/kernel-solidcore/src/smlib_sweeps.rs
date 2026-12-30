@@ -3929,6 +3929,18 @@ mod imp {
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
     ) -> Result<Body> {
+        all.refuse_crossed(loft_through_rows(sections, first, all, connected, ends, homogeneous_spacing), false)
+    }
+
+    /// [`loft_curves`], not asked whether its walls run through each other.
+    fn loft_through_rows(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        all: &crate::loft_rails::RailedRows,
+        connected: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+        homogeneous_spacing: bool,
+    ) -> Result<Body> {
         if !all.contacts.is_empty() {
             let rows: Vec<Vec<_>> = all.curves.iter().map(|row| row.iter().map(crate::loft_rails::loft_curve).collect()).collect();
             let how = RailLoft { cap: true, ends, homogeneous_spacing, ..RailLoft::relative(1e-4) };
