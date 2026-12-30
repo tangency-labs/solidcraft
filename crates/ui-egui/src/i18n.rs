@@ -544,10 +544,15 @@ fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
     changed.then(|| parts.join("; "))
 }
 
-/// A Shell's note of a wall that runs out thin beside its opening (`doc::thin_wall_notice`),
-/// wherever it stands in `text`.
-fn thin_wall_beside_round(locale: Locale, text: &str) -> Option<String> {
-    let id = "diagnostic.shell_thin_beside_round";
+/// A Shell's notes of a wall that runs out thin beside its opening (`doc::thin_wall_notice`) and of metal
+/// over it (`doc::over_opening_notice`), wherever they stand in `text`: it can have both.
+fn shell_opening_notes(locale: Locale, text: &str) -> Option<String> {
+    let thin = shell_opening_note(locale, text, "diagnostic.shell_thin_beside_round");
+    let over = shell_opening_note(locale, thin.as_deref().unwrap_or(text), "diagnostic.shell_metal_over_opening");
+    over.or(thin)
+}
+
+fn shell_opening_note(locale: Locale, text: &str, id: &str) -> Option<String> {
     let english = Locale::new(&ENGLISH).text(id);
     let (start, end) = english.split_once("{point}")?;
     let (before, from) = text.split_once(start)?;
@@ -933,7 +938,7 @@ impl LocaleNames for Locale {
         if let Some(message) = boundary_turns_back(self, text) {
             return message;
         }
-        if let Some(message) = thin_wall_beside_round(self, text) {
+        if let Some(message) = shell_opening_notes(self, text) {
             return message;
         }
         if let Some(message) = curve_pick_error(self, text) {
@@ -1068,6 +1073,12 @@ pub fn tr_engine_error(error: &str) -> String {
             "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.",
             "sketch.error.geometry_later_in_timeline",
         ),
+        ("a half section's cutting line must turn away from its arrows", "diagnostic.cutting_line_half_turn"),
+        ("every leg of an offset section must run the same way as its first one", "diagnostic.cutting_line_legs"),
+        ("`show_cutting_line` is a section view's: no other view has a cutting line", "diagnostic.cutting_line_no_other_view"),
+        ("only a section view has a cutting line to line up", "diagnostic.cutting_line_none_to_line_up"),
+        ("only a full section's straight cutting line can be lined up so far", "diagnostic.cutting_line_only_full_lines_up"),
+        ("`linear` is a radial diameter's", "diagnostic.drawing_dimension_linear_is_radial"),
     ] {
         if text == english {
             return tr_by_id(id).to_string();
@@ -1434,6 +1445,32 @@ mod tests {
             }
             let _scope = scope("es");
             assert_eq!(super::tr_diagnostic(engine), Locale::for_language("es").text(id));
+        }
+    }
+
+    /// The refusals of a cutting line's options and of a linear diameter are in the interface language
+    /// (#32741), alone and after the command's prefix: each is the English text of its catalog message.
+    #[test]
+    fn cutting_line_and_linear_diameter_refusals_are_translated() {
+        install();
+        for (engine, id, command) in [
+            (
+                "`show_cutting_line` is a section view's: no other view has a cutting line",
+                "diagnostic.cutting_line_no_other_view",
+                "drawing.view.edit",
+            ),
+            ("only a section view has a cutting line to line up", "diagnostic.cutting_line_none_to_line_up", "drawing.view.edit"),
+            ("only a full section's straight cutting line can be lined up so far", "diagnostic.cutting_line_only_full_lines_up", "drawing.view.edit"),
+            ("`linear` is a radial diameter's", "diagnostic.drawing_dimension_linear_is_radial", "drawing.dimension.edit"),
+        ] {
+            assert_eq!(Locale::for_language("en").text(id), engine, "{id}");
+            for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+                let _scope = scope(language);
+                let translated = Locale::for_language(language).text(id);
+                assert_ne!(translated, engine, "{language} {id}");
+                assert_eq!(super::tr_engine_error(engine), translated, "{language} {id}");
+                assert_eq!(super::tr_engine_error(&format!("invalid parameters for `{command}`: {engine}")), translated, "{language} {id}");
+            }
         }
     }
 
@@ -2166,6 +2203,23 @@ mod tests {
                 assert_eq!(translated, expected, "{language} {key}");
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
             }
+        }
+    }
+
+    /// #42675: a Shell can say that a wall is thin and that metal stands over the opening. Both notes are
+    /// translated, each with its own place.
+    #[test]
+    fn a_shells_two_opening_notes_are_both_translated() {
+        install();
+        use solidcraft_engine::doc::{over_opening_notice, thin_wall_notice};
+        let message = format!("{}; {}", thin_wall_notice([1.0, 2.0, 3.0].into()), over_opening_notice([-4.0, 5.5, 0.0].into()));
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "he", "ja", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let thin = locale.format("diagnostic.shell_thin_beside_round", &[("point", "[1.000, 2.000, 3.000]")]);
+            let over = locale.format("diagnostic.shell_metal_over_opening", &[("point", "[-4.000, 5.500, 0.000]")]);
+            assert_eq!(locale.diagnostic(&message), format!("{thin}; {over}"), "{language}");
+            assert!(!over.contains("metal stands") && over.contains("5.500"), "{language}: {over}");
         }
     }
 
@@ -3509,6 +3563,8 @@ mod tests {
         // A Cable body's default name (`feature_name.Cable`) keeps its number, so Cable1 and Cable2
         // read apart, and a right-to-left one is put in display order once, as Extrude1 is.
         assert_eq!(fr.given_name("Cable2"), "Câble2");
+        // A move that makes a copy (#41276), apart from one that doesn't.
+        assert_eq!([de.given_name("Copy/Move2"), de.given_name("Move2")], ["Kopieren/Verschieben 2", "Verschieben 2"]);
         assert_eq!(de.given_name("Cable2"), "Kabel 2");
         assert_eq!(Locale::for_language("ja").given_name("Cable2"), "ケーブル2");
         assert_eq!(Locale::for_language("ar").given_name("Cable2"), "2 كابل");
