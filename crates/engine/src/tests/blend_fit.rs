@@ -4643,6 +4643,52 @@ fn a_sheet_chamfer_past_its_open_end_saved_by_0_73_0_is_said_and_refused_when_re
     assert!(rebuilt.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6), "{rebuilt:?}, want {want:?}");
 }
 
+/// An upright wall 2 mm thick and 8 mm high with a 20 degree bend. The flat faces beside the bend's
+/// inside edge are 0.4 mm wide at their foot; from there the wall's underside rises at 45 degrees.
+/// One corner at the far end of the wall is up to 0.0005 mm off the ends of its edges, as in files
+/// other programs write. A round of radius r is `t = r tan 10°` wide on each face and adds
+/// `8 r² (tan 10° - 10°)`, less what would lie under the rising underside: at `s` from the edge the
+/// round is `r - √(r² - (t - s)²)` thick and `s - 0.4` of its height is missing. The 4 mm round,
+/// wider than the foot, was refused because the inexact corner was taken for a piece the join
+/// had lost (#42103).
+#[test]
+fn a_round_wider_than_its_face_builds_with_a_far_corner_off_its_edges() {
+    let part = include_str!("fixtures/bent-wall-one-corner-off.step");
+    assert_eq!(part.matches("8.0002").count(), 1);
+    let half = 10.0_f64.to_radians();
+    let adds = |r: f64| {
+        let t = r * half.det_tan();
+        let past = (t - 0.4).max(0.0);
+        let (n, h) = (2000, past / 2000.0);
+        let missing: f64 = (0..n)
+            .map(|i| {
+                let u = (f64::from(i) + 0.5) * h;
+                u * (r - (r * r - (past - u) * (past - u)).sqrt()) * h
+            })
+            .sum();
+        8.0 * r * r * (half.det_tan() - half) - missing
+    };
+    for height in ["8.0", "8.0002", "8.0005", "7.9995"] {
+        let path = std::env::temp_dir().join(format!("solidcraft-bent-wall-{}-{height}.step", std::process::id()));
+        std::fs::write(&path, part.replace("8.0002", height)).unwrap();
+        let volume = |radius: Option<f64>| {
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": path}));
+            if let Some(r) = radius {
+                run(&mut s, "solid.fillet", json!({"edges": [[0.0, 0.0, 4.0]], "radius": r}));
+            }
+            let m = run(&mut s, "inspect.measure", json!({}));
+            m["bodies"][0]["volume_mm3"].as_f64().unwrap()
+        };
+        let sharp = volume(None);
+        for r in [2.0, 4.0] {
+            let added = volume(Some(r)) - sharp;
+            assert!((added - adds(r)).abs() < 1e-6, "corner at {height}, radius {r}: added {added}, by formula {}", adds(r));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
 /// A rod revolved about `axis` (in the XZ plane), `size[0]` wide at its foot and `size[1]` high, its
 /// wall widening by `wall` per mm and its sketch plane turned by `tilt` off square to the axis, the
 /// rim at its top blended by 1 mm with `command`: its volume, or the refusal.

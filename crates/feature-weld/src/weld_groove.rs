@@ -66,6 +66,7 @@
 //! ends are both cut at an angle gives no section.
 
 use cad_geom::det::DetMath;
+pub(crate) use cad_geom::section_points::near;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
@@ -1260,6 +1261,26 @@ fn slab(corners: [Vec2; 4], piece: &Piece<'_>) -> Result<Body> {
     Ok(extrude_planar_regions(piece.frame, &[region], lo + gap, hi - gap)?)
 }
 
+/// Whether `points` all lie in `part`, told from its faces alone: a part of flat faces whose every
+/// corner is behind every one of their planes (within `zone`) is what lies behind them all.
+/// `false` for any other part, and where a point is not behind them all.
+fn in_convex(part: &Body, points: &[[f64; 3]], zone: f64) -> Result<bool> {
+    let corners: Vec<[f64; 3]> = part.edge_faces_and_points().iter().flat_map(|(_, pts)| pts.iter().map(|&p| point(p))).collect();
+    if corners.is_empty() {
+        return Ok(false);
+    }
+    for f in 0..part.topology().face_count() {
+        let (Some(plane), Some(n)) = (part.planar_face(f), part.face_plane_normal(f)?) else {
+            return Ok(false);
+        };
+        let out = |p: &[f64; 3]| affine::distance_along(point(plane.origin), n.value, *p);
+        if corners.iter().any(|p| out(p) > zone) || points.iter().any(|p| out(p) > 0.0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether face `face` of `pick`'s part, a plane, is whole under the strip from `a` to `b`
 /// (points of the face in the frame's plane) all along `piece`: a slab under the strip, from
 /// [`slab_gap`] to [`MARK_HEIGHT`] inside the part, lies in its material: cut by the part, nothing
@@ -1276,7 +1297,13 @@ fn whole_under(pick: &GroovePick<'_>, face: usize, a: Vec2, b: Vec2, piece: &Pie
         Vec2::new(x, y)
     };
     let gap = slab_gap(piece);
-    let under = slab([below(a, gap), below(b, gap), below(b, MARK_HEIGHT), below(a, MARK_HEIGHT)], piece)?;
+    let corners = [below(a, gap), below(b, gap), below(b, MARK_HEIGHT), below(a, MARK_HEIGHT)];
+    // a plain plate holds the slab where it holds its eight corners: no slab made, none cut
+    let ([lo, hi], held) = (piece.along, |along: f64| corners.map(|p| piece.at(p, along)));
+    if hi - lo > 2.0 * gap && in_convex(pick.part, &[held(lo + gap), held(hi - gap)].concat(), piece.zone)? {
+        return Ok(true);
+    }
+    let under = slab(corners, piece)?;
     Ok(boolean(&under, pick.part, BoolOp::Cut)?.is_none())
 }
 
@@ -1290,6 +1317,14 @@ fn clear_under(pick: &GroovePick<'_>, seam: &Seam, piece: &Piece<'_>) -> Result<
     let (half, x, y) = (seam.mark_width() / 2.0, seam.at.x, seam.at.y);
     let gap = slab_gap(piece);
     let (near, far) = if seam.normal.y > 0.0 { (y + gap, y + MARK_HEIGHT) } else { (y - gap, y - MARK_HEIGHT) };
+    // a part whose box ends short of the mark's space is clear of it (a plain plate's underside)
+    let b = pick.part.exact_bounds()?;
+    let mut levels = [b.min.x, b.max.x]
+        .into_iter()
+        .flat_map(|x| [b.min.y, b.max.y].into_iter().flat_map(move |y| [b.min.z, b.max.z].map(|z| [x, y, z])).map(|p| piece.in_frame(p).y));
+    if levels.all(|v| if seam.normal.y > 0.0 { v <= near } else { v >= near }) {
+        return Ok(true);
+    }
     let probe = slab([Vec2::new(x - half, near), Vec2::new(x + half, near), Vec2::new(x + half, far), Vec2::new(x - half, far)], piece)?;
     Ok(boolean(&probe, pick.part, BoolOp::Intersect)?.is_none())
 }
@@ -1488,7 +1523,7 @@ fn step(left: &[Seg2], right: &[Seg2], tol: f64) -> Option<f64> {
         return None;
     };
     let touch = a.y.min(b.y).max(p.y.min(q.y)) <= a.y.max(b.y).min(p.y.max(q.y)) + tol;
-    ([b, p, q].iter().all(|v| (v.x - a.x).abs() <= tol) && touch).then_some(p.y - a.y)
+    ([*b, *p, *q].iter().all(|v| (*v - *a).x.abs() <= tol) && touch).then_some((*p - *a).y)
 }
 
 /// How thick `pick`'s part is under the point `at` of its outer face (in the frame's plane): how far
@@ -1748,7 +1783,7 @@ fn stretches_text(stretches: &[Stretch]) -> String {
 }
 
 /// What the weld tool tells the user about a groove weld that built ([`GrooveWeld::notes`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WeldNote {
     /// The note in weld words, sizes in mm.
     pub text: String,
@@ -1923,7 +1958,7 @@ impl FaceRead {
 /// and apart from `q` along it.
 fn lerp([p, q]: [End; 2], along: f64) -> Vec2 {
     let k = (along - p.0) / (q.0 - p.0);
-    Vec2::new(p.1.x + (q.1.x - p.1.x) * k, p.1.y + (q.1.y - p.1.y) * k)
+    p.1 + (q.1 - p.1) * k
 }
 
 /// The edges of a face (`lines`: each with its two ends, in order along the joint) that run along
@@ -2098,10 +2133,6 @@ pub(crate) fn ends(s: &Seg2) -> (Vec2, Vec2) {
         Seg2::Line { a, b } => (a, b),
         _ => (Vec2::new(f64::NAN, f64::NAN), Vec2::new(f64::NAN, f64::NAN)),
     }
-}
-
-pub(crate) fn near(p: Vec2, q: Vec2, tol: f64) -> bool {
-    (p.x - q.x).abs() <= tol && (p.y - q.y).abs() <= tol
 }
 
 /// Whether two reads of a face's ends are the same line or arc, either way round.
