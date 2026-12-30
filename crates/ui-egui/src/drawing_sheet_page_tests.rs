@@ -14296,7 +14296,8 @@ fn a_selected_section_views_line_shows_grips_and_two_selected_show_none() {
     assert!(grips().is_empty(), "two selected: {:?}", grips());
 }
 
-/// The section's right-click menu, opened on its cutting line, flips it (#32740): one undo step.
+/// The section's right-click menu, opened on its cutting line, flips it (#32740): one undo step. The
+/// line's four rows stand in the submenu Cutting line, none of them in the first list.
 #[test]
 fn the_section_menu_flips_it() {
     let (mut h, _, section) = plate_section(full_line());
@@ -14304,8 +14305,11 @@ fn the_section_menu_flips_it() {
     let undo = h.app.session.undo.len();
     h.step(&json!({"click": on_screen(140.0, 182.0), "button": "right"})).unwrap();
     h.frames(3);
-    let rows = menu_labels(&h);
-    assert!(rows.iter().any(|row| row == "Flip direction"), "{rows:?}");
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let submenu = menu.iter().find(|row| row.label == "Cutting line").expect("the submenu");
+    let rows: Vec<&str> = submenu.children.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(rows, ["Flip direction", "Make Horizontal", "Make Vertical", "Through View Center"]);
+    assert!(menu.iter().all(|row| !rows.contains(&row.label.as_str())), "{:?}", menu_labels(&h));
     crate::context_menu::pick(&mut h.app, "Flip direction").unwrap();
     settle(&mut h);
     let (line, letter_now, place_now) = section_kept(&h, section);
