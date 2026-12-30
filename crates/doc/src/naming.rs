@@ -1185,11 +1185,38 @@ pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
 /// geometry: where each face's sample points lie on the input's faces. Faces sharing a name are
 /// pieces of one, told apart afterwards.
 pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec<String> {
-    geometric_names_from(b, o, nf, &face_names)
+    geometric_names_from(b, o, nf, &face_names, moved_picks(b, o).as_deref())
 }
 
-/// [`geometric_names`] with the input bodies' faces named as `named` says.
-pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>) -> Vec<String> {
+/// Where the edges a fillet or chamfer picked are on the body it was made on, by pick, when an
+/// earlier feature has moved one of them off its saved pick; else `None`. An edge its saved name
+/// does not find stays at its pick.
+pub(crate) fn moved_picks(b: &ModelBody, o: &NamingOrigin) -> Option<Vec<Vec3>> {
+    let (FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. }) = &o.feature.kind else { return None };
+    let input = o.before.body(&b.name)?;
+    let mut moved = false;
+    let now = edges
+        .iter()
+        .enumerate()
+        .map(|(k, pick)| {
+            let name = crate::eval::trusted_edge_name(&o.feature, k, pick.0);
+            let hit = name.and_then(|name| crate::name_lookup::locate_rounded_edge(input, name, pick.0).ok()).filter(|hit| !hit.on_point);
+            moved |= hit.is_some();
+            hit.map_or(pick.0, |hit| hit.point)
+        })
+        .collect();
+    moved.then_some(now)
+}
+
+/// [`geometric_names`] with the input bodies' faces named as `named` says, and the round of an edge
+/// told by `picks` ([`moved_picks`]), or by the feature's saved picks as builds before #44699 did.
+pub(crate) fn geometric_names_from(
+    b: &ModelBody,
+    o: &NamingOrigin,
+    nf: usize,
+    named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>,
+    picks: Option<&[Vec3]>,
+) -> Vec<String> {
     // A rigid Move changes coordinates, not topology or face ownership. Geometric
     // overlap with the unmoved input cannot recover the names at the new position.
     if matches!(o.feature.kind, FeatureKind::Move { .. })
@@ -1311,7 +1338,7 @@ pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, n
                 {
                     return format!("F{fid}:inner({})", strip_piece(&n));
                 }
-                role_name(&o.feature, &o.before, ps, nn, fi, fid, &curves)
+                role_name(&o.feature, &o.before, ps, nn, fi, fid, &curves, picks)
             })
         })
         .collect();
@@ -1636,8 +1663,19 @@ fn clear_order(cs: &[(usize, Vec3, f64)]) -> Option<Vec<usize>> {
     apart.then(|| along.into_iter().map(|(i, _)| i).collect())
 }
 
-/// The name of a face new to `f` (a feature that went through `eval::naming_feature`).
-fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usize, fid: u64, curves: &std::cell::OnceCell<Curves>) -> String {
+/// The name of a face new to `f` (a feature that went through `eval::naming_feature`). `picks` are
+/// where a blend's picked edges are now, where that is not where they were picked ([`moved_picks`]).
+#[allow(clippy::too_many_arguments)]
+fn role_name(
+    f: &Feature,
+    before: &ModelState,
+    ps: &[Vec3],
+    ns: &[Vec3],
+    fi: usize,
+    fid: u64,
+    curves: &std::cell::OnceCell<Curves>,
+    picks: Option<&[Vec3]>,
+) -> String {
     let c = ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64);
     match &f.kind {
         FeatureKind::Extrude { sketch, .. } | FeatureKind::SheetBase { sketch, .. } => {
@@ -1756,7 +1794,9 @@ fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usi
             format!("F{fid}:{role}")
         }
         FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
-            let k = edges.iter().enumerate().min_by(|a, b| a.1.dist(c).total_cmp(&b.1.dist(c))).map(|(k, _)| k).unwrap_or(0);
+            let at = |k: usize, saved: Vec3| picks.and_then(|now| now.get(k)).copied().unwrap_or(saved);
+            let away = edges.iter().enumerate().map(|(k, saved)| at(k, saved.0).dist(c));
+            let k = away.enumerate().min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k).unwrap_or(0);
             match f.edge_names.get(k) {
                 Some(e) => format!("F{fid}:blend({e})"),
                 None => format!("F{fid}:blend({k})"),
