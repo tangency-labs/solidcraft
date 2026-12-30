@@ -41,6 +41,28 @@ fn all_edges(rec: &r::Brep, [a, b, c]: [f64; 3]) -> Vec<u32> {
 }
 
 #[test]
+fn consuming_wall_rounds_have_a_geometric_dependency_not_a_selection_order() {
+    let rec = box_record([40.0; 3]);
+    let bottom = edge_between(&rec, [40.0, 0.0, 0.0], [40.0, 40.0, 0.0]);
+    let top = edge_between(&rec, [40.0, 0.0, 40.0], [40.0, 40.0, 40.0]);
+    for (radii, want) in [
+        ([26.0, 16.0], Some([0, 1])),
+        ([16.0, 26.0], Some([1, 0])),
+        ([26.0, 12.0], None), // the original wall retains 2 mm
+        ([26.0, 14.0], None), // the original bands only touch
+        ([20.0, 20.0], None), // one full round, not two internally tangent circles
+        ([26.0, 20.0], None), // the smaller circle's contact would be at the bottom rail
+        ([26.0, 21.0], None), // no internal tangent ball on the retained large arc
+    ] {
+        assert_eq!(
+            rolling_order(&rec, &[bottom, top], &radii),
+            want,
+            "{radii:?}"
+        );
+    }
+}
+
+#[test]
 fn a_box_edge_rounds_into_seven_faces_keeping_the_rest() {
     let rec = box_record([10.0; 3]);
     let e = edge_between(&rec, [0.0; 3], [10.0, 0.0, 0.0]);

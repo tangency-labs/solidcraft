@@ -42,6 +42,116 @@ use solidcore_ops::*;
 const A: f64 = 12.744_373_655_385_26;
 const B: f64 = 22.692_759_633_669_36;
 
+/// A 40 mm cube's bottom R26 and top R16 on one wall (SolidCraft #43203).
+/// In the XZ section the large centre is (14,26), the small one (14+4 sqrt(6),24).
+/// Their distance is 10 = 26-16; the common contact is (14+52 sqrt(6)/5,104/5).
+/// Integrating the two tangent arcs gives area
+/// 560 + 60 sqrt(6) + 233 pi - 210 asin(1/5), extruded 40 mm: 55867.01238 mm^3.
+/// Mirroring the wall and reversing selection must preserve both the join and its volume.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form, not ops geometry
+fn unequal_rounds_consuming_a_wall_join_smoothly_in_either_orientation() {
+    all_fixes();
+    let want = 22_400.0 + 2400.0 * 6.0_f64.sqrt() + 9320.0 * std::f64::consts::PI
+        - 8400.0 * 0.2_f64.asin();
+    for mirror in [false, true] {
+        for reverse in [false, true] {
+            let row = format!("mirror={mirror}, reverse={reverse}");
+            let (corner, wall, sign) = if mirror {
+                ([-40.0, 0.0, 0.0], -40.0, -1.0)
+            } else {
+                ([0.0; 3], 40.0, 1.0)
+            };
+            let b = make_box(corner, [40.0; 3]).unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            let bottom = edge_at(&b, [wall, 20.0, 0.0]);
+            let top = edge_at(&b, [wall, 20.0, 40.0]);
+            let (picks, radii) = if reverse {
+                ([top, bottom], [16.0, 26.0])
+            } else {
+                ([bottom, top], [26.0, 16.0])
+            };
+            blend(&b, Blend::Round, &picks, &radii, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            let check = b
+                .check(CheckLevel::All)
+                .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            assert!(check.is_valid(), "{row}: {check:?}");
+            let got = b.volume(1e-12).unwrap_or_else(|e| panic!("{row}: {e:?}"));
+            assert!((got - want).abs() < 0.002, "{row}: {got} vs {want}");
+            // At the smooth join z=20.8 the boundary is x=39.4746933, with its mirror.
+            for (x, side) in [(39.47, PointClass::Inside), (39.49, PointClass::Outside)] {
+                let got = b
+                    .classify_point([sign * x, 20.0, 20.8])
+                    .unwrap_or_else(|e| panic!("{row}, x={x}: {e:?}"));
+                assert_eq!(got, side, "{row}, x={x}");
+            }
+        }
+    }
+}
+
+/// The neighbouring R26/R12 pair leaves 2 mm of the original wall. Its two disjoint
+/// quarter-round cuts remove (1-pi/4)(26^2+12^2)*40, leaving 31200+8200 pi mm^3.
+#[test]
+fn unequal_rounds_that_leave_a_wall_keep_their_separate_quarter_arcs() {
+    all_fixes();
+    let b = make_box([0.0; 3], [40.0; 3]).unwrap();
+    let picks = [
+        edge_at(&b, [40.0, 20.0, 0.0]),
+        edge_at(&b, [40.0, 20.0, 40.0]),
+    ];
+    blend(
+        &b,
+        Blend::Round,
+        &picks,
+        &[26.0, 12.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (got, want) = (
+        b.volume(1e-12).unwrap(),
+        31_200.0 + 8200.0 * std::f64::consts::PI,
+    );
+    assert!((got - want).abs() < 0.002, "{got} vs {want}");
+    assert_eq!(
+        b.classify_point([40.0, 20.0, 27.0]).unwrap(),
+        PointClass::OnBoundary
+    );
+}
+
+/// A radius-3 Z hole at (15,20) crosses only the larger round. Its removed volume is
+/// 360 pi less the already removed piece below that round. Integrating the first two
+/// terms of 26-sqrt(676-u^2) over the hole, 0<=u<=4, encloses the result in
+/// [54737.65799,54737.65806] mm^3 (the remaining Taylor terms total <0.000061).
+#[test]
+fn unequal_rounds_over_a_hole_keep_the_smooth_join_and_the_hole() {
+    all_fixes();
+    let block = make_box([0.0; 3], [40.0; 3]).unwrap();
+    let hole = make_cylinder([15.0, 20.0, 0.0], 3.0, 40.0).unwrap();
+    let b = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let picks = [
+        edge_at(&b, [40.0, 20.0, 0.0]),
+        edge_at(&b, [40.0, 20.0, 40.0]),
+    ];
+    blend(
+        &b,
+        Blend::Round,
+        &picks,
+        &[26.0, 16.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - 54_737.658_02).abs() < 0.002, "{got}");
+    assert_eq!(
+        b.classify_point([15.0, 20.0, 20.0]).unwrap(),
+        PointClass::Outside
+    );
+}
+
 /// The part from #871.
 fn part() -> Body {
     built(|k| {

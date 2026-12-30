@@ -7219,6 +7219,31 @@ fn blend_routes(
     } else {
         None
     };
+    // A band overlap on a planar wall can be a dependency, rather than a lack of room:
+    // the smaller round rolls on the larger one. Decide this before tracing both on the
+    // original wall; a hole crossing a rail must not be needed to trigger overflow-first.
+    if in_turn == InTurn::No
+        && kind == Blend::Round
+        && edges.len() == 2
+        && each.first() != each.last()
+        && edge_turns.is_empty()
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && !any_swept(turn, edge_turns)
+    {
+        let asked = Asked {
+            order,
+            edges,
+            each: &each,
+            edge_turns,
+            split,
+        };
+        if let Some(made) = crate::attempts::run_opt("ops.blend.rolling_wall_rounds", || {
+            rolling_wall_rounds(body, asked, options)
+        })? {
+            return Ok(made);
+        }
+    }
     if in_turn == InTurn::No
         && corners == Corners::Filled
         && setbacks.is_empty()
@@ -11029,6 +11054,76 @@ fn full_round_in_turns(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
+}
+
+/// Unequal rounds consuming a planar wall, in the kernel's dependency order. Both picks
+/// keep their identity through the passes; the second rolls on the first round's face.
+/// A planned join is built once, without trying the opposite order or changing sizes.
+///
+/// # Errors
+/// The planned passes' refusals, or a picked edge lost between them; cancellation, running
+/// out of fuel, and a concurrent edit. No result is installed until both passes finish.
+fn rolling_wall_rounds(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let (snapshot, order, seen) = if let Some(order) = asked.order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(order)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let Some(places) = native_places(&snapshot, order.as_ref(), asked.edges)? else {
+        return Ok(None);
+    };
+    let sequence = with_body("rolling_wall_rounds", &snapshot, |k, b| {
+        let picked: Option<Vec<EdgeId>> = places
+            .iter()
+            .map(|&place| b.edge_list().get(place).copied())
+            .collect();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        exact_round::rolling_order_on(k, b, &picked, asked.each)
+    })?;
+    let Some(sequence) = sequence else {
+        return Ok(None);
+    };
+    let turned = Turned {
+        places: &places,
+        turn_of: &[Some(0), Some(1)],
+        build: TurnBuild::Blend {
+            kind: Blend::Round,
+            each: asked.each,
+            edge_turns: asked.edge_turns,
+            options,
+            split: asked.split,
+        },
+        caps: None,
+        whole: true,
+        strips: 0,
+        measured: false,
+        tag: PICKED_ID,
+        alone: false,
+        later_contact: LaterContact::Allow,
+    };
+    let mut refused = None;
+    let Some((out, made, _)) = in_turns_noting(&snapshot, turned, &sequence, &mut refused)? else {
+        return Err(refused.map_or(
+            Error::Unsupported("a round consuming a planar wall lost a picked edge"),
+            |turn| turn.refusal,
+        ));
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Blended {
+        dropped: vec![false; asked.edges.len()],
+        holes: Vec::new(),
+        made,
+    }))
 }
 
 /// The blend `kind` of `asked`, refused as running into walls all square to its face, cut off by

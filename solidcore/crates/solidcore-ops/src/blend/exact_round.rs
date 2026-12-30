@@ -176,6 +176,59 @@ pub(crate) fn round(k: &Kernel, rec: &r::Brep, picked: &[u32], radii: &[f64]) ->
     build(k, &input, &rounds, &round_of, &endings, &ending_at)
 }
 
+/// The dependency order of two unequal rounds consuming the planar wall between them.
+/// Each round alone must have square ends on the same caps and be clear of other faces.
+/// The kernel decides whether the smaller ball rolls on the larger cylinder; this layer
+/// only checks topology and chooses the two passes. No body is built to choose the order.
+fn rolling_order(rec: &r::Brep, picked: &[u32], radii: &[f64]) -> Option<[usize; 2]> {
+    let ([ea, eb], [ra, rb]) = (picked, radii) else {
+        return None;
+    };
+    let input = read(rec)?;
+    let (rounds, _) = picked_rounds(&input, picked, radii)?;
+    let [a, b] = rounds.as_slice() else {
+        return None;
+    };
+    let (sa, sb) = a.uses.iter().enumerate().find_map(|(sa, ua)| {
+        b.uses
+            .iter()
+            .position(|ub| ub.face == ua.face)
+            .map(|sb| (sa, sb))
+    })?;
+    let order = if a.round.smaller_rolls_on(&b.round, [sa, sb]) {
+        [0, 1]
+    } else if b.round.smaller_rolls_on(&a.round, [sb, sa]) {
+        [1, 0]
+    } else {
+        return None;
+    };
+    let mut caps = Vec::new();
+    for (&e, &radius) in [(ea, ra), (eb, rb)] {
+        let (mut one, round_of) = picked_rounds(&input, &[e], &[radius])?;
+        let (ends, at) = endings(&input, &mut one, &round_of, false)?;
+        round_ends(&input, &one, &ends)?;
+        if !clear(&input, &one, &ends, &at) {
+            return None;
+        }
+        let mut faces = ends
+            .iter()
+            .map(|end| match &end.end {
+                EndAt::Open { face, .. } => Some(*face),
+                EndAt::Corner { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if faces.len() != 2 {
+            return None;
+        }
+        faces.sort_unstable();
+        caps.push(faces);
+    }
+    let [a, b] = caps.as_slice() else {
+        return None;
+    };
+    (a == b).then_some(order)
+}
+
 /// The picked edges' rounds, and each input edge's place among them.
 fn picked_rounds(
     input: &Input<'_>,
@@ -1505,6 +1558,19 @@ pub(super) fn full_round_shorts_on(
     radii: &[f64],
 ) -> solidcore::Result<Option<Vec<usize>>> {
     Ok(record_of(k, b, picked)?.and_then(|(_, rec, _, at)| full_round_shorts(&rec, &at, radii)))
+}
+
+/// [`rolling_order`] on the body's actual geometry, leaving `b` untouched.
+///
+/// # Errors
+/// A cancellation or a failure copying the input for its record.
+pub(super) fn rolling_order_on(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    radii: &[f64],
+) -> solidcore::Result<Option<[usize; 2]>> {
+    Ok(record_of(k, b, picked)?.and_then(|(_, rec, _, at)| rolling_order(&rec, &at, radii)))
 }
 
 /// The rounds on the kernel's body `b`: the edges `picked` rounded with `radii` (one, or one per
