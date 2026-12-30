@@ -783,6 +783,40 @@ fn the_wall_of_a_hole_with_an_allowance_is_where_it_is_cut() {
     }
 }
 
+/// A counterbore the screw head sized is cut wider by the allowance, and its arrow stands there: the
+/// ISO 4762 head of an M3 takes 6.5 mm, with 1.5 mm allowed 8 mm. Pulled 1 mm outwards it is a
+/// counterbore of 10 mm in the field, cut at 10 mm: the allowance is not added once more.
+#[test]
+fn a_head_sized_counterbore_is_pulled_from_where_it_is_cut() {
+    use std::f64::consts::PI;
+    let mut h = holed(|k| {
+        let Kind::Hole { kind, cb_diameter, cb_depth, opts, .. } = k else { return };
+        (opts.clearance, opts.clearance_size) = (true, "M3".into());
+        opts.head = crate::dialogs_hole::SCREW_HEADS.iter().position(|head| head.1 == Some("ISO 4762")).expect("the socket head");
+        *kind = 1;
+        (*cb_diameter, *cb_depth) = crate::dialogs_hole::head_counterbore_texts(opts).expect("an M3 head");
+    });
+    zoom(&mut h, 8.0);
+    assert_eq!(["cb_diameter", "cb_depth"].map(|key| size(&mut h, key)), ["6.5 mm", "3.5 mm"]);
+    let out = up_the_face(&h);
+    h.frames(1);
+    let before = handle_at("size:cb_diameter").expect("the arrow");
+    allow(&mut h, "1.5 mm");
+    h.frames(1);
+    let after = handle_at("size:cb_diameter").expect("the arrow");
+    let (from, to) = (screen(&mut h, MIDDLE), screen(&mut h, MIDDLE + out * 0.75));
+    let gone = (f64::from(after.x - before.x), f64::from(after.y - before.y));
+    assert!((gone.0 - (to[0] - from[0])).abs() < 0.5 && (gone.1 - (to[1] - from[1])).abs() < 0.5, "0.75 mm out: {before:?} to {after:?}");
+    assert_eq!(size(&mut h, "cb_diameter"), "6.5 mm");
+    pull(&mut h, "cb_diameter", out);
+    assert_eq!(size(&mut h, "cb_diameter"), "10 mm");
+    ok(&mut h);
+    // The bore is 3.4 + 1.5 mm through 10 mm of plate, the counterbore 3.5 mm deep.
+    let bore = 4.9 * 4.9;
+    let left = 16_000.0 - PI * 0.25 * (bore * 10.0 + (100.0 - bore) * 3.5);
+    assert!((volume(&mut h) - left).abs() < 0.05, "{} and not {left}", volume(&mut h));
+}
+
 /// The size of a tapped or a clearance hole comes from the list, and a formula is not replaced.
 #[test]
 fn a_hole_sized_by_a_list_or_a_formula_has_no_diameter_arrow() {
