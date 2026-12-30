@@ -20585,7 +20585,8 @@ mod tests {
     /// a flat sheet 100 mm further along x at the same 1: 400, where the saved places would make
     /// it 11 thick rising to 13. Kept: `Left`, not touched, and `Renamed`, its sheet only given a new name.
     /// The model in the file is 0.69.2's, which has those two 1 thick everywhere (400): it is no result
-    /// of theirs, so no body of it is kept in the design as saved, in a window or without one.
+    /// of theirs, so no body of it is kept in the design as saved, in a window or without one. The open
+    /// says that those two came out differently, and shows them as rebuilt (#43927).
     #[test]
     fn a_varying_thickness_0_69_2_edited_around_is_dropped() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-varying-changed-0.69.2.sc");
@@ -20596,8 +20597,16 @@ mod tests {
             }
             let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
             let said = opened["warnings"].to_string();
-            let rebuilt = s.settle_recheck(true).join(" ");
-            assert!(!said.contains("came out differently") && rebuilt.is_empty(), "windowed: {windowed}: {opened} {rebuilt}");
+            let mut lines: Vec<String> = opened["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect();
+            lines.extend(s.settle_recheck(true));
+            let differs: Vec<&String> = lines.iter().filter(|w| w.contains("came out differently") || w.contains("was not in the design")).collect();
+            let shown = |name: &str| {
+                differs.iter().any(|w| {
+                    w.starts_with(&format!("{name} slab came out differently when this version of SolidCraft rebuilt the design ("))
+                        && w.ends_with("volume 400.000 mm³ saved, 800.000 mm³ rebuilt): it is shown as rebuilt")
+                })
+            };
+            assert!(differs.len() == 2 && shown("Left") && shown("Renamed"), "windowed: {windowed}: {lines:?}");
             // 7 sketches, the 6 patches and the wall on them, and 5 Thickens: none added to keep a body
             assert_eq!(s.doc.features.len(), 19, "windowed: {windowed}");
             let cold = Session::new((*s.doc).clone());
@@ -20647,6 +20656,44 @@ mod tests {
             assert_eq!(f["param_names"], names, "{f}");
             let warned = opened["warnings"].to_string().contains(&format!("{name}: changed in an older SolidCraft"));
             assert_eq!((f.get("varying").is_some(), warned), (name != "Quarter", name == "Quarter"), "{name}: {opened}");
+        }
+    }
+
+    /// `thicken-varying-units-0.74.0.sc` as above, with the model 0.74.0 saved: `First` 1 mm thick all
+    /// over (20 × 10 × 1 = 200 mm³), `Second` 2 mm (400) and `Quarter` 2 mm (400), and no `Box`, whose
+    /// length read the `d3` that release had not named. That model is no result of the sizes that vary,
+    /// so none of it is kept, in a window or without one (6 features, none added), and the open says
+    /// what came out differently (#43927): `First`, 1 to 3 mm (a mean of 2: 400), and `Second`, 2 to 6
+    /// mm (a mean of 4: 800), shown as rebuilt, and `Box`, 5 × 5 × (3 + 10) = 325, which the saved
+    /// model doesn't have. `Quarter` is 2 mm thick as that release built it: its warning says so, and
+    /// nothing else does.
+    #[test]
+    fn what_differs_from_a_model_0_74_0_saved_without_the_sizes_that_vary_is_said() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-varying-units-0.74.0.sc");
+        for windowed in [false, true] {
+            let mut s = Session::default();
+            if windowed {
+                s.open_stale = Some(Box::new(|_| {}));
+            }
+            let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+            let mut said: Vec<String> = opened["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect();
+            said.extend(s.settle_recheck(true));
+            let differs: Vec<&String> = said.iter().filter(|w| w.contains("came out differently") || w.contains("was not in the design")).collect();
+            let shown = |name: &str, saved: &str, rebuilt: &str| {
+                differs.iter().any(|w| {
+                    w.starts_with(&format!("{name} came out differently when this version of SolidCraft rebuilt the design ("))
+                        && w.ends_with(&format!("volume {saved} mm³ saved, {rebuilt} mm³ rebuilt): it is shown as rebuilt"))
+                })
+            };
+            assert!(shown("First", "200.000", "400.000") && shown("Second", "400.000", "800.000"), "windowed: {windowed}: {said:?}");
+            let new = "Box (325.000 mm³) was not in the design when it was saved: this version of SolidCraft builds it from the same steps. \
+                       It is shown; if it should not be there, remove it";
+            assert!(differs.len() == 3 && differs.iter().any(|w| *w == new), "windowed: {windowed}: {said:?}");
+            assert_eq!(s.doc.features.len(), 6, "windowed: {windowed}");
+            for (name, want) in [("Quarter", 400.0), ("First", 400.0), ("Second", 800.0), ("Box", 325.0)] {
+                let got = volume(&s, name);
+                assert!((got - want).abs() < want * 1e-6, "{name}, windowed: {windowed}: {got} for {want}");
+            }
         }
     }
 
