@@ -298,7 +298,7 @@
   "expected": {
     "body_count": 1,
     "faces": 18,
-    "method": "block 31.37 x 32.35 x 23.16 = 23503.219620, less its top front edge rounded at 2.32, (1 - pi/4) 2.32^2 31.37 = 36.234638; T0 lies wholly inside (its face 0.000015 to 0.0000176 under the side y = 32.35, running 19.324 into the block): 8.734 x 7.718 x 19.324 = 1302.611748, a cavity behind a hair-thin wall; T1 starts 0.00002 inside and runs away, its face 0.0000003 deeper a millimetre along: a slot of 7.718 (8.734 x 0.00002 + 0.0000003 x 8.734^2 / 2) = 0.001436. V = 22164.371798 (the issue's own value). Faces: the block's 6 and its round, the cavity's 6, the slot's floor and 4 walls: 18, in 2 shells (the cavity is sealed)",
+    "method": "block 31.37 x 32.35 x 23.16 = 23503.219620, less its top front edge rounded at 2.32, (1 - pi/4) 2.32^2 31.37 = 36.234638; T0 lies wholly inside (its face 0.000015 to 0.0000176 under the side y = 32.35, running 19.324 into the block): 8.734 x 7.718 x 19.324 = 1302.611748, a cavity behind a hair-thin wall; T1 starts 0.00002 inside and runs away, its face 0.0000003 deeper a millimetre along: a slot of 7.718 (8.734 x 0.00002 + 0.0000003 x 8.734^2 / 2) = 0.001436. V = 22164.371798 (the issue's own value). Faces: the block's 6 and its round, the cavity's 6, the slot's floor and 4 walls: 18, in 2 shells (the cavity is sealed). Not valid_after_reimport: the body checks valid with every test, but read back from its record each plane is bounded to its face's box, and the slot's shallow end wall is 0.00002 high, no more than the 2 x 0.00001 surface test 6 allows between the plane's two free boundaries, which it then reads as coincident",
     "shells": 2,
     "source": "analytic",
     "sources": [
