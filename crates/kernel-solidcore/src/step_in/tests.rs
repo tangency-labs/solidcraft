@@ -7121,28 +7121,31 @@ fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
 /// The entities of a box `size` as some writers put it: each face with points, vertices, lines and
 /// edges of its own, so no two faces share an edge in the file. The solid is #101, 'Box'.
 fn box_of_faces_written_apart(size: [f64; 3]) -> String {
-    let corner = |i: usize| {
-        let at = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]][i];
-        [at[0] * size[0], at[1] * size[1], at[2] * size[2]]
-    };
+    let corners = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+    let corner = |i: usize| [0, 1, 2].map(|k| corners[i][k] * size[k]);
+    // Along an edge of the unit box: 1 long as it is.
+    let along = |a: usize, b: usize| [0, 1, 2].map(|k| corners[b][k] - corners[a][k]);
     let triple = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
-    let unit = |a: [f64; 3], b: [f64; 3]| {
-        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let long = d[0].abs() + d[1].abs() + d[2].abs();
-        [d[0] / long, d[1] / long, d[2] / long]
-    };
-    let quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+    // Each face's corners and its normal.
+    let faces = [
+        ([0, 3, 2, 1], [0., 0., -1.]),
+        ([4, 5, 6, 7], [0., 0., 1.]),
+        ([0, 1, 5, 4], [0., -1., 0.]),
+        ([1, 2, 6, 5], [1., 0., 0.]),
+        ([2, 3, 7, 6], [0., 1., 0.]),
+        ([3, 0, 4, 7], [-1., 0., 0.]),
+    ];
     let mut t = String::new();
-    for (f, quad) in quads.iter().enumerate() {
+    for (f, (quad, normal)) in faces.into_iter().enumerate() {
         let id = 1000 + 100 * f;
         for k in 0..4 {
-            let (a, b) = (corner(quad[k]), corner(quad[(k + 1) % 4]));
+            let (a, b) = (quad[k], quad[(k + 1) % 4]);
             let (n, e) = (id + 10 * k, id + 50 + k);
-            t += &format!("#{n}=CARTESIAN_POINT('',{});\n#{}=VERTEX_POINT('',#{n});\n", triple(a), n + 1);
+            t += &format!("#{n}=CARTESIAN_POINT('',{});\n#{}=VERTEX_POINT('',#{n});\n", triple(corner(a)), n + 1);
             t += &format!(
                 "#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n#{}=LINE('',#{n},#{});\n",
                 n + 2,
-                triple(unit(a, b)),
+                triple(along(a, b)),
                 n + 3,
                 n + 2,
                 n + 4,
@@ -7151,9 +7154,7 @@ fn box_of_faces_written_apart(size: [f64; 3]) -> String {
             t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", n + 5, n + 1, id + 10 * ((k + 1) % 4) + 1, n + 4);
             t += &format!("#{e}=ORIENTED_EDGE('',*,*,#{},.T.);\n", n + 5);
         }
-        let (x, y) = (unit(corner(quad[0]), corner(quad[1])), unit(corner(quad[1]), corner(quad[2])));
-        let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
-        t += &format!("#{}=DIRECTION('',{});\n#{}=AXIS2_PLACEMENT_3D('',#{id},#{},#{});\n", id + 60, triple(z), id + 61, id + 60, id + 2);
+        t += &format!("#{}=DIRECTION('',{});\n#{}=AXIS2_PLACEMENT_3D('',#{id},#{},#{});\n", id + 60, triple(normal), id + 61, id + 60, id + 2);
         t += &format!("#{}=PLANE('',#{});\n#{}=EDGE_LOOP('',(#{},#{},#{},#{}));\n", id + 62, id + 61, id + 63, id + 50, id + 51, id + 52, id + 53);
         t += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id + 64, id + 63, id + 65, id + 64, id + 62);
     }
