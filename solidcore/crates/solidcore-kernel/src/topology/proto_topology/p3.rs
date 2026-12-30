@@ -164,7 +164,6 @@ use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::geom_utility::p1::{circle_coplanar_circle_intersect_in_contact, CircleCircle};
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{coincidence_reach_3d, contact_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
@@ -176,7 +175,7 @@ use crate::intersect::point_class::{
     PointClassification,
 };
 use crate::kernel::Kernel;
-use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
@@ -5918,8 +5917,8 @@ fn on_edge_curve<O: ClassObject>(
 
 /// Not upstream: moves `pc1` and `pc2`, a point classified onto an edge of each B-rep, to
 /// where those two edges touch when they are circles in one plane that the contact rule
-/// takes for touching (`circle_coplanar_circle_intersect_in_contact` at `contact_tol_3d`,
-/// as the edge/curve intersections of the boolean read them), or (#15049) a circle and a
+/// takes for touching (`Ellipse::touch_of_circles` at `contact_tol_3d`, as the edge/curve
+/// intersections of the boolean read them), or (#15049) a circle and a
 /// line in its plane a hair inside it ([`line_touch`]) or meeting it at one point near which
 /// the surface intersection put its touch ([`meeting_beside`], only with `beside`: a point
 /// with no curve through it), and the touching point lies on both edges within their
@@ -5957,24 +5956,7 @@ fn touch_of_edges<O: ClassObject>(
     );
     let touch = match (curve1.kind(), curve2.kind()) {
         (CurveKind::Ellipse(a), CurveKind::Ellipse(b)) if a.is_circle() && b.is_circle() => {
-            let (pa, pb) = (a.position(), b.position());
-            let (c1, n1, r1) = (pa.origin(), pa.z_axis(), a.x_radius());
-            let (c2, n2, r2) = (pb.origin(), pb.z_axis(), b.x_radius());
-            // one plane: parallel normals (the angle test of the circles' own intersection)
-            // and the second centre on the first plane within the tolerance
-            if n1.cross(n2).length() > EFF_ZERO_SQRT || (c2 - c1).dot(n1).abs() > tol {
-                return Ok(());
-            }
-            let CircleCircle::Tangent(touch) = circle_coplanar_circle_intersect_in_contact(
-                n1,
-                c1,
-                r1,
-                c2,
-                r2,
-                tol,
-                contact_tol_3d(k),
-            )?
-            else {
+            let Some(touch) = a.touch_of_circles(b, tol, contact_tol_3d(k))? else {
                 return Ok(());
             };
             touch
