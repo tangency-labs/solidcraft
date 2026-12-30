@@ -9,10 +9,6 @@ use cad_values::Vec3;
 
 use crate::vec_geom::Vec3Geom as _;
 
-use cad_values::Vec3;
-
-use crate::vec_geom::Vec3Geom;
-
 /// Whether two points of one of `pairs` lie apart by more than `over` and by no more than `within`:
 /// points that are two, and that joining at the distance `within` would make one. Of a surface's
 /// edges, given by their ends, such a pair is an edge that sewing at `within` would lose.
