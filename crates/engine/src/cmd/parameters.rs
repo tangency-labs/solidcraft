@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with};
+use solidcraft_sketch::{
+    Analysis, ConstraintKind, CurveKind, Hold, Sketch, joints_doubled_back, keep_point_order, keep_sides_at_zero, solve_with, turns_a_corner,
+};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_, str_};
@@ -50,7 +52,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "name, expression (number or text, including a signed diameter taper ratio such as -1:10 for a two-line sketch angle), value?: another name for expression (read when expression is not given as a number or text), \
          unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
-         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
+         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a \
+         sketch dimension keeps the one given, as a user parameter does; for a feature's size it goes with a plain number, and is refused \
+         where it would change another expression; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
@@ -418,7 +422,7 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     let solved = s.solved_sketches();
-    let issues_before = s.joint_issues().clone();
+    let issues_before = s.joint_issues_before_a_change();
     if let Some(changes) = p.get("changes") {
         return change_many(s, changes, &solved, &issues_before);
     }
@@ -746,6 +750,23 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         }
         if !solved {
             continue;
+        }
+        // One jump can turn a corner over (a bevel beside the line, #41635): solved as an evaluation
+        // does, which walks to the new value, with the same points held.
+        if turns_a_corner(&trial, &reference) {
+            let mut walked = stored.clone();
+            for &i in &hold.points {
+                if let Some(p) = walked.points.get_mut(i) {
+                    p.fixed = true;
+                }
+            }
+            let keeps = s
+                .doc
+                .solve_sketch_with_analysis(&vals, &mut walked, &stored.driving_values(), Some(stored), Analysis::StatusOnly)
+                .is_ok_and(|report| report.keeps_orientation());
+            if keeps && !turns_a_corner(&walked, &reference) {
+                trial = walked;
+            }
         }
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of
@@ -1310,7 +1331,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
-    let issues_before = s.joint_issues().clone();
+    let issues_before = s.joint_issues_before_a_change();
     let names = s.doc_mut().import_params(&text)?;
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
@@ -1426,9 +1447,11 @@ fn namespace_prefixes(s: &Session) -> Vec<String> {
 }
 
 /// Cache the full catalogue once per document revision. The public command's
-/// 200-row limit must not prevent typing a more specific prefix in a large design.
-pub fn completion_catalog(s: &Session) -> Vec<Completion> {
-    matching(&completion_rows(s), "", &namespace_prefixes(s), true).suggestions
+/// 200-row limit must not prevent typing a more specific prefix in a large design. With it come
+/// the parameters it was made from, for their values.
+pub fn completion_catalog(s: &Session) -> (Vec<Completion>, Vec<solidcraft_doc::ParamRow>) {
+    let rows = completion_rows(s);
+    (matching(&rows, "", &namespace_prefixes(s), true).suggestions, rows)
 }
 
 /// Trailing expression token before the caret, measured in the original text.
