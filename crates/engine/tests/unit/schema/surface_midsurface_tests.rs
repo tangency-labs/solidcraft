@@ -1634,6 +1634,36 @@ fn offsets_of_a_midsurface_stay_on_their_ribs_when_these_trade_places() {
     }
 }
 
+/// Replace Reference saves the walls of the sheet picked, as a pick in the window does, and keeps
+/// those of the other picks. A Fillet on the two sheets of an L 2 thick, whose Midsurface has
+/// them 1 from its outer sides: one pick moved to the other sheet, and one of two moved along its
+/// own.
+#[test]
+fn a_replaced_pick_of_a_midsurface_sheet_keeps_its_walls() {
+    let rounded = |faces: Value| {
+        design(&[
+            ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+            ("sketch.line", json!({"points": [[0, 0], [60, 0], [60, 2], [2, 2], [2, 40], [0, 40]], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 20, "body_name": "P"})),
+            ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 4})),
+            ("solid.fillet", json!({"faces": faces, "radius": 0.5, "body": "Mid", "name": "Soft"})),
+        ])
+    };
+    let saved = |s: &Session| s.doc.find_feature("Soft").map(|f| (f.face_names.clone(), f.sheet_walls.clone())).unwrap_or_default();
+    for (picked, index, to, want) in [
+        (json!([[30, 1, 10]]), 0, json!([1, 20, 10]), json!([[1, 20, 10]])),
+        (json!([[30, 1, 10], [1, 20, 10]]), 1, json!([1, 30, 10]), json!([[30, 1, 10], [1, 30, 10]])),
+    ] {
+        let mut s = rounded(picked);
+        let change = json!({"from": {"feature": "Soft", "input": "faces", "index": index}, "to": {"body": "Mid", "face": to}});
+        s.execute("timeline.replace_reference", &change).unwrap_or_else(|e| panic!("{change}: {e}"));
+        let (names, walls) = saved(&s);
+        assert_eq!(walls.len(), names.len(), "{change}: {walls:?}");
+        assert_eq!((names, walls), saved(&rounded(want)), "{change}");
+    }
+}
+
 /// Whether the Offset `name` says that more than one sheet of the Midsurface can be its own.
 fn doubtful(s: &Session, name: &str) -> bool {
     off_warning(s, name).contains("check that this is still on the right sheet")

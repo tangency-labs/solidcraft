@@ -371,7 +371,16 @@ fn install(s: &Session, next: &mut Feature, pick: Slot<'_>, to: &ReferenceTarget
             if !names.get(i).is_some_and(|n| same_face(n, &name)) {
                 return Err(refused(next, "the feature would use a different face"));
             }
+            // A sheet of a Midsurface keeps the walls it is between, as when it is picked (#39192).
+            let picked = solidcraft_doc::sheet_walls(&s.doc, &before, &next.kind, &names, next.component);
             store_name(&mut next.face_names, i, &name)?;
+            let kept = std::mem::take(&mut next.sheet_walls);
+            let picks = next.kind.face_points();
+            let walls = picks.iter().zip(&next.face_names).enumerate().filter_map(|(slot, (at, face))| {
+                let known = if slot == i { &picked } else { &kept };
+                known.iter().find(|w| w.at == *at && w.face == *face).cloned()
+            });
+            next.sheet_walls = walls.collect();
         }
         _ => return Err(missing()),
     }
