@@ -1545,8 +1545,7 @@ fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> 
 /// differently, shown as rebuilt, the press-in hardware of the others, and each body the saved model
 /// does not have ([`shown_new`]).
 fn said_as_rebuilt(s: &Session, saved: &SavedModel) -> Vec<String> {
-    let Ok(state) = saved.final_state() else { return Vec::new() };
-    let built = saved.built_features();
+    let Ok((state, built)) = saved_beside_web_groups(saved, &s.doc, &s.model) else { return Vec::new() };
     let Otherwise { changed, hardware, new } = rebuilt_otherwise(s, &state, &built);
     let changed = changed.iter().map(|(name, why, still_built)| {
         let shown = if *still_built { "it is shown as rebuilt" } else { "the design is used without it" };
