@@ -3958,7 +3958,7 @@ mod dispatch_tests {
         #[cfg(unix)]
         {
             let sym = base.join("sym");
-            std::os::unix::fs::symlink(&ro, &sym).unwrap();
+            std::os::unix::fs::symlink(ro, &sym).unwrap();
             assert!(super::cmd_mcp(&args(&["--headless", "--automation-write-root", &sym.to_string_lossy()])).is_err());
         }
 

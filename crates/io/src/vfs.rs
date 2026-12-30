@@ -1356,7 +1356,7 @@ impl PathScope {
             })
             .max_by_key(|(_, _, n)| *n);
         match (best_canon, best_alias) {
-            (Some((c, r, cn)), Some((ac, ar, an))) if an > cn => Some((ac, ar)),
+            (Some((_, _, cn)), Some((ac, ar, an))) if an > cn => Some((ac, ar)),
             (Some((c, r, _)), _) => Some((c, r)),
             (None, Some((ac, ar, _))) => Some((ac, ar)),
             (None, None) => None,
@@ -4167,7 +4167,7 @@ mod tests {
             let sym_dangling = rw.join("dangling.txt");
             std::os::unix::fs::symlink(&outside, &sym_root).unwrap();
             std::os::unix::fs::symlink(outside.join("secret.txt"), &sym_file_out).unwrap();
-            std::os::unix::fs::symlink(&regular_file, &sym_file_in).unwrap();
+            std::os::unix::fs::symlink(regular_file, &sym_file_in).unwrap();
             std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
             std::os::unix::fs::symlink(outside.join("never.txt"), &sym_dangling).unwrap();
             assert!(super::PathScope::automation([sym_root.clone()], []).is_err(), "symlink root refused");
