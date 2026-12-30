@@ -267,6 +267,21 @@ pub fn solid_allowing_kinks_failure(
     if !is_manifold_solid(b)? {
         return Ok(Some(SolidTest::NotManifold));
     }
+    valid_and_outward_allowing_kinks_failure(k, b)
+}
+
+/// As [`valid_and_outward_failure`], with `AssertValid`'s kink findings allowed
+/// ([`validity_allowing_kinks`]): the part of [`solid_allowing_kinks_failure`] after its
+/// topology test, for a caller that made its own (solids touching along edges or at vertices,
+/// say).
+///
+/// # Errors
+///
+/// As [`solid_allowing_kinks_failure`], after its manifold test.
+pub fn valid_and_outward_allowing_kinks_failure(
+    k: &mut crate::kernel::Kernel,
+    b: &mut crate::topology::Brep,
+) -> crate::Result<Option<SolidTest>> {
     match validity_allowing_kinks(k, b)? {
         KinkedValidity::PointersInvalid => return Ok(Some(SolidTest::PointersInvalid)),
         KinkedValidity::Invalid(_) => return Ok(Some(SolidTest::Invalid)),

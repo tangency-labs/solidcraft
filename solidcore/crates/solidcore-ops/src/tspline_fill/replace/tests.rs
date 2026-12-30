@@ -10,6 +10,9 @@
 //! edges glued one to one with the sheet's boundary). The refusals ride on the same cases: a
 //! cylinder's side (it wraps round its seam), and a wall of an open tube (its open edge).
 //!
+//! A linear cage rides on the box too, at every spans from 2 to 8: its result is checked valid
+//! but for the kinks its squares meet at (the join module notes, step 6).
+//!
 //! The shaped path rides on the box: the start on the replaced cage again is the
 //! cage itself, offsets zero within rounding, and a free point lifted builds a closed solid of more
 //! volume, which the report sees.
@@ -96,9 +99,14 @@ fn assert_replaced(made: &ReplaceBody, before: &Body, face: usize, z: f64, area:
         }
     }
     assert!(height <= ROUNDING, "a control point {height} off the plane");
-    // a closed solid of the same volume, within the height over the face's area
+    // a closed solid of the same volume, within the height over the face's area; on a linear
+    // cage valid but for its kinks (the join module notes, step 6)
     assert!(made.fill.join && made.fill.closed);
-    made.fill.body.check_solid().unwrap();
+    if made.fill.filled.cage.degree().contains(&1) {
+        made.fill.body.check_solid_allowing_kinks().unwrap();
+    } else {
+        made.fill.body.check_solid().unwrap();
+    }
     let after = made.fill.body.volume(1e-9).unwrap();
     assert!(
         (after - volume).abs() <= height * area + 1e-6 * volume,
@@ -231,6 +239,32 @@ fn a_box_top_is_replaced_by_a_flat_one_chart_sheet_and_shaped() {
             if words.contains("bounds no other face") && words.contains("Fill")),
         "{refused:?}"
     );
+}
+
+/// A linear cage: the top of a box 40 × 40 × 20 at (−20, −20, 0) replaced on a cage of degree 1
+/// at every spans from 2 to 8 (4 is the app's default). A linear cage's squares meet at kinks
+/// across every knot line: from 4 spans on, the sheet's middle face is more than one square
+/// across, and its edges along the cage's lines bend in the plane at their knots. The result is
+/// still the box, a closed solid valid but for those kinks (the join module notes, step 6): the
+/// fit exact on the plane, every control point at z = 20, a volume of 40 · 40 · 20 = 32000 within
+/// the height over the face's area, and the history and glue of any replacement.
+#[test]
+fn a_box_top_is_replaced_on_a_linear_cage_at_any_spans() {
+    crate::test_corpus::rig_fixes();
+    let body = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+    let rec = body.to_record().unwrap().0;
+    let top = faces_where(&rec, |p| (p[2] - 20.0).abs() < 1e-9);
+    assert_eq!(top.len(), 1, "the box's top");
+    for spans in 2..=8 {
+        let face = ReplaceFace {
+            spans,
+            degree: 1,
+            ..replacing(&body, top[0])
+        };
+        let made = replace(&face).unwrap_or_else(|e| panic!("{spans} spans: {e}"));
+        assert_eq!(made.fill.filled.cage.degree(), [1, 1]);
+        assert_replaced(&made, &body, top[0], 20.0, 1600.0, 32000.0);
+    }
 }
 
 /// The O-grid: the top cap of a cylinder of radius 10 and height 20 replaced at the old

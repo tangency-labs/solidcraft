@@ -752,6 +752,60 @@ fn a_lid_on_a_pocket_rim_fills_the_pocket_solid() {
     }
 }
 
+/// A linear lid: the pocket rim of [`a_lid_on_a_pocket_rim_fills_the_pocket_solid`] filled on a
+/// cage of degree 1 (touch only, G0) at every spans from 2 to 8. A linear cage's squares meet at
+/// kinks across every knot line: from 4 spans on, the lid's middle face is more than one square
+/// across, and its edges along the cage's lines bend in the plane at their knots. The rim is
+/// planar at z = 20 exactly, so every control point of the lid is too (to rounding), and the
+/// pocket becomes material: a closed solid valid but for those kinks (the join module notes,
+/// step 6) of the whole box's volume, 40 · 40 · 20 = 32000.
+#[test]
+fn a_linear_lid_on_a_pocket_rim_fills_the_pocket_solid() {
+    crate::test_corpus::rig_fixes();
+    let block = make_box([0.0; 3], [40.0, 40.0, 20.0]).unwrap();
+    let tool = make_box([10.0, 10.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    let body = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let rec = body.to_record().unwrap().0;
+    let picked: Vec<usize> = (0..rec.edges.len())
+        .filter(|&e| {
+            rec.edges[e].vertices.iter().all(|&v| {
+                let p = rec.vertices[v as usize].point;
+                let inside = |x: f64| (10.0 - 1e-9..=30.0 + 1e-9).contains(&x);
+                inside(p[0]) && inside(p[1]) && (p[2] - 20.0).abs() <= 1e-9
+            })
+        })
+        .collect();
+    assert_eq!(picked.len(), 4, "the pocket's rim");
+    let chain = rim_loops(&rec, &picked).unwrap().rim;
+    for spans in 2..=8 {
+        let linear = FillRim {
+            spans,
+            degree: 1,
+            ..rim(&body, &chain)
+        };
+        let made = fill(&linear, true).unwrap_or_else(|e| panic!("{spans} spans: {e}"));
+        assert!(made.join && made.closed, "{spans} spans");
+        assert_eq!(made.filled.cage.degree(), [1, 1]);
+        for f in &made.filled.sheet.faces {
+            for h in f.surface.homogeneous() {
+                let z = h.z / h.w;
+                assert!(
+                    (z - 20.0).abs() < 1e-9,
+                    "{spans} spans: a control point at z = {z}"
+                );
+            }
+        }
+        made.body
+            .check_solid_allowing_kinks()
+            .unwrap_or_else(|e| panic!("{spans} spans: {e}"));
+        let after = made.body.volume(1e-9).unwrap();
+        assert!(
+            (after - 32000.0).abs() <= 1e-6 * 32000.0,
+            "{spans} spans: the filled box {after}"
+        );
+    }
+}
+
 /// No corner, beside its rim and refused joined: a plate 40 × 40 × 5, its top at z = 0, with a
 /// round hole of radius 10 drilled through it. The hole's top rim is an O-grid: five charts, four
 /// star points of valence 3, one closed run. The 2 spans asked are raised to 3, the ring rule's
