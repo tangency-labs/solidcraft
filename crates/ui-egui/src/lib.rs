@@ -7488,7 +7488,7 @@ impl SolveApp {
                 if settings_open {
                     self.prepare_workspace_panels(ui, workspace, false);
                 }
-                prefs::show(self, ui.ctx());
+                ui_kit::outside_design(ui.ctx(), || prefs::show(self, ui.ctx()));
                 if matches!(self.menu.target, context_menu::Target::AppBar { .. }) {
                     context_menu::show(self, ui.ctx());
                 }
@@ -7564,7 +7564,7 @@ impl SolveApp {
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
-        prefs::show(self, ui.ctx());
+        ui_kit::outside_design(ui.ctx(), || prefs::show(self, ui.ctx()));
         radial_context::show_editor(self, ui.ctx());
         toolbar_custom::window(self, ui.ctx());
         app_bar_custom::show(self, ui.ctx());

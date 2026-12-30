@@ -45,6 +45,18 @@ pub fn refuse_typed(ctx: &egui::Context, why: &str) {
     }
 }
 
+/// Draw boxes that hold nothing of the design (Preferences): a value one of them can't read keeps no
+/// save of the design back.
+pub fn outside_design<R>(ctx: &egui::Context, draw: impl FnOnce() -> R) -> R {
+    let id = left_id(ctx);
+    let before = ctx.data(|data| data.get_temp::<Left>(id));
+    let drawn = draw();
+    if let Some(before) = before {
+        ctx.data_mut(|data| data.insert_temp(id, before));
+    }
+    drawn
+}
+
 /// The box of `response` holds the expression `text`, which the host evaluates when it is the
 /// one handed over: a form shows what is wrong with it, but keeps it.
 pub fn note_typed_expression(response: &egui::Response, text: &str) {

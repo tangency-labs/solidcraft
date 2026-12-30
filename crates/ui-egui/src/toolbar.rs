@@ -5895,6 +5895,32 @@ mod header_report_tests {
         session.doc.param("width").unwrap().expr.clone()
     }
 
+    /// `width` typed as `text` in Parameters and Ctrl+S, its rebuild held off the window thread until
+    /// the sender is dropped.
+    fn saving_a_slow_value(text: &str) -> (crate::scenario::Harness, std::path::PathBuf, std::sync::mpsc::Sender<()>) {
+        let (mut h, path) = saved_with_parameters();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        type_over(&mut h, "param:width", text);
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(6);
+        assert!(h.app.deferred.is_some(), "the value computes off the window thread");
+        assert_eq!(saved_width(&path), "10 mm", "nothing is written before the value is in");
+        (h, path, release)
+    }
+
+    fn until_in(h: &mut crate::scenario::Harness) {
+        for _ in 0..1000 {
+            if h.app.deferred.is_none() && h.app.deferred_queue.is_empty() && h.app.save_typed.is_none() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.settle();
+    }
+
     fn status_error(h: &crate::scenario::Harness) -> String {
         h.app.status.as_ref().filter(|(_, _, error)| *error).map(|(text, ..)| text.clone()).unwrap_or_default()
     }
@@ -5949,19 +5975,62 @@ mod header_report_tests {
     #[test]
     fn ctrl_s_waits_for_a_typed_value_that_computes_off_the_window_thread() {
         for (text, saved) in [("15 mm", "15 mm"), ("width * 2", "10 mm")] {
-            let (mut h, path) = saved_with_parameters();
-            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
-            let (release, gate) = std::sync::mpsc::channel();
-            h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
-            type_over(&mut h, "param:width", text);
-            h.step(&json!({"key":"S","cmd":true})).unwrap();
-            h.frames(6);
-            assert_eq!(saved_width(&path), "10 mm", "nothing is written before the value is in");
+            let (mut h, path, release) = saving_a_slow_value(text);
+            // Someone else's error meanwhile says nothing about the value.
+            h.app.set_status("an unrelated failure", true);
             drop(release);
-            h.settle();
+            until_in(&mut h);
             assert_eq!(saved_width(&path), saved, "{:?}", h.app.status);
             assert_eq!(status_error(&h).starts_with("The design was not saved"), saved == "10 mm", "{:?}", h.app.status);
         }
+    }
+
+    /// #42084: a second Ctrl+S from another box while the first box's value computes waits for that
+    /// value too, and cancelling the computation saves nothing: the file would hold the old value.
+    #[test]
+    fn ctrl_s_never_saves_the_old_value_while_the_typed_one_computes() {
+        let (mut h, path, release) = saving_a_slow_value("15 mm");
+        h.step(&json!({"click":{"handle":"param:width"}})).unwrap();
+        assert!(h.ctx.egui_wants_keyboard_input(), "another box has the keyboard");
+        h.step(&json!({"key":"S","cmd":true})).unwrap();
+        h.frames(6);
+        assert_eq!(saved_width(&path), "10 mm", "still waiting");
+        drop(release);
+        until_in(&mut h);
+        assert_eq!(saved_width(&path), "15 mm", "{:?}", h.app.status);
+
+        let (mut h, path, _release) = saving_a_slow_value("15 mm");
+        let bytes = std::fs::read(&path).unwrap();
+        let serial = h.app.deferred.as_ref().unwrap().serial;
+        crate::operations::cancel(&mut h.app, &format!("history:{serial}")).unwrap();
+        until_in(&mut h);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "a cancelled value is not saved, nor is the old one");
+        assert_eq!(h.app.session.doc.param("width").unwrap().expr, "10 mm");
+    }
+
+    /// #42084: in a sketch tool's second value box, the keyboard is back in that box after the save.
+    #[test]
+    fn ctrl_s_in_a_sketch_tools_second_box_hands_the_keyboard_back_to_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("sketch.sc");
+        h.app.run("file.save_as", json!({"path":path})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+        h.settle();
+        assert!(h.app.session.is_dirty());
+        h.step(&json!({"start":"sketch.rectangle.two_point"})).unwrap();
+        h.step(&json!({"click":{"world":[0, 0, 0]}})).unwrap();
+        h.step(&json!({"move":{"world":[20, 10, 0]}})).unwrap();
+        h.frames(3);
+        h.run(&json!([{"text":"40"}, {"key":"Tab"}, {"text":"30"}])).unwrap();
+        let height = egui::Id::unique(("sc_dim", 1usize));
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(height), "the keyboard is in Height");
+        save_key(&mut h, false);
+        assert!(!h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(height), "and still is after the save");
+        let values: Vec<_> = h.app.tool.as_ref().unwrap().dims.iter().map(|b| b.value.clone()).collect();
+        assert_eq!(values, ["40", "30"], "both typed values are kept");
     }
 
     /// #42084: in a command's box the value stays with the open command, as in the box left by a

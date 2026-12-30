@@ -648,8 +648,6 @@ impl SolveApp {
         crate::drawing_check_job::cancel(self);
         self.deferred = None;
         self.deferred_queue.clear();
-        // A save waiting for a value that is dropped here would write the old one.
-        self.save_typed = None;
         self.redefine_after_finish = None;
         self.delete_check = None;
         if let Some(d) = self.params.as_mut() {
@@ -721,6 +719,7 @@ impl SolveApp {
 
     fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
         crate::dim_view::heavy_finished(self, serial, result);
+        crate::save_typed::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
         crate::paste_job::finished(self, serial, result);
         crate::joint_drag::heavy_finished(self, serial, result);

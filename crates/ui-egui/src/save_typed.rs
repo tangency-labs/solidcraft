@@ -14,40 +14,22 @@ pub(crate) struct SaveTyped {
     design: u64,
     window: egui::ViewportId,
     stage: Stage,
+    /// The operations that carry typed values into the design and still compute off the window
+    /// thread, or wait their turn ([`crate::deferred`]).
+    changes: Vec<u64>,
+    /// Why one of them was refused.
+    refused: Option<String>,
 }
 
 #[derive(Clone, Copy)]
 enum Stage {
     /// The box still reads the keys that came with the save's.
     Typing,
-    /// The box has given the keyboard up, and took or refused its value as it was drawn.
-    Left { field: Option<egui::Id>, since: Since },
-    /// The value's change computes off the window thread ([`crate::deferred`]).
-    Computing(Since),
-}
-
-/// When the box was left: what the status line showed and which operations had been asked for.
-#[derive(Clone, Copy)]
-struct Since {
-    status: u64,
-    serial: u64,
-}
-
-impl Since {
-    fn now(app: &SolveApp) -> Since {
-        Since { status: app.notice_frame.status_revision, serial: crate::operations::serial() }
-    }
-
-    /// Whether a change asked for since is still computing or waits its turn.
-    fn computing(self, app: &SolveApp) -> bool {
-        app.deferred.as_ref().is_some_and(|job| job.serial > self.serial) || app.deferred_queue.iter().any(|(_, _, serial)| *serial > self.serial)
-    }
-
-    /// The error the status line has shown since, if any.
-    fn error(self, app: &SolveApp) -> Option<String> {
-        let (text, _, error) = app.status.as_ref()?;
-        (*error && app.notice_frame.status_revision != self.status).then(|| text.clone())
-    }
+    /// The box has given the keyboard up, and took or refused its value as it was drawn. `status`
+    /// and `serial`: what the status line showed and which operations had been asked for before.
+    Left { field: Option<egui::Id>, status: u64, serial: u64 },
+    /// Its value waits for `changes`.
+    Computing,
 }
 
 /// Take a fresh Ctrl+S or Ctrl+Shift+S that a text box would otherwise keep from the design.
@@ -62,9 +44,22 @@ pub(crate) fn key(app: &mut SolveApp, ctx: &egui::Context) {
             .find(|c| c.key == egui::Key::S && c.pressed && !c.repeat && c.modifiers.command && !c.modifiers.alt)
             .map(|c| c.modifiers.shift)
     });
-    if let Some(as_new) = pressed {
-        app.save_typed = Some(SaveTyped { as_new, design: app.session.uid, window: ctx.viewport_id(), stage: Stage::Typing });
-        ctx.request_repaint();
+    let Some(as_new) = pressed else { return };
+    let design = app.session.uid;
+    // A save still waiting for another box's value becomes this one, which waits for both.
+    let (changes, refused) =
+        app.save_typed.take().filter(|asked| asked.design == design).map(|asked| (asked.changes, asked.refused)).unwrap_or_default();
+    app.save_typed = Some(SaveTyped { as_new, design, window: ctx.viewport_id(), stage: Stage::Typing, changes, refused });
+    ctx.request_repaint();
+}
+
+/// The outcome of the operation `serial`: a save waiting for it goes on, or says why it can't.
+pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, result: &Result<serde_json::Value, String>) {
+    let Some(asked) = app.save_typed.as_mut() else { return };
+    let Some(at) = asked.changes.iter().position(|change| *change == serial) else { return };
+    asked.changes.swap_remove(at);
+    if let Err(error) = result {
+        asked.refused.get_or_insert_with(|| crate::friendly_error("parameters.change", error));
     }
 }
 
@@ -74,45 +69,44 @@ pub(crate) fn step(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     let window = ctx.viewport_id();
     // With another design shown meanwhile it waits for its own.
     let design = app.session.uid;
-    let Some(asked) = app.save_typed.take_if(|asked| asked.window == window && asked.design == design) else { return false };
-    let SaveTyped { as_new, stage, .. } = asked;
-    let since = match stage {
+    let Some(mut asked) = app.save_typed.take_if(|asked| asked.window == window && asked.design == design) else { return false };
+    match asked.stage {
         Stage::Typing => {
             // What is typed right behind the keys is still the box's, and no value is taken while
             // a file is read or written.
-            if typing(ctx) || app.file_operation_runs() {
-                app.save_typed = Some(asked);
-                ctx.request_repaint();
-                return false;
+            let left = !typing(ctx) && !app.file_operation_runs();
+            if left {
+                let (status, serial) = (app.notice_frame.status_revision, crate::operations::serial());
+                asked.stage = Stage::Left { field: ui_kit::leave_typed(ctx), status, serial };
             }
-            let since = Since::now(app);
-            let field = ui_kit::leave_typed(ctx);
-            app.save_typed = Some(SaveTyped { stage: Stage::Left { field, since }, ..asked });
+            app.save_typed = Some(asked);
             ctx.request_repaint();
-            return true;
+            return left;
         }
-        Stage::Left { field, since } => {
+        Stage::Left { field, status, serial } => {
             hand_back(ctx, field);
             let (refused, expression) = ui_kit::take_typed(ctx);
-            let refused = refused.or_else(|| expression.and_then(|text| unreadable(app, &text)));
-            if let Some(why) = refused.or_else(|| since.error(app)) {
-                say_not_saved(app, &why);
-                return false;
-            }
-            since
+            let error = || {
+                let (text, _, error) = app.status.as_ref()?;
+                (*error && app.notice_frame.status_revision != status).then(|| text.clone())
+            };
+            let refused = refused.or_else(error).or_else(|| expression.and_then(|text| unreadable(app, &text)));
+            asked.refused = asked.refused.or(refused);
+            let running = app.deferred.as_ref().map(|job| job.serial);
+            let queued = app.deferred_queue.iter().map(|(_, _, serial)| *serial);
+            asked.changes.extend(running.into_iter().chain(queued).filter(|change| *change > serial));
+            asked.stage = Stage::Computing;
         }
-        Stage::Computing(since) => {
-            if let Some(why) = since.error(app).filter(|_| !since.computing(app)) {
-                say_not_saved(app, &why);
-                return false;
-            }
-            since
-        }
-    };
-    if since.computing(app) {
-        app.save_typed = Some(SaveTyped { stage: Stage::Computing(since), ..asked });
+        Stage::Computing => {}
+    }
+    if let Some(why) = asked.refused.take() {
+        say_not_saved(app, &why);
+    } else if asked.changes.iter().any(|change| !app.heavy_waiting(*change)) {
+        // Cancelled: the value is dropped, and a save would write the old one.
+    } else if !asked.changes.is_empty() {
+        app.save_typed = Some(asked);
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
-    } else if as_new {
+    } else if asked.as_new {
         crate::toolbar::save_as(app);
     } else {
         crate::toolbar::save(app);
