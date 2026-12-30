@@ -152,6 +152,23 @@ fn enabled_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
     }
 }
 
+/// Apply saved body styles or temporarily draw every body in the view's visual style.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyStylesParams {
+    /// True uses the styles saved in the design. False leaves them saved but ignores them.
+    #[serde(deserialize_with = "enabled_flag")]
+    pub enabled: bool,
+}
+
+/// The window applies this setting without changing the design or the view's visual style.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyStylesResult {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `view.angle_readout` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AngleReadoutResult {
@@ -1100,6 +1117,8 @@ pub enum VisualStyle {
     Shaded,
     Wireframe,
     ShadedWithHiddenEdges,
+    ShadedWithSharpEdges,
+    ShadedWithFaintTangents,
 }
 
 impl VisualStyle {
@@ -1110,13 +1129,15 @@ impl VisualStyle {
             VisualStyle::Shaded => 1,
             VisualStyle::Wireframe => 2,
             VisualStyle::ShadedWithHiddenEdges => 3,
+            VisualStyle::ShadedWithSharpEdges => 4,
+            VisualStyle::ShadedWithFaintTangents => 5,
         }
     }
 }
 
 reads!(
     visual_style_value -> VisualStyle,
-    "style must be shaded_with_edges, shaded, wireframe or shaded_with_hidden_edges"
+    "style must be shaded_with_edges, shaded, wireframe, shaded_with_hidden_edges, shaded_with_sharp_edges or shaded_with_faint_tangents"
 );
 
 /// `view.visual_style`: how the model is drawn in the viewport. A display setting the window
@@ -1126,7 +1147,8 @@ reads!(
 pub struct VisualStyleParams {
     // Optional in the type and required in the schema (`style_required`): left out, the handler
     // refuses it with its own message.
-    /// `shaded_with_edges`, `shaded`, `wireframe` or `shaded_with_hidden_edges`.
+    /// `shaded_with_edges`, `shaded`, `wireframe`, `shaded_with_hidden_edges`, `shaded_with_sharp_edges` or
+    /// `shaded_with_faint_tangents`. The last two styles hide or lighten tangent joins while keeping sharp edges and outlines.
     #[serde(default, deserialize_with = "visual_style_value", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "VisualStyle")]
     pub style: Option<VisualStyle>,
@@ -1136,7 +1158,8 @@ pub struct VisualStyleParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct VisualStyleResult {
     pub style: VisualStyle,
-    /// 0 for `shaded_with_edges`, 1 for `shaded`, 2 for `wireframe`, 3 for `shaded_with_hidden_edges`.
+    /// 0 for `shaded_with_edges`, 1 for `shaded`, 2 for `wireframe`, 3 for `shaded_with_hidden_edges`,
+    /// 4 for `shaded_with_sharp_edges`, 5 for `shaded_with_faint_tangents`.
     pub index: u8,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

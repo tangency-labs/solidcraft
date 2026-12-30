@@ -1208,8 +1208,9 @@ pub struct SolidCraftHost {
     file_folders: Vec<PathBuf>,
     /// Approved folders used only by known read-only input commands.
     file_read_folders: Vec<PathBuf>,
-    /// An importer's own design, opened to check it (`evaluate@0.1`), apart from every open design.
-    evaluation: Option<Box<Session>>,
+    /// An importer's own design, opened to check it (`evaluate@0.1`), apart from every open design,
+    /// and whether it is still open: a closed one is kept for its evaluation cache alone.
+    evaluation: Option<(Box<Session>, bool)>,
     forms: Vec<crate::schema::plugin::FormRequest>,
     form_source: Option<(String, Vec<Entry>)>,
     messages: Vec<crate::schema::plugin::PluginMessage>,
@@ -1329,15 +1330,25 @@ impl PluginHost for SolidCraftHost {
             .map_err(|e| HostError::InvalidInput { field: "design".into(), reason: format!("SolidCraft can't read this design: {e}") })?;
         let validation = self.session.validation();
         // No file reaches this session: not a font, not a linked design.
-        let opened = solidcraft_io::vfs::scoped(Some(Default::default()), || Session::opened_at_validating(doc, None, None, validation));
-        self.evaluation = Some(Box::new(opened));
+        // The design checked before this one stays until now for its evaluation cache: an importer
+        // trying one design after another mostly changes the last features only.
+        let before = self.evaluation.take();
+        let opened = solidcraft_io::vfs::scoped(Some(Default::default()), || match &before {
+            Some((before, _)) => Session::opened_sharing_cache(doc, validation, &before.model).located_with(None, None),
+            None => Session::opened_at_validating(doc, None, None, validation),
+        });
+        self.evaluation = Some((Box::new(opened), true));
         Ok(())
     }
     fn evaluate_run(&mut self, command: &str, args: &Value) -> craft_plugin::Result<Value> {
         if !EVALUATE_COMMANDS.contains(&command) {
             return Err(HostError::PermissionDenied { permission: format!("evaluate: {command} is not one of {}", EVALUATE_COMMANDS.join(", ")) });
         }
-        let s = self.evaluation.as_mut().ok_or_else(|| HostError::InvalidInput { field: "evaluate".into(), reason: "no design is open".into() })?;
+        let s = self
+            .evaluation
+            .as_mut()
+            .and_then(|(s, open)| open.then_some(s))
+            .ok_or_else(|| HostError::InvalidInput { field: "evaluate".into(), reason: "no design is open".into() })?;
         Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || {
             let _frame = crate::frames::host_call();
             s.execute(command, args)
@@ -1345,7 +1356,9 @@ impl PluginHost for SolidCraftHost {
         .unwrap_or_else(|e| json!({"error": e.to_string()})))
     }
     fn evaluate_close(&mut self) {
-        self.evaluation = None;
+        if let Some((_, open)) = &mut self.evaluation {
+            *open = false;
+        }
     }
     fn storage_put_blob(&mut self, name: &str, data: &[u8], cache: bool, append: bool) -> craft_plugin::Result<u64> {
         let s = self
@@ -1421,8 +1434,9 @@ impl PluginHost for SolidCraftHost {
                 // An input reader reaches folders granted for reading only, but never writes in
                 // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
                 // write, new folder and removal there is refused by the scope itself.
-                let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
-                let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
+                let (written, read): (Vec<PathBuf>, Vec<PathBuf>) = folders.iter().cloned().partition(|f| self.file_folders.contains(f));
+                // A person picked these folders: one that a link has taken to a network share since is left out.
+                let own = solidcraft_io::vfs::PathScope::of_agent([], written).and_read_only(read).without_hidden();
                 let scope = match solidcraft_io::vfs::current_scope() {
                     Some(caller) => own.intersect(&caller),
                     None => own,

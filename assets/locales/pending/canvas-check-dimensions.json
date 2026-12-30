@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.canvas.check_dimensions": "التحقق من الأبعاد المتتبعة"
+  },
+  "de": {
+    "cmd.canvas.check_dimensions": "Nachgezeichnete Maße prüfen"
+  },
+  "en": {
+    "cmd.canvas.check_dimensions": "Check Traced Dimensions"
+  },
+  "he": {
+    "cmd.canvas.check_dimensions": "בדיקת מידות מהשרטוט"
+  },
+  "ja": {
+    "cmd.canvas.check_dimensions": "トレースした寸法を確認"
+  },
+  "ko": {
+    "cmd.canvas.check_dimensions": "추적한 치수 확인"
+  },
+  "vi": {
+    "cmd.canvas.check_dimensions": "Kiểm tra kích thước đã đồ lại"
+  },
+  "zh": {
+    "cmd.canvas.check_dimensions": "检查描摹尺寸"
+  }
+}
