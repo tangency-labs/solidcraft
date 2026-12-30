@@ -1,0 +1,1 @@
+blend: a round at the foot of a round post beside a shelf rolls onto the post's rounded top, so a Fillet set to reduce can keep a larger radius (#17221)
