@@ -372,6 +372,45 @@ fn a_sweep_counts_its_meshes_and_stops_at_its_most_pairs() {
     assert_eq!((r["pairs"].as_array().unwrap().len(), r["intended"].as_array().unwrap().len()), (0, 2), "{r}");
 }
 
+/// `BB` slides 30 mm through `BA`: the two meet after the 10 mm between them. With no time left at the start
+/// not one measurement is made, and the pair is open all the way instead of clear.
+#[test]
+fn a_sweep_out_of_time_measures_nothing_and_clears_nothing() {
+    let s = three_blocks();
+    let occurrence = occurrence(&s, "B");
+    let tried = |until: web_time::Instant| {
+        let sweep = Sweep {
+            cmd: SWEEP,
+            motion: Motion::Slide { occurrence, direction: Vec3::new(-1.0, 0.0, 0.0) },
+            positions: vec![0.0, 30.0],
+            step: 30.0,
+            threshold: 0.0,
+            contact_tolerance: None,
+            unfollowed: false,
+            cache: Arc::new(Mutex::new(PairCache::keeping_sets())),
+            scene: Scene::of(&s, SWEEP, true).unwrap(),
+            whole: Vec::new(),
+            moving: vec!["BB".to_string()],
+            candidates: vec!["BA".to_string()],
+            ignore: Ignore::default(),
+            excluded: Ignore::default(),
+            until: Some(until),
+        };
+        between::tried(&s, &sweep, 0.01).unwrap()
+    };
+    let now = web_time::Instant::now();
+    let out = tried(now);
+    let gaps = out.gaps.unwrap();
+    assert_eq!((out.measurements, gaps.pairs.len(), gaps.unchecked.len()), (0, 1, 0));
+    let pair = &gaps.pairs[0];
+    assert_eq!((pair.passage.blocked, pair.passage.open.as_slice()), (None, [[0.0, 30.0]].as_slice()));
+    assert!(pair.uncertain.is_some_and(|why| why.contains("time ran out")), "{:?}", pair.uncertain);
+    let out = tried(now + std::time::Duration::from_secs(600));
+    let gaps = out.gaps.unwrap();
+    let [clear_to, at] = gaps.pairs[0].passage.blocked.unwrap();
+    assert!(out.measurements > 0 && clear_to <= at && (at - 10.0).abs() < 0.02, "{clear_to} {at}");
+}
+
 /// A leg of a route that cannot be worked out, here for want of pairs, is told with its reason, and the
 /// others are played all the same: the route is not free, and the call is not refused.
 #[test]

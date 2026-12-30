@@ -544,6 +544,10 @@ pub struct FoundRemovalPath {
     /// Those that `release` took apart. Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_joints: Vec<NamedJoint>,
+    /// The pairs declared intended that `route` was not checked for, as `inspect.removal_path` gives them.
+    /// Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<super::motion_analysis::DeclaredPair>,
     /// How many gaps were measured.
     pub measurements: usize,
     /// How long it took (ms).
