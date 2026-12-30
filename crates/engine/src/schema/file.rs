@@ -872,6 +872,11 @@ pub struct ExportParams {
     /// (`physxArticulation:enabledSelfCollisions`). Default: not written, the simulator decides.
     #[serde(default)]
     pub self_collision: Option<bool>,
+    /// OpenUSD physics only: read the written file again and say of each joint setting in
+    /// `joint_settings` whether the file holds it: the same, another number, or none. It reads the
+    /// file with SolidCraft's own reader and runs no simulator. Default: false.
+    #[serde(default)]
+    pub read_back: Option<bool>,
     /// OpenUSD only: `occurrence` names each placement as the design does (`Arm_1`); `component`
     /// names a component placed once after the component (`Arm`). Default: occurrence.
     #[serde(default)]
@@ -1153,6 +1158,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             follower_margin: None,
             link_names: None,
             self_collision: None,
+            read_back: None,
             base_frame: None,
             writer: None,
             name: None,
@@ -1254,6 +1260,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.floating_base = usd_flag("floating_base")?;
         out.physics_scene = usd_flag("physics_scene")?;
         out.self_collision = usd_flag("self_collision")?;
+        out.read_back = usd_flag("read_back")?;
         out.base_frame = usd_key("base_frame")?
             .map(|v| v.as_str().map(str::to_string).ok_or_else(|| refuse("`base_frame` must name a joint origin")))
             .transpose()?;
@@ -1438,6 +1445,10 @@ pub struct ExportResult {
     /// record its body).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modelled_threads: Option<usize>,
+    /// `file.export` of OpenUSD with `physics: true`, when it writes the physics: the saved settings
+    /// of the joints and where the file holds each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_settings: Option<Box<super::joint_settings::JointSettingsReport>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

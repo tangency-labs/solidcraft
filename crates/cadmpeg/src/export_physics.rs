@@ -76,6 +76,9 @@ pub(crate) struct Physics {
     /// Solver settings: the mimic constraints, each as PhysX's and, between joints of one kind, as
     /// Newton's with MuJoCo's equality parameters.
     pub settings: Vec<SolverSettings>,
+    /// The design's joints written: each one's id and feature, and the joint its limits come from
+    /// through a motion link when it saves none.
+    pub written: Vec<(u64, FeatureId, Option<u64>)>,
     pub warnings: Vec<String>,
 }
 
@@ -244,6 +247,19 @@ fn joint_settings(key: usize, joint: &FeatureId, d: &JointDynamics, turns: bool)
     Ok(out)
 }
 
+/// Joint `j` as feature `key` holds it: its kind, with its limits and drive, and the solver
+/// settings of its saved dynamics. `None` for a joint OpenUSD has no form of, with a warning.
+pub(crate) fn joint_record(key: usize, j: &Joint, warnings: &mut Vec<String>) -> Result<Option<(DesignKind, Vec<SolverSettings>)>, String> {
+    let Some(kind) = design_kind(j, warnings) else { return Ok(None) };
+    let settings = if matches!(j.kind, JointKind::Revolute | JointKind::Slider) {
+        let dynamics = j.dynamics.first().copied().flatten().unwrap_or_default().sane();
+        joint_settings(key, &id::<FeatureId>("joint", key)?, &dynamics, j.kind == JointKind::Revolute)?
+    } else {
+        Vec::new()
+    };
+    Ok(Some((kind, settings)))
+}
+
 /// `min..max` as limits of quantities `value` makes, when both are finite and in order.
 fn bounds<Q>((min, max): (f64, f64), value: impl Fn(f64) -> Option<Q>) -> Option<Bounds<Q>> {
     if !(min.is_finite() && max.is_finite() && min <= max) {
@@ -316,7 +332,7 @@ pub(crate) fn build(
             }
             _ => j,
         };
-        let Some(kind) = design_kind(j, &mut out.warnings) else { continue };
+        let Some((kind, settings)) = joint_record(out.joints.len(), j, &mut out.warnings)? else { continue };
         let sides = match (connectors(e, &shift(&e.a.path), &shift(&e.b.path)), end(&e.a), end(&e.b)) {
             (Some([fa, fb]), Some(a), Some(b)) if e.a.occurrence != e.b.occurrence => {
                 connector(a, fa).zip(connector(b, fb)).map(|(ca, cb)| ([ca, cb], (last(a), last(b))))
@@ -331,11 +347,11 @@ pub(crate) fn build(
             continue;
         };
         let joint = feature(out.joints.len(), root, j.name.clone(), kind, connectors)?;
-        if matches!(j.kind, JointKind::Revolute | JointKind::Slider) {
-            let dynamics = j.dynamics.first().copied().flatten().unwrap_or_default().sane();
-            out.settings.extend(joint_settings(out.joints.len(), &joint.id, &dynamics, j.kind == JointKind::Revolute)?);
-        }
+        out.settings.extend(settings);
         written.insert(j.id, (joint.id.clone(), j.kind));
+        let own_limits = e.joint.limits.first().copied().flatten().is_some();
+        let leader = mimics.iter().find(|m| m.follower == j.id && m.limits.is_some() && !own_limits).map(|m| m.leader);
+        out.written.push((j.id, joint.id.clone(), leader));
         out.joints.push(joint);
         edge_of.insert(j.id, edges.len());
         edges.push((a, b, j.name.clone()));

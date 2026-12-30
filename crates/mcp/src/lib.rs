@@ -9,6 +9,8 @@
 //! dialogs.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
+// The longest tool schema takes `json!` more than the default 128 steps.
+#![recursion_limit = "256"]
 
 mod backend;
 mod batch_report;

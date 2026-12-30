@@ -750,7 +750,10 @@ pub struct CadmpegOptions {
     pub omit_instance_suffix: bool,
 }
 
-pub use solidcraft_cadmpeg::{CouplingForm, DecalPlan, OpticsPlan, Simulation, SurfaceMap, SurfacePlan};
+pub use solidcraft_cadmpeg::{
+    CouplingForm, DecalPlan, Exported, FileJoint, FileSide, FileValue, JointSetting, OpticsPlan, Simulation, SurfaceMap, SurfacePlan, WrittenJoint,
+    match_joints, usd_joint_values,
+};
 
 impl CadmpegOptions {
     /// Whether an export of `bodies` (all when empty) of `doc` writes the physics
@@ -770,7 +773,8 @@ impl CadmpegOptions {
 /// as cadmpeg cannot write a new FreeCAD file yet. With no bodies chosen, a design with components
 /// keeps them where the format holds them: `model`, the model before placing, holds each
 /// component's bodies. `options` says what else is written. Meshes are made at `quality`. Returns
-/// the file's bytes and what it could not carry (`export` says what each format leaves out).
+/// the file's bytes, what it could not carry (`export` says what each format leaves out) and, of
+/// OpenUSD physics, the joints it holds.
 /// Panics inside cadmpeg become errors.
 #[allow(clippy::too_many_arguments)]
 pub fn cadmpeg_export(
@@ -782,7 +786,7 @@ pub fn cadmpeg_export(
     file: &str,
     quality: crate::MeshQuality,
     format: crate::Format,
-) -> Result<(Vec<u8>, Vec<String>), String> {
+) -> Result<solidcraft_cadmpeg::Exported, String> {
     solidcraft_kernel::guard("cadmpeg export", || {
         export::from_design(doc, model, world, bodies, options, file, quality, format).map_err(solidcraft_kernel::KernelError::Invalid)
     })
@@ -802,7 +806,15 @@ pub fn usd_from_design(
     file: &str,
     quality: crate::MeshQuality,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    cadmpeg_export(doc, model, world, bodies, options, file, quality, crate::Format::USD)
+    cadmpeg_export(doc, model, world, bodies, options, file, quality, crate::Format::USD).map(|e| (e.bytes, e.warnings))
+}
+
+/// The joints an OpenUSD file (`file` is its name) holds, read from its bytes with cadmpeg's
+/// reader, in the design's units.
+pub fn read_usd_joints(bytes: &[u8], file: &str) -> Result<Vec<FileJoint>, String> {
+    let name = file_name(file);
+    let limit = cadmpeg_options(&name).max_bytes;
+    solidcraft_cadmpeg::read_usd_joints(bytes, &name, limit).map_err(|e| e.to_string())
 }
 
 /// An OpenUSD file (`file` is its name) read for an import of its exact geometry, kept as records

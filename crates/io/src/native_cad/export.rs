@@ -21,7 +21,7 @@ pub(super) fn from_design(
     file: &str,
     quality: crate::MeshQuality,
     format: Format,
-) -> Result<(Vec<u8>, Vec<String>), String> {
+) -> Result<solidcraft_cadmpeg::Exported, String> {
     let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
     let write = solidcraft_cadmpeg::ExportOptions {
         name: file.to_string(),
@@ -56,5 +56,5 @@ pub(super) fn from_design(
         }
         done => done,
     };
-    exported.map(|e| (e.bytes, e.warnings)).map_err(|e| e.to_string())
+    exported.map_err(|e| e.to_string())
 }

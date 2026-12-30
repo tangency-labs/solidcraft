@@ -1024,6 +1024,284 @@ fn physics_writes_drives_joint_dynamics_self_collision_and_colliders() {
     assert!(line.contains("armature=\"2e-5\""), "{line}");
 }
 
+/// The hinge of issue #44183: a grounded support and a box hinged to it at the origin about +Z by
+/// `Hinge`, and a second box hinged about +X at (0, 0, 200) mm by `Turned`. With `box_first` the
+/// first box is its joint's parent.
+fn hinged_boxes(box_first: bool) -> Session {
+    let mut s = Session::default();
+    for (name, grounded, size, corner) in [("Support", true, [20, 20, 20], [-10, -10, -40]), ("Box", false, [120, 12, 12], [0, -6, -6])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": grounded}));
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Box", "translate": [0, 0, 200]}));
+    let side = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    let (a, b) = if box_first { ("Box:1", "Support") } else { ("Support", "Box:1") };
+    run(&mut s, "joint.create", json!({"type": "revolute", "name": "Hinge", "flip": true, "a": side(a), "b": side(b)}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Turned", "flip": true,
+               "a": {"occurrence": "Support", "point": [0, 0, 200], "z": [1, 0, 0], "x": [0, 1, 0]},
+               "b": {"occurrence": "Box:2", "point": [0, 0, 200], "z": [0, 0, 1], "x": [1, 0, 0]}}),
+    );
+    for joint in ["Hinge", "Turned"] {
+        run(
+            &mut s,
+            "joint.dynamics",
+            json!({"joint": joint, "damping": 0.001, "friction": 0.01, "armature": 0.00003, "velocity": 12, "effort": 0.15}),
+        );
+    }
+    s
+}
+
+/// The breakdown of joint `name` in an export's reply.
+fn joint_report(reply: &Value, name: &str) -> Value {
+    let joints = reply["joint_settings"]["joints"].as_array().unwrap_or_else(|| panic!("{reply}"));
+    joints.iter().find(|j| j["name"] == name).unwrap_or_else(|| panic!("no {name}: {reply}")).clone()
+}
+
+/// The setting `name` of the one value of a joint's breakdown.
+fn joint_setting(joint: &Value, name: &str) -> Value {
+    let settings = joint["values"][0]["settings"].as_array().unwrap_or_else(|| panic!("{joint}"));
+    settings.iter().find(|s| s["setting"] == name).unwrap_or_else(|| panic!("no {name}: {joint}")).clone()
+}
+
+/// Issue #44183: the reply says which attributes hold each saved setting, and that they are
+/// written, not used. The effort limit is not in the file: OpenUSD holds one on a position drive
+/// only. Without `read_back` nothing is said to be read, and asking for it writes the same bytes.
+#[test]
+fn a_physics_export_says_which_joint_settings_it_wrote() {
+    let dir = temp_dir("joint-settings");
+    let mut s = hinged_boxes(false);
+    let path = dir.join("written.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let report = &reply["joint_settings"];
+    assert_eq!(
+        (report["of"].as_str(), report["file"].as_str(), report["collision"].as_str()),
+        (Some("openusd_export"), Some("written"), Some("written"))
+    );
+    let hinge = joint_report(&reply, "Hinge");
+    assert_eq!(hinge["state"], "written", "{hinge}");
+    assert!(hinge.get("read_back").is_none() && !hinge.to_string().contains("read_back"), "{hinge}");
+    for (name, saved, unit, attributes) in [
+        ("damping", 0.001, "N·m·s/rad", vec!["newton:damping"]),
+        (
+            "friction",
+            0.01,
+            "N·m",
+            vec!["newton:friction", "physxJointAxis:angular:dynamicFrictionEffort", "physxJointAxis:angular:staticFrictionEffort"],
+        ),
+        ("armature", 0.00003, "kg·m²", vec!["newton:armature", "physxJoint:armature"]),
+        ("speed_limit", 12.0, "rad/s", vec!["newton:velocityLimit", "physxJoint:maxJointVelocity"]),
+    ] {
+        let got = joint_setting(&hinge, name);
+        assert_eq!(
+            (got["role"].as_str(), got["source"].as_str(), got["unit"].as_str()),
+            (Some("written"), Some("joint_dynamics"), Some(unit)),
+            "{got}"
+        );
+        assert_eq!((got["saved"].as_f64(), got["effective"].as_f64()), (Some(saved), Some(saved)), "{got}");
+        let mut names: Vec<&str> = got["attributes"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, attributes, "{got}");
+    }
+    let effort = joint_setting(&hinge, "effort_limit");
+    assert!(
+        effort["role"] == "left_out" && effort.get("effective").is_none() && effort["note"].as_str().unwrap().contains("position drive"),
+        "{effort}"
+    );
+    // The file, by its own text: 0.001 N·m·s/rad is 0.001 · π/180 per degree, 12 rad/s is 687.5494 deg/s.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let block = prim_block(&text, "PhysicsRevoluteJoint", "Hinge");
+    assert!((value_after(block, 0, "float newton:damping = ")[0] - 0.000017453292).abs() < 1e-11, "{block}");
+    assert!((value_after(block, 0, "float newton:velocityLimit = ")[0] - 687.5494).abs() < 1e-4, "{block}");
+    assert!(!block.contains("maxForce"), "{block}");
+
+    let again = dir.join("read.usda");
+    let reply = run(&mut s, "file.export", json!({"path": again.to_string_lossy(), "physics": true, "read_back": true}));
+    assert_eq!(reply["joint_settings"]["file"], "read_back");
+    assert_eq!(std::fs::read(&again).unwrap(), std::fs::read(&path).unwrap());
+
+    // A position drive carries the effort limit with it.
+    run(&mut s, "joint.dynamics", json!({"joint": "Hinge", "effort": 0.15, "drive_stiffness": 2.0, "drive_damping": 0.1, "drive_target": 0.5}));
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "read_back": true}));
+    let hinge = joint_report(&reply, "Hinge");
+    assert_eq!(hinge["values"][0]["inputs"], json!(["position_drive"]), "{hinge}");
+    for (name, attribute, want) in [
+        ("effort_limit", "drive:angular:physics:maxForce", 0.15),
+        ("drive_stiffness", "drive:angular:physics:stiffness", 2.0),
+        ("drive_damping", "drive:angular:physics:damping", 0.1),
+        ("drive_target", "drive:angular:physics:targetPosition", 0.5),
+    ] {
+        let got = joint_setting(&hinge, name);
+        assert_eq!((got["role"].as_str(), got["effective"].as_f64()), (Some("written"), Some(want)), "{got}");
+        let held = &got["attributes"][0];
+        assert_eq!((held["name"].as_str(), held["read_back"].as_str()), (Some(attribute), Some("same")), "{got}");
+        assert!((held["found"].as_f64().unwrap() - want).abs() < 1e-6 * want, "{got}");
+    }
+
+    // Only a physics export has it, and only it takes `read_back`.
+    let plain = run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    assert!(plain.get("joint_settings").is_none(), "{plain}");
+    let e = s.execute("file.export", &json!({"path": path.to_string_lossy(), "read_back": true})).unwrap_err().to_string();
+    assert!(e.contains("`read_back`") && e.contains("physics: true"), "{e}");
+}
+
+/// The quaternion `w, x, y, z` as the direction it turns +Z to.
+fn turned_z(q: &[f64]) -> [f64; 3] {
+    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+    [2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y)]
+}
+
+/// The file read again holds 12 rad/s and 0.001 N·m·s/rad in every encoding, for the second,
+/// turned box too, and says the same axis for a growing value as the design, whichever side is the
+/// parent. Of the text file the axis is also worked out here from its own numbers: OpenUSD's value
+/// moves body1 against body0 about the joint's z.
+#[test]
+fn a_physics_file_read_again_holds_the_joint_settings_and_the_sign_of_the_motion() {
+    let dir = temp_dir("read-back");
+    for box_first in [false, true] {
+        let mut s = hinged_boxes(box_first);
+        for ext in ["usda", "usdc", "usdz"] {
+            let path = dir.join(format!("boxes-{box_first}.{ext}"));
+            let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "read_back": true}));
+            for (name, part, axis) in
+                [("Hinge", "Box:1", if box_first { [0.0, 0.0, -1.0] } else { [0.0, 0.0, 1.0] }), ("Turned", "Box:2", [1.0, 0.0, 0.0])]
+            {
+                let joint = joint_report(&reply, name);
+                let parent = name == "Hinge" && box_first;
+                let read = &joint["read_back"];
+                assert_eq!((read["prim"].as_str(), read["sides"].as_str()), (Some(name), Some("same")), "{ext}: {joint}");
+                let parts = if parent { json!([part, "Support:1"]) } else { json!(["Support:1", part]) };
+                assert_eq!(read["parts"], parts, "{ext}: {joint}");
+                for positive in [&joint["values"][0]["positive"], &read["positive"]] {
+                    assert_eq!(positive["moves"], if parent { "parent" } else { "child" }, "{ext}: {joint}");
+                    for (i, want) in axis.iter().enumerate() {
+                        assert!((positive["axis"][i].as_f64().unwrap() - want).abs() < 1e-6, "{ext}: {joint}");
+                    }
+                }
+                for (setting, want) in [("speed_limit", 12.0), ("damping", 0.001), ("friction", 0.01), ("armature", 0.00003)] {
+                    for a in joint_setting(&joint, setting)["attributes"].as_array().unwrap() {
+                        assert!(a["read_back"] == "same" && (a["found"].as_f64().unwrap() - want).abs() < 1e-6 * want, "{ext}: {a}");
+                    }
+                }
+                if ext != "usda" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let block = prim_block(&text, "PhysicsRevoluteJoint", name);
+                let target = |rel: &str| block.lines().find(|l| l.contains(rel)).unwrap_or_else(|| panic!("no {rel}:\n{block}")).to_string();
+                let prim = part.replace(':', "_");
+                assert!(target(if parent { "physics:body0" } else { "physics:body1" }).contains(&prim), "{block}");
+                assert!(block.contains("physics:axis = \"Z\""), "{block}");
+                // body0's frame in the world: only the first box is ever body0 here, and neither it
+                // nor the support is turned.
+                let z = turned_z(&value_after(block, 0, "quatf physics:localRot0 = "));
+                let sign = if parent { -1.0 } else { 1.0 };
+                for i in 0..3 {
+                    assert!((z[i] * sign - axis[i]).abs() < 1e-6, "{z:?}:\n{block}");
+                }
+            }
+        }
+    }
+}
+
+/// A file changed after it was written: each value that is gone or another is named on its own,
+/// the rest are the same, and a joint whose parts changed places counts the other way.
+#[test]
+fn a_changed_physics_file_names_each_missing_and_different_value() {
+    let s = hinged_boxes(false);
+    let (state, world) = (s.model.state(), s.world_state().unwrap());
+    let options = solidcraft_io::CadmpegOptions { physics: true, ..Default::default() };
+    let written =
+        solidcraft_io::cadmpeg_export(&s.doc, &state, &world, &[], &options, "boxes.usda", Default::default(), solidcraft_io::Format::USD).unwrap();
+    let text = String::from_utf8(written.bytes).unwrap();
+    let report = |text: &str| {
+        let read = solidcraft_io::read_usd_joints(text.as_bytes(), "boxes.usda").unwrap();
+        let read = solidcraft_io::match_joints(&written.joints, read);
+        let file = crate::cmd::joint_settings::InFile::new(&s.doc, &written.joints, Some(&read), false);
+        json!({"joint_settings": crate::cmd::joint_settings::report(&s.doc, &state, &file)})
+    };
+    let states = |joint: &Value| -> std::collections::BTreeMap<String, String> {
+        ["damping", "friction", "armature", "speed_limit"]
+            .iter()
+            .flat_map(|name| joint_setting(joint, name)["attributes"].as_array().unwrap().clone())
+            .map(|a| (a["name"].as_str().unwrap().to_string(), a["read_back"].as_str().unwrap().to_string()))
+            .collect()
+    };
+    let block = prim_block(&text, "PhysicsRevoluteJoint", "Hinge");
+    let line = |name: &str| block.lines().find(|l| l.contains(name)).unwrap_or_else(|| panic!("no {name}:\n{block}"));
+
+    let changed =
+        block.replace(line("newton:damping"), "").replace(line("physxJoint:maxJointVelocity"), "float physxJoint:maxJointVelocity = 57.29578");
+    let reply = report(&text.replace(block, &changed));
+    let hinge = joint_report(&reply, "Hinge");
+    for (name, state) in states(&hinge) {
+        let want = match name.as_str() {
+            "newton:damping" => "missing",
+            "physxJoint:maxJointVelocity" => "different",
+            _ => "same",
+        };
+        assert_eq!(state, want, "{name}: {hinge}");
+    }
+    let speed = joint_setting(&hinge, "speed_limit");
+    let found = speed["attributes"].as_array().unwrap().iter().find(|a| a["read_back"] == "different").unwrap()["found"].as_f64().unwrap();
+    assert!((found - 1.0).abs() < 1e-6, "57.29578 deg/s is 1 rad/s: {speed}");
+    assert!(states(&joint_report(&reply, "Turned")).values().all(|s| s == "same"), "{reply}");
+
+    let mut swapped = block.to_string();
+    for name in ["body", "localPos", "localRot"] {
+        let (zero, one) = (format!("physics:{name}0"), format!("physics:{name}1"));
+        swapped = swapped.replace(&zero, "\u{1}").replace(&one, &zero).replace('\u{1}', &one);
+    }
+    let hinge = joint_report(&report(&text.replace(block, &swapped)), "Hinge");
+    assert_eq!(hinge["read_back"]["sides"], "swapped", "{hinge}");
+    assert_eq!(
+        (hinge["read_back"]["positive"]["axis"][2].as_f64(), hinge["read_back"]["positive"]["moves"].as_str()),
+        (Some(-1.0), Some("parent")),
+        "{hinge}"
+    );
+
+    let reply = report(&text.replace(block, ""));
+    let hinge = joint_report(&reply, "Hinge");
+    assert_eq!(hinge["read_back"], json!({"sides": "missing"}), "{hinge}");
+    assert!(states(&hinge).values().all(|s| s == "missing"), "{hinge}");
+}
+
+/// A follower that saves no limits takes its leader's range through the coupling (K1's −30..60
+/// turned about by equal external gears is −60..30 for T1): the limits are written, and are said to
+/// come from the motion link and not from the joint. A cylindrical joint's settings are left out.
+#[test]
+fn limits_taken_from_a_leader_are_said_to_be() {
+    let dir = temp_dir("follower-settings");
+    let mut s = Session::default();
+    coupled_leg(&mut s);
+    let path = dir.join("leg.usda");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true, "couplings": "mimic", "read_back": true}));
+    let follower = joint_report(&reply, "J_T1");
+    assert_eq!(follower["values"][0]["inputs"], json!(["motion_link"]), "{follower}");
+    for (name, want) in [("lower_limit", -60.0), ("upper_limit", 30.0)] {
+        let limit = joint_setting(&follower, name);
+        assert_eq!(
+            (limit["role"].as_str(), limit["source"].as_str(), limit["unit"].as_str()),
+            (Some("written"), Some("motion_link"), Some("deg")),
+            "{limit}"
+        );
+        assert!((limit["effective"].as_f64().unwrap() - want).abs() < 1e-9 && limit.get("saved").is_none(), "{limit}");
+        assert!(limit["note"].as_str().unwrap().contains("`J_K1`") && limit["attributes"][0]["read_back"] == "same", "{limit}");
+        assert!(follower["values"][0]["not_saved"].as_array().unwrap().contains(&json!(name)), "{follower}");
+    }
+    let leader = joint_setting(&joint_report(&reply, "J_K1"), "upper_limit");
+    assert_eq!((leader["source"].as_str(), leader.get("note")), (Some("joint_limits"), None), "{leader}");
+
+    run(&mut s, "joint.edit", json!({"joint": "J_T2", "suppressed": true}));
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
+    let off = joint_report(&reply, "J_T2");
+    assert!(off["state"] == "left_out" && off["reason"].as_str().unwrap().contains("suppressed"), "{off}");
+}
+
 /// `material.contact` gives a material, built-in or the design's, its friction and restitution;
 /// an OpenUSD physics export writes it once as a physics material bound to the colliders of the
 /// bodies made of it (`material:binding:physics`). Bodies of other materials get none. Out of

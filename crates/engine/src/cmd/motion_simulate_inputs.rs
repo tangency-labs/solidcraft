@@ -59,6 +59,11 @@ pub(super) struct Inputs {
     pub(super) has_forces: bool,
     /// Whether spring and damper energies are worth reporting (force elements or joint dynamics).
     pub(super) has_energy: bool,
+    /// The joint values (joint id, index) the damping of `joint.dynamics` acts on.
+    pub(super) damped: Vec<(u64, usize)>,
+    /// Those whose damping, or friction, is left out with a warning.
+    pub(super) not_damped: Vec<(u64, usize)>,
+    pub(super) friction_left_out: Vec<(u64, usize)>,
 }
 
 fn name_of(map: &Mapping, id: u64) -> String {
@@ -271,24 +276,32 @@ fn force(s: &Session, map: &Mapping, model: &Model, f: &ForceParam) -> Result<Fo
 }
 
 /// The damping of `joint.dynamics` as dampers on the joint values.
-fn joint_damping(map: &Mapping, model: &mut Model, warnings: &mut Vec<String>) {
+fn joint_damping(map: &Mapping, model: &mut Model, out: &mut Inputs) {
+    let warnings = &mut out.warnings;
     for (slot, (id, kind)) in map.joints.iter().enumerate() {
         let Some(list) = map.dynamics.get(id) else { continue };
         for (index, d) in list.iter().enumerate() {
             let Some(d) = (*d).map(|d| d.sane()) else { continue };
             if d.friction.is_some_and(|f| f > 0.0) {
                 warnings.push(format!("joint `{}` value {index}: its friction is not simulated", name_of(map, *id)));
+                out.friction_left_out.push((*id, index));
             }
             let Some(damping) = d.damping.filter(|c| *c > 0.0) else { continue };
             match value_target(slot, *id, *kind, index) {
                 // N·m·s/rad to mN·mm·s/rad; N·s/m is kg/s already.
-                Ok(t) => model.forces.push(Force::JointSpring {
-                    at: Coord::new(t.slot, t.index),
-                    stiffness: 0.0,
-                    damping: if t.angle { damping * TORQUE_TO_SOLVER } else { damping },
-                    rest: 0.0,
-                }),
-                Err(why) => warnings.push(format!("joint `{}` value {index}: its damping is ignored ({why})", name_of(map, *id))),
+                Ok(t) => {
+                    model.forces.push(Force::JointSpring {
+                        at: Coord::new(t.slot, t.index),
+                        stiffness: 0.0,
+                        damping: if t.angle { damping * TORQUE_TO_SOLVER } else { damping },
+                        rest: 0.0,
+                    });
+                    out.damped.push((*id, index));
+                }
+                Err(why) => {
+                    warnings.push(format!("joint `{}` value {index}: its damping is ignored ({why})", name_of(map, *id)));
+                    out.not_damped.push((*id, index));
+                }
             }
         }
     }
@@ -349,19 +362,23 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
         model.forces.push(element);
     }
     let use_dynamics = params.use_joint_dynamics == Some(true);
-    if use_dynamics {
-        joint_damping(map, model, &mut warnings);
-    }
     let has_forces = params.forces.as_ref().is_some_and(|f| !f.is_empty());
     let pushes = params.forces.iter().flatten().any(|f| matches!(f, ForceParam::Motor { .. } | ForceParam::Load { .. }));
-    Ok(Inputs {
+    let mut out = Inputs {
         repositioned,
         drives: wanted.into_iter().map(|(t, _)| t).collect(),
         warnings,
         has_input: !model.drives.is_empty() || pushes,
         has_forces,
         has_energy: has_forces || use_dynamics,
-    })
+        damped: Vec::new(),
+        not_damped: Vec::new(),
+        friction_left_out: Vec::new(),
+    };
+    if use_dynamics {
+        joint_damping(map, model, &mut out);
+    }
+    Ok(out)
 }
 
 /// What drive `k` (on `t`) takes at sample `s`.

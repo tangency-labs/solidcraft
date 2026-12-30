@@ -143,6 +143,7 @@ pub mod inspect;
 pub mod intended_contacts;
 pub mod interference;
 pub mod joint_plate;
+pub mod joint_settings;
 pub mod joint_sweep;
 pub mod joints;
 pub mod libraries;

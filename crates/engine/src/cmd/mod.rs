@@ -370,6 +370,7 @@ mod hole_callout;
 pub(crate) mod inspect;
 mod intended_contacts;
 pub(crate) mod interference;
+pub(crate) mod joint_settings;
 pub(crate) mod joints;
 pub mod kept_body;
 mod libraries;

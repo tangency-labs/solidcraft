@@ -85,7 +85,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          RMS values are over the output samples), impacts? (each arrival on a limit's stop, a compliant end-stop or a damper, by time: [{time, joint, index, \
          bound: min|max, element: end_stop|compliant_stop|damper, arrival_speed (deg/s or mm/s), peak_force? (N or N·m, dampers and compliant stops), impulse? \
          (N·s or N·m·s, rigid stops), absorbed_energy_j (a rigid stop takes the kinetic energy of what it stops, also counted as dissipated), stroke_used? (deg or \
-         mm), bottomed_out? (dampers)}]), output_path?, steps, max_constraint_error (the maximum absolute equation residual at output samples, \
+         mm), bottomed_out? (dampers)}]), joint_settings: {of: run, collision, joints: [{joint, name, type, state: simulated|left_out, reason?, \
+         parent and child: {occurrence, path, fixed, merged_with?, merged_count, collision_shapes}, values: [{index, name, value, unit, \
+         positive?: {moves: child|parent|child_against_parent, sense, axis, origin} (what a growing value moves in the world), inputs?: \
+         [imposed_motion|motor|joint_spring|motion_link], settings: [{setting, saved?, unit, effective?, source, role: \
+         applied|warning_only|export_only|not_used|unsupported, note?}], not_saved?}]}]} (what the run made of each saved number of \
+         joint.dynamics and joint.limits; export_only: only an OpenUSD physics export writes it), output_path?, steps, max_constraint_error (the maximum absolute equation residual at output samples, \
          in mm for translations, radians for angular links and dimensionless for axis alignment), redundant_equations, warnings. \
          Starts where the assembly is, at rest, \
          every body at its material's density; revolute, slider, cylindrical, planar, ball and rigid joints between rigid groups, \
@@ -141,14 +146,20 @@ fn arr(v: [f64; 3]) -> Vec3 {
     Vec3::new(v[0], v[1], v[2])
 }
 
-/// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²).
-pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
+/// The design a run simulates: its active assembly with the pending moves applied.
+fn run_document(s: &Session) -> solidcraft_doc::Document {
     let mut doc = s.doc.active_assembly().into_owned();
     for occurrence in &mut doc.occurrences {
         if let Some(transform) = s.pending_moves.get(&occurrence.id) {
             occurrence.transform = *transform;
         }
     }
+    doc
+}
+
+/// The design (pending moves applied) as a dynamics model with the given gravity (mm/s²).
+pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
+    let doc = run_document(s);
     let state = s.model.state();
     let mass = assembly(&doc, &state, false)?;
     let group_of: BTreeMap<u64, usize> = mass.occurrences.iter().map(|o| (o.occurrence, o.group)).collect();
@@ -405,6 +416,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
         summary,
         impacts,
+        joint_settings: Some(settings::of_run(s, &model, &map, &inputs)),
         output_path: None,
     };
     if let Some(path) = output_path {
@@ -513,6 +525,9 @@ mod inputs;
 
 #[path = "motion_limits.rs"]
 mod limits;
+
+#[path = "motion_simulate_settings.rs"]
+mod settings;
 
 #[cfg(test)]
 #[path = "motion_limits_tests.rs"]

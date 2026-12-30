@@ -95,7 +95,15 @@ come along when a design is inserted into another or pasted there; a built-in ma
 values this design gives it, if any.
 An open surface has no collision unless `box`, `sphere` or `cylinder` is
 chosen for it, and a warning says so. A cylindrical, planar or ball joint is written without its saved
-drive and dynamics, with a warning. With bodies chosen, a placement that is not rigid, or copies of a
+drive and dynamics, with a warning. The reply's `joint_settings` lists what became of each number saved on
+each joint: its saved value and unit, the value written, where it came from (the joint's dynamics, its limits, or
+a motion link) and the attributes that hold it, or that it was left out and why (an effort limit is written
+only with a position drive). `motion.simulate` replies the same list for its run, with each number applied,
+only warned about, left for an export, or not used, so the two can be compared joint by joint. Both give the
+occurrences each joint connects, the axis a growing value turns or slides about in the world, and the
+collision shapes. "Written" says nothing of how a simulator uses a value. `read_back: true` reads the written file
+again with SolidCraft's own reader and says of each attribute whether the file holds the same number, another
+or none, and whether the joint has its two sides the same way round; it runs no simulator. With bodies chosen, a placement that is not rigid, or copies of a
 flexible subassembly in different poses, no physics is written, and a warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.

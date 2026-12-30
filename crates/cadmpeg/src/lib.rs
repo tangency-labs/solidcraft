@@ -36,9 +36,12 @@ mod freecad_history;
 mod records;
 #[cfg(test)]
 mod tests;
+mod usd_joints;
 mod usd_meshes;
 mod usd_names;
 mod validation;
+
+pub use usd_joints::{FileJoint, FileSide, FileValue, JointSetting, WrittenJoint, match_joints, read_usd_joints, usd_joint_values};
 
 #[doc(hidden)]
 pub mod staged;
@@ -784,6 +787,8 @@ pub struct Exported {
     pub bytes: Vec<u8>,
     /// What the file could not carry.
     pub warnings: Vec<String>,
+    /// OpenUSD physics: the design's joints written, with what the file holds of each.
+    pub joints: Vec<WrittenJoint>,
 }
 
 /// `model` as a file of `format`, called `options.name`. OpenUSD, Rhino and IGES are written;
