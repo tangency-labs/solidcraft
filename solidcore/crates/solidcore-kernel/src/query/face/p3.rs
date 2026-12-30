@@ -1626,6 +1626,7 @@ fn cell_directed_max(
     face_zone_tol_3d: f64,
     cell: &Extent2d,
     dir: Vec3,
+    mut visit_inside: impl FnMut(Point3),
 ) -> Result<CellDirectedMax> {
     // A blend's net is a seed, never its definition. Restrict only that seed to
     // the cell: repeatedly reading a whole closed blend's net also repeatedly
@@ -1725,6 +1726,9 @@ fn cell_directed_max(
         // at 1). The boundary's own extremes come from the edges' tight boxes.
         if pt_class.point_class() == PointClassType::Face {
             in_face_top = in_face_top.max(value);
+            if classified {
+                visit_inside(pos);
+            }
         }
     }
     // Every solution takes the greatest value to the solver's tolerance.
@@ -2812,9 +2816,65 @@ fn face_directed_max(
             max_cells: FACE_EXTREME_MAX_CELLS,
         },
         &mut |lb, solve_on, cell, dir| {
-            cell_directed_max(k, lb, f, surface, solve_on, face_zone_tol_3d, cell, dir)
+            cell_directed_max(
+                k,
+                lb,
+                f,
+                surface,
+                solve_on,
+                face_zone_tol_3d,
+                cell,
+                dir,
+                |_| {},
+            )
         },
     )
+}
+
+/// Radius at an interior contact with an axial support plane. Use the same
+/// directed extrema as the face box, but count only evaluated points that
+/// classify inside the trims and reach the plane. An enclosure alone cannot
+/// provide a contact radius.
+pub(crate) fn axial_support_radius(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    z: f64,
+    dir: Vec3,
+    tolerance: f64,
+) -> Result<Option<f64>> {
+    let surface = face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(None);
+    }
+    let domain = b.face(f)?.uv_domain;
+    let zone = zone_tol3d(k, b.face(f)?.tolerance);
+    let mut contact: Option<(f64, f64)> = None;
+    face_directed_max_with(
+        k,
+        &mut LazyBrep::from(b),
+        f,
+        &surface,
+        &domain,
+        zone,
+        dir,
+        dir.z * z - tolerance - EFF_ZERO_SQRT,
+        SearchLimits {
+            max_depth: FACE_EXTREME_MAX_DEPTH,
+            max_cells: FACE_EXTREME_MAX_CELLS,
+        },
+        &mut |lb, solve_on, cell, search_dir| {
+            cell_directed_max(k, lb, f, &surface, solve_on, zone, cell, search_dir, |p| {
+                if search_dir == dir && (p.z - z).abs() <= tolerance {
+                    let candidate = (p.z * dir.z, det::hypot(p.x, p.y));
+                    if contact.is_none_or(|previous| candidate > previous) {
+                        contact = Some(candidate);
+                    }
+                }
+            })
+        },
+    )?;
+    Ok(contact.map(|(_, radius)| radius))
 }
 
 /// How far [`face_directed_max_with`] divides: [`FACE_EXTREME_MAX_DEPTH`] and

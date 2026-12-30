@@ -395,7 +395,7 @@ struct ProfilePatch {
 
 /// Sample the outer radius of `b` at `intervals` equally spaced heights about `axis`.
 /// Each radius is the greatest distance on the trimmed curves in that section, or on
-/// the trim contacts when a plane only touches the end. Axial face ranges add stations
+/// the contacts when a plane only touches the end. Axial face ranges add stations
 /// at shoulders. At a shared station only the faces that continue into the adjoining
 /// interval contribute to that interval's endpoint.
 ///
@@ -860,7 +860,7 @@ fn profile_section_radius<'a>(
         k.check_cancelled(OP_SECTION)?;
         let opts = radial_section_options(vec![span.face], tolerance);
         let contact = if at_rim {
-            radius_of_end_contact(k, b, span.face, height, tolerance, bi)?
+            radius_of_end_contact(k, b, span, height, tolerance, bi)?
         } else {
             None
         };
@@ -902,17 +902,17 @@ fn radial_section_options(faces: Vec<FaceId>, tolerance: f64) -> PlanarSectionOp
     }
 }
 
-/// A supporting plane can touch the trim in one point. There is then no trimmed
-/// intersection curve, even if the plane cuts the untrimmed surface in a curve.
-/// Find the witnesses on the actual trim edges at that height.
+/// A supporting plane may touch a face in one point with no intersection
+/// curve. Find contacts on the trim edges and in the interior at that height.
 fn radius_of_end_contact(
     k: &Kernel,
-    b: &Brep,
-    face: FaceId,
+    b: &mut Brep,
+    span: &ProfileSpan,
     z: f64,
     tolerance: f64,
     bi: &Binomials,
 ) -> Result<Option<f64>> {
+    let face = span.face;
     let mut radius: Option<f64> = None;
     for id in face4::edges(b, face, None, false, None)? {
         k.check_cancelled(OP_SECTION)?;
@@ -934,7 +934,13 @@ fn radius_of_end_contact(
             }
         }
     }
-    Ok(radius)
+    let dir = if z == span.heights[0] {
+        -Vec3::Z
+    } else {
+        Vec3::Z
+    };
+    let inside = crate::query::face::p3::axial_support_radius(k, b, face, z, dir, tolerance)?;
+    Ok(radius.into_iter().chain(inside).reduce(f64::max))
 }
 
 fn radius_of_section(

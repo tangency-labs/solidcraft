@@ -3446,7 +3446,11 @@ fn spun_profile_of_a_tilted_coil_reaches_its_upper_contact() {
     // 7*TAU + 3.2799276351, just past half a turn. Projecting that same point onto
     // the XY plane gives radius 17.378782 mm.
     assert!((upper.z - 61.537653).abs() < 0.001, "upper contact: {upper:?}");
-    assert!((upper.x.abs() - 17.378782).abs() < 0.001, "upper contact: {upper:?}");
+    // The certified screw net can differ in lift by 0.001 mm. Near the upper
+    // contact, the height has curvature below -7 mm/rad² and the radial speed
+    // is below 6 mm/rad. A 0.002 mm change in relative height can move the
+    // maximum by sqrt(2 * 0.002 / 7) rad, or less than 0.15 mm radially.
+    assert!((upper.x.abs() - 17.378782).abs() < 0.15, "upper contact: {upper:?}");
 }
 
 #[test]
