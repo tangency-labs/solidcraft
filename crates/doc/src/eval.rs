@@ -2976,7 +2976,8 @@ impl GrownFaces {
 
 /// How a piece a join split off into a body of its own (`Touching::Separate`) touched the
 /// pieces it was joined with: the most any such piece shared with another, least first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum KeptSeparate {
     /// A point.
     AtPoint,
@@ -16645,6 +16646,8 @@ impl Model {
                     for b in st.feature_bodies.values_mut().flatten().filter(|b| b.as_str() == old) {
                         *b = new.to_string();
                     }
+                    // A cut's note names the pieces it made, by which it reads their volumes.
+                    st.cut_splits.values_mut().for_each(|split| split.rename(old, new));
                     // The names the design must not use again travel with the state (#4957).
                     st.reserved_body_names = doc.reserved_body_names.clone();
                     Arc::new(st)
@@ -43440,9 +43443,10 @@ fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
     let splits: Vec<(String, Vec<String>)> = before
         .iter()
         .filter_map(|base| {
+            // A piece renamed since has a name of its own, and says what it was split off.
             let prefix = format!("{base} (");
-            let pieces: Vec<String> =
-                st.body(base).into_iter().chain(added.iter().copied().filter(|b| b.name.starts_with(&prefix))).map(|b| b.name.clone()).collect();
+            let piece = |b: &&ModelBody| b.name.starts_with(&prefix) || b.split_from.as_deref() == Some(base.as_str());
+            let pieces: Vec<String> = st.body(base).into_iter().chain(added.iter().copied().filter(piece)).map(|b| b.name.clone()).collect();
             (pieces.len() > 1).then(|| (base.clone(), pieces))
         })
         .collect();
@@ -43457,10 +43461,22 @@ fn cut_split_note(before: &[String], st: &ModelState) -> Option<CutSplit> {
 /// `inspect.timeline` read. Names alone, so the note keeps no body alive past the states that
 /// hold it; a piece measured for the note is measured for the others asking (its measure is
 /// kept with the body).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CutSplit(Arc<Vec<(String, Vec<String>)>>);
 
 impl CutSplit {
+    /// Follow a rename of body `old` to `new`, as the bodies of the cut's result do.
+    fn rename(&mut self, old: &str, new: &str) {
+        let names_it = |(base, pieces): &(String, Vec<String>)| base == old || pieces.iter().any(|piece| piece == old);
+        if self.0.iter().any(names_it) {
+            for (base, pieces) in Arc::make_mut(&mut self.0) {
+                for name in std::iter::once(base).chain(pieces).filter(|name| name.as_str() == old) {
+                    *name = new.to_string();
+                }
+            }
+        }
+    }
+
     /// What the cut says: the piece that kept the body's name and the ones named `<name> (n)`,
     /// with their volumes.
     fn note(&self, cut: &ModelState) -> String {
