@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 
 use solidcore::blend::bosses::{
-    depths, flat_walls, flats_on_walls, height_over, is_missing, over_all, size_beside,
+    depths, flat_walls, flats_on_walls, height_over, is_missing, over_all, size_beside, under_wall,
     walls_may_go, Looks, OnWall, WallEnd,
 };
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -348,7 +348,7 @@ impl Hanging {
         };
         let height = with_body(CALL, &boss, |_, b| height_over(b, &self.on))?;
         if !end.straight {
-            let mouth = [self.on.lowered(-height)];
+            let mouth = [self.on.raised(height)];
             let ends = flats(&boss, &mouth, Looks::AsWall)?;
             return Ok(ends
                 .iter()
@@ -365,7 +365,7 @@ impl Hanging {
                     outer: hole.reversed(),
                     holes: Vec::new(),
                 };
-                (hole, [-self.reach, 0.0])
+                (hole, under_wall(self.reach))
             }));
             for (over, levels) in columns {
                 let column = crate::prism::extrude_in_frame(&end.frame, &over, levels)?;
@@ -403,7 +403,7 @@ impl Hanging {
                 columns.push(crate::prism::extrude_in_frame(
                     &end.frame,
                     &whole,
-                    [-depth, 0.0],
+                    under_wall(depth),
                 )?);
             }
         } else {
@@ -419,7 +419,7 @@ impl Hanging {
                 depth,
                 Contract::Closed,
             )?;
-            let slab = self.slab([-depth, 0.0])?;
+            let slab = self.slab(under_wall(depth))?;
             columns.extend(crate::boolean::boolean(piece, slab, BooleanOp::Intersect)?);
         }
         let mut parts = Vec::new();

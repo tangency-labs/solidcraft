@@ -36,6 +36,12 @@ pub fn depths(size: f64) -> [f64; 3] {
     DEPTHS.map(|part| part * size)
 }
 
+/// The levels over a wall, along its normal, that what is no more than `depth` under it lies between.
+#[must_use]
+pub fn under_wall(depth: f64) -> [f64; 2] {
+    [-depth, 0.0]
+}
+
 /// Whether `missing`, the volume of what a rounded body lacks of a boss's `part` under its wall, is
 /// more than a boolean's rounding.
 #[must_use]
@@ -60,6 +66,12 @@ impl OnWall {
             at: self.at - self.out * depth,
             out: self.out,
         }
+    }
+
+    /// The same `height` over the wall.
+    #[must_use]
+    pub fn raised(&self, height: f64) -> Self {
+        self.lowered(-height)
     }
 
     /// The wall's plane, `out` its normal.
