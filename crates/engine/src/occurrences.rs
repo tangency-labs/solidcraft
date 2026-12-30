@@ -567,7 +567,8 @@ impl Session {
         self.forget_display_of(&gone);
     }
 
-    fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
+    /// Forget how the bodies shown under the names `gone` were shown, whoever has the names now.
+    pub(crate) fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
         if gone.is_empty() {
             return;
         }
@@ -950,12 +951,28 @@ impl Session {
     /// not captured yet, and with the poses a previewed motion shows in place of the design's
     /// own ([`Session::pending_poses`]).
     pub fn placed_document(&self) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
-        if self.pending_moves.is_empty() && self.pending_poses.is_none() {
+        self.document_with(&self.pending_moves)
+    }
+
+    /// [`Session::placed_document`] with a joint drag's shown frame over it
+    /// ([`Session::drag_moves`]): where [`Session::world_state`] has each placement.
+    pub(crate) fn shown_document(&self) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
+        let drag = self.drag_moves();
+        if drag.is_empty() {
+            return self.placed_document();
+        }
+        self.document_with(&self.pending_moves.iter().chain(drag).map(|(o, m)| (*o, *m)).collect())
+    }
+
+    /// The document with the occurrences `moves` where those have them, and the poses a previewed
+    /// motion shows.
+    fn document_with(&self, moves: &std::collections::BTreeMap<u64, Mat>) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
+        if moves.is_empty() && self.pending_poses.is_none() {
             return std::borrow::Cow::Borrowed(&self.doc);
         }
         let mut doc = (*self.doc).clone();
         for o in &mut doc.occurrences {
-            if let Some(transform) = self.pending_moves.get(&o.id) {
+            if let Some(transform) = moves.get(&o.id) {
                 o.transform = *transform;
             }
         }
@@ -964,7 +981,7 @@ impl Session {
         }
         // A move comes before the pose a flexible occurrence has for the part, as in the world.
         for pose in &mut doc.assembly.poses {
-            if let Some(transform) = self.pending_moves.get(&pose.inner) {
+            if let Some(transform) = moves.get(&pose.inner) {
                 pose.transform = *transform;
             }
         }
@@ -1959,10 +1976,15 @@ impl Session {
     fn removed_later_bodies(&self, sketch: u64, marker: usize) -> std::collections::BTreeSet<String> {
         let none = std::collections::BTreeSet::new();
         let Some(FeatureKind::Sketch { plane, sketch: made }) = self.doc.feature(sketch).map(|f| &f.kind) else { return none };
+        let shown = self.model.state();
         let mut kept: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut plane = plane;
         loop {
             match plane {
+                PlaneRef::Attached { base, attachment } => {
+                    kept.extend(attachment.supporting_bodies(&shown));
+                    plane = base;
+                }
                 PlaneRef::Offset { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
@@ -1980,7 +2002,6 @@ impl Session {
         for link in &made.links {
             kept.extend(link.source.bodies());
         }
-        let shown = self.model.state();
         let mut removed = std::collections::BTreeSet::new();
         // A feature from `marker` on takes a body away with a Remove, or with a Combine that does
         // not keep its tools.

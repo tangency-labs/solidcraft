@@ -2942,7 +2942,8 @@ fn a_plan_finer_in_a_box_is_closed_and_coarse_outside_it() {
             }
             let mean = |f: fn(&P) -> f64| c.iter().map(f).sum::<f64>() / 3.0;
             let m = [mean(|p| p.x), mean(|p| p.y), mean(|p| p.z)];
-            let d = off(m);
+            // (on the ring's inner half a facet lies outside the tube)
+            let d = off(m).abs();
             assert!(d <= 0.4 * 1.001, "{what}: {d} at {m:?}");
             let (lo, hi) = (box_.min, box_.max);
             if (lo.x..=hi.x).contains(&m[0]) && (lo.y..=hi.y).contains(&m[1]) && (lo.z..=hi.z).contains(&m[2]) {

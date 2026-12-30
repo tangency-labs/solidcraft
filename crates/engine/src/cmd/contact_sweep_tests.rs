@@ -1295,7 +1295,8 @@ thread_local! {
 
 fn uncached<T>(g: &ContactGeometry, check: impl FnOnce(&ContactGeometry) -> T) -> T {
     let before = measured();
-    let fresh = ContactGeometry { bodies: g.bodies.clone(), pairs: g.pairs.clone(), step: g.step, measured: Default::default() };
+    let fresh =
+        ContactGeometry { bodies: g.bodies.clone(), pairs: g.pairs.clone(), step: g.step, measured: Default::default(), cleared: Default::default() };
     let answer = check(&fresh);
     REF_MEASURED.with(|c| c.set(c.get() + measured() - before));
     MEASURED.with(|c| c.set(before));
@@ -1942,6 +1943,277 @@ fn pegs_on_a_base_and_parts_carried_together_are_decided_once_a_drive() {
     assert!(r["stopped_by_contact"].is_null() && (rail_value(&s) - 100.0).abs() < 1e-9, "{r}");
     assert!(checked > 1, "{checked} positions checked");
     assert_eq!(DECIDED.with(Cell::get), 3, "{checked} positions checked");
+}
+
+/// A bar on a hinge `Hinge` 1 above a grounded floor, and still posts standing on the floor where the bar
+/// does not reach: `rounded` posts with their top edge rounded, whose curved faces leave them to the solids
+/// where they touch the floor, and a square one, decided on its outlines. Contact is on for all.
+fn posts_on_a_floor_beside_a_bar(rounded: usize) -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Floor", &[block([-100.0, -100.0, -5.0], [300.0, 100.0, 0.0], "new")]);
+    part(&mut s, "Bar", &[block([-5.0, -5.0, 1.0], [65.0, 5.0, 9.0], "new")]);
+    for i in 0..rounded {
+        rounded_post(&mut s, &format!("Post {i}"), [100.0 + 20.0 * i as f64, 0.0]);
+    }
+    part(&mut s, "Square", &[block([95.0, 40.0, 0.0], [105.0, 50.0, 10.0], "new")]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let floor = occurrence(&s, "Floor");
+    run(&mut s, "occurrence.ground", json!({"occurrence": floor, "grounded": true}));
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Bar", "at": at, "name": "Hinge"}));
+    run(&mut s, "contact.enable_all", json!({}));
+    s
+}
+
+/// A post of radius 5 and height 10 standing on z = 0 about `at`, its top edge rounded.
+fn rounded_post(s: &mut Session, name: &str, at: [f64; 2]) {
+    let cylinder = json!({"radius": 5, "height": 10, "base": [at[0], at[1], 0], "body_name": name});
+    part(s, name, &[("solid.cylinder", cylinder), ("solid.fillet", json!({"edges": [[at[0] + 5.0, at[1], 10]], "radius": 1}))]);
+}
+
+/// The bar of [`posts_on_a_floor_beside_a_bar`] turned in several drives, as a drag does: each post and the
+/// floor touch, so the pair is decided on its shape where the first drive starts, and found clear. Neither
+/// moves, so no later drive decides it again.
+#[test]
+fn still_posts_on_a_floor_are_decided_once_over_the_drives_of_a_drag() {
+    let mut s = posts_on_a_floor_beside_a_bar(4);
+    let decided: Vec<usize> = (1..=6)
+        .map(|value| {
+            DECIDED.with(|c| c.set(0));
+            let r = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": value}));
+            assert!(r["stopped_by_contact"].is_null(), "{r}");
+            DECIDED.with(Cell::get)
+        })
+        .collect();
+    assert_eq!(decided, [5, 0, 0, 0, 0, 0]);
+}
+
+/// Pairs left out as found clear before, since the last call.
+fn take_left_out() -> usize {
+    super::LEFT_OUT.with(|c| c.replace(0))
+}
+
+fn forget_clear_pairs(s: &Session) {
+    *s.contact_clear.lock().unwrap() = Default::default();
+}
+
+/// `command` in `s` and in `fresh`, the same design whose drives start with no pairs known to be clear: the
+/// same reply (the time it took aside) or error, and the same joint values and placements to the bit. The
+/// reply, and how many pairs `s` left out.
+fn same_without(s: &mut Session, fresh: &mut Session, command: &str, p: Value) -> (Option<Value>, usize) {
+    let placed = |s: &Session| -> Vec<u64> {
+        let joints = s.doc.assembly.joints.iter().flat_map(|j| j.values.iter());
+        let frames = s.doc.occurrences.iter().flat_map(|o| o.transform.iter().flatten());
+        joints.chain(frames).map(|v| v.to_bits()).collect()
+    };
+    let reply = |s: &mut Session| {
+        let mut r = s.execute(command, &p).map_err(|e| e.to_string());
+        if let Ok(Value::Object(fields)) = &mut r {
+            fields.remove("ms");
+        }
+        r
+    };
+    take_left_out();
+    let kept = reply(s);
+    let left_out = take_left_out();
+    forget_clear_pairs(fresh);
+    let anew = reply(fresh);
+    assert_eq!(kept, anew, "{command} {p}");
+    assert_eq!(placed(s), placed(fresh), "{command} {p}");
+    (kept.ok(), left_out)
+}
+
+/// Drives with the pairs of the drive before known to be clear answer as drives that decide every pair, to
+/// the bit: free, stopped by a contact and held at it, stopped by a budget and refused for one, after an undo and
+/// a redo, after a post is moved into the bar's way and after one changes its shape, with contact switched off
+/// and on, with a contact set suppressed, and on a copy of the session that is changed.
+#[test]
+fn drives_that_know_pairs_are_clear_answer_as_drives_that_decide_them() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let build = || {
+        let mut s = posts_on_a_floor_beside_a_bar(3);
+        rounded_post(&mut s, "Stop", [0.0, 50.0]);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        s
+    };
+    let (mut s, mut fresh) = (build(), build());
+    let hinge = |value: f64| json!({"joint": "Hinge", "value": value});
+    let mut drive = |s: &mut Session, value: f64| {
+        let (r, left_out) = same_without(s, &mut fresh, "joint.drive", hinge(value));
+        (r.is_some_and(|r| r["stopped_by_contact"].is_object()), left_out)
+    };
+    // Four round posts and a square one on the floor.
+    assert_eq!(drive(&mut s, 5.0), (false, 0));
+    assert_eq!(drive(&mut s, 10.0), (false, 5));
+    assert_eq!(drive(&mut s, 120.0), (true, 5));
+    assert!(drive(&mut s, 120.0).0);
+    // The bar and the post it stands next to are known to be clear there too.
+    assert_eq!(drive(&mut s, 20.0), (false, 6));
+
+    // Out of its budget, stopping there and refused.
+    counts::checks(Some(1));
+    let mut to_budget = hinge(-60.0);
+    to_budget["stop_at_budget"] = json!(true);
+    let (r, left_out) = same_without(&mut s, &mut fresh, "joint.drive", to_budget);
+    assert!(r.is_some_and(|r| r["stopped_by_budget"].is_object()) && left_out == 5);
+    assert!(same_without(&mut s, &mut fresh, "joint.drive", hinge(-300.0)).0.is_none());
+    counts::checks(None);
+    let mut both = |s: &mut Session, command: &str, p: Value| same_without(s, &mut fresh, command, p);
+    both(&mut s, "joint.drive", hinge(0.0));
+    assert_eq!(both(&mut s, "joint.drive", hinge(1.0)).1, 5);
+
+    // An undo and a redo each leave behind what was found.
+    both(&mut s, "edit.undo", json!({}));
+    assert_eq!(both(&mut s, "joint.drive", hinge(2.0)).1, 0);
+    both(&mut s, "edit.undo", json!({}));
+    both(&mut s, "edit.redo", json!({}));
+    assert_eq!(both(&mut s, "joint.drive", hinge(3.0)).1, 0);
+    assert_eq!(both(&mut s, "joint.drive", hinge(4.0)).1, 5);
+
+    // A post moved into the bar's way is decided again, alone, and stops the bar.
+    let post = occurrence(&s, "Post 0");
+    both(&mut s, "occurrence.move", json!({"occurrence": post, "translate": [-60, 30, 0]}));
+    assert_eq!(both(&mut s, "joint.drive", hinge(5.0)).1, 4);
+    assert!(both(&mut s, "joint.drive", hinge(80.0)).0.unwrap()["stopped_by_contact"].is_object());
+    let stopped = s.doc.assembly.joints[0].values[0].to_degrees();
+    assert!(stopped > 5.0 && stopped < 37.0, "{stopped}");
+    // Sunk into the floor, it is found passing in where the drive starts, which contact then does not stop.
+    both(&mut s, "occurrence.move", json!({"occurrence": post, "translate": [0, 0, -1]}));
+    assert!(both(&mut s, "joint.drive", hinge(5.0)).0.unwrap()["stopped_by_contact"].is_null());
+    both(&mut s, "occurrence.move", json!({"occurrence": post, "translate": [60, -30, 1]}));
+    both(&mut s, "joint.drive", hinge(6.0));
+
+    // A post given a foot that reaches under the bar's end: every pair is decided again, and the bar stops.
+    assert_eq!(both(&mut s, "joint.drive", hinge(-20.0)).1, 5);
+    let component = s.doc.find_component("Post 0").unwrap();
+    both(&mut s, "component.activate", json!({"component": component}));
+    let (command, foot) = block([50.0, -4.0, 0.0], [100.0, 4.0, 5.0], "join");
+    both(&mut s, command, foot);
+    both(&mut s, "component.activate", json!({"component": 0}));
+    assert_eq!(both(&mut s, "joint.drive", hinge(-19.0)).1, 0);
+    assert!(both(&mut s, "joint.drive", hinge(20.0)).0.unwrap()["stopped_by_contact"].is_object());
+
+    // Contact off, a drive through the foot, and on again; then a set of two parts in place of all.
+    both(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    assert!(both(&mut s, "joint.drive", hinge(40.0)).0.unwrap()["stopped_by_contact"].is_null());
+    both(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    both(&mut s, "joint.drive", hinge(41.0));
+    assert!(both(&mut s, "joint.drive", hinge(0.0)).0.unwrap()["stopped_by_contact"].is_object());
+    both(&mut s, "contact.disable_all", json!({}));
+    both(&mut s, "contact.create", json!({"occurrences": ["Floor", "Post 1"], "name": "Pair"}));
+    both(&mut s, "contact.create", json!({"occurrences": ["Bar", "Stop"]}));
+    both(&mut s, "joint.drive", hinge(42.0));
+    assert!(both(&mut s, "joint.drive", hinge(43.0)).1 > 0);
+    for suppressed in [true, false] {
+        both(&mut s, "contact.edit", json!({"set": "Pair", "suppressed": suppressed}));
+        both(&mut s, "joint.drive", hinge(44.0));
+        assert!(both(&mut s, "joint.drive", hinge(120.0)).0.unwrap()["stopped_by_contact"].is_object());
+    }
+
+    // A copy of the session, which shares what was found, with a post moved into the way; then the session.
+    let (mut copy, mut fresh_copy) = (s.scratch(), fresh.scratch());
+    for (s, fresh) in [(&mut copy, &mut fresh_copy), (&mut s, &mut fresh)] {
+        same_without(s, fresh, "contact.enable_all", json!({}));
+        let stop = occurrence(s, "Stop");
+        same_without(s, fresh, "occurrence.move", json!({"occurrence": stop, "translate": [20, -10, 0]}));
+        for value in [30.0, 70.0, 45.0, 170.0] {
+            same_without(s, fresh, "joint.drive", hinge(value));
+        }
+    }
+}
+
+/// A ball of radius 4 standing still 1 clear of its seat, a cup of radius 5 in a block held above the floor
+/// of [`posts_on_a_floor_beside_a_bar`] where the bar does not reach: decided on their curved faces.
+fn ball_in_a_seat(s: &mut Session) {
+    let cup = json!({"radius": 5, "center": [120, 60, 11], "operation": "cut"});
+    part(s, "Seat", &[block([110.0, 50.0, 1.0], [130.0, 70.0, 11.0], "new"), ("solid.sphere", cup)]);
+    part(s, "Ball", &[("solid.sphere", json!({"radius": 4, "center": [120, 60, 11]}))]);
+    run(s, "component.activate", json!({"component": 0}));
+}
+
+/// As [`drives_that_know_pairs_are_clear_answer_as_drives_that_decide_them`], of a pair decided on its curved
+/// faces: a ball still in its seat is left out, and decided again where it is moved in the seat, into the
+/// bar's way, which stops the bar, and into the seat's side; also where every search on curved faces runs out
+/// of steps.
+#[test]
+fn drives_that_know_a_curved_pair_is_clear_answer_as_drives_that_decide_it() {
+    for cut_short in [false, true] {
+        super::CUT_SHORT.with(|c| c.set(cut_short));
+        let build = || {
+            let mut s = posts_on_a_floor_beside_a_bar(0);
+            ball_in_a_seat(&mut s);
+            s
+        };
+        let (mut s, mut fresh) = (build(), build());
+        let mut kinds: Vec<_> = decided(&s).into_iter().filter(|kind| *kind != "apart").collect();
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["curved", "flat"]);
+        let ball = occurrence(&s, "Ball");
+        let mut both = |s: &mut Session, command: &str, p: Value| same_without(s, &mut fresh, command, p);
+        let hinge = |value: f64| json!({"joint": "Hinge", "value": value});
+        let by = |x: f64, y: f64, z: f64| json!({"occurrence": ball, "translate": [x, y, z]});
+        // The square post on the floor, and the ball in its seat.
+        assert_eq!(both(&mut s, "joint.drive", hinge(5.0)).1, 0);
+        assert_eq!(both(&mut s, "joint.drive", hinge(10.0)).1, 2);
+        both(&mut s, "occurrence.move", by(0.0, 0.0, 0.5));
+        assert_eq!(both(&mut s, "joint.drive", hinge(11.0)).1, 1);
+        assert_eq!(both(&mut s, "joint.drive", hinge(12.0)).1, 2);
+
+        both(&mut s, "occurrence.move", by(-80.0, -30.0, 0.0));
+        assert_eq!(both(&mut s, "joint.drive", hinge(13.0)).1, 1);
+        for _ in 0..2 {
+            assert!(both(&mut s, "joint.drive", hinge(80.0)).0.unwrap()["stopped_by_contact"].is_object());
+        }
+        assert!(both(&mut s, "joint.drive", hinge(14.0)).0.unwrap()["stopped_by_contact"].is_null());
+
+        // Passing into the seat where the drive starts, which contact then does not stop.
+        both(&mut s, "occurrence.move", by(82.0, 30.0, -0.5));
+        assert!(both(&mut s, "joint.drive", hinge(15.0)).0.unwrap()["stopped_by_contact"].is_null());
+        both(&mut s, "occurrence.move", by(-2.0, 0.0, 0.0));
+        both(&mut s, "joint.drive", hinge(16.0));
+        assert_eq!(both(&mut s, "joint.drive", hinge(17.0)).1, 2);
+    }
+    super::CUT_SHORT.with(|c| c.set(false));
+}
+
+/// A pair left out counts against the drive's budgets what deciding it takes: with any part of them spent,
+/// a check that knows the pairs of [`posts_on_a_floor_beside_a_bar`] and [`ball_in_a_seat`] to be clear finds
+/// the same, runs out where one that decides them does, and leaves the same spent; also where searches on
+/// curved faces run out of steps, or that of a pair did before.
+#[test]
+fn a_pair_left_out_as_clear_counts_against_the_budgets() {
+    let mut s = posts_on_a_floor_beside_a_bar(3);
+    ball_in_a_seat(&mut s);
+    for cut_short in [false, true] {
+        super::CUT_SHORT.with(|c| c.set(cut_short));
+        let known = super::ContactGeometry::new(&s).unwrap();
+        let mut all = super::Spent::default();
+        assert!(known.overlaps(&s, &mut all, true).unwrap().is_empty());
+        assert!(all.intersections == 3 && all.compared > 0 && all.curved == 4, "{all:?}");
+        assert_eq!(all.cut_short.len(), if cut_short { 4 } else { 0 });
+        let mut spents = Vec::new();
+        for intersections in (0..=4).map(|left| super::MAX_INTERSECTIONS - left) {
+            for compared in [0, super::MAX_COMPARED - all.compared, super::MAX_COMPARED - all.compared + 1, super::MAX_COMPARED + 1] {
+                spents.push(super::Spent { intersections, compared, ..Default::default() });
+            }
+        }
+        spents.extend((0..=5).map(|left| super::Spent { curved: super::MAX_CURVED - left, ..Default::default() }));
+        spents.extend(known.pairs.iter().map(|(a, b, ..)| super::Spent { cut_short: vec![(*a, *b)], ..Default::default() }));
+        let mut left_out = Vec::new();
+        for spent in spents {
+            let check = |g: &ContactGeometry| {
+                let mut spent = spent.clone();
+                let found = g.overlaps(&s, &mut spent, true).map(|o| o.len()).map_err(|e| e.to_string());
+                (found, spent)
+            };
+            take_left_out();
+            let answer = check(&known);
+            left_out.push(take_left_out());
+            assert_eq!(answer, check(&super::ContactGeometry::new(&s).unwrap()), "{spent:?}");
+        }
+        assert!((0..=5).all(|n| left_out.contains(&n)), "{left_out:?}");
+    }
+    super::CUT_SHORT.with(|c| c.set(false));
 }
 
 /// A carriage 1 thick runs 20 flush along a grounded plate, so the drive checks a position at least every
@@ -2911,5 +3183,265 @@ fn a_welded_pair_far_away_does_not_slow_a_drive() {
     assert!(alone.3.is_null() && alone.0 > 0, "{alone:?}");
     for grounded in [true, false] {
         assert_eq!(turn(Some(grounded)), alone, "grounded: {grounded}");
+    }
+}
+
+/// A slider along x past `posts` grounded posts beside its way, with a part inside it standing on it, and a
+/// last post in its way; one post is a part of a holder that is turned and moved. All are one contact set, and
+/// the slider's joint is "Joint".
+fn a_slider_past_a_row_of_posts(posts: usize) -> Session {
+    let mut s = Session::default();
+    let end = 15.0 + 12.0 * posts as f64;
+    let mut set = Vec::new();
+    // Turned a quarter turn about z and moved, the holder has its post beside the others.
+    let inside = block([12.0, -5.0, 0.0], [16.0, -1.0, 10.0], "new");
+    part(&mut s, "Holder", &[("component.create", json!({"name": "Held post"})), inside]);
+    let holder = occurrence(&s, "Holder");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": holder, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": holder, "axis": [0, 0, 1], "angle": "90 deg", "translate": [4, 0, 0]}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": holder, "grounded": true}));
+    set.push(json!(holder));
+    for i in 0..=posts {
+        let (name, x) = (format!("Post{i}"), 15.0 + 12.0 * i as f64);
+        let y = if i == posts { 5.0 } else { [10.2, 11.0, 12.0][i % 3] };
+        part(&mut s, &name, &[block([x, y, 0.0], [x + 4.0, y + 4.0, 10.0], "new")]);
+        let id = occurrence(&s, &name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
+        set.push(json!(id));
+    }
+    let tip = block([2.0, 2.0, 10.0], [8.0, 8.0, 14.0], "new");
+    part(&mut s, "Slider", &[block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], "new"), ("component.create", json!({"name": "Tip"})), tip]);
+    set.push(json!(occurrence(&s, "Slider")));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slider", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": set}));
+    let r = run(&mut s, "joint.drive", json!({"joint": "Joint", "value": end}));
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 0}));
+    s
+}
+
+/// In `s`, a slider "Runner" 10 long on "Joint" along x from 0, `posts` grounded posts 12 apart beside its way,
+/// and a grounded "Gate" across it from the parameter `gate`, all in the contact set "Way".
+fn a_runner_to_a_gate(s: &mut Session, posts: usize, gate: f64) {
+    run(s, "parameters.add", json!({"name": "gate", "expression": format!("{gate} mm")}));
+    let mut names = Vec::new();
+    for i in 0..posts {
+        let (name, x) = (format!("Post{i}"), 15.0 + 12.0 * i as f64);
+        part(s, &name, &[block([x, [10.2, 11.0, 12.0][i % 3], 0.0], [x + 4.0, 16.0, 10.0], "new")]);
+        names.push(name);
+    }
+    let gate = json!({"length": 4, "width": 10, "height": 10, "corner": ["gate", 0, 0], "operation": "new", "name": "Gate box"});
+    part(s, "Gate", &[("solid.box", gate)]);
+    names.push("Gate".into());
+    for name in &names {
+        let id = occurrence(s, name);
+        run(s, "occurrence.ground", json!({"occurrence": id, "grounded": true}));
+    }
+    part(s, "Runner", &[block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], "new")]);
+    names.push("Runner".into());
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Runner", "at": at, "name": "Joint"}));
+    run(s, "contact.create", json!({"occurrences": names, "name": "Way"}));
+    run(s, "contact.enable_sets", json!({"enabled": true}));
+}
+
+/// Two sessions, one with `apart` done to it before each drive: a runner driven to a gate and back after each way
+/// the design can change between two drives: a parameter, a feature, a body more, the set's members, the set off
+/// and on, a part suppressed and back, the joint's limits, a part moved by hand, a part named otherwise, undo and
+/// redo, the design opened again, and another design in its place. Each time the positions checked and placed,
+/// the pairs measured, the replies and the designs are the same to the last bit, and the runner stops where the
+/// changed design has it stop.
+fn same_drives_through_changes(apart: impl Fn(&mut Session)) {
+    use super::counts;
+    let posts = 12;
+    let saved = std::cell::RefCell::new(String::new());
+    let make = || {
+        let mut s = Session::default();
+        a_runner_to_a_gate(&mut s, posts, 160.0);
+        s
+    };
+    type Change<'a> = Box<dyn Fn(&mut Session) + 'a>;
+    fn does(command: &'static str, p: Value) -> Change<'static> {
+        Box::new(move |s| drop(run(s, command, p.clone())))
+    }
+    let all: Vec<String> = (0..posts).map(|i| format!("Post{i}")).chain(["Gate".into(), "Runner".into()]).collect();
+    let without: Vec<&String> = all.iter().filter(|name| *name != "Gate").collect();
+    let moved_by_hand = |s: &mut Session| {
+        let post = occurrence(s, "Post4");
+        run(s, "occurrence.ground", json!({"occurrence": post, "grounded": false}));
+        run(s, "occurrence.move", json!({"occurrence": post, "translate": [0, -6, 0]}));
+        run(s, "occurrence.ground", json!({"occurrence": post, "grounded": true}));
+    };
+    let body_more = |s: &mut Session| {
+        run(s, "component.activate", json!({"component": "Post6"}));
+        run(
+            s,
+            "solid.box",
+            json!({"length": 4, "width": 20, "height": 4, "corner": [87, 0, 0], "operation": "new", "body_name": "Bar", "name": "Bar"}),
+        );
+        run(s, "component.activate", json!({"component": 0}));
+    };
+    let far = 400.0;
+    // Where the runner stops after each change.
+    let changes: Vec<(&str, Change, f64)> = vec![
+        ("nothing", Box::new(|_| {}), 150.0),
+        ("saved", Box::new(|s| *saved.borrow_mut() = s.doc.to_json()), 150.0),
+        ("a parameter", does("parameters.change", json!({"name": "gate", "expression": "140 mm"})), 130.0),
+        ("a feature", does("timeline.edit", json!({"feature": "Gate box", "set": {"width": 12}})), 130.0),
+        ("a body more", Box::new(body_more), 77.0),
+        ("a body less", does("timeline.suppress", json!({"feature": "Bar", "suppressed": true})), 130.0),
+        ("the body back", does("timeline.suppress", json!({"feature": "Bar", "suppressed": false})), 77.0),
+        ("the body gone", does("timeline.delete", json!({"feature": "Bar"})), 130.0),
+        ("a member less", does("contact.edit", json!({"set": "Way", "occurrences": without})), far),
+        ("the member back", does("contact.edit", json!({"set": "Way", "occurrences": all})), 130.0),
+        ("the set off", does("contact.edit", json!({"set": "Way", "suppressed": true})), far),
+        ("the set on", does("contact.edit", json!({"set": "Way", "suppressed": false})), 130.0),
+        ("sets off", does("contact.enable_sets", json!({"enabled": false})), far),
+        ("sets on", does("contact.enable_sets", json!({"enabled": true})), 130.0),
+        ("a limit", does("joint.limits", json!({"joint": "Joint", "min": 0, "max": 60})), 60.0),
+        ("a limit further on", does("joint.limits", json!({"joint": "Joint", "min": 0, "max": 500})), 130.0),
+        ("a part moved by hand", Box::new(moved_by_hand), 53.0),
+        (
+            "a part named otherwise",
+            Box::new(|s| {
+                let id = occurrence(s, "Post4");
+                s.doc_mut().occurrences.iter_mut().find(|o| o.id == id).unwrap().name = "Stub".into();
+            }),
+            53.0,
+        ),
+    ];
+    let state = |s: &Session| {
+        let placed: Vec<_> = s.doc.occurrences.iter().map(|o| (o.id, o.transform.map(|row| row.map(f64::to_bits)))).collect();
+        (s.doc.to_json(), placed, rail(s, "Joint").to_bits(), s.revision, s.undo.len())
+    };
+    fn rail(s: &Session, joint: &str) -> f64 {
+        s.doc.assembly.joints.iter().find(|j| j.name == joint).unwrap().values[0]
+    }
+    let count = || (counts::take_checked(), counts::take_middles(), counts::take_narrowed(), counts::take_stretches(), counts::take_rests());
+    let (mut shared, mut own) = (make(), make());
+    // Both from the same start, driven on from where each ended and back: where the first drive ends.
+    let mut drives = |what: &str, change: &dyn Fn(&mut Session)| {
+        let mut ends = Vec::new();
+        let mut go = |s: &mut Session, own: bool| {
+            change(s);
+            count();
+            let mut out = Vec::new();
+            for to in [20.0, far, far, 30.0, 0.0] {
+                if own {
+                    apart(s);
+                }
+                out.push(s.execute("joint.drive", &json!({"joint": "Joint", "value": to})).map(|r| r.to_string()).map_err(|e| e.to_string()));
+                if to == far {
+                    ends.push(rail(s, "Joint"));
+                }
+            }
+            (out, count(), state(s))
+        };
+        assert_eq!(go(&mut shared, false), go(&mut own, true), "{what}");
+        ends[0]
+    };
+    for (what, change, stop) in &changes {
+        let end = drives(what, change);
+        assert!((end - stop).abs() < 1e-3, "{what}: {end}");
+    }
+    // Back through the drives and the changes among them, and on again.
+    for (what, command, times) in [("undone", "edit.undo", 30), ("undone further", "edit.undo", 25), ("undone, then done again", "edit.undo", 9)] {
+        let end = drives(what, &|s| {
+            for _ in 0..times {
+                run(s, command, json!({}));
+            }
+            if what.ends_with("again") {
+                (0..6).for_each(|_| drop(run(s, "edit.redo", json!({}))));
+            }
+        });
+        assert!(end > 50.0, "{what}: {end}");
+    }
+    let end = drives("opened again", &|s| *s.doc_mut() = solidcraft_doc::Document::from_json(&saved.borrow()).unwrap());
+    assert!((end - 150.0).abs() < 1e-3, "{end}");
+    let end = drives("another design", &|s| {
+        run(s, "file.new", json!({"name": "Next"}));
+        a_runner_to_a_gate(s, posts, 100.0);
+    });
+    assert!((end - 90.0).abs() < 1e-3, "{end}");
+}
+
+/// Drives of a design that shares its features with the ones it was copied from go as those of a design that has
+/// its own, copied and compared feature by feature.
+#[test]
+fn drives_of_designs_that_share_their_features_are_as_without() {
+    same_drives_through_changes(|s| {
+        let apart = s.doc.features.to_vec();
+        s.doc_mut().features = apart.into();
+    });
+}
+
+/// The steps of a drag hold one list of features between them, the design's as before the first: none copies
+/// it, nor does undoing one. A feature edited or suppressed, and a feature more, make a list of their own, and
+/// what is undone has the one it had.
+#[test]
+fn the_steps_of_a_drag_share_the_features_of_the_design() {
+    let mut s = a_slider_past_a_row_of_posts(4);
+    let first = s.doc.features.clone();
+    let from = s.undo.len();
+    for value in [12, 30, 5, 41] {
+        drive(&mut s, json!(value));
+        run(&mut s, "joint.reach", json!({"occurrence": "Slider", "point": [value, 0, 0], "quiet": true}));
+        assert!(s.doc.features.shared_with(&first), "{value}");
+    }
+    assert!(s.undo.len() > from);
+    assert!(s.undo[from..].iter().all(|step| step.doc.features.shared_with(&first)));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.features.shared_with(&first));
+    let id = s.doc.features[0].id;
+    for (command, params) in [
+        ("timeline.suppress", json!({"feature": id, "suppressed": true})),
+        ("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 90, 0], "operation": "new"})),
+        ("timeline.delete", json!({"feature": id})),
+    ] {
+        run(&mut s, command, params);
+        assert!(!s.doc.features.shared_with(&first), "{command}");
+        assert!(s.doc.features != first, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.features == first, "{command}");
+    }
+}
+
+/// Drives of a design that shares its components with the ones it was copied from go as those of a design that has
+/// its own, copied and compared one by one.
+#[test]
+fn drives_of_designs_that_share_their_components_are_as_without() {
+    same_drives_through_changes(|s| {
+        let apart = s.doc.components.to_vec();
+        s.doc_mut().components = apart.into();
+    });
+}
+
+/// The steps of a drag hold one list of components between them, the design's as before the first: none copies
+/// it, nor does undoing one. A component renamed, and one more, make a list of their own, and what is undone has
+/// the one it had.
+#[test]
+fn the_steps_of_a_drag_share_the_components_of_the_design() {
+    let mut s = a_slider_past_a_row_of_posts(4);
+    let first = s.doc.components.clone();
+    let from = s.undo.len();
+    for value in [12, 30, 5, 41] {
+        drive(&mut s, json!(value));
+        run(&mut s, "joint.reach", json!({"occurrence": "Slider", "point": [value, 0, 0], "quiet": true}));
+        assert!(s.doc.components.shared_with(&first), "{value}");
+    }
+    assert!(s.undo.len() > from);
+    assert!(s.undo[from..].iter().all(|step| step.doc.components.shared_with(&first)));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.components.shared_with(&first));
+    let id = first[0].id;
+    for (command, params) in [("component.rename", json!({"component": id, "name": "Other"})), ("component.create", json!({"name": "One more"}))] {
+        run(&mut s, command, params);
+        assert!(!s.doc.components.shared_with(&first), "{command}");
+        assert!(s.doc.components != first, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.components == first, "{command}");
     }
 }

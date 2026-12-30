@@ -2133,3 +2133,149 @@ fn ok_that_adopts_a_computed_result_drops_an_earlier_notices_undo() {
         assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{wait:?}: {:?}", h.app.status);
     }
 }
+
+fn background_dry_run_setup() -> (Harness, String, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+    h.frames(1);
+    let (doc, tab) = (h.app.session.document_id.clone(), h.app.docs.current_tab());
+    crate::documents::new_tab(&mut h.app);
+    h.frames(1);
+    assert_ne!(h.app.session.document_id, doc);
+    (h, doc, tab)
+}
+
+fn measure_volume(session: &mut solidcraft_engine::Session) -> f64 {
+    session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+fn background_dry_batch(doc: &str) -> (crate::control::ControlRequest, std::sync::mpsc::Receiver<serde_json::Value>) {
+    crate::control::ControlRequest::new(
+        "engine.batch",
+        json!({
+            "document": doc,
+            "rollback": true,
+            "discard": true,
+            "commands": [
+                {"command": "inspect.measure", "params": {}},
+                {"command": "solid.box", "params": {"corner": [30, 0, 0], "length": 30, "width": 30, "height": 30, "body_name": "DryBox"}},
+                {"command": "inspect.measure", "params": {}},
+            ],
+        }),
+    )
+}
+
+#[test]
+fn background_dry_run_batch_leaves_doc_revision_undo_and_measure_intact() {
+    use std::sync::{Arc, Mutex};
+
+    let (mut h, doc, tab) = background_dry_run_setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+
+    let (before_doc, before_rev, before_undo, before_volume) = {
+        let s = &mut slot(&mut h, tab).session;
+        (s.doc.clone(), s.revision, s.undo.len(), measure_volume(s))
+    };
+    assert!((before_volume - 4000.0).abs() < 1e-3, "expected 4000 mm3 base box, got {before_volume}");
+
+    let (go_on, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+    let (req, answered) = background_dry_batch(&doc);
+    tx.send(req).unwrap();
+    h.frames(2);
+
+    assert!(answered.try_recv().is_err(), "dry-run batch must wait behind apply_gate on copy worker");
+    {
+        let bg = slot(&mut h, tab);
+        assert!(bg.jobs.chat_jobs.job.is_none(), "dry-run batch must not enqueue Work::Ahead on background session");
+        assert_eq!(bg.jobs.chat_jobs.answering.len(), 1, "dry-run batch runs in chat_jobs.answering");
+        assert!(Arc::ptr_eq(&bg.session.doc, &before_doc));
+        assert_eq!((bg.session.revision, bg.session.undo.len()), (before_rev, before_undo));
+    }
+
+    go_on.send(()).unwrap();
+    let got = frames_until_answered(&mut h, &answered);
+    h.app.apply_gate = None;
+    assert_eq!(got["ok"], true, "{got}");
+    assert_eq!(got["result"]["discarded"], true, "{got}");
+    let v0 = got["result"]["results"][0]["total"]["volume_mm3"].as_f64().unwrap();
+    let v2 = got["result"]["results"][2]["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((v0 - 4000.0).abs() < 1e-3, "initial reading in copy: {v0}");
+    assert!((v2 - 31000.0).abs() < 1e-3, "dry-run step measured added box in copy: {v2}");
+
+    let s = &mut slot(&mut h, tab).session;
+    assert!(Arc::ptr_eq(&s.doc, &before_doc), "doc must remain intact after discarded background batch");
+    assert_eq!((s.revision, s.undo.len()), (before_rev, before_undo), "revision and undo must remain intact");
+    assert!((measure_volume(s) - before_volume).abs() < 1e-3, "background session measure must remain intact");
+}
+
+#[test]
+fn background_dry_run_batch_holds_at_front_when_answering_is_full() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let (mut h, doc, tab) = background_dry_run_setup();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+
+    let (before_doc, before_rev, before_undo) = {
+        let s = &slot(&mut h, tab).session;
+        (s.doc.clone(), s.revision, s.undo.len())
+    };
+    let (go_renders, render_gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(Arc::new(Mutex::new(render_gate)));
+    let mut render_replies = Vec::new();
+    for _ in 0..crate::control_job::MAX_ANSWERING {
+        let (r, r_rx) = ControlRequest::new("ui.render", json!({"document": doc, "width": 32, "height": 32}));
+        tx.send(r).unwrap();
+        render_replies.push(r_rx);
+    }
+    h.frames(2);
+    assert_eq!(slot(&mut h, tab).jobs.chat_jobs.answering.len(), crate::control_job::MAX_ANSWERING);
+
+    let (dry_req, dry_reply) = background_dry_batch(&doc);
+    let (real_req, real_reply) = ControlRequest::new(
+        "engine.execute",
+        json!({"document": doc, "command": "solid.box", "params": {"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "RealBox"}}),
+    );
+    tx.send(dry_req).unwrap();
+    tx.send(real_req).unwrap();
+    h.frames(2);
+
+    {
+        let bg = slot(&mut h, tab);
+        assert_eq!(bg.jobs.chat_jobs.held.len(), 2, "dry-run batch must wait at front of held when answering is full");
+        assert_eq!(bg.jobs.chat_jobs.held.front().map(|r| r.method.as_str()), Some("engine.batch"));
+        assert!(bg.jobs.chat_jobs.job.is_none());
+        assert!(Arc::ptr_eq(&bg.session.doc, &before_doc));
+        assert_eq!((bg.session.revision, bg.session.undo.len()), (before_rev, before_undo));
+    }
+
+    // Clear the gate before releasing the renders so the held dry-run batch starting as soon as a
+    // render finishes does not inherit `render_gate` and wait for an extra token.
+    h.app.apply_gate = None;
+    for _ in 0..crate::control_job::MAX_ANSWERING {
+        go_renders.send(()).unwrap();
+    }
+    drop(go_renders);
+    for r_rx in render_replies {
+        assert_eq!(frames_until_answered(&mut h, &r_rx)["ok"], true);
+    }
+
+    let got_dry = frames_until_answered(&mut h, &dry_reply);
+    let got_real = frames_until_answered(&mut h, &real_reply);
+    assert_eq!(got_dry["ok"], true, "{got_dry}");
+    assert_eq!(got_dry["result"]["discarded"], true, "{got_dry}");
+    let dry_v0 = got_dry["result"]["results"][0]["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((dry_v0 - 4000.0).abs() < 1e-3, "held dry-run ran before later box command: {dry_v0}");
+    assert_eq!(got_real["ok"], true, "{got_real}");
+
+    let final_volume = measure_volume(&mut slot(&mut h, tab).session);
+    assert!((final_volume - 5000.0).abs() < 1e-3, "only the real 1000 mm3 box should persist, got {final_volume}");
+}

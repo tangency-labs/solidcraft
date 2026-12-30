@@ -581,6 +581,9 @@ pub struct TrimOriginalSurfacesEnv<'a> {
     /// The index in the mark locks of the target B-rep's context
     /// (`pMatchedOrigFace->GetContext()`, found with `sm_FindMarkForContext2`).
     pub target_context: Option<usize>,
+    /// Not upstream (solidcraft#43194): faces of the target no rail may have rolled onto over a
+    /// sharp edge. Where one has, the trim ends as a leak.
+    pub not_beyond: &'a [FaceId],
 }
 
 impl core::fmt::Debug for TrimOriginalSurfacesEnv<'_> {
@@ -3475,6 +3478,14 @@ impl FilletBrep {
                     continue;
                 }
 
+                // Not upstream (#16948): a side that rides an edge up to a point takes nothing off
+                // the face beyond the edge, the rail's own here. What goes lies on the face the
+                // ball rolled off, between that edge and the round's: the other side's walk reaches
+                // it across the round's edge
+                if crate::blend::ride_to_point::riding_side(fs) == Some(ii) {
+                    continue;
+                }
+
                 // Get the m_pFilletBrep->Edge binormal pointing into the fillet
                 let ivl = edge::interval(fillet_brep, fb_edge)?;
                 let fillet_eval = evaluate_binormal(
@@ -3532,6 +3543,8 @@ impl FilletBrep {
                     // Not upstream (solidcraft#40901): nothing beyond a sharp edge is covered.
                     // With both rails on such edges the piece across the edge is.
                     if on_rail_face && beyond_rolled_edge(fs, ii, orig_face) {
+                        // Not upstream (solidcraft#43194): but not onto a face the caller bars.
+                        bad_trim |= orig_face.is_some_and(|f| env.not_beyond.contains(&f));
                         continue;
                     }
                     // Get OrigBrep->Edge->Binormal evaluation
@@ -5196,6 +5209,7 @@ mod tests {
             brep_mate: &dangling_mate,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let mut kept = Vec::new();
         let mut deleted = Vec::new();
@@ -5288,6 +5302,7 @@ mod tests {
             brep_mate: &unmated,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let leaked = fb
             .trim_original_surfaces_with_solver(
@@ -5317,6 +5332,7 @@ mod tests {
             brep_mate: &mated,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let err = fb
             .trim_original_surfaces_with_solver(

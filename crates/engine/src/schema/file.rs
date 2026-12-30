@@ -286,6 +286,16 @@ pub(crate) fn curves_alone(value: Option<&Value>, curves: bool, bodies_chosen: b
     }
 }
 
+/// `face_ids` as `file.export` reads it, for a format that takes it or not (`glb`).
+pub(crate) fn face_ids(value: Option<&Value>, glb: bool) -> Result<bool, &'static str> {
+    match value {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) if glb => Ok(true),
+        Some(Value::Bool(true)) => Err("`face_ids` is for GLB; `format: 3mf-tagged` writes the face of each triangle in a 3MF"),
+        Some(_) => Err("`face_ids` must be true or false"),
+    }
+}
+
 /// The AP242 edition a STEP export declares, by its number.
 #[derive(Clone, Copy, Debug)]
 pub struct StepEditionParam(pub Ap242Edition);
@@ -746,8 +756,8 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
-    /// or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
+    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf, scad
+    /// (the design's steps as OpenSCAD code, docs/openscad.md) or json, or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
     #[serde(default)]
@@ -817,6 +827,11 @@ pub struct ExportParams {
     /// next to the `.urdf` whatever the prefix says.
     #[serde(default)]
     pub place_meshes: Option<bool>,
+    /// GLB only: true gives every vertex the number of the B-rep face it is on, as the vertex
+    /// attribute `_FACE_ID` (0-based, in the body's own face order, as 3mf-tagged has it); refused
+    /// for the other formats. Default: false.
+    #[serde(default)]
+    pub face_ids: Option<bool>,
     /// GLB only: true writes each component occurrence as a node named after it, holding its
     /// part's bodies in the part's frame, so a viewer can move each part on its own; false writes
     /// every body directly under the root in world coordinates, named as the model names it (as
@@ -1145,6 +1160,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             lay_on_print_faces: None,
             flat_faces: None,
             curved_faces: None,
+            face_ids: None,
             hierarchy: None,
             instance_suffix: None,
             solids: None,
@@ -1387,6 +1403,8 @@ impl<'de> Deserialize<'de> for ExportParams {
             }
             Some(v) => return Err(refuse(format!("`flat_faces` must be shaped or compact, not {v}"))),
         };
+        let asked = face_ids(m.get("face_ids"), format.takes("face_ids")).map_err(refuse::<D::Error>)?;
+        out.face_ids = m.get("face_ids").filter(|v| !v.is_null()).map(|_| asked);
         out.hierarchy = match m.get("hierarchy") {
             _ if !format.takes("hierarchy") => None,
             None | Some(Value::Null) => None,
