@@ -2251,6 +2251,10 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
                 if let Some(notes) = rivalry.get_mut(wall) {
                     notes.retain(|n| *n != said);
                 }
+                // It is no competitor of the wall's any more, so no patch on it either.
+                if let Some(on_it) = patches.get_mut(wall) {
+                    on_it.retain(|patch| *patch != across);
+                }
             }
         }
     }
