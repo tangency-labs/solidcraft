@@ -689,7 +689,12 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   another is cut there is no offset of the edge (a piece of the intersection that a periodic
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
-  by that curve.
+  by that curve. The exact arcs of one conic that end where the two surfaces are tangent (two
+  equal cylinders cross in two ellipses, which cross there) are then one arc
+  (`offset_geometry_creation/whole_conics.rs`), its UV curves dropped anew and their lifts proved
+  within the edge's tolerance; an edge that runs past the tangent point lies on it whole. They
+  are joined only at a tangent point the edge itself runs through: where it ends there, or
+  another edge does (two equal pipes that cross, a tee of two equal bars), the arcs stay apart.
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent
@@ -1930,9 +1935,15 @@ local operation.
 - A symmetric thicken of an open sheet leaves the skin behind on implicit offsets, as a sheet
   offset does. The app's export writes the certified net of such a face (`certified_offset_net`),
   except one with a `C0` knot not proved smooth, which a later offset can refuse as a crease:
-  that face is fitted densely, which on spline patches of 20 and more knots a side takes many
-  minutes. Only where the fit ends above the tolerance is that net written, and a later offset of
-  the face can then be refused.
+  that face is fitted. Beside such a knot its distance only halves with every division, and not at
+  all where the surface steps there: where the step keeps every division the fit makes above
+  the tolerance, or the divisions the jumps take would come to more patches than its budget
+  (`MAX_PATCHES`, `surface/surface/approximate.rs`), each patch is read from the surface on its
+  own side of the knot, a kink within the angle tolerance (the turn of a step) is turned out of the
+  fit, and the fit is refused where the fitted face, which passes midway between the two sides, is
+  read farther than twice the tolerance from one of them. Only where the fit is refused or ends
+  above the tolerance is the certified net written, and a later offset of the face can then be
+  refused.
 - A face extended by a rounding width (its neighbour smooth across the edge, so the reach between
   their offsets is rounding) leaves its net an end span whose control points coincide. A net that
   the check's internal pole test refuses is made again without such ends

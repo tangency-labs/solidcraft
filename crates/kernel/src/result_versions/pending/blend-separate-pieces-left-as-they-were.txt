@@ -1,1 +1,0 @@
-blend: a fillet or inside chamfer that runs into a separate piece leaves the two pieces as 0.77.0 does; the change that united them is taken out (#42713)
