@@ -152,6 +152,14 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
         StatusSetting::Zebra { stripes, pattern, light } => match pattern {
             ZebraPattern::Reflection => formatted("ui.viewport_status_stripes", "count", stripes.to_string()),
             ZebraPattern::Isophote => formatted("ui.viewport_status_isophotes", "count", stripes.to_string()),
+            ZebraPattern::LightLine if stripes > 1.0 => Text::Msg {
+                id: MessageId("ui.viewport_status_light_lines".into()),
+                args: [
+                    ("count".into(), Arg::Text(stripes.to_string())),
+                    ("direction".into(), Arg::Text(light.map(|light| direction(light.direction)).unwrap_or_default())),
+                ]
+                .into(),
+            },
             ZebraPattern::LightLine => {
                 formatted("ui.viewport_status_light_line", "direction", light.map(|light| direction(light.direction)).unwrap_or_default())
             }

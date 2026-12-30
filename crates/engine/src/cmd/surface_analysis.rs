@@ -39,11 +39,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "stripes?: number across the view (default 12); pattern?: reflection (default: light bars mirrored to the viewer, so the stripes move \
              over the model as the view turns), isophote (bands of equal angle to the light, which stay where they are on the model) or \
-             light_line (the highlight of one straight light: where the surface's normal points at it, on the side the light is on; it \
-             stays where it is on the model too, and is 1 stripe); light?: {direction: X, Y, Z or [x,y,z]} for isophote and light_line only \
-             (default +Z), for light_line also at?: [x,y,z] a point the light runs through (default beside the visible bodies: above, or in \
+             light_line (model-fixed highlights of parallel lights; stripes is their integer count, 1 to 200, default 1); \
+             light?: {direction: X, Y, Z or [x,y,z]} for isophote and light_line only \
+             (default +Z), for light_line also at?: [x,y,z] a point on the row's centre line (default beside the visible bodies: above, or in \
              front for a light closer to Z than 45°) and width?: the band's width on a flat face, a length (default a twentieth of the \
-             visible bodies' size); clear?: true turns the analysis off",
+             visible bodies' size), spacing?: distance between neighbouring lights for multiple lines (default four widths, capped at \
+             500000 mm); clear?: true turns the analysis off",
         ),
     CommandSpec::new("inspect.draft", "Draft Analysis", crate::checked!("inspect.draft", draft))
         .contract(&DRAFT)
@@ -247,7 +248,7 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
     let zebra = |contract::ShownZebra { stripes, pattern, light }| contract::Analysis::Zebra { stripes, pattern, light };
     s.analysis.map(|a| match a {
         SurfaceAnalysis::Zebra { stripes, light } => zebra(contract::ShownZebra::stripes(stripes, light)),
-        SurfaceAnalysis::LightLine { direction, at, width } => zebra(contract::ShownZebra::light_line(direction, at, width)),
+        SurfaceAnalysis::LightLine { direction, at, width, parallel } => zebra(contract::ShownZebra::light_line(direction, at, width, parallel)),
         SurfaceAnalysis::Draft { pull, angle } => contract::Analysis::Draft { pull: vector(pull), angle },
         SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
             contract::Analysis::Overhang { direction: vector(direction), angle, angle_tolerance_deg }
@@ -272,13 +273,18 @@ fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
             if lines.light.as_ref().is_some_and(|light| light.at.is_some() || light.width.is_some()) {
                 return Err(bad(cmd, "`light.at` and `light.width` need `pattern`: \"light_line\"; isophotes take only the light's direction"));
             }
+            if lines.light.as_ref().is_some_and(|light| light.spacing.is_some()) {
+                return Err(bad(cmd, "`light.spacing` needs multiple light lines"));
+            }
             Some(lines.light.map_or(Vec3::Z, |light| light.direction.into()))
         }
         contract::ZebraPattern::LightLine => {
-            if p.get("stripes").is_some_and(|n| !n.is_null()) && stripes != 1.0 {
-                return Err(bad(cmd, "`stripes` must be 1 with `pattern`: \"light_line\", which has one light"));
-            }
-            let line = light_line(s, cmd, lines.light)?;
+            let count = match p.get("stripes") {
+                None | Some(Value::Null) => 1,
+                Some(n) if n.is_number() && stripes.fract() == 0.0 => stripes as u16,
+                _ => return Err(bad(cmd, "`stripes` must be a whole number from 1 to 200 for light lines")),
+            };
+            let line = light_line(s, cmd, lines.light, count)?;
             return set(s, p, line);
         }
         contract::ZebraPattern::Reflection if lines.light.is_some() => {
@@ -292,14 +298,20 @@ fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
 /// Zebra's light line for `light`, what it leaves out taken from the box round the visible bodies.
 /// Found once, as the command runs, so the line stays where it is while the view turns and while
 /// the model is edited.
-fn light_line(s: &Session, cmd: &str, light: Option<contract::ZebraLightParams>) -> Result<SurfaceAnalysis> {
-    let (direction, at, width) = light.map_or((Vec3::Z, None, None), |light| (light.direction.into(), light.at, light.width));
-    let width = match width {
-        Some(width) => Some(expr_mm(s, &width.0).map_err(|err| bad(cmd, format!("light.width: {err}")))?),
-        None => None,
+fn light_line(s: &Session, cmd: &str, light: Option<contract::ZebraLightParams>, count: u16) -> Result<SurfaceAnalysis> {
+    let (direction, at, width, spacing) =
+        light.map_or((Vec3::Z, None, None, None), |light| (light.direction.into(), light.at, light.width, light.spacing));
+    let length = |key: &str, expr: &str| {
+        let mm = expr_mm(s, expr).map_err(|err| bad(cmd, format!("light.{key}: {err}")))?;
+        if !(mm > 0.0 && mm < MAX_THICKNESS) {
+            return Err(bad(cmd, format!("`light.{key}` must be more than 0 and less than {MAX_THICKNESS} mm")));
+        }
+        Ok(mm)
     };
-    if width.is_some_and(|width| !(width > 0.0 && width < MAX_THICKNESS)) {
-        return Err(bad(cmd, format!("`light.width` must be more than 0 and less than {MAX_THICKNESS} mm")));
+    let width = width.map(|w| length("width", &w.0)).transpose()?;
+    let spacing = spacing.map(|v| length("spacing", &v.0)).transpose()?;
+    if count == 1 && spacing.is_some() {
+        return Err(bad(cmd, "`light.spacing` needs multiple light lines"));
     }
     let (at, width) = match (at, width) {
         (Some(at), Some(width)) => (at.0, width),
@@ -312,13 +324,15 @@ fn light_line(s: &Session, cmd: &str, light: Option<contract::ZebraLightParams>)
             let (middle, across) = if !shown.is_empty() && across > 0.0 { (shown.center(), across) } else { (Vec3::ZERO, 100.0) };
             // Straight above, so the line crosses the faces that look up; a light that runs up
             // stands in front instead, where the Front view looks from.
-            let side = if direction.z.abs() > std::f64::consts::FRAC_1_SQRT_2 { -Vec3::Y } else { Vec3::Z };
+            let side = solidcraft_viewport::light_line_side(direction);
             // Half the widest band there is, for a model that calls for more: the card gives the
             // width back as it shows it, rounded, and must not be refused its own.
             (at.map_or(middle + side * across, |at| at.0), width.unwrap_or((across / 20.0).min(0.5 * MAX_THICKNESS)))
         }
     };
-    Ok(SurfaceAnalysis::LightLine { direction, at, width })
+    let parallel =
+        (count > 1).then(|| solidcraft_viewport::ParallelLights { count, spacing_mm: spacing.unwrap_or((4.0 * width).min(0.5 * MAX_THICKNESS)) });
+    Ok(SurfaceAnalysis::LightLine { direction, at, width, parallel })
 }
 
 fn draft(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2266,7 +2280,7 @@ mod tests {
                 StatusSetting::Zebra {
                     stripes: 12.5,
                     pattern: contract::ZebraPattern::Isophote,
-                    light: Some(contract::ZebraLight { direction: [0.0, -1.0, 0.0], at: None, width_mm: None }),
+                    light: Some(contract::ZebraLight { direction: [0.0, -1.0, 0.0], at: None, width_mm: None, spacing_mm: None }),
                 },
                 false,
             ),
@@ -2276,7 +2290,12 @@ mod tests {
                 StatusSetting::Zebra {
                     stripes: 1.0,
                     pattern: contract::ZebraPattern::LightLine,
-                    light: Some(contract::ZebraLight { direction: [1.0, 0.0, 0.0], at: Some([0.0, 50.0, 7.0]), width_mm: Some(4.0) }),
+                    light: Some(contract::ZebraLight {
+                        direction: [1.0, 0.0, 0.0],
+                        at: Some([0.0, 50.0, 7.0]),
+                        width_mm: Some(4.0),
+                        spacing_mm: None,
+                    }),
                 },
                 false,
             ),

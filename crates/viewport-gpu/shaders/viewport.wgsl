@@ -14,7 +14,7 @@ struct U {
     // analysis colours (`theme::AnalysisColors`): draft positive, between, negative; reachable,
     // blocked; curvature flat, middle, tight; thickness clip below-min (black), above-max (white)
     ana_c: array<vec4<f32>, 10>,
-    ana_f: vec4<f32>,  // x = 1: stripe the negative draft and blocked faces
+    ana_f: vec4<f32>,  // x = 1: stripe negative draft and blocked faces; yzw = light count, spacing, side.z
     depth: vec4<f32>,  // x = 1: reversed depth (1 near, 0 far); y, z: the faces' push (`FACE_BIAS`); w: the first motion slot that moves
     // Where the drawn geometry is moved in the world: identity, or a dragged component's move
     // from where its scene was built (`MovingLayer`)
@@ -887,7 +887,45 @@ fn light_miss(n: vec3<f32>, to: vec3<f32>) -> f32 {
     return select(length(to), dot(across, to) / max(lean, 1e-3), lean > 1e-3);
 }
 
-/// The light line (mode 9), the highlight of one straight light: the line along `pull.xyz` through
+/// Offset to the closest light the normal can reach. The row is centred, even for
+/// an even count, and runs across the same model axes used to place the light.
+/// In the plane square to the lights the signed miss is linear in the light index.
+/// Solve for zero and round to the nearest available index, independent of count.
+fn light_offset(n: vec3<f32>, to: vec3<f32>) -> vec3<f32> {
+    let count = u.ana_f.y;
+    let spacing = u.ana_f.z;
+    if (count < 2.0 || spacing <= 0.0) { return vec3<f32>(0.0); }
+
+    let d = u.pull.xyz;
+    let side = select(vec3<f32>(0, -1, 0), vec3<f32>(0, 0, 1), u.ana_f.w > 0.5);
+    let row = unit(cross(d, side));
+    let half_span = (count - 1.0) * 0.5;
+    let across = cross(d, n);
+    // For a normal parallel to the lights minimise the point-to-line distance instead.
+    let axis = select(row, across, length(across) > 1e-3);
+    let slope = dot(axis, row);
+    var offset = 0.0;
+    if (abs(slope) > 1e-8) {
+        offset = -dot(axis, to) / slope;
+    }
+    // Only the lights in front of this face are candidates. If all are behind,
+    // the final front check will reject the nearest end of the row.
+    var first = 0.0;
+    var last = count - 1.0;
+    let rise = dot(row, n);
+    if (abs(rise) > 1e-8) {
+        let boundary = half_span - (dot(to, n) + 1e-3 * u.ana.y) / (spacing * rise);
+        if (rise > 0.0) {
+            first = clamp(ceil(boundary), first, last);
+        } else {
+            last = clamp(floor(boundary), first, last);
+        }
+    }
+    let index = clamp(round(half_span + offset / spacing), first, last);
+    return row * ((index - half_span) * spacing);
+}
+
+/// Light lines (mode 9), centred on the line along `pull.xyz` through
 /// the point (`ana.z`, `ana.w`, `pull.w`). White where the line through the surface point along
 /// its normal passes the light within `ana.y`, else a middle grey. It takes the place and the
 /// normal alone, not the view, so it stays where it is on the model as the view turns. Measured as
@@ -906,13 +944,15 @@ fn light_line(i: TOut, outer: bool, s: Steps) -> vec4<f32> {
     let inner = !outer && away > 2.0 * (abs(dot(turn_right, ray)) + abs(dot(turn_down, ray)));
     let side = select(1.0, -1.0, inner);
     let n = select(unit(outward - ray * max(away, 0.0)), -outward, inner);
-    let to = to_light(i.wp);
+    let centre = to_light(i.wp);
+    let offset = light_offset(n, centre);
+    let to = centre + offset;
     let miss = light_miss(n, to);
     // A tight round narrows the band to less than a pixel, which would draw as loose dots: the
     // line is never thinner than about 1.5 px. Where the normal comes along the light within the
     // next pixels the distance jumps (it changes sides), which is no line.
-    let right = light_miss(unit(n + side * turn_right), to_light(i.wp + s.right));
-    let down = light_miss(unit(n + side * turn_down), to_light(i.wp + s.down));
+    let right = light_miss(unit(n + side * turn_right), to_light(i.wp + s.right) + offset);
+    let down = light_miss(unit(n + side * turn_down), to_light(i.wp + s.down) + offset);
     let steady = length(cross(u.pull.xyz, n)) > 1e-3 + 2.0 * length(abs(turn_right) + abs(turn_down));
     let least = select(0.0, 0.75 * (abs(right - miss) + abs(down - miss)), steady);
     // Not on the far side, whose normals meet the light behind the face. A light lying in the

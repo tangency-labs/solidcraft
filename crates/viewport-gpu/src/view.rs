@@ -1742,7 +1742,7 @@ pub struct Frame {
     /// parameter, its direction in the direction's place and a point on it in the three values
     /// left (third, fourth and last).
     pub analysis: [f32; 8],
-    /// The analysis colours and the stripe flag ([`analysis_colors`]).
+    /// Analysis colours and pattern settings ([`analysis_style`]).
     pub analysis_colors: [f32; 44],
     /// Accessibility: the depth map seen from the access direction.
     pub access: Option<AccessMap>,
@@ -1902,7 +1902,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
             [1.0, stripes as f32, width.clamp(0.05, 0.95) as f32, 0.0, direction.x as f32, direction.y as f32, direction.z as f32, 0.0]
         }
         Some(A::Isophotes { stripes, light }) => [1.0, stripes as f32, 0.5, 1.0, light.x as f32, light.y as f32, light.z as f32, 0.0],
-        Some(A::LightLine { direction: d, through, width }) => {
+        Some(A::LightLine { direction: d, through, width, .. }) => {
             let p = solidcraft_viewport::light_line_point(d, through);
             [9.0, (width * 0.5) as f32, p.x as f32, p.y as f32, d.x as f32, d.y as f32, d.z as f32, p.z as f32]
         }
@@ -7279,6 +7279,19 @@ pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 44] {
     v
 }
 
+/// The last vector holds pattern settings. Keep the hatch flag in x and use y and z for
+/// the count and spacing of parallel lights. The last component picks the model axis (Z or −Y)
+/// used to place the row. Both the viewport and snapshots use this layout.
+pub fn analysis_style(c: &solidcraft_color::AnalysisColors, mode: Option<solidcraft_viewport::AnalysisMode>) -> [f32; 44] {
+    let mut style = analysis_colors(c);
+    if let Some(solidcraft_viewport::AnalysisMode::LightLine { direction, parallel: Some(row), .. }) = mode {
+        style[41] = f32::from(row.count);
+        style[42] = row.spacing_mm as f32;
+        style[43] = solidcraft_viewport::light_line_side(direction).z as f32;
+    }
+    style
+}
+
 #[cfg(test)]
 mod tests {
     /// The (colour, slot) -> index lookups of a fixed pseudo-random stream: the new hasher must
@@ -8109,10 +8122,30 @@ mod tests {
         use solidcraft_viewport::AnalysisMode as A;
         let (direction, given) = (Vec3::new(0.6, 0.0, 0.8), Vec3::new(2.0, 50.0, -7.0));
         for along in [0.0, 4.4, -400.0, 1e8, -1e8] {
-            let light = A::LightLine { direction, through: given + direction * along, width: 5.0 };
+            let light = A::LightLine { direction, through: given + direction * along, width: 5.0, parallel: None };
             let sent = super::analysis_uniform(Some(light), None);
             for (sent, want) in sent.iter().zip([9.0, 2.5, 4.64, 50.0, 0.6, 0.0, 0.8, -3.48]) {
                 assert!((f64::from(*sent) - want).abs() < 5e-6, "{along} mm along: {sent}, not {want}");
+            }
+        }
+    }
+
+    /// Directions either side of 45° can round to the same GPU value. The row still uses
+    /// the axis that placed the lights on the model, including when reversed.
+    #[test]
+    fn parallel_lights_use_the_model_axis_chosen_before_rounding() {
+        use super::Vec3;
+        use solidcraft_viewport::{AnalysisMode, ParallelLights};
+        let colors = solidcraft_color::AnalysisColors::DEFAULT;
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for (dz, side_z) in [(1e-10, 0.0), (-1e-10, 1.0)] {
+            let tilted = Vec3::new(half - dz, 0.0, half + dz);
+            for direction in [tilted, -tilted] {
+                let parallel = Some(ParallelLights { count: 4, spacing_mm: 12.5 });
+                let row = AnalysisMode::LightLine { direction, through: Vec3::ZERO, width: 3.0, parallel };
+                let sent = super::analysis_style(&colors, Some(row));
+                assert_eq!(&sent[..41], &super::analysis_colors(&colors)[..41]);
+                assert_eq!(sent[41..], [4.0, 12.5, side_z]);
             }
         }
     }

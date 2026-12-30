@@ -756,7 +756,15 @@ shows that only their positions fit, a corner that their directions fit too, and
 that their curvature fits as well.
 
 - **In SolidCraft:** the Light line pattern in Zebra Analysis's details; `inspect.zebra` takes it
-  as `pattern: light_line`, with the light as the line through `light.at` along `light.direction`.
+  as `pattern: light_line`. One light runs through `light.at` along `light.direction`. Set
+  `stripes` to a whole number from 2 to 200 for a row of parallel lights centred there. For
+  an even count the point lies halfway between the two middle lights. The row runs perpendicular
+  to both the light direction and the model's Z axis. For a direction closer to either
+  pole of Z than 45°, it uses Y in place of Z. Reversing the direction leaves the row in place.
+  `light.spacing` is the distance between lights (default four widths, capped at 500,000 mm).
+  Width and spacing accept lengths in the design's units or expressions with units.
+  **Use selection** takes the direction from a selected axis, plane, straight edge, sketch line,
+  circular edge, planar face or round face, for both light lines and isophotes.
 - **Don't use:** highlight, which marks what is selected or under the pointer.
 - **Elsewhere:** highlight line.
 - **For translators:** the bright line seen on the surface, not the lamp it comes from.

@@ -31,8 +31,10 @@ pub mod vec;
 mod view_spec;
 
 pub use analysis::AnalysisMode;
+pub use analysis::ParallelLights;
 pub use analysis::SceneAnalysis;
 pub use analysis::light_line_point;
+pub use analysis::light_line_side;
 pub use camera::Camera;
 pub use camera::CameraAnim;
 pub use camera::Captured;

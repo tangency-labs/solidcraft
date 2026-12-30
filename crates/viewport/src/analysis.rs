@@ -3,6 +3,16 @@
 use cad_values::Vec3;
 use solidcraft_color::AnalysisColors;
 
+/// A finite row of straight lights. The base light passes through the row's midpoint
+/// for odd counts and halfway between the two middle lights for even counts.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ParallelLights {
+    /// Number of lights in the row, including both ends.
+    pub count: u16,
+    /// Distance between adjacent lights, in mm.
+    pub spacing_mm: f64,
+}
+
 /// A way of shading the model's faces to judge their shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AnalysisMode {
@@ -14,11 +24,11 @@ pub enum AnalysisMode {
     /// length), half white and half black. They follow the normal alone, so they stay where they
     /// are on the model as the view turns.
     Isophotes { stripes: f64, light: Vec3 },
-    /// The highlight of one straight light, the line through `through` along `direction` (world,
+    /// The highlight of a straight light or a row centred on the line through `through` along `direction` (world,
     /// unit length): a band where the line through the surface point along its normal passes the
     /// light within `width` / 2 (mm), on the side of the face the light is on. It stays where it
     /// is on the model as the view turns, and is drawn at least about 1.5 pixels wide.
-    LightLine { direction: Vec3, through: Vec3, width: f64 },
+    LightLine { direction: Vec3, through: Vec3, width: f64, parallel: Option<ParallelLights> },
     /// Faces by draft angle (degrees) to `pull`.
     Draft { pull: Vec3, angle: f64 },
     /// Downward-facing surfaces steeper than `angle` from vertical, in degrees.
@@ -43,6 +53,12 @@ pub enum AnalysisMode {
     /// true. Triangles without values (unmeasured or excluded by `edge_margin`) draw in the
     /// body's own colour.
     Thickness { low: f64, high: f64, clip_low: bool, focus: bool },
+}
+
+/// Which side of the model a light line is placed on. Use the same model axis to
+/// orient its row, deciding the 45° boundary before rounding for the GPU.
+pub fn light_line_side(direction: Vec3) -> Vec3 {
+    if direction.z.abs() > std::f64::consts::FRAC_1_SQRT_2 { -Vec3::Y } else { Vec3::Z }
 }
 
 /// The point of a light line ([`AnalysisMode::LightLine`]) a shader is given: of all that say the

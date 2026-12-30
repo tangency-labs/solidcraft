@@ -47,6 +47,11 @@ pub fn details_field_owned_escape(ctx: &egui::Context) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DetailValue {
+    Count {
+        value: u16,
+        min: u16,
+        max: u16,
+    },
     Number {
         value: f64,
         min: f64,
@@ -170,6 +175,7 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
         ui.add_enabled_ui(field.enabled, |ui| {
             ui.style_mut().drag_value_text_style = egui::TextStyle::Monospace;
             let response = match &mut value {
+                DetailValue::Count { value, min, max } => Some(super::number_field(ui, value, *min..=*max, 1.0, "")),
                 DetailValue::Number { value, min, max, suffix } => Some(super::number_field(ui, value, *min..=*max, 0.01, suffix)),
                 DetailValue::Length { value, units, decimals } => Some(super::length_field(ui, value, units, *decimals)),
                 DetailValue::Angle(value) => Some(super::angle_field(ui, value)),

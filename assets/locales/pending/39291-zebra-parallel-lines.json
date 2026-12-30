@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.details_zebra_lines": "Lines",
+    "ui.details_zebra_lines_caption": "The lights are parallel. Spacing sets the distance between lights. Turn the view to check how the lines cross edges.",
+    "ui.viewport_status_light_lines": "{count} light lines · {direction}"
+  },
+  "de": {
+    "ui.details_zebra_lines": "Linien",
+    "ui.details_zebra_lines_caption": "Die Lichtquellen verlaufen parallel. Der Abstand gilt zwischen benachbarten Lichtquellen. Drehen Sie die Ansicht, um den Linienverlauf an Kanten zu prüfen.",
+    "ui.viewport_status_light_lines": "{count} Lichtlinien · {direction}"
+  },
+  "ar": {
+    "ui.details_zebra_lines": "الخطوط",
+    "ui.details_zebra_lines_caption": "مصادر الضوء متوازية. يحدد التباعد المسافة بين مصدرين متجاورين. أدر العرض لفحص عبور الخطوط للحواف.",
+    "ui.viewport_status_light_lines": "خطوط الضوء {count} · {direction}"
+  },
+  "he": {
+    "ui.details_zebra_lines": "קווים",
+    "ui.details_zebra_lines_caption": "מקורות האור מקבילים. המרווח קובע את המרחק בין מקורות אור סמוכים. סובבו את התצוגה כדי לבדוק כיצד הקווים חוצים קצוות.",
+    "ui.viewport_status_light_lines": "{count} קווי אור · {direction}"
+  },
+  "ja": {
+    "ui.details_zebra_lines": "本数",
+    "ui.details_zebra_lines_caption": "光源は平行です。間隔は隣り合う光源の距離です。ビューを回転して、線がエッジを横切る様子を確認します。",
+    "ui.viewport_status_light_lines": "光の線 {count} 本 · {direction}"
+  },
+  "ko": {
+    "ui.details_zebra_lines": "선 개수",
+    "ui.details_zebra_lines_caption": "광원은 평행합니다. 간격은 인접한 광원 사이의 거리입니다. 뷰를 회전하여 선이 모서리를 지나는 모습을 확인합니다.",
+    "ui.viewport_status_light_lines": "빛의 선 {count}개 · {direction}"
+  },
+  "vi": {
+    "ui.details_zebra_lines": "Số đường",
+    "ui.details_zebra_lines_caption": "Các nguồn sáng song song với nhau. Khoảng cách được tính giữa hai nguồn sáng kề nhau. Xoay góc nhìn để kiểm tra các đường đi qua cạnh.",
+    "ui.viewport_status_light_lines": "{count} đường sáng · {direction}"
+  },
+  "zh": {
+    "ui.details_zebra_lines": "线数",
+    "ui.details_zebra_lines_caption": "光源相互平行。间距是相邻光源之间的距离。旋转视图可检查光线如何跨过边。",
+    "ui.viewport_status_light_lines": "{count} 条光线 · {direction}"
+  }
+}

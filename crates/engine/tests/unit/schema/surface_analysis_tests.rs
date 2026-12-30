@@ -50,7 +50,7 @@ fn zebra_shows_isophotes_only_when_asked() {
         let setting = StatusSetting::Zebra {
             stripes: 20.0,
             pattern: ZebraPattern::Isophote,
-            light: Some(ZebraLight { direction: at, at: None, width_mm: None }),
+            light: Some(ZebraLight { direction: at, at: None, width_mm: None, spacing_mm: None }),
         };
         assert_eq!(s.status_items()[0].setting, setting, "{params}");
     }
@@ -98,7 +98,7 @@ fn zebra_light_line_takes_its_place_from_the_model_and_keeps_it() {
     // The drawn band has the same light, and an edit of the model leaves it there.
     let place = zebra(&mut s, json!({"pattern": "light_line", "stripes": 1, "light": {"direction": "X"}}));
     let drawn = s.analysis_mode();
-    let Some(AnalysisMode::LightLine { direction, through, width }) = drawn else { panic!("{drawn:?}") };
+    let Some(AnalysisMode::LightLine { direction, through, width, parallel: None }) = drawn else { panic!("{drawn:?}") };
     let near = <[f64; 3]>::from(through).iter().zip(above).all(|(a, w)| (a - w).abs() < 1e-9) && (width - 1.45).abs() < 1e-9;
     assert!(direction == cad_values::Vec3::X && near, "{drawn:?}");
     assert_eq!(s.undo.len(), undo, "a view setting makes no undo step");
@@ -116,6 +116,28 @@ fn zebra_light_line_takes_its_place_from_the_model_and_keeps_it() {
     assert!((inch["light"]["width_mm"].as_f64().unwrap() - 76.2).abs() < 1e-9 && inch["light"]["at"] == json!([1.0, 2.0, 50.0]), "{inch}");
     let text = json!({"direction": "Y", "at": [1, 2, 50], "width": "2 cm / 4"});
     assert_eq!(zebra(&mut s, json!({"pattern": "light_line", "light": text}))["light"]["width_mm"], json!(5.0));
+}
+
+#[test]
+fn zebra_parallel_lights_keep_their_spacing_in_mm_and_round_trip() {
+    let mut s = crate::session();
+    s.execute("document.units", &json!({"units":"in"})).unwrap();
+    let command = |spacing| json!({"pattern":"light_line","stripes":4,"light":{"direction":"Z","at":[0,50,0],"width":"2 mm","spacing":spacing}});
+    let shown = s.execute("inspect.zebra", &command(json!(0.5))).unwrap()["analysis"].clone();
+    assert_eq!(shown["stripes"], json!(4.0));
+    assert_eq!(shown["light"]["spacing_mm"], json!(12.7));
+    assert_eq!(serde_json::to_value(&s.status_items()[0].setting).unwrap(), shown);
+    assert_eq!(s.execute("inspect.zebra", &command(json!("25.4 mm / 2"))).unwrap()["analysis"], shown);
+    let Some(solidcraft_viewport::AnalysisMode::LightLine { parallel: Some(row), .. }) = s.analysis_mode() else { panic!("expected a row") };
+    assert_eq!((row.count, row.spacing_mm), (4, 12.7));
+    let kept: SurfaceAnalysis = serde_json::from_value(serde_json::to_value(s.analysis).unwrap()).unwrap();
+    assert_eq!(Some(kept), s.analysis);
+    let automatic = s.execute("inspect.zebra", &json!({"pattern":"light_line","stripes":200,"light":{"direction":"X","width":"2 mm"}})).unwrap();
+    assert_eq!(automatic["analysis"]["light"]["spacing_mm"], json!(8.0));
+    assert_eq!(automatic["analysis"]["stripes"], json!(200.0));
+    let old = json!({"type":"light_line","direction":[0.0,0.0,1.0],"at":[0.0,50.0,0.0],"width":2.0});
+    let kept: SurfaceAnalysis = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(kept).unwrap(), old);
 }
 
 /// The light line Zebra finds for itself is one it takes when it is given back, on a model of any
@@ -157,7 +179,14 @@ fn zebra_refuses_a_pattern_or_light_it_does_not_have() {
         (json!({"pattern": "isophote", "light": {"direction": "Z", "size": 2}}), "unknown field `size`"),
         (json!({"pattern": "isophote", "light": {"direction": "Z", "at": [0, 50, 0]}}), "`light.at` and `light.width` need `pattern`"),
         (json!({"pattern": "isophote", "light": {"direction": "Z", "width": 2}}), "`light.at` and `light.width` need `pattern`"),
-        (json!({"pattern": "light_line", "stripes": 12}), "`stripes` must be 1 with"),
+        (json!({"pattern": "light_line", "stripes": 1.5}), "`stripes`"),
+        (json!({"pattern": "light_line", "stripes": 0}), "`stripes`"),
+        (json!({"pattern": "light_line", "stripes": 201}), "`stripes`"),
+        (json!({"pattern": "light_line", "light": {"direction": "X", "spacing": 2}}), "`light.spacing`"),
+        (json!({"pattern": "isophote", "light": {"direction": "X", "spacing": 2}}), "`light.spacing`"),
+        (json!({"pattern": "light_line", "stripes": 2, "light": {"direction": "Z", "spacing": 0}}), "`light.spacing`"),
+        (json!({"pattern": "light_line", "stripes": 2, "light": {"direction": "Z", "spacing": "-1 mm"}}), "`light.spacing`"),
+        (json!({"pattern": "light_line", "stripes": 2, "light": {"direction": "Z", "spacing": "1e6 mm"}}), "`light.spacing`"),
         (json!({"pattern": "light_line", "light": {"at": [0, 50, 0]}}), "`light.direction` is required"),
         (json!({"pattern": "light_line", "light": {"direction": [0, 0, 0]}}), "`light.direction` must be"),
         (json!({"pattern": "light_line", "light": {"direction": "Z", "at": [0, 50]}}), "`light.at` must be a point"),

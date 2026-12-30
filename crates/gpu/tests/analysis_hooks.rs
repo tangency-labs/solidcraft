@@ -157,7 +157,7 @@ struct Light {
 
 impl Light {
     fn mode(self) -> AnalysisMode {
-        AnalysisMode::LightLine { direction: self.direction, through: self.through, width: self.width }
+        AnalysisMode::LightLine { direction: self.direction, through: self.through, width: self.width, parallel: None }
     }
 
     /// Whether the light's band lies on surface point `p` with the normal `n`, None where it does
@@ -392,6 +392,40 @@ fn isophotes_bend_but_do_not_break_where_a_rod_meets_its_round_end() {
     }
     assert!(black > 5 && white > 5, "{black} black, {white} white");
     assert!(bent > 25, "the lines turn away on the round end: {bent} places changed");
+}
+
+/// At y = 50 the normal from (6, 8) on the radius-10 cylinder reaches x = 37.5.
+/// The same two outer lights therefore hit x = ±6 with either spacing. Only an odd
+/// count has a line in the middle. Neither the camera nor reversing Z moves the row.
+#[test]
+fn zebra_parallel_lights_are_centred_on_the_cylinder_in_both_views() {
+    let Some(c) = capturer() else { return };
+    let back = from(StandardView::Back);
+    let turned = Camera { yaw: back.yaw + 0.2, pitch: 0.12, ..back };
+    for (count, spacing_mm) in [(2, 75.0), (3, 37.5)] {
+        for (cam, direction) in [(back, Vec3::Z), (turned, -Vec3::Z)] {
+            let mode = AnalysisMode::LightLine {
+                direction,
+                through: Vec3::new(0.0, 50.0, 0.0),
+                width: 5.0,
+                parallel: Some(solidcraft_viewport::ParallelLights { count, spacing_mm }),
+            };
+            let scene = Scene {
+                meshes: solid(cylinder(192)),
+                radius: RADIUS,
+                analysis: Some(SceneAnalysis { mode, colors: AnalysisColors::DEFAULT }),
+                ..Default::default()
+            };
+            let img = c.rgba(&scene, &cam, SIDE, SIDE).unwrap();
+            for (x, y, want) in [(-6.0, 8.0, true), (6.0, 8.0, true), (0.0, 10.0, count == 3), (2.8, 9.6, false), (8.0, 6.0, false)] {
+                for z in [-8.0, 0.0, 8.0] {
+                    let p = Vec3::new(x, y, z);
+                    let (u, v, _) = cam.to_screen(p, f64::from(SIDE), f64::from(SIDE), RADIUS).unwrap();
+                    assert_eq!(bright(pixel(&img, u as u32, v as u32)), want, "{count} lights at {p:?} along {direction:?}");
+                }
+            }
+        }
+    }
 }
 
 /// A cylinder of radius 10 about Z and a light along Z through (0, 50, 0): the highlight is the

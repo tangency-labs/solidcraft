@@ -44,7 +44,7 @@ pub enum ZebraPattern {
     /// Equal angles between the surface and the `light`: the stripes stay where they are on the
     /// model as the view turns.
     Isophote,
-    /// The highlight of one straight light, the line through `light.at` along `light.direction`:
+    /// The highlight of one or more lights centred on the line through `light.at` along `light.direction`:
     /// where the surface's normal points at it. It stays where it is on the model too.
     LightLine,
 }
@@ -65,7 +65,7 @@ pub struct ZebraLightParams {
     #[serde(deserialize_with = "light_direction")]
     #[schemars(with = "AxisDir")]
     pub direction: [f64; 3],
-    /// Light line only: a point the light runs through. Default: as far from the middle of the
+    /// Light line only: a point on the centre line of the row. Default: as far from the middle of the
     /// visible bodies as their box is across, above them, or in front of them (−Y) for a light
     /// that runs closer to Z than 45°.
     #[serde(default, deserialize_with = "light_at")]
@@ -75,6 +75,10 @@ pub struct ZebraLightParams {
     /// 5e5 mm.
     #[serde(default, deserialize_with = "light_width")]
     pub width: Option<LengthExpr>,
+    /// For two or more light lines: centre-to-centre distance, greater than 0 and less than
+    /// 1e6 mm. Default: four band widths, capped at 5e5 mm.
+    #[serde(default, deserialize_with = "light_spacing")]
+    pub spacing: Option<LengthExpr>,
 }
 
 /// The light Zebra's isophotes or light line are drawn with, as replies give it.
@@ -82,16 +86,19 @@ pub struct ZebraLightParams {
 pub struct ZebraLight {
     /// Unit length.
     pub direction: [f64; 3],
-    /// Light line only: a point the light runs through (mm).
+    /// Light line only: a point on the centre line of the row (mm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<[f64; 3]>,
     /// Light line only: how wide the band is on a flat face.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width_mm: Option<f64>,
+    /// Distance between neighbouring lights. Absent for one light and for isophotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing_mm: Option<f64>,
 }
 
-/// What Zebra shows, as replies give it: the stripes, their pattern and its light. The light line
-/// is one stripe.
+/// What Zebra shows, as replies give it: the stripes, their pattern and its light. Each light line
+/// counts as one stripe.
 pub(crate) struct ShownZebra {
     pub(crate) stripes: f64,
     pub(crate) pattern: ZebraPattern,
@@ -102,13 +109,15 @@ impl ShownZebra {
     /// Reflected stripes, or the isophotes of a `light`.
     pub(crate) fn stripes(stripes: f64, light: Option<Vec3>) -> Self {
         let pattern = if light.is_some() { ZebraPattern::Isophote } else { ZebraPattern::Reflection };
-        let light = light.map(|direction| ZebraLight { direction: direction.into(), at: None, width_mm: None });
+        let light = light.map(|direction| ZebraLight { direction: direction.into(), at: None, width_mm: None, spacing_mm: None });
         ShownZebra { stripes, pattern, light }
     }
 
-    pub(crate) fn light_line(direction: Vec3, at: Vec3, width: f64) -> Self {
-        let light = ZebraLight { direction: direction.into(), at: Some(at.into()), width_mm: Some(width) };
-        ShownZebra { stripes: 1.0, pattern: ZebraPattern::LightLine, light: Some(light) }
+    pub(crate) fn light_line(direction: Vec3, at: Vec3, width: f64, parallel: Option<solidcraft_viewport::ParallelLights>) -> Self {
+        let stripes = parallel.map_or(1.0, |row| f64::from(row.count));
+        let light =
+            ZebraLight { direction: direction.into(), at: Some(at.into()), width_mm: Some(width), spacing_mm: parallel.map(|row| row.spacing_mm) };
+        ShownZebra { stripes, pattern: ZebraPattern::LightLine, light: Some(light) }
     }
 }
 
@@ -126,6 +135,10 @@ fn light_at<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Point3>, D:
 /// A light line's width.
 fn light_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
     light_field(d, "width")
+}
+
+fn light_spacing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<LengthExpr>, D::Error> {
+    light_field(d, "spacing")
 }
 
 /// The light's optional field `key`, whose refusal names the field and not the light.
@@ -149,7 +162,7 @@ fn light<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ZebraLightPara
 #[schemars(deny_unknown_fields)]
 pub struct ZebraParams {
     /// Stripe frequency across the view, including fractional values. Default 12; 1…200.
-    /// Isophotes: from facing the light to facing away from it. A light line is 1.
+    /// Isophotes: from facing the light to facing away from it. For light lines: an integer count from 1 to 200, default 1.
     #[schemars(range(min = 1.0, max = 200.0))]
     pub stripes: Option<f64>,
     /// What the stripes follow. Default `reflection`.

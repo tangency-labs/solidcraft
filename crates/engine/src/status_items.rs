@@ -242,7 +242,7 @@ impl Session {
             .analysis
             .map(|a| match a {
                 SurfaceAnalysis::Zebra { stripes, light } => zebra(ShownZebra::stripes(stripes, light)),
-                SurfaceAnalysis::LightLine { direction, at, width } => zebra(ShownZebra::light_line(direction, at, width)),
+                SurfaceAnalysis::LightLine { direction, at, width, parallel } => zebra(ShownZebra::light_line(direction, at, width, parallel)),
                 SurfaceAnalysis::Draft { pull, angle } => ("inspect.draft", StatusSetting::Draft { pull: pull.into(), angle_deg: angle }, true),
                 SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg } => {
                     ("inspect.overhang", StatusSetting::Overhang { direction: direction.into(), angle_deg: angle, angle_tolerance_deg }, true)

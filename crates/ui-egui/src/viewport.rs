@@ -13841,7 +13841,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             images,
             clouds: crate::point_clouds::gpu_clouds(app, ui.ctx()),
             analysis: analysis_uniform(app),
-            analysis_colors: crate::gpu::analysis_colors(&t.analysis),
+            analysis_colors: solidcraft_viewport_gpu::view::analysis_style(
+                &t.analysis,
+                app.session.analysis.map(solidcraft_engine::SurfaceAnalysis::mode),
+            ),
             access: crate::access::map(app),
             outline: matches!(app.ui.visual_style, 0 | 3),
             ao_radius,

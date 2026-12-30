@@ -260,7 +260,7 @@ fn details_record_scope_preserves_mixed_limits_and_stale_targets_never_move_came
     assert!(crate::viewport_details::description(&h.app, &effect).findings.iter().all(|row| !row.target));
 }
 
-/// Zebra's card (#39291): the pattern is a choice in it, the light shows for the isophotes only,
+/// Zebra's card (#39291): the pattern is a choice in it, the light shows for both fixed patterns,
 /// and each edit keeps the other settings.
 #[test]
 fn zebra_details_switch_the_pattern_and_place_the_light() {
@@ -289,6 +289,7 @@ fn zebra_details_switch_the_pattern_and_place_the_light() {
     };
     let zebra = |light| Some(SurfaceAnalysis::Zebra { stripes: 14.5, light });
     assert_eq!(ids(&h), ["pattern", "stripes"]);
+    assert!(crate::viewport_details::description(&h.app, &h.app.session.status_items()[0]).actions.is_empty());
     let without_light = stripes_below_pattern();
     assert!(without_light > 0.0);
 
@@ -316,9 +317,9 @@ fn zebra_details_switch_the_pattern_and_place_the_light() {
     // The light line keeps the light's direction and has a width in place of the stripes. The box
     // is 17.3 mm across, so the band is a twentieth of that.
     pick(&mut h, 2);
-    assert_eq!(ids(&h), ["pattern", "light", "width"]);
+    assert_eq!(ids(&h), ["pattern", "light", "stripes", "width"]);
     let line = |h: &Harness| match h.app.session.analysis {
-        Some(SurfaceAnalysis::LightLine { direction, at, width }) => (direction, at, width),
+        Some(SurfaceAnalysis::LightLine { direction, at, width, parallel: None }) => (direction, at, width),
         other => panic!("{other:?}"),
     };
     let across = 300f64.sqrt();
@@ -345,6 +346,50 @@ fn zebra_details_switch_the_pattern_and_place_the_light() {
     assert_eq!(h.app.session.analysis, zebra(None));
     assert_eq!(stripes_below_pattern(), without_light, "the light's row is gone");
     assert_eq!(h.app.session.undo.len(), undo, "a view setting makes no undo step");
+}
+
+#[test]
+fn zebra_picks_the_light_for_both_fixed_patterns_and_keeps_parallel_settings() {
+    use crate::ui_kit::{DetailEvent, DetailValue};
+    use solidcraft_engine::SurfaceAnalysis;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let undo = h.app.session.undo.len();
+    let event = |h: &mut Harness, event| {
+        let key = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        crate::viewport_details::dispatch(&mut h.app, &h.ctx, &key, event);
+    };
+    let pick = |h: &mut Harness| {
+        h.app.session.selection = vec![Sel::Axis { name: "X".into(), feature: None }];
+        event(h, DetailEvent::Action("direction_selection".into()));
+    };
+    h.app.run("inspect.zebra", json!({"pattern":"isophote","stripes":7.5})).unwrap();
+    pick(&mut h);
+    assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.5, light: Some(Vec3::X) }));
+    event(&mut h, DetailEvent::Action("direction_reverse".into()));
+    assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.5, light: Some(-Vec3::X) }));
+
+    h.app.run("inspect.zebra", json!({"pattern":"light_line","light":{"direction":"Z","width":2}})).unwrap();
+    let count = |n| DetailEvent::Change("stripes".into(), DetailValue::Count { value: n, min: 1, max: 200 });
+    event(&mut h, count(4));
+    let details = crate::viewport_details::description(&h.app, &h.app.session.status_items()[0]);
+    assert_eq!(details.settings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["pattern", "light", "stripes", "spacing", "width"]);
+    assert_eq!(details.actions.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["direction_selection", "direction_reverse"]);
+    h.app.session.doc_mut().units = "in".into();
+    event(&mut h, DetailEvent::Change("spacing".into(), DetailValue::Length { value: 7.0, units: "in".into(), decimals: 2 }));
+    pick(&mut h);
+    let Some(SurfaceAnalysis::LightLine { direction, at, width, parallel: Some(row) }) = h.app.session.analysis else { panic!("expected a row") };
+    assert_eq!((direction, width, row.count, row.spacing_mm), (Vec3::X, 2.0, 4, 7.0));
+    event(&mut h, DetailEvent::Action("direction_reverse".into()));
+    let reversed = Some(SurfaceAnalysis::LightLine { direction: -Vec3::X, at, width, parallel: Some(row) });
+    assert_eq!(h.app.session.analysis, reversed);
+    h.app.session.selection.clear();
+    event(&mut h, DetailEvent::Action("direction_selection".into()));
+    assert_eq!(h.app.session.analysis, reversed, "an empty pick leaves the light alone");
+    event(&mut h, count(1));
+    assert!(matches!(h.app.session.analysis, Some(SurfaceAnalysis::LightLine { parallel: None, .. })));
+    assert_eq!(h.app.session.undo.len(), undo);
 }
 
 #[test]
