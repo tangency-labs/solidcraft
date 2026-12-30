@@ -731,7 +731,7 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
-        if repeat && matches!(id, "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
+        if repeat && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
             return;
         }
         if id == DRAG_ZOOM {
@@ -772,10 +772,13 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
         }
         app.start(resolved);
-    } else if app.session.active_sketch.is_some() && !crate::render_workspace::active(app) && commands_for(app, key).contains(&LOOK_AT) {
+    } else if (app.session.active_sketch.is_some() || crate::section_look_at::picked(app).is_some())
+        && !crate::render_workspace::active(app)
+        && commands_for(app, key).contains(&LOOK_AT)
+    {
         // Look At's key with no planar face or plane selected: `command_for` skips the disabled
-        // command, yet the navigation bar's button and Ctrl+8 then face the open sketch. So
-        // does the key the button shows. A held key's repeats change nothing: asking again turns
+        // command, yet the navigation bar's button and Ctrl+8 then face the open sketch, or the
+        // section picked in the Browser. So does the key the button shows. A held key's repeats change nothing: asking again turns
         // the view to the other side.
         if !repeat {
             crate::viewport::look_at_selection(app);
@@ -958,13 +961,14 @@ fn key_source(app: &SolveApp, id: &str) -> Option<String> {
 fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     use crate::tool_modifiers::{Platform, PreviewModifier};
     let platform = Platform::of(ui.ctx());
+    let heading = tr!(app, "prefs.modifier_keys");
     let label = tr!(app, "prefs.preview_reselect_modifier");
     let binding = app.preferences.preview_reselect_modifier;
     let key = binding.shown_label(platform, app);
-    if !query.is_empty() && ![label, "preview_reselect", key, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
+    if !query.is_empty() && ![label, "preview_reselect", key, heading, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
         return;
     }
-    ui.strong(app.tr_label("Modifier Keys"));
+    ui.strong(heading);
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
         let combo = ui.allocate_ui(egui::vec2(160.0, ui_kit::row_height()), |ui| {

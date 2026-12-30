@@ -308,13 +308,15 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             lengths
         }
         D::Emboss { depth, offset_x, offset_y, .. } => vec![depth, offset_x, offset_y],
-        D::Rib { thickness, depth, .. } => vec![thickness, depth],
+        D::Rib { thickness, depth, fillet, start_offset, end_offset, .. } => vec![thickness, depth, fillet, start_offset, end_offset],
         D::CellGrid(c) => vec![&mut c.size, &mut c.web, &mut c.depth, &mut c.margin],
         D::LivingHinge(h) => vec![&mut h.slot_length, &mut h.bridge, &mut h.row_spacing, &mut h.slot_width, &mut h.margin],
         D::PathPattern { spacing, start, fraction: false, .. } => vec![spacing, start],
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
         D::Stock { margin } => vec![margin],
+        // A size not typed keeps the bodies' own and stays so.
+        D::Scale { size, .. } => size.iter_mut().filter(|v| !v.trim().is_empty()).collect(),
         // An empty Tab and Slot row stands for the command's default and stays so.
         D::TabSlot(t) => [&mut t.spacing, &mut t.tab_width, &mut t.end_distance, &mut t.clearance, &mut t.protrusion]
             .into_iter()
@@ -350,14 +352,23 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 &mut opts.bridge,
                 &mut opts.far_diameter,
                 &mut opts.far_depth,
+                &mut opts.allowance,
             ]
         }
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
             Surf::Extrude { distance, to_offset, .. } => vec![distance, to_offset],
-            Surf::Offset { distance, .. } | Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
+            Surf::Offset { distance, tolerance, .. } => {
+                // The tolerance once one is typed: its box is folded away, empty for the default.
+                let mut values = vec![distance];
+                if !tolerance.trim().is_empty() {
+                    values.push(tolerance);
+                }
+                values
+            }
+            Surf::Ruled { distance, .. } | Surf::Extend { distance, .. } => vec![distance],
             Surf::Thicken { thickness, .. } => vec![thickness],
-            Surf::Stitch { tolerance } | Surf::Fair { tolerance, .. } => vec![tolerance],
+            Surf::Stitch { tolerance, .. } | Surf::Fair { tolerance, .. } => vec![tolerance],
             Surf::Fillet { radius, .. } => vec![radius],
             // The chamfer's angle is not a length.
             Surf::Chamfer { distance, distance2, .. } => vec![distance, distance2],
@@ -437,6 +448,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },
+        // The offset along the holes picked; emptied, it stays so and the part sits on its face (#31199).
+        D::Part(k) if !k.offset.trim().is_empty() => vec![&mut k.offset],
         D::Motion(crate::dialogs_motion::Mo::MotionStudy { tracks, .. }) => tracks.iter_mut().flat_map(|t| t.length_fields(doc)).collect(),
         D::SketchModify(k) => {
             use crate::sketch_modify_ui::Mod;

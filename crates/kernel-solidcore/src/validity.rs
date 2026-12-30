@@ -50,14 +50,32 @@ pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
 /// # Errors
 /// The record cannot be made or imported; the test could not run.
 pub fn crossing(body: &Body) -> Result<Option<solidcraft_kernel_api::validation::Crossing>, String> {
+    let found = crossing_by(body, solidcore_ops::Body::first_crossing)?;
+    Ok(found.map(|c| solidcraft_kernel_api::validation::Crossing { edge: c.edge, face: c.face, at: c.at }))
+}
+
+/// Whether an edge of the sheet `body` runs through the inside of one of its faces
+/// ([`solidcore_ops::Body::first_sheet_crossing`]): [`crossing`] asks a solid's faces only, and
+/// says nothing of a sheet's.
+///
+/// # Errors
+/// As [`crossing`].
+pub(crate) fn sheet_crossing(body: &Body) -> Result<bool, String> {
+    Ok(crossing_by(body, solidcore_ops::Body::first_sheet_crossing)?.is_some())
+}
+
+/// The first crossing `find` names in `body`'s record as SMLib imports it.
+fn crossing_by(
+    body: &Body,
+    find: fn(&solidcore_ops::Body, &solidcore_ops::Order) -> solidcore_ops::Result<Option<solidcore_ops::check::Crossing>>,
+) -> Result<Option<solidcore_ops::check::Crossing>, String> {
     // a mesh body has no B-rep faces to cross
     if body.is_mesh() {
         return Ok(None);
     }
     let record = record_for(body, "looking for faces that cross")?;
     let (decoded, order) = solidcore_ops::Body::from_record(&record, true).map_err(|e| e.to_string())?;
-    let found = decoded.first_crossing(&order).map_err(|e| e.to_string())?;
-    Ok(found.map(|c| solidcraft_kernel_api::validation::Crossing { edge: c.edge, face: c.face, at: c.at }))
+    find(&decoded, &order).map_err(|e| e.to_string())
 }
 
 /// The faces of `body` narrower than `limit` mm ([`solidcore_ops::query::Query::face_narrower_than`]

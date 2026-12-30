@@ -34,6 +34,7 @@ pub(super) static KIND: WriteKind = WriteKind {
     label: "OpenUSD",
     extension: "usd",
     takes: &[
+        "base_frame",
         "couplings",
         "exact_brep",
         "floating_base",
@@ -45,6 +46,7 @@ pub(super) static KIND: WriteKind = WriteKind {
         "physics_scene",
         "purpose",
         "render_setup",
+        "self_collision",
         "visible_only",
     ],
     thumbnail: false,
