@@ -296,6 +296,13 @@ impl Session {
         let picks = held.items.iter().filter_map(|item| super::edit::selection_item(self, found(&state, item.clone())?).ok());
         picks.filter(|sel| matches!(sel, Sel::Edge { .. } | Sel::Face { .. })).collect()
     }
+
+    /// Why the feature a window makes, or edits (`edited`), can't take its edges or faces from the
+    /// named selection `name`, such as an item that a later feature makes. `None` when it can, or
+    /// when the items are only gone.
+    pub fn named_selection_refusal(&self, name: &str, what: solidcraft_doc::LinkablePicks, edited: Option<u64>) -> Option<String> {
+        super::linked_picks::refusal(self, name, what, edited)
+    }
 }
 
 /// Resolve the same references as Apply, without changing the live selection. Read the

@@ -8576,6 +8576,23 @@ fn a_window_whose_named_selection_is_gone_says_so() {
     assert_eq!(why, tr!("ui.faces_linked_gone", name = "Set").to_string());
 }
 
+/// A window whose named selection is all made later in the timeline names the item and its maker,
+/// as the command does.
+#[test]
+fn a_window_whose_named_selection_is_made_later_names_the_maker() {
+    let mut h = window_with_selection(on_block("face", &[[20.0, 15.0, 20.0]]), "solid.shell");
+    h.app.dialog = None;
+    let boss = json!({"length": 10, "width": 10, "height": 5, "corner": [15, 10, 20], "operation": "join", "name": "Boss"});
+    h.app.run("solid.box", boss).unwrap();
+    h.app.run("named_selection.update", json!({"selection": "Set", "items": on_block("face", &[[20.0, 15.0, 25.0]])})).unwrap();
+    h.app.run("timeline.rollback", json!({"position": 1})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.shell").unwrap();
+    d.link_picks(&h.app.session, "Set");
+    assert!(d.inputs[0].items.is_empty());
+    let why = dialog_commands(&h.app, &d).unwrap_err();
+    assert!(why.contains("item 1 of named selection `Set`") && why.contains("`Boss`"), "{why}");
+}
+
 /// A chamfer whose selection was deleted while its edge was gone opens with no named selection, and
 /// lists the edge it lost as one with picked edges does.
 #[test]

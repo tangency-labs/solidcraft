@@ -101,6 +101,13 @@ fn some_found(linked: std::result::Result<LinkedPicks, String>, what: LinkablePi
     Ok(linked)
 }
 
+/// Why the feature a window makes, or edits (`edited`), can't take its edges or faces (`what`) from
+/// named selection `name`; `None` when they are only gone.
+pub(super) fn refusal(s: &Session, name: &str, what: LinkablePicks, edited: Option<u64>) -> Option<String> {
+    let place = edited.and_then(|id| s.doc.feature_index(id)).unwrap_or_else(|| end(s));
+    resolve(s, selection(s, name)?, what, &s.model.state(), place).err()
+}
+
 /// `body`, when the command names one, must be the selection's.
 fn on_body(linked: &LinkedPicks, body: Option<&str>, cmd: &str) -> Result<()> {
     match body {

@@ -144,19 +144,27 @@ fn warning(lost: usize, count: usize, [one, many]: [&str; 2]) -> String {
     }
 }
 
+/// Whether `f`, which can take its edges from a named selection, has picked faces to work on too.
+fn works_on_faces(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Fillet { faces, .. } | FeatureKind::Dogbone { faces, .. } if !faces.is_empty())
+}
+
 /// Whether `f` follows a named selection none of whose edges or faces it has now, and has nothing
 /// else to work on: it changes nothing until one comes back.
 pub(super) fn nothing_left(f: &Feature) -> bool {
-    let more = matches!(&f.kind, FeatureKind::Fillet { faces, .. } | FeatureKind::Dogbone { faces, .. } if !faces.is_empty());
-    !more && f.kind.linkable_picks().is_some_and(|(_, points, _)| points.is_empty())
+    !works_on_faces(f) && f.kind.linkable_picks().is_some_and(|(_, points, _)| points.is_empty())
 }
 
 /// The edges of linked feature `f` (indices into its `edges`) that are not in `st`: every one where
-/// their body is gone.
+/// their body is gone, or where none is left because their makers are suppressed.
 fn lost_edges(doc: &Document, st: &ModelState, f: &Feature) -> Result<Vec<usize>> {
     let lost = match &f.kind {
-        FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } => lost_blend_picks(doc, st, f),
-        FeatureKind::Dogbone { edges, body, .. } => Ok(resolve_saved_picks(doc, st, f, edges, body)?.0),
+        FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. } => {
+            resolve_saved_picks(doc, st, f, edges, body).map(|(lost, found)| {
+                let none = !works_on_faces(f) && found.iter().all(|(_, points)| points.is_empty());
+                if none { (0..edges.len()).collect() } else { lost }
+            })
+        }
         FeatureKind::Patch { edges, .. } | FeatureKind::SurfaceExtend { edges, .. } => lost_surface_picks(doc, st, f, edges),
         _ => Ok(Vec::new()),
     };

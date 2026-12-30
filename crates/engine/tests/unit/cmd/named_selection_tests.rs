@@ -1053,6 +1053,78 @@ fn a_linked_feature_without_its_body_changes_nothing_and_warns() {
     has_volume(&s, "Block", 23_840.0 + 596.0);
 }
 
+/// A dogbone too, whose edges are found another way: also after its selection is deleted.
+#[test]
+fn a_linked_dogbone_without_its_body_changes_nothing_and_warns() {
+    let mut s = block();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [10, 10, 10], "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Other"}));
+    run(&mut s, "named_selection.save", json!({"name": "Corners", "items": edges(&[[10.0, 10.0, 15.0], [30.0, 20.0, 15.0]])}));
+    run(&mut s, "solid.dogbone", json!({"edges": {"selection": "Corners"}, "diameter": 6, "name": "Relief"}));
+    let relieved = 22_000.0 - 2.0 * 9.0 * (std::f64::consts::FRAC_PI_2 - 1.0) * 10.0;
+    has_volume(&s, "Block", relieved);
+    run(&mut s, "timeline.rollback", json!({"position": 3}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Block"], "name": "Gone"}));
+    run(&mut s, "timeline.rollback", json!({}));
+    let nothing_changed = |s: &Session| {
+        let (error, warning) = said(s, "Relief");
+        assert_eq!(error, None);
+        assert!(warning.contains("none of the 2 edges"), "{warning}");
+        has_volume(s, "Other", 1_000.0);
+    };
+    nothing_changed(&s);
+    run(&mut s, "named_selection.delete", json!({"selection": "Corners"}));
+    nothing_changed(&s);
+    suppress(&mut s, "Gone", true);
+    has_volume(&s, "Block", relieved);
+}
+
+/// A linked feature whose edges are all a suppressed feature's changes nothing and says so, as one
+/// on faces does, and has them again with it. One with picked edges fails and names the feature.
+#[test]
+fn a_linked_feature_whose_edges_are_suppressed_changes_nothing_and_warns() {
+    for (command, sizes) in
+        [("solid.fillet", json!({"radius": 1})), ("solid.chamfer", json!({"distance": 1})), ("solid.dogbone", json!({"diameter": 2}))]
+    {
+        let mut s = block();
+        let corner = if command == "solid.dogbone" {
+            // A pocket's upright corner; the others round the top of a boss.
+            run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [10, 10, 10], "operation": "cut", "name": "Boss"}));
+            [10.0, 10.0, 15.0]
+        } else {
+            boss(&mut s);
+            [20.0, 5.0, 25.0]
+        };
+        run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[corner])}));
+        let with = |picks: Value, name: &str| {
+            let mut p = sizes.clone();
+            p["edges"] = picks;
+            p["name"] = name.into();
+            p
+        };
+        run(&mut s, command, with(json!({"selection": "Rim"}), "Follows"));
+        let built = volume("Block")(&s);
+        suppress(&mut s, "Boss", true);
+        let (error, warning) = said(&s, "Follows");
+        assert_eq!(error, None, "{command}");
+        assert!(warning.contains("nothing is changed"), "{command}: {warning}");
+        has_volume(&s, "Block", 24_000.0);
+        suppress(&mut s, "Boss", false);
+        has_volume(&s, "Block", built);
+        assert_eq!(said(&s, "Follows"), (None, String::new()), "{command}");
+        if command == "solid.dogbone" {
+            continue;
+        }
+        run(&mut s, "timeline.delete", json!({"feature": "Follows"}));
+        let mut picked = with(json!([corner]), "Picked");
+        picked["body"] = "Block".into();
+        run(&mut s, command, picked);
+        suppress(&mut s, "Boss", true);
+        let error = said(&s, "Picked").0.unwrap_or_default();
+        assert!(error.contains("nothing to blend") && error.contains("`Boss`"), "{command}: {error}");
+    }
+}
+
 /// A selection deleted while a chamfer has none of its edges leaves the chamfer as it was: it
 /// changes nothing, also opened again, has its edge back when the edge is, and takes other picks.
 #[test]
@@ -1288,4 +1360,54 @@ fn an_item_that_says_it_is_not_gone_is_there() {
     s.doc_mut().named_selections[0].items[0]["gone"] = json!(false);
     let updated = run(&mut s, "named_selection.update", json!({"selection": "Rim", "items": edges(&[FRONT, BACK]), "add": true}));
     assert_eq!(updated["count"], 2, "{updated}");
+}
+
+/// Unlink with one item of the selection gone leaves the others as normal picks, with the same
+/// result and no warning, and for good: the item that comes back is not taken up again.
+#[test]
+fn unlinking_with_a_lost_item_keeps_the_others() {
+    let unlink = |s: &mut Session, feature: &str| {
+        run(s, "timeline.edit", json!({"feature": feature, "set": {"pick_selection": null}}));
+        assert_eq!(s.doc.find_feature(feature).unwrap().pick_selection, None);
+        assert_eq!(said(s, feature), (None, String::new()));
+    };
+    let mut s = block_with_step();
+    run(&mut s, "named_selection.save", json!({"name": "Rim", "items": edges(&[FRONT, BACK])}));
+    chamfer_rim(&mut s);
+    suppress(&mut s, "Step", false);
+    // The block less the step, 20,000, and one chamfer, 80.
+    has_volume(&s, "Block", 19_920.0);
+    unlink(&mut s, "Bevel");
+    has_volume(&s, "Block", 19_920.0);
+    suppress(&mut s, "Step", true);
+    has_volume(&s, "Block", 23_920.0);
+
+    let mut s = block();
+    boss(&mut s);
+    run(&mut s, "named_selection.save", json!({"name": "Tops", "items": faces(&[[20.0, 10.0, 25.0], RIGHT])}));
+    run(&mut s, "solid.offset_face", json!({"faces": {"selection": "Tops"}, "distance": 2, "name": "Grow"}));
+    suppress(&mut s, "Boss", true);
+    has_volume(&s, "Block", 42.0 * 600.0);
+    unlink(&mut s, "Grow");
+    has_volume(&s, "Block", 42.0 * 600.0);
+    // The boss as it was made, 5 high.
+    suppress(&mut s, "Boss", false);
+    has_volume(&s, "Block", 42.0 * 600.0 + 500.0);
+}
+
+/// The strict check of a command's parameters takes a named selection where faces or edges go, and
+/// still finds what is wrong beside it.
+#[test]
+fn the_parameter_check_takes_a_named_selection() {
+    let issues = |id: &str, p: Value| crate::schema::issues(id, &p).into_iter().map(|i| i.message).collect::<Vec<_>>();
+    assert_eq!(issues("solid.shell", json!({"faces": {"selection": "Set"}, "thickness": 2})), Vec::<String>::new());
+    assert_eq!(issues("solid.dogbone", json!({"edges": {"selection": "Set"}, "diameter": 6})), Vec::<String>::new());
+    assert_ne!(issues("solid.shell", json!({"faces": {"selection": 3}, "thickness": 2})), Vec::<String>::new());
+    assert_ne!(issues("solid.shell", json!({"faces": {"selection": "Set"}, "thickness": [2]})), Vec::<String>::new());
+    let mut s = block();
+    s.param_check = crate::schema::ParamCheck::Strict;
+    run(&mut s, "named_selection.save", json!({"name": "Set", "items": faces(&[TOP])}));
+    run(&mut s, "solid.shell", json!({"faces": {"selection": "Set"}, "thickness": 2}));
+    // Walls and floor of 2: the hollow is 36 · 26 · 18.
+    has_volume(&s, "Block", 24_000.0 - 16_848.0);
 }

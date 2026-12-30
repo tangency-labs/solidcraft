@@ -104,17 +104,19 @@ pub(crate) fn unlink(s: &Session, d: &mut Dialog) {
     d.pick_refused = None;
 }
 
-/// Why OK can't run a window whose selection has nothing in the model here. A fillet or chamfer
-/// can: it changes nothing until an edge is back.
-pub(crate) fn nothing_there(d: &Dialog) -> Option<String> {
+/// Why OK can't run a window whose selection has nothing in the model here: what the command would
+/// say of an item made later in the timeline, or that all are gone. A fillet or chamfer can run: it
+/// changes nothing until an edge is back.
+pub(crate) fn nothing_there(s: &Session, d: &Dialog) -> Option<String> {
     let name = d.linked_picks.as_deref()?;
     if matches!(d.kind, Kind::Fillet { .. }) || d.inputs.first().is_none_or(|input| !input.items.is_empty()) {
         return None;
     }
-    Some(match takes(d)? {
+    let what = takes(d)?;
+    Some(s.named_selection_refusal(name, what, d.editing.map(|(id, _)| id)).unwrap_or_else(|| match what {
         LinkablePicks::Edges => tr!("ui.edges_linked_gone", name = name).to_string(),
         LinkablePicks::Faces => tr!("ui.faces_linked_gone", name = name).to_string(),
-    })
+    }))
 }
 
 /// Choose the named selection the picks come from, shown while the design has one the window can

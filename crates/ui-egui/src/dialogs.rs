@@ -12416,7 +12416,7 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
 }
 
 fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
-    if let Some(why) = crate::dialogs_linked_picks::nothing_there(d) {
+    if let Some(why) = crate::dialogs_linked_picks::nothing_there(&app.session, d) {
         return Err(why);
     }
     let mut cmds = feature_commands(app, d, preview)?;
