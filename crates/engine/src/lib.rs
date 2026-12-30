@@ -131,6 +131,7 @@ pub use cmd::resolve_design_links;
 pub use cmd::save_all_failure;
 pub use cmd::save_all_skip_reason;
 pub use cmd::scan_align::preview_align as preview_scan_align;
+pub use cmd::scan_refine::ScanRefineJob;
 pub use cmd::settings::MAX_PROFILE_NAME;
 pub use cmd::settings::profile_name;
 pub use cmd::shown_scope;
@@ -146,6 +147,7 @@ pub use edit_start::SketchDomain;
 pub use edit_start::SketchFinishEvent;
 pub use solidcraft_doc as doc;
 pub use solidcraft_doc::Visibility;
+pub use solidcraft_feature_mesh_fit::ops::scan_pairs::DEFAULT_PAIR_TOL as SCAN_PAIR_TOLERANCE_MM;
 pub use solidcraft_geom as geom;
 pub use solidcraft_geom::note;
 pub use solidcraft_io as io;
@@ -2360,6 +2362,8 @@ pub struct Session {
     /// Counts the times `inspect.thickness` was run: a measurement a stopped worker keeps for an
     /// earlier run no longer stands for one ([`ThicknessMap::request`]).
     pub(crate) thickness_request: u64,
+    /// The last fit of a scan worked out beside the window ([`ScanRefineJob`]), for its preview and OK.
+    pub(crate) scan_refined: Option<Arc<cmd::scan_refine::Kept>>,
     /// A Thickness analysis's minimum, maximum and edge margin as given when they were
     /// expressions (text), so they follow the parameters they name
     /// ([`Session::follow_thickness_limits`]); `None` for a number or no limit.
@@ -3643,6 +3647,7 @@ impl Session {
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
+            scan_refined: None,
             thickness_limits: [None, None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
@@ -8335,6 +8340,7 @@ impl Session {
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
+            scan_refined: self.scan_refined.clone(),
             thickness_limits: [None, None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),
@@ -8642,6 +8648,7 @@ impl Session {
             thickness: Default::default(),
             thickness_kept_count: Default::default(),
             thickness_request: 0,
+            scan_refined: None,
             thickness_limits: [None, None, None],
             status_order: Vec::new(),
             status_activation: Vec::new(),

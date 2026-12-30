@@ -1,4 +1,4 @@
-//! Eigenvalues and eigenvectors of a symmetric 3×3 matrix by cyclic Jacobi rotations
+//! Eigenvalues and eigenvectors of a small symmetric matrix by cyclic Jacobi rotations
 //! (Numerical Recipes `jacobi`, SMLib's `EigenSystemJacobiSolver`). The arithmetic is solidcore's
 //! `geom::matrix::Matrix::eigen_system_jacobi` on a 3×3 matrix, operation for operation, so the
 //! two give the same bits; a test in `solidcore-kernel` pins them together.
@@ -15,7 +15,7 @@ fn is_zero(a: f64) -> bool {
     a.abs() <= EFF_ZERO
 }
 
-/// Why [`symmetric3`] gives no answer. Its words are the kernel's for the same failure.
+/// Why [`symmetric`] gives no answer. Its words are the kernel's for the same failure.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EigenRefused {
     /// A pair of entries across the diagonal differs by more than `1e-12` (or is not a number).
@@ -46,20 +46,29 @@ impl std::fmt::Display for EigenRefused {
 
 impl std::error::Error for EigenRefused {}
 
-/// A symmetric 3×3 matrix's eigen system.
+/// A symmetric N×N matrix's eigen system.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Eigen3 {
+pub struct Eigen<const N: usize> {
     /// The eigenvalues, ascending.
-    pub values: [f64; 3],
+    pub values: [f64; N],
     /// `vectors[row][column]`: column `c` is the eigenvector of `values[c]`.
-    pub vectors: [[f64; 3]; 3],
+    pub vectors: [[f64; N]; N],
     /// The Jacobi rotations made.
     pub rotations: u64,
 }
 
+/// A symmetric 3×3 matrix's eigen system.
+pub type Eigen3 = Eigen<3>;
+
 /// `ROTATE(a, i, j, k, l)`.
-#[allow(clippy::indexing_slicing)] // callers pass indices below 3
-fn rotate(a: &mut [[f64; 3]; 3], s: f64, tau: f64, (i, j): (usize, usize), (k, l): (usize, usize)) {
+#[allow(clippy::indexing_slicing)] // callers pass indices below N
+fn rotate<const N: usize>(
+    a: &mut [[f64; N]; N],
+    s: f64,
+    tau: f64,
+    (i, j): (usize, usize),
+    (k, l): (usize, usize),
+) {
     let g = a[i][j];
     let h = a[k][l];
     a[i][j] = g - s * (h + g * tau);
@@ -67,9 +76,9 @@ fn rotate(a: &mut [[f64; 3]; 3], s: f64, tau: f64, (i, j): (usize, usize), (k, l
 }
 
 /// Sorts the eigenvalues ascending (a selection sort), swapping the matching eigenvector columns.
-#[allow(clippy::indexing_slicing)] // every index is below 3
-fn sort(d: &mut [f64; 3], v: &mut [[f64; 3]; 3]) {
-    for i in 0..2 {
+#[allow(clippy::indexing_slicing)] // every index is below N
+fn sort<const N: usize>(d: &mut [f64; N], v: &mut [[f64; N]; N]) {
+    for i in 0..N.saturating_sub(1) {
         let d_i = d[i];
         let mut d_min = d_i;
         let mut j_min = i;
@@ -88,24 +97,35 @@ fn sort(d: &mut [f64; 3], v: &mut [[f64; 3]; 3]) {
     }
 }
 
+/// The eigenvalues (ascending) and eigenvectors of the symmetric 3×3 matrix `a`
+/// (`a[row][column]`).
+///
+/// # Errors
+///
+/// As [`symmetric`].
+pub fn symmetric3(a: [[f64; 3]; 3]) -> Result<Eigen3, EigenRefused> {
+    symmetric(a)
+}
+
 /// The eigenvalues (ascending) and eigenvectors of the symmetric matrix `a` (`a[row][column]`).
+/// It works to an absolute `1e-12`, so a caller scales its matrix to entries of about one.
 ///
 /// # Errors
 ///
 /// [`EigenRefused::NotSymmetric`] when an entry and its mirror differ by more than `1e-12`;
 /// [`EigenRefused::NotConverged`] when the off-diagonal sum is not below `1e-12` after
 /// [`JACOBI_MAX_SWEEPS`] sweeps.
-// Every index is below 3; the loops keep the solver's own index order.
+// Every index is below N; the loops keep the solver's own index order.
 #[allow(clippy::indexing_slicing, clippy::needless_range_loop)]
-pub fn symmetric3(mut a: [[f64; 3]; 3]) -> Result<Eigen3, EigenRefused> {
-    const N: usize = 3;
+pub fn symmetric<const N: usize>(mut a: [[f64; N]; N]) -> Result<Eigen<N>, EigenRefused> {
     // row by row, stopping at the first pair that differs (NaN differs)
     if !(0..N).all(|ii| (ii + 1..N).all(|jj| is_zero(a[ii][jj] - a[jj][ii]))) {
         return Err(EigenRefused::NotSymmetric);
     }
-    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut v: [[f64; N]; N] =
+        std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1.0 } else { 0.0 }));
     let mut rotations: u64 = 0;
-    let mut d = [a[0][0], a[1][1], a[2][2]];
+    let mut d: [f64; N] = std::array::from_fn(|i| a[i][i]);
     let mut b = d;
     let mut z = [0.0; N];
 
@@ -113,7 +133,7 @@ pub fn symmetric3(mut a: [[f64; 3]; 3]) -> Result<Eigen3, EigenRefused> {
     for i in 0..JACOBI_MAX_SWEEPS {
         // sum of the upper off-diagonal magnitudes
         let mut sm = 0.0;
-        for ip in 0..N - 1 {
+        for ip in 0..N.saturating_sub(1) {
             for iq in ip + 1..N {
                 sm += a[ip][iq].abs();
             }
@@ -124,7 +144,7 @@ pub fn symmetric3(mut a: [[f64; 3]; 3]) -> Result<Eigen3, EigenRefused> {
         // normal exit relying on quadratic convergence
         if sm < EFF_ZERO {
             sort(&mut d, &mut v);
-            return Ok(Eigen3 {
+            return Ok(Eigen {
                 values: d,
                 vectors: v,
                 rotations,
@@ -231,6 +251,25 @@ mod tests {
         assert_eq!(
             symmetric3([[1.0, f64::NAN, 0.0], [f64::NAN, 1.0, 0.0], [0.0, 0.0, 1.0]]),
             Err(EigenRefused::NotSymmetric)
+        );
+    }
+
+    /// The 4×4 matrix with `a` on the diagonal and `b` everywhere else has the eigenvalue
+    /// `a + 3b` along (1, 1, 1, 1) and `a - b` three times across it.
+    #[test]
+    fn a_larger_matrix_is_solved_too() {
+        let e = symmetric::<4>(std::array::from_fn(|i| {
+            std::array::from_fn(|j| if i == j { 2.0 } else { 0.5 })
+        }))
+        .unwrap();
+        for (got, want) in e.values.into_iter().zip([1.5, 1.5, 1.5, 3.5]) {
+            assert!((got - want).abs() < 1e-14, "{:?}", e.values);
+        }
+        let along = e.vectors.map(|row| row[3]);
+        assert!(
+            along
+                .iter()
+                .all(|x| (x.abs() - 0.5).abs() < 1e-14 && x * along[0] > 0.0)
         );
     }
 }

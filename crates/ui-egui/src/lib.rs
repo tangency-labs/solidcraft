@@ -115,6 +115,8 @@ pub mod dialogs_pulley;
 pub mod dialogs_rotate_member;
 pub mod dialogs_save_mesh;
 pub mod dialogs_scan_align;
+pub(crate) mod dialogs_scan_fit;
+pub(crate) mod dialogs_scan_pairs;
 pub mod dialogs_sdf;
 pub mod dialogs_shaft_spline;
 pub mod dialogs_sheet;
@@ -1146,6 +1148,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
+    /// An Align Scan window working out the closest fit beside itself ([`dialogs_scan_fit`]).
+    pub(crate) scan_fitting: Option<dialogs_scan_fit::Fitting>,
     /// The drawing views being drawn on workers (see [`drawing_jobs`]).
     drawing_jobs: Vec<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
@@ -1792,6 +1796,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
+            scan_fitting: None,
             drawing_jobs: Vec::new(),
             drawing_check: None,
             drawing_check_dropped: None,
@@ -6861,6 +6866,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        dialogs_scan_fit::tick(self, ctx);
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
