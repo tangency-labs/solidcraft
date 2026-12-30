@@ -12154,6 +12154,68 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
+    /// The same design with the bodies the test build saved: it opens with them, each where it was,
+    /// and they stay when the rebuild beside the window ends and names the copies otherwise. Nothing
+    /// is said of the names until the pattern is made again: then it says to check them (APP-196).
+    #[test]
+    fn saved_bodies_of_one_size_stay_where_they_were_until_their_step_is_made_again() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "X"})).unwrap();
+        let outline = [[-8.0, -4.0], [8.0 * LARGER, 4.0 * LARGER], [8.0 * LARGER, -4.0 * LARGER], [-8.0, 4.0]];
+        s.execute("sketch.line", &json!({"points": outline, "closed": true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "X", "distance": 2, "name": "Both"})).unwrap();
+        s.execute("solid.pattern.rectangular", &json!({"features": ["Both"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10, "name": "Copies"}))
+            .unwrap();
+        // The larger, right one is made first now. That build made the left one first, so its bodies
+        // are those of this design with the names of both steps turned round.
+        let mut as_it_was = (*s.doc).clone();
+        for f in as_it_was.features.iter_mut().filter(|f| f.name == "Both" || f.name == "Copies") {
+            assert_eq!(f.body_names.len(), 2, "{}", f.name);
+            f.body_names.reverse();
+        }
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&as_it_was);
+        let mut saved = model.saved(&as_it_was).unwrap();
+        bump_result_numbers(&mut saved);
+        let mut doc = (*s.doc).clone();
+        doc.format_pending.retain(|n| n != "tied-profiles-largest-first");
+        let dir = tempfile::tempdir().unwrap();
+        let path = with_stale_model(dir.path(), "crossed.sc", &doc, &saved);
+
+        // The left and the right triangle, and their copies 10 higher.
+        let corners = [("Body1", [-8.0, 0.0]), ("Body2", [0.0, 0.0]), ("Body3", [-8.0, 10.0]), ("Body4", [0.0, 10.0])];
+        let in_place = |s: &Session, when: &str| {
+            for (name, [x, z]) in corners {
+                let at = solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body.clone()).unwrap().bbox.min;
+                assert!((at.x - x).abs().max((at.z - z).abs()) < 1e-9, "{when}: {name} is at {at:?}, not at x {x}, z {z}");
+            }
+        };
+        let words = "Some bodies of Copies are the same size and may have swapped names";
+        let warned = |s: &Session| s.model.results.iter().any(|r| r.warning.as_ref().is_some_and(|w| w.contains(words)));
+        let open = || {
+            let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            assert_eq!(opened.model.recomputed, 0, "it opens with the saved bodies");
+            in_place(&opened, "as it opens");
+            assert!(!warned(&opened));
+            opened
+        };
+        let mut opened = open();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        in_place(&opened, "after the rebuild");
+
+        let mut edited = open();
+        edited.execute("timeline.edit", &json!({"feature": "Copies", "set": {"pattern.spacing1": "20"}})).unwrap();
+        assert!(warned(&edited), "the pattern was made again");
+
+        // Without a window the rebuild comes first, and the saved bodies still stay.
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        in_place(&scripted, "opened by a script");
+    }
+
     /// Three diameters cut a disc into six sectors, two and two of one area. A design from before
     /// 0.62.0 (format 36) turns the second of them a whole turn about one of the diameters. That
     /// sector lies between the first two diameters, on the side where 0.61.0 built it; the one

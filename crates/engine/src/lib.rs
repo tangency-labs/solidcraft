@@ -3309,7 +3309,7 @@ impl Session {
         validation: solidcraft_kernel::Validation,
         adopt: fn(&Document, &solidcraft_doc::SavedModel) -> solidcraft_doc::Result<solidcraft_doc::Model>,
     ) -> std::result::Result<Self, Box<Document>> {
-        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || !doc.faces_renumbered.is_empty() || !doc.regions_to_check.is_empty() {
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || !doc.faces_renumbered.is_empty() {
             return Err(Box::new(doc));
         }
         solidcraft_io::vfs::install_checks();
