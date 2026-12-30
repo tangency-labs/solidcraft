@@ -170,7 +170,7 @@ impl<'a> SheetPictures<'a> {
         built: &crate::drawing_scene::SheetScene,
     ) -> Result<SheetPictures<'a>, String> {
         let images = Provider::new(d, sheet)?;
-        let views = ViewPictures::for_scene(s, d, built).map_err(|e| e.to_string())?;
+        let views = ViewPictures::for_scene(s, d, sheet, built).map_err(|e| e.to_string())?;
         Self::combine(images, views)
     }
 

@@ -11178,6 +11178,43 @@ fn closing_a_shaded_section_releases_its_cut_and_requires_a_redraw_for_pixels() 
     assert!(!shaded_svg_image(&run(&mut s, "drawing.export", svg), cut).is_empty());
 }
 
+/// A deferred drawing closed and opened again holds its lines without the model they were drawn from.
+/// An edit in between that leaves a view as it was doesn't stop its export: a through hole made deeper
+/// than the block, and a blind hole from above made deeper, which the front view doesn't show. The
+/// picture is the one from before. One that changes the view does: its lines are of the block at
+/// 100 mm, and no model of that is left to shade.
+#[test]
+fn a_shaded_view_still_right_after_closing_exports_and_one_out_of_date_is_refused() {
+    let hole = |depth: f64| json!({"position": [30, 25, 20], "direction": [0, 0, -1], "diameter": 12, "depth": depth});
+    for style in ["shaded", "shaded_visible"] {
+        for (depth, feature, set, right) in
+            [(20.0, "Hole", json!({"depth": 25}), true), (8.0, "Hole", json!({"depth": 12}), true), (20.0, "Block", json!({"length": 120}), false)]
+        {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+            run(&mut s, "solid.hole", hole(depth));
+            let feature = if feature == "Hole" { s.doc.features.last() } else { s.doc.features.first() }.unwrap().id;
+            let drawing = run(&mut s, "drawing.create", json!({"name": "D1"}))["drawing"].clone();
+            let view = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150], "visual_style": style});
+            let view = ids::decode(run(&mut s, "drawing.view.base", view)["view"].as_str().unwrap()).unwrap();
+            let svg = json!({"sheet": "Sheet 1", "format": "svg"});
+            let before = shaded_svg_image(&run(&mut s, "drawing.export", svg.clone()), view);
+            run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+            run(&mut s, "drawing.close", json!({}));
+            run(&mut s, "timeline.edit", json!({"feature": feature.to_string(), "set": set}));
+            run(&mut s, "drawing.open", json!({"drawing": drawing}));
+            if right {
+                assert_eq!(shaded_svg_image(&run(&mut s, "drawing.export", svg), view), before, "{style} {set}");
+            } else {
+                let why = refused(&mut s, "drawing.export", svg.clone());
+                assert!(why.contains("Run drawing.update before exporting"), "{style}: {why}");
+                run(&mut s, "drawing.update", json!({}));
+                assert_ne!(shaded_svg_image(&run(&mut s, "drawing.export", svg), view), before, "{style}");
+            }
+        }
+    }
+}
+
 /// A saved cut that keeps nothing still has no picture, on the page or in an export.
 /// Its parent's picture is unaffected.
 #[test]

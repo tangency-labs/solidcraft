@@ -22,10 +22,10 @@ use std::sync::{Arc, OnceLock};
 use cad_values::Vec2;
 use solidcraft_doc::drawing::{Drawing, Updates};
 use solidcraft_doc::{ModelState, ids};
-use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::{Clip, Item, Picture, Pictures};
+use solidcraft_geom::paper::{Clip, Group, Item, ObjectKind, Picture, Pictures, Scene};
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
+use solidcraft_geom::{Aabb2, Seg2, Seg2Geom as _};
 use solidcraft_render::job::{
     BodyRole, CancelToken, MAX_PICTURE_PIXEL_TESTS, OrthoFrame, Phase, PicturePoll, PictureRequest, PictureTask, PixelWindow, Projection, Supersample,
 };
@@ -273,16 +273,29 @@ impl<'a> ViewPictures<'a> {
         } else {
             crate::drawing_scene::build(s, d, sheet)?
         };
-        Self::for_scene(s, d, &built)
+        Self::for_scene(s, d, sheet, &built)
     }
 
     /// Only use the accepted view's frame, styles, body choices and cut.
     /// Measuring again can replace a held or cancelled cut with a different one.
-    pub(crate) fn for_scene(s: &'a Session, d: &Drawing, built: &SheetScene) -> Result<ViewPictures<'a>> {
+    ///
+    /// A closed drawing keeps no model. Opened again while its updates are deferred, a whole view is
+    /// held without the one it was drawn from: it is drawn again from the design as it is now, and
+    /// where its lines come out the same, so does its picture, and that drawing gives it. Only a view
+    /// that comes out another way is out of date.
+    pub(crate) fn for_scene(s: &'a Session, d: &Drawing, sheet: u64, built: &SheetScene) -> Result<ViewPictures<'a>> {
         let (mut pictures, mut spent, mut scenes) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let mut whole: Option<Arc<PictureScene>> = None;
+        // The sheet as the design draws it now, for the views whose model has gone.
+        let released = built.picture_sources().any(|(from, state, _)| from.section.is_none() && state.bodies.is_empty());
+        let now = if released { crate::drawing_scene::build(s, d, sheet).ok() } else { None };
         for (from, state, bodies) in built.picture_sources() {
             let id = from.view;
+            let again = now.as_ref().filter(|_| from.section.is_none() && state.bodies.is_empty()).and_then(|now| {
+                let same = same_lines(view_lines(&built.scene, id)?, view_lines(&now.scene, id)?);
+                now.picture_sources().find(|(from, ..)| same && from.view == id)
+            });
+            let (from, state, bodies) = again.unwrap_or((from, state, bodies));
             let centre = d.view_centre(id).map_err(|e| bad(CMD, e.to_string()))?;
             let make = |world: &Arc<ModelState>, original| Arc::new(PictureScene { world: world.clone(), original, scene: OnceLock::new() });
             let scene = if let Some(cut) = &from.section {
@@ -314,6 +327,32 @@ impl<'a> ViewPictures<'a> {
     pub fn has(&self, source: u64) -> bool {
         self.pictures.contains_key(&source)
     }
+}
+
+/// How far apart, in millimetres of paper, two drawings of one view may have a line and still have the
+/// same: rounding, far below what a page or a file shows.
+const SAME_MM: f64 = 1e-6;
+
+/// What view `id` drew on `scene`.
+fn view_lines(scene: &Scene, id: u64) -> Option<&Group> {
+    scene.groups.iter().find(|group| group.object == id && group.kind == ObjectKind::View)
+}
+
+/// Whether two drawings of a view have the same lines, hatching and picture rectangles, in one order.
+fn same_lines(a: &Group, b: &Group) -> bool {
+    let at = |a: Vec2, b: Vec2| a.dist(b) <= SAME_MM;
+    let seg = |(a, b): (&Seg2, &Seg2)| [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().all(|t| at(a.point_at(t), b.point_at(t)));
+    let item = |(a, b): (&Item, &Item)| match (a, b) {
+        (
+            Item::Stroke { path, closed, width_mm, pattern },
+            Item::Stroke { path: other, closed: other_closed, width_mm: other_width, pattern: other_pattern },
+        ) => {
+            (closed, width_mm, pattern) == (other_closed, other_width, other_pattern) && path.len() == other.len() && path.iter().zip(other).all(seg)
+        }
+        (Item::Picture(a), Item::Picture(b)) => a.source == b.source && at(a.rect.min, b.rect.min) && at(a.rect.max, b.rect.max),
+        _ => a == b,
+    };
+    a.items.len() == b.items.len() && a.items.iter().zip(&b.items).all(item)
 }
 
 /// `window` in tiles a picture task takes: a sheet at a high dpi is far wider than one may be.
