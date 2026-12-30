@@ -16327,6 +16327,130 @@ fn an_ellipse_with_a_circle_touching_it_inside_is_never_built_too_big() {
     }
 }
 
+/// #44022: an ellipse with two circles inside, each touching it on the other side of the middle. By hand the
+/// circles' areas are `pi r^2`; where they reach over each other by `both`, they are two moons and that
+/// lens, and what is left of the ellipse is two equal pieces, else one.
+fn ellipse_with_two_touching_circles(s: &mut Session, (a, b): (f64, f64), r: f64, at: [[f64; 2]; 2]) -> Vec<f64> {
+    use std::f64::consts::PI;
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor_radius": b}));
+    for center in at {
+        run(s, "sketch.circle.center", json!({"center": center, "radius": r}));
+    }
+    run(s, "sketch.finish", json!({}));
+    let apart = (at[0][0] - at[1][0]).det_hypot(at[0][1] - at[1][1]);
+    let (whole, round) = (a * b * PI, r * r * PI);
+    if apart >= 2.0 * r {
+        return vec![round, round, whole - 2.0 * round];
+    }
+    let both = 2.0 * r * r * (apart / (2.0 * r)).det_acos() - 0.5 * apart * (4.0 * r * r - apart * apart).sqrt();
+    let rest = 0.5 * (whole - 2.0 * round + both);
+    vec![both, round - both, round - both, rest, rest]
+}
+
+/// The volume of the areas `profiles` of sketch `S` extruded by 1 mm.
+fn extruded_areas(s: &mut Session, profiles: Value) -> std::result::Result<f64, String> {
+    s.execute("solid.extrude", &json!({"sketch": "S", "profiles": profiles, "distance": 1, "operation": "new", "body_name": "P"}))
+        .map_err(|e| e.to_string())?;
+    let volume = run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().ok_or("not measured")?;
+    run(s, "edit.undo", json!({}));
+    Ok(volume)
+}
+
+/// #44022: dudedagger42's three sketches of two circles that touch an ellipse from inside. The area each
+/// was made for was built inside out, without a message.
+#[test]
+fn two_circles_touching_an_ellipse_leave_areas_that_extrude_as_big_as_they_are() {
+    for ((a, b), r, t, digits, area) in [
+        ((15.888, 14.685_109_987_199_999), 10.413_100_764_380_898, 3.484_748_819_141_406_f64, None, 89.30),
+        ((26.9904, 23.226_415_981_44), 14.651_702_256_057_975, 2.278_666_266_687_056, Some(1e7), 366.31),
+        ((29.128_84, 25.280_926_061_768), 13.206_121_142_947_188, 1.205_165_207_399_502, Some(1e6), 611.16),
+    ] {
+        let centre = |t: f64| {
+            let (sin, cos) = t.det_sin_cos();
+            let n = (b * cos).det_hypot(a * sin);
+            [a * cos - r * b * cos / n, b * sin - r * a * sin / n].map(|x| digits.map_or(x, |d: f64| (x * d).round() / d))
+        };
+        let mut s = Session::default();
+        let want = ellipse_with_two_touching_circles(&mut s, (a, b), r, [centre(t), centre(t + std::f64::consts::PI)]);
+        assert!(want.iter().any(|w| (w - area).abs() < 0.005), "{area} is not among {want:?}");
+        let mut got: Vec<f64> =
+            (0..want.len()).map(|i| extruded_areas(&mut s, json!([i])).unwrap_or_else(|e| panic!("{a} by {b}, area {i}: {e}"))).collect();
+        got.sort_by(f64::total_cmp);
+        let mut sorted = want.clone();
+        sorted.sort_by(f64::total_cmp);
+        assert!(got.iter().zip(&sorted).all(|(g, w)| (g - w).abs() < 1e-3), "{a} by {b}: {got:?} for {sorted:?}");
+    }
+}
+
+/// #44022: of an ellipse of 11.6 by 7.67 mm with two circles that touch it, what is left of the ellipse came out
+/// inside out. It is refused, and the message names two ways round it. Both work: all the areas together, and
+/// the circles moved 0.01 mm off the ellipse.
+#[test]
+fn an_area_that_would_come_out_inside_out_is_refused_and_its_message_helps() {
+    let (size, r, c) = ((11.595_939_985_666_877, 7.670_307_880_112_372_5), 4.698_283_154_588_969, [6.664_236_078_803_826, 0.541_957_128_317_413_2]);
+    let at = |off: f64| [1.0, -1.0].map(|side| [side * (c[0] - off), side * c[1]]);
+    let mut s = Session::default();
+    let want = ellipse_with_two_touching_circles(&mut s, size, r, at(0.0));
+    let areas: Vec<_> = (0..3).map(|i| extruded_areas(&mut s, json!([i]))).collect();
+    let refused: Vec<&String> = areas.iter().filter_map(|a| a.as_ref().err()).collect();
+    assert!(refused.len() == 1 && refused[0].contains("very thin tip or touches itself"), "{areas:?}");
+    assert!(areas.iter().flatten().all(|a| (a - want[0]).abs() < 1e-3), "{areas:?} for {want:?}");
+    let all = extruded_areas(&mut s, json!("all")).unwrap();
+    assert!((all - want.iter().sum::<f64>()).abs() < 1e-3, "{all} for {want:?}");
+    let mut s = Session::default();
+    let want = ellipse_with_two_touching_circles(&mut s, size, r, at(0.01));
+    let areas: Vec<_> = (0..3).map(|i| extruded_areas(&mut s, json!([i]))).collect();
+    assert!(areas.iter().flatten().any(|a| (a - want[2]).abs() < 1e-3), "{areas:?} for {want:?}");
+}
+
+/// #44022: only a straight extrusion is as big as its area times its height. A wedge with a tip of 15 degrees
+/// is not refused with a taper, as a thin wall, up to a slanted plane, or to two sides.
+///
+/// By hand: the wedge is 40 mm long and `40 tan 15` high, its area `A` and the radius of the circle inside it
+/// `q`. Moved in by `d` it is the same triangle, `(1 - d/q)^2` as big. So a taper of 5 degrees over 5 mm gives
+/// `5 A (1 - k + k^2/3)` with `k = 5 tan 5 / q`, and a wall 1 mm thick `A (1 - (1 - 1/q)^2)`. Up to a face
+/// that is 10 mm high along the long side and rises 1 in 4 across it, the height is on average that at the wedge's centre.
+#[test]
+fn a_sharp_wedge_extrudes_every_way() {
+    let tan = |degrees: f64| degrees.to_radians().det_tan();
+    let high = 40.0 * tan(15.0);
+    let area = 20.0 * high;
+    let q = 0.5 * (40.0 + high - 40.0_f64.det_hypot(high));
+    let tapered = |h: f64, degrees: f64| {
+        let k = h * tan(degrees) / q;
+        area * h * (1.0 - k + k * k / 3.0)
+    };
+    // The first two and the two sides are one straight prism or none: a taper makes its walls itself. To a slanted
+    // plane, the straight prism the cut starts from is what is compared.
+    for (what, extent, want) in [
+        ("straight", json!({"distance": 5}), 5.0 * area),
+        ("two sides", json!({"distance": 3, "distance2": 4}), 7.0 * area),
+        ("taper", json!({"distance": 5, "taper": "-5 deg"}), tapered(5.0, 5.0)),
+        (
+            "two sides, two tapers",
+            json!({"distance": 3, "distance2": 4, "taper": "-5 deg", "taper2": "-2 deg"}),
+            tapered(3.0, 5.0) + tapered(4.0, 2.0),
+        ),
+        ("thin", json!({"distance": 5, "thin": true, "thickness": 1, "side": "inside"}), 5.0 * area * (1.0 - (1.0 - 1.0 / q) * (1.0 - 1.0 / q))),
+        ("to a slanted plane", json!({"to": [45, -10, 7.5]}), area * (10.0 + high / 12.0)),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-5, -20, 30], "length": 60, "width": 60, "height": 20, "body_name": "Lid"}));
+        run(&mut s, "solid.replace_face", json!({"faces": [[25, 10, 30]], "target": {"origin": [0, 0, 10], "normal": [0, -1, 4]}}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, high]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut extrude = extent.clone();
+        for (key, value) in [("sketch", json!("S")), ("operation", json!("new")), ("body_name", json!("P"))] {
+            extrude[key] = value;
+        }
+        run(&mut s, "solid.extrude", extrude);
+        let volume = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - want).abs() < 1e-3, "{what}: {volume} for {want}");
+    }
+}
+
 /// The least and the greatest corner of body `B`, on its exact shape.
 fn scaled_box(s: &Session) -> [[f64; 3]; 2] {
     let b = s.model.state().body("B").expect("body B").body.exact_bounds().unwrap();

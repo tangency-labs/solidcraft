@@ -9195,6 +9195,36 @@ fn a_line_across_two_circles_that_touch_an_ellipse_leaves_every_area() {
     assert!(areas.iter().any(|a| (a - 109.312_138).abs() < 1e-3), "{areas:?}");
 }
 
+/// #44022: a side of 0.001 mm that is drawn beside a touch stays a side. The circle stands on the top of a
+/// plate 0.0005 mm short of its corner, where a spline 0.001 mm long goes down 0.0002 mm.
+#[test]
+fn a_drawn_side_of_a_micrometre_beside_a_touch_stays() {
+    let mut sk = Sketch::new();
+    let p = [(-10.0, 0.0), (0.0, 0.0), (0.0004, -0.00005), (0.001, -0.0002), (10.0, -0.0002), (10.0, -4.0), (-10.0, -4.0)]
+        .map(|(x, y)| sk.add_point(v(x, y), None).unwrap());
+    for (a, b) in [(0, 1), (3, 4), (4, 5), (5, 6), (6, 0)] {
+        sk.add_curve(CurveKind::Line { a: p[a], b: p[b] }, None).unwrap();
+    }
+    let short = CurveKind::Spline { pts: vec![p[1], p[2], p[3]], control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    sk.add_curve(short, None).unwrap();
+    let c = sk.add_point(v(-0.0005, 5.0), None).unwrap();
+    sk.add_curve(CurveKind::Circle { c, r: 5.0 }, None).unwrap();
+    let profiles = find_profiles(&sk);
+    let mut areas: Vec<f64> = profiles.iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - 25.0 * PI).abs() < 1e-3 && (areas[1] - 79.998).abs() < 1e-3, "{areas:?}");
+    let ends = [v(0.0, 0.0), v(0.001, -0.0002)];
+    let short: f64 = profiles
+        .iter()
+        .flat_map(|p| p.region.loops())
+        .flat_map(|l| &l.segs)
+        .filter(|s| !s.is_line_or_arc() && ends.iter().any(|e| e.dist(s.start()) < 1e-7 || e.dist(s.end()) < 1e-7))
+        .map(Seg2::length)
+        .sum();
+    assert!((short - 1.02e-3).abs() < 2e-5, "{short}");
+}
+
 /// #43948: a circle that runs 9e-6 mm over the ellipse beside the end of its axis, where the ellipse is
 /// sampled, only touches it still. A line that crosses the circle there at 0.004 rad does cross it.
 #[test]

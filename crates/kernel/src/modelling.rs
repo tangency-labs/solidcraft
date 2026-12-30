@@ -1526,6 +1526,49 @@ mod tests {
         }
     }
 
+    /// A body a registered kernel makes for an area that touches itself is compared with that area
+    /// too (#44022): one that is the area is given, one made of another area is refused.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_registered_kernels_extrusion_holds_its_area() {
+        use solidcraft_kernel_api::record::Loop2;
+        use solidcraft_kernel_api::{BackendError, BackendId};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        use std::f64::consts::{PI, TAU};
+        use std::sync::Arc;
+        /// A disc of radius 10 less the one of radius `r` that touches it inside.
+        fn moon(r: f64) -> Region2 {
+            let arc = |x: f64, radius: f64, sweep: f64| Seg2::Arc { center: Vec2::new(x, 0.0), radius, start: 0.0, sweep };
+            Region2 { outer: Loop2 { segs: vec![arc(0.0, 10.0, TAU), arc(10.0 - r, r, -TAU)] }, holes: vec![] }
+        }
+        /// The loopback, making every extrusion of the moon whose inner radius it holds.
+        #[derive(Debug)]
+        struct Makes(f64);
+        impl HeldKernel for Makes {
+            fn backend(&self) -> BackendId {
+                LoopbackKernel.backend()
+            }
+            fn extrude(
+                &self,
+                plane: &Plane,
+                _regions: &[Region2],
+                start: f64,
+                end: f64,
+                sides: ExtrudeSides<'_>,
+            ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+                LoopbackKernel.extrude(plane, &[moon(self.0)], start, end, sides)
+            }
+        }
+        let extrude =
+            |inner: f64| crate::held_kernel::with(Arc::new(Makes(inner)), || extrude_whole_sides(&Plane::XY, &[moon(6.0)], 0.0, 3.0, &|_, _| false));
+        let made = extrude(6.0).unwrap().remove(0);
+        assert!(made.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds it");
+        let volume = crate::measure::measure_mass(&made).unwrap().volume;
+        assert!((volume - 192.0 * PI).abs() < 1e-6, "{volume}");
+        let refused = extrude(5.0).unwrap_err();
+        assert!(refused.to_string().contains("touches itself"), "{refused:?}");
+    }
+
     /// With no kernel registered, every routed extrusion and revolution is solidcore's own: the
     /// same records as solidcore's builders.
     #[test]
