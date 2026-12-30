@@ -29189,6 +29189,10 @@ fn feature_tools_with_constructor(
         }
         // A pattern's or mirror's copy of a Combine combines a copy of its tools.
         FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
+        // A pattern's or mirror's copy of an Emboss with no picked face is a copy of the prisms it
+        // raises or sinks (#23815). One on a picked face is built again on the face each copy lands
+        // on (`replay_planned`).
+        FeatureKind::Emboss { face: None, .. } => Ok(unnamed(more::emboss_tools(vals, st, f)?)),
         // A pattern's or mirror's copy of a Surface Loft or a new Boundary Surface is a copy of the
         // sheet it builds.
         FeatureKind::SurfaceLoft { .. } | FeatureKind::SurfaceNetwork { operation: Operation::NewBody, .. } => surface_sheet_tools(doc, vals, f, st),
@@ -36109,6 +36113,11 @@ fn pattern_tool_positions(
         // A Remove leaves nothing at its copies to mark: the bodies it removes are gone.
         FeatureKind::Remove { .. } => Ok(Vec::new()),
         FeatureKind::Thread { face, .. } | FeatureKind::TransformFace { face, .. } => Ok(vec![(single, [face.0; 2])]),
+        // An Emboss on a picked face is marked at its pick, which is kept in its own component's frame.
+        FeatureKind::Emboss { face: Some(face), .. } => {
+            let at = component_in(doc, own, src.component).map_or(face.at.0, |frame| crate::apply_point(&frame, face.at.0));
+            Ok(vec![(single, [at; 2])])
+        }
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
             .map(|(body, path)| {
@@ -38295,7 +38304,10 @@ fn replay_planned(
     // chamfer picked before the hole it blends would otherwise find no edge to copy.
     let (mut missed, mut total) = (0usize, 0usize);
     let own = f.component;
-    let output_slots = matches!(f.kind, FeatureKind::Pattern { .. }) && plan.iter().all(|(src, _, _)| feature_op(src).0 == Operation::NewBody);
+    // (An Emboss with no picked face keeps its operation in its own kind: its copies join or cut,
+    // `copy_targets`, and make no body.)
+    let output_slots = matches!(f.kind, FeatureKind::Pattern { .. })
+        && plan.iter().all(|(src, _, _)| feature_op(src).0 == Operation::NewBody && !matches!(src.kind, FeatureKind::Emboss { face: None, .. }));
     let skips = plan.iter().any(|(_, active, all)| active.len() < *all || active.iter().any(|copy| !copy.skipped.is_empty()));
     // A separate rib's or web's copy is found to be buried only as it is built, so the slots are
     // counted from the first source on; they are recorded only when a copy is left out.
@@ -38763,6 +38775,36 @@ fn replay_planned(
                 let target = st.bodies.get_mut(i).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
                 let before = before_this(began_with.as_deref(), target);
                 moved.apply(MovedBy { doc, f, history }, target, before)?;
+            }
+            continue;
+        }
+        // An Emboss on a picked face is built again on the face each copy lands on, of the body it
+        // picked or of this pattern's copy of that body, with its profiles and their sketch plane
+        // moved by the copy (#23815): wrapped or projected there as the Emboss itself is. One with
+        // no picked face is copied as its prisms, below.
+        if let FeatureKind::Emboss { face: Some(face), .. } = &src.kind {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            let seed = more::emboss_seed(doc, vals, inputs.before(sources, src)?, st, src, face)?;
+            let body = Some(face.body.clone());
+            let picks = PickFrames::on_body(doc, st, own, &face.body);
+            let per_instance = instance_body_targets(doc, st, f.id, src.id, &body, mats, true);
+            for (k, placement) in mats.iter().enumerate() {
+                if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
+                let instance_body = match per_instance.as_ref().and_then(|per| per.get(k)) {
+                    Some(InstanceBodyTarget::AlreadyApplied) => continue,
+                    Some(InstanceBodyTarget::Apply(names)) => Some(names.as_slice()),
+                    None => None,
+                };
+                let (m, moved, i) = resolve_replayed_face_target(st, &picks, &placement.transform, &[seed.at], &body, instance_body)?;
+                let (Some(mb), Some(at)) = (st.bodies.get(i).cloned(), moved.first().copied()) else { return Err(DocError::Invalid("body".into())) };
+                let made = more::emboss_copy(&seed, &mb, &m, at, warning).map_err(|e| more::emboss_copy_refused(src, placement.slot.number, e))?;
+                if let Some(slot) = st.bodies.get_mut(i) {
+                    *slot = mb.remade(made);
+                }
             }
             continue;
         }
@@ -39714,6 +39756,9 @@ fn copy_targets<'a>(doc: &Document, st: &ModelState, f: &'a Feature, src: &Featu
         FeatureKind::Combine { target, operation, .. } => {
             (if *operation == Operation::NewBody { Operation::Join } else { *operation }, vec![target.0.clone()])
         }
+        // An Emboss's copies join its targets, or are cut from them, as the Emboss is (#23815): it
+        // keeps its targets in its own kind, not in `feature_op`.
+        FeatureKind::Emboss { deboss, targets, .. } => (if *deboss { Operation::Cut } else { Operation::Join }, crate::plain(targets)),
         _ => feature_op(src),
     };
     if !src.participant_features.is_empty() {
