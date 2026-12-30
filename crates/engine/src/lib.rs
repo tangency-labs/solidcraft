@@ -10281,6 +10281,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         deleted_feature_names: _,
         // Bytes of saved shapes this version cannot read: nothing is built from them.
         unread_bodies: _,
+        newer_model: _,
     } = a;
     *plugin_data == b.plugin_data
         && *plugin_data_omissions == b.plugin_data_omissions

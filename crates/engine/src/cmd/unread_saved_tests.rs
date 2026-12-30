@@ -187,3 +187,124 @@ fn a_body_that_cannot_be_rebuilt_either_is_said_to_be_still_in_the_file() {
     assert!(said[1].starts_with("Gone: its shape was saved") && said[1].contains("no longer builds") && said[1].ends_with(still), "{said:?}");
     assert_eq!(said[2], format!("Block: {REBUILT}"));
 }
+
+/// `s` saved, its model called `form` and its bodies' bytes made ones no version knows. Returns the
+/// file's bodies part.
+fn saved_in_a_later_form(s: &Session, form: &str, path: &Path) -> Vec<u8> {
+    let own = path.with_extension("own.sc");
+    saved_with_lost(s, &["Read", "Lost"], own.clone());
+    let mut manifest: Value = serde_json::from_slice(&part_of(&own, "cache/model.json")).unwrap();
+    manifest["format"] = json!(form);
+    manifest["app"] = json!("9.1.0");
+    // What a later version adds stays as it came too.
+    manifest["later"] = json!({"packed": [1, 2, 3]});
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&own).unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    for i in 0..archive.len() {
+        let name = archive.by_index(i).unwrap().name().unwrap().to_string();
+        let data = if name == "cache/model.json" { serde_json::to_vec(&manifest).unwrap() } else { part_of(&own, &name) };
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.finish().unwrap();
+    part_of(path, "cache/bodies.bin")
+}
+
+fn part_of(path: &Path, name: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap().by_name(name).unwrap().read_to_end(&mut data).unwrap();
+    data
+}
+
+const LATER: &str = "This design was saved by a newer version of SolidCraft (9.1.0), and this version can't read the shapes saved with it. What you see is rebuilt from its steps and may look different.";
+
+/// `path` holds the model it was opened with: the same bodies part, and a manifest that differs
+/// from `first`'s in nothing but the name of the design's bytes, which are this file's.
+fn holds_the_later_model(path: &Path, first: &Path, bodies: &[u8]) {
+    assert!(part_of(path, "cache/bodies.bin") == bodies, "{path:?}");
+    let read = |path: &Path| serde_json::from_slice::<Value>(&part_of(path, "cache/model.json")).unwrap();
+    let (mut now, mut then) = (read(path), read(first));
+    let digest: String = sha2::Sha256::digest(part_of(path, "document.json")).iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(now["document"], json!(digest), "{path:?}");
+    now["document"].take();
+    then["document"].take();
+    assert_eq!(now, then, "{path:?}");
+}
+
+/// A form of a later number, or of another word: the design is rebuilt from its steps, the open
+/// says so once, and the model goes with the design through each save.
+#[test]
+fn a_model_in_a_later_form_is_said_and_kept_through_saves() {
+    for form in ["solidcraft-model-cache/12", "solidcraft-model-cache/13+rib-draft", "solidcraft-packed/1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("later.sc");
+        let bodies = saved_in_a_later_form(&two_blocks(10), form, &path);
+        let mut from = path.clone();
+        for name in ["first.sc", "second.sc"] {
+            let (mut s, said) = open(&from);
+            assert_eq!(said.len(), 1, "{form}: {said:?}");
+            assert!(said[0].starts_with(LATER) && !said[0].contains("could not be rebuilt"), "{said:?}");
+            assert_eq!(volumes(&s), [("Read".to_string(), 1000.0), ("Lost".to_string(), 1000.0)]);
+            assert!(!s.is_dirty(), "keeping it is no edit");
+            let to = dir.path().join(name);
+            let saved = s.execute("file.save_as", &json!({"path": to})).unwrap();
+            assert!(!saved.to_string().contains("newer version"), "{saved}");
+            holds_the_later_model(&to, &path, &bodies);
+            from = to;
+        }
+        // Plain JSON has no place for it: refused rather than losing it.
+        let (mut s, _) = open(&from);
+        let e = s.execute("file.save_as", &json!({"path": dir.path().join("plain.json")})).unwrap_err().to_string();
+        assert!(e.contains("saved shapes this version can't read"), "{e}");
+    }
+}
+
+/// An edit makes the shapes wrong: the save leaves them out, says so once and names the file that
+/// still has them. Undoing the edit brings them back, as the design builds them again.
+#[test]
+fn a_model_in_a_later_form_is_left_out_once_the_design_is_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("later.sc");
+    let bodies = saved_in_a_later_form(&two_blocks(10), "solidcraft-model-cache/12", &path);
+    let first = dir.path().join("copy.sc");
+    std::fs::copy(&path, &first).unwrap();
+    let (mut s, _) = open(&path);
+    s.execute("solid.box", &json!({"body_name": "New", "corner": [0, 50, 0], "length": 5, "width": 5, "height": 5})).unwrap();
+    let saved = s.execute("file.save", &json!({"path": path})).unwrap();
+    let said: Vec<&str> =
+        saved["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains("newer version")).collect();
+    assert_eq!(said.len(), 1, "{saved}");
+    assert!(said[0].contains("are not in the file any more") && said[0].contains(".bak"), "{said:?}");
+    assert!(part_of(&dir.path().join("later.sc.bak"), "cache/bodies.bin") == bodies);
+    // The file has this version's own model, and says nothing of another.
+    assert_eq!(open(&path).1, [""; 0]);
+    let again = s.execute("file.save", &json!({"path": path})).unwrap();
+    assert!(!again.to_string().contains("newer version"), "said once: {again}");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    holds_the_later_model(&path, &first, &bodies);
+}
+
+/// The steps that fail here are named, for the user to look at.
+#[test]
+fn a_model_in_a_later_form_names_the_steps_that_did_not_build() {
+    let mut s = two_blocks(10);
+    s.execute("solid.fillet", &json!({"edges": [[5, 0, 10]], "radius": 2})).unwrap();
+    let round = s.doc.features[2].name.clone();
+    let mut doc = (*s.doc).clone();
+    if let solidcraft_doc::FeatureKind::Fillet { radius, .. } = &mut doc.features[2].kind {
+        *radius = "50".into();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("later.sc");
+    let bodies = saved_in_a_later_form(&Session::new(doc), "solidcraft-model-cache/12", &path);
+    let (mut s, said) = open(&path);
+    let said: Vec<&String> = said.iter().filter(|w| w.starts_with(LATER)).collect();
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains(&format!("{round} could not be rebuilt.")), "{said:?}");
+    let to = dir.path().join("saved.sc");
+    let saved = s.execute("file.save_as", &json!({"path": to})).unwrap();
+    assert!(!saved.to_string().contains("Model cache saved partially"), "{saved}");
+    holds_the_later_model(&to, &path, &bodies);
+}

@@ -16,6 +16,7 @@ pub use placed_mesh::{
 };
 #[path = "placement_reuse.rs"]
 mod placement_reuse;
+pub(crate) use placement_reuse::same_built_shapes;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
 

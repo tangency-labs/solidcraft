@@ -12,6 +12,7 @@ mod deflate;
 mod drawing;
 mod import_cache;
 mod native_cache;
+mod newer_model;
 mod provenance;
 mod text;
 mod thumbnail;
@@ -685,6 +686,9 @@ fn write_container(
     }
     // Before the model cache, which is made again from the design: these cannot be.
     unread::write(&mut writer, doc, budget)?;
+    // A model a newer version saved, which this one can't read, stays the file's model as long as the
+    // design builds what it shows: this version's own would take its place.
+    let geometry = if newer_model::write(&mut writer, doc, &metadata, budget)? { None } else { geometry };
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
     if crate::safe_write::cancelled() {
@@ -1327,6 +1331,12 @@ impl<R: Read + Seek> DesignContainerReader<R> {
     /// inspected, so this never decodes or evaluates geometry (#18815).
     pub fn has_model_cache(&self) -> bool {
         native_cache::ENTRIES.iter().all(|entry| self.reader.has_part(entry))
+    }
+
+    /// Whether the file's model is in a form that came after this build
+    /// ([`solidcraft_doc::newer_model`]).
+    pub fn holds_newer_model(&mut self) -> bool {
+        newer_model::holds(&mut self.reader)
     }
 
     /// The saved model, when this build wrote it for exactly this document.
@@ -2464,6 +2474,7 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
             }
         }
     }
+    newer_model::hydrate(&mut doc, reader, &bytes);
     Ok(doc)
 }
 
@@ -5657,6 +5668,19 @@ mod tests {
         for (key, value) in [("format", "solidcraft-model-cache/9"), ("producer", "other"), ("kernel", "smlib"), ("document", "0")] {
             let bytes = with(&[("evaluation", other_source.as_str()), (key, value)]);
             assert!(DesignContainerReader::new(Cursor::new(&bytes)).unwrap().cache_before_document().is_none(), "{key}");
+        }
+        // An earlier form is no later version's ([`newer_model`]); nor is one saved with another design.
+        for (format, document, kept) in [
+            ("solidcraft-model-cache/9", None, false),
+            ("solidcraft-model-cache/10+own-distances", None, false),
+            ("solidcraft-model-cache/11+later-mark", None, true),
+            ("solidcraft-model-cache/12", None, true),
+            ("solidcraft-model-cache/12", Some("0"), false),
+            ("solidcraft-models/1", None, true),
+        ] {
+            let named = document.map(|digest| ("document", digest));
+            let bytes = with(&[("format", format)].into_iter().chain(named).collect::<Vec<_>>());
+            assert_eq!(crate::read_design(&bytes).unwrap().newer_model.is_some(), kept, "{format} {document:?}");
         }
         // An older build's cache (no evaluation source recorded) is evaluated again.
         let mut entries = original.clone();

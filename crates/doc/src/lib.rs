@@ -18,6 +18,7 @@ pub mod bom;
 pub mod bore_start;
 mod browser_tree;
 pub mod newer_file;
+pub mod newer_model;
 pub mod pbr_appearance;
 pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;

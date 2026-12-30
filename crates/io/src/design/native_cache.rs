@@ -27,6 +27,22 @@ fn model_format(records: &Value) -> String {
     format!("{version}{walls}{distances}")
 }
 
+/// The last number of a form this build reads ([`model_format`]), and the first.
+const READ_FORMS: std::ops::RangeInclusive<u32> = 10..=11;
+const FORM_MARKS: [&str; 3] = ["rib-draft", "rib-new-body", "own-distances"];
+
+/// Whether `format` names a form of the model cache that came after this build: a later number, a
+/// mark this build doesn't write, or another word altogether. An earlier number is no later form.
+pub(super) fn is_later_format(format: &str) -> bool {
+    let Some(rest) = format.strip_prefix("solidcraft-model-cache/") else { return true };
+    let mut parts = rest.split('+');
+    match parts.next().and_then(|n| n.parse::<u32>().ok()) {
+        Some(n) if n < *READ_FORMS.start() => false,
+        Some(n) if READ_FORMS.contains(&n) => parts.any(|mark| !FORM_MARKS.contains(&mark)),
+        _ => true,
+    }
+}
+
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
 const MANIFEST: &str = "cache/model.json";
 const PAYLOAD: &str = "cache/bodies.bin";

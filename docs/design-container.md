@@ -382,6 +382,16 @@ file as before (and leaves them out when it saves). A plain JSON design cannot h
 saving one as JSON is refused. A signed file's cache is never read as its model, so nothing is
 told of it.
 
+A cache in a form that came after this version (a later number than those above, a mark after it
+that this version does not write, or another word) is not read at all: the design is rebuilt from
+its timeline, and opening it says so once and names the features that failed. The two entries are
+kept as they are, and a save writes them back as the file's model cache, with the digest of the
+new `document.json` in place of the old one in the manifest and no other change. This version's
+own cache is then left out. Once a feature, parameter, component or placement differs from the
+design as it was opened, a save leaves the entries out, says so once, and writes its own cache.
+They are no part of the document either, a signed file's are kept too, and saving as JSON is
+refused while they still fit the design.
+
 Before the session is ready the cache still supplies the picture (a bounded mesh
 of the placed bodies) shown while opening. Earlier `cache/key.json` and
 `cache/brep.bin` entries are ignored.

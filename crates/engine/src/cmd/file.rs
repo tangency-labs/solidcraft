@@ -3422,7 +3422,8 @@ fn opened_design(
     // A saved model another build computed: a body the rebuild changed is kept as it was saved.
     let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
     let compared = if kept.is_empty() { Compared::Same } else { Compared::Told };
-    let unread = super::unread_saved::notices(s, unread);
+    let mut unread = super::unread_saved::notices(s, unread);
+    unread.extend(super::unread_saved::newer_model_opened(s));
     // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
     // all the same.
     let kernel = solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model);
@@ -4247,14 +4248,19 @@ fn write_bytes(
         let files = std::mem::take(&mut s.drawing_files);
         drawings_moved_in.extend(files.keys().filter_map(|id| s.doc.drawing(*id)).map(|drawing| drawing.name.clone()));
     }
+    let over_itself = s.path.as_deref() == Some(path);
     s.path = Some(path.to_string());
     s.disk = disk;
     s.read_only = false;
     // Inspect the directory once. A save over the opening limit keeps its history for the next save.
-    let reader = if format == "container" { DesignContainerReader::from_written_bytes(&bytes).ok() } else { None };
+    let mut reader = if format == "container" { DesignContainerReader::from_written_bytes(&bytes).ok() } else { None };
+    let newer_model = reader.as_mut().is_some_and(DesignContainerReader::holds_newer_model);
+    if !newer_model {
+        notes.extend(super::unread_saved::newer_model_not_kept(s, (over_itself && !host_save).then_some(path)));
+    }
     let limit_warning = save_limit_warning(bytes.len(), reader.as_ref().is_some_and(DesignContainerReader::exceeds_expanded_open_limit));
     let cache_not_saved = missing_save_cache(s, cache, skip_reason, reader.as_ref());
-    if let Some(note) = partial_save_cache_note(s, cache, reader.as_ref()) {
+    if let Some(note) = partial_save_cache_note(s, cache && !newer_model, reader.as_ref()) {
         notes.push(note);
     }
     s.provenance_chain = reader.and_then(|mut r| r.provenance_chain());
@@ -4976,6 +4982,11 @@ impl Session {
         // Saved to another file: the drawing files stay the original's, as the save itself had it.
         if done.saved_to_another_file {
             self.drawing_files.clear();
+        }
+        // The save left a newer version's model out and said so: once is enough. One this design
+        // still builds stays (a change undone since).
+        if done.doc.newer_model.is_none() && self.doc.newer_model.is_some() && !self.doc.newer_model_stands() {
+            self.doc_mut().newer_model = None;
         }
         self.path.clone_from(&done.path);
         self.disk = done.disk;

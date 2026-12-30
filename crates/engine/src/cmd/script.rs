@@ -687,7 +687,7 @@ script_fields! {
         param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions, upgrade_evaluation, midsurface_facing_unsaid, regions_to_check,
         tied_pieces_unsaid,
-        unread_bodies,
+        unread_bodies, newer_model,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,
     ],

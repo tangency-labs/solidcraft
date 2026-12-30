@@ -64,3 +64,51 @@ impl Session {
         }
     }
 }
+
+/// What the open says, once for the design just opened in `s`, when a newer version saved its shapes
+/// in a form this one can't read ([`solidcraft_doc::newer_model`]). The design's names are settled
+/// first, so that settling them later is no change of it.
+pub(super) fn newer_model_opened(s: &mut Session) -> Option<String> {
+    let model = s.doc.newer_model.clone()?;
+    let as_saved = Arc::ptr_eq(&s.doc, &s.saved) || !s.document_differs();
+    s.pin_body_names();
+    s.pin_dropped_link_names();
+    s.settle_cap_names();
+    let opened = s.design().into_owned();
+    s.doc_mut().keep_newer_model(&model, opened);
+    if as_saved {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+    let failed: Vec<&str> =
+        s.model.results.iter().filter(|r| !r.skipped && r.error.is_some()).filter_map(|r| s.doc.feature(r.id)).map(|f| f.name.as_str()).collect();
+    let by = if model.app.is_empty() { String::new() } else { format!(" ({})", model.app) };
+    let failed = match failed.as_slice() {
+        [] => String::new(),
+        [one] => format!(" {one} could not be rebuilt."),
+        many => {
+            let shown = many.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
+            let more = if many.len() > NAMED { format!(" and {} more", many.len() - NAMED) } else { String::new() };
+            format!(" These could not be rebuilt: {shown}{more}.")
+        }
+    };
+    Some(format!(
+        "This design was saved by a newer version of SolidCraft{by}, and this version can't read the shapes saved with it. What you see is rebuilt from its steps and may look different.{failed} Saving keeps the saved shapes in the file as long as you don't change the design's steps, parameters or placements"
+    ))
+}
+
+/// The most failed steps the open names.
+const NAMED: usize = 10;
+
+/// What a save of `s` that left the newer version's shapes out says, `path` being the design's
+/// own file when the save replaced it, whose previous version is beside it. Said once: the design
+/// no longer carries them, but undoing the change brings them back.
+pub(super) fn newer_model_not_kept(s: &mut Session, path: Option<&str>) -> Option<String> {
+    s.doc.newer_model.as_ref()?;
+    s.doc_mut().newer_model = None;
+    let previous = path.map(|path| format!("{path}.bak")).filter(|backup| solidcraft_io::vfs::len(backup).is_ok());
+    let previous = previous.map(|backup| format!(" The previous file, `{backup}`, still has them.")).unwrap_or_default();
+    Some(format!(
+        "The shapes a newer version of SolidCraft saved with this design are not in the file any more, because they don't fit the design as it is now.{previous}"
+    ))
+}

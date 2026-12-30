@@ -2328,3 +2328,13 @@ Each entry says:
 - **Saved designs:** keep the body they were saved with, and say that it came out differently. That goes for the step 9 high too when it was saved by a test build on scx 0.4.0.
 - **Decided:** Brett (scx D165); the port coordinator for these two bodies, 2026-12-30.
 - **Tests:** engine `both_edges_of_a_low_step_are_rounded_where_the_rounds_meet`, `low_steps_saved_with_the_foot_s_round_cut_off_are_kept_and_said`; the short check's `low_step_...` parts.
+
+### 268. Shapes a newer version saved in a form this one can't read are said, and stay in the file
+- **The case:** a design file keeps the shapes of its bodies beside its steps, in a form with a name (`solidcraft-model-cache/10`). A later version writes another (`/12` from [#41127](https://github.com/tangency-labs/solidcraft/pull/41127) on).
+- **Before, and in SolidCraft 0.77.0:** a name the build doesn't know counted as "no saved shapes". The design was rebuilt from its steps without a word, and the next save put this build's shapes in place of the newer ones. A body that came out differently or failed was then lost, and a fillet that had been reduced to fit could get another radius.
+- **Now:** the design still opens from its steps. The open says once, for the whole design, that a newer version saved it, that it may look different here, and which steps failed. The unread shapes are kept as they are, and a save writes them back as the file's saved shapes, so the newer version finds them again. Only the digest that names the design's bytes is written anew. The file then has none of this version's shapes, so it is rebuilt at each open here.
+- **After a change** of a step, a parameter, a component or a placement they no longer fit the design: the save leaves them out, says so once, and names the `.bak` file that still has them. Undoing the change brings them back with the next save. A new name, view, colour or drawing is no such change.
+- **Plain JSON** has no place for them, so that save is refused while they fit the design, as for single bodies that can't be read.
+- **What counts as newer:** a later number, a mark after the number that this build doesn't write, or another word altogether. An earlier number is not newer. Shapes that name another design's bytes are dropped, as before.
+- **Decided:** the port coordinator, 2026-12-30.
+- **Tests:** engine `a_model_in_a_later_form_is_said_and_kept_through_saves`, `a_model_in_a_later_form_is_left_out_once_the_design_is_changed`, `a_model_in_a_later_form_names_the_steps_that_did_not_build`; doc `a_newer_model_stands_until_what_the_design_builds_is_changed`; io `a_cache_of_another_version_with_the_same_evaluation_source_is_read`.

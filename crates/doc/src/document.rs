@@ -9524,6 +9524,11 @@ pub struct Document {
     /// container keeps them beside the model cache; a plain JSON design can't hold them.
     #[serde(skip)]
     pub unread_bodies: Vec<crate::unread_body::UnreadBody>,
+    /// The model a newer version saved with this design in a form this version can't read
+    /// ([`crate::newer_model`]). A container keeps it as its model cache while the design still
+    /// builds what it shows; a plain JSON design can't hold it.
+    #[serde(skip)]
+    pub newer_model: Option<std::sync::Arc<crate::newer_model::NewerModel>>,
 }
 
 /// A part of a design that a change can be limited to: [`Document::same_apart_from`] leaves it out.
@@ -10194,6 +10199,7 @@ impl Document {
             plugin_data_omissions: serde_json::Value::Null,
             markup_images: Default::default(),
             unread_bodies: Vec::new(),
+            newer_model: None,
         }
     }
 
@@ -10742,6 +10748,7 @@ impl Document {
             markup_images,
             // Kept for a version that can read them: no part of what the design is.
             unread_bodies: _,
+            newer_model: _,
         } = self;
         let leave = |part: DesignPart| apart.contains(&part);
         // A model edit keeps every drawing's and the render settings' `Arc`: the same pointer is the
@@ -11642,7 +11649,7 @@ impl Document {
         if !self.markup_images.is_empty() {
             kinds.push("review pictures");
         }
-        if !self.unread_bodies.is_empty() {
+        if !self.unread_bodies.is_empty() || self.newer_model_stands() {
             kinds.push("saved shapes this version can't read");
         }
         kinds
