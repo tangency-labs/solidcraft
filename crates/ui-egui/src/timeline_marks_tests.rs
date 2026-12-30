@@ -380,6 +380,30 @@ fn a_failed_features_tooltip_shows_its_whole_error_in_the_error_colour_wherever_
     }
 }
 
+/// The 2D History's tooltip names a feature's type in words and in the user's language, as the
+/// other Histories do, not `FilletFeature` (#9076).
+#[test]
+fn the_2d_historys_tooltip_names_the_type_as_the_user_reads_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+    h.app.preferences.timeline_2d = true;
+    h.settle();
+    h.step(&json!({"move": {"handle": "timeline_2d:Fillet1"}})).unwrap();
+    h.frames(60);
+    assert!(painted_as(&mut h, "Fillet1  (Fillet)").is_some(), "the type in words");
+    assert!(painted_as(&mut h, "FilletFeature").is_none(), "no internal name");
+    // The default name reads in the user's language too, beside the type.
+    h.app.preferences.language = "de".into();
+    h.frames(60);
+    let german = {
+        let _de = solidcraft_ui_text::scope("de");
+        crate::timeline::type_label(h.app.session.doc.find_feature("Fillet1").unwrap().kind.default_name_kind())
+    };
+    assert_ne!(german, "Fillet");
+    assert!(painted_as(&mut h, &format!("  ({german})")).is_some(), "the type in German");
+}
+
 /// #17697: SMLib's check of an inserted STEP part runs on after the design shows. When it ends
 /// with a part to repair, the import's History chip warns and the status line says so, once.
 #[test]

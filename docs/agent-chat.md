@@ -113,7 +113,8 @@ lists attachments by name and skips the draft, thoughts, plans and approval card
   a compact inline strip below it shows the agent's model, reasoning effort, mode, and any other
   supported select options, each shown as **name · value**, wrapping when space is tight. Hover a selector for its full label and
   description. Their names and choices come from the agent: not every model offers adjustable
-  reasoning effort. Changing the model can change or remove the effort choices. A selection is
+  reasoning effort. The model list shows every model the agent reports, up to 2,000. Changing the
+  model can change or remove the effort choices. A selection is
   shown as applied only after the agent reports it; a rejected change leaves the confirmed
   selection in place and shows an error.
 - **Service tier** shows the speed choices reported by the ACP agent. For endpoints configured
@@ -273,7 +274,10 @@ messages go as one prompt, in order, when the turn ends normally.
 - **New chat** (the header button, **Ctrl+Shift+L** / **Cmd+Shift+L** with the chat focused)
   stops what runs, clears the conversation, the queue and the files on the chips, and starts a
   fresh session on the same agent, keeping the agent and its mode. It asks first when a message
-  is running or queued, or files are waiting. The design's undo history is untouched.
+  is running or queued, or files are waiting. With an AI provider, a script or batch it stops
+  halfway is undone as with **Stop**, and the new conversation starts by saying so, or by saying
+  that the steps stay because you changed the design in the meantime. The design's undo history is
+  otherwise untouched.
 
 When you change the design yourself between two messages (a parameter, a feature, an undo, the
 History marker), your next message tells the agent so first, in a short note the conversation
