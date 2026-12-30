@@ -961,6 +961,62 @@ fn world_move_includes_pending_parent_and_leaf_and_shared_scope() {
     assert!(s.execute("occurrence.move", &json!({"occurrence":child,"space":"world","translate":[1,0,0]})).is_err());
 }
 
+/// A chain with the given number of copies at each level, and one path to its last child.
+fn nested_scope(copies: &[usize]) -> (Session, Vec<u64>) {
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    let mut parent = 0;
+    let mut path = Vec::new();
+    for &n in copies {
+        let child = doc.add_component(None, parent).unwrap();
+        path.push(doc.occurrences.last().unwrap().id);
+        for _ in 1..n {
+            doc.add_occurrence(child, parent, solidcraft_doc::IDENTITY).unwrap();
+        }
+        parent = child;
+    }
+    (s, path)
+}
+
+#[test]
+fn occurrence_scope_counts_shared_children_past_the_display_limit() {
+    // Move and Delete ask whether the count exceeds one. An error loses that warning.
+    for n in [1, 2] {
+        let (s, path) = nested_scope(&[10, 10, 10, 10, 10, 10, n, 1]);
+        assert_eq!(s.occurrence_scope_count(&path).unwrap(), n * 1_000_000);
+        assert_eq!(s.occurrence_id_scope_count(path[0]).unwrap(), 1);
+    }
+}
+
+#[test]
+fn occurrence_scope_counts_paths_at_different_depths_and_each_matching_record() {
+    let (mut s, path) = nested_scope(&[2, 2, 1]);
+    let id = path[2];
+    let child = s.doc.occurrences.last().unwrap().clone();
+    s.doc_mut().add_occurrence(child.parent, 0, solidcraft_doc::IDENTITY).unwrap();
+    assert_eq!(s.occurrence_id_scope_count(id).unwrap(), 5); // 2 x 2, and one direct placement.
+    s.doc_mut().occurrences.push(child);
+    assert_eq!(s.occurrence_id_scope_count(id).unwrap(), 10);
+    s.doc_mut().occurrences.iter_mut().filter(|o| o.id == id).for_each(|o| o.parent = u64::MAX);
+    assert_eq!(s.occurrence_id_scope_count(id).unwrap(), 0);
+    assert!(s.occurrence_id_scope_count(u64::MAX).is_err());
+}
+
+#[test]
+fn occurrence_scope_saturates_only_shared_counts_and_keeps_the_depth_limit() {
+    let (mut s, path) = nested_scope(&[3; solidcraft_doc::MAX_PLACEMENT_DEPTH]);
+    // Each last occurrence is placed 3^63 times. Even a small count elsewhere stays exact.
+    assert_eq!(s.occurrence_id_scope_count(*path.last().unwrap()).unwrap(), usize::MAX);
+    assert_eq!(s.occurrence_id_scope_count(path[0]).unwrap(), 1);
+    let leaf = s.doc.occurrences.last().unwrap().component;
+    s.doc_mut().add_component(None, leaf).unwrap();
+    assert!(s.occurrence_id_scope_count(path[0]).is_err());
+    let (mut cyclic, path) = nested_scope(&[1, 1]);
+    let parent = cyclic.doc.occurrences[0].component;
+    cyclic.doc_mut().occurrences[1].component = parent;
+    assert!(cyclic.occurrence_id_scope_count(path[0]).is_err());
+}
+
 #[test]
 fn invalid_paths_are_atomic_for_session_state() {
     let mut s = Session::default();
