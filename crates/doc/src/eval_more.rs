@@ -5,7 +5,7 @@ use super::*;
 use crate::apply_point;
 use crate::lineage::{Lineage, Operand};
 use crate::sheet;
-use crate::{EmbossFace, RibEndMode};
+use crate::{EmbossFace, RibEndMode, RibExtension};
 use cad_geom::det::DetMath;
 use cad_geom::extrude::WallSection;
 use cad_geom::panel_drill;
@@ -712,6 +712,7 @@ fn walls_before_fitting(
         start_offset,
         end_mode,
         end_offset,
+        extension,
         sketch,
         curves,
         growth,
@@ -770,7 +771,7 @@ fn walls_before_fitting(
         }
         Ok((mode, amount))
     };
-    let ends = [read(*start_mode, start_offset)?, read(*end_mode, end_offset)?];
+    let ends = RibEnds { stops: [read(*start_mode, start_offset)?, read(*end_mode, end_offset)?], extend: *extend, extension: *extension };
     if let Some(growth) = growth {
         if *normal || *extend || *symmetric {
             return Err(DocError::Invalid("a custom rib direction cannot be combined with Normal, Extend ends or Symmetric".into()));
@@ -801,7 +802,7 @@ fn walls_before_fitting(
                 let point =
                     |p| ss.sketch.point(p).map(|p| ss.plane.to_world(p)).ok_or_else(|| DocError::Invalid(format!("missing endpoint of `{id}`")));
                 // The run the wall grows from, with the ends where they were asked to stop.
-                let path = rib_path(st, &ss, std::slice::from_ref(id), ends, false, false)?;
+                let path = rib_path(st, &ss, std::slice::from_ref(id), ends, None, false)?;
                 let run = match path.adjusted.as_deref() {
                     None => [point(*a)?, point(*b)?],
                     Some([(line, _)]) => [line.start(), line.end()].map(|p| ss.plane.to_world(p)),
@@ -824,7 +825,7 @@ fn walls_before_fitting(
     };
     let mut tools = Vec::new();
     for (i, g) in groups.iter().enumerate() {
-        let path = rib_path(st, &ss, g, ends, *extend, *normal && draft.angle != 0.0)?;
+        let path = rib_path(st, &ss, g, ends, (!*normal).then_some(t), *normal && draft.angle != 0.0)?;
         tools.push(if *normal {
             let draft = RibDraft { both_sides: normal_there, ..draft };
             // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
@@ -1130,12 +1131,24 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
     Ok((segs, drawn))
 }
 
+/// Where a rib asks its two ends to stop, and what it follows past them.
+#[derive(Clone, Copy)]
+struct RibEnds {
+    stops: [(RibEndMode, f64); 2],
+    /// Automatic ends run on to the body.
+    extend: bool,
+    extension: RibExtension,
+}
+
 /// A run in traversal order. Only the tool's pieces change, never the driving sketch.
 /// Both the depth probes and the exact outline use the same adjusted ends.
 struct RibPath {
     sources: Vec<(usize, bool)>,
     points: Vec<Vec2>,
     adjusted: Option<Vec<(Seg2, usize)>>,
+    /// The ends a draft in the sketch plane turns about: as sketched where Automatic ran one on
+    /// along its curve, `None` where they are the ends of `points`.
+    turns_about: Option<(Vec2, Vec2)>,
     extend: [bool; 2],
     fill: [bool; 2],
 }
@@ -1173,45 +1186,121 @@ fn exact_rib_segments(ss: &SolvedSketch, ids: &[String], link: f64, mut reversed
     Some(near)
 }
 
-fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMode, f64); 2], extend: bool, track_sources: bool) -> Result<RibPath> {
+/// The path of a rib or of one web wall with its ends where they were asked to stop. `in_plane` is
+/// the thickness of a wall that lies in the sketch plane, `None` for one along the normal.
+fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: RibEnds, in_plane: Option<f64>, track_sources: bool) -> Result<RibPath> {
     let mut sources = Vec::new();
-    let extend = ends.map(|(mode, _)| extend && mode == RibEndMode::Auto);
+    let RibEnds { stops, extend, extension } = ends;
+    let extend = stops.map(|(mode, _)| extend && mode == RibEndMode::Auto);
     // The wedge fill reaches past a tip to meet a nearby wall. Only Automatic
     // and a support in contact allow it to move the chosen stop.
-    let fill = ends.map(|(mode, gap)| mode == RibEndMode::Auto || mode == RibEndMode::Support && gap == 0.);
-    if ends.iter().all(|(mode, _)| matches!(mode, RibEndMode::Auto | RibEndMode::Sketch)) {
+    let fill = stops.map(|(mode, gap)| mode == RibEndMode::Auto || mode == RibEndMode::Support && gap == 0.);
+    let on_curve = extension == RibExtension::Curve;
+    // Along the tangent Automatic is run on by `extend_rib_ends`, with the wall it stands in.
+    let auto_on_curve = on_curve && in_plane.is_some() && extend.contains(&true);
+    if !auto_on_curve && stops.iter().all(|(mode, _)| matches!(mode, RibEndMode::Auto | RibEndMode::Sketch)) {
         let points = sample_chain(ss, ids, track_sources.then_some(&mut sources))?;
-        return Ok(RibPath { points, sources, adjusted: None, extend, fill });
+        return Ok(RibPath { points, sources, adjusted: None, turns_about: None, extend, fill });
     }
     let mut reversed = Vec::new();
     let path = exact_rib_segments(ss, ids, 1e-5, track_sources.then_some(&mut reversed))
         .ok_or_else(|| DocError::Invalid("the rib curves are not connected end to end".into()))?;
-    let trim = |(mode, offset), start| -> Result<f64> {
-        match mode {
-            RibEndMode::Auto | RibEndMode::Sketch => Ok(0.),
-            RibEndMode::Distance => Ok(offset),
-            RibEndMode::Support => {
-                let (at, along) = cad_geom::profile::path_end_ray(&ss.plane, &path, start)
-                    .ok_or_else(|| DocError::Invalid("a rib end needs an open path".into()))?;
-                let solids = st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
-                let distance = kernel::first_support_distance(solids, at, along)?.ok_or_else(|| {
-                    let end = if start { "start" } else { "end" };
-                    DocError::Invalid(format!("no support along the tangent at the {end} of the rib path"))
-                })?;
-                Ok(offset - distance)
+    let trims: [f64; 2] = [rib_end_trim(st, ss, &path, ends, in_plane, true)?, rib_end_trim(st, ss, &path, ends, in_plane, false)?];
+    if auto_on_curve && trims == [0.0; 2] && stops.iter().all(|(mode, _)| matches!(mode, RibEndMode::Auto | RibEndMode::Sketch)) {
+        // Both ends are straight, free or in the material already.
+        let points = sample_chain(ss, ids, track_sources.then_some(&mut sources))?;
+        return Ok(RibPath { points, sources, adjusted: None, turns_about: None, extend, fill });
+    }
+    // An end arc continued along its circle is lengthened itself. Everything else is as along the
+    // tangent, which for a line is the same.
+    let lengths = [(true, trims[0]), (false, trims[1])].map(|(start, trim)| {
+        let arc = on_curve && matches!(cad_geom::profile::path_end_curve(&path, start), Some(cad_geom::profile::PathEndCurve::Arc(_)));
+        if arc && trim < 0.0 { -trim } else { 0.0 }
+    });
+    let straight = [0, 1].map(|i| if lengths[i] > 0.0 { 0.0 } else { trims[i] });
+    let mut adjusted = cad_geom::profile::trim_open_path(&path, straight)
+        .ok_or_else(|| DocError::Invalid("the rib needs an open path longer than the two end trims".into()))?;
+    let mut turns_about = None;
+    if lengths != [0.0; 2] {
+        adjusted = cad_geom::profile::run_on_end_arcs(&adjusted, lengths)
+            .ok_or_else(|| DocError::Invalid("the continued arc of the rib path comes round to the rib's own other end".into()))?;
+        for (start, length) in [(true, lengths[0]), (false, lengths[1])] {
+            let Some((part, others)) = cad_geom::profile::run_on_part(&adjusted, start, length) else { continue };
+            if kernel::arc_meets_segments(&part, &others)?.is_some() {
+                return Err(DocError::Invalid(format!(
+                    "the arc at the {} of the rib path runs into the rib itself when it is continued that far; use the straight tangent or a shorter end",
+                    end_word(start)
+                )));
             }
         }
-    };
-    let [start, end] = ends;
-    let adjusted = cad_geom::profile::trim_open_path(&path, [trim(start, true)?, trim(end, false)?])
-        .ok_or_else(|| DocError::Invalid("the rib needs an open path longer than the two end trims".into()))?;
+        if let (Some((first, _)), Some((last, _)), Some((from, _)), Some((to, _))) = (path.first(), path.last(), adjusted.first(), adjusted.last()) {
+            turns_about = Some((if extend[0] { first.start() } else { from.start() }, if extend[1] { last.end() } else { to.end() }));
+        }
+    }
+    // A wall that was run on into the material meets the corner there, as an Automatic end does.
+    let extend = [0, 1].map(|i| extend[i] || in_plane.is_some() && fill[i] && lengths[i] > 0.0);
     let points = chain_samples(adjusted.iter().map(|(seg, _)| seg))?;
     if track_sources {
         for (seg, index) in &adjusted {
             sources.extend(std::iter::repeat_n((*index, reversed[*index]), chord_count(seg)));
         }
     }
-    Ok(RibPath { points, sources, adjusted: Some(adjusted), extend, fill })
+    Ok(RibPath { points, sources, adjusted: Some(adjusted), turns_about, extend, fill })
+}
+
+fn end_word(start: bool) -> &'static str {
+    if start { "start" } else { "end" }
+}
+
+/// How much of the path one of its ends gives up, negative where the end goes on by that much: along
+/// its tangent, or along its own curve for a rib that continues it. Zero for an Automatic end that
+/// `extend_rib_ends` runs on.
+fn rib_end_trim(st: &ModelState, ss: &SolvedSketch, path: &[(Seg2, usize)], ends: RibEnds, in_plane: Option<f64>, start: bool) -> Result<f64> {
+    use cad_geom::profile::{PathEndCurve, path_end_curve, path_end_ray};
+    let open = || DocError::Invalid("a rib end needs an open path".into());
+    let (mode, offset) = if start { ends.stops[0] } else { ends.stops[1] };
+    let solids = || st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
+    let tangent = || -> Result<Option<f64>> {
+        let (at, along) = path_end_ray(&ss.plane, path, start).ok_or_else(open)?;
+        Ok(kernel::first_support_distance(solids(), at, along)?)
+    };
+    let free = || {
+        DocError::Invalid(format!(
+            "the curve at the {} of the rib path has no continuation of its own: only a line or a circular arc has one; use the straight tangent",
+            end_word(start)
+        ))
+    };
+    let curve = if ends.extension == RibExtension::Curve { path_end_curve(path, start).ok_or_else(open)? } else { PathEndCurve::Line };
+    match (mode, curve) {
+        (RibEndMode::Sketch, _) => Ok(0.),
+        (RibEndMode::Distance, PathEndCurve::Free) if offset < 0. => Err(free()),
+        (RibEndMode::Distance, _) => Ok(offset),
+        (RibEndMode::Auto, _) if !(ends.extend && in_plane.is_some()) => Ok(0.),
+        (RibEndMode::Auto, PathEndCurve::Line) => Ok(0.),
+        (RibEndMode::Support, PathEndCurve::Line) => {
+            let distance =
+                tangent()?.ok_or_else(|| DocError::Invalid(format!("no support along the tangent at the {} of the rib path", end_word(start))))?;
+            Ok(offset - distance)
+        }
+        (_, PathEndCurve::Free) => {
+            // An end already in contact is not lengthened.
+            if tangent()? == Some(0.) { Ok(offset) } else { Err(free()) }
+        }
+        // A whole circle has no ends to run on.
+        (_, PathEndCurve::Arc(rest)) if rest.length() <= 1e-3 * (1.0 + rest.start().dist(rest.point_at(0.5))) => Err(open()),
+        (_, PathEndCurve::Arc(rest)) => {
+            // In the plane an end in contact goes on until both faces of the wall are in the
+            // material, as one along the tangent does.
+            let seat = in_plane.filter(|_| offset == 0.);
+            let distance = kernel::arc_to_support(solids(), &ss.plane, &rest, seat)?.ok_or_else(|| {
+                DocError::Invalid(format!(
+                    "the arc at the {} of the rib path meets no support when it is continued round its circle; use the straight tangent, or end it at the sketch or a distance",
+                    end_word(start)
+                ))
+            })?;
+            Ok(offset - distance)
+        }
+    }
 }
 
 /// Exact probes normally use the B-rep. Imported mesh bodies, and exact queries that
@@ -1412,7 +1501,7 @@ fn rib_tool(
     symmetric: bool,
     draft: RibDraft,
 ) -> Result<(Traced, Vec2)> {
-    let RibPath { points: mut pts, adjusted, extend, fill, .. } = path;
+    let RibPath { points: mut pts, adjusted, turns_about, extend, fill, .. } = path;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
@@ -1468,7 +1557,7 @@ fn rib_tool(
     let narrows = if reverse { n * -1.0 } else { n };
     let finish = |body: Body, region: &Region2, both: bool| {
         let profile = crate::lineage::ProfileRoles::swept(Some(ss), Some(region));
-        let ends = drawn.ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
+        let ends = turns_about.or(drawn).ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
         Ok((draft.wall(body, &profile, &ss.plane, WallSection::Path { ends, direction: n, reverse }, both)?, narrows))
     };
     // From each point of the curves, across the plane until the body begins (or `depth`);

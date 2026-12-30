@@ -3,6 +3,9 @@ use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
 use solidcraft_ui_intent::form::Quantity;
 
+/// The row that chooses what a lengthened end of a Rib or Web follows.
+pub(super) const RIB_EXTENSION: &str = "extension";
+
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     Some(match &mut d.kind {
@@ -54,6 +57,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             start_offset,
             end_mode,
             end_offset,
+            keep_curve,
             symmetric,
             ..
         } => {
@@ -99,6 +103,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             if has_distance {
                 fields.push(Field::hint("distance_sign", tr!("ui.rib_distance_sign")));
             }
+            // `dialogs_dense` leaves this out while no end is lengthened.
+            fields.push(
+                Field::binary(RIB_EXTENSION, "ui.rib_extension", keep_curve, ["ui.continuity_tangent", "ui.rib_extension_curve"])
+                    .with_help(tr!("ui.rib_extension_tip")),
+            );
             fields.extend([
                 Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
                 Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none"))

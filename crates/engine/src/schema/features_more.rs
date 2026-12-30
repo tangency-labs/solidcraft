@@ -82,6 +82,21 @@ fn rib_end_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RibEndParam>, 
     RibEndParam::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(keyword)).map(Some)
 }
 
+/// What an end that is lengthened follows: its straight tangent, or its own curve. An arc keeps its
+/// centre and radius to the first contact. A free-form end can't be continued.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RibExtensionParam {
+    Tangent,
+    Curve,
+}
+
+// A keyword only, as `rib_end_mode` reads one. Left out and null are the default.
+fn rib_extension<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RibExtensionParam>, D::Error> {
+    let Some(keyword) = Option::<String>::deserialize(d)? else { return Ok(None) };
+    RibExtensionParam::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(keyword)).map(Some)
+}
+
 /// A unitless vector, or a construction reference whose straightness is checked
 /// against the current model when the feature evaluates.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -168,6 +183,10 @@ pub struct RibParams {
     #[serde(default, deserialize_with = "blank_or_length")]
     #[schemars(schema_with = "blank_or_length_schema")]
     pub end_offset: Option<LengthExpr>,
+    /// How an end goes on where `extend`, a negative distance or a support lengthens it. Default:
+    /// tangent.
+    #[serde(default, deserialize_with = "rib_extension")]
+    pub extension: Option<RibExtensionParam>,
     /// Default true: across the plane, the wall's side along its curves follows them exactly,
     /// one face per spline or ellipse (and the far side too with a depth the part does not cut
     /// short). False: both sides follow samples of the curves, as ribs saved before it keep.

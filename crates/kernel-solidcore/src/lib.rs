@@ -386,6 +386,8 @@ pub use body::ShapeLimit;
 pub use body::SketchPlane;
 pub use body::SurfaceKind;
 pub use body::Unshaped;
+pub use body::arc_meets_segments;
+pub use body::arc_to_support;
 pub use body::colour_name;
 pub use body::display_tolerance;
 pub use body::first_support_distance;

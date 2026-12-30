@@ -2324,7 +2324,15 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         d.mode_drafts.kept_shape = crate::dialogs_surface::KeptShape::of(&d.extra, selection::items(&d.inputs, 0).len());
     }
     let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
-    if let Some(fields) = super::tool_definitions::fields(d) {
+    let rib_curve = super::rib_lengthens_a_curve(app, d);
+    if let Some(mut fields) = super::tool_definitions::fields(d) {
+        // What a lengthened end follows is a choice only where it is curved.
+        fields.retain(|field| field.id != super::tool_definitions::RIB_EXTENSION || rib_curve.is_some());
+        for field in &mut fields {
+            if field.id == super::tool_definitions::RIB_EXTENSION {
+                field.enabled = rib_curve == Some(true);
+            }
+        }
         let mut enter = render(host, fields);
         scale_type_switched(&mut d.kind, scale_was_per_axis);
         if let Kind::Rib { direction, .. } = &d.kind {

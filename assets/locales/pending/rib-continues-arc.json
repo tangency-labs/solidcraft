@@ -1,0 +1,45 @@
+{
+  "ar": {
+    "ui.rib_extension": "التمديد على امتداد",
+    "ui.rib_extension_curve": "المنحنى",
+    "ui.rib_extension_tip": "يمتد المماس مستقيمًا من النهاية. يحافظ المنحنى على مركز القوس ونصف قطره حتى أول تلامس."
+  },
+  "de": {
+    "ui.rib_extension": "Verlängern entlang",
+    "ui.rib_extension_curve": "Kurve",
+    "ui.rib_extension_tip": "Tangential läuft am Ende gerade weiter. Kurve behält Mittelpunkt und Radius eines Bogens bis zum ersten Kontakt."
+  },
+  "en": {
+    "ui.rib_extension": "Extend along",
+    "ui.rib_extension_curve": "Curve",
+    "ui.rib_extension_tip": "Tangent runs straight on from the end. Curve keeps an arc's center and radius up to the first contact."
+  },
+  "en-GB": {
+    "ui.rib_extension_tip": "Tangent runs straight on from the end. Curve keeps an arc's centre and radius up to the first contact."
+  },
+  "he": {
+    "ui.rib_extension": "הארכה לאורך",
+    "ui.rib_extension_curve": "עקומה",
+    "ui.rib_extension_tip": "משיק ממשיך ישר מהקצה. עקומה שומרת על מרכז הקשת ורדיוסה עד למגע הראשון."
+  },
+  "ja": {
+    "ui.rib_extension": "延長の形状",
+    "ui.rib_extension_curve": "曲線",
+    "ui.rib_extension_tip": "「接線」は端からまっすぐ延長します。「曲線」は最初に接触するまで円弧の中心と半径を保ちます。"
+  },
+  "ko": {
+    "ui.rib_extension": "연장 형태",
+    "ui.rib_extension_curve": "곡선",
+    "ui.rib_extension_tip": "접선은 끝에서 곧게 이어집니다. 곡선은 처음 닿을 때까지 호의 중심과 반지름을 유지합니다."
+  },
+  "vi": {
+    "ui.rib_extension": "Kéo dài theo",
+    "ui.rib_extension_curve": "Đường cong",
+    "ui.rib_extension_tip": "Tiếp tuyến chạy thẳng từ đầu mút. Đường cong giữ nguyên tâm và bán kính của cung đến điểm chạm đầu tiên."
+  },
+  "zh": {
+    "ui.rib_extension": "延伸方式",
+    "ui.rib_extension_curve": "曲线",
+    "ui.rib_extension_tip": "“相切”从端点沿直线延伸。“曲线”保持圆弧的圆心和半径，直到首次接触。"
+  }
+}

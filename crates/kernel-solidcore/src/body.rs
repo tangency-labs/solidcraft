@@ -1,7 +1,7 @@
 use cad_geom::det::DetMath;
 use solidcore_ops::form_clearance;
-use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
+use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel_api::BodyQueries as _;
@@ -6159,6 +6159,14 @@ impl Body {
         QueriesOf::new(self).face_hits_by_ray(origin, direction)
     }
 
+    /// The lengths along the circular arc `arc`, drawn on `plane` and moved by `level` along its
+    /// normal, at which it meets a face, in order ([`solidcore_ops::Body::arc_contacts`]): exact,
+    /// no mesh.
+    fn arc_contacts(&self, plane: &Plane, level: f64, arc: &Seg2) -> Result<Vec<f64>> {
+        let form = self.exact_form("faces along an arc")?;
+        crate::watch::under_stop(|| form.0.arc_contacts(plane, level, arc)).map_err(|e| ops_failure("faces along an arc", e))
+    }
+
     /// Many rays and points asked of this body in a row, each as [`Body::face_hits_by_ray`] and
     /// [`Body::classify_point`] answer it.
     pub fn queries(&self) -> Box<dyn solidcraft_kernel_api::BodyQueries + '_> {
@@ -7856,6 +7864,56 @@ pub fn first_support_distance<'a>(solids: impl IntoIterator<Item = &'a Body>, or
         |body, point| body.classify_point(point).map(|class| class == PointClass::Outside),
         |body, at, along| body.face_hits_by_ray(at, along).map(|hits| hits.into_iter().map(|hit| hit.distance)),
     )
+}
+
+/// How far a path runs on along the circular arc `arc`, drawn on `plane`, to the first solid it
+/// meets: zero when it is already in contact, `None` where it meets none. With `wall`, the
+/// thickness of a wall standing to both sides of the plane, on from there until both of the wall's
+/// faces are in the material ([`solidcore_ops::measure::seated_run`]).
+///
+/// # Errors
+/// A solid refused the classification or the arc query, or `arc` is no arc.
+pub fn arc_to_support<'a>(solids: impl IntoIterator<Item = &'a Body>, plane: &Plane, arc: &Seg2, wall: Option<f64>) -> Result<Option<f64>> {
+    let solids: Vec<&Body> = solids.into_iter().collect();
+    let origin = plane.to_world(arc.start());
+    let first = solidcore_ops::measure::first_support(
+        solids.iter().copied(),
+        |body| body.classify_point(origin).map(|class| class == PointClass::Outside),
+        |body| body.arc_contacts(plane, 0.0, arc),
+    )?;
+    let (Some(first), Some(wall)) = (first.filter(|d| *d > 0.0), wall) else { return Ok(first) };
+    let mut contacts = Vec::new();
+    for body in &solids {
+        for level in [0.0, 0.5 * wall, -0.5 * wall] {
+            contacts.extend(body.arc_contacts(plane, level, arc)?);
+        }
+    }
+    let length = arc.length();
+    let seated = |along: f64| -> Result<bool> {
+        let at = plane.to_world(arc.point_at((along / length).min(1.0)));
+        for side in [0.5, -0.5] {
+            let q = at + plane.normal() * (side * wall);
+            let mut held = false;
+            for body in &solids {
+                held = held || body.classify_point(q)? != PointClass::Outside;
+            }
+            if !held {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    solidcore_ops::measure::seated_run(first, contacts, wall, seated).map(Some)
+}
+
+/// The length along the circular arc `arc` to the first place it meets one of `others`, segments
+/// of the same plane ([`solidcore_ops::measure::first_arc_segment_contact`]). `None` where it
+/// meets none.
+///
+/// # Errors
+/// `arc` is no arc, or the kernel's failure.
+pub fn arc_meets_segments(arc: &Seg2, others: &[Seg2]) -> Result<Option<f64>> {
+    solidcore_ops::measure::first_arc_segment_contact(arc, others).map_err(|e| ops_failure("where an arc meets a path", e))
 }
 
 /// Whether a run supported just inside a curve leaves the part at its tip.

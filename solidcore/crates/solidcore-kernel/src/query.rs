@@ -5,6 +5,7 @@
 //! `SmTopologyTraverser` in `source/SMLib`, and `SM_API/SmApiQueries`.
 
 pub mod api_queries;
+pub mod arc_contacts;
 pub mod boundary_points;
 pub mod brep;
 pub mod circle_edge;
