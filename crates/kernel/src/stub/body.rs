@@ -8,6 +8,9 @@
 use std::sync::{Arc, OnceLock};
 
 use cad_geom::det::DetMath;
+use solidcraft_kernel_api::body_values::UseCurveInfo;
+use solidcraft_kernel_api::curves::Curve;
+use solidcraft_kernel_api::exchange::Surface;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
@@ -456,6 +459,23 @@ impl Body {
     #[must_use]
     pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
         unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
+    }
+
+    /// The distances of many points to the nearest face: refused, the stub has no kernel to
+    /// measure them.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn surface_distances(&self, _points: &[Vec3], _slack: f64) -> Result<Vec<Option<(f64, Option<bool>)>>> {
+        refused("Body::surface_distances")
+    }
+
+    /// Whether many points lie in the material: refused, the stub has no kernel to tell.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn material_at_points(&self, _points: &[Vec3], _clear: &[f64]) -> Result<Vec<Option<bool>>> {
+        refused("Body::material_at_points")
     }
 
     /// The face's plane, when it is planar; none (counted) in the stub build.
@@ -1359,7 +1379,7 @@ impl Body {
     ///
     /// # Errors
     /// Always: the stub's refusal.
-    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+    pub fn area_samples(&self, _spacing: f64, _max: usize, _part: solidcraft_kernel_api::AreaPart) -> Result<solidcraft_kernel_api::AreaSamples> {
         refused("Body::area_samples")
     }
 
@@ -1405,6 +1425,35 @@ impl Body {
     #[must_use]
     pub fn edge_curve_kind(&self, edge: usize) -> EdgeCurveKind {
         self.edge_curve(edge).map_or_else(|| unanswered("Body::edge_curve_kind", EdgeCurveKind::Other), |c| c.kind())
+    }
+
+    /// Inspect the curve, optional parameter form and interval given by the kernel.
+    pub fn with_edge_exact<T>(&self, edge: usize, read: impl FnOnce(&Curve, Option<&Curve>, [f64; 2]) -> T) -> Option<T> {
+        let exact = self.edge_exact(edge)?;
+        Some(read(&exact.curve, exact.form.as_ref(), exact.interval))
+    }
+
+    /// Inspect the surface and optional parameter form given by the kernel.
+    pub fn with_face_exact<T>(&self, face: usize, read: impl FnOnce(&Surface, Option<&Surface>) -> T) -> Option<T> {
+        let exact = self.face_exact(face)?;
+        Some(read(&exact.surface, exact.form.as_ref()))
+    }
+
+    /// The kernel's description of one UV curve in face topology order, if available.
+    #[must_use]
+    pub fn use_curve_info(&self, face: usize, loop_index: usize, use_index: usize) -> Option<UseCurveInfo> {
+        let id = self.numbered()?.1.face_id(face)?;
+        guard("edge use curve", || Ok(self.held.use_curve_info(id, loop_index, use_index))).ok()?
+    }
+
+    /// The kernel's UV point for this use at the supplied edge parameter, if available.
+    #[must_use]
+    pub fn use_curve_uv(&self, face: usize, loop_index: usize, use_index: usize, parameter: f64) -> Option<[f64; 2]> {
+        if !parameter.is_finite() {
+            return None;
+        }
+        let id = self.numbered()?.1.face_id(face)?;
+        guard("edge use UV", || Ok(self.held.use_curve_uv(id, loop_index, use_index, parameter))).ok()?
     }
 
     /// Face `face`'s loops with each use's pcurve: no kernel gives pcurves, so the stub build
@@ -1491,7 +1540,7 @@ impl Body {
     /// Whether blends made in one call on `before` kept to their copies: never in the stub
     /// build, so the copies are blended one by one.
     #[must_use]
-    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>]) -> bool {
+    pub fn blends_kept_apart_from(&self, _before: &Body, _copies: &[Vec<Vec3>], _reach: Option<f64>) -> bool {
         unanswered("Body::blends_kept_apart_from", false)
     }
 
@@ -2590,6 +2639,30 @@ pub fn point_farthest(_p: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
 /// # Errors
 /// Always, in the stub build.
 pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
+    refused("closest point")
+}
+
+/// The points of `path` and of `body`'s members `to` closest to each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_closest(_path: &[crate::PathSeg], _body: &Body, _to: Members) -> Result<Option<BodyDistance>> {
+    refused("closest point")
+}
+
+/// The points of two paths closest to each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn paths_closest(_a: &[crate::PathSeg], _b: &[crate::PathSeg]) -> Result<BodyDistance> {
+    refused("closest point")
+}
+
+/// The point of `path` closest to `p`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_point_closest(_path: &[crate::PathSeg], _p: Vec3) -> Result<BodyDistance> {
     refused("closest point")
 }
 

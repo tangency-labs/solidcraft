@@ -5997,7 +5997,7 @@ fn a_body_stitched_from_its_faces_says_which_chords_were_read_as_arcs() {
     let faces = solidcore_step::topology::read_faces_with(&ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
     let said = |returned: Vec<u64>| -> Vec<String> {
         let notes = repaired_alone(&faces, &returned).into_iter();
-        notes.map(|(Note::Repaired(m) | Note::LeftOut(m) | Note::NotSewn(m))| m).collect()
+        notes.map(|(Note::Repaired(m) | Note::LeftOut(m) | Note::NotSewn(m) | Note::NeedsRepair(m))| m).collect()
     };
     let arcs = |n: usize| vec![format!("{n} straight edges across a cylinder read as the arcs they are the chords of")];
     assert_eq!(said(faces.iter().map(|f| f.face).collect()), arcs(4));
@@ -14953,6 +14953,42 @@ fn a_kept_import_keeps_each_bodys_material() {
     assert_eq!(materials(&kept), materials(&read));
 }
 
+/// A kept import keeps the names the file gives its colours, as a fresh read does: a body
+/// colour's, with and without face colours beside it, and a face colour's; a colour with no name
+/// keeps none (#33468). So do the parts its check healed.
+#[test]
+fn a_kept_import_keeps_the_names_of_the_files_colours() {
+    let at = |x: f64| box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 10.0)).unwrap();
+    let face = |face, color, name: Option<&str>| crate::FacePaint { face, color, opacity: 1.0, name: name.map(str::to_owned) };
+    let paint = |name: Option<&str>, faces| Some(crate::Paint { opacity: 1.0, faces, name: name.map(str::to_owned), layer: None });
+    let solid = at(0.0).with_color(Some([0.75, 0.25, 0.125])).with_paint(paint(Some("Brick red"), Vec::new()));
+    let mixed = at(20.0)
+        .with_color(Some([0.125, 0.25, 0.75]))
+        .with_paint(paint(Some("Deep blue"), vec![face(1, [0.875, 0.75, 0.125], Some("Mustard")), face(4, [0.5, 0.5, 0.5], None)]));
+    let plain = at(40.0);
+    let read = step_import(&step_export(&[&solid, &mixed, &plain], "kept colours").unwrap()).unwrap();
+    let paints = |imp: &StepImport| imp.bodies.iter().map(|b| b.body.paint().cloned()).collect::<Vec<_>>();
+    let names = |paint: &Option<crate::Paint>| {
+        let faces = paint.iter().flat_map(|p| &p.faces).map(|f| f.name.clone()).collect::<Vec<_>>();
+        (paint.as_ref().and_then(|p| p.name.clone()), faces)
+    };
+    let fresh = paints(&read);
+    assert_eq!(names(&fresh[0]), (Some("Brick red".into()), Vec::new()));
+    assert_eq!(names(&fresh[1]).0, Some("Deep blue".into()));
+    assert!(names(&fresh[1]).1.contains(&Some("Mustard".into())) && names(&fresh[1]).1.contains(&None), "{:?}", fresh[1]);
+    assert_eq!(names(&fresh[2]), (None, Vec::new()));
+    let bytes = super::store::encode(&read).unwrap();
+    assert_eq!(paints(&super::store::decode(&bytes).unwrap()), fresh);
+    assert_eq!(paints(&super::store::decode_serial(&bytes).unwrap()), fresh);
+
+    let mut healed = read.clone();
+    let heal = HealedBody { index: 1, body: read.bodies[1].body.clone(), face_origin: vec![11; 6], face_source: vec![0, 1, 2, 3, 4, 5] };
+    healed.report.checks = ImportChecks::ended_for_tests(Vec::new(), vec![heal]);
+    let kept = super::store::decode(&super::store::encode(&healed).unwrap()).unwrap();
+    let heals = kept.report.checks.heals().expect("the healed part comes back");
+    assert_eq!(heals.bodies()[0].body.paint().cloned(), fresh[1]);
+}
+
 /// solidcore#3653: what the import found of a part's record (SMLib's check of it, and the heals
 /// tried on it that kept nothing) is kept with the import and comes back with it, so Repair Part
 /// on a kept import takes it instead of running the same check and heals again.
@@ -14968,6 +15004,33 @@ fn a_kept_import_comes_back_knowing_its_parts_check_and_heals() {
     assert_eq!(crate::validation::known_check(back), Some(check));
     assert_eq!(crate::validation::tried(back), crate::validation::tried(body));
     assert_eq!(crate::validation::failing_check(back).unwrap(), crate::validation::failing_check(body).unwrap());
+}
+
+/// A solid whose faces are sewn because SMLib refuses it whole, and whose sewn body fails SMLib's
+/// check, is one import however it is read: outside an evaluation (it was refused there, "no
+/// bodies"), inside one under each mode (each feature left the check to its end, where it failed
+/// the import), and kept, which sews nothing (it came back without a word of the check). It has
+/// its twelve faces, and says it came in as surfaces and needs repair.
+#[test]
+fn a_solid_sewn_from_its_faces_is_the_same_import_however_it_is_read() {
+    let text = include_str!("../../../../tests/step-regressions/two_prisms_overlapping_at_an_edge.step");
+    let read = step_import(text).unwrap();
+    assert_eq!(read.bodies.len(), 1, "{:?}", read.warnings);
+    assert_eq!((read.bodies[0].file_faces, read.bodies[0].body.face_count()), (12, 12), "{:?}", read.warnings);
+    let kinds: Vec<IssueKind> = read.report.issues.iter().map(|i| i.kind).collect();
+    assert_eq!(kinds, [IssueKind::ImportedAsSurfaces, IssueKind::NeedsRepair], "{:?}", read.warnings);
+    let detail = &read.report.issues[1].detail;
+    assert!(detail.starts_with("solid 'Two prisms': needs repair before it can be modelled: SMLib's check fails it: "), "{detail}");
+    // the corner written 0.005 mm off its edges: their ends do not meet there
+    assert!(detail.contains("Gap between edge endPoints exceeds tolerance"), "{detail}");
+    let want = import_fingerprint(&read);
+    for mode in [crate::Validation::EachFeature, crate::Validation::EachStep, crate::Validation::Off] {
+        let (again, left) = crate::validating(mode, || step_import(text));
+        assert!(!left, "{mode:?}: the read leaves no check to the end of its feature");
+        assert_eq!(import_fingerprint(&again.unwrap()), want, "{mode:?}");
+    }
+    let kept = super::store::decode(&super::store::encode(&read).unwrap()).unwrap();
+    assert_eq!(import_fingerprint(&kept), want, "kept");
 }
 
 /// What an import's check found and healed is kept with it, and comes back as the check's run,
@@ -16501,6 +16564,8 @@ fn a_part_healed_of_a_narrow_side_takes_a_cut() {
     for (from, to, left) in [(v(8.0, 3.0, -2.0), v(12.0, 7.0, 8.0), 920.0), (v(18.0, -1.0, 2.0), v(22.0, 3.0, 12.0), 982.0)] {
         let tool = box_solid(from, to).unwrap();
         let cut = boolean(&bodies[0].body, &tool, BoolOp::Cut).unwrap().expect("a body is left");
+        // (what refuses a feature's result in the program: the cut alone does not check it)
+        crate::validation::check_kept(&cut).unwrap();
         let volume = measure(&cut).unwrap().volume;
         assert!((volume - left).abs() < 0.05, "{volume}, not {left}");
     }
@@ -16526,6 +16591,134 @@ fn a_sound_narrow_side_stays() {
         let (bodies, issues) = healed_import(&block_with_a_narrow_side_off_its_top(leg, off, 1e-3));
         assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair && !i.detail.contains("made one edge")), "{leg} {off}: {issues:?}");
         assert_eq!(bodies[0].body.face_count(), 7, "{leg} {off}");
+    }
+}
+
+/// A roof of five flat faces, 2 mm and `ridge` by 20 mm and 8 mm high, in a file that states 0.01 mm. Its
+/// ridge is an edge `ridge` mm long, on both its faces. The slanted edge from the origin to it is bent: its
+/// middle lies 0.99 `bend` mm off the steep end face and a quarter of `bend` off the other, to the side its
+/// end moves to when the ridge is made a point where `bend` is positive. A base edge bends 0.003 mm out of
+/// its line, 0.0019 mm off its slanted face, so the file is read as stated and not finer.
+fn roof_with_a_tiny_ridge(ridge: f64, bend: f64) -> String {
+    use std::fmt::Write as _;
+    let corners = [[0.0, 0.0, 0.0], [2.0 + ridge, 0.0, 0.0], [2.0 + ridge, 20.0, 0.0], [0.0, 20.0, 0.0], [1.0, 10.0, 8.0], [1.0 + ridge, 10.0, 8.0]];
+    let mut s = String::new();
+    let mut next = 100u64;
+    let mut add = |line: String| {
+        next += 1;
+        let _ = writeln!(s, "#{next}={line};");
+        next
+    };
+    let xyz = |p: [f64; 3]| format!("({:.17E},{:.17E},{:.17E})", p[0], p[1], p[2]);
+    let minus = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let vertices = corners.map(|p| {
+        let point = add(format!("CARTESIAN_POINT('',{})", xyz(p)));
+        add(format!("VERTEX_POINT('',#{point})"))
+    });
+    // into the roof from both its faces
+    let inwards = [8.0, 0.8, -2.0f64];
+    let long = inwards.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mut edges = std::collections::HashMap::new();
+    let mut faces = Vec::new();
+    for cycle in [vec![0, 3, 2, 1], vec![0, 1, 5, 4], vec![1, 2, 5], vec![2, 3, 4, 5], vec![3, 0, 4]] {
+        let mut uses = Vec::new();
+        for (k, &a) in cycle.iter().enumerate() {
+            let z = cycle[(k + 1) % cycle.len()];
+            let (lo, hi) = (a.min(z), a.max(z));
+            let edge = *edges.entry((lo, hi)).or_insert_with(|| {
+                let (p, d) = (corners[lo], minus(corners[hi], corners[lo]));
+                let push = match (lo, hi) {
+                    (0, 4) => Some(inwards.map(|x| x / long * bend * 4.0 / 3.0)),
+                    (2, 3) => Some([0.0, 4e-3, 0.0]),
+                    _ => None,
+                };
+                let curve = if let Some(push) = push {
+                    let at = [(0.0, 0.0), (1.0 / 3.0, 1.0), (2.0 / 3.0, 1.0), (1.0, 0.0)];
+                    let poles = at.map(|(t, by)| {
+                        let q = [0, 1, 2].map(|i| p[i] + t * d[i] + by * push[i]);
+                        format!("#{}", add(format!("CARTESIAN_POINT('',{})", xyz(q))))
+                    });
+                    add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", poles.join(",")))
+                } else {
+                    let point = add(format!("CARTESIAN_POINT('',{})", xyz(p)));
+                    let along = add(format!("DIRECTION('',{})", xyz(d)));
+                    let vector = add(format!("VECTOR('',#{along},1.)"));
+                    add(format!("LINE('',#{point},#{vector})"))
+                };
+                add(format!("EDGE_CURVE('',#{},#{},#{curve},.T.)", vertices[lo], vertices[hi]))
+            });
+            uses.push(format!("#{}", add(format!("ORIENTED_EDGE('',*,*,#{edge},{})", if a == lo { ".T." } else { ".F." }))));
+        }
+        let x = minus(corners[cycle[1]], corners[cycle[0]]);
+        let normal = cross(x, minus(corners[cycle[cycle.len() - 1]], corners[cycle[0]]));
+        let point = add(format!("CARTESIAN_POINT('',{})", xyz(corners[cycle[0]])));
+        let normal = add(format!("DIRECTION('',{})", xyz(normal)));
+        let x = add(format!("DIRECTION('',{})", xyz(x)));
+        let place = add(format!("AXIS2_PLACEMENT_3D('',#{point},#{normal},#{x})"));
+        let plane = add(format!("PLANE('',#{place})"));
+        let around = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{around},.T.)"));
+        faces.push(format!("#{}", add(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))));
+    }
+    let shell = add(format!("CLOSED_SHELL('',({}))", faces.join(",")));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('Block',#{shell})"));
+    let mut text = format!("{HEAD}{s}#1={MILLIMETRES};\n#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n");
+    text += "#3=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-2),#1,'distance_accuracy_value','');\n";
+    text += "#4=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#3))GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2))REPRESENTATION_CONTEXT('',''));\n";
+    text += &format!("#5=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#{solid}),#4);\n");
+    text + TAIL
+}
+
+/// #42664: a part with a tiny edge between two normal faces failed SMLib's check, and every cut that left
+/// that edge refused, where an edge beside it lay a little off its faces. It comes in with that edge made a
+/// point now, and the import says so; every face stays.
+#[test]
+fn a_tiny_edge_beside_a_loose_one_is_made_a_point() {
+    for (ridge, bend) in [(4.6e-3, 2.2e-3), (4.6e-3, 3e-3), (4.95e-3, 2.2e-3), (3e-3, 2.4e-3), (3e-3, 3e-3)] {
+        let text = roof_with_a_tiny_ridge(ridge, bend);
+        {
+            let _off = crate::heal_preference_for_tests(false);
+            let (_, issues) = healed_import(&text);
+            assert!(issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), "{ridge} {bend}: {issues:?}");
+        }
+        let (bodies, issues) = healed_import(&text);
+        assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{ridge} {bend}: {issues:?}");
+        assert!(issues.iter().any(|i| i.kind == IssueKind::Repaired && i.detail.contains("made a point")), "{ridge} {bend}: {issues:?}");
+        let body = &bodies[0].body;
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (5, 8, 5));
+        assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed);
+        let volume = measure(body).unwrap().volume;
+        assert!((volume - 320.0 / 3.0).abs() < 0.6, "{ridge} {bend}: {volume}");
+        let most = body.record().edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+        assert!(most < 0.03, "{ridge} {bend}: an edge holds {most}");
+    }
+}
+
+/// The part of #42664 takes a cut far from where its tiny edge was, and one right there.
+#[test]
+fn a_part_healed_of_a_tiny_edge_takes_a_cut() {
+    let (bodies, _) = healed_import(&roof_with_a_tiny_ridge(4.6e-3, 2.2e-3));
+    let whole = measure(&bodies[0].body).unwrap().volume;
+    let v = Vec3::new;
+    for (from, to, gone) in [(v(0.8, 2.0, -1.0), v(1.2, 4.0, 1.0), 0.8), (v(0.5, 9.0, 7.0), v(1.5, 11.0, 9.0), 0.2022)] {
+        let tool = box_solid(from, to).unwrap();
+        let cut = boolean(&bodies[0].body, &tool, BoolOp::Cut).unwrap().expect("a body is left");
+        // (what refuses a feature's result in the program: the cut alone does not check it)
+        crate::validation::check_kept(&cut).unwrap();
+        let volume = measure(&cut).unwrap().volume;
+        assert!((whole - volume - gone).abs() < 2e-3, "{} went, not {gone}", whole - volume);
+    }
+}
+
+/// Where the edges beside a tiny one hold enough as they are, the heal that grows no tolerance makes it a
+/// point, as before.
+#[test]
+fn a_tiny_edge_whose_neighbours_hold_enough_needs_no_more_tolerance() {
+    for bend in [-2.2e-3, 0.0, 1e-3] {
+        let (bodies, issues) = healed_import(&roof_with_a_tiny_ridge(4.6e-3, bend));
+        assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair && !i.detail.contains("made a point (")), "{bend}: {issues:?}");
+        assert_eq!((bodies[0].body.face_count(), bodies[0].body.edge_count()), (5, 8), "{bend}");
     }
 }
 

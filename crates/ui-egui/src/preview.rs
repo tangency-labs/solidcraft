@@ -18,8 +18,8 @@
 //!
 //! A combine, whose tools already exist, shows its result selected: a join as the joined body,
 //! a cut with its tools red, an intersect with the tools' material it drops yellow.
-//! A Mirror of bodies shows its copies as green see-through ghosts, joined or not, and says
-//! whether a copy meets the body it was made from: the dialog sets its operation from that.
+//! A Mirror shows separate or touching copies as green see-through ghosts. When the plane crosses a body,
+//! Join shows the resulting solid, including any recess the union fills.
 
 use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
@@ -31,6 +31,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::Session;
+use solidcraft_engine::cmd::MirrorContact;
 use solidcraft_engine::doc::progress::Progress;
 use solidcraft_engine::doc::{IDENTITY, ModelBody, ModelState};
 use solidcraft_engine::geom::{Aabb3, Mesh, Ring};
@@ -1862,7 +1863,18 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
         return WorkerResult::settled(job);
     }
     if let Some(p) = mirror_of(cmds) {
-        return compute_mirror_outcome(s, p, colors);
+        // The reflected body alone can look like a second pocket where Join actually
+        // fills the first. Evaluate the same union as OK and keep it for OK to reuse.
+        let contact = s.mirror_contact(p).ok().flatten();
+        let mut outcome = if p.get("combine").and_then(Value::as_bool) == Some(true) && contact == Some(MirrorContact::Crossing) {
+            compute_whole_outcome(s, cmds, colors, &[])
+        } else {
+            compute_mirror_copies(s, p, colors)
+        };
+        if let Ok(b) = &mut outcome.job {
+            b.mirror_meets = contact.map(|c| (mirror_key(p), c != MirrorContact::Apart));
+        }
+        return outcome;
     }
     match as_new_body(cmds) {
         Some(_) => {
@@ -2231,11 +2243,8 @@ fn mirror_key(p: &Value) -> u64 {
     h.finish()
 }
 
-/// A Mirror of bodies as its preview shows it, joined or not: each copy a green see-through
-/// ghost where the view shows the bodies, the bodies themselves left as they are (lit as
-/// picked). A join runs once, on OK. Whether a copy meets the body it was made from comes with
-/// it, on the exact geometry ([`Session::mirror_meets`]).
-fn compute_mirror_outcome(s: &Session, p: &Value, colors: Colors) -> WorkerResult {
+/// Separate or just touching copies leave the picked bodies in place in the preview.
+fn compute_mirror_copies(s: &Session, p: &Value, colors: Colors) -> WorkerResult {
     let mut apart = p.clone();
     if let Value::Object(m) = &mut apart {
         m.insert("combine".into(), Value::Bool(false));
@@ -2250,7 +2259,6 @@ fn compute_mirror_outcome(s: &Session, p: &Value, colors: Colors) -> WorkerResul
         Err(_) => return WorkerResult::settled(Err("the preview failed".to_string())),
     };
     b.bounds = state_bounds(&preview.after);
-    b.mirror_meets = s.mirror_meets(p).ok().flatten().map(|meets| (mirror_key(p), meets));
     WorkerResult::settled(Ok(b))
 }
 
@@ -3269,13 +3277,41 @@ pub(crate) fn paint_sketch(
     let sketch = &preview.sketch;
     // An Insert SVG/DXF drawing's preview is imported at the sketch's origin and put down where
     // the window has it, so its curves and its points move together and stay what OK adds.
+    // On a single-axis flip, text keeps unmirrored glyph shapes at the mirrored text anchor.
+    let single_flip = place.is_some_and(|p| p.flip_x != p.flip_y);
+    let text_anchor = |link_id: Option<&str>| -> Option<cad_values::Vec2> {
+        let link = sketch.sketch.link(link_id?)?;
+        if link.kind != solidcraft_engine::sketch::LinkKind::Text {
+            return None;
+        }
+        match link.source {
+            solidcraft_engine::sketch::LinkSource::Text { at, .. } => Some(at),
+            _ => None,
+        }
+    };
     let placed: Option<Box<dyn Fn(cad_values::Seg2) -> cad_values::Seg2>> =
         place.map(|p| Box::new(move |seg| crate::dialogs_insert_drawing::placed_seg(seg, p)) as Box<dyn Fn(_) -> _>);
+    let mut text_point_anchors = std::collections::HashMap::new();
     for index in &preview.curves {
-        crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
+        let anchor = single_flip.then(|| sketch.sketch.curves.get(*index).and_then(|c| text_anchor(c.link.as_deref()))).flatten();
+        if let (Some(p), Some(anchor)) = (place, anchor) {
+            if let Some(curve) = sketch.sketch.curves.get(*index) {
+                for pid in curve.kind.point_ids() {
+                    text_point_anchors.entry(pid).or_insert(anchor);
+                }
+            }
+            let text_placed = move |seg| crate::dialogs_insert_drawing::placed_text_seg(seg, anchor, p);
+            crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, Some(&text_placed));
+        } else {
+            crate::tools::paint_curve_placed(&sketch.sketch, *index, &sketch.plane, painter, proj, stroke, budget, placed.as_deref());
+        }
     }
     for index in &preview.points {
-        let point = sketch.sketch.point(*index).map(|q| place.map_or(q, |p| crate::dialogs_insert_drawing::placed(q, p)));
+        let point = sketch.sketch.point(*index).map(|q| match (place, text_point_anchors.get(index)) {
+            (Some(p), Some(&anchor)) => crate::dialogs_insert_drawing::placed_text_point(q, anchor, p),
+            (Some(p), None) => crate::dialogs_insert_drawing::placed(q, p),
+            (None, _) => q,
+        });
         if let Some(screen) = point.and_then(|q| proj.to_screen(sketch.plane.to_world(q))) {
             painter.circle_filled(screen, 3.0, stroke.color);
         }
@@ -4420,9 +4456,8 @@ mod tests {
             .count()
     }
 
-    /// A Mirror of bodies previews its copy as a green see-through ghost, joined or not, never a
-    /// solid New Body yellow, and says whether the copy meets its body, for the picks of bodies
-    /// and plane apart from the operation.
+    /// Separate copies stay green and see-through, including Join across a gap. The contact
+    /// check depends on the bodies and plane alone.
     #[test]
     fn a_mirror_previews_its_copy_as_a_ghost_and_says_whether_it_meets() {
         let mut s = solidcraft_engine_app::session();
@@ -4444,10 +4479,44 @@ mod tests {
         }
         let on_face = compute(&s, &[mirror(10.0, false)], c).unwrap();
         assert_eq!(on_face.mirror_meets.map(|(_, meets)| meets), Some(true), "mirrored about its own face");
+        let touching = compute(&s, &[mirror(10.0, true)], c).unwrap();
+        assert!(touching.replaced.is_empty());
+        assert!(count(&touching.scene, &touching.scene.ghost, crate::gpu::TRI_SIZE, c.mirrored) > 0);
         let through = compute(&s, &[mirror(7.0, false)], c).unwrap();
         assert_eq!(through.mirror_meets.map(|(_, meets)| meets), Some(true), "mirrored through itself");
         assert_eq!(mirror_key(&mirror(30.0, false).1), mirror_key(&mirror(30.0, true).1), "the operation is not a pick");
         assert_ne!(mirror_key(&mirror(30.0, false).1), mirror_key(&mirror(10.0, false).1));
+    }
+
+    /// A through hole on one side of a full plate is filled by the opposite half on Join.
+    /// The preview must replace the plate, leaving the live model and its hole untouched.
+    #[test]
+    fn mirror_join_previews_the_union_instead_of_a_reflected_hole() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length":40,"width":20,"height":5,"corner":[-20,0,0],"body_name":"Plate"})).unwrap();
+        s.execute("solid.hole", &json!({"position":[-12,10,5],"diameter":4})).unwrap();
+        let c = colors();
+        let mut cmds = [("solid.mirror".to_string(), json!({"bodies":["Plate"],"plane":"YZ","combine":true}))];
+        let b = compute(&s, &cmds, c).unwrap();
+        assert_eq!(b.mirror_meets, Some((mirror_key(&cmds[0].1), true)));
+        assert_eq!(b.replaced, ["Plate"]);
+        assert_eq!(count(&b.scene, &b.scene.ghost, crate::gpu::TRI_SIZE, c.mirrored), 0);
+        let evaluation = b.evaluated.unwrap();
+        assert_eq!(evaluation.cmds, cmds);
+        let point = Vec3::new(-12.0, 10.0, 2.5);
+        let at_hole = |st: &ModelState| st.body("Plate").unwrap().body.classify_point(point).unwrap();
+        assert_eq!(at_hole(&s.model.state()), solidcraft_engine::kernel::PointClass::Outside);
+
+        cmds[0].1["combine"] = json!(false);
+        let separate = compute(&s, &cmds, c).unwrap();
+        assert!(separate.replaced.is_empty());
+        assert!(count(&separate.scene, &separate.scene.ghost, crate::gpu::TRI_SIZE, c.mirrored) > 0);
+
+        s.prime(&evaluation.model);
+        for (command, params) in evaluation.cmds {
+            s.execute(&command, &params).unwrap();
+        }
+        assert_eq!(at_hole(&s.model.state()), solidcraft_engine::kernel::PointClass::Inside);
     }
 
     /// The Mirror dialog sets its operation from where the copy lands: Join when it touches or

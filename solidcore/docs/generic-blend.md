@@ -1456,6 +1456,14 @@ Each cause is decided from its own geometry, before the construction that it wou
   whole once the balls reach its deepest point (`NoteFitOfPolygonsTakenWhole`'s bound). This is
   judged before the corners and the trace, whose rails would have no length. The refusal names
   that depth, open.
+- **A polygon face taken whole with a side left sharp.** A rib's two long top edges and the one at
+  its end meet in a ridge too, but the bound above asks for every side. Once every route has refused,
+  `open_limit` reads the size at which nothing is left of the face, its sharp sides kept in place,
+  and at that size (or within its fit margin below) each blend is built alone and the bodies are
+  intersected, as with all sides blended. A size above it by no more than the edges' tolerance counts
+  as the limit: a round is then built at the limit, a chamfer at the size asked for. Only where each blend's ends run out through the sides
+  beside them: past the far end of a shorter side a blend made alone may stop short, and the
+  intersection would keep what it left.
 - **A collapsed offset.** A ball as wide as a face it rolls on (a cylinder or sphere of its radius,
   with the ball inside) has its offset of that face collapsed onto the axis or centre, so its centre
   is fixed. The zone it sweeps ends in a section of the ball only where the plane through an end of
