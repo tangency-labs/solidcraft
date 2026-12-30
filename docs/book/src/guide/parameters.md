@@ -282,9 +282,26 @@ over to the next. For example, compare a pair of bracket sizes:
 ]}}
 ```
 
-The command accepts up to 12 variants with up to 16 existing parameters each. It returns
+A variant can also switch features on or off, with `suppress` beside `set` or instead of it. Name
+each feature, or give its id as text: `true` suppresses it, `false` brings it back. This tells you
+whether a suppressed feature would build before you switch it on in the design:
+
+```json
+{"command": "inspect.parameter_variants", "params": {"variants": [
+  {"name": "With the fillet", "suppress": {"Fillet3": false}},
+  {"name": "Wide, no rib", "set": {"Width": "60 mm"}, "suppress": {"Rib1": true}}
+]}}
+```
+
+A feature behind the history marker isn't built, so a variant can't switch it on: move the marker
+past it first.
+
+The parameters change first, so `suppress` wins over a configuration rule that switches the same
+feature.
+
+The command accepts up to 12 variants with up to 16 existing parameters and 16 existing features each. It returns
 the baseline's volume, mass and body counts, then one result per variant in input order.
 The result reports new feature, joint or sketch regressions using the same checks as
-Parameter Sweep. A refused expression is an error for that variant; later variants still
+Parameter Sweep. A refused expression or feature switch is an error for that variant; later variants still
 run. A variant with a rebuild regression has no metrics. Open bodies do not count toward
 volume or mass. The design and its undo history are unchanged.

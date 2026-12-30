@@ -1,1 +1,0 @@
-sketch: Intersection Curve keeps the rim of a tube ending on one face and crossing another (#41870)

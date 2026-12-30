@@ -1930,6 +1930,8 @@ pub struct BrepQuery<'a> {
     /// as upstream keeps them on the surfaces (`smsurf_GetSurfaceCache`).
     face_caches: KeptFaceCaches,
     bbox: OnceCell<Extent3d>,
+    /// The box [`Self::is_clear_of`] tests by, `None` where a face has no certified one.
+    holding_box: OnceCell<Option<Extent3d>>,
     /// The body's cylinders ([`body_cylinders`]), read at the first classification that fires
     /// rays and kept for the next (not upstream).
     cylinders: OnceCell<Vec<(Point3, Vec3, f64)>>,
@@ -1982,6 +1984,7 @@ impl<'a> BrepQuery<'a> {
     pub const fn from_proven(identity: ProvenBrepIdentity<'a>) -> Self {
         Self {
             identity,
+            holding_box: OnceCell::new(),
             cache: OnceCell::new(),
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
@@ -2004,6 +2007,7 @@ impl<'a> BrepQuery<'a> {
         Self {
             identity: ProvenBrepIdentity::plain(identity),
             cache: OnceCell::from(cache),
+            holding_box: OnceCell::new(),
             face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
             cylinders: OnceCell::new(),
@@ -2028,6 +2032,57 @@ impl<'a> BrepQuery<'a> {
         }
         let bbox = calculate_bounding_box(k, b, BoundingBoxOptions::default())?;
         Ok(*self.bbox.get_or_init(|| bbox))
+    }
+
+    /// (Not upstream) Whether `point` lies further than `tolerance` from a box that holds the whole
+    /// of `b`, made once for the query. A point that does is in `b`'s infinite region, whatever a
+    /// ray from it would meet. The box is [`Self::bounding_box`] widened by each face's certified
+    /// box ([`face_ray_box`]) grown by the face's tolerance: the loose one holds a face linear in one direction by its edges
+    /// alone, past which it can bulge (#30729), and an offset face by the normals at the corners of
+    /// their range alone. `false` where a face has no certified box.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation.
+    pub(crate) fn is_clear_of(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        point: Point3,
+        tolerance: f64,
+    ) -> Result<bool> {
+        let holding = if let Some(&kept) = self.holding_box.get() {
+            kept
+        } else {
+            let made = self.make_holding_box(k, b)?;
+            *self.holding_box.get_or_init(|| made)
+        };
+        Ok(holding.is_some_and(|x| !x.contains_point(point, tolerance)))
+    }
+
+    /// The box of [`Self::is_clear_of`].
+    ///
+    /// # Errors
+    ///
+    /// A cancellation.
+    fn make_holding_box(&self, k: &Kernel, b: &mut Brep) -> Result<Option<Extent3d>> {
+        let Some(mut held) = qf1::probe(self.bounding_box(k, b))? else {
+            return Ok(None);
+        };
+        let Some(faces) = qf1::probe(bp1::faces(b, None))? else {
+            return Ok(None);
+        };
+        for f in faces {
+            k.check_cancelled(OP_CLASSIFY)?;
+            let certified = face_ray_box(k, b, f)?.filter(|x| !x.has_negative_volume());
+            let tolerance = qf1::probe(face::p2::tolerance(b, f))?;
+            let (Some(mut face_box), Some(tolerance)) = (certified, tolerance) else {
+                return Ok(None);
+            };
+            face_box.expand_absolute(tolerance.max(0.0));
+            held = held.union(&face_box);
+        }
+        Ok(Some(held))
     }
 
     /// The base identities (without proven overrides).
@@ -3778,6 +3833,77 @@ mod tests {
             });
             assert_eq!((region.unwrap(), fired), (answer, rays), "{hits:?}");
         }
+    }
+
+    /// Rays at 45 degrees past each edge of a 10 mm cube, from outside: entering through the face
+    /// with normal `into` and leaving through the one with normal `out` in the same place, on the
+    /// edge and 1e-7 to either side. Moved out along `into`, the ray meets the plane of `out` 1e-7
+    /// beyond the edge and that of `into` 1.4e-7 further on: both within the edge's tolerance
+    /// (1e-5), the edge 7e-8 off the ray. At a ray tolerance of 1e-12 the hit on `out` can be left
+    /// alone, met from inside. Every start is outside.
+    #[test]
+    fn a_ray_that_meets_one_face_at_its_edge_is_classed_by_the_edge_k360() {
+        let mut k = Kernel::default();
+        let half = Vec3::new(5.0, 5.0, 5.0);
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, -half, 10.0, 10.0, 10.0).unwrap();
+        let query = BrepQuery::of_brep(&b);
+        let outside = b.infinite_region();
+        let normals = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
+        for out in normals {
+            for into in normals {
+                if out.dot(into) != 0.0 {
+                    continue;
+                }
+                for off in [-1e-7, 0.0, 1e-7] {
+                    let direction = (out - into).unitize().unwrap();
+                    let start = 5.0 * out + (5.0 + off) * into - 7.0 * direction;
+                    let hit = query
+                        .ray_fire_live(&k, &mut b, start, direction, EFF_ZERO, None)
+                        .unwrap();
+                    let seen = &hit.intersection;
+                    assert_eq!(hit.region, outside, "{out:?} {into:?} {off}: {seen:?}");
+                }
+            }
+        }
+    }
+
+    /// A pick's ray (`ray_fire_kept`) straight down on a 10 mm cube whose edges and vertices have a
+    /// tolerance of 0.1, as an imported body can, 0.05 from the edge of its top: it answers the top,
+    /// 10 below its start, not the edge, along whose other face it runs.
+    #[test]
+    fn a_pick_beside_an_edge_of_wide_tolerance_answers_the_face_k360() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        for e in bp1::edges(&b, None).unwrap() {
+            b.edge_mut(e).unwrap().tolerance = 0.1;
+        }
+        for v in bp1::vertices(&b, None).unwrap() {
+            b.vertex_mut(v).unwrap().tolerance = 0.1;
+        }
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let cache = query.cache(&k, &b).unwrap();
+        let hit = bp2::ray_fire_kept(
+            &k,
+            &mut b,
+            identity.brep_id,
+            cache,
+            query.face_caches(),
+            identity.keys,
+            identity.owner_of,
+            Point3::new(5.0, 0.05, 20.0),
+            -Vec3::Z,
+            1e-5,
+            None,
+        )
+        .unwrap();
+        let seen = &hit.intersection;
+        assert_eq!(seen.point_class(), PointClassType::Face, "{seen:?}");
+        assert!((seen.deviation() - 10.0).abs() < 1e-9, "{seen:?}");
+        assert_eq!(hit.region, b.infinite_region());
     }
 
     /// A ray along +x at y = 3, z = 10 crosses the side of the radius-5 cylinder about z at

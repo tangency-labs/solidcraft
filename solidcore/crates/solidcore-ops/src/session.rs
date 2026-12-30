@@ -656,17 +656,32 @@ fn settled_by<T>(
 ///
 /// `stands` is asked only where there was such a line. It is to be `true` for stopped work, which
 /// is then passed on and not tried again.
-pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+pub fn settling_short_lines<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    settling_short_lines_that_join(attempt, stands, |_| true)
+}
+
+/// [`settling_short_lines`], where an answer that stands may still show that the short line was
+/// read wrong: `joins` is `false` for one that keeps apart two bodies the line would join. Such a
+/// first answer is given up only for a second that stands and joins.
+pub fn settling_short_lines_that_join<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    joins: impl Fn(&T) -> bool,
+) -> T {
     let readings = CONTACTS.with(|c| c.borrow().clone());
     // (an operation before this one may have noted into the same record)
     readings.forget_short_lines();
     let first = reading_contacts(readings.clone(), &mut attempt);
-    if !readings.had_short_line() || readings.crosses_short_lines() || stands(&first) {
+    if !readings.had_short_line() || readings.crosses_short_lines() {
+        return first;
+    }
+    let first_stands = stands(&first);
+    if first_stands && joins(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     let second = reading_contacts(readings.crossing_short_lines(), &mut attempt);
-    if stands(&second) {
+    if stands(&second) && (!first_stands || joins(&second)) {
         return second;
     }
     DETAIL.with(|d| d.replace(words));
@@ -1183,14 +1198,20 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// ([`ContactReadings::along_all_over`], tangency-labs/solidcraft#41541): a box's side can stop a
 /// hair inside a bore. Not in a later try either.
 ///
+/// Where all that gives no answer that stands, and two points of an intersection were a little
+/// farther apart than their tolerances or one farther off a surface than its own, it is done once
+/// more with points read by their tolerances ([`ContactReadings::points_by_tolerance`],
+/// tangency-labs/solidcraft#42578): two walls can cross 0.00005 mm from their seams. Not in a later
+/// try either.
+///
 /// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
 /// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
 /// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so, such a crossing was kept, two faces were taken so, two faces touched so or a
-/// wall's own curve was taken.
+/// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
+/// touched so or a wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1214,6 +1235,7 @@ pub fn settling_splits_held<T>(
     let left_edge = Cell::new(false);
     let line_beside = Cell::new(false);
     let in_part = Cell::new(false);
+    let past = Cell::new(false);
     let strip = Cell::new(false);
     let own_curve = Cell::new(false);
     let first = settling_contacts_held(
@@ -1225,6 +1247,7 @@ pub fn settling_splits_held<T>(
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
                 line_beside.set(line_beside.get() || readings.had_line_beside());
                 in_part.set(in_part.get() || readings.along_in_part());
+                past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
@@ -1239,6 +1262,7 @@ pub fn settling_splits_held<T>(
         &left_edge,
         &line_beside,
         &in_part,
+        &past,
         &strip,
         &own_curve,
     ];
@@ -1291,6 +1315,12 @@ pub fn settling_splits_held<T>(
         let (apart, stands) = again(ContactReadings::along_all_over);
         if stands {
             return apart;
+        }
+    }
+    if past.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (by_tolerance, stands) = again(ContactReadings::points_by_tolerance);
+        if stands {
+            return by_tolerance;
         }
     }
     if strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
@@ -2030,6 +2060,7 @@ plain!(
     Vec<u8>,
     Vec<usize>,
     Vec<solidcore::query::brep::FaceHit>,
+    Vec<solidcore::mass::loop_area::LoopArea>,
     Vec<Vec<[f64; 3]>>,
     Brep,
 );
@@ -2686,6 +2717,10 @@ fn with_body_proof_erased(
 /// the body is then exactly the one that came in, as [`with_body`] leaves it; a ray that
 /// edits nothing copies nothing. Everything else is [`with_body`]'s: the proof and the
 /// template dropped, a failure reported as any call's is.
+///
+/// A point asked on a face ([`Body::point_on_face`], [`Body::point_within_face_outline`]) goes
+/// this way too, without using the slot: its lazy edits are the ones a ray's solve makes, which
+/// the kept structure is checked against before it is used again.
 ///
 /// # Errors
 /// As [`with_body`].
