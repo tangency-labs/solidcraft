@@ -393,6 +393,44 @@ fn zebra_picks_the_light_for_both_fixed_patterns_and_keeps_parallel_settings() {
 }
 
 #[test]
+fn zebra_keeps_the_point_on_reselecting_a_tilted_line_either_way() {
+    use crate::ui_kit::DetailValue;
+    let mut h = Harness::new();
+    let picked: [f64; 3] = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap().into();
+    let at = [0.0, 50.0, 7.0];
+    h.app.run("inspect.zebra", json!({"pattern":"light_line","stripes":3,"light":{"direction":picked,"at":at}})).unwrap();
+    let effect = h.app.session.status_items().remove(0);
+    let edit = |value| {
+        let axis = DetailValue::Axis { value, current: String::new() };
+        crate::viewport_details::edit_params(&h.app, &effect, "light", &axis).unwrap()
+    };
+    assert_eq!(edit(picked)["light"]["at"], json!(at));
+    assert_eq!(edit(picked.map(|v| -v))["light"]["at"], json!(at));
+    assert!(edit([1.0, 0.0, 0.0])["light"].get("at").is_none());
+}
+
+#[test]
+fn zebra_can_edit_a_row_placed_beyond_the_point_input_range() {
+    use crate::ui_kit::DetailValue;
+    use solidcraft_engine::status_items::StatusSetting;
+    let mut h = Harness::new();
+    h.app.run("inspect.zebra", json!({"pattern":"light_line","stripes":3})).unwrap();
+    let mut effect = h.app.session.status_items().remove(0);
+    let StatusSetting::Zebra { light: Some(ref mut light), .. } = effect.setting else { panic!("expected a light") };
+    // A model a billion mm across puts its automatic light this far in front.
+    light.at = Some([0.0, -1e9, 0.0]);
+    for (id, value) in [
+        ("stripes", DetailValue::Count { value: 4, min: 1, max: 200 }),
+        ("width", DetailValue::Length { value: 2.0, units: "mm".into(), decimals: 2 }),
+        ("spacing", DetailValue::Length { value: 7.0, units: "mm".into(), decimals: 2 }),
+    ] {
+        let params = crate::viewport_details::edit_params(&h.app, &effect, id, &value).unwrap();
+        assert!(params["light"].get("at").is_none());
+        h.app.run("inspect.zebra", params).unwrap();
+    }
+}
+
+#[test]
 fn modern_details_cards_open_focus_suspend_and_close_before_effects() {
     for (command, params, field) in [
         ("inspect.draft", json!({"pull":[-1,2,3],"angle":3}), "angle"),

@@ -912,8 +912,11 @@ fn light_offset(n: vec3<f32>, to: vec3<f32>) -> vec3<f32> {
     // the final front check will reject the nearest end of the row.
     var first = 0.0;
     var last = count - 1.0;
+    // When the normal runs along the lights, rounding the unit row and
+    // its dot product can leave a rise of a few f32 ulps. Dividing by
+    // that noise can cut an end light off a widely spaced row.
     let rise = dot(row, n);
-    if (abs(rise) > 1e-8) {
+    if (abs(rise) > 2e-7) {
         let boundary = half_span - (dot(to, n) + 1e-3 * u.ana.y) / (spacing * rise);
         if (rise > 0.0) {
             first = clamp(ceil(boundary), first, last);
@@ -946,7 +949,12 @@ fn light_line(i: TOut, outer: bool, s: Steps) -> vec4<f32> {
     let n = select(unit(outward - ray * max(away, 0.0)), -outward, inner);
     let centre = to_light(i.wp);
     let offset = light_offset(n, centre);
-    let to = centre + offset;
+    var to = centre + offset;
+    if (u.ana_f.y > 1.0) {
+        // After cancellation at an end light, even the rounding along the
+        // light can exceed a thin band's front allowance. Project again.
+        to -= u.pull.xyz * dot(to, u.pull.xyz);
+    }
     let miss = light_miss(n, to);
     // A tight round narrows the band to less than a pixel, which would draw as loose dots: the
     // line is never thinner than about 1.5 px. Where the normal comes along the light within the

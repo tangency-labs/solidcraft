@@ -362,8 +362,12 @@ fn zebra_light_params(pattern: ZebraPattern, stripes: f64, light: ZebraLight, di
         if let Some(spacing) = light.spacing_mm.filter(|_| stripes > 1.0) {
             lamp["spacing"] = json!(format!("{spacing} mm"));
         }
+        // A pick and the command each normalise the direction. Compare the lines
+        // either way round. Only an automatic point can exceed the command's
+        // coordinate range. Let the command place it again instead of sending it back.
         if let Some(at) = light.at
-            && (direction == light.direction || direction == light.direction.map(|v| -v))
+            && at.into_iter().all(|v| solidcraft_engine::params::finite(v).is_some())
+            && cad_geom::affine::lines_angle_deg(direction, light.direction).is_some_and(|angle| angle <= 1e-9_f64.to_degrees())
         {
             lamp["at"] = json!(at);
         }
