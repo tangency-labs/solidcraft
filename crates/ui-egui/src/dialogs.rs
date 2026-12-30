@@ -281,6 +281,7 @@ const PROJECT_GEOMETRY: Accept = EDGES
 /// points where it crosses, a plane the line where it does, and an axis what `sketch.intersect`
 /// gives for it.
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES | PLANES | AXES;
+const RIB_START_PICKS: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS;
 const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
 /// The picks of a rib on a face, in their order, and where Edit Feature keeps the reference of each
 /// until another pick replaces it.
@@ -16408,6 +16409,17 @@ fn put_rib_wall(p: &mut Value, new_body: bool, fillet: &str, draft: &str, pull: 
     p["operation"] = json!(if new_body { "new" } else { "join" });
 }
 
+/// The face a rib stands on, as a pick: found by its name, as the rib finds it, so it is still
+/// there once the plate has another height. A face without a name is found at its point.
+fn rib_face_pick(s: &Session, face: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
+    match face {
+        solidcraft_engine::doc::construct::GeoRef::Face { at, name: Some(name), body } => {
+            named_refill(s, body.as_ref().map(|b| b.0.as_str()), name, *at, false)
+        }
+        _ => geo_sel(s, face),
+    }
+}
+
 /// The edge, sketch line or axis a rib keeps as its direction, as a pick.
 fn rib_line_pick(s: &Session, line: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
     match line {
@@ -16429,7 +16441,7 @@ pub(crate) fn rib_source_inputs(d: &mut Dialog) {
     let shown = d.inputs.first().is_some_and(|input| input.label == RIB_FACE_INPUTS[0]);
     let Dialog { mode_drafts, inputs, active, .. } = d;
     if shown != on_face {
-        let accepts = [PLANAR_FACES, selection::VERTICES | selection::POINTS | selection::SNAP_POINTS, RIB_AXIS_PICKS];
+        let accepts = [PLANAR_FACES, RIB_START_PICKS, RIB_AXIS_PICKS];
         let face = |mode_drafts: &mut ModeDrafts, inputs: &mut Vec<SelInput>, active: &mut usize| {
             for (label, accept) in RIB_FACE_INPUTS.into_iter().zip(accepts) {
                 mode_drafts.pick_as(
@@ -18884,7 +18896,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let Some(run) = run {
                 rib_source_inputs(&mut d);
                 let picks = [
-                    geo_sel(s, &run.face.0).map(|sel| (sel, &run.face)),
+                    rib_face_pick(s, &run.face.0).map(|sel| (sel, &run.face)),
                     run.start.as_ref().map(|start| (point_pick(s, &start.0), start)),
                     rib_line_pick(s, &run.along.0).map(|sel| (sel, &run.along)),
                 ];

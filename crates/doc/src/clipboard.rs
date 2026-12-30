@@ -939,6 +939,12 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => checked_geo(geo, 0)?,
+            K::Rib { run: Some(run), .. } => {
+                for r in [&run.face, &run.along].into_iter().chain(&run.start) {
+                    checked_geo(&r.0, 0)?;
+                }
+            }
+            K::Rib { growth: Some(crate::RibGrowth::Reference { line }), .. } => checked_geo(&line.0, 0)?,
             K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
                 for end in [reference1, reference2].into_iter().flatten() {
                     checked_geo(&end.target, 0)?;
@@ -1141,6 +1147,15 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
+            // Where a rib without a sketch stands: the copy's face, starting point and direction.
+            K::Rib { run: Some(run), .. } => {
+                for r in [&mut run.face, &mut run.along].into_iter().chain(&mut run.start) {
+                    remap_geo(&mut r.0, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::Rib { growth: Some(crate::RibGrowth::Reference { line }), .. } => {
+                remap_geo(&mut line.0, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            }
             K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
                 for end in [reference1, reference2].into_iter().flatten() {
                     remap_geo(&mut end.target, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;

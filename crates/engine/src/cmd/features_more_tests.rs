@@ -912,6 +912,137 @@ fn rib_on_a_face_is_copied_and_built_in_a_placed_component() {
     assert!(has_wall_at_x(&s, 40.0) && has_wall_at_x(&s, 70.0));
 }
 
+/// A sketch's curve in a moved component is met where it is shown, as its points are: the middle
+/// of a line and the centre of a circle (#36498).
+#[test]
+fn rib_on_a_face_starts_at_a_curve_of_a_moved_component() {
+    for (kind, curve) in [("middle", "line"), ("centre", "c1")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 400, "width": 60, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "component.create", json!({"name": "Guide", "grounded": false}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let sketch = s.doc.features.last().unwrap().id;
+        run(&mut s, "sketch.line", json!({"points": [[30, 20], [50, 20]], "ids": ["line"]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [40, 20], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Guide:1", "matrix": [[1, 0, 0, 200], [0, 1, 0, 0], [0, 0, 1, 0]]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let of = json!({"type": "sketch_curve", "sketch": sketch, "curve": curve});
+        let start = json!({"type": "snap", "of": of, "kind": kind, "at": [240, 20, 0]});
+        let p = json!({"run": {"face": {"face": [300, 30, 10]}, "start": start, "along": {"edge": [200, 0, 10]}, "length": 30}, "depth": 8, "thickness": 2});
+        run(&mut s, "solid.rib", p);
+        assert!(has_wall_at_x(&s, 240.0) && has_wall_at_x(&s, 270.0), "{kind}: the curve shows at x = 240");
+    }
+}
+
+/// Where a rib stands on a face of a moved component is told as it is built: the window's arrows
+/// stand there (#36498).
+#[test]
+fn rib_foot_stands_on_a_moved_components_face() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "matrix": [[1, 0, 0, 200], [0, 1, 0, 0], [0, 0, 1, 5]]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let p = json!({"run": {"face": {"face": [250, 30, 15]}, "along": {"edge": [250, 0, 15]}, "length": 30}, "depth": 8, "thickness": 2});
+    run(&mut s, "solid.rib", p);
+    let rib = s.doc.features.last().unwrap();
+    let foot = solidcraft_doc::rib_foot(&s.doc, &s.model.state_before(rib.id), rib).expect("where it stands");
+    assert!(foot.start.dist(Vec3::new(250.0, 30.0, 15.0)) < 1e-9 && foot.up.z > 1.0 - 1e-9 && foot.along.x.abs() > 1.0 - 1e-9, "{foot:?}");
+}
+
+/// A copied component's rib stands on the copy's plate and follows the copy's sketch (#36498):
+/// moving the original's point leaves the copy where it was.
+#[test]
+fn rib_on_a_face_copied_with_its_component_follows_the_copys_picks() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [60, 20]], "ids": ["way"]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "way"}));
+    let beside = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "way.start"], "type": "horizontal", "value": 40}))["param"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let point = s.doc.sketch(s.doc.find_feature("Guide").unwrap().id).unwrap().points[1].id.clone();
+    let (start, along) = (json!({"sketch": "Guide", "point": point}), json!({"sketch": "Guide", "curve": "way"}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"run": {"face": {"face": [50, 30, 10]}, "start": start, "along": along, "length": 30}, "depth": 8, "thickness": 2}),
+    );
+    let runs = |s: &Session| -> Vec<solidcraft_doc::RibRun> {
+        let ribs = s.doc.features.iter().filter_map(|f| if let solidcraft_doc::FeatureKind::Rib { run, .. } = &f.kind { run.clone() } else { None });
+        ribs.collect()
+    };
+    let old: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 100, 0]}));
+    let [first, copy] = runs(&s).try_into().unwrap();
+    let sketch_of = |r: &solidcraft_doc::ObjectRef| match &r.0 {
+        solidcraft_doc::construct::GeoRef::SketchPoint { sketch, .. } | solidcraft_doc::construct::GeoRef::SketchCurve { sketch, .. } => *sketch,
+        other => panic!("{other:?}"),
+    };
+    for (a, b) in [(first.start.as_ref().unwrap(), copy.start.as_ref().unwrap()), (&first.along, &copy.along)] {
+        assert!(old.contains(&sketch_of(a)) && !old.contains(&sketch_of(b)), "{a:?} {b:?}");
+    }
+    let face = |r: &solidcraft_doc::RibRun| serde_json::to_value(&r.face).unwrap()["name"].as_str().unwrap().to_string();
+    assert_ne!(face(&first), face(&copy), "the copy's own face");
+    run(&mut s, "parameters.change", json!({"name": beside, "expression": "50 mm"}));
+    let starts: Vec<f64> = s
+        .model
+        .state()
+        .bodies
+        .iter()
+        .map(|b| {
+            let ends = (0..b.body.face_count()).filter_map(|i| b.body.planar_face(i)).filter(|p| p.normal().x.abs() > 1.0 - 1e-9);
+            ends.map(|p| p.origin.x).filter(|x| *x > 1.0 && *x < 99.0).fold(f64::INFINITY, f64::min)
+        })
+        .collect();
+    assert!((starts[0] - 50.0).abs() < 1e-9 && (starts[1] - 40.0).abs() < 1e-9, "{starts:?}");
+    // The copy's plate made higher takes only the copy's rib up with it.
+    let plate = s.doc.features.iter().find(|f| !old.contains(&f.id) && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"height": 25}}));
+    let st = s.model.state();
+    for (body, height) in st.bodies.iter().zip([10.0, 25.0]) {
+        let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
+        assert!(rel(volume, 6000.0 * height + 480.0) < 1e-9, "{}: {volume}", body.name);
+        assert!((body.body.exact_bounds().unwrap().max.z - height - 8.0).abs() < 1e-9, "{}", body.name);
+    }
+}
+
+/// The line that gives an inclined rib its direction is copied with it (#36498 review).
+#[test]
+fn inclined_rib_copied_with_its_component_keeps_to_the_copys_line() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].clone();
+    run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));
+    run(&mut s, "sketch.create", json!({"plane":"YZ","name":"Way"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,10],[3,6]],"ids":["down"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":10,"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch":"R","curves":["l1"],"thickness":2,"depth":5,"operation":"new","direction":{"sketch":"Way","curve":"down"}}),
+    );
+    let old: std::collections::BTreeSet<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 100, 0]}));
+    let lines: Vec<bool> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Rib { growth: Some(solidcraft_doc::RibGrowth::Reference { line }), .. } => match &line.0 {
+                solidcraft_doc::construct::GeoRef::SketchCurve { sketch, .. } => Some(old.contains(sketch)),
+                other => panic!("{other:?}"),
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines, [true, false], "each rib reads its own component's line");
+}
+
 fn inclined_rib_plate() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5,"body_name":"Base"}));

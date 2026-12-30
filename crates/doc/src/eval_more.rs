@@ -890,6 +890,15 @@ pub(super) enum RibPicks {
     Run(FaceRun),
 }
 
+/// A pick on a sketch's own geometry, or a snap to it.
+fn on_sketch(mut pick: &crate::construct::GeoRef) -> bool {
+    use crate::construct::GeoRef;
+    while let GeoRef::Snap { of, .. } = pick {
+        pick = of;
+    }
+    matches!(pick, GeoRef::SketchPoint { .. } | GeoRef::SketchCurve { .. })
+}
+
 /// Where a rib without a sketch stands in the frame of `component`. `st` has the bodies as they
 /// are shown there. A pick that is gone is named: the face, the starting point or the direction.
 pub fn rib_run(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, run: &crate::RibRun) -> Result<FaceRun> {
@@ -909,6 +918,11 @@ pub fn rib_run(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, 
                 Err(e) => Err(e),
             }
         }
+        // The middle or centre of a sketch's curve: the sketch where it is shown, as for its points.
+        (Some(pick), _) if on_sketch(&pick.0) => {
+            crate::construct::point(&Ctx { doc, vals, st: &*construction_state(doc, st, component)?, depth: 0, component }, &pick.0)
+        }
+        // A body's own: `st` has it where it is shown already.
         (Some(pick), _) => crate::construct::point(&Ctx { doc, vals, st, depth: 0, component }, &pick.0),
     }
     .map_err(named("starting point"))?;
@@ -921,6 +935,8 @@ pub fn rib_run(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, 
 /// it. None for a rib with a sketch, and while a pick is not found.
 pub fn rib_foot(doc: &Document, before: &ModelState, f: &Feature) -> Option<FaceRun> {
     let FeatureKind::Rib { run: Some(run), .. } = &f.kind else { return None };
+    // The bodies of other components where they are shown, as the build has them.
+    let _frames = ToolFrames::install(doc, f, before);
     let shown = targets_as_shown(before, f, &["*".to_string()]).ok()?;
     rib_run(doc, &doc.param_values().0, &shown, f.component, run).ok()
 }

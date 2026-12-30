@@ -2154,6 +2154,35 @@ fn a_rib_on_a_face_reopens_with_its_picks_and_its_arrows() {
     assert!((rib_volume(&mut h) - 60_000.0 - 40.0 * 12.0 * 2.0).abs() < 1e-6);
 }
 
+/// #36498: the plate made higher takes the face with it. The rib finds it by its name, and so does
+/// its window: the pick is on the raised face, and OK keeps the saved references.
+#[test]
+fn a_rib_on_a_face_reopens_on_a_face_that_moved() {
+    let mut h = rib_on_a_face_window();
+    assert_ne!(h.app.dialog.as_ref().unwrap().inputs[1].accept & crate::selection::CONSTRUCTION_POINTS, 0, "a construction point can start it");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    let made = h.app.session.doc.features.last().unwrap().clone();
+    let FeatureKind::Rib { run: Some(run), .. } = &made.kind else { panic!("a run") };
+    let plate = h.app.session.doc.features[0].id;
+    h.app.run("timeline.edit", json!({"feature": plate, "set": {"height": 25}})).unwrap();
+    let raised = rib_volume(&mut h);
+    assert!((raised - 150_480.0).abs() < 1e-6, "{raised}");
+    h.app.edit_feature(made.id);
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    let [Sel::Face { point, .. }] = d.inputs[0].items.as_slice() else { panic!("the face stays picked: {:?}", d.inputs[0].items) };
+    assert!((point.z - 25.0).abs() < 1e-6, "{point:?}");
+    assert!(matches!(d.inputs[2].items.as_slice(), [Sel::Edge { .. }]), "{:?}", d.inputs[2].items);
+    let sent = apply_commands(&h.app, d).unwrap()[0].1["params"].clone();
+    assert_eq!((&sent["run"]["face"], &sent["run"]["along"]), (&json!(run.face), &json!(run.along)), "the saved references");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!((rib_volume(&mut h) - raised).abs() < 1e-6);
+    assert_eq!(h.app.session.doc.feature(made.id).unwrap().kind, made.kind, "OK changed nothing");
+}
+
 /// #36498: the picks of each source stay while the window is open, only those shown are asked for,
 /// and a Web has no such choice.
 #[test]
