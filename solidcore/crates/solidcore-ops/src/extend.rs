@@ -402,7 +402,7 @@ fn extension(
 ///   surface's whole box, has holes, or whose edge is not all of one side of the box (a trimmed
 ///   edge) grows its trim within its surface ([`extend_trim_on_surface`]: the edge moved
 ///   `distance` outward across the surface, its neighbours carried on along the geodesics
-///   leaving their ends along their tangents), the surface continued past its box as `how` says
+///   leaving their ends along their tangents or, at an inside corner, cut back), the surface continued past its box as `how` says
 ///   where the new trim crosses it.
 /// - A sheet of several faces that are the pieces of one surface, as the kernel splits a
 ///   surface into faces ([`one_surface`]: a skin through a section with a double knot is two

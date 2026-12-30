@@ -555,7 +555,14 @@ pub(super) fn held(
 /// Whether `a` and `b`, which share a corner, meet away from it at their parameters `on_a` and
 /// `on_b`: within `tol` of each other there, and farther apart half way along `a` from the
 /// corner (at a tangent corner they stay within it for a while).
-fn meet_again(k: &Kernel, a: &Curve, b: &Curve, on_a: f64, on_b: f64, tol: f64) -> Result<bool> {
+pub(super) fn meet_again(
+    k: &Kernel,
+    a: &Curve,
+    b: &Curve,
+    on_a: f64,
+    on_b: f64,
+    tol: f64,
+) -> Result<bool> {
     let p = a.evaluate_point(k, on_a)?;
     if (b.evaluate_point(k, on_b)? - p).length() > tol {
         return Ok(false);
