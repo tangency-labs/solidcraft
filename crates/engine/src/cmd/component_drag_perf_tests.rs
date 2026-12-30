@@ -137,7 +137,7 @@ impl Rng {
 }
 
 fn joint(id: u64, a: u64, b: u64, suppressed: bool) -> Joint {
-    let at = |o| JointOrigin::new(o, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let at = |o| JointOrigin::new(o, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     Joint {
         id,
         name: format!("J{id}"),
@@ -183,7 +183,7 @@ fn component(id: u64, parent: u64) -> Component {
 fn session(components: Vec<Component>, occurrences: Vec<Occurrence>, joints: Vec<Joint>) -> Session {
     let mut s = Session::default();
     let doc = s.doc_mut();
-    doc.components = components;
+    doc.components = components.into();
     doc.occurrences = occurrences;
     doc.assembly.joints = joints;
     s
@@ -642,7 +642,7 @@ fn a_capture_dimension_driving_an_earlier_face_invalidates_the_solution() {
     use solidcraft_doc::FeatureKind;
     let scene = || {
         let mut s = picked_scene(&json!({"type":"face_center","pick":[0,0,10],"face":"F6:+z"}));
-        s.doc_mut().assembly.joints[0].b.snap = Snap::Point { point: Vec3::ZERO, z: None, x: None };
+        s.doc_mut().assembly.joints[0].b.snap = Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None };
         s.refresh();
         s.execute("assemble.begin", &json!({})).unwrap();
         drag_and_count(&mut s);

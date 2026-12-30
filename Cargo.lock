@@ -1476,6 +1476,7 @@ dependencies = [
  "craft-plugin",
  "log",
  "serde_json",
+ "sha2 0.10.9",
  "wasmtime",
  "wat",
 ]
@@ -6848,6 +6849,7 @@ version = "0.77.0"
 dependencies = [
  "serde",
  "serde_json",
+ "solidcraft-format",
  "zip",
 ]
 
@@ -6979,6 +6981,7 @@ dependencies = [
 name = "solidcraft-engine-app"
 version = "0.77.0"
 dependencies = [
+ "serde_json",
  "solidcraft-engine",
  "solidcraft-engine-cam",
 ]

@@ -110,7 +110,14 @@ impl Session {
         let inputs = self.captured_drag_inputs();
         self.joints_settled = None;
         let Some(inputs) = inputs else { return self.model.evaluate_shared(&self.doc) };
-        let explicit = self.doc.assembly.joints.iter().flat_map(|j| [&j.a, &j.b]).all(|o| matches!(o.snap, Snap::Point { .. } | Snap::Frame { .. }));
+        // A point in the middle of a slot follows the slot's faces.
+        let explicit = self
+            .doc
+            .assembly
+            .joints
+            .iter()
+            .flat_map(|j| [&j.a, &j.b])
+            .all(|o| matches!(o.snap, Snap::Point { slot_faces: None, .. } | Snap::Frame { .. }));
         let geometry = if explicit { None } else { self.model.capture_joint_geometry(&self.doc) };
         if !explicit && geometry.is_none() {
             return self.model.evaluate_shared(&self.doc);
