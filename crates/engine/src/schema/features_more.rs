@@ -52,13 +52,45 @@ pub(super) fn names_schema(description: &str, max: usize) -> Schema {
     })
 }
 
-/// Rib's and Web's `curves`: 1 to 1000 sketch curve ids.
-fn rib_curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<NameList>, D::Error> {
-    names_in(d, 1..=MAX_CURVES, "`curves` must list 1…1000 sketch curve ids")
+/// The refusal of a `curves` entry that is no id and no curve of a sketch, as the handler gives it.
+pub(crate) const WEB_CURVE_MESSAGE: &str = "each entry of `curves` must be a curve id or {sketch, curve}";
+
+/// Rib's and Web's `curves`: 1 to 1000 sketch curve ids, or curves of further sketches (Web).
+#[derive(Debug)]
+pub struct WallCurves(pub Vec<Value>);
+
+fn rib_curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<WallCurves>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if let Some(list) = v.as_array().filter(|list| list.iter().any(Value::is_object)) {
+        if list.len() > MAX_CURVES {
+            return Err(D::Error::custom(whole("`curves` must list 1…1000 sketch curve ids")));
+        }
+        for entry in list.iter().filter(|e| !e.is_string()) {
+            if !entry.get("curve").is_some_and(Value::is_string) {
+                return Err(D::Error::custom(whole(WEB_CURVE_MESSAGE)));
+            }
+            if crate::cmd::sketch_key(entry.get("sketch")).is_none() {
+                return Err(D::Error::custom(whole("`curve's sketch` must be a sketch id or name")));
+            }
+        }
+        return Ok(Some(WallCurves(list.clone())));
+    }
+    let names = names_in(v, 1..=MAX_CURVES, "`curves` must list 1…1000 sketch curve ids").map_err(D::Error::custom)?;
+    Ok(names.map(|names| WallCurves(names.0.into_iter().map(Value::from).collect())))
 }
 
 fn rib_curves_schema(_: &mut SchemaGenerator) -> Schema {
-    names_schema("The sketch's open curves, by id: 1 to 1000.", MAX_CURVES)
+    let entry = json!({"anyOf": [
+        {"type": "string"},
+        {"type": "object", "required": ["sketch", "curve"], "properties": {
+            "sketch": {"description": "The sketch the curve is in.", "type": ["number", "string"]},
+            "curve": {"type": "string"}
+        }}
+    ]});
+    json_schema!({
+        "description": "The sketch's open curves, by id: 1 to 1000. A web also takes {\"sketch\": <sketch>, \"curve\": <id>} for a curve of another sketch on the same plane.",
+        "anyOf": [{"type": "string"}, {"type": "array", "items": entry, "minItems": 1, "maxItems": MAX_CURVES}]
+    })
 }
 
 fn curves_required(schema: &mut Schema) {
@@ -119,7 +151,7 @@ pub struct RibParams {
     // refuses the call with its own message.
     #[serde(default, deserialize_with = "rib_curves")]
     #[schemars(schema_with = "rib_curves_schema")]
-    pub curves: Option<NameList>,
+    pub curves: Option<WallCurves>,
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:
     /// normal`, or perpendicular to the wall with `direction: custom`.
     pub thickness: LengthExpr,

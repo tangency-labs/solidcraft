@@ -34,8 +34,9 @@ fn model_format(records: &Value, packed: bool) -> String {
         (false, true) => "+rib-new-body",
         (false, false) => "",
     };
+    let sketches = if has("web_sketch_records") { "+web-sketches" } else { "" };
     let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
-    format!("{version}{walls}{distances}")
+    format!("{version}{walls}{sketches}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";

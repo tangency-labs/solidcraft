@@ -1544,7 +1544,11 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
         let said = vec!["The saved model predates custom Rib and Web directions. The design was rebuilt from its timeline.".into()];
         return Keeping { said, ..Keeping::default() };
     }
-    if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) || !saved.reads_own_distances(&s.doc) {
+    if !saved.supports_rib_draft(&s.doc)
+        || !saved.supports_rib_new_body(&s.doc)
+        || !saved.supports_web_sketches(&s.doc)
+        || !saved.reads_own_distances(&s.doc)
+    {
         return Keeping::default();
     }
     let Ok(saved_state) = saved.final_state() else { return Keeping::default() };

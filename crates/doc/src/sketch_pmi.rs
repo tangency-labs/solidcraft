@@ -536,6 +536,23 @@ fn profile_sketches(kind: &FeatureKind) -> Vec<u64> {
         FeatureKind::Loft { sections, .. } => sections.iter().filter(|s| s.point.is_none()).map(|s| s.sketch.0).collect(),
         FeatureKind::SurfaceLoft { sections, .. } => sections.iter().map(|s| s.sketch.0).collect(),
         FeatureKind::SurfaceSweep { sketch, .. } => vec![sketch.0],
+        // A Web of several sketches numbers them itself, and may leave numbers out.
+        FeatureKind::Rib { other_sketches, .. } if !other_sketches.is_empty() => {
+            let mut all = Vec::new();
+            for (number, sketch) in kind.web_sketch_numbers() {
+                let at = number as usize;
+                if at > crate::web_sketches::MAX_CURVES {
+                    return Vec::new();
+                }
+                if all.len() <= at {
+                    all.resize(at + 1, u64::MAX);
+                }
+                if let Some(slot) = all.get_mut(at) {
+                    *slot = sketch.0;
+                }
+            }
+            all
+        }
         _ => match kind.constructor_profile_sketch() {
             Some(sketch) => vec![sketch],
             None => {

@@ -659,9 +659,9 @@ pub(super) fn rib_walls(
     let walls: Vec<Traced> = walls.into_iter().map(|(wall, _)| wall).collect();
     // Join deliberately runs a wall a little way into its supports. A removable
     // divider must end on those faces without losing any of its walls.
-    let FeatureKind::Rib { new_body: true, curves, .. } = &f.kind else { return Ok(Ok(walls)) };
+    let FeatureKind::Rib { new_body: true, .. } = &f.kind else { return Ok(Ok(walls)) };
     check_tool_budget(&walls)?;
-    match fitted_rib_tool(st, walls.clone(), curves) {
+    match fitted_rib_tool(st, walls.clone(), &crate::web_sketches::wall_labels(doc, &f.kind)) {
         Ok(tool) => Ok(Ok(vec![tool])),
         Err(why) => {
             for wall in &walls {
@@ -697,7 +697,8 @@ pub(super) fn rib_copy_beside(copy: Traced, bounds: &Option<Aabb3>, earlier: &[(
     Ok(rest)
 }
 
-/// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
+/// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted: those
+/// along the feature's own sketch, then those along each further sketch of a Web.
 fn walls_before_fitting(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -706,6 +707,37 @@ fn walls_before_fitting(
     at: Option<&crate::Mat>,
     own: &[WallSide],
     seed_direction: Option<Vec3>,
+) -> Result<Vec<(Traced, Option<WallSide>)>> {
+    let several = f.kind.is_web_of_several_sketches();
+    let mut walls = match &f.kind {
+        FeatureKind::Rib { sketch, curves, .. } if several && st.sketch(sketch.0).is_none() => {
+            return Err(crate::web_sketches::sketch_gone(*sketch, curves));
+        }
+        FeatureKind::Rib { curves, .. } if several && curves.is_empty() => Vec::new(),
+        _ => walls_of_sketch(doc, vals, st, f, at, own, seed_direction, None)?,
+    };
+    let FeatureKind::Rib { sketch, .. } = &f.kind else { return Ok(walls) };
+    let Some(first) = st.sketch(sketch.0).filter(|_| several) else { return Ok(walls) };
+    for source in crate::web_sketches::sources(doc, st, f, first)? {
+        let own = own.get(walls.len()..).unwrap_or_default();
+        let more = walls_of_sketch(doc, vals, st, f, at, own, seed_direction, Some((&source, &first.plane)));
+        walls.extend(more.map_err(|why| source.explain(why))?);
+    }
+    Ok(walls)
+}
+
+/// The walls along the curves of one sketch: the feature's own, or `further` of a Web with the plane
+/// of the Web's own sketch, which decides their side where the bodies don't.
+#[allow(clippy::too_many_arguments)]
+fn walls_of_sketch(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    at: Option<&crate::Mat>,
+    own: &[WallSide],
+    seed_direction: Option<Vec3>,
+    further: Option<(&crate::web_sketches::WebSource, &Plane)>,
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
     let FeatureKind::Rib {
         start_mode,
@@ -730,7 +762,10 @@ fn walls_before_fitting(
     else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
-    let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
+    let (mut ss, curves) = match further {
+        Some((source, _)) => (source.solved.clone(), &source.curves),
+        None => (st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone(), curves),
+    };
     // The sketch's normal as the copy carries it: a mirrored plane's own normal points the other
     // way, and a wall on both sides of the sketch would narrow the wrong way.
     let mut normal_there = None;
@@ -825,8 +860,11 @@ fn walls_before_fitting(
     let mut tools = Vec::new();
     for (i, g) in groups.iter().enumerate() {
         let path = rib_path(st, &ss, g, ends, *extend, *normal && draft.angle != 0.0)?;
+        let path = RibPath { against: further.is_some_and(|(source, _)| source.against), ..path };
         tools.push(if *normal {
-            let draft = RibDraft { both_sides: normal_there, ..draft };
+            // A Web's walls all narrow the way those of its own sketch do.
+            let up = further.map(|(_, plane)| at.map_or(plane.normal(), |m| crate::apply_vector(m, plane.normal())));
+            let draft = RibDraft { both_sides: up.or(normal_there), ..draft };
             // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
             // plane's normal points against the mirrored normal.
             let kept = match (own.get(i), normal_there) {
@@ -1138,6 +1176,8 @@ struct RibPath {
     adjusted: Option<Vec<(Seg2, usize)>>,
     extend: [bool; 2],
     fill: [bool; 2],
+    /// The sketch faces against the one that decides a side the bodies leave open.
+    against: bool,
 }
 
 fn exact_rib_segments(ss: &SolvedSketch, ids: &[String], link: f64, mut reversed: Option<&mut Vec<bool>>) -> Option<Vec<(Seg2, usize)>> {
@@ -1181,7 +1221,7 @@ fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMo
     let fill = ends.map(|(mode, gap)| mode == RibEndMode::Auto || mode == RibEndMode::Support && gap == 0.);
     if ends.iter().all(|(mode, _)| matches!(mode, RibEndMode::Auto | RibEndMode::Sketch)) {
         let points = sample_chain(ss, ids, track_sources.then_some(&mut sources))?;
-        return Ok(RibPath { points, sources, adjusted: None, extend, fill });
+        return Ok(RibPath { points, sources, adjusted: None, extend, fill, against: false });
     }
     let mut reversed = Vec::new();
     let path = exact_rib_segments(ss, ids, 1e-5, track_sources.then_some(&mut reversed))
@@ -1211,7 +1251,7 @@ fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMo
             sources.extend(std::iter::repeat_n((*index, reversed[*index]), chord_count(seg)));
         }
     }
-    Ok(RibPath { points, sources, adjusted: Some(adjusted), extend, fill })
+    Ok(RibPath { points, sources, adjusted: Some(adjusted), extend, fill, against: false })
 }
 
 /// Exact probes normally use the B-rep. Imported mesh bodies, and exact queries that
@@ -1412,7 +1452,7 @@ fn rib_tool(
     symmetric: bool,
     draft: RibDraft,
 ) -> Result<(Traced, Vec2)> {
-    let RibPath { points: mut pts, adjusted, extend, fill, .. } = path;
+    let RibPath { points: mut pts, adjusted, extend, fill, against, .. } = path;
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
@@ -1446,7 +1486,7 @@ fn rib_tool(
     // Toward the material: the side of the curve whose points reach a body across the plane
     // (the nearer body when both sides do, the curve's left when they are equally near: a curve
     // drawn down the middle of a tray must not go by the last digit), unless flipped.
-    let mut n = chord.perp();
+    let mut n = if against { chord.perp() * -1.0 } else { chord.perp() };
     let probe = |side: Vec2| -> Result<(usize, f64)> {
         let (mut reached, mut nearest) = (0usize, f64::INFINITY);
         for q in along.iter().step_by((along.len() / 24).max(1)) {
@@ -1972,7 +2012,7 @@ fn rib_tool_normal(
     draft: RibDraft,
     kept: Option<f64>,
 ) -> Result<(Traced, Option<f64>)> {
-    let RibPath { points: pts, sources, adjusted, .. } = path;
+    let RibPath { points: pts, sources, adjusted, against, .. } = path;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
@@ -2035,7 +2075,7 @@ fn rib_tool_normal(
                 let (there, across) = if side > 0.0 { (&front, &back) } else { (&back, &front) };
                 if there.is_empty() && !across.is_empty() { -side } else { side }
             }
-            None if back.len() > front.len() => -1.0,
+            None if back.len() > front.len() || against && back.len() == front.len() => -1.0,
             None => 1.0,
         };
         let grew = sign;

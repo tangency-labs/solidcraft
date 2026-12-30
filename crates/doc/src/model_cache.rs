@@ -1203,6 +1203,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            if doc.features.iter().any(|f| f.kind.is_web_of_several_sketches()) {
+                records["web_sketch_records"] = json!(1);
+            }
             let own_distances = crate::pick_distances::kinds(&doc.features);
             if !own_distances.is_empty() {
                 records["own_distances"] = json!(own_distances);
@@ -1954,6 +1957,12 @@ impl SavedModel {
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. }))
     }
 
+    /// Whether the build that computed this model read the curves a Web takes from further sketches: an
+    /// older one keeps them in the file and builds only the walls of the Web's own sketch.
+    pub fn supports_web_sketches(&self, doc: &Document) -> bool {
+        self.records.get("web_sketch_records").and_then(Json::as_u64) == Some(1) || !doc.features.iter().any(|f| f.kind.is_web_of_several_sketches())
+    }
+
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
         self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
@@ -2339,6 +2348,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("web_sketch_records") {
+            records["web_sketch_records"] = version.clone();
+        }
         if let Some(kinds) = self.records.get("own_distances") {
             records["own_distances"] = kinds.clone();
         }
@@ -2468,6 +2480,9 @@ impl Model {
         }
         if !saved.supports_rib_new_body(doc) {
             return Err(bad("saved model: separate walls need reevaluation"));
+        }
+        if !saved.supports_web_sketches(doc) {
+            return Err(bad("saved model: walls of several sketches need reevaluation"));
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));

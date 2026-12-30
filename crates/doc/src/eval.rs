@@ -9035,6 +9035,17 @@ impl PlacementReads {
         }
     }
 
+    /// The sketches Web `f` takes walls from in components other than its own sketch's: each is moved
+    /// into that sketch's frame.
+    fn web_sketches(&mut self, doc: &Document, f: &Feature) {
+        let numbers = f.kind.web_sketch_numbers();
+        let Some(((_, own), others)) = numbers.split_first() else { return };
+        let of = |id: u64| doc.feature(id).map(|s| s.component);
+        for (_, other) in others.iter().filter(|(_, other)| of(other.0) != of(own.0)) {
+            self.sketch(doc, other.0);
+        }
+    }
+
     fn link(&mut self, doc: &Document, st: Option<&ModelState>, source: &solidcraft_sketch::LinkSource) {
         self.link_with_pins(doc, st, source, &std::collections::BTreeSet::new());
     }
@@ -12628,6 +12639,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     }
                 }
                 let Some(frame) = tools_component(doc, src).map(|c| doc.component_transform(c)) else { continue };
+                reads.web_sketches(doc, src);
                 let mut each = PlacementReads::default();
                 match (st, crate::mat_inverse(&frame)) {
                     (Some(st), Some(inverse)) => {
@@ -12706,6 +12718,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).
         FeatureKind::Rib { sketch, .. } => {
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+            reads.web_sketches(doc, f);
             reads.drawn_targets(st, f);
         }
         // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
@@ -32102,10 +32115,10 @@ pub fn pattern_marker_info_within(
                     markers.push(copy.slot.marker(FeatureId(src.id), index, key.clone(), positions));
                 }
             }
-        } else if let FeatureKind::Rib { new_body: false, curves, web, .. } = &src.kind {
+        } else if let FeatureKind::Rib { new_body: false, .. } = &src.kind {
             // Walls have no individual marker identity. As in source_keys, count them
             // without resolving a reference that the join may have consumed.
-            let count = copies.len().saturating_mul(if *web { curves.len() } else { 1 });
+            let count = copies.len().saturating_mul(src.kind.wall_count());
             unavailable_members = unavailable_members.saturating_add(count);
             budget(markers.len().checked_add(unavailable_members))?;
         } else {

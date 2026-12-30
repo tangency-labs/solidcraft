@@ -3131,6 +3131,9 @@ pub enum FeatureKind {
         new_body: bool,
         sketch: SketchId,
         curves: Vec<String>,
+        /// Web: curves of further sketches on the plane of `sketch` (#36495).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        other_sketches: Vec<crate::WebSketch>,
         #[walk(length = "Thickness")]
         thickness: Expr,
         /// Depth from the curves; `None` = to the next face of the body.
@@ -11829,7 +11832,7 @@ impl Document {
         let dependants: Vec<u64> = self
             .features
             .iter()
-            .filter(|f| !gone.contains(&f.id) && f.kind.deleted_with_sketches().iter().any(|sketch| gone.contains(sketch)))
+            .filter(|f| !gone.contains(&f.id) && f.kind.deleted_with(|sketch| gone.contains(&sketch) || self.feature_index(sketch).is_none()))
             .map(|f| f.id)
             .collect();
         gone.extend(dependants);

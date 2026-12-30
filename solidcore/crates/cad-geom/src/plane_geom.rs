@@ -484,6 +484,35 @@ pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
     (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
 }
 
+/// How one plane lies to another ([`planes_lie`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlanesLie {
+    /// They are one plane, whichever way each faces and wherever its axes point.
+    Together,
+    /// Parallel, this far apart.
+    Apart(f64),
+    /// At this angle, in radians, from 0 to a right angle.
+    Tilted(f64),
+}
+
+/// How plane `b` lies to `a`. They are parallel within 1e-6 rad and one plane where the origin of
+/// `b` is within 1e-6 of `a`, relative to how far apart the origins are: a turn that small moves
+/// it so far.
+#[must_use]
+pub fn planes_lie(a: &Plane, b: &Plane) -> PlanesLie {
+    let (m, n) = (a.normal(), b.normal());
+    let angle = m.cross(n).len().det_atan2(m.dot(n).abs());
+    if angle > 1e-6 {
+        return PlanesLie::Tilted(angle);
+    }
+    let gap = a.height(b.origin).abs();
+    if gap > 1e-6 * (1.0 + (b.origin - a.origin).len()) {
+        PlanesLie::Apart(gap)
+    } else {
+        PlanesLie::Together
+    }
+}
+
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
 /// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
 /// distance, the point on the plane and the point on the shape. `None` for no points or one that

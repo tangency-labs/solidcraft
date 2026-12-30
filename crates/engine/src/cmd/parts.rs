@@ -4659,8 +4659,8 @@ fn lost_features(s: &Session, comp: u64, family: &str, sh: &Shape, mode: ThreadM
     let mut lost = Lost::default();
     for f in s.doc.features.iter().filter(|f| f.component != comp || added.contains(&f.id)) {
         // An added feature on an added sketch can be moved out together with it.
-        let of_part = |sketch: &u64| ids.contains(sketch) && (f.component != comp || !added.contains(sketch));
-        if f.kind.deleted_with_sketches().iter().any(of_part) {
+        let of_part = |sketch: u64| ids.contains(&sketch) && (f.component != comp || !added.contains(&sketch));
+        if f.kind.deleted_with(of_part) {
             lost.on_sketches.push(f.name.clone());
         } else if f.component == comp {
             lost.added.push(f.name.clone());

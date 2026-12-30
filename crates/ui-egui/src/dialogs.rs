@@ -13609,8 +13609,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             symmetric,
         } => {
             need(0, "open sketch curves")?;
-            let curves = sels(d, 0).curve_ids();
-            let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
+            let (sketch, curves) = if *web {
+                web_curves(app, sels(d, 0))?
+            } else {
+                (picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?, json!(sels(d, 0).curve_ids()))
+            };
             let mut p = json!({"sketch": sketch, "curves": curves, "thickness": thickness, "flip": flip, "extend": *direction < 2 && *extend});
             match direction {
                 1 => p["direction"] = json!("normal"),
@@ -14915,6 +14918,24 @@ pub(crate) fn curves_sketch_in(s: &Session, ids: &[String], not: Option<u64>) ->
         return Some(a);
     }
     st.sketches.iter().rev().map(|ss| ss.feature).find(|sid| Some(*sid) != not && has(*sid))
+}
+
+/// The `sketch` and `curves` of a Web: a pick in a sketch other than the first pick's names its
+/// sketch (#36495). A pick whose sketch no longer holds the curve is left out, as a sweep's path
+/// leaves it out (#17550), so a Web that lost a sketch can be edited.
+fn web_curves(app: &SolveApp, picks: &[Sel]) -> Result<(u64, Value), String> {
+    let state = crate::open_meshing::session_world(&app.session);
+    let mut resolved: Vec<(&String, u64)> = Vec::new();
+    for pick in picks {
+        let Sel::SketchCurve { id, sketch: named } = pick else { continue };
+        if named.is_some_and(|sketch| !sketch_holds_curve(&state, sketch, id)) {
+            continue;
+        }
+        resolved.push((id, picks_sketch(app, std::slice::from_ref(pick), None).ok_or("the curves must be sketch curves")?));
+    }
+    let own = resolved.first().ok_or("pick open sketch curves")?.1;
+    let curves = resolved.into_iter().map(|(id, sketch)| if sketch == own { json!(id) } else { json!({"sketch": sketch, "curve": id}) }).collect();
+    Ok((own, curves))
 }
 
 /// Whether the sketch `sketch` still holds the curve `id` (a 3D wire counts): a curve deleted
@@ -18474,6 +18495,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             pull,
             sketch,
             curves,
+            other_sketches,
             thickness,
             depth,
             fillet,
@@ -18529,7 +18551,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 symmetric: *symmetric,
             };
             if let Some(inp) = d.inputs.first_mut() {
-                inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
+                let groups = std::iter::once((*sketch, curves)).chain(other_sketches.iter().map(|o| (o.sketch, &o.curves)));
+                inp.items = groups.flat_map(|(of, ids)| ids.iter().map(move |id| crate::selection::curve_pick(id, of.0, s.active_sketch))).collect();
             }
             d
         }

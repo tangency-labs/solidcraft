@@ -304,8 +304,15 @@ fn face_ref(doc: &Document, name: &str) -> FaceReference {
     };
     v.feature = Some(MadeBy::Feature { id: f.id, name: f.name.clone(), kind: f.kind.type_name().to_string() });
     // A side swept from a sketch curve (a later profile's too, `side:s<k>.<curve>`).
-    if let Base::Made { role: Role::Side { curve, .. }, .. } = &face.base {
-        let found = f.kind.input_sketches().into_iter().find_map(|id| {
+    if let Base::Made { role: Role::Side { curve, profile }, .. } = &face.base {
+        // A Web of several sketches says in the name which of them the wall's curve is in.
+        let numbers = f.kind.web_sketch_numbers();
+        let sketches = if numbers.is_empty() {
+            f.kind.input_sketches()
+        } else {
+            numbers.into_iter().filter(|(number, _)| *number == profile.unwrap_or(0)).map(|(_, sketch)| sketch.0).collect()
+        };
+        let found = sketches.into_iter().find_map(|id| {
             // design-only: a joint names a curve of one of the design's sketches.
             let sk = doc.sketch(id).ok()?;
             let c = sk.curves.iter().find(|c| c.id == *curve)?;

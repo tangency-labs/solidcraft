@@ -63,7 +63,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         }
         // Every curve of a Web is a separate wall. Counting them needs no
         // direction lookup on a body whose seed join can consume the picked edge.
-        FeatureKind::Rib { curves, web, .. } => Ok(vec![None; if *web { curves.len() } else { 1 }]),
+        FeatureKind::Rib { .. } => Ok(vec![None; src.kind.wall_count()]),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(

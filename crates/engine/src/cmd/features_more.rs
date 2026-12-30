@@ -4,7 +4,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode, RibGrowth};
-use solidcraft_doc::{BodyName, Expr, SketchId};
+use solidcraft_doc::{BodyName, Expr, SketchId, WebSketch};
 use solidcraft_doc::{Dir, DomeShape, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
@@ -59,7 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal|custom; growth?: vector or reference as solid.rib (required with custom, straight lines only, no extend or symmetric); extend?: bool (default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids; an entry {sketch, curve} is a curve of that sketch, which must be on the plane of the first] (one wall each); thickness; depth? (default: to the next face); fillet? (root radius where each wall meets the part, default 0, only with operation join); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal|custom; growth?: vector or reference as solid.rib (required with custom, straight lines only, no extend or symmetric); extend?: bool (default false); start_mode?, end_mode?: auto (follow extend), sketch, distance, support; start_offset?, end_offset?: trim along the path in distance mode (negative extends), optional gap in support mode; whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -329,14 +329,62 @@ fn curves_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     Ok(c)
 }
 
+/// The sketch and the curves of a Rib's or a Web's walls. A Web takes curves of further sketches too
+/// (#36495), each entry a `{sketch, curve}`. With none of the sketch it names, the first sketch an
+/// entry names is the Web's own: the one whose normal decides a side the part leaves open.
+fn wall_curves(s: &Session, p: &Value, cmd: &str, web: bool) -> Result<(u64, Vec<String>, Vec<WebSketch>)> {
+    let Some(entries) = p.get("curves").and_then(Value::as_array).filter(|list| list.iter().any(Value::is_object)) else {
+        return Ok((feature_sketch(s, p, cmd)?, curves_param(p, cmd)?, Vec::new()));
+    };
+    if entries.len() > 1000 {
+        return Err(bad(cmd, "`curves` must list 1…1000 sketch curve ids"));
+    }
+    if !web {
+        return Err(bad(cmd, "a rib is one wall along the curves of one sketch: give curve ids, or use solid.web for curves of several sketches"));
+    }
+    let mut own = feature_sketch(s, p, cmd)?;
+    let mut curves = Vec::new();
+    let mut others: Vec<WebSketch> = Vec::new();
+    for entry in entries {
+        let (sketch, curve) = match entry {
+            Value::String(id) => (own, id.as_str()),
+            _ => {
+                let curve = entry.get("curve").and_then(Value::as_str).ok_or_else(|| bad(cmd, crate::schema::features_more::WEB_CURVE_MESSAGE))?;
+                (super::features::sketch_id(s, entry.get("sketch"), cmd, "curve's sketch")?, curve)
+            }
+        };
+        if sketch == own {
+            curves.push(curve.to_string());
+        } else if let Some(other) = others.iter_mut().find(|o| o.sketch.0 == sketch) {
+            other.curves.push(curve.to_string());
+        } else {
+            others.push(WebSketch { sketch: SketchId(sketch), curves: vec![curve.to_string()], number: 0 });
+        }
+    }
+    if curves.is_empty() && !others.is_empty() {
+        let first = others.remove(0);
+        (own, curves) = (first.sketch.0, first.curves);
+    }
+    for (other, number) in others.iter_mut().zip(1..) {
+        other.number = number;
+    }
+    Ok((own, curves, others))
+}
+
 fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
-    let sketch = feature_sketch(s, p, cmd)?;
-    let curves = curves_param(p, cmd)?;
+    let (sketch, curves, other_sketches) = wall_curves(s, p, cmd, web)?;
     {
         let st = s.model.state();
         let ss = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
         if let Some(c) = curves.iter().find(|c| ss.sketch.curve_index(c).is_none()) {
             return Err(bad(cmd, format!("no curve `{c}` in the sketch")));
+        }
+        for other in &other_sketches {
+            let name = s.doc.feature(other.sketch.0).map(|f| f.name.to_string()).unwrap_or_default();
+            let ss = st.sketch(other.sketch.0).ok_or_else(|| bad(cmd, format!("the sketch {name} is not evaluated")))?;
+            if let Some(c) = other.curves.iter().find(|c| ss.sketch.curve_index(c).is_none()) {
+                return Err(bad(cmd, format!("no curve `{c}` in the sketch {name}")));
+            }
         }
     }
     let thickness = req_expr(cmd, p, "thickness")?;
@@ -441,6 +489,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             pull,
             sketch: SketchId(sketch),
             curves,
+            other_sketches,
             thickness,
             depth,
             fillet,

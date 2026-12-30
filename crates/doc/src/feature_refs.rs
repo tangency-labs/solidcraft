@@ -246,8 +246,13 @@ impl FeatureKind {
             }
             FeatureKind::SolidSweep { path_sketch: Some(path_sketch), path, .. } => visit(CurveList::Ids(*path_sketch, path)),
             FeatureKind::Split { sketch: Some(s), curves, .. } => visit(CurveList::Ids(*s, curves)),
-            FeatureKind::Rib { sketch: s, curves, .. }
-            | FeatureKind::SheetContour { sketch: s, curves, .. }
+            FeatureKind::Rib { sketch: s, curves, other_sketches, .. } => {
+                visit(CurveList::Ids(*s, curves));
+                for other in other_sketches {
+                    visit(CurveList::Ids(other.sketch, &mut other.curves));
+                }
+            }
+            FeatureKind::SheetContour { sketch: s, curves, .. }
             | FeatureKind::SheetPath { sketch: s, curves, .. }
             | FeatureKind::SheetBead { sketch: s, curves, .. }
             | FeatureKind::SurfaceExtrude { sketch: s, curves, .. }
