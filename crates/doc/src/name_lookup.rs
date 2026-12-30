@@ -3664,7 +3664,27 @@ pub(crate) fn face_resolved_on_body(st: &ModelState, body_index: usize, name: &s
     let Some(b) = st.bodies.get(body_index).filter(|b| !b.body.is_mesh()) else {
         return false;
     };
-    locate_in(std::iter::once((body_index, b)), name, Some(p)).is_ok()
+    names_one_face_outright(b, name, p) || locate_in(std::iter::once((body_index, b)), name, Some(p)).is_ok()
+}
+
+/// Whether `name`, as it stands, names exactly one face of `b`: [`locate_in`] then finds that face
+/// wherever `p` is, the point only measured to. A yes or no needs no measuring, and measuring
+/// meshes the body: done for every intermediate body of a timeline of holes on a face, it made
+/// such a design slow to open.
+fn names_one_face_outright(b: &ModelBody, name: &str, p: Vec3) -> bool {
+    // A mesh face's name may stand for another today: the lookup works that out.
+    if !p.is_finite() || name.contains(":mesh:") || face_named_as_both_caps(std::iter::once(b), name, Some(p)).is_some() {
+        return false;
+    }
+    let names = naming::names(b);
+    // An old rim's name can have passed to another piece: the saved point decides there.
+    if crate::history_names::holds_old_rim(&names, name) || crate::persistent_name::made_by(name).is_some_and(|maker| !names.answers_to(maker)) {
+        return false;
+    }
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    let mut named =
+        (0..names.faces.len()).filter(|&face| crate::history_names::matches_read(&names, face, name, wanted.as_ref()).is_some_and(exactly));
+    named.next().is_some() && named.next().is_none()
 }
 
 /// The one body of `st` (not a mesh) with a face named `name` exactly or as a piece, when `name`
@@ -5577,6 +5597,39 @@ mod tests {
     use crate::Operation;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
     use cad_geom::det::DetMath;
+
+    /// Whether a saved pick still finds its face on a body is asked of every hole on a face, of
+    /// every body along the timeline: it must not mesh that body.
+    #[test]
+    fn finding_that_a_pick_lies_on_its_named_face_does_not_mesh_the_body() {
+        use crate::{Document, Model, point_expr};
+        let mut doc = Document::default();
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::ZERO),
+            length: "20".into(),
+            width: "10".into(),
+            height: "4".into(),
+            centred: false,
+            turn: None,
+            operation: Operation::NewBody,
+        };
+        doc.add_feature(kind, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let at = Vec3::new(5., 5., 4.);
+        let top = (0..body.body.face_count()).find(|&f| body.body.point_lies_on_face(f, at, 1e-6).unwrap().is_some()).unwrap();
+        let name = naming::face_names(body)[top].clone();
+        assert!(!body.mesh_in_place_made());
+
+        assert!(face_resolved_on_body(&st, 0, &name, at));
+        assert_eq!(sole_exact_face_body(&st, &name, at), Some(0));
+        // A pick an edit left off the face still finds it by its name.
+        assert!(face_resolved_on_body(&st, 0, &name, Vec3::new(5., 5., 6.)));
+        assert!(!body.mesh_in_place_made(), "a yes or no was measured on the mesh");
+        assert!(!face_resolved_on_body(&st, 0, "F99:face:1", at));
+    }
 
     /// #39192: a plate 110 x 60 x 4 (halfway plane z = 2) with a rib 2 thick right across at x = 30
     /// (its sheet at x = 31) and one along x at y = 40 (at y = 41) that stops short of it, and what
