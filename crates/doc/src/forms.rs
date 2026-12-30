@@ -2293,30 +2293,26 @@ mod tests {
             assert_eq!(fit.note, note);
         }
     }
-    /// A box whose top was sewn on across a gap of 0.04 mm records that gap on its rim, half of it at least wherever the
-    /// sewn edges lie: a Form Surface on the top is refused at 0.01 mm, with both figures, and built at a tolerance the rim
-    /// holds (APP-212).
+    /// A box whose top was sewn on across a gap of 0.04 mm has the sewn edges on its walls, and they record the gap to the
+    /// top: a Form Surface on a wall is refused at 0.01 mm, with both figures, and built at a tolerance the rim holds
+    /// (APP-212). On the top itself, which the edges lie off, none can be started.
     #[test]
     fn a_surface_fit_on_a_rim_looser_than_the_tolerance_is_refused_with_both_figures() {
         use crate::kernel;
         use solidcraft_values::Vec3;
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
-        let up = |body: &kernel::Body| {
-            (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z.abs() > 0.99 && p.origin.z > 1.0)).unwrap()
-        };
-        let top = up(&body);
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
         let others: Vec<usize> = (0..body.face_count()).filter(|i| *i != top).collect();
         let (cup, lid) = (kernel::remove_faces(&body, &[top]).unwrap(), kernel::remove_faces(&body, &others).unwrap());
         let lid = kernel::transform(&lid, Vec3::Z * 0.04, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
         let sewn = kernel::stitch_at_requested_tolerance(&[&cup, &lid], 0.05).unwrap();
         let loosest = (0..sewn.edge_count()).filter_map(|e| sewn.edge_tolerance(e)).fold(0.0, f64::max);
         assert!(!sewn.is_surface() && loosest > 0.01 && loosest < 0.05, "the rim must record the gap: {loosest}");
-        let top = up(&sewn);
+        let wall = (0..sewn.face_count()).find(|&i| sewn.planar_face(i).is_some_and(|p| p.normal().x.abs() > 0.99 && p.origin.x > 5.0)).unwrap();
         let mut state = crate::ModelState::default();
         state.bodies.push(crate::ModelBody::new("Support".into(), sewn, 1));
-        let (mut profile, mut cage) = Profile::seed(&state.bodies[0], top, [2, 2], 0).unwrap();
+        let (mut profile, cage) = Profile::seed(&state.bodies[0], wall, [2, 2], 0).unwrap();
         profile.partition = false;
-        cage.points[4].z += 1.0;
         let fit = |tolerance: f64| profile.fit(&state, &cage, &Placement::default(), tolerance);
         let refused = fit(0.01).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(refused.contains("not the 0.01 mm asked for. Ask for a tolerance of 0.0"), "{refused}");
