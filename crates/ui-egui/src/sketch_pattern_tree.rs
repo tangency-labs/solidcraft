@@ -68,7 +68,8 @@ fn patterns(app: &SolveApp, sketch: u64) -> Vec<Pattern> {
 
 /// A pattern row clicked or double-clicked: a double-click opens the sketch (its placement's
 /// component active) and the pattern's editor (or Edit Group Contents when held inside a closed
-/// group); a click selects the copies while the sketch is edited, else the sketch.
+/// group); a click gives its profiles to an open dialog that takes them, else selects the copies
+/// while the sketch is edited, else the sketch.
 fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, pattern: Pattern, double: bool, clicked: bool) {
     if double {
         if let Some((component, path)) = occurrence {
@@ -84,6 +85,9 @@ fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, patte
             }
         }
     } else if clicked {
+        if crate::browser::pick_pattern_into_dialog(app, sketch, &pattern.id) {
+            return;
+        }
         let items = if app.session.active_sketch == Some(sketch) { pattern.copies } else { vec![Sel::Feature { id: sketch }] };
         crate::browser::let_go_of_picks(app);
         let _ = app.run("select.set", json!({"items":items}));
@@ -169,6 +173,48 @@ mod tests {
         let dialog = h.app.dialog.as_ref().unwrap();
         assert_eq!(dialog.extra["pattern"], rectangular);
         assert!(matches!(&dialog.kind, Kind::SketchModify(Mod::PatternRect { count, reversed: true, .. }) if count == "4"));
+    }
+
+    /// #18704: with Extrude open, a click on a pattern's row picks the profiles of its source and
+    /// copies, without the outline round them, beside those already picked.
+    #[test]
+    fn a_pattern_row_gives_its_profiles_to_extrude() {
+        for left_history in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.ui.show_browser = true;
+            h.app.run("view.history_layout", json!({"dock":if left_history { "left" } else { "bottom" }})).unwrap();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"Patterned Sketch"})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[-10,-10],"p1":[110,40]})).unwrap();
+            h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":4})).unwrap();
+            let source = h.app.session.doc.sketch(sketch).unwrap().curves.last().unwrap().id.clone();
+            let pattern = h.app.run("sketch.pattern.rectangular", json!({"entities":[source],"count":4,"spacing":20})).unwrap();
+            h.app.run("sketch.circle.center", json!({"center":[0,25],"radius":4})).unwrap();
+            h.app.finish_sketch();
+            h.frames(6);
+            let picked = |h: &Harness| -> Vec<Sel> { h.app.dialog.as_ref().unwrap().inputs[0].items.clone() };
+            let round = |h: &Harness, picks: &[Sel]| {
+                let state = h.app.session.model.state();
+                let ss = state.sketch(sketch).unwrap();
+                picks.iter().all(|x| matches!(x, Sel::Profile { index, .. } if ss.profiles[*index].outer_curves.len() == 1))
+            };
+            h.app.start("solid.extrude");
+            h.frames(6);
+            assert!(picked(&h).is_empty(), "several profiles: none is picked for the user");
+            let scope = if left_history { "timeline" } else { "browser" };
+            let handle = format!("{scope}:sketch-pattern:{sketch}:{}", pattern["pattern"].as_str().unwrap());
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(3);
+            let four = picked(&h);
+            assert_eq!(four.len(), 4, "{four:?}");
+            assert!(round(&h, &four), "the circles, not the outline: {four:?}");
+            // Another click on the row, much later, takes nothing away and adds nothing twice.
+            h.frames(40);
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(3);
+            assert_eq!(picked(&h), four);
+        }
     }
 
     #[test]

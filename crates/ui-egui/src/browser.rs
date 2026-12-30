@@ -5398,6 +5398,18 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     taken
 }
 
+/// Offer a plain click on a sketch pattern's row to the open dialog, whose Profiles take the
+/// profiles of its sources and copies. Otherwise the click selects as usual.
+pub(crate) fn pick_pattern_into_dialog(app: &mut SolveApp, sketch: u64, pattern: &str) -> bool {
+    if app.applying.is_some() {
+        return false;
+    }
+    let Some(mut d) = app.dialog.take() else { return false };
+    let taken = d.pick_sketch_pattern(&app.session, sketch, pattern);
+    app.dialog = Some(d);
+    taken
+}
+
 /// Selecting an item in the Browser while a dialog is open gives the keyboard back from any
 /// dialog value field so shortcuts such as Show/Hide (`V`) act on the selection instead of
 /// typing into that field (#35034).

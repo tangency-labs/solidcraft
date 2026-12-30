@@ -3778,6 +3778,27 @@ impl Dialog {
         true
     }
 
+    /// A sketch pattern clicked in the Browser or History while Profiles is waiting: the profiles
+    /// its sources and copies make are added to those picked, as a box round them adds them
+    /// (#18704). False when the active input takes no profiles, or the pattern makes none.
+    pub(crate) fn pick_sketch_pattern(&mut self, s: &Session, sketch: u64, pattern: &str) -> bool {
+        if self.active_input().is_none_or(|input| input.accept & PROFILES == 0) {
+            return false;
+        }
+        let profiles = pattern_profiles(s, sketch, pattern);
+        if profiles.is_empty() {
+            return false;
+        }
+        // Also what Invert goes by, as for the whole sketch.
+        if matches!(self.kind, Kind::Extrude { .. }) {
+            self.profile_invert_sketch = Some(sketch);
+        }
+        self.take_box(s, profiles, true);
+        self.focus = true;
+        self.error = None;
+        true
+    }
+
     /// A sketch clicked (in the view, the Browser or the History) while a pattern or Mirror waits
     /// for its bodies or features: a sketch is neither, so the dialog says what to do instead of
     /// taking nothing in silence (#10057). False when the click is not one of those.
@@ -4938,6 +4959,18 @@ fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
         .sketch(id)
         .map(|ss| drawn_profiles(ss).into_iter().map(|index| Sel::Profile { sketch: id, index }).collect())
         .unwrap_or_default()
+}
+
+/// The Profiles picks a pattern of sketch `id` stands for: every profile whose outline is made of
+/// the pattern's sources and copies alone, leaving out the islands inside their holes.
+fn pattern_profiles(s: &Session, id: u64, pattern: &str) -> Vec<Sel> {
+    let world = crate::open_meshing::session_world(s);
+    let Some(ss) = world.sketch(id) else { return Vec::new() };
+    let Some(pattern) = ss.sketch.patterns.iter().find(|p| p.id == pattern) else { return Vec::new() };
+    let curves: std::collections::BTreeSet<&String> = pattern.entities.iter().chain(pattern.instances.iter().flat_map(|i| &i.curves)).collect();
+    let (indices, own): (Vec<usize>, Vec<_>) =
+        ss.profiles.iter().enumerate().filter(|(_, p)| p.outer_curves.iter().all(|c| curves.contains(c))).map(|(i, p)| (i, p.clone())).unzip();
+    outermost_profiles(&own).filter_map(|i| indices.get(i)).map(|&index| Sel::Profile { sketch: id, index }).collect()
 }
 
 /// The profiles of `ss` that make up what was drawn, as `profiles: "all"` takes it (#15521):
