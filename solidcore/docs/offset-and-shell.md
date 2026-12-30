@@ -1242,7 +1242,8 @@ no radius is read off them, and one read from a file has no definition: nothing 
 known by its two contact lines (`offset_faces/curvature_fillets.rs`). The far one runs level with the flat on a plane
 or cylinder parallel to the move, as far from the flat as the near one is from that wall. That it is level
 is proved over the whole line (`level_over`): a height is linear in the point, so the control points of a
-piece of the line bound it, however the part is turned, and a piece not proved is halved. Along
+piece of the line bound it, however the part is turned, and a piece not proved is halved. A line held as
+a curve on the border of a spline net is read off the net's own row there (`border_row`). Along
 the whole of both the fillet is proved to bend as the face beside it (`bends_as_support`,
 `query/tangent_edge/by_rows.rs`), within half a degree's share of one over its size. That proof reads the
 first three rows of the fillet's net at the line against the plane or cylinder beside it, in the net's own
