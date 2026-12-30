@@ -113,7 +113,13 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         {
             return Ok(Some(made));
         }
-        return Err(KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; try another distance or angle")));
+        // (another distance loses a solid that touches the moved one as well)
+        let way = if body.material_region_count() > 1 {
+            "move the face before its solid is put into one body with the others"
+        } else {
+            "try another distance or angle"
+        };
+        return Err(KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; {way}")));
     }
     // A hollow the face passed whole is left standing in the space it emptied as a loose lump.
     let mut through = moved.material_region_count() > body.material_region_count();
@@ -200,11 +206,8 @@ pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], along: f64) -> Resu
     }
     for &k in &moved {
         for (other, solid) in solids.iter().enumerate().filter(|(other, _)| *other != k && !(moved.contains(other) && *other < k)) {
-            let apart = solids.get(k).and_then(|one| crate::distance::interiors_disjoint(one, solid));
-            if stopped() {
-                return Err(crate::watch::cancelled_error("offset faces"));
-            }
-            if apart != Some(true) {
+            let Some(one) = solids.get(k) else { return Ok(None) };
+            if !share_no_space(one, solid)? {
                 log::debug!("solids {k} and {other}, each moved on its own, are not proved apart");
                 return Ok(None);
             }
@@ -218,6 +221,29 @@ pub(crate) fn each_solid_alone(body: &Body, faces: &[usize], along: f64) -> Resu
     }
     let history = history.and_then(|h| crate::boolean_record::composed(h.renumbered(&vec![Some(0); solids.len()], 1)));
     Ok(Some(crate::offset_backend::moved_faces(made, history, body, faces)))
+}
+
+/// Whether the solids `a` and `b` share no space, though they may touch. Where the test of their
+/// faces does not decide (walls that lie on each other along a slanted cut), their booleans are
+/// asked: nothing is in both, and `a` less `b` holds as much as `a`. `false` where neither tells.
+///
+/// # Errors
+/// A stop.
+fn share_no_space(a: &Body, b: &Body) -> Result<bool> {
+    let apart = crate::distance::interiors_disjoint(a, b);
+    if stopped() {
+        return Err(crate::watch::cancelled_error("offset faces"));
+    }
+    if let Some(apart) = apart {
+        return Ok(apart);
+    }
+    if !matches!(unless_stopped(crate::boolean(a, b, BoolOp::Intersect))?, Some(None)) {
+        return Ok(false);
+    }
+    let Some(Some(left)) = unless_stopped(crate::boolean(a, b, BoolOp::Cut))? else { return Ok(false) };
+    let volume = |b: &Body| unless_stopped(b.measured_volume());
+    let (Some(whole), Some(left)) = (volume(a)?, volume(&left)?) else { return Ok(false) };
+    Ok((whole - left).abs() <= SWEPT_SHARE * whole)
 }
 
 /// The body with its flat face moved by `along`, where the kernel refused the move because an edge

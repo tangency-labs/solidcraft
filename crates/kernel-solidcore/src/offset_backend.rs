@@ -267,6 +267,22 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     Ok((body, history))
 }
 
+/// Whether the check of `body` that [`finish_run`] left to the feature's end will refuse it, for a
+/// result of `name` on `b` that can be made another way.
+///
+/// # Errors
+/// A stop.
+fn check_left_refuses(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<bool> {
+    if crate::validation::step() != crate::validation::Step::Defer {
+        return Ok(false);
+    }
+    match check_result(name, b, sb, body, history) {
+        Ok(()) => Ok(false),
+        Err(e) if stopped() => Err(e),
+        Err(e) => Ok(crate::validation::is_result_only_check_refusal(&e)),
+    }
+}
+
 /// SMLib's check of `body`, the result of `name` on `b` with `history`: an error with its
 /// reason unless it passes, or fails only as `sb`, the input, already does.
 fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<()> {
@@ -1025,7 +1041,22 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
             return Ok((moved, picked.input));
         }
     };
-    let (r, h) = finish_run(NAME, b, sb, order, r)?;
+    let (r, h) = match finish_run(NAME, b, sb, order, r) {
+        Ok((r, h)) => {
+            if b.material_region_count() > 1
+                && check_left_refuses(NAME, b, sb, &r, &h)?
+                && let Some(alone) = crate::swept_face::each_solid_alone(b, &picked.input, distance)?
+            {
+                return Ok((alone, picked.input));
+            }
+            (r, h)
+        }
+        Err(e) if crate::validation::is_result_only_check_refusal(&e) => {
+            let alone = crate::swept_face::each_solid_alone(b, &picked.input, distance)?.ok_or(e)?;
+            return Ok((alone, picked.input));
+        }
+        Err(e) => return Err(e),
+    };
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         one_meant(&settled)?;
