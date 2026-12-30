@@ -15,7 +15,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{zone_tol3d, USE_DEFAULT};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::api_intersectors::{
-    curve_contacts, curve_face_contacts, curve_plane_parameters,
+    curve_contacts, curve_face_contacts, curve_plane_contacts,
 };
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
@@ -171,19 +171,24 @@ pub fn curve_meets_plane(
         ..Meets::default()
     };
     for piece in &pieces {
-        let ts = curve_plane_parameters(k, &piece.curve, &piece.interval, point, normal)?;
-        let mut last: Option<(f64, Point3)> = None;
+        let found = curve_plane_contacts(k, &piece.curve, &piece.interval, point, normal)?;
+        let mut ts = found.points;
+        for [from, to] in found.stretches {
+            let (start, end) = (
+                piece.curve.evaluate_point(k, from)?,
+                piece.curve.evaluate_point(k, to)?,
+            );
+            // a whole closed curve ends where it starts and is no point for that
+            let middle = piece.curve.evaluate_point(k, 0.5 * (from + to))?;
+            if start.distance(end).max(start.distance(middle)) > tolerance {
+                meets.share(start, end, tolerance);
+            } else {
+                ts.push(from);
+            }
+        }
+        ts.sort_by(f64::total_cmp);
         for t in ts {
             let at = piece.curve.evaluate_point(k, t)?;
-            // the solve gives both ends of a part in the plane: the curve between them is in it
-            if let Some((before, from)) = last {
-                let middle = piece.curve.evaluate_point(k, 0.5 * (before + t))?;
-                if from.distance(at) > tolerance && (middle - point).dot(across).abs() <= tolerance
-                {
-                    meets.share(from, at, tolerance);
-                }
-            }
-            last = Some((t, at));
             let along = tangent(k, piece, t)?;
             meets.add(Meet { at, along, across }, tolerance);
         }
@@ -315,7 +320,9 @@ fn tangent(k: &Kernel, piece: &Piece, t: f64) -> Result<Vec3> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::curve::from_parameters::from_parameters;
     use crate::curve::line::Line;
+    use crate::eval::{self, Frame};
     use crate::primitive::api_primitives::{create_cylinder, create_sphere};
 
     fn segment(a: [f64; 3], b: [f64; 3]) -> Piece {
@@ -432,7 +439,7 @@ mod tests {
         let k = Kernel::default();
         let a = segment([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
         let across = segment([4.0, -5.0, 0.0], [4.0, 5.0, 0.0]);
-        let m = curves_meet(&k, &[a.clone()], &[across]).unwrap();
+        let m = curves_meet(&k, std::slice::from_ref(&a), &[across]).unwrap();
         let [p] = m.points[..] else { panic!("{m:?}") };
         assert!(p.at.distance(Point3::new(4.0, 0.0, 0.0)) < 1e-9, "{p:?}");
         assert!(
@@ -441,18 +448,53 @@ mod tests {
         );
         // a hundredth above it, short of it, and along part of it
         let near = segment([4.0, -5.0, 0.01], [4.0, 5.0, 0.01]);
-        assert!(curves_meet(&k, &[a.clone()], &[near])
+        assert!(curves_meet(&k, std::slice::from_ref(&a), &[near])
             .unwrap()
             .points
             .is_empty());
         let short = segment([4.0, -5.0, 0.0], [4.0, -1.0, 0.0]);
-        assert!(curves_meet(&k, &[a.clone()], &[short])
+        assert!(curves_meet(&k, std::slice::from_ref(&a), &[short])
             .unwrap()
             .points
             .is_empty());
         let part = segment([6.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
         let m = curves_meet(&k, &[a], &[part]).unwrap();
         assert!(m.points.is_empty() && m.shared.len() == 1, "{m:?}");
+    }
+
+    /// The whole circle of radius 5 about `origin`, in the plane of the x axis and `y_axis`.
+    fn circle(k: &Kernel, origin: [f64; 3], y_axis: [f64; 3]) -> Piece {
+        let frame = Frame {
+            origin,
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis,
+        };
+        let round = eval::Curve::Circle { frame, radius: 5.0 };
+        let made = from_parameters(k, &round, [0.0, std::f64::consts::TAU]).unwrap();
+        Piece {
+            curve: made.curve,
+            interval: made.interval,
+        }
+    }
+
+    /// A whole circle in the plane ends where it starts, which is no place where it meets it.
+    #[test]
+    fn a_circle_in_a_plane_is_shared_and_one_across_it_is_not() {
+        let k = Kernel::default();
+        let (o, n) = (Point3::ZERO, Vec3::new(0.0, 0.0, 1.0));
+        let flat = circle(&k, [0.0; 3], [0.0, 1.0, 0.0]);
+        let m = curve_meets_plane(&k, &[flat], o, n).unwrap();
+        assert!(m.points.is_empty() && !m.shared.is_empty(), "{m:?}");
+        // upright about (0, 0, 3) it goes through z = 0 at x = ±4, and about (0, 0, 5) touches it
+        let upright = |z: f64| circle(&k, [0.0, 0.0, z], [0.0, 0.0, 1.0]);
+        let m = curve_meets_plane(&k, &[upright(3.0)], o, n).unwrap();
+        assert!(m.shared.is_empty() && m.points.len() == 2, "{m:?}");
+        assert!(
+            m.points.iter().all(|p| (p.at.x.abs() - 4.0).abs() < 1e-6),
+            "{m:?}"
+        );
+        let m = curve_meets_plane(&k, &[upright(5.0)], o, n).unwrap();
+        assert!(m.shared.is_empty() && m.points.len() == 1, "{m:?}");
     }
 
     #[test]

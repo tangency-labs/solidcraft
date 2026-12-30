@@ -8661,6 +8661,35 @@ fn point_at_edge_and_face_offers_every_crossing() {
     assert!(at(&h).dist(Vec3::new(-10.0, 0.0, 4.0)) < 1e-5, "{:?}", at(&h));
 }
 
+/// #36620: a plane met at three points offers them, and without a choice the point is made at the
+/// first, as the window shows it.
+#[test]
+fn point_at_a_curve_and_a_plane_it_crosses_three_times_starts_at_the_first() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    // y = 100 (t - 0.2)(t - 0.5)(t - 0.8) at x = 30 t, as poles: it crosses y = 0 at x = 6, 15 and 24.
+    h.app.run("sketch.spline.control_point", json!({"points": [[0, -8], [10, 14], [20, -14], [30, 8]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.set_origin_shown(false);
+    h.settle();
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+    h.app.start("construct.point.edge_plane");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![crate::selection::curve_pick("s1", sketch, None)];
+    d.inputs[1].items = vec![Sel::Plane { name: "XZ".into(), feature: None }];
+    wait_feature_preview(&mut h);
+    assert!(crate::scenario::handle_at("dialog:Crossing").is_some(), "three crossings");
+    let found = crate::dialogs::crossing_choices(&h.app, &mut h.app.dialog.clone().unwrap()).unwrap();
+    assert_eq!((found.count, found.chosen), (3, Some(0)), "the first is shown as chosen");
+    assert!(!h.app.dialog.as_ref().unwrap().extra.contains_key("crossing"), "and none was");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let at = solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.0 == id).map(|p| p.2).unwrap();
+    assert!(at.dist(Vec3::new(6.0, 0.0, 0.0)) < 1e-6, "{at:?}");
+}
+
 /// #33788 review: in a moved component, YZ is the component's own plane, so its round edge crosses
 /// it at two points and Other side shows, while the point is made and while it is edited from the
 /// root.

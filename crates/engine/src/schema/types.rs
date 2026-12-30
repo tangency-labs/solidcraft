@@ -2128,6 +2128,21 @@ impl JsonSchema for GeoRefParam {
     }
 }
 
+/// A crossing as saved, read back from `v`. A design file holds no number past
+/// [`solidcraft_doc::format::MAX_REAL`], so one is refused here and not when the design is saved.
+///
+/// # Errors
+/// The words for what is wrong with it.
+pub(crate) fn saved_crossing(v: &Value) -> Result<cad_values::curve_query::KeptMeet, String> {
+    let kept: cad_values::curve_query::KeptMeet = serde_json::from_value(v.clone()).map_err(|e| format!("not a crossing as saved: {e}"))?;
+    let [first, second] = kept.facing;
+    let held = [kept.at, kept.along, kept.across, first, second]
+        .iter()
+        .flat_map(|p| [p.x, p.y, p.z])
+        .all(|x| x.is_finite() && x.abs() <= solidcraft_doc::format::MAX_REAL);
+    held.then_some(kept).ok_or_else(|| "a saved crossing's numbers must be between -1e9 and 1e9".into())
+}
+
 /// Which of the places where two picks cross a construction point is at: its number, or the
 /// crossing as saved. Kept as given, for the handler; whether there are that many is its check.
 #[derive(Clone, Debug, PartialEq)]
@@ -2136,12 +2151,12 @@ pub struct CrossingParam(pub Value);
 impl<'de> Deserialize<'de> for CrossingParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
-        let saved = v.is_object() && serde_json::from_value::<cad_values::curve_query::KeptMeet>(v.clone()).is_ok();
-        if saved || v.as_u64().is_some_and(|n| n >= 1) {
-            Ok(CrossingParam(v))
-        } else {
-            Err(D::Error::custom("must be a whole number from 1, or a crossing as saved"))
+        if v.is_object() {
+            saved_crossing(&v).map_err(D::Error::custom)?;
+        } else if !v.as_u64().is_some_and(|n| n >= 1) {
+            return Err(D::Error::custom("must be a whole number from 1, or a crossing as saved"));
         }
+        Ok(CrossingParam(v))
     }
 }
 
@@ -2150,19 +2165,21 @@ impl JsonSchema for CrossingParam {
         "Crossing".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        let c = coordinate();
+        // Up to and including the largest number a design file holds.
+        let c = json!({"type": "number", "minimum": -1e9, "maximum": 1e9});
         let vector = json!({"type": "array", "items": c, "minItems": 3, "maxItems": 3});
         json_schema!({
-            "description": "Which crossing: its number, from 1, or the crossing as saved ({\"at\", \"along\", \"across\", \"place\", \"of\"}, as timeline.inspect gives it back).",
+            "description": "Which crossing: its number, from 1, or the crossing as saved ({\"at\", \"along\", \"across\", \"place\", \"of\", \"facing\"}, as timeline.inspect gives it back).",
             "anyOf": [
                 {"type": "integer", "minimum": 1},
                 {
                     "type": "object",
                     "properties": {
                         "at": vector, "along": vector, "across": vector,
-                        "place": {"type": "integer", "minimum": 0}, "of": {"type": "integer", "minimum": 0}
+                        "place": {"type": "integer", "minimum": 0}, "of": {"type": "integer", "minimum": 0},
+                        "facing": {"type": "array", "items": vector, "minItems": 2, "maxItems": 2}
                     },
-                    "required": ["at", "along", "across", "place", "of"]
+                    "required": ["at", "along", "across", "place", "of", "facing"]
                 }
             ]
         })

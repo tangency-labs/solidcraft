@@ -82,6 +82,7 @@ fn answer(
         shared: found.shared.into_iter().map(|s| s.map(vec)).collect(),
         on_surface,
         closed: found.closed,
+        ..Meets::default()
     }))
 }
 
