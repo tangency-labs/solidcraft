@@ -2176,6 +2176,38 @@ fn surface_of_arrays(k: &Kernel, f: &In<'_>, ty: i64, j: usize, nurbs: &BSplineS
     solidcore_ops::face_surface::label_unless_found_stands(k, &label, nurbs, found).map_err(sc("AnalyticSupport::build_unless_found_stands"))
 }
 
+/// The sphere or torus of a face with a NURBS form: `found` where the form proves it, else the
+/// arrays' own where the kernel proves the form on them ([`surface_of_arrays`]), else `found` where
+/// it passes the kernel's own check of a surface (`passes_its_own_check`), which the body's check
+/// makes again. `None` otherwise, and the face is its NURBS form, which is the face exactly, as a
+/// cylinder that neither reading proves and that the check refuses is
+/// ([`checked_cylinder_on_written_form`]).
+///
+/// Nothing proves `found` where the form is no sphere or torus to rounding. Shell's inner round is
+/// its torus run on past each tangent edge by a straight strip a few ten-thousandths of a
+/// millimetre long (the offset face's extension), and the face reaches into the strips: read back
+/// from a STEP file, it was given the torus SMLib's test worked out of that form, about 2e-9 mm off
+/// the round's, whose point at the check's midpoint (`SmSurfOfRevolution` test 3) lay 7.9e-10 off
+/// the form's, where 1.9e-10 is allowed, and the import said the part needed repair (#44571).
+fn sphere_or_torus(k: &Kernel, f: &In<'_>, ty: i64, j: usize, nurbs: &BSplineSurface, found: Option<Surface>) -> Result<Option<Surface>> {
+    if let Some(s) = &found {
+        match AnalyticSupport::proved_on(k, s, nurbs) {
+            Ok(true) => return Ok(found),
+            Err(e) if e.is_unported_or_cancelled() => return Err(sc("AnalyticSupport::proved_on")(e)),
+            Ok(false) | Err(_) => {}
+        }
+    }
+    if let Some(own) = surface_of_arrays(k, f, ty, j, nurbs, found.as_ref())? {
+        return Ok(Some(own));
+    }
+    let Some(found) = found else { return Ok(None) };
+    match solidcore_ops::face_surface::passes_its_own_check(k, &found) {
+        Ok(passes) => Ok(passes.then_some(found)),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("SmSurface::AssertValid")(e)),
+        Err(_) => Ok(None),
+    }
+}
+
 fn cylinder_parameters(f: &In<'_>, j: usize) -> Result<(Axis2Placement, f64)> {
     let placement = placement(get3(f.r(FACE_CYLINDER_ORIGIN), j)?, get3(f.r(FACE_CYLINDER_AXIS), j)?, get3(f.r(FACE_CYLINDER_REF_DIRECTION), j)?)?;
     Ok((placement, get(f.r(FACE_CYLINDER_RADIUS), j)?))
@@ -2586,7 +2618,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape, second: &[usize]) -> Res
             // faces pass as their NURBS form and fail as the cylinder, so the form comes first.
             let found = if ty == SURFACE_SPHERE_I || ty == SURFACE_TORUS_I {
                 let j = if ty == SURFACE_SPHERE_I { j_sphere } else { j_torus };
-                surface_of_arrays(k, f, ty, j, &nurbs, found.as_ref())?.or(found)
+                sphere_or_torus(k, f, ty, j, &nurbs, found)?
             } else if ty == SURFACE_CONE_I {
                 match found.map(|cone| cone_on_its_form(k, &nurbs, cone)).transpose()? {
                     Some((cone, false)) => Some(surface_of_arrays(k, f, ty, j_cone, &nurbs, None)?.unwrap_or(cone)),
