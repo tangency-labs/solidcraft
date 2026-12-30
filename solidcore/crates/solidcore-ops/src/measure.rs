@@ -3831,10 +3831,15 @@ impl Body {
     /// # Errors
     /// [`Error::Argument`] for an index past the faces; the errors of the session.
     pub fn face_run(&self, order: &Order, face: usize, zone: f64) -> Result<FaceRun> {
+        self.face_run_with(order, face, zone, false)
+    }
+
+    /// [`Body::face_run`]; with `nets`, a flat B-spline face gives its plane as well.
+    fn face_run_with(&self, order: &Order, face: usize, zone: f64, nets: bool) -> Result<FaceRun> {
         let f = order::face(order, face)?;
         read_body("face_run", self, |k, b| {
             Ok(Ok::<FaceRun, Error>(solidcore::prism::measure::face_run(
-                k, b, f, zone,
+                k, b, f, zone, nets,
             )))
         })?
     }
@@ -4854,8 +4859,8 @@ pub enum Straight {
         /// Which faces gave it.
         by: StraightBy,
     },
-    /// The faces give no direction: no two planes among them are proved apart, and none is a
-    /// cylinder.
+    /// The faces give no direction: no two planes among them are proved apart (two that could
+    /// be parallel within the zone tolerance are not), and none is a cylinder.
     Undetermined,
     /// Face `face` (an index into the faces passed) strays across the first direction tried by
     /// more than the zone tolerance, and no other candidate proves every face straight: no
@@ -4900,17 +4905,41 @@ pub enum Straight {
 /// [`Straight::NotStraight`]; so is it when the first face to stray has no band and a candidate
 /// is inside every band, since the bands then prove no refusal.
 ///
+/// Only when that gives no direction are the B-spline faces that are flat read by their planes too,
+/// and the search made once more: a direction it finds is the answer, and what it does not find
+/// changes nothing (a net's plane proves no refusal, its rows may still prove it straight).
+///
 /// # Errors
 /// [`Error::Argument`] for an index past a body's faces; the errors of the session and the zone
 /// tolerance.
 pub fn straight_direction(faces: &[(&Body, &Order, usize)]) -> Result<Straight> {
     let zone = crate::sweep::zone_tolerance()?;
-    let mut runs = Vec::with_capacity(faces.len());
-    for &(body, order, face) in faces {
-        runs.push(body.face_run(order, face, zone)?);
+    let runs = |nets: bool| {
+        faces
+            .iter()
+            .map(|&(body, order, face)| body.face_run_with(order, face, zone, nets))
+            .collect::<Result<Vec<_>>>()
+    };
+    let labelled = runs(false)?;
+    let first = straight_among(faces, &labelled, zone)?;
+    if matches!(first, Straight::Along { .. }) || !labelled.contains(&FaceRun::Other) {
+        return Ok(first);
     }
+    match straight_among(faces, &runs(true)?, zone)? {
+        along @ Straight::Along { .. } => Ok(along),
+        _ => Ok(first),
+    }
+}
+
+/// [`straight_direction`] by the candidates `runs` (one for each of `faces`) give, each tried on
+/// every face.
+fn straight_among(
+    faces: &[(&Body, &Order, usize)],
+    runs: &[FaceRun],
+    zone: f64,
+) -> Result<Straight> {
     let mut first = None;
-    let candidates = solidcore::prism::measure::straight_candidates(&runs);
+    let candidates = solidcore::prism::measure::straight_candidates(runs);
     for &(d, by) in &candidates.directions {
         let d = array(d);
         let mut failed = None;
@@ -4942,7 +4971,7 @@ pub fn straight_direction(faces: &[(&Body, &Order, usize)]) -> Result<Straight> 
             && candidates
                 .directions
                 .iter()
-                .any(|&(d, _)| solidcore::prism::measure::inside(d, &runs))
+                .any(|&(d, _)| solidcore::prism::measure::inside(d, runs))
         {
             return Ok(Straight::Undecided);
         }
@@ -5084,6 +5113,41 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// A wide witness zone still reaches a nearby wall at the origin. It must not
+    /// alter the region of a point well inside or well outside the box.
+    #[test]
+    fn witness_tolerances_apply_at_the_point_and_preserve_its_boundary_band() {
+        let b = make_box([0.0; 3], [4.0; 3]).unwrap();
+        let points = [
+            ([2.0; 3], 5e-4),
+            ([-1.0, 2.0, 2.0], 5e-4),
+            ([-2e-4, 2.0, 2.0], 5e-4),
+            ([-2e-4, 2.0, 2.0], 2e-5),
+        ];
+        let locations = session::run("locate", |k| {
+            Ok(Some(locate_points_with_tolerances(k, &b.lock(), &points)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            locations[0],
+            Ok(Located::InRegion {
+                material: Some(true),
+                ..
+            })
+        ));
+        for i in [1, 3] {
+            assert!(matches!(
+                locations[i],
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                })
+            ));
+        }
+        assert_eq!(locations[2], Ok(Located::OnBoundary));
+    }
 
     /// A diagonal starts at the top corner. Its perpendicular run goes toward
     /// negative X, where a second plate can support the end of the run.

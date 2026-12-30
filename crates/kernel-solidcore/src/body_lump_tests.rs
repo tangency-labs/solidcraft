@@ -628,3 +628,16 @@ fn a_stopped_job_stops_a_ray() {
     assert!(matches!(alone, Err(KernelError::Stopped(_))), "{alone:?}");
     assert_eq!(queries.face_hits_by_ray(o, d).unwrap().len(), 2);
 }
+
+/// A stop reaches the search for a point inside one face too, which calls solidcore-ops directly.
+#[test]
+fn a_stopped_job_stops_a_point_inside_a_face() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+    // (asked once first, as for the ray above)
+    let inside = body.point_inside_face(0).unwrap();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let kept = stop.within(|| body.point_inside_face(0));
+    assert!(matches!(kept, Err(KernelError::Stopped(_))), "{kept:?}");
+    assert_eq!(body.point_inside_face(0).unwrap(), inside);
+}
