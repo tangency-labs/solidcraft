@@ -508,11 +508,12 @@ mod tests {
         h.app.run("document.units", json!({"units": "mm"})).unwrap();
         let plate = h.app.run("component.create", json!({"name": "Plate", "activate": false})).unwrap()["component"].clone();
         h.app.run("annotation.standard", json!({"component": plate, "standard": "iso"})).unwrap();
-        let base = json!({"length": 100, "width": 100, "height": 10, "corner": [0, 200, 0], "operation": "new", "body_name": "Base"});
+        // The design's box is in inches and reaches y 1016 mm: the tee stands clear of it.
+        let base = json!({"length": 100, "width": 100, "height": 10, "corner": [0, 2000, 0], "operation": "new", "body_name": "Base"});
         h.app.run("solid.box", base).unwrap();
-        let stem = json!({"length": 100, "width": 10, "height": 60, "corner": [0, 245, 10], "operation": "new", "body_name": "Stem"});
+        let stem = json!({"length": 100, "width": 10, "height": 60, "corner": [0, 2045, 10], "operation": "new", "body_name": "Stem"});
         h.app.run("solid.box", stem).unwrap();
-        let line = json!([{"face": [50, 230, 10], "body": "Base", "index": 0}, {"face": [50, 245, 40], "body": "Stem", "index": 3}]);
+        let line = json!([{"face": [50, 2030, 10], "body": "Base", "index": 0}, {"face": [50, 2045, 40], "body": "Stem", "index": 3}]);
         h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4 mm"}, "picks": {"line": line}})).unwrap();
         h.app.run("document.units", json!({"units": "in"})).unwrap();
         // As an older design may hold them: a second weld of another standard.
