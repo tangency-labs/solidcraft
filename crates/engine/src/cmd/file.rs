@@ -12758,8 +12758,12 @@ Shape { geometry Box { size 2 2 2 } }",
         let id = doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
         for command in ["file.insert_step", "doc.open"] {
             solidcraft_kernel::forget_recent_step_imports();
+            // Held open until the evaluation is done: a check that ended before would be settled by it,
+            // and its report gone.
+            let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
             let mut s = Session::opened(doc.clone(), None);
             let checks = s.model.result(id).and_then(|r| r.import_report.clone()).unwrap().checks.clone();
+            drop(open);
             checks.wait();
             assert!(checks.heals().is_none() && checks.issues().is_some_and(|i| i.is_empty()), "{command}: the part is sound as read");
             solidcraft_kernel::forget_recent_step_imports();
