@@ -11262,6 +11262,7 @@ impl SessionObjects<'_> {
                     target,
                 )?;
             }
+            executive.options.merge_of_planned_ends |= !executive.options.global_merge;
             executive.options.global_merge = true;
             return Ok(());
         }
@@ -11279,19 +11280,25 @@ impl SessionObjects<'_> {
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
+        let mut many_edges = false;
         let env = crate::blend::fillet_corner::topology::Nx1TopologyEnv {
             k,
             target,
             pseudo,
             corner: id,
             solver,
-            do_global_merge: &mut executive.options.global_merge,
+            do_global_merge: &mut many_edges,
             extended_surfaces,
             topo_edges: &mut executive.topo_edges,
         };
         // On a cusp corner, a failure of the topology or of its end-gap checks (where the
         // cusp case fails) is given as the cusp.
-        let made = match corner.make_nx1_corner_topology(env) {
+        let topology = corner.make_nx1_corner_topology(env);
+        if many_edges {
+            executive.options.global_merge = true;
+            executive.options.merge_of_planned_ends = false;
+        }
+        let made = match topology {
             Ok(Some(gaps)) => self.nx1_end_gap_checks(k, id, gaps, executive),
             Ok(None) => Ok(()),
             Err(e) => Err(e),

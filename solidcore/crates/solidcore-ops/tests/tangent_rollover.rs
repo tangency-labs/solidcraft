@@ -12547,3 +12547,83 @@ mod round_consumes_small_arc {
         }
     }
 }
+
+/// tangency-labs/solidcraft#44467: a smooth chain of two edges whose round runs past a narrow bevel
+/// at one end and ends on several faces at the other. The round past the bevel went first alone, and
+/// the other, which runs on from it, was refused beside it; together they were refused as not
+/// supported.
+///
+/// A block of 30 x 30 x 20 has its lower front edge rounded R = 4 and is cut by the plane
+/// (x - 30) + (y - 4) = k z, through the point (30, 4, 0) where that round ends on the face x = 30.
+/// The top edge of that face has a bevel of c. The edge of the face along the front and the round is
+/// rounded r. The two faces at it are square to each other all along, so its section is the corner of
+/// a square less a quarter disc, of area a = r^2 (1 - pi / 4) and first moment m = r^3 (5/6 - pi / 4)
+/// about either side. The round takes 16 a along the front, pi / 2 (R a - m) round the earlier
+/// round's axis (Pappus), and (1 + k) m past it, where the section at depth z under the corner's
+/// sides runs on for (30 - x) + k z to the end plane. The bevel has taken the wedge above
+/// z = 20 - c + (30 - x) of it already: with u = 30 - x, the integral of
+/// (c - u) (r - sqrt(r^2 - (r - u)^2)) over u from 0 to c, worked out here in 20,000 steps.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_chain_past_a_bevel_that_ends_on_several_faces_at_its_other_end_builds() {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4};
+    fixes();
+    let c = 0.24;
+    for k in [0.3_f64, 2.0] {
+        for r in [0.2_f64, 0.26, 1.0, 3.0] {
+            let b = make_box([0.0; 3], [30.0, 30.0, 20.0]).unwrap();
+            let front = edge_at(&b, [15.0, 0.0, 0.0]);
+            blend(&b, Blend::Round, &[front], &[4.0], &[], Corners::Filled).unwrap();
+            // the tool: a slab over the plane, swept along the plane's line (0, k, 1)
+            let (l, n) = ((1.0 + k * k).sqrt(), (2.0 + k * k).sqrt());
+            let along = [0.0, k / l, 1.0 / l];
+            let up = [1.0 / n, 1.0 / n, -k / n];
+            let side = [
+                up[1] * along[2] - up[2] * along[1],
+                up[2] * along[0] - up[0] * along[2],
+                up[0] * along[1] - up[1] * along[0],
+            ];
+            let at = |s: f64, t: f64| -> [f64; 3] {
+                [0, 1, 2].map(|i| [30.0, 4.0, 0.0][i] - 40.0 * along[i] + s * side[i] + t * up[i])
+            };
+            let q = [
+                at(-90.0, 0.0),
+                at(90.0, 0.0),
+                at(90.0, 90.0),
+                at(-90.0, 90.0),
+            ];
+            let outline: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: q[i],
+                    end: q[(i + 1) % 4],
+                })
+                .collect();
+            let tool = extrude(&outline, along, 120.0, 0.0, DraftCorner::Curvature, true).unwrap();
+            let b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let top = edge_at(&b, [30.0, 2.0, 20.0]);
+            blend(&b, Blend::Chamfer, &[top], &[c], &[], Corners::Filled).unwrap();
+            let before = b.volume(1e-10).unwrap();
+            let middle = 4.0 * (1.0 - FRAC_1_SQRT_2);
+            let edges = [
+                edge_at(&b, [30.0, 0.0, 12.0]),
+                edge_at(&b, [30.0, middle, middle]),
+            ];
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("k {k} r {r}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "k {k} r {r}");
+            let a = r * r * (1.0 - FRAC_PI_4);
+            let m = r * r * r * (5.0 / 6.0 - FRAC_PI_4);
+            let step = c.min(r) / 20_000.0;
+            let bevel: f64 = (0..20_000)
+                .map(|i| (f64::from(i) + 0.5) * step)
+                .map(|u| (c - u) * (r - (r * r - (r - u) * (r - u)).sqrt()) * step)
+                .sum();
+            let want = 16.0 * a + FRAC_PI_2 * (4.0 * a - m) + (1.0 + k) * m - bevel;
+            let removed = before - b.volume(1e-10).unwrap();
+            assert!(
+                (removed - want).abs() < 1e-5,
+                "k {k} r {r}: removed {removed}, closed form {want}"
+            );
+        }
+    }
+}

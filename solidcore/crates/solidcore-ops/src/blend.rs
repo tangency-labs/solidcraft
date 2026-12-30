@@ -3536,6 +3536,29 @@ fn mixed_saddle_passes(
     })))
 }
 
+/// The pairs that keep every tangent chain of `edges` with one of `overflowing` together
+/// ([`chains_among`]).
+///
+/// # Errors
+/// The kernel's errors from the walk along the chains.
+fn chain_pairs(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    overflowing: &[EdgeId],
+) -> solidcore::Result<Vec<[EdgeId; 2]>> {
+    let chains = chains_among(k, b, edges, BAND_CHAIN_TANGENCY)?;
+    let on = || edges.iter().zip(&chains);
+    let mut pairs = Vec::new();
+    for (&e, chain) in on().filter(|(e, _)| overflowing.contains(e)) {
+        pairs.extend(
+            on().filter(|(&x, c)| x != e && *c == chain)
+                .map(|(&x, _)| [e, x]),
+        );
+    }
+    Ok(pairs)
+}
+
 /// Whether `e` is on a tangent chain of `edges` with one of `others` ([`chains_among`]).
 fn chained_to_one_of(
     k: &Kernel,
@@ -3555,9 +3578,11 @@ fn chained_to_one_of(
 }
 
 /// The original overflow split first, then, only if refused, the same construction
-/// with fitting tangent joins coupled too. Both attempts keep mandatory pairs.
-/// A saved untouched input supplies the retry; a successful first result is returned
-/// immediately, and two refusals keep the first one's message and session notes.
+/// with fitting tangent joins coupled too, and last with every tangent chain whole that has an
+/// overflowing round: one that ends on several faces next to that round is not built apart from
+/// it. All attempts keep mandatory pairs.
+/// A saved untouched input supplies the retries; a successful result is returned
+/// immediately, and where all are refused the first one's message and session notes stay.
 #[allow(clippy::too_many_arguments)] // the C API's overflow_first, with retry pairs
 fn overflow_first(
     k: &mut Kernel,
@@ -3578,8 +3603,20 @@ fn overflow_first(
     contract: Contract,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Brep>> {
-    // Snapshot failure only disables the optional retry; it cannot refuse a main result.
-    let saved = if tangent.is_empty() {
+    // The pairs of the retries, each with its name. A chain that cannot be walked has none.
+    let mut retries = Vec::new();
+    if !tangent.is_empty() {
+        retries.push(("ops.session.overflow_tangent_joins", tangent.to_vec()));
+    }
+    match chain_pairs(k, b, edges, overflowing) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(pairs) if !pairs.is_empty() => {
+            retries.push(("ops.session.overflow_whole_chains", pairs));
+        }
+        Ok(_) | Err(_) => {}
+    }
+    // Snapshot failure only disables the optional retries; it cannot refuse a main result.
+    let saved = if retries.is_empty() {
         None
     } else {
         fresh.snapshot().ok().zip(b.snapshot().ok())
@@ -3646,47 +3683,43 @@ fn overflow_first(
         if split_from_before(k, b, pass, saved, log.as_ref())?.is_some()
             && done(k, b, expect, contract)?.is_ok()
         {
-            for (to, from) in dropped.iter_mut().zip(dropped_before) {
-                *to = from;
-            }
+            dropped.copy_from_slice(&dropped_before);
             return Ok(Ok(std::mem::take(b)));
         }
     }
-    let Some((saved, classified)) = saved else {
-        k.blend_face_log = failed_log;
-        crate::session::note_back(failed_note);
-        crate::session::failure_back(failed_failure);
-        restore_notes(failed_notes);
-        return first;
-    };
-    k.blend_face_log = log;
-    crate::session::note_back(note);
-    crate::session::failure_back(failure);
-    restore_notes(noted);
-    for (to, from) in dropped.iter_mut().zip(dropped_before) {
-        *to = from;
-    }
-    let mut fresh = Brep::default();
-    fresh.restore(saved);
-    b.restore(classified);
-    let mut joined = coupled.to_vec();
-    joined.extend_from_slice(tangent);
-    let retry = crate::attempts::run_nested("ops.session.overflow_tangent_joins", || {
-        run(k, b, fresh, &joined, dropped)
-    });
-    match retry {
-        Ok(Ok(made)) => return Ok(Ok(made)),
-        Err(e) if e.is_cancelled() => return Err(e),
-        Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Ok(Err(e)),
-        Ok(Err(_)) | Err(_) => {}
+    let mut saved = saved;
+    let mut left = retries.len();
+    for (name, pairs) in retries {
+        let Some((untouched, classified)) = saved.take() else {
+            break;
+        };
+        k.blend_face_log.clone_from(&log);
+        crate::session::note_back(note);
+        crate::session::failure_back(failure.clone());
+        restore_notes(noted);
+        dropped.copy_from_slice(&dropped_before);
+        let mut fresh = Brep::default();
+        fresh.restore(untouched);
+        b.restore(classified);
+        left -= 1;
+        if left > 0 {
+            saved = fresh.snapshot().ok().zip(b.snapshot().ok());
+        }
+        let mut joined = coupled.to_vec();
+        joined.extend(pairs);
+        let retry = crate::attempts::run_nested(name, || run(k, b, fresh, &joined, dropped));
+        match retry {
+            Ok(Ok(made)) => return Ok(Ok(made)),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Ok(Err(e)),
+            Ok(Err(_)) | Err(_) => {}
+        }
     }
     k.blend_face_log = failed_log;
     crate::session::note_back(failed_note);
     crate::session::failure_back(failed_failure);
     restore_notes(failed_notes);
-    for (to, from) in dropped.iter_mut().zip(failed_dropped) {
-        *to = from;
-    }
+    dropped.copy_from_slice(&failed_dropped);
     first
 }
 

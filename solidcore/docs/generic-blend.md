@@ -1569,6 +1569,9 @@ given.
   rails cross on the plane, and the smaller round runs on along it to that point, by its
   definition where the two rim rounds share one profile (§2.3; where their nets do not, it is
   skinned as before). That corner needs no setback. A swept turn asked for keeps the Setback.
+- **An overflow at one end, several faces at the other.** A blend that is trimmed at a crease where it
+  runs past a face may end on more than one face at its other end. Where the overflowing blend, built
+  first, leaves the rest of its tangent chain refused, the whole chain is built in one pass.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.

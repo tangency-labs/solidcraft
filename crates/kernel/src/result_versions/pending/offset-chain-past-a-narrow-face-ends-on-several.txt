@@ -1,0 +1,1 @@
+offset: a smooth chain of edges that runs past a narrow face at one end and ends on several faces at the other builds instead of being refused (#44467)

@@ -278,6 +278,9 @@ pub struct ExecutionOptions {
     pub topology_insertion: bool,
     /// `m_bDoGlobalMerge`.
     pub global_merge: bool,
+    /// Not upstream: [`Self::global_merge`] is on for the planned ends only (`support_plan`),
+    /// not by the caller nor for an End at a vertex of four or more edges, which has no rib.
+    pub merge_of_planned_ends: bool,
     /// `m_bDoTrimming`.
     pub trimming: bool,
     /// `m_bDoClassification`.
@@ -298,6 +301,7 @@ impl Default for ExecutionOptions {
             piecewise_merge: false,
             topology_insertion: true,
             global_merge: false,
+            merge_of_planned_ends: false,
             trimming: true,
             classification: true,
             keep_in_fills: false,
@@ -3879,7 +3883,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     NoRoomReason::OverflowWithRollover,
                     "Fillet Error: a rail leaves the face it rolls on while a rail rolls over a tangent edge (not supported together)",
                 ))
-            } else if self.options.global_merge {
+            } else if self.options.global_merge && !self.options.merge_of_planned_ends {
                 Some((
                     NoRoomReason::OverflowWithGlobalMerge,
                     "Fillet Error: a rail leaves the face it rolls on, and the fillet ends on more than one face (not supported together)",
@@ -3909,49 +3913,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
             }
             if let Some((reason, why)) = why {
-                // the fork's 49f393d (WR-696): the largest radius at which the overflowing
-                // blends' rails stay on their faces (where a boundary of a face first meets a
-                // rail): open, so less the fit margin (NoteOpenFit)
-                // (not the fork's) the site is the bound whose size is noted: of bounds of
-                // blends with different fit margins, the least noted, not the least bound
-                let mut site: Option<(O, FaceFit<O>, f64)> = None;
-                for &edge in &overflowing {
-                    let mut index = 0;
-                    while let Some(solver) = self.solvers.get(index).copied() {
-                        index += 1;
-                        if access.geometry_overflow_edge(solver)? != Some(edge) {
-                            continue;
-                        }
-                        if let Some(fit) = self.note_fit_on_its_faces(k, access, solver)? {
-                            if let Some((noted, _)) =
-                                Self::open_fit(access, fit.size, fit.kind, solver)?
-                            {
-                                if site.as_ref().is_none_or(|(_, _, s)| noted < *s) {
-                                    site = Some((edge, fit, noted));
-                                }
-                            }
-                        }
-                        // not the fork's (#27668): nor past the far end of a side at an
-                        // end of mixed convexity, where no boundary point between the
-                        // edge's ends bounds it
-                        for (other, run) in self.end_runs.clone() {
-                            let Some(fit) = run.fit.filter(|_| run.into_material) else {
-                                continue;
-                            };
-                            if other != solver {
-                                continue;
-                            }
-                            self.note_open_fit(access, true, fit.size, fit.kind, solver)?;
-                            if let Some((noted, _)) =
-                                Self::open_fit(access, fit.size, fit.kind, solver)?
-                            {
-                                if site.as_ref().is_none_or(|(_, _, s)| noted < *s) {
-                                    site = Some((edge, fit, noted));
-                                }
-                            }
-                        }
-                    }
-                }
+                let site = self.note_overflow_fits(k, access, &overflowing)?;
                 let refused = self.record_no_room(reason, why);
                 // not the fork's (#24997): the refusal names where the least bound is, the
                 // face the rail runs off and the point of its boundary the rail reaches,
@@ -3976,9 +3938,66 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
                 return refused;
             }
+            if self.options.merge_of_planned_ends {
+                // the end's pieces are cut in the merge: where the trim at the creases or that
+                // cut fails, the refusal still names a radius that builds
+                self.note_overflow_fits(k, access, &overflowing)?;
+            }
             self.cliff_overflow = true;
         }
         Ok(())
+    }
+
+    /// The fork's 49f393d (WR-696): notes the largest radius at which the rails of the blends of
+    /// `overflowing` stay on their faces (where a boundary of a face first meets a rail): open,
+    /// so less the fit margin (`NoteOpenFit`). Gives (not the fork's) the bound whose size is
+    /// noted, with its edge: of bounds of blends with different fit margins, the least noted,
+    /// not the least bound.
+    ///
+    /// # Errors
+    /// Those of the sizing.
+    #[allow(clippy::type_complexity)] // the edge, its bound and the size noted
+    fn note_overflow_fits(
+        &mut self,
+        k: &mut Kernel,
+        access: &mut impl BrepCreationAccess<O>,
+        overflowing: &[O],
+    ) -> Result<Option<(O, FaceFit<O>, f64)>> {
+        let mut site: Option<(O, FaceFit<O>, f64)> = None;
+        for &edge in overflowing {
+            let mut index = 0;
+            while let Some(solver) = self.solvers.get(index).copied() {
+                index += 1;
+                if access.geometry_overflow_edge(solver)? != Some(edge) {
+                    continue;
+                }
+                if let Some(fit) = self.note_fit_on_its_faces(k, access, solver)? {
+                    if let Some((noted, _)) = Self::open_fit(access, fit.size, fit.kind, solver)? {
+                        if site.as_ref().is_none_or(|(_, _, s)| noted < *s) {
+                            site = Some((edge, fit, noted));
+                        }
+                    }
+                }
+                // not the fork's (#27668): nor past the far end of a side at an
+                // end of mixed convexity, where no boundary point between the
+                // edge's ends bounds it
+                for (other, run) in self.end_runs.clone() {
+                    let Some(fit) = run.fit.filter(|_| run.into_material) else {
+                        continue;
+                    };
+                    if other != solver {
+                        continue;
+                    }
+                    self.note_open_fit(access, true, fit.size, fit.kind, solver)?;
+                    if let Some((noted, _)) = Self::open_fit(access, fit.size, fit.kind, solver)? {
+                        if site.as_ref().is_none_or(|(_, _, s)| noted < *s) {
+                            site = Some((edge, fit, noted));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(site)
     }
 
     /// The first of the executive's vertex corners (three or more blended edges) where two of
