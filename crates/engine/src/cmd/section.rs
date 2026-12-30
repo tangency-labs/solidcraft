@@ -231,7 +231,8 @@ fn reaches_into(body: &Body, b: &Aabb3) -> bool {
     if through.is_empty() || body.is_mesh() || body.is_surface() {
         return true;
     }
-    if body.record().vertices.iter().any(|v| through.iter().all(|side| side.keeps(Vec3::from(v.point), 0.0))) {
+    let mut corners = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v));
+    if corners.any(|p| through.iter().all(|side| side.keeps(p, 0.0))) {
         return true;
     }
     through.iter().enumerate().any(|(i, side)| {
