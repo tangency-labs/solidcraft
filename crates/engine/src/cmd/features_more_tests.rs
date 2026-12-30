@@ -14137,6 +14137,122 @@ fn a_refused_face_is_listed_on_the_new_name_of_its_body() {
     assert_eq!(on(&s), "Column");
 }
 
+/// #44852: a hole centred over an opening of its part is on no face, and stays in the part and goes
+/// in as the part's own face says, though a part 200 mm away has a face at the same numbers in its
+/// own frame: its top, or a side, which would turn the hole too. The same with the position given
+/// as expressions, with the drilled part moved, with that part named, and at a sketch point.
+#[test]
+fn a_hole_over_an_opening_stays_in_its_part_beside_a_moved_one() {
+    let side = json!({"corner": [20, 0, 10], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Other"});
+    let top = json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Other"});
+    for other in [top, side] {
+        let places = [
+            (json!({"position": [20, 15, 20]}), 0),
+            (json!({"position": ["20 mm", "15 mm", "20 mm"]}), 0),
+            (json!({"position": [20, 115, 20]}), 100),
+            (json!({"position": [20, 115, 20], "targets": ["Plate"]}), 100),
+            (json!({"position": [20, 115, 20], "body": "Plate"}), 100),
+            (json!({"sketch": "Mark", "points": ["middle"], "single": true}), 100),
+        ];
+        for (place, moved) in places {
+            let mut s = Session::default();
+            let far = run(&mut s, "component.create", json!({"name": "Far", "grounded": false}));
+            run(&mut s, "solid.box", other.clone());
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": far["occurrence"], "translate": [200, 0, 0]}));
+            let part = run(&mut s, "component.create", json!({"name": "Drilled", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Plate"}));
+            run(&mut s, "solid.hole", json!({"diameter": 3, "depth": 15, "position": [20, 15, 20]}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [5, 15, 20]}, "name": "Mark"}));
+            run(&mut s, "sketch.point", json!({"point": [20, 15], "id": "middle"}));
+            run(&mut s, "sketch.finish", json!({}));
+            if moved != 0 {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, moved, 0]}));
+                run(&mut s, "component.activate", json!({"component": part["component"]}));
+            }
+            let mut hole = place.clone();
+            hole["diameter"] = json!(6);
+            hole["depth"] = json!(8);
+            run(&mut s, "solid.hole", hole);
+            let at = format!("{other} {place}");
+            assert!((body_volume(&s, "Other") - 24000.0).abs() < 1e-6, "the far part is whole: {at}");
+            // Ø6 x 8 straight down, and the 7 mm of the Ø3 x 15 under it.
+            let want = 24000.0 - std::f64::consts::PI * (9.0 * 8.0 + 2.25 * 7.0);
+            assert!((body_volume(&s, "Plate") - want).abs() < 1e-3, "{} instead of {want}: {at}", body_volume(&s, "Plate"));
+        }
+    }
+}
+
+/// #44852: a key of another part stands in a bore, 1 mm below its mouth, one side through the
+/// bore's axis: a hole at the mouth still goes straight in, though that side is the nearest flat.
+#[test]
+fn a_hole_at_a_mouth_is_not_turned_by_a_moved_part_in_it() {
+    for named in [false, true] {
+        let mut s = Session::default();
+        let key = run(&mut s, "component.create", json!({"name": "Key", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 6, "height": 19, "operation": "new", "body_name": "Key"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": key["occurrence"], "translate": [20, 12, 0]}));
+        run(&mut s, "component.create", json!({"name": "Drilled", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "operation": "new", "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"diameter": 16, "position": [20, 15, 20], "targets": ["Plate"]}));
+        let mut hole = json!({"diameter": 20, "depth": 5, "position": [20, 15, 20]});
+        if named {
+            hole["targets"] = json!(["Plate"]);
+        }
+        run(&mut s, "solid.hole", hole);
+        let want = 24000.0 - std::f64::consts::PI * (100.0 * 5.0 + 64.0 * 15.0);
+        assert!((body_volume(&s, "Plate") - want).abs() < 1e-3, "{} instead of {want}, named: {named}", body_volume(&s, "Plate"));
+    }
+}
+
+/// #44852: a pick 0.02 mm inside a round face, as its display facets give it, and in line with a flat
+/// of the same part, drills into the round face beside a long moved part, as with `direction` given.
+#[test]
+fn a_hole_picked_just_inside_a_round_face_goes_into_it_beside_a_long_moved_part() {
+    let left = |direction: Option<Value>| {
+        let mut s = Session::default();
+        let far = run(&mut s, "component.create", json!({"name": "Far", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 1000, "width": 10, "height": 10, "corner": [500, 0, 0], "operation": "new", "body_name": "Bar"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": far["occurrence"], "translate": [0, 300, 0]}));
+        run(&mut s, "component.create", json!({"name": "Drilled", "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": 40, "height": 40, "operation": "new", "body_name": "Rod"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, -5, 30], "operation": "cut"}));
+        let mut hole = json!({"diameter": 4, "depth": 10, "position": [0, 19.98, 20]});
+        if let Some(direction) = direction {
+            hole["direction"] = direction;
+        }
+        run(&mut s, "solid.hole", hole);
+        body_volume(&s, "Rod")
+    };
+    let (found, given) = (left(None), left(Some(json!([0, -1, 0]))));
+    assert!((found - given).abs() < 0.01, "{found} instead of {given}");
+}
+
+/// #44852: a part drilled through the clearance hole of a moved part above it, whose rim is the
+/// nearest face: the hole goes into the active part, straight down, and leaves the other alone.
+#[test]
+fn a_hole_through_a_moved_parts_clearance_hole_drills_the_active_part() {
+    for drawn_at in [20, 5] {
+        let mut s = Session::default();
+        let lid = run(&mut s, "component.create", json!({"name": "Lid", "grounded": false}));
+        let cover = json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, drawn_at], "operation": "new", "body_name": "Cover"});
+        run(&mut s, "solid.box", cover);
+        run(&mut s, "solid.hole", json!({"diameter": 6, "position": [20, 15, drawn_at + 10]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": lid["occurrence"], "translate": [50, 50, 20 - drawn_at]}));
+        run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 20, "operation": "new", "body_name": "Base"}));
+        let cover = body_volume(&s, "Cover");
+        run(&mut s, "solid.hole", json!({"diameter": 6, "depth": 25, "position": [70, 65, 30]}));
+        assert!((body_volume(&s, "Cover") - cover).abs() < 1e-6, "the cover is left alone, drawn at {drawn_at}");
+        // 25 mm deep from the base's own top goes through its 20 mm.
+        let taken = (288000.0 - body_volume(&s, "Base")) / (9.0 * std::f64::consts::PI);
+        assert!((taken - 20.0).abs() < 1e-3, "{taken} mm deep in the base, drawn at {drawn_at}");
+    }
+}
+
 /// A wedge whose top face slopes across the axis of a Ø4.2 x 15 hole at the origin, the hole
 /// naming the wedge alone, and `Block`, another body, inside the wedge beside the entry point:
 /// from y = -1 out and up to 0.5 mm over the entry face's plane.
