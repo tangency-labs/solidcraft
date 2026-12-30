@@ -735,6 +735,38 @@ mod tests {
     use super::WireCurve;
     use crate::kernel::MeetingEdge;
 
+    #[test]
+    fn spun_outline_uses_the_display_mesh_for_a_large_tilted_wheel() {
+        use crate::kernel::profiles::{ProfileCurve, extrude_curves};
+        use cad_values::Plane;
+        use std::f64::consts::TAU;
+
+        for (teeth, tilt, use_mesh) in [(200_u16, 0.0, false), (60, 20.0, false), (200, 20.0, true)] {
+            let pitch = TAU / f64::from(teeth);
+            let points: Vec<_> = (0..teeth)
+                .flat_map(|tooth| {
+                    [(-0.4, 20.0), (0.0, 23.0), (0.25, 23.0), (0.45, 20.0)].map(|(offset, r)| {
+                        let angle = (f64::from(tooth) + offset) * pitch;
+                        let (sin, cos) = cad_geom::det::sin_cos(angle);
+                        [r * cos, r * sin, 0.0]
+                    })
+                })
+                .collect();
+            let sides: Vec<_> =
+                points.iter().zip(points.iter().cycle().skip(1)).map(|(&start, &end)| ProfileCurve::Line { start, end }).collect();
+            let wheel = extrude_curves(&sides, [0.0, 0.0, 1.0], 15.0, true).unwrap();
+            let angle = f64::to_radians(tilt);
+            let (sin, cos) = cad_geom::det::sin_cos(angle);
+            let axis = Vec3::new(sin, 0.0, cos);
+            let body = crate::ModelBody::new("Wheel".into(), wheel, 1);
+            assert_eq!(body.body.face_count(), usize::from(teeth) * 4 + 2);
+            assert!(body.cached_mesh().is_none());
+            let outline = super::spun_outline(&body, Vec3::ZERO, axis, &Plane::XZ).unwrap();
+            assert!(!outline.is_empty());
+            assert_eq!(body.cached_mesh().is_some(), use_mesh, "{teeth} teeth at {tilt} degrees");
+        }
+    }
+
     /// A straight meeting edge from `a` to `b` in z = 0.
     fn edge(a: [f64; 2], b: [f64; 2], on_own_edge: bool) -> MeetingEdge {
         MeetingEdge {
