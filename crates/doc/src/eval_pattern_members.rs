@@ -52,6 +52,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         | FeatureKind::SheetFlange { .. }
         | FeatureKind::Stitch { form_seam: None, .. }
         | FeatureKind::Remove { .. }
+        | FeatureKind::SplitFace { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => Ok(body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
@@ -194,7 +195,8 @@ pub fn pattern_member_catalogue_at(
     copier: Option<usize>,
 ) -> Result<crate::PatternCatalogue> {
     let vals = doc.evaluation_values();
-    let sources = super::PatternSources { features, bodies, placements, seed: None, copier, closed_path: None };
+    let path_names = super::pattern_path_names(copier.and_then(|i| doc.features.get(i)), pattern);
+    let sources = super::PatternSources { features, bodies, placements, seed: None, path_names, copier, closed_path: None };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
