@@ -265,10 +265,11 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
         }
     }
 
+    // The centres' distance shows already, and a click on it would hide it.
     for (label, distance, from, to) in [
-        ("Center to center", "center_distance", "center_from", "center_to"),
         ("Min", "distance_mm", "from", "to"),
         ("Max", "max", "max_from", "max_to"),
+        ("Center to center", "center_distance", "center_from", "center_to"),
     ] {
         let [x, y] = h.widget(label).unwrap_or_else(|| panic!("missing upstream distance choice: {label}"));
         h.call("ui.click", json!({"x":x,"y":y}));
@@ -579,7 +580,10 @@ fn choose(h: &mut Harness, row: &str) {
 /// The ends of the circle size drawn in the view, in space: from the measurement the view draws.
 fn circle_ends(h: &Harness) -> Option<(f64, cad_values::Vec3, cad_values::Vec3)> {
     match &h.app.dialog.as_ref().unwrap().kind {
-        Kind::Measure { result: Some(r), show, .. } => crate::dialogs::shown_circle(r, *show).map(|(_, d, a, b)| (d, a, b)),
+        Kind::Measure { result: Some(_), drawn, .. } => match drawn.as_ref()?.drawing {
+            Some(solidcraft_engine::MeasureDrawing::Across { from, to }) => Some((from.dist(to), from, to)),
+            ref other => panic!("a line across the circle, not {other:?}"),
+        },
         _ => panic!("expected a measurement result"),
     }
 }
@@ -800,10 +804,10 @@ fn a_circles_label_follows_the_units() {
     assert!(text.iter().any(|s| s == "R0.0787 in [2.00 mm]"), "{text:?}");
 }
 
-/// Only a single whole circle offers the rows: a pair keeps its distances, with the radius chosen
-/// before too, and an arc and a hole's wall are listed as before. A sketch circle is one as well.
+/// A radius chosen for one circle shows for the next item measured alone that has one, an arc
+/// (#44972) and a sketch circle; a pair in between keeps its distance.
 #[test]
-fn only_a_single_whole_circle_can_show_its_size_in_the_view() {
+fn a_chosen_size_stands_for_the_next_item_measured_alone() {
     let mut h = plate_with_a_hole(true);
     let (top, floor) = (rim(&h, cad_values::Vec3::new(10.0, 5.0, 5.0), 4.0), rim(&h, cad_values::Vec3::new(10.0, 5.0, 4.0), 2.0));
     measure_only(&mut h, vec![top.clone()]);
@@ -821,8 +825,11 @@ fn only_a_single_whole_circle_can_show_its_size_in_the_view() {
     let arc = h.app.run("sketch.arc.center_point", json!({"center":[60,0],"start":[63,0],"end":[60,3]})).unwrap();
     let curve = |made: &Value| vec![Sel::SketchCurve { id: made["curves"][0].as_str().unwrap().into(), sketch: None }];
     measure_only(&mut h, curve(&arc));
-    assert!(result(&h)["items"][0]["radius"].is_number() && circle_ends(&h).is_none(), "{}", result(&h));
-    assert!(crate::scenario::handle_at("dialog:list:radius").is_none(), "an arc has no row to choose");
+    let (d, a, b) = circle_ends(&h).expect("the arc's radius");
+    assert!((d - 3.0).abs() < 1e-9 && a.dist(cad_values::Vec3::new(60.0, 0.0, 0.0)) < 1e-9 && (a.dist(b) - 3.0).abs() < 1e-9, "{a:?} {b:?}");
+    let line = h.app.run("sketch.line", json!({"points":[[80,0],[90,0]]})).unwrap();
+    measure_only(&mut h, curve(&line));
+    assert!(drawn_as(&h).is_none() && !label_shown(), "a line has no radius, and nothing else shows");
     measure_only(&mut h, curve(&circle));
     let (d, a, b) = circle_ends(&h).expect("the radius is still chosen");
     assert!((d - 3.0).abs() < 1e-12 && a.dist(cad_values::Vec3::new(40.0, 0.0, 0.0)) < 1e-12 && (a.dist(b) - 3.0).abs() < 1e-12, "{a:?} {b:?}");
@@ -1763,4 +1770,196 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
+}
+
+/// A 60 × 40 × 10 plate with a ⌀10 hole through (20, 20) and the vertical corner at (60, 40)
+/// rounded to R5 (#44972).
+fn rounded_plate() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.length_decimals = 3;
+    h.app.preferences.measure_axis_distances = false;
+    h.app.set_origin_shown(false);
+    h.app.ui.show_browser = false;
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":10,"corner":[0,0,0],"body_name":"Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius":5,"height":12,"base":[20,20,-1],"operation":"cut"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges":[[60,40,5]],"radius":5})).unwrap();
+    h
+}
+
+/// The face or edge of the plate at a point, as a click there picks it.
+fn plate_pick(h: &Harness, kind: &str, at: [f64; 3]) -> Sel {
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let body = st.bodies.first().unwrap();
+    let point = cad_values::Vec3::from(at);
+    let index = if kind == "face" {
+        solidcraft_engine::doc::appearance::face_index_at(body, point).unwrap()
+    } else {
+        let far = |edge: &Vec<cad_values::Vec3>| edge.windows(2).map(|w| point.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        let mesh = body.mesh();
+        mesh.edges.iter().enumerate().min_by(|a, b| far(a.1).total_cmp(&far(b.1))).unwrap().0
+    };
+    let body = body.name.clone();
+    if kind == "face" { Sel::Face { body, index, point } } else { Sel::Edge { body, index, point } }
+}
+
+fn drawn_as(h: &Harness) -> Option<solidcraft_engine::MeasureDrawing> {
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Measure { drawn, .. } => drawn.as_ref()?.drawing.clone(),
+        _ => panic!("expected Measure"),
+    }
+}
+
+fn label_shown() -> bool {
+    crate::scenario::handle_at("measure:label").is_some()
+}
+
+const LONG_EDGE: (&str, [f64; 3]) = ("edge", [30.0, 0.0, 10.0]);
+const CORNER_ARC: (&str, [f64; 3]) = ("edge", [58.535_533_905_932_74, 38.535_533_905_932_74, 10.0]);
+const HOLE_WALL: (&str, [f64; 3]) = ("face", [25.0, 20.0, 5.0]);
+const TOP: (&str, [f64; 3]) = ("face", [45.0, 10.0, 10.0]);
+const FRONT: (&str, [f64; 3]) = ("face", [30.0, 0.0, 5.0]);
+
+/// Every row of a result draws its own value (#44972): nothing before a click, then that value as
+/// what it is, with the number of the panel, and nothing again once the row is clicked again.
+#[test]
+fn every_measured_value_draws_itself_and_hides_again() {
+    use solidcraft_engine::MeasureDrawing as D;
+    let mut h = rounded_plate();
+    h.app.start("inspect.measure");
+    let is: [(&str, fn(&D) -> bool); 5] = [
+        ("beside", |d| matches!(d, D::Beside { .. })),
+        ("across", |d| matches!(d, D::Across { .. })),
+        ("arc", |d| matches!(d, D::Arc { .. })),
+        ("edges", |d| matches!(d, D::Edges { .. })),
+        ("face", |d| matches!(d, D::Face { .. })),
+    ];
+    for ((kind, at), rows) in [
+        (LONG_EDGE, vec![("60.000 mm", "beside")]),
+        (CORNER_ARC, vec![("⌀10.000 mm", "across"), ("R5.000 mm", "across"), ("7.854 mm", "edges"), ("90.00°", "arc")]),
+        (HOLE_WALL, vec![("⌀10.000 mm", "across"), ("R5.000 mm", "across"), ("31.416 mm", "edges"), ("314.159 mm²", "face")]),
+        (TOP, vec![("2316.095 mm²", "face"), ("229.270 mm", "edges"), ("197.854 mm", "edges"), ("31.416 mm", "edges")]),
+    ] {
+        let items = vec![plate_pick(&h, kind, at)];
+        measure_only(&mut h, items);
+        h.call("ui.view", json!({"view":"iso"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        assert!(!label_shown() && drawn_as(&h).is_none(), "{kind} at {at:?}: nothing clicked, nothing drawn");
+        let measured = result(&h).clone();
+        let mut last = String::new();
+        for (k, (label, how)) in rows.into_iter().enumerate() {
+            let row = format!("measure_item_0_{k}");
+            choose(&mut h, &row);
+            let drawing = drawn_as(&h).unwrap_or_else(|| panic!("{label} is drawn"));
+            assert!(is.iter().any(|(name, fits)| *name == how && fits(&drawing)), "{label}: {how}, not {drawing:?}");
+            let text = painted_text(&mut h);
+            assert!(label_shown() && text.iter().any(|s| s == label), "{label}: {text:?}");
+            choose(&mut h, &row);
+            assert!(!label_shown() && drawn_as(&h).is_none(), "{label}: clicked again it hides");
+            // Leave it on: the next row takes its place.
+            choose(&mut h, &row);
+            assert!(label_shown(), "{label}: and a third click shows it");
+            last = row;
+        }
+        choose(&mut h, &last);
+        assert_eq!(*result(&h), measured, "showing a value measures nothing new");
+    }
+}
+
+/// A pair shows its distance as before; the angle's row draws the angle in its place, and the
+/// distance's own row hides and shows it.
+#[test]
+fn a_pairs_distance_and_angle_rows_take_turns() {
+    let mut h = rounded_plate();
+    h.app.start("inspect.measure");
+    let items = vec![plate_pick(&h, TOP.0, TOP.1), plate_pick(&h, FRONT.0, FRONT.1)];
+    measure_only(&mut h, items);
+    h.call("ui.view", json!({"view":"iso"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    let says = |h: &mut Harness, what: &str| painted_text(h).iter().any(|s| s == what);
+    let numbered = || crate::scenario::rect_of("measure:item:1").is_some();
+    assert!(label_shown() && numbered() && drawn_as(&h).is_none(), "the distance shows without a click");
+    choose(&mut h, "angle");
+    assert!(says(&mut h, "90.00°"), "the angle's label");
+    let Some(solidcraft_engine::MeasureDrawing::Arc { mark, meets: true, .. }) = drawn_as(&h) else { panic!("an arc where they meet") };
+    assert!(mark.centre.y.abs() < 1e-9 && (mark.centre.z - 10.0).abs() < 1e-9, "on the common edge: {mark:?}");
+    choose(&mut h, "angle");
+    assert!(!label_shown(), "clicked again it hides, and the distance does not come back by itself");
+    choose(&mut h, "distance");
+    assert!(label_shown() && drawn_as(&h).is_none(), "the distance's row shows it");
+    choose(&mut h, "distance");
+    assert!(!label_shown(), "and hides it");
+    // One item's own value, of a pair.
+    choose(&mut h, "measure_item_0_0");
+    assert!(says(&mut h, "2316.095 mm²"));
+    // Other picks start as they always did, with the distance.
+    let items = vec![plate_pick(&h, TOP.0, TOP.1), plate_pick(&h, "face", [30.0, 20.0, 0.0])];
+    measure_only(&mut h, items);
+    assert!(says(&mut h, "10.000 mm") && drawn_as(&h).is_none(), "{:?}", painted_text(&mut h));
+}
+
+/// The labels stay in the view in a small window, close up and looking straight along what they
+/// are of, and each can be dragged away and put back.
+#[test]
+fn every_drawn_values_label_stays_in_the_view_and_drags_away() {
+    let mut h = rounded_plate();
+    h.app.start("inspect.measure");
+    for ((kind, at), row, along) in
+        [(LONG_EDGE, 0, "right"), (CORNER_ARC, 2, "front"), (CORNER_ARC, 3, "front"), (HOLE_WALL, 0, "right"), (TOP, 0, "front"), (TOP, 1, "top")]
+    {
+        let items = vec![plate_pick(&h, kind, at)];
+        measure_only(&mut h, items);
+        choose(&mut h, &format!("measure_item_0_{row}"));
+        let label = || crate::scenario::rect_of("measure:label").unwrap();
+        for view in [along, "iso"] {
+            h.call("ui.view", json!({"view":view}));
+            h.call("ui.view", json!({"view":"fit"}));
+            let view_rect = h.app.viewport.rect.unwrap();
+            assert!(view_rect.contains_rect(label()), "{kind} {row} {view}: {:?} in {view_rect:?}", label());
+        }
+        let own = label();
+        let from = own.left_top() + egui::vec2(6.0, 4.0);
+        h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x + 90.0, "y1": from.y - 70.0, "steps": 6}));
+        h.frames(2);
+        assert!((label().min - own.min - egui::vec2(90.0, -70.0)).length() < 1.0, "{kind} {row}: follows the pointer");
+        assert_eq!(measure_picks(&h), 1, "{kind} {row}: dragging picks nothing");
+        let end = label();
+        assert!(painted_leaders(&mut h).iter().any(|[_, b]| end.expand(0.1).contains(*b)), "{kind} {row}: a leader to the label");
+        let at = label().center();
+        h.call("ui.click", json!({"x": at.x, "y": at.y, "double": true}));
+        h.frames(2);
+        assert_eq!(label(), own, "{kind} {row}: a double-click puts it back");
+        h.app.cam.distance = 8.0;
+        h.frames(3);
+        if label_shown() {
+            assert!(h.app.viewport.rect.unwrap().contains_rect(label()), "{kind} {row}: close up");
+        }
+    }
+}
+
+/// The drawn value follows the design and the units: a wider hole's line reaches the new wall.
+#[test]
+fn a_drawn_value_follows_the_design_and_the_units() {
+    let mut h = rounded_plate();
+    h.app.start("inspect.measure");
+    let items = vec![plate_pick(&h, HOLE_WALL.0, HOLE_WALL.1)];
+    measure_only(&mut h, items);
+    choose(&mut h, "measure_item_0_0");
+    let ends = |h: &Harness| match drawn_as(h) {
+        Some(solidcraft_engine::MeasureDrawing::Across { from, to }) => (from, to),
+        other => panic!("{other:?}"),
+    };
+    let (from, to) = ends(&h);
+    assert!((from.dist(to) - 10.0).abs() < 1e-9 && (to.z - 5.0).abs() < 1e-9, "{from:?} {to:?}");
+    let cut = h.app.session.doc.features[1].id;
+    h.app.run("timeline.edit", json!({"feature":cut,"set":{"radius":6}})).unwrap();
+    h.frames(4);
+    let (from, to) = ends(&h);
+    assert!((from.dist(to) - 12.0).abs() < 1e-9 && (to.z - 5.0).abs() < 1e-9, "on the new wall: {from:?} {to:?}");
+    assert!(painted_text(&mut h).iter().any(|s| s == "⌀12.000 mm"));
+    let Kind::Measure { dual_units, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *dual_units = true;
+    h.frames(2);
+    let text = painted_text(&mut h);
+    assert!(text.iter().any(|s| s.starts_with("⌀12.000 mm [") && s.contains("0.47")), "{text:?}");
 }

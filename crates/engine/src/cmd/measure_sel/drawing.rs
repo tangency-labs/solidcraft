@@ -1,0 +1,308 @@
+//! Where a measured value stands on the model (#44972): the points a view needs to draw it, from
+//! the exact shape it was measured on. The view only chooses line widths and where the label goes.
+
+use cad_geom::reading_marks::{self, AngleSide, ArcMark, Slope};
+use cad_geom::round_reach::Round;
+use solidcraft_doc::{ModelBody, ModelState};
+use solidcraft_kernel::FaceSurface;
+use solidcraft_kernel::api::{Plane, Region2};
+
+use super::*;
+
+/// A value of a measurement that has a place on the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    Diameter,
+    Radius,
+    /// The length of an edge or a curve: a straight one's, an arc's or a circumference.
+    Length,
+    /// How far an arc turns, or the angle between two items.
+    Angle,
+    /// A face's or sketch region's area, or the area inside the edges of a loop.
+    Area,
+    /// All the edges round a face, or the edges of a loop.
+    Perimeter,
+    OuterPerimeter,
+    InnerPerimeter,
+    SlotWidth,
+    SlotCentres,
+    SlotLength,
+}
+
+/// How a value is drawn, in the model's coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeasureDrawing {
+    /// A line between two points, the value beside its middle.
+    Span { from: Vec3, to: Vec3 },
+    /// A line across something round or out from its centre, the value past its end `to`.
+    Across { from: Vec3, to: Vec3 },
+    /// A dimension line beside the straight edge from `from` to `to`, on the side `out` points to.
+    Beside { from: Vec3, to: Vec3, out: Option<Vec3> },
+    /// Edges lit up, the value on a leader to `at` on one of them.
+    Edges { lines: Vec<Vec<Vec3>>, at: Vec3 },
+    /// The arc of an angle. `radius`: the measured arc's own, which its two sides reach; an angle
+    /// between two items has none. `meets`: the two items meet at its centre.
+    Arc { mark: ArcMark, radius: Option<f64>, meets: bool },
+    /// A face lit up (`fill`: its triangles, only to paint it), the value on a leader to `at`
+    /// inside it.
+    Face { fill: Vec<[Vec3; 3]>, at: Vec3 },
+}
+
+impl Session {
+    /// How `reading` of the measured `items` is drawn on the model: a value of one item, the angle
+    /// between two, or the area and perimeter of the loop several edges make. `None` for a value
+    /// that has no place on the model.
+    pub fn measure_drawing(&self, items: &[Sel], reading: Reading) -> Option<MeasureDrawing> {
+        let st = self.world_state().ok()?;
+        let list: Vec<Value> = items.iter().map(serde_json::to_value).collect::<std::result::Result<_, _>>().ok()?;
+        let (sels, st) = picked(self, &st, &list).ok()?;
+        match (sels.as_slice(), reading) {
+            ([sel], _) => of_one(self, &st, sel, reading),
+            ([first, second], Reading::Angle) => between(&st, [first, second], [&describe(self, &st, first)?, &describe(self, &st, second)?]),
+            (_, Reading::Area) => {
+                let (plane, inside) = super::super::measure_loop::region(&st, &sels)?.ok()?;
+                flat_region(&plane, &inside)
+            }
+            (_, Reading::Perimeter) => {
+                let edges = sels.iter().map(|sel| if let Sel::Edge { index, .. } = sel { Some(*index) } else { None }).collect::<Option<Vec<_>>>()?;
+                let Some(Sel::Edge { body, .. }) = sels.first() else { return None };
+                lit_edges(st.body(body)?, &edges)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn of_one(s: &Session, st: &ModelState, sel: &Sel, reading: Reading) -> Option<MeasureDrawing> {
+    // Only a slot has to be measured to be found.
+    let slot = matches!(reading, Reading::SlotWidth | Reading::SlotCentres | Reading::SlotLength);
+    let item = describe_as(s, st, sel, slot)?;
+    match reading {
+        Reading::Diameter | Reading::Radius => {
+            let [from, to] = across(st, sel, &item)?;
+            let from = if reading == Reading::Radius { from.lerp(to, 0.5) } else { from };
+            Some(MeasureDrawing::Across { from, to })
+        }
+        Reading::Length => match (sel, &item.exact) {
+            (Sel::Face { point, .. }, Some(Exact::Faces { body, faces })) => round_the_wall(st.body(body)?, faces, &item, *point),
+            _ => length(st, &item),
+        },
+        Reading::Angle => {
+            let (mark, radius) = sweep(st, sel, &item)?;
+            Some(MeasureDrawing::Arc { mark, radius: Some(radius), meets: true })
+        }
+        Reading::Area => area(st, sel, item),
+        Reading::Perimeter | Reading::OuterPerimeter | Reading::InnerPerimeter => perimeter(st, &item, reading),
+        Reading::SlotWidth | Reading::SlotCentres | Reading::SlotLength => {
+            let slot = item.slot?;
+            let normal = match item.shape {
+                Shape::Round { axis, .. } => axis.vec(),
+                _ => item.dir?,
+            };
+            let [across, overall] = reading_marks::slot_lines([slot.centres.0, slot.centres.1], normal, slot.width)?;
+            let [from, to] = match reading {
+                Reading::SlotWidth => across,
+                Reading::SlotLength => overall,
+                _ => [slot.centres.0, slot.centres.1],
+            };
+            Some(MeasureDrawing::Span { from, to })
+        }
+    }
+}
+
+/// The two ends of a round item's diameter.
+fn across(st: &ModelState, sel: &Sel, item: &Item) -> Option<[Vec3; 2]> {
+    if let Shape::Round { center, axis, radius, planar, lo, hi, .. } = item.shape {
+        // A whole circle's line may stand anywhere on it; an arc's ends on its middle and a
+        // wall's where it was picked.
+        let toward = match (sel, planar) {
+            (Sel::Face { point, .. }, false) => Some(*point),
+            _ if item.shape.full() => None,
+            _ => sweep(st, sel, item).map(|(mark, radius)| mark.at(0.5, radius)),
+        };
+        return reading_marks::across_round(&Round { center, axis: axis.vec(), radius, lo, hi }, toward);
+    }
+    let Sel::Face { body, index, point } = sel else { return None };
+    match face_surface_of(st.body(body)?, *index)? {
+        FaceSurface::Sphere { center, radius } => reading_marks::across_ball(center, radius, *point),
+        FaceSurface::Torus { center, axis, major, minor } => {
+            reading_marks::across_ball(reading_marks::tube_centre(center, axis.vec(), major, *point)?, minor, *point)
+        }
+        _ => None,
+    }
+}
+
+/// The arc an item turns through, with its radius.
+fn sweep(st: &ModelState, sel: &Sel, item: &Item) -> Option<(ArcMark, f64)> {
+    let Shape::Round { center, axis, radius, angle, .. } = item.shape else { return None };
+    let (center, axis, start, angle) = match (&item.exact, sel) {
+        (Some(Exact::Arc { center, axis, start, angle, .. }), _) => (*center, *axis, *center + *start, *angle),
+        (Some(Exact::Faces { body, faces }), Sel::Face { point, .. }) => {
+            // A round wall turns as far as the arcs that end it: the one nearest the pick.
+            let b = &st.body(body)?.body;
+            let arcs =
+                faces.iter().flat_map(|&face| solidcraft_kernel::face_edge_indices(b, face)).filter_map(|e| solidcraft_kernel::edge_circle(b, e));
+            let same = arcs.filter(|c| (c.radius - radius).abs() <= 1e-6 * (1.0 + radius) && (c.angle - angle).abs() <= ARC_OF_WALL);
+            let arc = same.min_by(|a, b| a.center.dist(*point).total_cmp(&b.center.dist(*point)))?;
+            (arc.center, arc.axis.vec(), arc.start, arc.angle)
+        }
+        (Some(Exact::Edges { body, edges }), _) => {
+            let arc = edges.first().and_then(|&edge| solidcraft_kernel::edge_circle(&st.body(body)?.body, edge));
+            match (arc, &item.geo) {
+                (Some(arc), _) => (arc.center, arc.axis.vec(), arc.start, arc.angle),
+                // A mesh body's arc: the circle through its own points.
+                (None, Geo::Points(points)) => (center, axis.vec(), *points.first()?, angle),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((reading_marks::sweep_mark(center, axis, start, angle)?, radius))
+}
+
+/// How far (radians) the angle a round wall was measured to cover, from its drawn points, may be
+/// from its arc's and still be that arc's.
+const ARC_OF_WALL: f64 = 1e-3;
+
+fn length(st: &ModelState, item: &Item) -> Option<MeasureDrawing> {
+    if let Shape::Line { a, b } = item.shape {
+        let out = match &item.exact {
+            Some(Exact::Edges { body, edges }) => edges.first().and_then(|&edge| off_edge(&st.body(body)?.body, edge, a, b)),
+            _ => None,
+        };
+        return Some(MeasureDrawing::Beside { from: a, to: b, out });
+    }
+    match (&item.exact, &item.geo) {
+        (Some(Exact::Edges { body, edges }), _) => lit_edges(st.body(body)?, edges),
+        // A sketch curve's own points, all of them on it.
+        (_, Geo::Points(points)) => Some(MeasureDrawing::Edges { at: *points.get(points.len() / 2)?, lines: vec![points.clone()] }),
+        _ => None,
+    }
+}
+
+/// The circumference of a round wall: its rim nearest the pick, or the circle through the pick on
+/// a whole wall that has none.
+fn round_the_wall(body: &ModelBody, faces: &[usize], item: &Item, point: Vec3) -> Option<MeasureDrawing> {
+    let Shape::Round { center, axis, radius, lo, hi, .. } = item.shape else { return None };
+    let near = 1e-6 * (1.0 + radius);
+    let of_wall = |edge: usize| Some((edge, solidcraft_kernel::edge_circle(&body.body, edge)?));
+    let circles = faces.iter().flat_map(|&face| solidcraft_kernel::face_edge_indices(&body.body, face)).filter_map(of_wall);
+    let circles: Vec<_> = circles.filter(|(_, c)| (c.radius - radius).abs() <= near).collect();
+    if let Some((_, rim)) = circles.iter().min_by(|a, b| a.1.center.dist(point).total_cmp(&b.1.center.dist(point))) {
+        let mut edges: Vec<usize> = circles.iter().filter(|(_, c)| c.center.dist(rim.center) <= near).map(|(edge, _)| *edge).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        return lit_edges(body, &edges);
+    }
+    let [far, at] = reading_marks::across_round(&Round { center, axis: axis.vec(), radius, lo, hi }, Some(point)).filter(|_| item.shape.full())?;
+    let mark = reading_marks::sweep_mark(far.lerp(at, 0.5), axis.vec(), at, std::f64::consts::TAU)?;
+    Some(MeasureDrawing::Edges { lines: vec![mark.points(radius, CURVE_STEPS)], at })
+}
+
+/// The way off a straight edge, away from the faces beside it.
+fn off_edge(body: &solidcraft_kernel::Body, edge: usize, a: Vec3, b: Vec3) -> Option<Vec3> {
+    let middle = a.lerp(b, 0.5);
+    let faces = body.topology().edge_faces(edge);
+    let normals: Vec<Vec3> = faces.into_iter().filter_map(|face| body.face_normal_at(face, middle).ok().flatten()).collect();
+    reading_marks::off_edge(a, b, &normals)
+}
+
+/// Edges of a body lit along their exact curves, the value at the middle of the longest.
+fn lit_edges(body: &ModelBody, edges: &[usize]) -> Option<MeasureDrawing> {
+    let mesh = body.mesh();
+    let mut lines = Vec::new();
+    let mut longest: Option<(f64, Vec3)> = None;
+    for &edge in edges {
+        let exact = body.body.edge_exact(edge).and_then(|edge| {
+            let curve = edge.parameters();
+            let (length, middle) = solidcraft_kernel::curves::length_and_midpoint(curve, Some(edge.interval))?;
+            let [t0, t1] = edge.interval;
+            let steps = if matches!(edge.curve, Curve::Line { .. }) { 1 } else { CURVE_STEPS };
+            let at = |i: u32| solidcraft_kernel::curves::curve_point(curve, t0 + (t1 - t0) * f64::from(i) / f64::from(steps)).map(Vec3::from);
+            Some((length, Vec3::from(middle), (0..=steps).map(at).collect::<Option<Vec<_>>>()?))
+        });
+        // An edge without an exact curve, such as a mesh body's, is its points.
+        let (length, middle, points) = match exact {
+            Some(found) => found,
+            None => {
+                let points = mesh.edges.get(edge)?.clone();
+                (polyline_len(&points), *points.get(points.len() / 2)?, points)
+            }
+        };
+        if longest.is_none_or(|(most, _)| length > most) {
+            longest = Some((length, middle));
+        }
+        lines.push(points);
+    }
+    Some(MeasureDrawing::Edges { at: longest?.1, lines })
+}
+
+/// How many pieces a curved edge is painted in.
+const CURVE_STEPS: u32 = 64;
+
+fn perimeter(st: &ModelState, item: &Item, reading: Reading) -> Option<MeasureDrawing> {
+    let Some(Exact::Faces { body, faces }) = &item.exact else { return None };
+    let b = st.body(body)?;
+    let mesh = b.mesh();
+    let flat = matches!(item.shape, Shape::Plane { .. });
+    let border = super::super::measure_exact::border(&mesh, faces, flat);
+    let side = |outer: bool| border.iter().filter(|(_, is_outer)| *is_outer == Some(outer)).map(|(edge, _)| *edge).collect::<Vec<_>>();
+    let edges = match reading {
+        Reading::OuterPerimeter => side(true),
+        Reading::InnerPerimeter => side(false),
+        _ => border.iter().map(|(edge, _)| *edge).collect(),
+    };
+    lit_edges(b, &edges)
+}
+
+fn area(st: &ModelState, sel: &Sel, item: Item) -> Option<MeasureDrawing> {
+    match (sel, item.geo) {
+        (Sel::Face { body, index, point }, Geo::Tris(fill)) => {
+            Some(MeasureDrawing::Face { fill, at: st.body(body)?.body.point_inside_face(*index).unwrap_or(*point) })
+        }
+        (Sel::Profile { sketch, index }, _) => {
+            let sketch = st.sketch(*sketch)?;
+            flat_region(&sketch.plane, &sketch.profiles.get(*index)?.region)
+        }
+        _ => None,
+    }
+}
+
+/// A flat region lit up as the sheet that fills it.
+fn flat_region(plane: &Plane, region: &Region2) -> Option<MeasureDrawing> {
+    let sheet = ModelBody::new(String::new(), solidcraft_kernel::patch_region(plane, region).ok()?, 0);
+    Some(MeasureDrawing::Face { fill: face_tris(&sheet.mesh(), 0), at: sheet.body.point_inside_face(0).ok()? })
+}
+
+/// The arc of the angle between two items.
+fn between(st: &ModelState, sels: [&Sel; 2], items: [&Item; 2]) -> Option<MeasureDrawing> {
+    let angle = angle_between(items[0], items[1], sels)?.to_radians();
+    let side = |sel: &Sel, item: &Item| {
+        let dir = item.dir?;
+        let slope = if is_flat(sel) { Slope::Plane(dir) } else { Slope::Line(dir) };
+        let through = match item.shape {
+            Shape::Plane { point, .. } => point,
+            Shape::Line { a, b } => a.lerp(b, 0.5),
+            _ => *points_of(&item.geo).first()?,
+        };
+        let picked = match sel {
+            Sel::Face { point, .. } | Sel::Edge { point, .. } => *point,
+            // A region's plane goes through its sketch's origin, which may lie far from it.
+            Sel::Profile { sketch, index } => {
+                let sketch = st.sketch(*sketch)?;
+                match flat_region(&sketch.plane, &sketch.profiles.get(*index)?.region)? {
+                    MeasureDrawing::Face { at, .. } => at,
+                    _ => return None,
+                }
+            }
+            _ => through,
+        };
+        Some(AngleSide { slope, through, picked })
+    };
+    let (a, b) = (side(sels[0], items[0])?, side(sels[1], items[1])?);
+    // The two meet for the eye no farther off than they reach themselves. An axis runs on for ever.
+    let endless = sels.iter().any(|sel| matches!(sel, Sel::Axis { .. }));
+    let reach = if endless { None } else { farthest(&items[0].geo, &items[1].geo).map(|(p, q, _)| p.dist(q)) };
+    let (mark, meets) = reading_marks::angle_mark(&a, &b, angle, reach)?;
+    Some(MeasureDrawing::Arc { mark, radius: None, meets })
+}

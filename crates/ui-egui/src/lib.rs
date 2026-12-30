@@ -224,6 +224,7 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+mod measure_drawing;
 #[cfg(test)]
 mod patch_dialog_tests;
 

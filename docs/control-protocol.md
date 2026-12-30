@@ -1288,10 +1288,12 @@ A `ui.drag` from `measure:label` or one of the axis labels moves that label (scr
 while the measured items stay the same; a double-click puts it back). It picks nothing and starts
 no box selection.
 
-With one whole circle picked (a round edge or a sketch circle), the dialog's ⌀ and R rows can be
-chosen (`dialog:list:diameter`, `dialog:list:radius`). The chosen one is drawn on the circle: the
-diameter across it, the radius from the centre to the rim, with its value at `measure:label`.
-Choosing the row again hides it, and none is chosen at first.
+A click on a result's row (`dialog:list:<row>`) draws that value on the model with its label at
+`measure:label`, and another click hides it. The rows are `distance` or `center_distance`,
+`distance_mm` and `max`, `angle`, `enclosed_area_mm2`, `enclosed_perimeter_mm`, and
+`measure_item_<item>_<line>` for the lines of one item, counted from 0. One whole circle (a round
+edge or a sketch circle) has `diameter` and `radius` in place of its first two. A pair's distance
+shows at first, and of one item nothing does.
 
 The Measure panel's **Spacing of several holes** option (handle `measure:spacing`, off by default)
 lets picks add up past two: three or more round edges or holes then measure as a row or a bolt

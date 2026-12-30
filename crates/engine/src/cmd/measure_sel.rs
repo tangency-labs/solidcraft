@@ -24,6 +24,9 @@ use solidcraft_kernel::PathSeg;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 use solidcraft_kernel::curves::{EllipseClosest, EllipseTarget};
 
+mod drawing;
+pub use drawing::{MeasureDrawing, Reading};
+
 /// Geometry of a picked item, as points or triangles.
 enum Geo {
     Points(Vec<Vec3>),
@@ -1336,6 +1339,23 @@ fn corner_cos(a: Shape, b: Shape) -> Option<f64> {
     Some((end_a - p).normalized()?.dot((end_b - q).normalized()?))
 }
 
+/// Whether an item's direction is its normal, as a face's, a plane's or a profile's is, and doesn't
+/// run along it, as an edge's or a line's does.
+fn is_flat(sel: &Sel) -> bool {
+    matches!(sel, Sel::Face { .. } | Sel::Plane { .. } | Sel::Profile { .. })
+}
+
+/// The angle (degrees) between two items that both have a direction.
+fn angle_between(a: &Item, b: &Item, sels: [&Sel; 2]) -> Option<f64> {
+    let (da, db) = (a.dir?, b.dir?);
+    let both_faces = matches!(sels, [Sel::Face { .. }, Sel::Face { .. }]);
+    let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
+    let to_normal = cos.clamp(-1.0, 1.0).det_acos().to_degrees();
+    // A line and a plane meet at the angle between the line and the plane, which is what is left of
+    // a right angle after the angle to the normal.
+    Some(if is_flat(sels[0]) == is_flat(sels[1]) { to_normal } else { 90.0 - to_normal })
+}
+
 /// A face or edge as `inspect.measure` takes it: the body and a point on the item, its index, or
 /// both (the point finds the item without an index; an index alone names it, as `model.faces`
 /// and `model.edges` list it, even after a joint has moved the body) (#14011).
@@ -1420,26 +1440,15 @@ pub(crate) fn measure_selections(s: &Session, items: &Value) -> Result<Value> {
         .map_err(|e| bad("inspect.measure", e.to_string()))
 }
 
-/// What [`measure_selections`] answers, measured in the placed model `st`, and which of its figures
-/// were read off the display mesh: `measurement.list` measures many in one model. `area_moments`:
-/// with a flat face's second moments of area, which no kept measurement gives.
-pub(super) fn measure_items(
+/// The items `list` picks in `st`, each once, and the model they are in: a section's cut face is
+/// measured as the flat sheet it is, and its edges and corners as that sheet's.
+fn picked(
     s: &Session,
     st: &std::sync::Arc<solidcraft_doc::ModelState>,
-    items: &Value,
-    area_moments: bool,
-) -> Result<(MeasuredItems, OnMesh)> {
+    list: &[Value],
+) -> Result<(Vec<Sel>, std::sync::Arc<solidcraft_doc::ModelState>)> {
     let cmd = "inspect.measure";
-    let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
-    if list.is_empty() {
-        return Err(bad(cmd, MEASURE_ITEM_COUNT));
-    }
-    if list.len() > MEASURE_MAX_ITEMS {
-        return Err(bad(cmd, MEASURE_TOO_MANY));
-    }
     let mut sels = Vec::new();
-    // A section's cut face is measured as the flat sheet it is, and its edges and corners as
-    // that sheet's.
     let mut cuts = StandIns::new(st.clone());
     for value in list {
         let sel = match value.get("type").and_then(Value::as_str) {
@@ -1458,6 +1467,27 @@ pub(super) fn measure_items(
             sels.push(sel);
         }
     }
+    Ok((sels, cuts.world()))
+}
+
+/// What [`measure_selections`] answers, measured in the placed model `st`, and which of its figures
+/// were read off the display mesh: `measurement.list` measures many in one model. `area_moments`:
+/// with a flat face's second moments of area, which no kept measurement gives.
+pub(super) fn measure_items(
+    s: &Session,
+    st: &std::sync::Arc<solidcraft_doc::ModelState>,
+    items: &Value,
+    area_moments: bool,
+) -> Result<(MeasuredItems, OnMesh)> {
+    let cmd = "inspect.measure";
+    let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
+    if list.is_empty() {
+        return Err(bad(cmd, MEASURE_ITEM_COUNT));
+    }
+    if list.len() > MEASURE_MAX_ITEMS {
+        return Err(bad(cmd, MEASURE_TOO_MANY));
+    }
+    let (sels, world) = picked(s, st, list)?;
     // Three or more measure only as round items or as a loop of edges: one that can be neither (a
     // body, a vertex, a plane) is refused before anything is measured, as the third item always was.
     if sels.len() > 2
@@ -1467,7 +1497,7 @@ pub(super) fn measure_items(
     {
         return Err(bad(cmd, MEASURE_ITEM_COUNT));
     }
-    let st = &cuts.world();
+    let st = &world;
     let mut described = Vec::new();
     for x in &sels {
         described.push(describe(s, st, x).ok_or_else(|| match (missing_point(st, x), freeform_curve(s, st, x)) {
@@ -1757,15 +1787,9 @@ pub(super) fn measure_items(
         }
         out.measure = Some(if c.is_some() { MeasureKind::Center } else { MeasureKind::Min });
         out.part_offsets = part_offsets(s, st, &sels, &out);
-        if let (Some(da), Some(db)) = (a.dir, b.dir) {
-            let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
-            let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };
-            let to_normal = cos.clamp(-1.0, 1.0).det_acos().to_degrees();
-            // A face's, a plane's or a profile's direction is its normal, an edge's or a line's
-            // runs along it: a line and a plane meet at the angle between the line and the plane,
-            // which is what is left of a right angle after the angle to the normal.
-            let normal = |sel: Option<&Sel>| matches!(sel, Some(Sel::Face { .. } | Sel::Plane { .. } | Sel::Profile { .. }));
-            let angle = if normal(sels.first()) == normal(sels.get(1)) { to_normal } else { 90.0 - to_normal };
+        if let [first, second] = sels.as_slice()
+            && let Some(angle) = angle_between(a, b, [first, second])
+        {
             out.angle_deg = Some(json!(angle));
         }
     }

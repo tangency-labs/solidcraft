@@ -3223,22 +3223,39 @@ fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, du
 }
 
 /// The measured items' own sizes, each line with the Keep button of its value (of several holes,
-/// `spacing`: each one's diameter only, since a row's own figures follow). `measurement.add`'s
-/// parameters for the button pressed.
-fn measured_item_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>, items: &[Value], dual: bool, spacing: bool) -> Option<Value> {
+/// `spacing`: each one's diameter only, since a row's own figures follow). A click on a line shows
+/// its value on the model, `current` the one shown now. `measurement.add`'s parameters for the
+/// button pressed.
+fn measured_item_rows(
+    app: &SolveApp,
+    host: &mut impl ToolBody,
+    keep: &Keep<'_>,
+    r: &Value,
+    (show, current): (&mut Option<Shown>, Option<Shown>),
+    (dual, spacing): (bool, bool),
+) -> Option<Value> {
+    let items = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let circle = crate::dialogs::is_circle(r);
     let (mut rows, mut of) = (Vec::new(), Vec::new());
     for (i, item) in items.iter().enumerate() {
         let lines = crate::quick_measure::item_values(app, item, dual);
-        let none = lines.iter().all(|(_, value)| value.is_none());
+        let lines: Vec<_> = lines.into_iter().map(|(line, reading)| (line, reading, reading.and_then(|reading| kept_as(item, reading)))).collect();
+        let none = lines.iter().all(|(.., value)| value.is_none());
         let shown = if spacing { 1 } else { lines.len() };
-        for (k, (line, value)) in lines.into_iter().take(shown).enumerate() {
+        for (k, (line, reading, value)) in lines.into_iter().take(shown).enumerate() {
             // A point, a plane or an axis has no value to keep: the button on its first line says so.
             let action = keep.action(Some(i)).filter(|button| value.is_some() || (none && k == 0 && !button.enabled));
             // Item descriptions include coordinate triples: keep the complete line wrapping
             // above the comparable results, without widening their value/action columns.
             let name = if k == 0 { format!("{}  {line}", tr!("measure.item", number = &(i + 1).to_string())) } else { line };
-            rows.push(solidcraft_ui_intent::form::Readout { key: format!("measure_item_{i}_{k}"), name, action, ..Default::default() });
-            of.push((i, value));
+            let key = match reading {
+                Some(Reading::Diameter) if circle => "diameter".to_owned(),
+                Some(Reading::Radius) if circle => "radius".to_owned(),
+                _ => format!("measure_item_{i}_{k}"),
+            };
+            let which = reading.map(|reading| Shown::Item(i, reading));
+            rows.push(solidcraft_ui_intent::form::Readout { key, name, selected: which.map(|_| which == current), action, ..Default::default() });
+            of.push((i, which, value));
         }
     }
     let (mut chosen, mut hovered, mut acted) = (None, None, None);
@@ -3251,9 +3268,37 @@ fn measured_item_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>,
         hovered: &mut hovered,
         acted: &mut acted,
     };
-    render(host, [Field::accessory("measured_items", lines)]);
-    let (i, value) = of.get(acted?)?;
+    let mut field = Field::accessory("measured_items", lines);
+    if of.iter().any(|(_, which, _)| which.is_some()) {
+        field = field.with_help(tr!("measure.show_help"));
+    }
+    render(host, [field]);
+    if let Some((_, Some(which), _)) = chosen.and_then(|row| of.get(row)) {
+        choose_shown(show, current, *which);
+    }
+    let (i, _, value) = of.get(acted?)?;
     keep.params((*value)?, Some(*i))
+}
+
+/// A click on the row of `which`: its value shows on the model, or no value where it showed already.
+fn choose_shown(show: &mut Option<Shown>, current: Option<Shown>, which: Shown) {
+    *show = Some(if current == Some(which) { Shown::Nothing } else { which });
+}
+
+/// The `value` of `measurement.add` that keeps `reading` of a measured `item`; `None` for one no
+/// kept measurement measures, such as a perimeter.
+fn kept_as(item: &Value, reading: Reading) -> Option<&'static str> {
+    match reading {
+        Reading::Diameter => Some("diameter"),
+        Reading::Radius => Some("radius"),
+        // A round edge's length is its circumference or its arc length; a round face has no length.
+        Reading::Length => item.get("length_mm").map(|_| "length"),
+        Reading::Angle => Some("angle"),
+        Reading::Area => Some("area"),
+        Reading::Perimeter | Reading::OuterPerimeter | Reading::InnerPerimeter | Reading::SlotWidth | Reading::SlotCentres | Reading::SlotLength => {
+            None
+        }
+    }
 }
 
 /// A flat face's second moments of area, folded away at first: the three moments with their copy
@@ -3312,9 +3357,9 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
-/// for three or more round items, their spacing ([`measure_spacing_rows`]); for a circle alone,
-/// its size ([`measure_circle_rows`]); for the edges of a closed flat loop, the area inside and the
-/// perimeter. `picks`: what `r` measured.
+/// for three or more round items, their spacing ([`measure_spacing_rows`]); for the edges of a
+/// closed flat loop, the area inside and the perimeter. A click on a value shows it on the model,
+/// and a second one hides it. `picks`: what `r` measured.
 /// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
     app: &SolveApp,
@@ -3362,13 +3407,11 @@ fn measure_rows(
     }
     let items = r["items"].as_array().map(Vec::as_slice).unwrap_or_default();
     let keep = Keep::new(app, picks, items.len());
+    let current = current_shown(r, *show);
     if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object() && !*enclosed) {
-        let kept = measured_item_rows(app, host, &keep, items, *dual, true);
+        let kept = measured_item_rows(app, host, &keep, r, (&mut *show, current), (*dual, true));
         measure_spacing_rows(app, host, sp, *dual);
         return kept;
-    }
-    if crate::dialogs::measured_circle(r).is_some() {
-        return measure_circle_rows(app, host, &keep, r, show, *dual);
     }
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
@@ -3376,10 +3419,9 @@ fn measure_rows(
     let mut rows = Vec::new();
     // The area inside a loop is what was asked for: it comes before the length of every edge.
     let items_last = r["enclosed"].is_object();
-    let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
+    let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, r, (&mut *show, current), (*dual, false)) };
     area_moment_rows(app, host, &r["area_moments"], *dual);
-    let current = distance.as_ref().map(|(now, ..)| *now);
-    if let Some((_, distance, a, b)) = distance {
+    if let Some((which, distance, a, b)) = distance {
         if r.get("center_distance").is_some() {
             for (which, label, key) in [
                 (Shown::Centre, crate::quick_measure::centre_distance_label(r), "center_distance"),
@@ -3397,7 +3439,7 @@ fn measure_rows(
                 crate::prefs::show_mm(app, distance, 1),
                 (*dual).then(|| crate::prefs::show_measure_secondary(app, distance, 1)),
                 crate::prefs::show_measure(app, distance, 1, *dual),
-                None,
+                Some(which),
                 true,
             ));
         }
@@ -3426,9 +3468,19 @@ fn measure_rows(
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| items.len() == 2) {
         let formatted = format!("{angle:.3}°");
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), formatted.clone(), None, formatted, None, true));
+        rows.push((
+            "angle".to_owned(),
+            solidcraft_ui_text::tr_label("Angle").to_owned(),
+            formatted.clone(),
+            None,
+            formatted,
+            Some(Shown::Angle),
+            true,
+        ));
     }
-    for (key, name, power) in [("area_mm2", tr!("measure.enclosed_area"), 2), ("perimeter_mm", tr!("measure.perimeter"), 1)] {
+    for (key, name, power, which) in
+        [("area_mm2", tr!("measure.enclosed_area"), 2, Shown::EnclosedArea), ("perimeter_mm", tr!("measure.perimeter"), 1, Shown::EnclosedPerimeter)]
+    {
         if let Some(value) = r["enclosed"][key].as_f64() {
             rows.push((
                 format!("enclosed_{key}"),
@@ -3436,7 +3488,7 @@ fn measure_rows(
                 crate::prefs::show_mm(app, value, power),
                 (*dual).then(|| crate::prefs::show_measure_secondary(app, value, power)),
                 crate::prefs::show_measure(app, value, power, *dual),
-                None,
+                Some(which),
                 true,
             ));
         }
@@ -3494,52 +3546,13 @@ fn measure_rows(
         render(host, [Field::hint("closest_approximate", &note).target("measure:closest_approximate")]);
     }
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
-        *show = Some(*selection);
+        choose_shown(show, current, *selection);
     }
     if items_last {
-        kept = measured_item_rows(app, host, &keep, items, *dual, false);
+        kept = measured_item_rows(app, host, &keep, r, (&mut *show, current), (*dual, false));
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
     kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
-}
-
-/// A single circle's size: the lines any item has, its diameter and radius to choose, each with the
-/// Keep button of its value. The chosen one is drawn on the circle in the view; clicked again, it is put
-/// away. `measurement.add`'s parameters for the button pressed.
-fn measure_circle_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>, r: &Value, show: &mut Option<Shown>, dual: bool) -> Option<Value> {
-    let current = crate::dialogs::shown_circle(r, *show).map(|(which, ..)| which);
-    let choices = [("diameter", Shown::Diameter), ("radius", Shown::Radius)];
-    let (lines, of): (Vec<_>, Vec<_>) = crate::quick_measure::item_values(app, &r["items"][0], dual).into_iter().unzip();
-    let rows = lines
-        .into_iter()
-        .zip(&of)
-        .enumerate()
-        .map(|(k, (line, value))| {
-            let choice = choices.get(k);
-            solidcraft_ui_intent::form::Readout {
-                key: choice.map_or_else(|| format!("measure_item_0_{k}"), |(key, _)| (*key).to_owned()),
-                name: if k == 0 { format!("{}  {line}", tr!("measure.item", number = "1")) } else { line },
-                selected: choice.map(|(_, which)| Some(*which) == current),
-                action: value.and_then(|_| keep.action(Some(0))),
-                ..Default::default()
-            }
-        })
-        .collect();
-    let (mut chosen, mut hovered, mut acted) = (None, None, None);
-    let lines = crate::tool_form::Accessory::Readouts {
-        namespace: "measure",
-        secondary_label: None,
-        wrapped: true,
-        rows,
-        chosen: &mut chosen,
-        hovered: &mut hovered,
-        acted: &mut acted,
-    };
-    render(host, [Field::accessory("measured_items", lines).with_help(tr!("measure.circle_help"))]);
-    if let Some((_, which)) = chosen.and_then(|k| choices.get(k)) {
-        *show = (current != Some(*which)).then_some(*which);
-    }
-    keep.params((*of.get(acted?)?)?, Some(0))
 }
 
 /// Follow the distance actually shown, even when the previous choice is unavailable.
@@ -3549,7 +3562,7 @@ fn shown_part_offsets(r: &Value, which: Shown) -> Option<(&str, [f64; 3])> {
         Shown::Min => "delta",
         Shown::Max => "max_delta",
         Shown::Centre => "center_delta",
-        Shown::Diameter | Shown::Radius => return None,
+        _ => return None,
     };
     Some((part.get("name")?.as_str()?, vec3_of(part.get(key)?)?.into()))
 }

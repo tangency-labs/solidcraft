@@ -16,6 +16,7 @@ use solidcraft_engine::doc::{
     PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
+use solidcraft_engine::{MeasureDrawing, Reading};
 
 use crate::SolveApp;
 use crate::selection::{
@@ -671,9 +672,13 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The design `result` measured ([`measured_design`]), and the section where it
                 /// measured a cut face.
                 at: Option<((String, usize, u64), Option<crate::cut_face::CutBy>)>,
-                /// The measure chosen in the panel (centre, min or max); `None` follows the result's
-                /// own default (centre where a round item gives one).
+                /// The value chosen in the panel to show on the model; `None` follows the result's
+                /// own default (a pair's distance, centre to centre where a round item gives one).
                 show: Option<Shown>,
+                /// The value of a single item that was shown when other picks followed.
+                alone: Option<Reading>,
+                /// How the value shown is drawn, for one that is no distance.
+                drawn: Option<Drawn>,
                 /// Where the labels in the view were dragged to (#8510).
                 labels: crate::canvas::MeasureLabels,
             },
@@ -2075,6 +2080,8 @@ impl Dialog {
                     of: Vec::new(),
                     at: None,
                     show: None,
+                    alone: None,
+                    drawn: None,
                     labels: Default::default(),
                 },
                 vec![SelInput::new(
@@ -8831,23 +8838,32 @@ const MEASURE_SEVERAL_ITEMS: usize = 64;
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
     let now = Some((measured_design(&app.session), crate::cut_face::cut_by(&app.session, &items)));
-    if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
-        && (*of != items || *at != now)
-    {
-        // Another measurement: its labels start in their own places.
+    let Kind::Measure { result, of, at, show, alone, drawn, labels, .. } = &mut d.kind else { return };
+    if *of != items || *at != now {
+        // Another measurement: its labels start in their own places. A choice between distances
+        // stands for the next pair, and one item's value for the next item measured alone.
         if *of != items {
             *labels = Default::default();
+            if of.len() == 1 {
+                *alone = show.and_then(|show| if let Shown::Item(_, reading) = show { Some(reading) } else { None });
+            }
+            let distance = show.filter(|show| matches!(show, Shown::Centre | Shown::Min | Shown::Max));
+            *show = alone.filter(|_| items.len() == 1).map(|reading| Shown::Item(0, reading)).or(distance);
         }
         // A cut face still being looked for is measured once it is found.
         let ready = !crate::cut_face::awaited(app, &items);
         *result = (ready && !items.is_empty()).then(|| app.session.measure_items(&items));
         *of = items;
         *at = now.filter(|_| ready);
+        *drawn = None;
+    }
+    let shown = result.as_ref().and_then(|r| Some((r, current_shown(r, *show)?)));
+    if drawn.as_ref().map(|drawn| drawn.of) != shown.map(|(_, which)| which) {
+        *drawn = shown.and_then(|(r, which)| drawn_value(app, r, of, which));
     }
 }
 
-/// Which distance of a pair, or which size of a single circle, the Measure panel shows (and the
-/// canvas draws).
+/// Which value of a measurement the canvas draws, and the Measure panel shows as chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
     /// Centre to centre, or from a round item's axis.
@@ -8856,10 +8872,24 @@ pub enum Shown {
     Min,
     /// Farthest points.
     Max,
-    /// A single circle's diameter, across it through its centre.
-    Diameter,
-    /// A single circle's radius, from its centre to the rim.
-    Radius,
+    /// The angle between a pair.
+    Angle,
+    /// The area inside the edges of a loop.
+    EnclosedArea,
+    /// The length of the edges of a loop.
+    EnclosedPerimeter,
+    /// A value of one item, by its place among them.
+    Item(usize, Reading),
+    /// None: the row that was shown was clicked again.
+    Nothing,
+}
+
+/// The drawing of a chosen value that is no distance, as the engine gave it for `of`.
+#[derive(Clone, Debug)]
+pub struct Drawn {
+    pub(crate) of: Shown,
+    /// `None`: it has no place on the model.
+    pub(crate) drawing: Option<MeasureDrawing>,
 }
 
 /// A finite `[x, y, z]` of plain numbers.
@@ -8877,7 +8907,7 @@ pub(crate) fn shown_distance(r: &Value, show: Option<Shown>) -> Option<(Shown, f
             Shown::Centre => ("center_distance", "center_from", "center_to"),
             Shown::Min => ("distance_mm", "from", "to"),
             Shown::Max => ("max", "max_from", "max_to"),
-            Shown::Diameter | Shown::Radius => return None,
+            _ => return None,
         };
         Some((which, r.get(d)?.as_f64()?, vec3_of(r.get(from)?)?, vec3_of(r.get(to)?)?))
     };
@@ -8885,30 +8915,51 @@ pub(crate) fn shown_distance(r: &Value, show: Option<Shown>) -> Option<(Shown, f
     show.and_then(get).or_else(|| get(default)).or_else(|| get(Shown::Min))
 }
 
-/// The plane, centred on it, and the radius of the one whole circle a measurement is of (a round
-/// edge, a sketch circle), as `inspect.measure` gives them from the exact curve. None for a pair,
-/// an arc or a round face.
-pub(crate) fn measured_circle(r: &Value) -> Option<(cad_values::Plane, f64)> {
-    let [item] = r.get("items")?.as_array()?.as_slice() else { return None };
-    if item.get("round").and_then(Value::as_str) != Some("circle") {
-        return None;
-    }
-    let plane = cad_values::Plane::from_normal(vec3_of(item.get("center")?)?, vec3_of(item.get("axis")?)?)?;
-    let radius = item.get("radius")?.as_f64()?;
-    (radius.is_finite() && radius > 0.0).then_some((plane, radius))
+/// Whether a measurement is of one whole circle: a round edge, a sketch circle.
+pub(crate) fn is_circle(r: &Value) -> bool {
+    matches!(r["items"].as_array().map(Vec::as_slice), Some([item]) if item["round"].as_str() == Some("circle"))
 }
 
-/// The size chosen of a single measured circle, as [`shown_distance`] gives a pair's distance:
-/// which one, its value and its two ends, the last on the rim. None until one is chosen.
-pub(crate) fn shown_circle(r: &Value, show: Option<Shown>) -> Option<(Shown, f64, Vec3, Vec3)> {
-    let which = show.filter(|which| matches!(which, Shown::Diameter | Shown::Radius))?;
-    let (plane, radius) = measured_circle(r)?;
-    // Halfway between the plane's axes: none of the standard views looks along it.
-    let rim = |radius: f64| plane.to_world(cad_values::Vec2::new(radius, radius) * std::f64::consts::FRAC_1_SQRT_2);
-    Some(match which {
-        Shown::Diameter => (which, 2.0 * radius, rim(-radius), rim(radius)),
-        _ => (which, radius, plane.origin, rim(radius)),
-    })
+/// The value shown on the model: the chosen one where the result has it, otherwise the result's
+/// default distance. `None` where nothing is.
+pub(crate) fn current_shown(r: &Value, show: Option<Shown>) -> Option<Shown> {
+    let chosen = show.filter(|which| *which == Shown::Nothing || shown_value(r, *which).is_some());
+    match chosen {
+        Some(Shown::Nothing) => None,
+        Some(which @ (Shown::Angle | Shown::EnclosedArea | Shown::EnclosedPerimeter | Shown::Item(..))) => Some(which),
+        _ => shown_distance(r, show).map(|(which, ..)| which),
+    }
+}
+
+/// The number of a value that is no distance, with what kind of value it is.
+fn shown_value(r: &Value, which: Shown) -> Option<(Reading, f64)> {
+    let (reading, value) = match which {
+        Shown::Angle => (Reading::Angle, r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2))),
+        Shown::EnclosedArea => (Reading::Area, r["enclosed"]["area_mm2"].as_f64()),
+        Shown::EnclosedPerimeter => (Reading::Perimeter, r["enclosed"]["perimeter_mm"].as_f64()),
+        Shown::Item(i, reading) => (reading, r["items"].get(i).and_then(|item| crate::measure_drawing::value(item, reading))),
+        Shown::Centre | Shown::Min | Shown::Max | Shown::Nothing => return None,
+    };
+    Some((reading, value.filter(|value| value.is_finite())?))
+}
+
+/// What the label of a value that is no distance says.
+pub(crate) fn shown_text(app: &SolveApp, r: &Value, which: Shown, dual: bool) -> Option<String> {
+    let (reading, value) = shown_value(r, which)?;
+    Some(crate::measure_drawing::text(app, reading, value, dual))
+}
+
+/// How the engine says the value `which` of the measured `picks` is drawn; `None` for a distance,
+/// whose ends the measurement has.
+fn drawn_value(app: &SolveApp, r: &Value, picks: &[Sel], which: Shown) -> Option<Drawn> {
+    let (reading, _) = shown_value(r, which)?;
+    let picks = match which {
+        // Two pieces of one rim are measured as one thing.
+        Shown::Item(i, _) if r["items"].as_array().is_some_and(|items| items.len() == picks.len() || i == 0) => picks.get(i..=i)?,
+        Shown::Item(..) => return None,
+        _ => picks,
+    };
+    Some(Drawn { of: which, drawing: app.session.measure_drawing(picks, reading) })
 }
 
 /// A new To Object target of a new extrude sets the distance to how far it is, so the length
