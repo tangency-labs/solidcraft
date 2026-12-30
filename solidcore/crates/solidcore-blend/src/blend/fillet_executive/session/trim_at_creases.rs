@@ -2140,7 +2140,7 @@ impl SolutionObject for CapSectionOperand {
 }
 
 /// Unit tangent of `e` leaving vertex `v`, or `None` if the curve is missing or degenerate.
-fn edge_unit_dir_leaving(
+pub(super) fn edge_unit_dir_leaving(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -2173,7 +2173,7 @@ fn edge_unit_dir_leaving(
 /// Crossing of `curve` with the plane `(plane_origin, plane_unit_normal)` nearest `anchor`,
 /// or `None` if they do not meet.
 #[allow(clippy::too_many_arguments)]
-fn curve_plane_crossing(
+pub(super) fn curve_plane_crossing(
     k: &Kernel,
     curve: &Curve,
     plane: &Surface,
@@ -2944,7 +2944,7 @@ impl SessionObjects<'_> {
             let mut section_ends: Vec<(SectionEnd, bool)> = Vec::new();
             // each section end's solver, whose round it ends (#2314)
             let mut section_solvers: Vec<FilletObject> = Vec::new();
-            for end in &open_ends {
+            for (index, end) in open_ends.iter().enumerate() {
                 let FilletObject::Solver(id) = end.solver else {
                     return Err(invalid("open end solver is not a solver"));
                 };
