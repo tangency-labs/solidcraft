@@ -50,4 +50,4 @@ Use one straight line. For example, draw a line along X at Z = 10 mm above a pla
 
 #### See also
 
-{{#command solid.web}} makes a grid of ribs from several lines at once. {{#command solid.fillet}} rounds the rib's edges.
+{{#command solid.web}} makes a grid of ribs from several lines at once, also from lines in several sketches on one plane. {{#command solid.fillet}} rounds the rib's edges.

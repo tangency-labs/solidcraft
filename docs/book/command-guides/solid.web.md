@@ -10,7 +10,7 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
-| Curves | The open sketch lines, one wall per line. | Two crossing lines over a pocket. |
+| Curves | The open sketch lines, one wall per line. They may come from several sketches that lie on one plane. | Two crossing lines over a pocket, or lengthwise and crosswise dividers from a sketch each. |
 | Direction | **In plane** fills in the sketch plane. **Normal** grows along its normal. **Axis or edge** and **Vector** set a common direction for straight lines. | Normal for walls standing in a pocket. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
 | Thickness | How thick each wall is. It starts at 2 mm. | 0.080 in for the ribs of a lightened pocket. |
@@ -23,6 +23,14 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Pull direction | Leave it empty to pull back toward the sketch. To set a direction parallel to the wall faces, enter X, Y, Z or a vector such as `[0, 0, -1]`. | Enter Z for a mold that opens upward. With Symmetric on, the same pull applies across the full wall. |
 | Flip | Fill toward the other side of the sketch. | Turn it on if the preview grows away from the part. |
 | Extend ends (In plane only) | Applies to Automatic ends. Off: each wall ends where its line ends. On: each line's open ends run on to the next face of the part, so a wall can reach the side even when its line stops short of it. A thin side can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for In plane walls that meet a curved side. |
+
+#### Lines from several sketches
+
+Pick lines from as many sketches as you need, as long as the sketches lie on the same plane. Their axes may be turned and they may face opposite ways. Each wall follows its own sketch, and one Thickness and Depth covers them all. A sketch on another plane is refused, and the message says how far off or how tilted it is.
+
+Each wall grows toward the part. Where there is a part on both sides or on neither, the first sketch you picked from decides for all walls: Normal grows along that sketch's normal, and In plane grows to the left of each line as seen from the side that sketch faces.
+
+If you delete one of the sketches, the Web stays and names the walls that lost their lines. Edit it and click OK to go on with the rest, or pick other lines.
 
 #### Inclined walls
 

@@ -62,13 +62,27 @@ fn listed(curves: &[String]) -> String {
 }
 
 /// The refusal of a Web whose walls along `curves` have lost their sketch.
-pub(crate) fn sketch_gone(sketch: SketchId, curves: &[String]) -> DocError {
+fn sketch_gone(sketch: SketchId, curves: &[String]) -> DocError {
     let walls = if curves.is_empty() { "whose plane the Web is on".to_string() } else { format!("of the walls along {}", listed(curves)) };
     DocError::Invalid(format!("the sketch {walls} is missing (sketch {sketch}). Undo its deletion, or edit the Web and pick curves that are there"))
 }
 
-fn curve_gone(name: &str, curve: &str) -> DocError {
-    DocError::Invalid(format!("the sketch {name} has no curve `{curve}` any more. Edit the Web and pick its curves again"))
+/// The name in the design of the sketch solved as `ss`.
+fn named(doc: &Document, ss: &SolvedSketch) -> String {
+    doc.feature(ss.feature).map_or_else(|| ss.name.clone(), |f| f.name.to_string())
+}
+
+/// Whether a Web has walls along `curves` of `sketch`. An error names the sketch, or the first of
+/// the curves, that is gone.
+pub(crate) fn has_curves(doc: &Document, st: &ModelState, sketch: SketchId, curves: &[String]) -> Result<bool> {
+    let solved = st.sketch(sketch.0).ok_or_else(|| sketch_gone(sketch, curves))?;
+    match curves.iter().find(|c| solved.sketch.curve_index(c).is_none()) {
+        Some(gone) => Err(DocError::Invalid(format!(
+            "the sketch {} has no curve `{gone}` any more. Edit the Web and pick its curves again",
+            named(doc, solved)
+        ))),
+        None => Ok(!curves.is_empty()),
+    }
 }
 
 /// The curves of Web `f` that are not in its own sketch, solved as `own` in `st`: a source for each
@@ -88,20 +102,17 @@ pub(crate) fn sources(doc: &Document, st: &ModelState, f: &Feature, own: &Solved
     if !others.iter().all(|o| o.number > 0 && o.number as usize <= MAX_CURVES && seen.insert(o.number)) {
         return Err(DocError::Invalid("the web's sketches are not numbered apart. Edit the Web and pick its curves again".into()));
     }
-    let named = |ss: &SolvedSketch| doc.feature(ss.feature).map_or_else(|| ss.name.clone(), |f| f.name.to_string());
     let consumer = doc.feature(own.feature).map_or(0, |f| f.component);
     let mut found = Vec::new();
     for other in others.iter().filter(|o| !o.curves.is_empty()) {
+        has_curves(doc, st, other.sketch, &other.curves)?;
         let there = st.sketch(other.sketch.0).ok_or_else(|| sketch_gone(other.sketch, &other.curves))?;
-        let name = named(there);
-        if let Some(gone) = other.curves.iter().find(|c| there.sketch.curve_index(c).is_none()) {
-            return Err(curve_gone(&name, gone));
-        }
+        let name = named(doc, there);
         let mut solved = crate::eval::sketch_in_feature_frame(doc, there, consumer)?;
         let against = on_one_plane(&own.plane, &solved.plane).map_err(|how| {
             DocError::Invalid(format!(
                 "the sketch {name} is not on the plane of {}: it {how}. A Web takes curves from sketches on one plane. Pick curves of such sketches, or make another Web for these",
-                named(own)
+                named(doc, own)
             ))
         })?;
         let lead = format!("s{}.", other.number);

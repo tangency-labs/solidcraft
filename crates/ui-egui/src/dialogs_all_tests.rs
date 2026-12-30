@@ -1969,6 +1969,46 @@ fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
     }
 }
 
+/// #36495: a Web's Curves keep the sketch of each pick, through OK and an edit, and a Rib asks for the
+/// curves of one sketch. Picks of a deleted sketch are left out, so the Web can be applied again.
+#[test]
+fn a_web_keeps_the_sketch_of_each_of_its_curves() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":5,"corner":[0,0,0]})).unwrap();
+    for (name, line) in [("Long", [[10, 30], [90, 30]]), ("Cross", [[50, 10], [50, 50]])] {
+        h.app.run("sketch.create", json!({"plane":"XY","offset":15,"name":name})).unwrap();
+        h.app.run("sketch.line", json!({"points":line,"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let [long, cross] = ["Long", "Cross"].map(|name| h.app.session.doc.find_feature(name).unwrap().id);
+    let picks = [long, cross].map(|sketch| Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }).to_vec();
+    let curves = json!(["l1", {"sketch": cross, "curve": "l1"}]);
+
+    h.app.start("solid.rib");
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = picks.clone();
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err().contains("one sketch"));
+    cancel(&mut h.app);
+
+    h.app.start("solid.web");
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = picks.clone();
+    let (id, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().pop().unwrap();
+    assert_eq!((id, &p["sketch"], &p["curves"]), ("solid.web", &json!(long), &curves));
+    cancel(&mut h.app);
+
+    let web = h.app.run("solid.web", p).unwrap()["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, web, None).unwrap();
+    assert_eq!(d.inputs[0].items, picks);
+    let edited = apply_commands(&h.app, &d).unwrap()[0].1["params"].clone();
+    assert_eq!((&edited["sketch"], &edited["curves"]), (&json!(long), &curves));
+
+    h.app.run("timeline.delete", json!({"feature": long})).unwrap();
+    let d = for_feature(&h.app, web, None).unwrap();
+    let edited = apply_commands(&h.app, &d).unwrap()[0].1["params"].clone();
+    assert_eq!((&edited["sketch"], &edited["curves"]), (&json!(cross), &json!(["l1"])));
+}
+
 form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(

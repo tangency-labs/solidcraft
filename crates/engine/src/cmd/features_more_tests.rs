@@ -2212,8 +2212,6 @@ fn a_web_takes_a_curve_of_the_same_id_from_each_of_two_sketches() {
         run(&mut s, "timeline.redefine", json!({"feature":"Dividers","command":"solid.web","params":thicker}));
         assert!(rel(body_volume(&s, "Walls"), 3510.) < 1e-8);
         // The plate takes both walls in one join, and a mirrored copy brings both again.
-        run(&mut s, "edit.undo", json!({}));
-        run(&mut s, "edit.undo", json!({}));
         let mut s = dividers(facing_plane());
         let mut joined = dividing_web();
         joined["operation"] = json!("join");
@@ -2309,14 +2307,16 @@ fn a_web_that_loses_a_sketch_stays_and_says_which_walls_are_missing() {
         run(&mut s, "timeline.delete", json!({"feature":id}));
         assert!(s.doc.find_feature("Dividers").is_none());
     }
-    // A curve deleted in its sketch takes its wall along, and leaves the other sketch's.
-    let mut s = dividers(facing_plane());
-    run(&mut s, "solid.web", dividing_web());
-    run(&mut s, "sketch.edit", json!({"sketch":"Cross"}));
-    run(&mut s, "sketch.delete", json!({"entities":["l1"]}));
-    run(&mut s, "sketch.finish", json!({}));
-    assert_eq!(web_error(&s), "");
-    assert!(rel(body_volume(&s, "Walls"), 1600.) < 1e-8);
+    // So does one whose curve is deleted in its sketch.
+    for sketch in ["Long", "Cross"] {
+        let mut s = dividers(facing_plane());
+        run(&mut s, "solid.web", dividing_web());
+        run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+        run(&mut s, "sketch.delete", json!({"entities":["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let error = web_error(&s);
+        assert!(error.contains(&format!("the sketch {sketch} has no curve `l1` any more")), "{error}");
+    }
 }
 
 /// `Cross` drawn in a component 15 mm up is on `Long`'s plane where it is shown. Its wall goes with

@@ -710,10 +710,7 @@ fn walls_before_fitting(
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
     let several = f.kind.is_web_of_several_sketches();
     let mut walls = match &f.kind {
-        FeatureKind::Rib { sketch, curves, .. } if several && st.sketch(sketch.0).is_none() => {
-            return Err(crate::web_sketches::sketch_gone(*sketch, curves));
-        }
-        FeatureKind::Rib { curves, .. } if several && curves.is_empty() => Vec::new(),
+        FeatureKind::Rib { sketch, curves, .. } if several && !crate::web_sketches::has_curves(doc, st, *sketch, curves)? => Vec::new(),
         _ => walls_of_sketch(doc, vals, st, f, at, own, seed_direction, None)?,
     };
     let FeatureKind::Rib { sketch, .. } = &f.kind else { return Ok(walls) };
