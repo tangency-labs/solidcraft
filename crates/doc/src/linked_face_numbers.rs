@@ -663,27 +663,34 @@ mod tests {
     }
 
     /// The names of a hollow part healed after an update: a face left out has none, the hollow is
-    /// told by the file and not by the numbers kept, and every other face answers to its number as one
-    /// of a hollow too, last.
+    /// `within` where the numbers kept put it before the outside, and every other face answers to its
+    /// number as one of a hollow too, last.
     #[test]
     fn kept_numbers_name_the_faces_a_heal_leaves() {
-        let body = block([0.0; 3], [40.0, 24.0, 10.0]);
-        // As read the body has eight faces, the last two of a hollow the file lists first.
-        let listed = [2, 3, 4, 5, 6, 7, 0, 1];
-        let saved = FaceNumbers { faces: vec![7, 6, 5, 4, 3, 2, 1, 0], next: 8 };
-        let source = [0, 1, 2, 3, 6, 7];
-        let named = |saved: Option<&FaceNumbers>| {
-            let tool = crate::lineage::imported_tool(body.clone(), 2, &[], Some(&source), Some(&listed), saved);
+        let body = cut(&block([0.0; 3], [40.0, 24.0, 10.0]), &block([3.0; 3], [6.0; 3]));
+        let mut hollow =
+            [[3.0, 4.5, 4.5], [6.0, 4.5, 4.5], [4.5, 3.0, 4.5], [4.5, 6.0, 4.5], [4.5, 4.5, 3.0], [4.5, 4.5, 6.0]].map(|p| face_at(&body, p));
+        hollow.sort_unstable();
+        assert_eq!((body.face_count(), hollow), (12, [6, 7, 8, 9, 10, 11]));
+        // As read the outside had a seventh face, at place 1. The file lists the hollow first.
+        let source: Vec<usize> = (0..13).filter(|place| *place != 1).collect();
+        let listed: Vec<usize> = (6..13).chain(0..6).collect();
+        let named = |saved: Option<Vec<usize>>| {
+            let saved = saved.map(|faces| FaceNumbers { faces, next: 20 });
+            let tool = crate::lineage::imported_tool(body.clone(), 2, &[], Some(&source), Some(&listed), saved.as_ref());
             crate::lineage::made_roles(&tool)
         };
         let of = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
-        let kept = named(Some(&saved));
-        assert_eq!(kept[0], of(&["face:7", "within:7"]));
-        assert_eq!(kept[3], of(&["face:4", "within:4"]));
-        assert_eq!(kept[4], of(&["within:1", "face:1"]));
-        assert_eq!(kept[5], of(&["within:0", "face:0"]));
         let by_file = named(None);
-        assert_eq!((by_file[0].clone(), by_file[4].clone()), (of(&["face:2"]), of(&["within:0", "face:0"])));
+        assert_eq!((by_file[0].clone(), by_file[1].clone()), (of(&["face:6"]), of(&["face:8"])));
+        assert_eq!(by_file[6], of(&["within:0", "face:0"]));
+        // Kept with the hollow first, its faces and those of the outside the other way round.
+        let first = named(Some((6..13).rev().chain((0..6).rev()).collect()));
+        assert_eq!((first[0].clone(), first[1].clone()), (of(&["face:12", "within:12"]), of(&["face:10", "within:10"])));
+        assert_eq!((first[6].clone(), first[11].clone()), (of(&["within:5", "face:5"]), of(&["within:0", "face:0"])));
+        // Kept with the hollow last, though this version lists it first, and with a new face outside.
+        let last = named(Some([0, 1, 2, 19, 4, 5, 6].into_iter().chain(7..13).collect()));
+        assert_eq!((last[2].clone(), last[6].clone()), (of(&["face:19", "within:19"]), of(&["face:7", "within:7"])));
     }
 
     #[test]

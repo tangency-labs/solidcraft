@@ -1240,27 +1240,43 @@ fn a_mesh_takes_the_name_of_the_body_it_stands_in_for_only() {
 /// other in one list (`hollow_first`: the hollow's before the cube's).
 fn cube_with_a_hollow_as_a_surface_model(dir: &std::path::Path, hollow_first: bool) -> std::path::PathBuf {
     let path = dir.join(format!("hollow-{hollow_first}.step"));
+    let order: &[usize] = if hollow_first { &[1, 0] } else { &[0, 1] };
+    std::fs::write(&path, cube_with_hollows_as_a_surface_model(&[([3, 3, 3], 5)], false, order)).unwrap();
+    path
+}
+
+/// The STEP text of a 20 mm cube with a hollow of 3 x 3 mm at the corner and of the height of each of
+/// `hollows`, written as a surface model that lists its shells in `order`: 0 the cube's, then the
+/// hollows'. `chamfered`: with a 2 mm chamfer on the cube's upright edge at (20, 20).
+fn cube_with_hollows_as_a_surface_model(hollows: &[([i32; 3], i32)], chamfered: bool, order: &[usize]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("solid.step");
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "P"}));
-    run(&mut s, "solid.box", json!({"corner": [3, 3, 3], "length": 3, "width": 3, "height": 5, "operation": "cut"}));
+    for (corner, height) in hollows {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 3, "width": 3, "height": height, "operation": "cut"}));
+    }
+    if chamfered {
+        run(&mut s, "solid.chamfer", json!({"edges": [[20, 20, 10]], "distance": 2}));
+    }
     run(&mut s, "file.export", json!({"path": path}));
     let text = std::fs::read_to_string(&path).unwrap();
-    // `#n=BREP_WITH_VOIDS('P',#outer,(#oriented));`, with `#oriented` naming the hollow's own shell
+    // `#n=BREP_WITH_VOIDS('P',#outer,(#oriented,...));`, each `#oriented` naming a hollow's own shell
     let between = |from: &str, a: &str, b: &str| {
         let rest = &from[from.find(a).unwrap_or_else(|| panic!("{a} in {from}")) + a.len()..];
         rest[..rest.find(b).unwrap()].to_string()
     };
     let solid = between(&text, "BREP_WITH_VOIDS('P',", ";");
-    let (outer, oriented) = (between(&solid, "", ","), between(&solid, "(", ")"));
-    let hollow = between(&between(&text, &format!("\n{oriented}=ORIENTED_CLOSED_SHELL("), ";"), "*,", ",");
-    let shells = if hollow_first { format!("{hollow},{outer}") } else { format!("{outer},{hollow}") };
-    let text = text
-        .replace(&format!("BREP_WITH_VOIDS('P',{solid}"), &format!("SHELL_BASED_SURFACE_MODEL('P',({shells}))"))
+    let mut shells = vec![between(&solid, "", ",")];
+    for oriented in between(&solid, "(", ")").split(',') {
+        shells.push(between(&between(&text, &format!("\n{oriented}=ORIENTED_CLOSED_SHELL("), ";"), "*,", ","));
+    }
+    assert_eq!((shells.len(), order.len()), (hollows.len() + 1, hollows.len() + 1), "{solid}");
+    let listed: Vec<&str> = order.iter().map(|k| shells[*k].as_str()).collect();
+    text.replace(&format!("BREP_WITH_VOIDS('P',{solid}"), &format!("SHELL_BASED_SURFACE_MODEL('P',({}))", listed.join(",")))
         .replace("ADVANCED_BREP_SHAPE_REPRESENTATION", "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")
         // in a file of ours, a closed surface model is a surface body
-        .replace("'SolidCraft','SolidCraft'", "'other','other'");
-    std::fs::write(&path, text).unwrap();
-    path
+        .replace("'SolidCraft','SolidCraft'", "'other','other'")
 }
 
 /// #42564: the hollow of a surface model is no material, so what is made of the part is what is
@@ -1322,19 +1338,40 @@ impl HollowLink {
         self.dir.path().join("linked.step")
     }
 
-    fn write(dir: &std::path::Path, (hollow_first, reversed): (bool, bool)) {
-        let text = std::fs::read_to_string(cube_with_a_hollow_as_a_surface_model(dir, hollow_first)).unwrap();
-        let text = if reversed { faces_reversed(&text) } else { text };
-        std::fs::write(dir.join("linked.step"), text).unwrap();
+    fn text((hollow_first, reversed): (bool, bool)) -> String {
+        let order: &[usize] = if hollow_first { &[1, 0] } else { &[0, 1] };
+        let text = cube_with_hollows_as_a_surface_model(&[([3, 3, 3], 5)], false, order);
+        if reversed { faces_reversed(&text) } else { text }
     }
 
     fn new(version: (bool, bool)) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        Self::write(dir.path(), version);
-        let mut link = Self { dir, s: Session::default() };
+        Self::of(&Self::text(version))
+    }
+
+    /// A link to a file that holds `text`.
+    fn of(text: &str) -> Self {
+        let mut link = Self { dir: tempfile::tempdir().unwrap(), s: Session::default() };
         let path = link.path();
+        std::fs::write(&path, text).unwrap();
         run(&mut link.s, "file.insert_step", json!({"path": path}));
         link
+    }
+
+    /// Update Links once the file holds `text`.
+    fn update_to(&mut self, text: &str) -> Value {
+        std::fs::write(self.path(), text).unwrap();
+        run(&mut self.s, "component.update_links", json!({}))
+    }
+
+    /// Each body's name, a thousand times its volume in mm3, and the names of its faces.
+    fn named(&self) -> Vec<(String, i64, Vec<String>)> {
+        assert!(self.s.model.results.iter().all(|r| r.error.is_none()), "{:?}", self.s.model.results);
+        let named = |b: &solidcraft_doc::ModelBody| {
+            let mut names = solidcraft_doc::naming::face_names(b).to_vec();
+            names.sort();
+            (b.name.clone(), (b.body.volume_at(1e-6).unwrap() * 1000.0).round() as i64, names)
+        };
+        self.s.model.state().bodies.iter().map(named).collect()
     }
 
     /// A round on an outer edge, a block of 1 x 1 x 2 mm on the floor of the hollow, and a round on an
@@ -1349,8 +1386,7 @@ impl HollowLink {
     }
 
     fn update(&mut self, version: (bool, bool)) -> Value {
-        Self::write(self.dir.path(), version);
-        run(&mut self.s, "component.update_links", json!({}))
+        self.update_to(&Self::text(version))
     }
 
     /// The volume of the cube less its hollow and the outer round, the block in the hollow, and what the
@@ -1439,6 +1475,48 @@ fn a_shelled_linked_hollow_part_keeps_its_name_through_updates() {
         for version in [(!start, false), (!start, true), (start, true)] {
             link.update(version);
             assert_eq!(bodies(&mut link.s), before, "from {start} to {version:?}");
+        }
+    }
+}
+
+/// #39268 with #42564: a new face on the outside, whose number is past those of the hollow, renames
+/// neither the wall a Shell put round the hollow nor the round on that wall.
+#[test]
+fn a_new_face_on_the_outside_of_a_shelled_linked_part_renames_nothing_round_its_hollow() {
+    let text = |chamfered| cube_with_hollows_as_a_surface_model(&[([3, 3, 3], 5)], chamfered, &[0, 1]);
+    let mut link = HollowLink::of(&text(false));
+    run(&mut link.s, "solid.shell", json!({"faces": [], "thickness": 1}));
+    run(&mut link.s, "solid.fillet", json!({"edges": [[7, 7, 5.5]], "radius": 0.5}));
+    let before = link.named();
+    // 5 x 5 x 7 round the hollow of 45, less the round on an edge 7 mm long
+    let wall = ((130.0 - 7.0 * 0.25 * (1.0 - std::f64::consts::FRAC_PI_4)) * 1000.0_f64).round() as i64;
+    assert_eq!(before.iter().map(|(_, volume, _)| *volume).collect::<Vec<_>>(), [2_168_000, wall]);
+    for chamfered in [true, false, true] {
+        let update = link.update_to(&text(chamfered));
+        assert_eq!(update["warnings"], json!([]), "{update}");
+        let now = link.named();
+        assert_eq!(now[1..], before[1..], "chamfered {chamfered}");
+        assert_eq!((now[0].0.as_str(), now[0].1 > 2_000_000), (before[0].0.as_str(), true), "chamfered {chamfered}");
+    }
+}
+
+/// #39268 with #42564: two hollows a new version of the file lists the other way round, or before
+/// the outside, keep the names of the walls a Shell put round them, and a round on one of these.
+#[test]
+fn two_hollows_of_a_shelled_linked_part_keep_their_names_in_any_order() {
+    let text = |order: &[usize]| cube_with_hollows_as_a_surface_model(&[([3, 3, 3], 5), ([12, 12, 11], 4)], false, order);
+    let orders: [[usize; 3]; 4] = [[0, 1, 2], [0, 2, 1], [2, 0, 1], [1, 2, 0]];
+    for start in 0..orders.len() {
+        let mut link = HollowLink::of(&text(&orders[start]));
+        run(&mut link.s, "solid.shell", json!({"faces": [], "thickness": 1}));
+        run(&mut link.s, "solid.fillet", json!({"edges": [[7, 7, 5.5]], "radius": 0.5}));
+        let before = link.named();
+        assert_eq!((before.len(), before[0].1), (3, 2_168_000), "{:?}", orders[start]);
+        for step in 1..=orders.len() {
+            let order = orders[(start + step) % orders.len()];
+            let update = link.update_to(&text(&order));
+            assert_eq!(update["warnings"], json!([]), "{:?} to {order:?}: {update}", orders[start]);
+            assert_eq!(link.named(), before, "{:?} to {order:?}", orders[start]);
         }
     }
 }

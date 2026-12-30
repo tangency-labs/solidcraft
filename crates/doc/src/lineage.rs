@@ -10,11 +10,13 @@
 //! sweep, the cap they are). Naming (`history_names`) reads it; nothing here samples geometry.
 
 use solidcraft_geom::prelude::*;
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::topology::TopoShell;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
 
 use crate::SolvedSketch;
@@ -1307,9 +1309,9 @@ fn linked_roles(fid: u64, carried: &[String], k: usize, number: usize) -> Vec<St
 /// puts round a hollow the file lists first.
 ///
 /// `saved`: the numbers an update of the linked file gave the faces, by their place in the body
-/// (#39268). They stand instead of those of the file, which still say which face is `within`. Another
-/// version of the file can list the same hollow elsewhere, so each face also answers to
-/// `within:<number>`, last.
+/// (#39268). They stand instead of those of the file, and say which face is `within` too
+/// ([`numbered_before_a_solid`]): another version of the file can list the same hollow elsewhere, and
+/// what is made of its faces keeps its names. Each face also answers to `within:<number>`, last.
 pub(crate) fn imported_tool(
     body: Body,
     fid: u64,
@@ -1318,22 +1320,31 @@ pub(crate) fn imported_tool(
     listed: Option<&[usize]>,
     saved: Option<&FaceNumbers>,
 ) -> Traced {
-    let mut last = 0;
-    let mut within = Vec::new();
-    for &in_file in listed.unwrap_or_default() {
-        within.push(in_file < last);
-        last = last.max(in_file);
-    }
+    // Where the file as read has face `k` of the body, which a heal can have left fewer.
+    let place = |k: usize| source.map_or(Some(k), |source| source.get(k).copied());
+    let within: HashSet<usize> = match saved {
+        Some(saved) => numbered_before_a_solid(&body, |k| Some(saved.of(place(k)?))),
+        None => {
+            let mut last = 0;
+            let mut before = Vec::new();
+            for &in_file in listed.unwrap_or_default() {
+                before.push(in_file < last);
+                last = last.max(in_file);
+            }
+            (0..body.face_count()).filter(|k| place(*k).and_then(|at| before.get(at)) == Some(&true)).collect()
+        }
+    };
     let read = |k: usize| -> Option<Vec<String>> {
+        let at = place(k)?;
         let in_file = match listed {
-            Some(listed) => *listed.get(k)?,
-            None => k,
+            Some(listed) => *listed.get(at)?,
+            None => at,
         };
-        let number = saved.map_or(in_file, |saved| saved.of(k));
+        let number = saved.map_or(in_file, |saved| saved.of(at));
         let mut roles = linked_roles(fid, carried, in_file, number);
         if roles.len() == 1 {
             let hollow = format!("within:{number}");
-            if within.get(k) == Some(&true) {
+            if within.contains(&k) {
                 roles.insert(0, hollow);
             } else if saved.is_some() {
                 roles.push(hollow);
@@ -1341,8 +1352,28 @@ pub(crate) fn imported_tool(
         }
         Some(roles)
     };
-    let roles = (0..body.face_count()).map(|k| source.map_or(Some(k), |s| s.get(k).copied()).and_then(read).unwrap_or_default()).collect();
+    let roles = (0..body.face_count()).map(|k| read(k).unwrap_or_default()).collect();
     Traced::made(body, Some(roles))
+}
+
+/// The faces of the hollows of `body` that `number` puts before a solid of it: the least number in
+/// the hollow is below the least number on the outside of a solid. Where the numbers are those of the
+/// file, these are the hollows it lists before a solid; they stay so in whatever order another version
+/// lists the shells, and when a face gets a new number.
+fn numbered_before_a_solid(body: &Body, number: impl Fn(usize) -> Option<usize>) -> HashSet<usize> {
+    let topology = body.topology();
+    let (shells, regions) = (topology.shells(), topology.regions());
+    let faces = |shell: u32| -> Vec<usize> {
+        match shells.get(shell as usize) {
+            Some(TopoShell::Faces { faces, .. }) => faces.iter().map(|(face, _)| *face as usize).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let least = |shell: u32| faces(shell).into_iter().filter_map(&number).min();
+    // A region lists the shell round it first; the first region is the space round the body.
+    let round = |void: bool| regions.iter().skip(1).filter(move |region| region.void == void).filter_map(|region| region.shells.first().copied());
+    let Some(last_solid) = round(false).filter_map(least).max() else { return HashSet::new() };
+    round(true).filter(|shell| least(*shell).is_some_and(|hollow| hollow < last_solid)).flat_map(faces).collect()
 }
 
 /// The roles of the faces of `tool`, a body its feature built.
