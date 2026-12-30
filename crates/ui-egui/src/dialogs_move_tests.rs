@@ -23,6 +23,93 @@ fn move_dialog(mode: usize) -> Dialog {
 }
 
 #[test]
+fn move_from_pivot_uses_the_shown_point_and_replaces_the_destination() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":15,"height":10,"corner":[60,0,0]})).unwrap();
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![body("Body1")];
+    if let Kind::Move { y, rz, .. } = &mut d.kind {
+        *y = "12 mm".into();
+        *rz = "90 deg".into();
+    }
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:action:move_from_pivot"}})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    assert_eq!(items(&d, 0), [body("Body1")]);
+    assert_eq!(d.active, 2);
+    let centre = Vec3::new(20.0, 15.0, 10.0);
+    let shown = Vec3::new(20.0, 27.0, 10.0);
+    assert_eq!(sel_point(&h.app, &d, items(&d, 1).first()), Some(shown));
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_err());
+    let preview = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+    let before = transform(&h.app, &preview[0].1).unwrap();
+    assert!((apply_point(&before, centre) - shown).len() < 1e-8);
+    let target = Vec3::new(60.0, 0.0, 0.0);
+    for point in [Vec3::new(70.0, 0.0, 0.0), target] {
+        d.inputs[2].toggle(vec![Sel::Vertex { body: "Body2".into(), point }]);
+    }
+    let delta = made(&h.app, &d).unwrap();
+    assert_eq!(apply_point(&delta, Vec3::ZERO), Vec3::new(40.0, -27.0, -10.0));
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0, "solid.move");
+    let after = transform(&h.app, &cmds[0].1).unwrap();
+    assert!((apply_point(&after, centre) - target).len() < 1e-8);
+    assert!((apply_vector(&after, Vec3::X) - Vec3::Y).len() < 1e-8);
+    h.app.dialog = Some(d);
+    press_ok(&mut h);
+    let bounds = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds(&h).center() - target).len() < 1e-8);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((bounds(&h).center() - centre).len() < 1e-8);
+}
+
+#[test]
+fn move_from_pivot_guards_the_draft_and_does_not_carry_stale_picks() {
+    let mut app = two_box_move();
+    let mut d = app.dialog.take().unwrap();
+    d.inputs[0].items = vec![body("Body1")];
+    if let Kind::Move { x, .. } = &mut d.kind {
+        *x = "gap".into();
+    }
+    assert!(start_from_pivot(&app, &mut d).is_err());
+    assert!(matches!(&d.kind, Kind::Move { mode: FREE, x, .. } if x == "gap"));
+    if let Kind::Move { x, .. } = &mut d.kind {
+        *x = "8 mm".into();
+    }
+    switch_type(&app, &mut d, ROTATE);
+    switch_type(&app, &mut d, FREE);
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(30.0, 40.0, 50.0) }];
+    start_from_pivot(&app, &mut d).unwrap();
+    assert_eq!(sel_point(&app, &d, items(&d, 1).first()), Some(Vec3::new(30.0, 40.0, 50.0)));
+    d.inputs[2].items = vec![Sel::Vertex { body: "Gone".into(), point: Vec3::ZERO }];
+    assert!(commands(&app, &d).is_err());
+    d.inputs[2].items = vec![Sel::Vertex { body: "Body2".into(), point: Vec3::new(100.0, 0.0, 0.0) }];
+    assert!(commands(&app, &d).is_ok());
+    d.inputs[0].items = vec![body("Body2")];
+    assert!(commands(&app, &d).is_err());
+}
+
+#[test]
+fn cancelling_a_move_from_the_pivot_discards_the_whole_preview() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, ROTATE);
+    switch_type(&h.app, &mut d, FREE);
+    start_from_pivot(&h.app, &mut d).unwrap();
+    assert_eq!(sel_point(&h.app, &d, items(&d, 1).first()), Some(Vec3::new(20.0, 15.0, 5.0)));
+    h.app.dialog = Some(d);
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let centre = h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap().center();
+    assert!((centre - Vec3::new(10.0, 15.0, 5.0)).len() < 1e-8);
+}
+
+#[test]
 fn edge_directions_fill_rotate_once_and_keep_the_axis_and_pivot() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 10, "width": 4, "height": 2})).unwrap();
@@ -1540,6 +1627,42 @@ fn an_edited_move_switched_to_point_to_point_starts_from_the_original_place() {
     assert!((min_x - 50.0).abs() < 1e-6, "the body is moved 50 mm from where it was made: {min_x}");
 }
 
+/// One Undo after OK on an edited move puts the old distance back and nothing else: the move and the
+/// shell after it stay in the model, as History's marker is back where it was. So does an edit that
+/// also gives the move a new name, for which OK runs two commands.
+#[test]
+fn undo_after_an_edited_move_keeps_the_features_after_it() {
+    for name in [None, Some("Push")] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let id = h.app.run("solid.move", json!({"bodies": ["Body1"], "translate": ["5 mm", "0 mm", "0 mm"]})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("solid.shell", json!({"faces": [[25, 5, 20]], "thickness": "2 mm"})).unwrap();
+        let before = serde_json::to_value(&*h.app.session.doc).unwrap();
+        // 40 × 30 × 20 less the 36 × 26 × 18 hollow is 7,152 mm³, wherever the box stands.
+        let stands_at = |h: &mut crate::scenario::Harness, x: f64| {
+            let (min, max) = world_bounds(h, "Body1");
+            near(min, Vec3::new(x, 0.0, 0.0));
+            near(max, Vec3::new(x + 40.0, 30.0, 20.0));
+            h.step(&json!({"expect": {"bodies": 1, "volume": 7152}})).unwrap();
+        };
+        stands_at(&mut h, 5.0);
+        h.app.edit_feature(id);
+        h.settle();
+        if let Some(name) = name {
+            h.app.dialog.as_mut().unwrap().extra.insert("feature_edit_name".into(), json!(name));
+        }
+        type_x(&mut h, "15 mm");
+        press_ok(&mut h);
+        assert!(h.app.dialog.is_none());
+        stands_at(&mut h, 15.0);
+        h.app.run("edit.undo", json!({})).unwrap();
+        stands_at(&mut h, 5.0);
+        assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before, "{name:?}: one Undo restores the design");
+        h.app.run("edit.redo", json!({})).unwrap();
+        stands_at(&mut h, 15.0);
+    }
+}
+
 /// Free Move without a turn switched to Translate keeps X, Y and Z as typed: a parameter in them
 /// still drives the move. They were folded into numbers, so the move stopped following it.
 #[test]
@@ -1579,6 +1702,40 @@ fn editing_a_move_about_a_world_axis_keeps_the_angle_expression() {
     let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
     let Kind::Move { rx, ry, rz, .. } = &d.kind else { panic!("not a move") };
     assert_eq!((rx.as_str(), ry.as_str(), rz.as_str()), ("0 deg", "0 deg", "45 deg"));
+}
+
+/// #41684: an origin axis needs no picked edge to reopen in Rotate.
+#[test]
+fn editing_a_turn_about_an_origin_axis_reopens_in_rotate() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.change", json!({"name": "tent", "expression": "30 deg"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let origin = ["0 mm", "0 mm", "0 mm"];
+    for axis in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+        let turn = json!({"bodies": ["Body1"], "axis": axis, "origin": origin, "angle": "-tent"});
+        let id = h.app.run("solid.move", turn).unwrap()["feature"].as_u64().unwrap();
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        let Kind::Move { mode, angle, .. } = &d.kind else { panic!("not a move") };
+        assert_eq!((*mode, angle.as_str()), (ROTATE, "-tent"), "axis {axis:?}");
+        let p = edited(&h, &d);
+        assert_eq!((&p["axis"], &p["origin"], &p["angle"]), (&json!(axis), &json!(origin), &json!("-tent")));
+    }
+}
+
+/// A parameter can move a world-axis turn away from the origin after the edit.
+#[test]
+fn editing_a_world_axis_turn_keeps_a_zero_parameter_in_free_move() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "0 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    for field in ["translate", "origin"] {
+        let mut turn = json!({"bodies": ["Body1"], "axis": [1, 0, 0], "origin": ["0 mm", "0 mm", "0 mm"], "angle": "30 deg"});
+        turn[field] = json!(["gap", "0 mm", "0 mm"]);
+        let id = h.app.run("solid.move", turn).unwrap()["feature"].as_u64().unwrap();
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        assert!(matches!(d.kind, Kind::Move { mode: FREE, .. }), "{field}");
+        assert_eq!(edited(&h, &d)[field], json!(["gap", "0 mm", "0 mm"]));
+    }
 }
 
 /// #17560: a turn about an edge's axis (not X, Y or Z) by a parameter reopens in Rotate with the
@@ -5429,6 +5586,180 @@ fn clearing_a_following_turns_pivot_follows_the_centre() {
     assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }
 
+/// A 10 mm cube to move and a rail turned 30 degrees about Z, with Translate set to a picked
+/// direction. Returns the rail's long edge, which runs along (cos 30, sin 30, 0).
+fn along_a_rail() -> (crate::scenario::Harness, Sel) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Slide"})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 4, "height": 4, "corner": [100, 0, 0], "body_name": "Rail"})).unwrap();
+    h.app.run("solid.move", json!({"bodies": ["Rail"], "origin": [100, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"})).unwrap();
+    h.settle();
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    // The bottom edge from (100, 0, 0), 40 mm long: its middle is 20 mm along it.
+    let middle = Vec3::new(100.0 + 20.0 * cos, 20.0 * sin, 0.0);
+    let edge = crate::dialogs::edge_sel(&h.app.session, middle).unwrap();
+    assert!(matches!(&edge, Sel::Edge { body, .. } if body == "Rail"), "{edge:?}");
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![Sel::Body { name: "Slide".into() }];
+    switch_direction(&h.app, &mut d, true);
+    h.app.dialog = Some(d);
+    (h, edge)
+}
+
+fn type_distance(d: &mut Dialog, text: &str) {
+    let (label, _, value) = d.primary().unwrap();
+    assert_eq!(label, "Distance");
+    *value = text.into();
+}
+
+/// 20 mm along the rail is (17.320508, 10, 0) mm, one way or the other as the edge runs, and a
+/// negative distance is the opposite of a positive one.
+#[test]
+fn translate_goes_the_typed_distance_along_a_picked_edge() {
+    let mut mins = Vec::new();
+    for typed in ["20 mm", "-20 mm"] {
+        let (mut h, edge) = along_a_rail();
+        let mut d = h.app.dialog.clone().unwrap();
+        assert_eq!(d.active, 1, "the next click picks the direction");
+        d.inputs[1].items = vec![edge];
+        type_distance(&mut d, typed);
+        apply_rotate(&mut h, &d);
+        let (min, max) = world_bounds(&h, "Slide");
+        near(max - min, Vec3::new(10.0, 10.0, 10.0));
+        near(Vec3::new(min.x.abs(), min.y.abs(), min.z), Vec3::new(17.320508, 10.0, 0.0));
+        assert!(min.x * min.y > 0.0, "along the rail, not across it: {min:?}");
+        mins.push(min);
+    }
+    near(mins[0] + mins[1], Vec3::ZERO);
+}
+
+/// A parameter typed as the distance still drives the move after OK.
+#[test]
+fn a_parameter_drives_a_move_along_a_picked_edge() {
+    let (mut h, edge) = along_a_rail();
+    h.app.run("parameters.add", json!({"name": "travel", "expression": "20 mm"})).unwrap();
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[1].items = vec![edge];
+    type_distance(&mut d, "travel");
+    apply_rotate(&mut h, &d);
+    assert!((world_bounds(&h, "Slide").0.len() - 20.0).abs() < 1e-5);
+    h.app.run("parameters.change", json!({"name": "travel", "expression": "50 mm"})).unwrap();
+    h.settle();
+    let min = world_bounds(&h, "Slide").0;
+    near(Vec3::new(min.x.abs(), min.y.abs(), min.z), Vec3::new(43.301270, 25.0, 0.0));
+}
+
+/// Nothing moves before a direction is picked. Then one arrow runs along it, and a drag counts
+/// only what lies along it.
+#[test]
+fn a_picked_direction_shows_one_arrow_that_drags_the_distance() {
+    let (h, edge) = along_a_rail();
+    let mut d = h.app.dialog.clone().unwrap();
+    type_distance(&mut d, "20 mm");
+    assert!(triad(&h.app, &d).is_none());
+    assert!(params(&h.app, &d).is_err(), "a distance alone has no direction");
+    d.inputs[1].items = vec![edge];
+    type_distance(&mut d, "0 mm");
+    let t = triad(&h.app, &d).unwrap();
+    assert_eq!((t.axes, t.rotate), ([true, false, false], false));
+    near(t.center, Vec3::new(5.0, 5.0, 5.0));
+    let along = t.frame[0];
+    let grid = solidcraft_engine::view::GridDrawContext::default();
+    let g = Drag { handle: gizmo::Handle::Axis(0), change: Change::Translate(along * 15.0 + t.frame[1] * 7.0), started: true, done: true };
+    drag(&h.app, &mut d, g, grid);
+    assert_eq!(d.primary().map(|p| p.2.clone()), Some("15 mm".into()));
+    near(triad(&h.app, &d).unwrap().center, Vec3::new(5.0, 5.0, 5.0) + along * 15.0);
+}
+
+/// A change of Direction or Move Type keeps the move made so far and starts the distance over.
+#[test]
+fn changing_the_direction_or_type_keeps_the_move_along_a_picked_edge() {
+    for free in [false, true] {
+        let (mut h, edge) = along_a_rail();
+        let mut d = h.app.dialog.clone().unwrap();
+        d.inputs[1].items = vec![edge];
+        type_distance(&mut d, "20 mm");
+        if free {
+            switch_type(&h.app, &mut d, FREE);
+        } else {
+            switch_direction(&h.app, &mut d, false);
+        }
+        assert!(!along_picked(&d.kind, &d.inputs));
+        let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
+        assert_eq!(x, "0 mm");
+        apply_rotate(&mut h, &d);
+        assert!((world_bounds(&h, "Slide").0.len() - 20.0).abs() < 1e-5, "free: {free}");
+    }
+}
+
+/// A flat face gives the direction square to it, out of its body: each side of the turned rail
+/// slides the cube its own way. Rotate's Axis still takes no flat face.
+#[test]
+fn translate_goes_square_to_a_picked_flat_face_out_of_its_body() {
+    let (sin, cos) = (0.5, 3f64.sqrt() / 2.0);
+    let (long, across) = (Vec3::new(cos, sin, 0.0), Vec3::new(-sin, cos, 0.0));
+    let middle = Vec3::new(100.0, 0.0, 2.0) + long * 20.0;
+    for (at, out) in [(middle, across * -1.0), (middle + across * 4.0, across), (middle + across * 2.0 + Vec3::Z * 2.0, Vec3::Z)] {
+        let (mut h, _) = along_a_rail();
+        let face = crate::dialogs::face_sel(&h.app.session, at).unwrap();
+        let Sel::Face { body, index, point } = &face else { panic!("no face at {at:?}") };
+        assert_eq!(body, "Rail");
+        let hit = crate::viewport::Hit::Face { body: body.clone(), index: *index, point: *point };
+        let mut d = h.app.dialog.clone().unwrap();
+        assert_eq!(d.candidate(&h.app.session, &hit), Some(face.clone()), "a click on the face picks it");
+        let mut turn = d.clone();
+        switch_type(&h.app, &mut turn, ROTATE);
+        turn.active = 1;
+        assert_eq!(turn.candidate(&h.app.session, &hit), None, "a flat face has no axis to turn about");
+        d.inputs[1].items = vec![face];
+        type_distance(&mut d, "20 mm");
+        near(triad(&h.app, &d).unwrap().frame[0], out);
+        apply_rotate(&mut h, &d);
+        near(world_bounds(&h, "Slide").0, out * 20.0);
+    }
+}
+
+/// A flat face of the moved body itself, picked after a turn, points where the turn put it.
+#[test]
+fn a_flat_face_of_the_turned_body_gives_its_turned_direction() {
+    let (mut h, _) = along_a_rail();
+    let mut d = h.app.dialog.clone().unwrap();
+    switch_type(&h.app, &mut d, ROTATE);
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    let Kind::Move { angle, .. } = &mut d.kind else { panic!("not a move") };
+    *angle = "90 deg".into();
+    switch_direction(&h.app, &mut d, true);
+    // The cube's +X side: a quarter turn about Z points it along +Y.
+    d.inputs[1].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(10.0, 5.0, 5.0)).unwrap()];
+    type_distance(&mut d, "20 mm");
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Slide").0, Vec3::new(-10.0, 20.0, 0.0));
+}
+
+/// A component moves along a picked direction by its placement: 12 mm along the world Y axis.
+#[test]
+fn a_component_moves_along_a_picked_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "A", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Part"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let id = h.app.session.doc.occurrences.iter().map(|o| o.id).next().unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![id] }];
+    let before = world_bounds(&h, "Part").0;
+    switch_direction(&h.app, &mut d, true);
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    type_distance(&mut d, "12 mm");
+    apply_rotate(&mut h, &d);
+    near(world_bounds(&h, "Part").0 - before, Vec3::new(0.0, 12.0, 0.0));
+}
+
 #[test]
 fn zero_fields_keeps_the_preview_until_done_or_cancel() {
     for cancel in [false, true] {
@@ -5626,4 +5957,20 @@ fn zero_fields_is_absent_for_joint_drives_and_feature_edits() {
     h.frames(2);
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Move { mode: FREE, .. }));
     assert!(crate::scenario::rect_of("dialog:action:zero_fields").is_none());
+}
+
+/// A change of Direction starts the distances over, so as a change of Move Type it is refused
+/// while a parameter is typed after Zero Fields. A plain length goes on to the picked direction.
+#[test]
+fn zero_fields_keeps_a_parameter_from_a_change_of_direction() {
+    let (h, mut d) = rotate_after_zeroing(&["10 mm"]);
+    switch_type(&h.app, &mut d, TRANSLATE);
+    for (typed, changes) in [("gap", false), ("5 mm", true)] {
+        let Kind::Move { x, .. } = &mut d.kind else { panic!("not a move") };
+        *x = typed.into();
+        switch_direction(&h.app, &mut d, true);
+        assert_eq!(along_picked(&d.kind, &d.inputs), changes, "{typed}");
+        let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
+        assert_eq!(x == typed, !changes, "{x}");
+    }
 }
