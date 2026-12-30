@@ -14,5 +14,6 @@ pub mod heal_data;
 pub mod narrow_sides;
 pub mod partial_coincidence;
 pub mod periodic_seams;
+pub mod short_edges;
 pub mod stitch;
 pub mod tolerance_defects;

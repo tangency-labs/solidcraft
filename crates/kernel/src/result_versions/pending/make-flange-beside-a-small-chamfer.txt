@@ -1,0 +1,1 @@
+make: a sheet metal flange beside a corner cut by a chamfer smaller than its bend ends where the sheet ends, not past it (#40695)
