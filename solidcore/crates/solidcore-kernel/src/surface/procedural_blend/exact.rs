@@ -50,7 +50,8 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::knots::Side;
 use crate::surface::implicit::{
-    check_exact_net, lies_on, AnalyticSupport, ClassSurface, ExactNetCheck, Implicit, LeaderMap,
+    check_exact_net, lies_on_once, AnalyticSupport, ClassSurface, ExactNetCheck, Implicit,
+    LeaderMap,
 };
 use crate::surface::procedural_blend::bead::BeadDefinition;
 use crate::surface::procedural_blend::chamfer::ChamferDefinition;
@@ -64,7 +65,7 @@ const OP_CIRCLE_CHORD: &str = "surface::procedural_blend::exact::ExactRound::cir
 /// cone, cylinder or plane label, or for a revolution of a line the cone the line through
 /// its generator's ends turns on about the revolution's axis, the plane square to it for
 /// ends at one height (a generator read back from a record may carry more control points;
-/// [`lies_on`] then proves the net on that surface or refuses it). `None` for any other net.
+/// [`lies_on_once`] then proves the net on that surface or refuses it). `None` for any other net.
 ///
 /// # Errors
 ///
@@ -689,7 +690,7 @@ impl ExactRound {
 
     /// A round of the circle class: the torus `net` is ([`own_torus`]: its revolution's
     /// axis and generating circle, or its torus label), proved to hold its form to rounding
-    /// ([`lies_on`]),
+    /// ([`lies_on_once`]),
     /// and how far that torus is, where the net lies, from the class's torus derived from the
     /// supports ([`class_surface`]): returned, refused past the tolerance the class was read
     /// within.
@@ -704,7 +705,7 @@ impl ExactRound {
     ///
     /// `InvalidInput` for supports of another class or with no torus, a net of no torus, a
     /// net off its torus, or a torus further from the class's than the tolerance; those of
-    /// reading the supports' quadrics, the net's NURBS form and [`lies_on`].
+    /// reading the supports' quadrics, the net's NURBS form and [`lies_on_once`].
     pub fn supports_distance(&self, k: &Kernel, net: &Surface) -> Result<f64> {
         let refused = |why| SolidError::invalid_input(OP_CIRCLE, why);
         let [a, b] = &self.supports;
@@ -726,7 +727,7 @@ impl ExactRound {
         let form = crate::blend::fillet_section::station::as_b_spline(k, net)?
             .ok_or_else(|| refused("the net has no NURBS form to check"))?;
         let own = own_torus(net)?.ok_or_else(|| refused("the net is no torus"))?;
-        if !lies_on(&form, &own)? {
+        if !lies_on_once(k, &form, &own)? {
             return Err(refused("the net is off its own torus"));
         }
         let Implicit::Torus {
@@ -763,7 +764,7 @@ impl ExactRound {
     /// Not the fork (#17875): a chamfer of the circle class (the chord turned about the
     /// faces' common axis, WR-421): the surface `net` is by its own form ([`own_chord`]: a
     /// cone or cylinder label, a plane, or a revolution of a line), proved to hold that form
-    /// to rounding ([`lies_on`]), and how far it is from the class's surface through the
+    /// to rounding ([`lies_on_once`]), and how far it is from the class's surface through the
     /// feet ([`circle_chord_implicit`]: a cone, or for feet at one height the plane of the
     /// annulus) over the net. Two cones: the turn of the net's axis over its reach from the
     /// class's axis point (with the turn's second-order move of the heights along the slope),
@@ -782,7 +783,7 @@ impl ExactRound {
     /// `InvalidInput` for sizes that do not give the offsets, a sagitta, supports with no
     /// surface of the class, a net of no such form or off it, a net and class of different
     /// forms (a cone against a plane) or further apart than the tolerance; those of reading
-    /// the net's NURBS form and [`lies_on`].
+    /// the net's NURBS form and [`lies_on_once`].
     fn circle_chord_distance(
         &self,
         k: &Kernel,
@@ -804,7 +805,7 @@ impl ExactRound {
         let form = crate::blend::fillet_section::station::as_b_spline(k, net)?
             .ok_or_else(|| refused("the net has no NURBS form to check"))?;
         let own = own_chord(net)?.ok_or_else(|| refused("the net is no cone, plane or annulus"))?;
-        if !lies_on(&form, &own)? {
+        if !lies_on_once(k, &form, &own)? {
             return Err(refused("the net is off its own surface"));
         }
         let points =
