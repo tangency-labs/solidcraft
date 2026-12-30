@@ -12,6 +12,9 @@
 //! its work shows on a linked body, everything it changed is shown as rebuilt with it. Otherwise
 //! a Combine could leave its tool beside its cut, or a new split piece could disappear.
 //! A design whose rebuild matches is left exactly as it opened.
+//! A model saved by a build that keeps something of the design in the file without reading it (a
+//! Thicken's varying thickness, a Rib's draft) is no result of the design's steps: no body of it is
+//! kept, and each body that came out differently or that it does not have is said, shown as rebuilt.
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
 //! ([`super::kept_body::settle_built_again`]), as part of the open, so Undo never brings it back.
@@ -1479,14 +1482,49 @@ impl Session {
         if saved.is_unchecked() {
             return Vec::new();
         }
-        let refused = refused_ids(&self.model.results, &saved.built_features());
+        let built = saved.built_features();
         let Ok(saved) = saved.final_state() else { return Vec::new() };
         let rebuilt = self.model.state();
-        let spent = all_used_up(&self.doc, refused.iter().copied(), &saved, &rebuilt);
-        let (changes, _) = differing(&saved, (&self.model, &rebuilt), &self.doc, &spent);
-        let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
-        let hardware = hardware_differing(&saved, &rebuilt, &self.doc, &bodies);
-        let line = |(body, why, _): &(&ModelBody, Option<String>, bool)| {
+        let Otherwise { changed, hardware, new } = rebuilt_otherwise(self, &saved, &built);
+        let line = |(name, why, still_built): &(String, String, bool)| {
+            let used = if *still_built { "the rebuilt body is used" } else { "the design is used without it" };
+            format!("{name} came out differently when this version of SolidCraft rebuilt the design ({why}): {used}")
+        };
+        let new = new.into_iter().map(|name| {
+            if let Some(was) = displaced_name(&name, &saved, &rebuilt) {
+                return format!("{name} was saved as {was}. Another body now has that name");
+            }
+            let size = said_size(&name, &rebuilt);
+            format!("{name}{size} was not in the design when it was saved: this version of SolidCraft builds it from the same steps. It is used")
+        });
+        changed.iter().map(line).chain(new).chain(hardware).chain(sketches_differing(&saved, &rebuilt, &self.doc)).collect()
+    }
+}
+
+/// How the rebuild of a design differs from its saved model ([`rebuilt_otherwise`]), where nothing
+/// is kept as saved.
+struct Otherwise {
+    /// Each saved body that came out differently ([`differing`]): its name, how it differs with its
+    /// volumes (also where they are the same), and whether it is still built.
+    changed: Vec<(String, String, bool)>,
+    /// What came out differently in the press-in hardware of the other bodies ([`hardware_differing`]).
+    hardware: Vec<String>,
+    /// The bodies the saved model does not have ([`new_bodies`]).
+    new: Vec<String>,
+}
+
+/// How the rebuild of the design `s` differs from `saved`, the final state of the model another
+/// build saved for it, which had built the steps `built`.
+fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> Otherwise {
+    let refused = refused_ids(&s.model.results, built);
+    let rebuilt = s.model.state();
+    let spent = all_used_up(&s.doc, refused.iter().copied(), saved, &rebuilt);
+    let (changes, _) = differing(saved, (&s.model, &rebuilt), &s.doc, &spent);
+    let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
+    let hardware = hardware_differing(saved, &rebuilt, &s.doc, &bodies);
+    let changed = changes
+        .iter()
+        .map(|(body, why, _)| {
             let why = why.as_deref().unwrap_or_default();
             let now = rebuilt.body(&body.name);
             let volumes = match (volume(body), now.and_then(volume)) {
@@ -1496,18 +1534,28 @@ impl Session {
                 (Some(x), None) => format!("; volume {x:.3} mm³ saved"),
                 (None, _) => String::new(),
             };
-            let used = if now.is_some() { "the rebuilt body is used" } else { "the design is used without it" };
-            format!("{} came out differently when this version of SolidCraft rebuilt the design ({why}{volumes}): {used}", body.name)
-        };
-        let new = new_bodies(&self.doc, &refused, &saved, &rebuilt).into_iter().map(|name| {
-            if let Some(was) = displaced_name(&name, &saved, &rebuilt) {
-                return format!("{name} was saved as {was}. Another body now has that name");
-            }
-            let size = said_size(&name, &rebuilt);
-            format!("{name}{size} was not in the design when it was saved: this version of SolidCraft builds it from the same steps. It is used")
-        });
-        changes.iter().map(line).chain(new).chain(hardware).chain(sketches_differing(&saved, &rebuilt, &self.doc)).collect()
-    }
+            (body.name.clone(), format!("{why}{volumes}"), now.is_some())
+        })
+        .collect();
+    Otherwise { changed, hardware, new: new_bodies(&s.doc, &refused, saved, &rebuilt) }
+}
+
+/// What the open of the design `s` says where `saved` is the model of a build that reads the design
+/// otherwise ([`keep_saved`]). It is no result of the design's steps, so none of its bodies is
+/// kept as saved. Each step that built then and fails now is said, each body that came out
+/// differently, shown as rebuilt, the press-in hardware of the others, and each body the saved model
+/// does not have ([`shown_new`]).
+fn said_as_rebuilt(s: &Session, saved: &SavedModel) -> Vec<String> {
+    let Ok(state) = saved.final_state() else { return Vec::new() };
+    let built = saved.built_features();
+    let Otherwise { changed, hardware, new } = rebuilt_otherwise(s, &state, &built);
+    let changed = changed.iter().map(|(name, why, still_built)| {
+        let shown = if *still_built { "it is shown as rebuilt" } else { "the design is used without it" };
+        format!("{name} came out differently when this version of SolidCraft rebuilt the design ({why}): {shown}")
+    });
+    let refused = refused_steps(&s.model.results, &built);
+    let new = shown_new(&new, &state, &s.model.state(), s, str::to_string);
+    refused.iter().map(no_longer_builds).chain(changed).chain(hardware).chain(new).collect()
 }
 
 /// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
@@ -1545,7 +1593,7 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
         return Keeping { said, ..Keeping::default() };
     }
     if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) || !saved.reads_own_distances(&s.doc) {
-        return Keeping::default();
+        return Keeping { said: said_as_rebuilt(s, saved), ..Keeping::default() };
     }
     let Ok(saved_state) = saved.final_state() else { return Keeping::default() };
     let settled = super::kept_body::settle_built_again(s, saved, &s.doc.clone());
@@ -3227,6 +3275,7 @@ impl Recheck {
         let named = names.clone();
         let edited = early.clone();
         let drawn = display.clone();
+        let runs_on = design.runs_on.clone();
         let rebuild = move || {
             // Evaluated as an open that rebuilds first evaluates it ([`Session::opened_validating`]),
             // which first brings the stored body names of its imports in line with this version's
@@ -3329,7 +3378,7 @@ impl Recheck {
         };
         let failed = (done.clone(), display.clone());
         let spawn = move || {
-            if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(rebuild) {
+            if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(move || runs_on.run(rebuild)) {
                 log::info!("the design is not rebuilt beside the window: {e}");
                 // Nothing to wait for: the design keeps the model it shows.
                 if let Ok(mut done) = failed.0.0.lock() {

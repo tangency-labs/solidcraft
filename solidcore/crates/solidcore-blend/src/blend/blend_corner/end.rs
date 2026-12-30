@@ -31,6 +31,7 @@
 //! | `side_edge_in_cap` (private)      | none (#2406: a cap edge along a side edge in the cap's plane) |
 //! | [`EndEdges`], `end_face_runs_on_past_side_edge`, `rail_face` (private) | none: an end face running on tangentially past the side edge is the global merge's, not refused |
 //! | `classify_rail_end` (private), `rail_end_on_surfaces` (crate) | none (an End's rail end off its side face at the face's zone solved on the faces, and classified there) |
+//! | [`bend`] | none (tangency-labs/solidcraft#43530: a bend past 2 degrees between straight edges is a corner, not a smooth vertex) |
 //! | `run_on_leaves_the_part` (private) | none (#2656: a blend run on past a smooth vertex that runs out of the part ends on the end face, not capped) |
 //! | `depth_under_edge_continued` (private) | none (a bend at the smooth vertex that takes the continuing edge to the far side of the blended edge continued: the part stands across the blend run on, which is capped) |
 //! | `runs_on_across_seam` (private), [`RUNS_ON_ACROSS_SEAM`] | none (#2864: a round does not end at a seam's vertex; a variable round's End there is refused, every other blend runs on across it) |
@@ -42,6 +43,8 @@
 //! 100 steps and the golden section 200, as the fork's; the side edge's chain at most
 //! [`SIDE_EDGE_CHAIN_STEPS`] (the fork's 64) and `CalcRailIntEdgeuse`'s continuation along
 //! it the same (the fork's recursion there has no bound). No recursion (WR-697).
+
+pub mod bend;
 
 use super::swept::SweptSolvers;
 use super::{
@@ -330,6 +333,9 @@ pub fn end_at_smooth_vertex(
 /// it crosses onto E first, and the End is on E. Without such an E (a ball's rim that
 /// touches the face beyond at a point, #2175) the End stays at the smooth vertex.
 ///
+/// Nor does C close where that other edge leaves `vertex` tangent to the blended edge and bends
+/// away from C ([`face_goes_round_vertex`]): C's corner there is a whole turn, not nothing.
+///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the tangency
 /// and convexity tests.
@@ -379,11 +385,97 @@ fn blend_face_closes_at(
         for &side in all_eus {
             let side_faces = [face_of(target, side)?, radial_face(target, side)?];
             if side_faces.contains(&open) && side_faces.contains(&beyond) {
+                if face_goes_round_vertex(k, target, fil_eu, closing, other, vertex)? {
+                    break;
+                }
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Not the fork's: whether the face `c` of the blended edge (of `fil_eu`) goes all the way round
+/// `vertex` between that edge and its edge `other`, which leaves `vertex` along the blended edge
+/// too (the caller's test). The two leave a sliver between them, and `c` is either that sliver,
+/// closing to a point at `vertex`, or all but it. Where the two touch at `vertex`, the side
+/// `other` bends to tells which: away from `c`, the sliver is not `c`'s (a post that touches the
+/// wall under a plate's edge along a line, the air between the two closing to a point: the
+/// plate's top, `c`, lies on both sides of the blended edge continued). The rail on `c` then
+/// passes `vertex` at its own distance, and the end face's edge turns back from there.
+///
+/// `other` stands off the blended edge, towards `c`, by `first x + second x^2` at the distance
+/// `x` along it, to second order ([`touches_and_bends_away`]). `false` where the two leave
+/// `vertex` at an angle the tolerance tells from none: `c` may close there between two edges
+/// that part before they bend, and past a flat wall that leaves at an angle the End is on that
+/// wall continued. `false` too where the second order does not decide (two edges that touch to a
+/// higher one) or cannot be measured: `c` is then taken to close, as before.
+///
+/// # Errors
+/// Those of the topology walks; a cancelled or unported evaluation.
+fn face_goes_round_vertex(
+    k: &Kernel,
+    target: &mut Brep,
+    fil_eu: EdgeuseId,
+    c: FaceId,
+    other: EdgeId,
+    vertex: VertexId,
+) -> Result<bool> {
+    use crate::blend::run_out::leaving_bend;
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+
+    let fil_edge = edge_of(target, fil_eu)?;
+    let on_c = if face_of(target, fil_eu)? == c {
+        fil_eu
+    } else {
+        radial_of(target, fil_eu)?
+    };
+    let ivl = edge::interval(target, fil_edge)?;
+    let t = if edge::start_vertex(target, fil_edge)? == Some(vertex) {
+        ivl.min()
+    } else {
+        ivl.max()
+    };
+    // over the shorter of the two edges' chords from the vertex
+    let at = vertex::point(target, vertex)?;
+    let mut span = BIG_DOUBLE;
+    for e in [fil_edge, other] {
+        if let Some(far) = edge::other_vertex(target, e, Some(vertex))? {
+            span = span.min(vertex::point(target, far)?.distance(at));
+        }
+    }
+    let (Some(along), Some(leave)) = (
+        leaving_vertex(k, target, fil_edge, vertex)?,
+        leaving_vertex(k, target, other, vertex)?,
+    ) else {
+        return Ok(false);
+    };
+    let measured = evaluate_binormal(k, target, on_c, t, true, &BinormalOptions::default())
+        .and_then(|into| {
+            Ok((
+                into.binormal,
+                leaving_bend(k, target, fil_edge, vertex)?,
+                leaving_bend(k, target, other, vertex)?,
+            ))
+        });
+    let (into, own, others) = match measured {
+        Ok((into, Some(own), Some(others))) => (into, own, others),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(_) | Err(_) => return Ok(false),
+    };
+    let tol = zone_tol3d(k, target.face(c)?.tolerance);
+    let first = leave.dot(into) / leave.dot(along);
+    let second = 0.5 * (others - own).dot(into);
+    Ok(span < BIG_DOUBLE && touches_and_bends_away(first, second, span, tol))
+}
+
+/// Whether a curve that stands `first x + second x^2` off a line at the distance `x` along it
+/// touches the line at 0, within `tol`, and bends to its negative side: it is more than `tol`
+/// off on that side at `span`, by its second order, and its slope at 0 moves it across the line
+/// by no more than `tol` before (or, run on back past 0, after) it turns: `first^2 / (4 second)`
+/// at `x = -first / (2 second)`. `false` for values that are not numbers.
+fn touches_and_bends_away(first: f64, second: f64, span: f64, tol: f64) -> bool {
+    -second * span * span > tol && first * first <= -4.0 * second * tol
 }
 
 /// Classification of a 1-blend End corner by [`end_at_knife_overhang`].
@@ -3082,6 +3174,123 @@ fn refuse_end_past_side_edge(
 ) -> Result<EndRefusal> {
     end_refusal_past_side_edge(k, target, corner, solvers, fil_eu, side_eu, other_face)?
         .ok_or_else(|| unbuildable(OP, CornerStep::EndRailNotPastSideEdge))
+}
+
+/// Not the fork's (SolidCraft #37670): a Mitre Turn of two blends at a vertex of three edges
+/// whose rail on the face it shares with the side edge (the third edge, unblended) runs past
+/// that edge's far end P. The rail's end there is not on the side edge, and the mitre has no
+/// single side face to end on: past P the round's end is cut partly by the side edge's other
+/// face and partly by the faces beyond P (a box's upright edge rounded with the lower edge of
+/// a chamfer narrower than the radius, the rail on the side face running on past the chamfer
+/// onto the top). Judged as an End whose rail runs past its side edge is
+/// ([`end_refusal_past_side_edge`]): the refusal such an End would take, naming the largest
+/// radius whose rail still reaches P, the least over the two blends, with the reason
+/// [`crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge`]. The session notes
+/// the Turn's blends as crossing past the side edge's end where this is `Some` once its
+/// edges are calculated (`note_turn_crossing_past_side_edge`). `None` where the
+/// corner is no such Turn, where every rail end the corner placed on the side edge lies on
+/// it within the corner's tolerance (a rail end found past P on an edge beyond, across a
+/// seam or a tangent run-on, is on that edge and is kept), or where no blend's rail runs
+/// past P.
+///
+/// # Errors
+/// Those of the topology lookups, the drops on the side edge and
+/// `radius_reaching_side_edge_end`.
+pub fn turn_refusal_past_side_edge(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+) -> Result<Option<EndRefusal>> {
+    let Some(blend) = corner.blend else {
+        return Ok(None);
+    };
+    if !blend.is_mitre_turn(corner.all_eus.as_deref()) {
+        return Ok(None);
+    }
+    let (Some(solver_eus), Some(all_eus)) =
+        (corner.solver_eus.as_deref(), corner.all_eus.as_deref())
+    else {
+        return Ok(None);
+    };
+    let [first_eu, second_eu] = solver_eus else {
+        return Ok(None);
+    };
+    let blended = [edge_of(target, *first_eu)?, edge_of(target, *second_eu)?];
+    let mut side = None;
+    for &eu in all_eus {
+        if !blended.contains(&edge_of(target, eu)?) {
+            if side.is_some() {
+                return Ok(None);
+            }
+            side = Some(eu);
+        }
+    }
+    let Some(side_eu) = side else {
+        return Ok(None);
+    };
+    let side_edge = edge_of(target, side_eu)?;
+    if edge::is_closed(target, side_edge)? {
+        return Ok(None);
+    }
+    // a rail end the corner placed on the side edge's line past P
+    let curve = curve_of(target, side_edge)?;
+    let interval = edge::interval(target, side_edge)?;
+    let mut off = false;
+    for &fv in &corner.vertices {
+        let record = pseudo.fillet_vertex(fv)?;
+        if record.point_class() != PointClassType::Edgeuse || !record.is_processed() {
+            continue;
+        }
+        let Some(EntityRef::Edgeuse(on)) = record.point_class_object() else {
+            continue;
+        };
+        if edge_of(target, on)? != side_edge {
+            continue;
+        }
+        let point = pseudo.vertex_point(fv)?;
+        let on_side = curve.drop_point(
+            k,
+            &interval,
+            point,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !on_side.success || on_side.distance > corner.approx_tol_3d {
+            off = true;
+        }
+    }
+    if !off {
+        return Ok(None);
+    }
+    let side_faces = [face_of(target, side_eu)?, radial_face(target, side_eu)?];
+    let mut least: Option<(f64, EdgeId)> = None;
+    for (&fil_eu, &edge) in solver_eus.iter().zip(&blended) {
+        let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+        // the rail's face F is the blend's face that the side edge bounds; G its other face
+        let other_face = match (
+            side_faces.contains(&fil_faces[0]),
+            side_faces.contains(&fil_faces[1]),
+        ) {
+            (true, false) => fil_faces[1],
+            (false, true) => fil_faces[0],
+            _ => continue,
+        };
+        let (past, fit) =
+            radius_reaching_side_edge_end(k, target, corner, solvers, fil_eu, side_eu, other_face)?;
+        if past && least.is_none_or(|(l, _)| fit < l) {
+            least = Some((fit, edge));
+        }
+    }
+    Ok(least.map(|(fit, edge)| EndRefusal {
+        comment: describe_end_past_side_edge(fit),
+        fit,
+        edge: Some(edge),
+        reason: Some(crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge),
+    }))
 }
 
 /// The fork's `SmBlendCorner::FitOfEndPastSideEdges` (41a39ec): before the corner is
@@ -5872,6 +6081,36 @@ mod tests {
             -det::tan(b),
             1.0 / (2.0 * big * det::powi(det::cos(b), 3)) + 1.0 / (2.0 * rho),
         )
+    }
+
+    #[test]
+    fn a_curve_touches_a_line_and_bends_away_only_where_its_slope_is_within_the_tolerance() {
+        let tol = 4e-5;
+        // the rim of a post of radius 6 that touches the wall: 1 / 12 off per x^2, on its side
+        let post = -1.0 / 12.0;
+        assert!(touches_and_bends_away(0.0, post, 8.5, tol));
+        // on the face's side, the face is the sliver
+        assert!(!touches_and_bends_away(0.0, -post, 8.5, tol));
+        // the post set into the wall by `depth` crosses it at the slope sqrt(4 depth / 12), and
+        // set off from it by as much run on back would: the tolerance tells both from a touch
+        for (depth, touches) in [(0.9 * tol, true), (1.1 * tol, false)] {
+            let slope = (4.0 * depth / 12.0_f64).sqrt();
+            for first in [slope, -slope] {
+                assert_eq!(touches_and_bends_away(first, post, 8.5, tol), touches);
+            }
+        }
+        // a flat wall that leaves at 5 degrees, on either side; and a lens a disc of radius 200
+        // leaves on a 45 degree cut 5 degrees off its tangent, which bends back to the chord
+        for first in [0.0875, -0.0875] {
+            assert!(!touches_and_bends_away(first, 0.0, 34.0, tol));
+        }
+        assert!(!touches_and_bends_away(0.123, -0.0036, 34.9, tol));
+        // off by less than the tolerance all along, and no number
+        assert!(!touches_and_bends_away(0.0, -1e-9, 34.0, tol));
+        for not in [f64::NAN, f64::INFINITY] {
+            assert!(!touches_and_bends_away(not, post, 8.5, tol));
+            assert!(!touches_and_bends_away(0.0, not, 8.5, tol));
+        }
     }
 
     #[test]

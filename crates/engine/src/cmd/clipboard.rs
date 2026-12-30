@@ -462,8 +462,11 @@ pub(in crate::cmd) fn gone_body_names(s: &Session) -> std::collections::BTreeSet
 }
 
 fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {
-    while let PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } =
-        plane
+    while let PlaneRef::Offset { base, .. }
+    | PlaneRef::Attached { base, .. }
+    | PlaneRef::ThroughPoint { base, .. }
+    | PlaneRef::AtAngle { base, .. }
+    | PlaneRef::Flipped { base, .. } = plane
     {
         plane = base;
     }
@@ -989,7 +992,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(by) = plane_translation {
             kind.transform_geometry(frame);
-            if let FeatureKind::Sketch { sketch, .. } = &mut kind {
+            if let FeatureKind::Sketch { plane, sketch } = &mut kind {
+                // The offset below moves the support. The picks of an attachment move here, as
+                // they do with a sketch on any other plane.
+                if let PlaneRef::Attached { attachment, .. } = plane {
+                    attachment.transform_geometry(&shift);
+                }
                 let prior = sketch.plane_translation.unwrap_or(cad_values::Vec3::ZERO);
                 let delta = cad_values::Vec3::from(cad_geom::affine::translated_point(prior.into(), by.into()));
                 if !solidcraft_doc::is_placement(&cad_geom::affine::translation_of(delta.into())) {
