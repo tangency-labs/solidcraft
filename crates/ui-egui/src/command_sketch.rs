@@ -3,7 +3,8 @@
 //! opens a sketch; finishing or cancelling the sketch brings the dialog back, with the new
 //! sketch's profile picked when it has only one (with more, the user picks). OK makes the sketch
 //! and the feature one undo step; Cancel leaves the design and its undo history as they were
-//! before New Sketch.
+//! before New Sketch. Unless something else was changed while the dialog was back (a parameter,
+//! say): going back would lose it, Undo included, so Cancel then keeps the design as it is.
 //!
 //! The sketch stays a timeline entry of its own and the feature's command runs as from any other
 //! sketch: only the dialog and the undo history know the two were made together. A dialog kind
@@ -12,8 +13,8 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{Document, FeatureKind};
+use solidcraft_engine::{Sel, StepId};
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -36,12 +37,22 @@ pub struct InlineSketch {
     parked_doc: Arc<Document>,
     /// The status line has said how to go back to the dialog.
     told: bool,
+    /// The newest undo step when the dialog last came back.
+    back_at: Option<StepId>,
+    /// A step was made from the dialog that going back would lose.
+    other_work: bool,
 }
 
 impl InlineSketch {
     /// The dialog waiting while its sketch is drawn.
     pub fn parked(&self) -> Option<&Dialog> {
         self.parked.as_ref()
+    }
+
+    /// Whether the design was changed since the dialog came back, now or before an earlier
+    /// New Sketch. Only meaningful once it has come back.
+    fn changed_from_dialog(&self, app: &SolveApp) -> bool {
+        self.other_work || app.session.undo.iter().any(|step| Some(step.id) > self.back_at)
     }
 }
 
@@ -84,7 +95,10 @@ pub fn begin(app: &mut SolveApp, d: Dialog, plane: Option<Sel>) {
     let parked_doc = app.session.doc.clone();
     let inline = match app.inline_sketch.take() {
         // Another sketch for the same dialog: Cancel still goes back to before the first.
-        Some(inline) => InlineSketch { parked: Some(d), parked_doc, told: false, ..inline },
+        Some(inline) => {
+            let other_work = inline.changed_from_dialog(app);
+            InlineSketch { parked: Some(d), parked_doc, told: false, other_work, ..inline }
+        }
         None => InlineSketch {
             parked: Some(d),
             command,
@@ -94,6 +108,8 @@ pub fn begin(app: &mut SolveApp, d: Dialog, plane: Option<Sel>) {
             checkpoint: app.session.checkpoint(),
             parked_doc,
             told: false,
+            back_at: None,
+            other_work: false,
         },
     };
     app.inline_sketch = Some(inline);
@@ -159,6 +175,9 @@ pub fn closed(app: &mut SolveApp, applied: bool) {
         let label = solidcraft_engine::find_command(inline.command).map_or(inline.command, |c| c.label);
         crate::undo_merge::merge_undo(&mut app.session.undo, &inline.start_doc, &inline.start_undo, label);
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": inline.checkpoint, "forget": true}));
+    } else if inline.changed_from_dialog(app) {
+        let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": inline.checkpoint, "forget": true}));
+        app.set_status(tr!("dialog.new_sketch_kept"), false);
     } else {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": inline.checkpoint}));
     }
@@ -167,7 +186,7 @@ pub fn closed(app: &mut SolveApp, applied: bool) {
 /// The waiting dialog again, with the profile of the sketch just made picked when it has only
 /// one: with more, nothing is picked, so the user chooses which to use. With no new
 /// sketch at all (it was cancelled), the design and history go back to before New Sketch, so
-/// nothing of it is left to undo.
+/// nothing of it is left to undo (unless other changes were made from the dialog).
 fn resume(app: &mut SolveApp) {
     let Some(mut inline) = app.inline_sketch.take() else { return };
     let Some(mut d) = inline.parked.take() else { return };
@@ -176,7 +195,7 @@ fn resume(app: &mut SolveApp) {
         app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. }) && is_new(doc, f.id)).map(|f| f.id).next_back()
     };
     let made = sketches(&inline.parked_doc);
-    if sketches(&inline.start_doc).is_none() {
+    if !inline.other_work && sketches(&inline.start_doc).is_none() {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": inline.checkpoint}));
         inline.checkpoint = app.session.checkpoint();
     }
@@ -189,6 +208,7 @@ fn resume(app: &mut SolveApp) {
         d.error = None;
         d.refused = None;
     }
+    inline.back_at = app.session.undo.iter().map(|step| step.id).max();
     d.active = inline.input;
     d.focus = true;
     app.dialog = Some(d);

@@ -294,3 +294,29 @@ fn the_waiting_extrude_stays_with_its_design_across_a_tab_switch() {
     h.frames(2);
     assert!(Arc::ptr_eq(&h.app.session.doc, &doc), "Cancel still goes back to before New Sketch");
 }
+
+#[test]
+fn cancel_keeps_what_else_was_changed_from_the_dialog() {
+    // A parameter added with the returned dialog open, and one added between two New Sketch
+    // rounds, the second of which is cancelled.
+    for again in [false, true] {
+        let mut h = extrude_open();
+        sketch_two_squares(&mut h);
+        h.app.start("sketch.finish");
+        h.frames(3);
+        h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+        h.frames(2);
+        if again {
+            click(&mut h, "dialog:new_sketch");
+            crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
+            h.frames(3);
+            assert!(h.app.session.active_sketch.is_some());
+            h.app.start("sketch.cancel");
+            h.frames(3);
+        }
+        assert!(in_extrude(&h));
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.params.len(), 1, "again={again}");
+    }
+}
