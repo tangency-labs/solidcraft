@@ -597,7 +597,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     }
     let owned: Vec<egui::Rect> = owned.into_iter().map(|r| r.expand(OWN_MARGIN)).filter(|r| r.is_finite()).collect();
     for (k, r) in owned.iter().enumerate() {
-        ui.interact(*r, egui::Id::unique(("sc_frame_anchor_owned", k)), egui::Sense::click_and_drag());
+        motion::over_views(ui, *r, egui::Id::unique(("sc_frame_anchor_owned", k)), egui::Sense::click_and_drag());
     }
     OWNED.with(|o| *o.borrow_mut() = owned);
     let mut dot_hits: Vec<Option<egui::Response>> = vec![None; dots.len()];
@@ -608,7 +608,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         match target {
             Target::Dot(i) => {
                 let Some((dot, _)) = dots.get(i) else { continue };
-                let r = ui.interact(press_area(at), egui::Id::unique(("sc_frame_anchor_dot", dot.name)), egui::Sense::click());
+                let r = motion::over_views(ui, press_area(at), egui::Id::unique(("sc_frame_anchor_dot", dot.name)), egui::Sense::click());
                 if r.clicked() {
                     let index = dot.index;
                     with_dialog(app, |_, d| set_anchor(d, index));
