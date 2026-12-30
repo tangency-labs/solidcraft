@@ -2134,6 +2134,13 @@ fn a_named_view_lists_its_pmi_and_delete_takes_it_out_of_the_view() {
     h.app.run("annotation.datum.delete", json!({"datum": b})).unwrap();
     h.frames(3);
     assert!(shown("No longer in the design"));
+
+    // A saved view named as a standard one is itself, not that one: its row restores its PMI.
+    h.app.run("view.save", json!({"name": "Front", "camera": camera, "pmi": [{"kind": "datum", "id": a}]})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "row:Front"}, "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.shown_view().map(|v| v.name.as_str()), Some("Front"));
 }
 
 /// RFC 0025 §4.1: a note written in Annotate mode lies on the mode's plane: it is listed under the

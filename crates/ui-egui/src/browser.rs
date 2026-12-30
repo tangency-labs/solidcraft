@@ -3929,7 +3929,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         } else if r.slow_rename {
             start_inline_rename(app, crate::context_menu::RenameWhat::View(name.clone()), r.name_at());
         } else if r.double {
-            restore_view(app, &name);
+            restore_saved_view(app, &name);
         } else if r.clicked {
             app.tree.picked_view = Some(name.clone());
         }
