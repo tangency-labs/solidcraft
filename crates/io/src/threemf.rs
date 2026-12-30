@@ -1209,9 +1209,12 @@ fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
                     b"object" => {
                         if let Some((id, mut o)) = cur.take() {
                             // A part defines its materials before the objects that use them.
-                            match (!more_props).then(|| triangles_colour(&m, &o, &props)) {
-                                Some(Ok(shown)) => o.shown = shown,
-                                _ => o.painted = true,
+                            match triangles_colour(&m, &o, &props) {
+                                Ok(shown) if !more_props => o.shown = shown,
+                                // Past [`MAX_PROPS`] not every property was kept, so one colour
+                                // among the kept ones is not shown to be the only one.
+                                Ok(_) => {}
+                                Err(Painted) => o.painted = true,
                             }
                             m.objects.insert(id, o);
                         }
@@ -1953,6 +1956,25 @@ pub(crate) mod tests {
         let (objects, warnings) = read_3mf(&package(&model, None)).unwrap();
         assert_eq!(objects.len(), 3);
         assert_eq!(warnings, ["2 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
+    }
+
+    /// More different triangle properties than are kept are no colours lost by themselves: the
+    /// warning needs two colours among them.
+    #[test]
+    fn many_triangle_properties_of_one_colour_raise_no_warning() {
+        let count = MAX_PROPS + 4;
+        // Each triangle names an entry of its own; `second` is the colour of every other entry.
+        let read = |second: &str| {
+            let bases: String =
+                (0..count).map(|i| format!(r#"<base name="m{i}" displaycolor="{}"/>"#, if i % 2 == 0 { "#FF0000" } else { second })).collect();
+            let triangles: String = (0..count).map(|i| format!(r#"<triangle v1="0" v2="1" v3="2" p1="{i}"/>"#)).collect();
+            let model = format!(
+                r#"<?xml version="1.0"?><model unit="millimeter" xmlns="{CORE_NS}"><resources><basematerials id="1">{bases}</basematerials><object id="2" pid="1" pindex="0"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles>{triangles}</triangles></mesh></object></resources><build><item objectid="2"/></build></model>"#
+            );
+            read_3mf(&package(&model, None)).unwrap().1
+        };
+        assert_eq!(read("#FF0000"), Vec::<String>::new());
+        assert_eq!(read("#0000FF"), ["1 body(ies) have faces of more than one colour, which are left out: a mesh body has one colour"]);
     }
 
     /// A triangle's own `pid` and `p1` colour it in place of its object's (Core specification,
