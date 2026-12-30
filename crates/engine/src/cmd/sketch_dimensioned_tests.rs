@@ -926,7 +926,7 @@ fn an_arc_takes_a_typed_diameter_as_its_size() {
     assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })), "a diameter stands in for the radius");
 }
 
-/// The points of the sketch's one ellipse: its centre and its major end, and every point there is.
+/// The points of the sketch's first ellipse: its centre and its major end, and every point there is.
 fn ellipse_points(s: &Session) -> ([solidcraft_kernel::api::record::Vec2; 2], Vec<solidcraft_kernel::api::record::Vec2>) {
     let sk = sketch(s);
     let ends = sk.curves.iter().find_map(|c| if let solidcraft_sketch::CurveKind::Ellipse { c, m, .. } = c.kind { Some([c, m]) } else { None });
@@ -967,6 +967,97 @@ fn an_ellipse_sized_by_a_parameter_keeps_its_centre() {
                 assert!(points.iter().any(|p| p.dist(want) < 1e-6), "{what} at {fit}: no axis end at {want:?} in {points:?}");
             }
         }
+    }
+}
+
+/// The ellipse of [`an_ellipse_sized_by_a_parameter_keeps_its_centre`] with `minor` for its minor
+/// radius, about the origin, 14 mm + `fit` long.
+fn fitted_ellipse(minor: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"fit","expression":"0 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":["14 mm + fit",0],"minor_radius":minor}));
+    s
+}
+
+fn fit(s: &mut Session, mm: f64) {
+    let out = run(s, "parameters.change", json!({"name":"fit","expression":format!("{mm} mm")}));
+    assert_eq!(out["errors"], json!([]), "fit {mm}");
+}
+
+/// The first ellipse is about the origin, its half axes `a` along X and `b` along Y.
+fn about_origin(s: &Session, a: f64, b: f64, what: &str) {
+    use solidcraft_kernel::api::record::Vec2;
+    let ([centre, end], points) = ellipse_points(s);
+    assert!(centre.dist(Vec2::ZERO) < 1e-6 && end.dist(Vec2::new(a, 0.0)) < 1e-6, "{what}: {centre:?} {end:?}");
+    for want in [Vec2::new(-a, 0.0), Vec2::new(0.0, b), Vec2::new(0.0, -b)] {
+        assert!(points.iter().any(|p| p.dist(want) < 1e-6), "{what}: no axis end at {want:?} in {points:?}");
+    }
+}
+
+/// The centre stays however the sketch comes to be solved: with a dimension from the origin that
+/// names the same parameter, which is applied before the design evaluates, and when another line
+/// is dragged afterwards (#44794).
+#[test]
+fn an_ellipse_sized_by_a_parameter_stays_beside_other_geometry() {
+    let mut s = fitted_ellipse(json!(9));
+    let circle = run(&mut s, "sketch.circle.center", json!({"center":[40,0],"radius":3}))["curves"][0].as_str().unwrap().to_string();
+    let across = json!({"entities":["origin", format!("{circle}.center")],"type":"horizontal","value":"40 mm + fit"});
+    run(&mut s, "sketch.dimension", across);
+    fit(&mut s, 2.5);
+    about_origin(&s, 16.5, 9.0, "with a dimension by the same parameter");
+
+    let mut s = fitted_ellipse(json!(9));
+    let line = run(&mut s, "sketch.line", json!({"points":[[50,30],[70,30]]}))["curves"][0].as_str().unwrap().to_string();
+    fit(&mut s, 2.5);
+    about_origin(&s, 16.5, 9.0, "before the drag");
+    run(&mut s, "sketch.drag", json!({"entity":format!("{line}.end"),"from":[70,30],"to":[75,40]}));
+    about_origin(&s, 16.5, 9.0, "after the drag of a line");
+}
+
+/// Another ellipse whose centre has to move does not take this one along, and a line whose end was
+/// put on the end of an axis follows it (#44794).
+#[test]
+fn an_ellipse_sized_by_a_parameter_keeps_its_centre_among_tied_ones() {
+    use solidcraft_kernel::api::record::Vec2;
+    let mut s = fitted_ellipse(json!("9 mm + fit"));
+    run(&mut s, "sketch.ellipse", json!({"center":[0,60],"major":["14 mm + fit",60],"minor_radius":9}));
+    let ends = |s: &Session| {
+        let sk = sketch(s);
+        let all: Vec<[usize; 2]> = sk
+            .curves
+            .iter()
+            .filter_map(|c| if let solidcraft_sketch::CurveKind::Ellipse { c, m, .. } = c.kind { Some([c, m]) } else { None })
+            .collect();
+        all[1].map(|p| (sk.points[p].id.clone(), sk.points[p].pos))
+    };
+    let [(c, _), (m, _)] = ends(&s);
+    run(&mut s, "sketch.dimension", json!({"entities":[c, m],"value":14}));
+    fit(&mut s, 2.5);
+    about_origin(&s, 16.5, 11.5, "beside a tied ellipse");
+    let [(_, c), (_, m)] = ends(&s);
+    close(c.dist(m), 14.0);
+    assert!(m.dist(Vec2::new(16.5, 60.0)) < 1e-6, "{m:?}");
+
+    let mut s = fitted_ellipse(json!("9 mm + fit"));
+    let far = sketch(&s).points.iter().find(|p| p.pos.dist(Vec2::new(-14.0, 0.0)) < 1e-6).unwrap().id.clone();
+    let line = run(&mut s, "sketch.line", json!({"points":[[-20,5],[-40,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a":format!("{line}.start"),"b":far}));
+    fit(&mut s, 2.5);
+    about_origin(&s, 16.5, 11.5, "with a line on the end of its axis");
+    let sk = sketch(&s);
+    let solidcraft_sketch::CurveKind::Line { a, .. } = sk.curves[sk.curve_index(&line).unwrap()].kind else { panic!("a line") };
+    assert!(sk.points[a].pos.dist(Vec2::new(-16.5, 0.0)) < 1e-6, "{:?}", sk.points[a].pos);
+}
+
+/// The parameter takes the major end through the centre to the other side: the ellipse is as long
+/// there, and as wide (#44794).
+#[test]
+fn an_ellipse_sized_by_a_parameter_can_turn_end_for_end() {
+    for past in [-28.0, -20.0] {
+        let mut s = fitted_ellipse(json!(9));
+        fit(&mut s, past);
+        about_origin(&s, 14.0 + past, 9.0, &format!("fit {past}"));
     }
 }
 
