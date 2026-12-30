@@ -2807,7 +2807,9 @@ mod tests {
             match delete_faces_grown(body, &pick) {
                 Ok(grown) => {
                     assert!(grown.added.is_empty(), "{what}: {:?}", grown.added);
-                    let (v, want) = (volume(&grown.body), alone.unwrap_or(f64::NAN));
+                    // Test change: scx 0.5.0 carries the cone on to its point, so this case is measured now, on the
+                    // exact faces: a mesh of the cone is 0.14 mm3 off (decision 245, scx PF11984).
+                    let (v, want) = (grown.body.volume_at(1e-9).unwrap(), alone.unwrap_or(f64::NAN));
                     assert!((v - want).abs() < 1e-6 * want, "{what}: {v} against {want}");
                 }
                 Err(e) => {
