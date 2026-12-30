@@ -4234,12 +4234,13 @@ pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
     let something = selection_savable(app, &Target::Viewport);
     // An edge a feature using the selection has cut away can't be selected with the new ones.
     let adds = something && app.session.doc.features.iter().any(|f| f.pick_selection.as_deref() == Some(name));
+    let update = vec![
+        Item::action("named_selection.update", tr!("ui.named_selection_replace"), "refresh").with(json!({ "selection": name })).on_if(something),
+        Item::action("named_selection.update", tr!("ui.named_selection_add"), "plus").with(json!({ "selection": name, "add": true })).on_if(adds),
+    ];
     vec![
         Item::action("named_selection.apply", solidcraft_ui_text::tr("ui.named_selection_select"), "select").with(json!({ "selection": name })),
-        Item::action("named_selection.update", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh")
-            .with(json!({ "selection": name }))
-            .on_if(something),
-        Item::action("named_selection.update", tr!("ui.named_selection_add"), "plus").with(json!({ "selection": name, "add": true })).on_if(adds),
+        Item::submenu("ui.updateNamedSelection", solidcraft_ui_text::tr("ui.named_selection_update"), "refresh", update),
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "selection": name })),
         Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),

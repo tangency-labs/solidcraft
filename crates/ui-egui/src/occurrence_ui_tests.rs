@@ -1,5 +1,6 @@
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
+use crate::ui_kit::Item;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::MeshGeom;
@@ -1362,9 +1363,49 @@ fn save_selection_lists_a_named_selection_whose_select_picks_the_components_agai
     // Update keeps what is selected now.
     h.app.session.selection = vec![Sel::Occurrence { path: vec![placed[2]] }];
     let menu = context_menu::items(&h.app, &Target::NamedSelection { name: name.clone() });
-    let update = menu.iter().find(|i| i.id == "named_selection.update").unwrap();
+    let update = menu.iter().flat_map(|i| &i.children).find(|i| i.id == "named_selection.update").unwrap();
     context_menu::run_item(&mut h.app, update, egui::Pos2::ZERO);
     assert_eq!(h.app.session.doc.named_selections[0].items.len(), 1);
+}
+
+/// The menu of a named selection stays four rows long: replacing its items and adding the selected
+/// ones, which only a selection a feature follows needs, are both under Update.
+#[test]
+fn both_ways_to_update_a_named_selection_are_in_a_submenu() {
+    let edge = |y: f64| json!([{"type": "edge", "body": "Block", "point": [20, y, 20]}]);
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})).unwrap();
+    h.app.run("named_selection.save", json!({"name": "Rim", "items": edge(0.0)})).unwrap();
+    // The rows (label, enabled) of the menu, then those under Update.
+    let rows = |h: &Harness| {
+        let of = |items: &[Item]| items.iter().filter(|i| !i.is_sep()).map(|i| (i.label.clone(), i.enabled)).collect::<Vec<_>>();
+        let menu = context_menu::items(&h.app, &Target::NamedSelection { name: "Rim".into() });
+        let under: Vec<Item> = menu.iter().flat_map(|i| i.children.clone()).collect();
+        (of(&menu), of(&under))
+    };
+    let expected = |update: bool, replace: bool, add: bool| {
+        let row = |label: &str, on: bool| (label.to_string(), on);
+        (
+            vec![row("Select", true), row("Update with Selection", update), row("Rename", true), row("Delete", true)],
+            vec![row("Replace Items", replace), row("Add Selected Items", add)],
+        )
+    };
+    h.app.session.selection.clear();
+    assert_eq!(rows(&h), expected(false, false, false), "nothing selected");
+    h.app.run("select.set", json!({"items": edge(30.0)})).unwrap();
+    assert_eq!(rows(&h), expected(true, true, false), "no feature follows it");
+    h.app.run("solid.chamfer", json!({"edges": {"selection": "Rim"}, "distance": 2})).unwrap();
+    h.app.run("select.set", json!({"items": edge(30.0)})).unwrap();
+    assert_eq!(rows(&h), expected(true, true, true), "a chamfer follows it");
+    for (label, items) in [("Add Selected Items", 2), ("Replace Items", 1)] {
+        let menu = context_menu::items(&h.app, &Target::NamedSelection { name: "Rim".into() });
+        let item = menu.iter().flat_map(|i| &i.children).find(|i| i.label == label).unwrap();
+        context_menu::run_item(&mut h.app, item, egui::Pos2::ZERO);
+        assert_eq!(h.app.session.doc.named_selections[0].items.len(), items, "{label}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("select.set", json!({"items": edge(30.0)})).unwrap();
+    }
 }
 
 /// Select on a named selection whose saved parts are gone says how many it did not select.
