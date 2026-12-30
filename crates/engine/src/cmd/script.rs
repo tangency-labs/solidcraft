@@ -55,7 +55,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          design does not have. Also listed in omitted, having no step: identification colours, drawings, notes, design notes, model annotations, welds, \
          weld standard and symbol appearance, bodies excluded from mass, masses given to bodies, component mass overrides, joint dynamics, \
          BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
-         named selections, spur gear settings, collision shapes, material contact properties, edge display of bodies, construction plane sizes, \
+         named selections, spur gear settings, collision shapes, material contact properties, body visual styles, edge display of bodies, construction plane sizes, \
          the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
     ),
 ];
@@ -108,16 +108,23 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().insert_feature(feature, params)?;
     // A length typed as arithmetic without a unit (`1/4`, `w+1`) keeps the size it had in a design
     // with other units, as a pasted feature's does (#43131). Its parameters are this design's.
+    let mut other_size = None;
     if let Some(units) = units.filter(|units| *units != s.doc.units) {
         let values = s.doc.param_values().0;
-        if let Some(added) = s.doc_mut().feature_mut(id) {
-            super::clipboard_foreign::keep_foreign_units(&mut added.kind, &units, &values);
+        let added = s.doc_mut().feature_mut(id);
+        let left = added.map(|added| super::clipboard_foreign::keep_foreign_units(&mut added.kind, &units, &values)).unwrap_or_default();
+        if !left.is_empty() {
+            let left = left.iter().map(|e| format!("`{e}`")).collect::<Vec<_>>().join(", ");
+            other_size = Some(format!(
+                "{left} was typed in a design whose unit is {units}, and is read in {} here, so the size may differ: give its numbers a unit",
+                s.doc.units
+            ));
         }
     }
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
-    let said: Vec<String> = dropped.into_iter().chain(r.and_then(|r| r.warning.clone())).collect();
+    let said: Vec<String> = dropped.into_iter().chain(other_size).chain(r.and_then(|r| r.warning.clone())).collect();
     let reply = AddResult {
         feature: id,
         name,
@@ -691,13 +698,14 @@ script_fields! {
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
+        body_visual_styles,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials,
+        bend_notes, plugin_screens, file_materials, measurements,
     ],
     other: [
         // File, load, naming and allocation state.
         load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
-        param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, runs_on, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,
@@ -775,9 +783,11 @@ fn timeline_steps(
         (doc.assembly.clash_review.is_empty(), "clash decisions and the saved clash check (assembly.clash_review.set, .save_check)"),
         (doc.assembly.mirrors.is_empty(), "links from mirrored parts to their sources (component.mirror)"),
         (doc.named_selections.is_empty(), "named selections"),
+        (doc.measurements.is_empty(), "kept measurements (measurement.add)"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
         (doc.collision_shapes.is_empty(), "collision shapes"),
         (doc.material_contacts.is_empty(), "material contact properties (material.contact)"),
+        (doc.body_visual_styles.is_empty(), "body visual styles (body.visual_style)"),
         (doc.edgeless_bodies.is_empty() && doc.triangle_edge_bodies.is_empty(), "edge display of bodies (body.edge_lines, body.triangle_edges)"),
         (doc.plane_extents.is_empty(), "construction plane sizes"),
         (doc.view_frame.is_none(), "the design's Front and Top"),
@@ -1775,8 +1785,11 @@ fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document
             }
             arg.insert("frame".into(), Value::Object(frame));
         }
-        Snap::Point { point, z, x } => {
+        Snap::Point { point, z, x, slot_faces } => {
             arg.insert("point".into(), json!(world(*point)));
+            if let Some(names) = slot_faces {
+                arg.insert("slot_faces".into(), json!(names));
+            }
             if let Some(z) = z {
                 arg.insert("z".into(), json!(dir(*z)));
             }

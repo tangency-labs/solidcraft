@@ -74,29 +74,30 @@ pub fn curvature_fillets_beside(
     picked: FaceId,
     by: Vec3,
 ) -> Result<Option<bool>> {
-    let Some((along, reach, _)) = off_its_plane(b, picked, by)? else {
+    let Some((along, reach)) = off_its_plane(b, picked, by)? else {
         return Ok(None);
     };
     let fillets = curvature_fillets(k, b, picked, along, reach)?;
-    let past = reach + b.tolerance();
-    Ok((!fillets.is_empty()).then(|| fillets.iter().all(|&(_, far)| far > past)))
+    let past = reach.abs() + b.tolerance();
+    let crossed = |far: f64| far * reach.signum() > past;
+    Ok((!fillets.is_empty()).then(|| fillets.iter().all(|&(_, far)| crossed(far))))
 }
 
-/// The part of `by` along the normal of the flat face `f`: the unit vector it goes along, how far,
-/// and whether that is out of the body. `None` where the face is no plane or does not leave it.
-pub(super) fn off_its_plane(b: &Brep, f: FaceId, by: Vec3) -> Result<Option<(Vec3, f64, bool)>> {
+/// The part of `by` along the normal of the flat face `f`: its outward normal, and how far along it,
+/// negative into the body. `None` where the face is no plane or does not leave it.
+pub(super) fn off_its_plane(b: &Brep, f: FaceId, by: Vec3) -> Result<Option<(Vec3, f64)>> {
     let Some(plane) = consumed::plane(b, f)? else {
         return Ok(None);
     };
-    let out = plane.normal.dot(by);
-    if !out.is_finite() || out.abs() <= b.tolerance() {
+    let reach = plane.normal.dot(by);
+    if !reach.is_finite() || reach.abs() <= b.tolerance() {
         return Ok(None);
     }
-    Ok(Some((plane.normal * out.signum(), out.abs(), out > 0.0)))
+    Ok(Some((plane.normal, reach)))
 }
 
 /// The curvature fillets beside the flat face `picked` moved `reach` along the unit vector `along`
-/// ([`curvature_fillet`]), each once with the height of its far contact line along the move. A face
+/// ([`curvature_fillet`]), each once with the height of its far contact line along `along`. A face
 /// that cannot be read is none.
 ///
 /// # Errors
@@ -131,7 +132,7 @@ pub(super) fn curvature_fillets(
 }
 
 /// Whether `f`, the face beside the flat face `picked` along `rail`, is a curvature fillet between it
-/// and a wall parallel to the move: the height along the move of its other contact line, `None`
+/// and a wall parallel to the move: the height along `along` of its other contact line, `None`
 /// for any other face. That line runs level with the flat, which is proved over the whole of it
 /// ([`level_over`]), as far from it as `rail` is from the wall, and along the whole of both lines the
 /// fillet bends as the face it runs into ([`bends_as_beside`]). What its ends run into is not asked
@@ -182,7 +183,7 @@ fn curvature_fillet(
         let Some(far) = level.filter(|h| h.abs() > tol) else {
             continue;
         };
-        if !is_upright(k, b, wall, along, reach, tol)? {
+        if !is_upright(k, b, wall, along, reach.abs(), tol)? {
             continue;
         }
         let flat_wall = consumed::plane(b, wall)?.is_some();

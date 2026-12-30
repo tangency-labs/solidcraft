@@ -494,6 +494,73 @@ fn eval_reports_a_failing_feature_and_fails_like_run() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Box1: invalid input"));
 }
 
+/// A feature that computes with a warning passes `eval`, unless `--fail-on-warnings` asks for a
+/// design without any (#34669): then each one is named on stderr, beside a feature that fails.
+#[test]
+fn eval_can_list_timeline_warnings_and_fail_on_them() {
+    let dir = Scratch::new();
+    let plate = json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 10, "body_name": "Plate"}});
+    let apart = |x: i32| json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "join", "targets": ["Plate"]}});
+    let save = |name: &str, commands: Value| {
+        std::fs::write(dir.0.join("script.json"), json!({"commands": commands}).to_string()).unwrap();
+        let out = cli().current_dir(&dir.0).args(["run", "script.json", "--quiet", "--allow-errors", "--save", name]).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let eval = |mode: &str, file: &str, extra: &[&str]| {
+        let out = cli().current_dir(&dir.0).args([mode, file]).args(extra).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+
+    save("clean.sc", json!([plate]));
+    let (status, _, stderr) = eval("eval", "clean.sc", &["--fail-on-warnings"]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""));
+
+    save("warned.sc", json!([plate, apart(40), apart(60)]));
+    let (status, plain, stderr) = eval("eval", "warned.sc", &[]);
+    assert_eq!((status, stderr.as_str()), (Some(0), ""), "a warning alone passes, as before");
+    let report: Value = serde_json::from_str(&plain).unwrap();
+    for (mode, extra) in [("eval", &["--fail-on-warnings"][..]), ("inspect", &["--fail-on-warnings", "--allow-errors"])] {
+        let (status, stdout, stderr) = eval(mode, "warned.sc", extra);
+        assert_eq!(status, Some(1), "{mode}: {stderr}");
+        assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["body_count"], report["body_count"], "{mode} still reports");
+        assert!(stderr.contains("2 timeline feature(s) have a warning"), "{mode}: {stderr}");
+        for row in &report["timeline"].as_array().unwrap()[1..] {
+            let line = format!("  {}: {}", row["name"].as_str().unwrap(), row["warning"].as_str().unwrap());
+            assert_eq!(stderr.matches(&line).count(), 1, "{mode}: {stderr}");
+        }
+    }
+
+    // Neither a failing feature nor a warning hides the other.
+    let rounded = json!([
+        plate,
+        apart(40),
+        {"command": "parameters.add", "params": {"name": "r", "expression": "1 mm"}},
+        {"command": "solid.fillet", "params": {"edges": [[10, 0, 10]], "radius": "r"}},
+        {"command": "parameters.change", "params": {"name": "r", "expression": "50 mm"}},
+    ]);
+    save("both.sc", rounded);
+    let (status, _, stderr) = eval("eval", "both.sc", &["--fail-on-warnings", "--quiet"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("1 timeline feature(s) failed") && stderr.contains("have a warning"), "{stderr}");
+
+    // Nor does a missing font: the warnings of the other features are listed beside it.
+    let font = dir.0.join("Label.ttf");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf"), &font).unwrap();
+    let label = [
+        json!({"command": "parameters.add", "params": {"name": "rev", "expression": "R0", "unit": "text"}}),
+        json!({"command": "sketch.create", "params": {"plane": "XY", "name": "Label"}}),
+        json!({"command": "sketch.text", "params": {"text_expression": "rev", "at": [0, 0], "height": 10, "font": "Label.ttf"}}),
+        json!({"command": "sketch.finish", "params": {}}),
+    ];
+    save("fonts.sc", json!([&[plate, apart(40)][..], &label].concat()));
+    std::fs::remove_file(font).unwrap();
+    let (status, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--fail-on-warnings", "--quiet", "--param", "rev=R1"]);
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stderr.contains("Box2: the joined piece doesn't touch") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
+    let (_, _, stderr) = eval("eval", "fonts.sc", &["--fail-on-missing-fonts", "--quiet", "--param", "rev=R1"]);
+    assert!(!stderr.contains("Box2") && stderr.contains("(--fail-on-missing-fonts)"), "{stderr}");
+}
+
 #[test]
 fn a_clean_timeline_still_writes() {
     let dir = Scratch::new();
