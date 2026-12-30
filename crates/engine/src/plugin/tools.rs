@@ -7,7 +7,7 @@ use crate::schema::plugin::{PluginTool, PluginToolKind, RunParams};
 
 /// How a person approves a grant a plugin lacks.
 pub const APPROVE: &str = "approve it in Preferences › Plugins by installing the plugin again and allowing it, \
-or headlessly with plugin.install and its approve object (kept for later sessions; plugin.grants lists what is approved)";
+or headlessly with plugin.install and its approve object (a local solidcraft-cli run keeps and reads approvals only with --keep-plugin-approvals; plugin.grants lists what is approved)";
 
 /// Every installed, enabled plugin's entries as tools, sorted by name, or only the tool `name`.
 /// Reads each manifest, and for the one tool `name` asks for its component (for the approval
@@ -222,7 +222,11 @@ fn explain(error: HostError, manifest: &Manifest, grants: &Grants, entry: &str) 
                     if let Some(scope) = solidcraft_io::vfs::current_scope()
                         && scope.check(&grant.folder.to_string_lossy()).is_err()
                     {
-                        return refused(format!("plugin `{id}` has approval for `{permission}`, but this session cannot access the approved folder"));
+                        return refused(format!(
+                            "plugin `{id}` has approval for `{permission}`, but this session cannot access the approved folder: \
+                             the plugin needs no new approval, {}",
+                            scope.how_to_allow()
+                        ));
                     }
                 }
             }
