@@ -1535,7 +1535,7 @@ fn a_3d_line_in_a_turned_component_lands_on_the_face_it_meets() {
     h.call("ui.view", json!({"view":"fit"}));
     h.frames(3);
     // A point of the component in the world, by hand: turned about Z, then moved. And back.
-    let (sin, cos) = 20.0_f64.to_radians().sin_cos();
+    let (sin, cos) = cad_geom::det::sin_cos(20.0_f64.to_radians());
     let world = |[x, y, z]: [f64; 3]| [x * cos - y * sin + 5.0, x * sin + y * cos + 3.0, z];
     let own = |p: Vec3| Vec3::new((p.x - 5.0) * cos + (p.y - 3.0) * sin, (p.y - 3.0) * cos - (p.x - 5.0) * sin, p.z);
     let path = [[12.5, 0.0, 6.5], [12.5, -4.0, 6.5], [16.5, -4.0, 6.5]].map(world);
