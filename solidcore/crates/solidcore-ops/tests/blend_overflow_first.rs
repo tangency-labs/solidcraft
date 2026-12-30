@@ -239,6 +239,156 @@ fn a_plate_s_whole_top_rounded_past_its_thickness_is_trimmed_at_its_bottom() {
     }
 }
 
+/// The volume a Fillet of `r` takes off a convex prism `h` high over `outline` (counterclockwise),
+/// at the top edge from corner `top` to the next one and at the upright edge at corner `up`. At
+/// the distance `d` from the top edge's wall the prism is `h` high, less `r - sqrt(r^2 - (r - d)^2)`
+/// where `d < r`. The width there is the outline's chord parallel to that wall, ended at the
+/// upright round's arc where the chord runs past it. The two are integrated over `d` by the
+/// midpoint rule, with `d = r (1 - cos t)` on the round, where the height has no bounded slope.
+#[allow(clippy::disallowed_methods)] // the test's own integral, not ops computing geometry
+fn taken_by_two_rounds(outline: &[[f64; 2]], h: f64, r: f64, top: usize, up: usize) -> f64 {
+    let n = outline.len();
+    let corner = |i: usize| outline[i % n];
+    // the walls' inner normals and offsets: inside is `u . p >= c`
+    let walls: Vec<([f64; 2], f64)> = (0..n)
+        .map(|i| {
+            let (a, b) = (corner(i), corner(i + 1));
+            let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let u = [(a[1] - b[1]) / l, (b[0] - a[0]) / l];
+            (u, u[0] * a[0] + u[1] * a[1])
+        })
+        .collect();
+    // the arc's centre, `r` from both walls at the upright edge, and the line of its two ends
+    let ((a, ca), (b, cb)) = (walls[(up + n - 1) % n], walls[up]);
+    let det = a[0] * b[1] - a[1] * b[0];
+    let centre = [
+        ((ca + r) * b[1] - (cb + r) * a[1]) / det,
+        ((cb + r) * a[0] - (ca + r) * b[0]) / det,
+    ];
+    let past = |p: [f64; 2]| {
+        let q = [p[0] - centre[0], p[1] - centre[1]];
+        let (s, t) = (-(q[0] * a[0] + q[1] * a[1]), -(q[0] * b[0] + q[1] * b[1]));
+        // between the two contact directions and outside the ball
+        let c = a[0] * b[0] + a[1] * b[1];
+        s - c * t > 0.0 && t - c * s > 0.0 && q[0].hypot(q[1]) > r
+    };
+    let (wall, offset) = walls[top];
+    let along = [wall[1], -wall[0]];
+    let width = |d: f64, rounded: bool| -> f64 {
+        let foot = [wall[0] * (offset + d), wall[1] * (offset + d)];
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (u, c) in &walls {
+            let slope = u[0] * along[0] + u[1] * along[1];
+            let left = c - (u[0] * foot[0] + u[1] * foot[1]);
+            if slope > 1e-12 {
+                lo = lo.max(left / slope);
+            } else if slope < -1e-12 {
+                hi = hi.min(left / slope);
+            } else if left > 0.0 {
+                return 0.0;
+            }
+        }
+        if hi <= lo {
+            return 0.0;
+        }
+        let at = |t: f64| [foot[0] + t * along[0], foot[1] + t * along[1]];
+        let q = [foot[0] - centre[0], foot[1] - centre[1]];
+        let half = -(q[0] * along[0] + q[1] * along[1]);
+        let square = half * half - (q[0] * q[0] + q[1] * q[1] - r * r);
+        if rounded && (past(at(lo)) || past(at(hi))) {
+            if square <= 0.0 {
+                return 0.0;
+            }
+            if past(at(lo)) {
+                lo = half - square.sqrt();
+            }
+            if past(at(hi)) {
+                hi = half + square.sqrt();
+            }
+        }
+        (hi - lo).max(0.0)
+    };
+    let far = outline
+        .iter()
+        .map(|p| wall[0] * p[0] + wall[1] * p[1] - offset)
+        .fold(0.0, f64::max);
+    let steps = 40_000_u32;
+    let mut taken = 0.0;
+    for i in 0..steps {
+        let share = (f64::from(i) + 0.5) / f64::from(steps);
+        let t = share * std::f64::consts::FRAC_PI_2;
+        let (d, dd) = (
+            r * (1.0 - t.cos()),
+            r * t.sin() * std::f64::consts::FRAC_PI_2,
+        );
+        let height = h - r + r * t.sin();
+        taken += (width(d, false) * h - width(d, true) * height) * dd;
+        let d = r + share * (far - r);
+        taken += (width(d, false) - width(d, true)) * h * (far - r);
+    }
+    taken / f64::from(steps)
+}
+
+/// tangency-labs/solidcraft#44575: a top edge and an upright edge that do not meet, both rounded
+/// wider than the walls beside them, so that both rounds run on past one corner of the block and
+/// cross there. Both overflow, and built in one pass each stayed whole: a flap of the upright
+/// round stuck out of the block, or the body was turned inside out. One is built after the other,
+/// and the volume is the outline's less both rounds (`taken_by_two_rounds`), whichever edge is
+/// picked first. Fillet 8 and 10 on the first block do not reach that corner together.
+#[test]
+fn two_overflowing_rounds_that_cross_past_a_corner_are_trimmed_by_each_other() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let cut_corner = [
+        [0.0, 0.0],
+        [30.0, 0.0],
+        [30.0, 12.0],
+        [24.0, 20.0],
+        [0.0, 20.0],
+    ];
+    let leaning = [
+        [25.0, 0.0],
+        [4.0, 8.0],
+        [-5.0, 9.0],
+        [-16.0, -2.0],
+        [8.0, -9.0],
+    ];
+    for (outline, h, top, up, sizes) in [
+        (cut_corner, 20.0, 3, 1, [8.0, 10.0, 14.0, 16.0]),
+        (leaning, 12.0, 0, 3, [8.0, 10.0, 11.0, 11.5]),
+    ] {
+        let at = |i: usize| [outline[i % 5][0], outline[i % 5][1], 0.0];
+        let profile: Vec<Curve> = (0..5)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        let up_axis = [0.0, 0.0, 1.0];
+        let block = || extrude(&profile, up_axis, h, 0.0, DraftCorner::default(), true).unwrap();
+        let b = block();
+        let (p, q, u) = (at(top), at(top + 1), at(up));
+        let picks = [
+            [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, h],
+            [u[0], u[1], h / 2.0],
+        ];
+        let edges = edges_at(&b.to_smb(false).unwrap(), &picks);
+        let whole = b.volume(1e-10).unwrap();
+        for r in sizes {
+            let want = taken_by_two_rounds(&outline, h, r, top, up);
+            for picked in [[edges[0], edges[1]], [edges[1], edges[0]]] {
+                let b = block();
+                let made = blend(&b, Blend::Round, &picked, &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+                assert_eq!(made.dropped, vec![false; 2], "r {r}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+                let taken = whole - b.volume(1e-10).unwrap();
+                assert!((taken - want).abs() < 1e-3, "r {r}: {taken}, want {want}");
+            }
+        }
+    }
+}
+
 /// A plate 60 x 40 x 20 with a ball of radius `r` cut out of its top, the ball's centre in the
 /// top face `gap` from the plate's side at `side` degrees about z (a multiple of 90), and the
 /// indices of the pocket's rim's arcs.
