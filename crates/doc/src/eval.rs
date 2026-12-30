@@ -17930,7 +17930,12 @@ fn absorb_sheet_cuts(
 ) -> Result<()> {
     let (made, notes) = kernel::held_kernel::noting(|| absorb_sheet_cuts_unnoted(doc, vals, before, after, f, validation, warning));
     made?;
-    notes.into_iter().for_each(|note| append_warning(warning, note.text));
+    // What the cut itself noted already is not said again of the body built from the sheet.
+    for note in notes {
+        if !warning.as_ref().is_some_and(|said| said.contains(&note.text)) {
+            append_warning(warning, note.text);
+        }
+    }
     Ok(())
 }
 
