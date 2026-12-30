@@ -196,21 +196,28 @@ fn a_g2_fillet_beside_a_plain_hole_is_built() {
 }
 
 /// The volume of a block 30 x 20 x 10 with a step on it, 30 long, `h` high and `w` back from the block's front, both
-/// long edges of the step's wall rounded by `r`, 2 `r` being more than `h` and `r` more than `w`: the floor is too
-/// narrow for the foot's ball to touch, so it rests on the floor's front edge and touches the wall's plane, its centre
-/// `w - r` along and `sqrt(r² - (w - r)²)` up. The top's ball touches the step's top and that ball, 2 `r` from its
-/// centre, and the two rounds meet halfway between the centres.
+/// long edges of the step's wall rounded by `r`, `r` being more than `w`: the floor is too narrow for the foot's ball
+/// to touch, so it rests on the floor's front edge and touches the wall's plane, its centre `w - r` along and
+/// `sqrt(r² - (w - r)²)` up. The top's ball touches the step's top and the wall; where that would lie lower on the wall
+/// than the foot's, it touches the foot's ball instead, 2 `r` from its centre, and the rounds meet halfway between them.
 fn low_step_with_its_foot_at_rest(w: f64, h: f64, r: f64) -> f64 {
     let square = |x: f64| x * x;
     let (foot, up) = (w - r, (square(r) - square(w - r)).sqrt());
-    let top = foot + (square(2.0 * r) - square(h - r - up)).sqrt();
+    let meet = up > h - r;
+    let top = if meet { foot + (square(2.0 * r) - square(h - r - up)).sqrt() } else { w + r };
+    let (foot_ends, top_starts) = if meet { ((up + h - r) / 2.0, (up + h - r) / 2.0) } else { (up, h - r) };
     // the section over the floor in strips up the wall: where its front is, from the block's front
     let strips = 200_000_u32;
     let section: f64 = (0..strips)
         .map(|i| {
             let z = h * (f64::from(i) + 0.5) / f64::from(strips);
-            let front =
-                if z < (up + h - r) / 2.0 { foot + (square(r) - square(z - up)).sqrt() } else { top - (square(r) - square(z - (h - r))).sqrt() };
+            let front = if z < foot_ends {
+                foot + (square(r) - square(z - up)).sqrt()
+            } else if z < top_starts {
+                w
+            } else {
+                top - (square(r) - square(z - (h - r))).sqrt()
+            };
             (20.0 - front) * h / f64::from(strips)
         })
         .sum();
@@ -240,26 +247,33 @@ fn both_edges_of_a_low_step_are_rounded_where_the_rounds_meet() {
 /// `low-step-rounds-0.77.0.sc`, saved by SolidCraft 0.77.0, and `low-step-rounds-0.77.0-scx-0.4.0.sc`, saved by a build
 /// on scx 0.4.0 (both `solidcraft-cli run --save`): the two steps above, First and Second (50 further along x), with
 /// the foot's round cut off at the block's front. The bodies stay as saved and the design says they came out
-/// differently; Undo shows the rebuild, whose fillets say what they did (behaviour decision 267).
+/// differently; Undo shows the rebuild, whose fillets say what they did (behaviour decision 267). The second has a
+/// Third, 100 along, like First but 9 high, so that its rounds don't meet: scx 0.4.0 cut its foot's round off too. Its
+/// fillet is built as SolidCraft 0.77.0 builds it now and has nothing to say, so only the opening tells of the change.
 #[test]
 fn low_steps_saved_with_the_foot_s_round_cut_off_are_kept_and_said() {
-    for file in ["low-step-rounds-0.77.0.sc", "low-step-rounds-0.77.0-scx-0.4.0.sc"] {
+    let steps = [
+        ("First", 1.742, 7.558, 4.355, 10_111.315_336),
+        ("Second", 2.409, 6.598, 4.818, 9_425.823_258),
+        ("Third", 1.742, 9.0, 4.355, 10_907.896_802),
+    ];
+    for (file, steps) in [("low-step-rounds-0.77.0.sc", &steps[..2]), ("low-step-rounds-0.77.0-scx-0.4.0.sc", &steps[..])] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
         let of = |s: &mut Session, body: &str| run(s, "inspect.measure", json!({"bodies": [body]}))["total"]["volume_mm3"].as_f64().unwrap();
         let said = s.settle_recheck(true).join(" ");
-        for (body, saved) in [("First", 10_111.315_336), ("Second", 9_425.823_258)] {
-            assert!(said.contains(body) && said.contains("came out differently"), "{file}: {said}");
+        for &(body, _, _, _, saved) in steps {
+            assert!(said.contains(&format!("{body} came out differently")), "{file}: {said}");
             assert!((of(&mut s, body) - saved).abs() < 1e-5, "{file}: {body} is kept as saved");
         }
         run(&mut s, "edit.undo", json!({}));
-        for (body, w, h, r) in [("First", 1.742, 7.558, 4.355), ("Second", 2.409, 6.598, 4.818)] {
+        for &(body, w, h, r, _) in steps {
             let (built, expected) = (of(&mut s, body), low_step_with_its_foot_at_rest(w, h, r));
             assert!((built - expected).abs() < 1e-3, "{file}: {body} {built} against {expected}");
             let name = format!("{body} Rounds");
             let warning = s.model.results.iter().find(|r| r.name == name).and_then(|r| r.warning.clone()).unwrap_or_default();
-            assert!(warning.contains("so that round kept its place"), "{file}: {name}: {warning}");
+            assert_eq!(warning.contains("so that round kept its place"), body != "Third", "{file}: {name}: {warning}");
         }
     }
 }

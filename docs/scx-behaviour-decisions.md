@@ -2235,7 +2235,7 @@ Each entry says:
 - **The case:** a step's wall is lower than its two rounds together, and the floor in front of it is narrower than the foot's round. In a block 30 x 20 x 10 the step stands 1.742 back and is 7.558 high, both edges rounded by 4.355.
 - **SolidCraft on solidcore:** with both edges in one fillet the foot's round runs past the block's front and is cut off there (10111.3153 mm³; 9425.8233 for a step 2.409 back and 6.598 high, rounded by 4.818). The foot's edge alone, or first, rests on the floor's front edge instead. scx 0.4.0 did the same.
 - **Now (scx 0.5.0):** the foot's round rests on the floor's front edge in one fillet too, and the top's round moves to meet it: 10073.1105 and 9452.9901 mm³, as with the foot's edge first and the top's after it. The fillet says how wide the floor is, how much the round needs and that it kept its place. With the top's edge first, both programs still cut the foot's round off.
-- **Where the rounds don't meet** (a step 9 high): the foot's round rests on the edge as on solidcore (10862.3783 mm³). scx 0.4.0 cut it off.
-- **Saved designs:** keep the body they were saved with, and say that it came out differently.
+- **Where the rounds don't meet** (a step 9 high): the foot's round rests on the edge as on solidcore (10862.3783 mm³). scx 0.4.0 cut it off (10907.8968). The fillet says nothing, as nothing is out of the ordinary.
+- **Saved designs:** keep the body they were saved with, and say that it came out differently. That goes for the step 9 high too when it was saved by a test build on scx 0.4.0.
 - **Decided:** Brett (scx D165); the port coordinator for these two bodies, 2026-12-30.
 - **Tests:** engine `both_edges_of_a_low_step_are_rounded_where_the_rounds_meet`, `low_steps_saved_with_the_foot_s_round_cut_off_are_kept_and_said`; the short check's `low_step_...` parts.
