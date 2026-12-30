@@ -6151,7 +6151,8 @@ fn a_placed_symbols_browser_row_selects_opens_and_deletes_it() {
 /// The workspace's one table of kinds answers as the lists it replaced did (#32740): for every kind of
 /// group the sheet draws, whether a press drags it by itself and whether a double-click opens its editor;
 /// and the page that edits one record of each kind that has one, and none for a kind that has none. Only
-/// a placed symbol answers otherwise: it drags by itself and opens its own card now.
+/// a placed symbol answers otherwise: it drags by itself and opens its own card now, as an edge indication
+/// does (#37705).
 #[test]
 fn the_kind_table_answers_as_before() {
     use crate::drawing_workspace::{kinds, page_for};
@@ -6166,6 +6167,7 @@ fn the_kind_table_answers_as_before() {
         | ObjectKind::RevisionTag
         | ObjectKind::FeatureFrame
         | ObjectKind::DatumFeature
+        | ObjectKind::EdgeIndication
         | ObjectKind::PlacedSymbol => (true, true),
         ObjectKind::SheetImage | ObjectKind::ViewLabel | ObjectKind::WeldAnnotation => (true, false),
         ObjectKind::SheetBorder
@@ -6198,6 +6200,7 @@ fn the_kind_table_answers_as_before() {
         ObjectKind::FeatureFrame,
         ObjectKind::DatumFeature,
         ObjectKind::WeldAnnotation,
+        ObjectKind::EdgeIndication,
         ObjectKind::Provenance,
     ];
     for kind in every {
@@ -6220,6 +6223,7 @@ fn the_kind_table_answers_as_before() {
     let stroke = json!([{"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}}]);
     let symbol = h.app.run("drawing.symbol.define", json!({"name": "Mark", "pieces": stroke})).unwrap()["symbol"].clone();
     let placed = h.app.run("drawing.symbol.place", json!({"symbol": symbol, "anchor": {"sheet": sheet}, "at": [20, 20]})).unwrap();
+    let burr = add_edge_indication(&mut h, &front, [-60.0, -40.0]);
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
     let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
     for (object, page) in [
@@ -6230,6 +6234,7 @@ fn the_kind_table_answers_as_before() {
         (decode(&revisions, "table"), Some("revision_table")),
         (decode(&tag, "tag"), Some("revision_tag")),
         (decode(&frame, "frame"), Some("feature_frame")),
+        (burr, Some("edge_indication")),
         (decode(&datum, "datum"), Some("datum_feature")),
         (decode(&line, "line"), None),
         (decode(&placed, "placement"), Some("placed_symbol")),
@@ -6257,6 +6262,7 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         (Editor::RevisionTag, "revision_tag", ("drawing.revision.tag.edit", "tag"), true),
         (Editor::FeatureFrame, "feature_frame", ("drawing.gdt.frame.edit", "frame"), true),
         (Editor::DatumFeature, "datum_feature", ("drawing.gdt.datum.edit", "datum"), true),
+        (Editor::EdgeIndication, "edge_indication", ("drawing.edge_indication.edit", "edge_indication"), true),
         (Editor::PlacedSymbol, "placed_symbol", ("drawing.symbol.placed.edit", "placement"), true),
     ];
     for (editor, page, command, on_select) in editors {
@@ -6277,8 +6283,8 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         // As before: a GD&T frame and a datum have no Browser row, so no Open there, though both have an
         // editor. A bug, kept here as it is; a later commit of #32740 lists them.
         RecordKind::FeatureFrame | RecordKind::DatumFeature => None,
-        // A weld symbol (#33763) has no row on main either.
-        RecordKind::WeldAnnotation => None,
+        // A weld symbol (#33763) and an edge indication (#37705) have no row either.
+        RecordKind::WeldAnnotation | RecordKind::EdgeIndication => None,
         RecordKind::CentreMark | RecordKind::CentreLine | RecordKind::CentreCircle | RecordKind::Sketch | RecordKind::Fill => None,
     };
     let records = [
@@ -6295,6 +6301,7 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         RecordKind::FeatureFrame,
         RecordKind::DatumFeature,
         RecordKind::WeldAnnotation,
+        RecordKind::EdgeIndication,
         RecordKind::Table,
         RecordKind::Sketch,
         RecordKind::Fill,
@@ -6324,6 +6331,7 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         ObjectKind::FeatureFrame,
         ObjectKind::DatumFeature,
         ObjectKind::WeldAnnotation,
+        ObjectKind::EdgeIndication,
         ObjectKind::Provenance,
     ];
     for kind in drawn {

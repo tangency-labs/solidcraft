@@ -204,6 +204,7 @@ impl ObjectKind {
             | ObjectKind::FeatureFrame
             | ObjectKind::DatumFeature
             | ObjectKind::WeldAnnotation
+            | ObjectKind::EdgeIndication
             | ObjectKind::Provenance => false,
         }
     }

@@ -1863,6 +1863,8 @@ fn one_of_each_kind() -> (Session, Vec<(drawing::RecordKind, u64)>) {
     let fillet = json!({"kind": "fillet", "size": {"kind": "leg", "mm": 5}, "length_mm": null, "intermittent": null, "contour": null});
     let fillet = json!({"arrow_side": fillet, "other_side": null, "all_round": false, "field": false, "tail": null});
     let weld = json!({"view": view, "controls": {"edge": [50, 0, 100]}, "at": [30, 50], "weld": fillet});
+    let burr = json!({"limits": {"one": {"sign": "plus", "size_mm": 0.3}}});
+    let burr = json!({"view": view, "edge": [50, 0, 100], "at": [-60, -40], "indication": burr});
     let line = json!({"view": view, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0});
     let circle = json!({"view": view, "holes": [hole(0), hole(1), hole(2)], "overshoot_mm": 2.0});
     let id = |v: &Value| ids::decode(v.as_str().unwrap()).unwrap();
@@ -1882,6 +1884,7 @@ fn one_of_each_kind() -> (Session, Vec<(drawing::RecordKind, u64)>) {
         (RecordKind::FeatureFrame, made("drawing.gdt.frame.add", frame, "frame")),
         (RecordKind::DatumFeature, made("drawing.gdt.datum.add", datum, "datum")),
         (RecordKind::WeldAnnotation, made("drawing.manual_weld.add", weld, "weld")),
+        (RecordKind::EdgeIndication, made("drawing.edge_indication.add", burr, "edge_indication")),
         (RecordKind::Table, made("drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}), "table")),
     ];
     let sketch = run(&mut s, "drawing.sketch.create", json!({"owner": sheet}))["sketch"].clone();
@@ -1924,6 +1927,7 @@ fn delete_and_move_treat_each_kind_as_before() {
         | RecordKind::FeatureFrame
         | RecordKind::DatumFeature
         | RecordKind::WeldAnnotation
+        | RecordKind::EdgeIndication
         | RecordKind::Table => None,
     };
     let placed: Vec<&(RecordKind, u64)> = records.iter().filter(|(kind, _)| *kind != RecordKind::View).collect();
@@ -1954,6 +1958,7 @@ fn delete_and_move_treat_each_kind_as_before() {
         RecordKind::FeatureFrame => "feature_frames",
         RecordKind::DatumFeature => "datum_features",
         RecordKind::WeldAnnotation => "weld_annotations",
+        RecordKind::EdgeIndication => "edge_indications",
         RecordKind::Table => "tables",
         RecordKind::Sketch => "sketches",
         RecordKind::Fill => "fills",

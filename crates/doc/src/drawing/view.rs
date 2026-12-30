@@ -1119,8 +1119,8 @@ impl Drawing {
         any
     }
 
-    /// Moves the notes, balloons, feature control frames, datum features, weld annotations and placed
-    /// symbols on view `id` by `to`, and says whether there are any: their places, a balloon's tip and a face's leader end are
+    /// Moves the notes, balloons, feature control frames, datum features, weld annotations, edge
+    /// indications and placed symbols on view `id` by `to`, and says whether there are any: their places, a balloon's tip and a face's leader end are
     /// paper offsets from the view's centre. The one list of what has such a place, for a view turned on its
     /// sheet, one shown from behind and one whose picture slides on its centre
     /// ([`Drawing::slide_placed_on`]). A note or a symbol on the sheet stays; a symbol keeps its own angle.
@@ -1160,6 +1160,11 @@ impl Drawing {
             let weld = Arc::make_mut(weld);
             weld.at = to(weld.at);
             move_end(&mut weld.controls);
+        }
+        for edge in self.edge_indications.iter_mut().filter(|edge| edge.view == id) {
+            any = true;
+            let edge = Arc::make_mut(edge);
+            edge.at = to(edge.at);
         }
         for placed in self.placed_symbols.iter_mut().filter(|placed| placed.anchor.view() == Some(id)) {
             any = true;

@@ -829,6 +829,7 @@ pub fn hit_by(kind: RecordKind) -> &'static [HitBy] {
         | RecordKind::FeatureFrame
         | RecordKind::DatumFeature
         | RecordKind::WeldAnnotation
+        | RecordKind::EdgeIndication
         | RecordKind::Table
         | RecordKind::Sketch
         | RecordKind::Fill => &[HitBy::Box],
@@ -3995,7 +3996,7 @@ impl Assembly {
     /// text), and the views' `labels` with each detail's and section's letters on its parent, where
     /// [`Assembly::add_labels`] will put them. A view's notes and balloons joined with
     /// [`Assembly::add_dimensions`]. Whatever the style, the frames, the datum features and the text of
-    /// the weld symbols among `marks` lie over a section's cutting line, if the sheet has one.
+    /// the weld symbols and edge indications among `marks` lie over a section's cutting line, if the sheet has one.
     fn add_text_obstacles(&mut self, s: &Session, drawing: &Drawing, marks: &[Mark], texts: &[SheetText], labels: &[SetLabel]) {
         let break_at_text = self.centre_style.break_at_text;
         if !break_at_text && labels.iter().all(|label| label.cut.is_none()) {
