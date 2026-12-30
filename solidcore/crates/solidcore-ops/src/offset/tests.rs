@@ -2332,7 +2332,13 @@ fn a_plate_with_a_cone_boss_as_high_as_the_wall_is_hollowed() {
 fn a_parted_foot_the_inset_passes_under_a_cone_is_left_out_with_its_wall_proved() {
     use crate::sweep::{revolve, Curve};
     all_fixes();
-    let corners = [[0.0; 3], [20.0, 0.0, 0.0], [20.0, 0.0, 3.0], [40.0, 0.0, 23.0], [0.0, 0.0, 23.0]];
+    let corners = [
+        [0.0; 3],
+        [20.0, 0.0, 0.0],
+        [20.0, 0.0, 3.0],
+        [40.0, 0.0, 23.0],
+        [0.0, 0.0, 23.0],
+    ];
     let profile: Vec<Curve> = corners
         .iter()
         .zip(corners.iter().cycle().skip(1))

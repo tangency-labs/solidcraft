@@ -2977,11 +2977,7 @@ mod tests {
     #[test]
     fn cones_about_one_axis_keep_the_distance_of_their_lines() {
         let frame = |origin: Vec3, up: f64| {
-            Axis2Placement::new(
-                origin,
-                Vec3::new(1.0, 0.0, 0.0),
-                Vec3::new(0.0, up, 0.0),
-            )
+            Axis2Placement::new(origin, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, up, 0.0))
         };
         let cone = |origin: Vec3, up: f64, bottom: f64, top: f64, height: f64| {
             let frame = frame(origin, up);
