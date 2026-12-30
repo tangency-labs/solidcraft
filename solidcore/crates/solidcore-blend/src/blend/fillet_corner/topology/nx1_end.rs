@@ -24,6 +24,7 @@
 //! plane at the vertex holds the other side edge's direction there, that plane's face (WR-783);
 //! otherwise, as upstream, the first side's, whatever its surface. There is no recursion.
 
+mod along_rulings;
 mod chord_end;
 mod foot;
 pub(crate) mod reach;
@@ -150,6 +151,33 @@ fn cylindrical_end_wall_proof(k: &Kernel, surface: &Surface) -> Result<bool> {
     }
 }
 
+/// The two side edges of an End whose blended faces are not tangent to its end face `face`: the
+/// one of the blended edge's convexity (`same`), whose ruling the cap may run on along
+/// (`extend_edge`), then the other one. `None` where the two are not told apart so, or one is no
+/// edge of `face`.
+fn angled_side_edges(
+    target: &Brep,
+    face: FaceId,
+    extend_edge: Option<EdgeId>,
+    same: [bool; 2],
+    sides: [EdgeuseId; 2],
+) -> Result<Option<[EdgeId; 2]>> {
+    let [first, second] = sides;
+    let (seam, other) = match same {
+        [true, false] => (first, second),
+        [false, true] => (second, first),
+        _ => return Ok(None),
+    };
+    let (Some(seam), Some(other)) = (eu1::edge(target, seam)?, eu1::edge(target, other)?) else {
+        return Ok(None);
+    };
+    let bounds = |e| Ok::<_, SolidError>(edge::edgeuse_of_face(target, e, Some(face))?.is_some());
+    Ok(
+        (extend_edge == Some(seam) && seam != other && bounds(seam)? && bounds(other)?)
+            .then_some([seam, other]),
+    )
+}
+
 /// A tangent end's rail can cross a natural boundary beyond the seam's trim.
 /// Continue parallel to that boundary, on which the rib starts.
 fn tangent_end_extension_sides(
@@ -223,6 +251,16 @@ fn constant_trim_coordinates(trim: &Curve) -> Result<(Option<f64>, Option<f64>)>
         }
         _ => (None, None),
     })
+}
+
+/// Whether one of two continuations of one face's surface at the face's own parameters covers all
+/// the other does.
+fn one_holds_the_other(a: &Surface, b: &Surface) -> bool {
+    let (a, b) = (
+        a.natural_uv_domain_if_built(),
+        b.natural_uv_domain_if_built(),
+    );
+    a.is_contained_by(&b, EFF_ZERO) || b.is_contained_by(&a, EFF_ZERO)
 }
 
 /// A sharp planar cap at the band's other end provides its own end surface.
@@ -2911,7 +2949,7 @@ impl FilletCorner {
             } else {
                 crate::surface::extend::Continuity::Tangent
             };
-            let tangent_seam = match extend_edge {
+            let one_tangent_side = match extend_edge {
                 Some(edge)
                     if tangent_end
                         && tangent_side[0] != tangent_side[1]
@@ -2919,7 +2957,6 @@ impl FilletCorner {
                         && !self.roll_over
                         && seam.is_none()
                         && total == 3
-                        && pseudo.geoms().len() == 1
                         && matches!(solver, SolverObject::ConstantRadius(_)) =>
                 {
                     let (eu, other) = if tangent_side[0] {
@@ -2927,14 +2964,20 @@ impl FilletCorner {
                     } else {
                         (sides[1], sides[0])
                     };
-                    let other_on_end = match eu1::edge(target, other)? {
-                        Some(other) => edge::edgeuse_of_face(target, other, Some(face))?.is_some(),
-                        None => false,
-                    };
-                    other_on_end.then_some((edge, eu))
+                    match eu1::edge(target, other)? {
+                        Some(other)
+                            if edge::edgeuse_of_face(target, other, Some(face))?.is_some() =>
+                        {
+                            Some((edge, eu, other))
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             };
+            let tangent_seam = one_tangent_side
+                .filter(|_| pseudo.geoms().len() == 1)
+                .map(|(edge, eu, _)| (edge, eu));
             // If the tangent seam is a foot of a previous rolling ball,
             // both the rail solve and the cap need the very same continuation.
             let continued = match (tangent_seam, &mut *solver) {
@@ -2958,6 +3001,9 @@ impl FilletCorner {
             // Not upstream (#38632): on a chamfer's face that the band ends on within that
             // face's own length, only the sides across it are continued. Another corner's
             // continuation of the face is not to be lost for it: one must hold the other.
+            // Likewise (#44916) a round wall that a blended face runs tangent into, or a blended
+            // plane meets at an angle along a ruling, where the band ends within the wall's own
+            // sweep.
             let along_chords = if matches!(solver, SolverObject::ConstantRadius(_))
                 && mixed
                 && total == 3
@@ -2967,7 +3013,43 @@ impl FilletCorner {
                 && seam.is_none()
                 && square_end.is_none()
             {
-                chord_end::band_ends_along_chords(
+                let own = need(
+                    target.face(face)?.surface.as_ref(),
+                    "end face without surface",
+                )?;
+                let tol = self.this_approx_tol_3d();
+                let on_chamfer = chord_end::band_ends_along_chords(
+                    k,
+                    target,
+                    solver.base(),
+                    own,
+                    extension,
+                    ext_dist,
+                    vertex,
+                    tol,
+                )?;
+                let angled = if on_chamfer.is_none() {
+                    angled_side_edges(target, face, extend_edge, same, sides)?
+                } else {
+                    None
+                };
+                match angled {
+                    Some(seam_and_other) => along_rulings::band_ends_along_angled_rulings(
+                        k,
+                        target,
+                        solver.base(),
+                        own,
+                        extension,
+                        ext_dist,
+                        vertex,
+                        seam_and_other,
+                        tol,
+                        self.tangency_tol_radians,
+                    )?,
+                    None => on_chamfer,
+                }
+            } else if let Some((_, _, other)) = one_tangent_side.filter(|_| square_end.is_none()) {
+                along_rulings::band_ends_along_rulings(
                     k,
                     target,
                     solver.base(),
@@ -2978,18 +3060,17 @@ impl FilletCorner {
                     extension,
                     ext_dist,
                     vertex,
+                    other,
                     self.this_approx_tol_3d(),
                 )?
-                .filter(|held| {
-                    extended_surfaces.get(&face).is_none_or(|other| {
-                        let new = held.surface.natural_uv_domain_if_built();
-                        let old = other.natural_uv_domain_if_built();
-                        new.is_contained_by(&old, EFF_ZERO) || old.is_contained_by(&new, EFF_ZERO)
-                    })
-                })
             } else {
                 None
             };
+            let along_chords = along_chords.filter(|held| {
+                extended_surfaces
+                    .get(&face)
+                    .is_none_or(|other| one_holds_the_other(&held.surface, other))
+            });
             let new_surface = if let (Some((edge, eu)), Some(foot)) = (tangent_seam, continued) {
                 solver.base_mut().foot_trims.insert(eu, foot.trim);
                 self.continued_foot = Some(Box::new((edge, foot.curve)));
@@ -3028,9 +3109,22 @@ impl FilletCorner {
                     how: extension,
                     distance: ext_dist,
                 });
-                surface
+                let made = surface
                     .extended_sides(k, extension_sides, extension, ext_dist)?
-                    .surface
+                    .surface;
+                // Another corner's longer continuation of the face along its chords or rulings
+                // is not to be lost for this one: where neither holds the other, that one is
+                // continued on here, which holds both.
+                match extended_surfaces.get(&face) {
+                    Some(other) if !one_holds_the_other(&made, other) => {
+                        match other.extended_sides(k, extension_sides, extension, ext_dist) {
+                            Ok(both) => both.surface,
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Err(_) => made,
+                        }
+                    }
+                    _ => made,
+                }
             };
             // Copy pNewSurface, when possible as an analytic surface
             let new_extend_surface = new_surface.copy_and_add_analytics(k)?;
