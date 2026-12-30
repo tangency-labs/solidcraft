@@ -257,7 +257,9 @@ pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> R
 /// cylinders, cones, spheres and tori that is proved ([`crate::blend::edges_within`]). At a round that
 /// keeps its definition or a spline face the proof can spend its whole budget, up to minutes an edge,
 /// and then leave it undecided: there the faces' exact normals are compared at [`PLACES`] places along
-/// the edge. An edge neither decides goes by the blend's own test, as [`crate::smooth_picks`] reads it.
+/// the edge. An edge without such normals is smooth where the blend's own test finds it so, and is
+/// proved where not; one the proof leaves undecided goes by that test too, as [`crate::smooth_picks`]
+/// reads it.
 fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::collections::BTreeSet<usize>> {
     use solidcore_record::brep::Surface as S;
     /// Evenly spread, the first and the last near the edge's ends, where faces tend to part.
@@ -296,8 +298,16 @@ fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::col
             *meet.entry(e).or_insert(true) &= cosine > least;
         }
     }
-    prove.extend(others.iter().filter(|e| !meet.contains_key(e)));
+    // An edge whose points lie a little off its faces gives no normals.
+    let blind: Vec<usize> = others.into_iter().filter(|e| !meet.contains_key(e)).collect();
     let mut smooth: std::collections::BTreeSet<usize> = meet.into_iter().filter(|&(_, meet)| meet).map(|(e, _)| e).collect();
+    for (&e, found) in blind.iter().zip(crate::blend::found_smooth(body, &blind)?) {
+        if found {
+            smooth.insert(e);
+        } else {
+            prove.push(e);
+        }
+    }
     let proved = crate::blend::edges_within(body, &prove, angle)?;
     let open: Vec<usize> = prove.iter().zip(&proved).filter(|(_, p)| p.is_none()).map(|(&e, _)| e).collect();
     let found = crate::blend::found_smooth(body, &open)?;
