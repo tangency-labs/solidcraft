@@ -11695,6 +11695,7 @@ fn legacy_piece_names_ignore_reference_tessellation() {
             tangent_chain: true,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         },
         None,
     )

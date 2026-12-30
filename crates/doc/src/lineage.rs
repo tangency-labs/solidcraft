@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
+use solidcraft_geom::Seg2Geom;
 use solidcraft_kernel::Body;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
 
