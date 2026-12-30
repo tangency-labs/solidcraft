@@ -75,7 +75,8 @@ fn the_replies_are_as_their_output_schemas_say() {
     let [_, free] = schedules();
     let found = json!({
         "result": "found", "earliest": 0.8, "free": [[0.8, 1.0]], "tried": [{"start": 0.7, "result": "blocked", "at": 2.3, "a": "Block", "b": "Shield"}],
-        "not_tried": 2, "schedule": free, "movers": [mover], "checked": "", "measurements": 12, "elapsed_ms": 1.5
+        "not_tried": 2, "schedule": free, "movers": [mover], "released_joints": [{"id": 2, "name": "Latch"}],
+        "intended": [{"a": "Pin", "b": "Door", "reason": "pressed in"}], "checked": "", "measurements": 12, "elapsed_ms": 1.5
     });
     assert!(conforms(schema, schema, &found), "{found} doesn't match {schema}");
     let none = json!({

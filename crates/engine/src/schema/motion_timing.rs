@@ -536,6 +536,12 @@ pub struct FoundMotionDelay {
     pub schedule: Option<ScheduleResult>,
     /// The movers, and how they were followed.
     pub movers: Vec<MoverInfo>,
+    /// The joints that `release` took apart. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_joints: Vec<NamedJoint>,
+    /// The pairs declared intended that `schedule` was not checked for. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<super::motion_analysis::DeclaredPair>,
     /// How the search ended, in words.
     pub checked: String,
     /// How many gaps were measured.

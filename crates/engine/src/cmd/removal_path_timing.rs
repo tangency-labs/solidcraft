@@ -32,7 +32,7 @@ use super::super::super::joints::active_joint_values;
 use super::super::super::motion::{drive_with_contact, keyed, resolve_study, study_index, values_at};
 use super::{
     Allows, Carried, Check, First, Followed, HELD, Kept, Leg, Motion, Planned, Reached, Settings, Sweep, TOO_MANY_UNKNOWN, Together, above, against,
-    allows, bad, carry, joint_id, may_leave_the_course, named, placement_pose, runs_into, short, sweep_of, tried, why,
+    allows, bad, carry, joint_id, may_leave_the_course, named, not_checked, placement_pose, runs_into, short, sweep_of, tried, why,
 };
 use crate::schema::motion_analysis::DeclaredPair;
 use crate::schema::motion_timing::{
@@ -77,7 +77,7 @@ pub(super) const FIND_COMMAND: CommandSpec =
             "movers: as inspect.motion_timing; delayed: name (the mover whose start is looked for); from?: seconds (default 0); to: seconds; step: seconds above 0 (the delays from, from + step … up to to are tried, at most 1000); \
              timing?: [as in a schedule of inspect.motion_timing] (of the others, and the dwell and durations of the delayed one); sample_step?, against?, exclude_pairs?, release?, clearance?, gap_tolerance?: as there; budget_s?: seconds (default 60, 10 in a browser; one delay takes a tenth of it at most) \
              → result: found | undecided (none of the delays tried is known to be free: there may be one all the same); earliest: seconds or null; free: [[first, last]] (runs of delays that are each free; between two of them nothing was checked); tried: [{start, result, at?, a?, b?}]; not_tried?; \
-             schedule (with earliest, as inspect.motion_timing tells it) or null; movers; checked; measurements; elapsed_ms. \
+             schedule (with earliest, as inspect.motion_timing tells it) or null; movers; released_joints?; intended? (of that schedule); checked; measurements; elapsed_ms. \
              On a copy: neither the design nor its undo steps change",
         );
 
@@ -418,7 +418,8 @@ fn check(s: &Session, p: &Value, started: web_time::Instant) -> Result<MotionTim
             }
             reply.schedules.push(played.result);
         }
-        reply.checked = call.checked(reply.schedules.iter());
+        reply.checked = call.checked(&reply.schedules);
+        reply.checked.push_str(&not_checked(&sweep, &reply.intended));
     }
     reply.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(reply)
@@ -467,6 +468,8 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundMot
         not_tried: None,
         schedule: None,
         movers: call.movers.iter().map(Moves::info).collect(),
+        released_joints: call.released.clone(),
+        intended: Vec::new(),
         checked: String::new(),
         measurements: 0,
         elapsed_ms: 0.0,
@@ -507,6 +510,7 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundMot
         });
         if free && out.earliest.is_none() {
             (out.result, out.earliest, out.schedule) = (DelayOutcome::Found, Some(delay), Some(result));
+            out.intended = played.intended;
         }
     }
     let left = delays.len() - out.tried.len();
@@ -524,6 +528,7 @@ fn search(s: &Session, p: &Value, started: web_time::Instant) -> Result<FoundMot
             )
         }
     };
+    out.checked.push_str(&not_checked(&sweep, &out.intended));
     out.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(out)
 }
@@ -566,6 +571,15 @@ fn drive(t: &mut Session, want: &Want, given: &BTreeSet<(u64, usize)>) -> Result
         }
     }
     Ok(None)
+}
+
+/// Why the joints could not be solved, for a schedule that is not settled then. Only a cancel ends the call.
+fn not_solved(solved: Result<()>) -> Result<Option<String>> {
+    match solved {
+        Ok(()) => Ok(None),
+        Err(_) if cancelled() => Err(bad(CMD, "cancelled")),
+        Err(e) => Ok(Some(format!("the joints could not be solved from here on: {}", why(e)))),
+    }
 }
 
 /// The values of joint `id` in `doc` with `x` at `index`.
@@ -789,20 +803,16 @@ impl Call {
     }
 
     /// What the replies rest on, in words.
-    fn checked<'a>(&self, results: impl Iterator<Item = &'a ScheduleResult>) -> String {
+    fn checked(&self, schedules: &[ScheduleResult]) -> String {
         let mut out = format!(
             "All movers of a schedule go by one clock, each at one pace within a leg. Where every mover is `followed`, the pairs were followed between the times measured too, to {} mm: a pass that goes below the clearance by less than half of that, on a stretch no longer than it, may be missing.",
             self.set.tolerance
         );
-        let results: Vec<TimingOutcome> = results.map(|r| r.result).collect();
         if self.movers.iter().any(Moves::solved) {
             out.push_str(" What only the joint solver moves was measured at single times, `sample_step` apart: between them nothing is known.");
         }
-        if results.contains(&TimingOutcome::Undecided) {
+        if schedules.iter().any(|k| k.result == TimingOutcome::Undecided) {
             out.push_str(" Not all of an `undecided` schedule is settled, so it is not shown to be free: see `unsettled`.");
-        }
-        if !self.set.excluded.pairs.is_empty() {
-            out.push_str(" The pairs in `exclude_pairs` were not checked.");
         }
         out
     }
@@ -1103,7 +1113,11 @@ impl Call {
                 let between = |((id, a), (_, b)): (&(u64, Vec<f64>), &(u64, Vec<f64>))| {
                     (*id, (0..b.len()).map(|i| value(a, i) + (value(b, i) - value(a, i)) * part).collect())
                 };
-                drive(&mut t, &from.iter().zip(&start).map(between).collect(), &given)?;
+                let reached = drive(&mut t, &from.iter().zip(&start).map(between).collect(), &given).map(|_| ());
+                if let Some(reason) = not_solved(reached)? {
+                    out.ended = Some(Ended { clear_to: 0.0, at: 0.0, joint: None, reason });
+                    return Ok(out);
+                }
             }
         }
         let mut last: Option<(f64, Want, HashMap<u64, Mat>)> = None;
@@ -1115,16 +1129,24 @@ impl Call {
                 break;
             }
             let want = self.wanted(timelines, time, &t)?;
-            if let Some((joint, reason)) = drive(&mut t, &want, &given)? {
-                out.ended = Some(Ended { clear_to, at: time, joint: Some(joint), reason });
-                break;
+            match drive(&mut t, &want, &given) {
+                Ok(None) => {}
+                Ok(Some((joint, reason))) => {
+                    out.ended = Some(Ended { clear_to, at: time, joint: Some(joint), reason });
+                    break;
+                }
+                Err(e) => {
+                    let reason = not_solved(Err(e))?.unwrap_or_default();
+                    out.ended = Some(Ended { clear_to, at: time, joint: None, reason });
+                    break;
+                }
             }
             let now = own(&t.doc);
             // A closed loop may close in more than one way. One that has gone over to another between two
             // times does not come back to where it was.
             if let Some((_, want, placed)) = &last {
                 let mut back = t.scratch();
-                let returned = drive(&mut back, want, &given)?.is_none() && {
+                let returned = drive(&mut back, want, &given).is_ok_and(|held| held.is_none()) && {
                     let came = own(&back.doc);
                     placed.iter().all(|(id, m)| came.get(id).is_some_and(|came| same_place(m, came)))
                 };

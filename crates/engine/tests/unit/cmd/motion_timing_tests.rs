@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::schema::ParamCheck;
 
 const TIMING: &str = "inspect.motion_timing";
 const DELAY: &str = "inspect.find_motion_delay";
@@ -587,6 +588,70 @@ fn a_mesh_that_moves_is_met_like_a_solid() {
     assert_eq!((&first["result"], &clash["b"], &clash["exact"]), (&json!("blocked"), &json!(mesh), &json!(false)), "{r}");
     assert!(near(&clash["at"], 1.6, 0.01), "{r}");
     assert!(second["result"] == "free" && near(&second["min_clearance"]["distance"], 8.0, TOLERANCE), "{r}");
+}
+
+/// An open surface counts only where a mover can come to it, and is never passed as clear there.
+#[test]
+fn an_open_surface_counts_only_in_the_way() {
+    let calls = json!({"movers": [slide(), guard()], "schedules": [{"timing": [{"mover": "slide", "after": "guard"}]}]});
+    for (x, in_the_way) in [(500, false), (5, true)] {
+        let mut s = crossing();
+        run(&mut s, "component.create", json!({"name": "Wall"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"distance": 20, "curves": [line["curves"][0]], "body_name": "Sheet"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let r = run(&mut s, TIMING, calls.clone());
+        let told = only(&r)["blocked_by"]["b"] == "Sheet"
+            || only(&r)["unchecked"].as_array().is_some_and(|list| list.iter().any(|p| p["a"] == "Block" && p["b"] == "Sheet"));
+        assert_eq!((only(&r)["result"] == "free", told), (!in_the_way, in_the_way), "{r}");
+    }
+}
+
+/// A pair declared intended, or left out by the call, is not checked, and both commands say which it was.
+#[test]
+fn what_was_left_out_is_told() {
+    let mut s = crossing();
+    let timing = json!({"movers": [slide(), guard()]});
+    let search = json!({"movers": [slide(), guard()], "delayed": "guard", "to": 0, "step": 1});
+    let says = |r: &Value, what: &str| r["checked"].as_str().unwrap().contains(what);
+    for (id, call) in [(TIMING, &timing), (DELAY, &search)] {
+        let mut call = call.clone();
+        call["exclude_pairs"] = json!([["Block", "Shield"]]);
+        let r = run(&mut s, id, call);
+        assert!(r["intended"].is_null() && says(&r, "exclude_pairs") && !says(&r, "`intended`"), "{r}");
+    }
+    assert_eq!(run(&mut s, DELAY, search.clone())["result"], "undecided");
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Block", "b": "Shield", "reason": "a brush"}));
+    for (id, call) in [(TIMING, timing), (DELAY, search)] {
+        let r = run(&mut s, id, call);
+        let result = if id == TIMING { &only(&r)["result"] } else { &r["schedule"]["result"] };
+        assert_eq!((result, r["intended"].as_array().map(Vec::len)), (&json!("free"), Some(1)), "{r}");
+        assert!(r["intended"][0]["reason"] == "a brush" && says(&r, "`intended`"), "{r}");
+    }
+}
+
+/// Calls with everything they may have pass where unknown parameters are errors.
+#[test]
+fn full_calls_pass_the_strict_contract() {
+    let mut s = guard_on_a_slider(20.0);
+    s.param_check = ParamCheck::Strict;
+    let guard = json!({"name": "guard", "joint": "Rail", "index": 0, "values": [20], "within": [0, 20], "durations": [4]});
+    let waits = json!({"mover": "slide", "after": "guard", "start": 0.5, "dwell": [1], "durations": [2]});
+    let rest = json!({"sample_step": 0.5, "against": ["Shield", "Plate"], "exclude_pairs": [], "release": [], "clearance": 0.5, "gap_tolerance": 0.05, "budget_s": 30});
+    let with = |more: Value| {
+        let mut p = rest.clone();
+        more.as_object().unwrap().iter().for_each(|(k, v)| p[k] = v.clone());
+        p
+    };
+    let schedules = json!([{"name": "one by one", "timing": [waits]}, {"name": "parked", "timing": [{"mover": "guard", "park_at": 0}]}]);
+    let r = run(&mut s, TIMING, with(json!({"movers": [slide(), guard], "schedules": schedules, "basis": null})));
+    let all: Vec<&Value> = r["schedules"].as_array().unwrap().iter().map(|k| &k["result"]).collect();
+    assert_eq!(all, ["free", "free"], "{r}");
+    let timing = json!([{"mover": "slide", "dwell": [1], "durations": [2]}]);
+    let search = json!({"movers": [slide(), guard], "delayed": "slide", "from": 4, "to": 5, "step": 1, "timing": timing});
+    assert_eq!(run(&mut s, DELAY, with(search))["free"], json!([[4.0, 5.0]]));
 }
 
 /// What the call must not ask for, and why.
