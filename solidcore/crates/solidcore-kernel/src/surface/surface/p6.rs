@@ -176,6 +176,7 @@ pub(crate) struct ContinuityMemo(
     BaseTreeMemo,
     ClosedMemo,
     SphereSpanMemo,
+    CollapsedSideMemo,
 );
 
 /// What [`base_is_closed`](super::p7::base_is_closed) is asked: the kernel inputs
@@ -193,8 +194,12 @@ pub(crate) struct ClosedMemoKey {
 /// What [`base_is_closed`](super::p7::base_is_closed) answered.
 pub(crate) type ClosedAnswer = (bool, Option<ContinuityType>);
 
-/// How many answers one surface's [`ClosedMemo`] keeps (the oldest goes first).
-const CLOSED_MEMO_ANSWERS: usize = 8;
+/// What [`offset_surface`](crate::surface::offset_surface) asks the net it evaluates of one side of
+/// its domain: the domain's bits, and the side as its place among the four.
+pub(crate) type CollapsedSideKey = ([u64; 4], u8);
+
+/// How many answers one surface's [`AnswerMemo`] keeps (the oldest goes first).
+const MEMO_ANSWERS: usize = 8;
 
 /// Not upstream: the answers of [`base_is_closed`](super::p7::base_is_closed) for a
 /// surface's value. A boolean's imprint asks whether a face's surface is closed for every
@@ -206,20 +211,35 @@ const CLOSED_MEMO_ANSWERS: usize = 8;
 /// `&mut` replaces it with an empty one, and a hit gives what a fresh computation gives.
 /// Only the kinds whose closure reads their own value alone are kept
 /// ([`closed_memo_key`]).
-#[derive(Default)]
-pub(crate) struct ClosedMemo(OnceLock<Arc<Mutex<ClosedAnswers>>>);
+pub(crate) type ClosedMemo = AnswerMemo<ClosedMemoKey, ClosedAnswer>;
 
-/// The answers one [`ClosedMemo`] keeps, oldest first.
-type ClosedAnswers = Vec<(ClosedMemoKey, ClosedAnswer)>;
+/// Not upstream (solidcraft#41299): whether a side of the surface's own net is one point
+/// ([`collapsed_on_side`](crate::offset::construction::sheets::collapsed_on_side)). An offset of
+/// the surface asks at every point it evaluates on such a side, and the answer took about half the
+/// time of a shell of a part whose faces run to a point. It is a function of the net, the domain and
+/// the side, and follows the rules of [`ClosedMemo`].
+pub(crate) type CollapsedSideMemo = AnswerMemo<CollapsedSideKey, bool>;
 
-impl core::fmt::Debug for ClosedMemo {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // the memo is not part of the surface's observable state
-        f.write_str("ClosedMemo")
+/// The answers `A` to questions `K` about a surface's value, by the rules [`ClosedMemo`] states.
+pub(crate) struct AnswerMemo<K, A>(OnceLock<Arc<Answers<K, A>>>);
+
+/// The answers one [`AnswerMemo`] keeps, oldest first.
+type Answers<K, A> = Mutex<Vec<(K, A)>>;
+
+impl<K, A> Default for AnswerMemo<K, A> {
+    fn default() -> Self {
+        Self(OnceLock::new())
     }
 }
 
-impl ClosedMemo {
+impl<K, A> core::fmt::Debug for AnswerMemo<K, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the surface's observable state
+        f.write_str("AnswerMemo")
+    }
+}
+
+impl<K: PartialEq, A: Copy> AnswerMemo<K, A> {
     /// An empty memo of its own.
     pub(crate) const fn new() -> Self {
         Self(OnceLock::new())
@@ -244,7 +264,7 @@ impl ClosedMemo {
     }
 
     /// The answer kept for `key`.
-    pub(crate) fn get(&self, key: &ClosedMemoKey) -> Option<ClosedAnswer> {
+    pub(crate) fn get(&self, key: &K) -> Option<A> {
         let slot = self.0.get()?;
         let kept = slot
             .lock()
@@ -253,7 +273,7 @@ impl ClosedMemo {
     }
 
     /// Keeps `answer`, the answer to `key`.
-    pub(crate) fn put(&self, key: ClosedMemoKey, answer: ClosedAnswer) {
+    pub(crate) fn put(&self, key: K, answer: A) {
         let slot = self.0.get_or_init(Arc::default);
         let mut kept = slot
             .lock()
@@ -261,7 +281,7 @@ impl ClosedMemo {
         if kept.iter().any(|(k, _)| *k == key) {
             return;
         }
-        if kept.len() >= CLOSED_MEMO_ANSWERS {
+        if kept.len() >= MEMO_ANSWERS {
             // (the oldest answer goes first; rebuilt from an iterator, which cannot panic,
             // where `Vec::remove` can)
             *kept = core::mem::take(&mut *kept).into_iter().skip(1).collect();
@@ -404,6 +424,7 @@ impl ContinuityMemo {
             BaseTreeMemo::new(),
             ClosedMemo::new(),
             SphereSpanMemo::new(),
+            CollapsedSideMemo::new(),
         )
     }
 
@@ -418,6 +439,7 @@ impl ContinuityMemo {
             self.2.share(),
             self.3.share(),
             self.4.share(),
+            self.5.share(),
         )
     }
 
@@ -425,6 +447,12 @@ impl ContinuityMemo {
     /// with this one.
     pub(crate) const fn closed(&self) -> &ClosedMemo {
         &self.3
+    }
+
+    /// The surface's memo of its net's sides ([`CollapsedSideMemo`]), shared, started afresh and
+    /// replaced with this one.
+    pub(crate) const fn collapsed_sides(&self) -> &CollapsedSideMemo {
+        &self.5
     }
 
     /// The surface's sphere span memo ([`SphereSpanMemo`]), shared, started afresh and

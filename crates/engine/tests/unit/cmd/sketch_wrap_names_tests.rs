@@ -130,6 +130,32 @@ fn a_face_that_is_gone_is_said_and_no_other_is_taken() {
     assert!(along(&s, &w, 10).iter().zip(&first).all(|(a, b)| a.dist(*b) < 1e-9));
 }
 
+/// A wrap the design was saved with as lost already keeps its curves and says so, as a projection does
+/// (#11675): the features after the sketch were built from them. Its face back, it is on it and lost no
+/// more. One that is lost only now fails the sketch.
+#[test]
+fn a_wrap_saved_as_lost_keeps_its_curves() {
+    let mut s = posts();
+    let w = wrapped(&mut s, json!({"face": [10, 0, 30]}));
+    let first = along(&s, &w, 10);
+    let is_where_it_was = |s: &Session| along(s, &w, 10).iter().zip(&first).all(|(a, b)| a.dist(*b) < 1e-9);
+    let id = s.doc.features.iter().find(|f| f.name == "Marks").unwrap().id;
+    let warning = |s: &Session| s.model.results.iter().find(|r| r.id == id).unwrap().warning.clone();
+    suppress(&mut s, "A", true);
+    fails_saying(&s, &["is gone (made by A)"]);
+
+    s.doc_mut().sketch_mut(id).unwrap().links[0].lost = true;
+    edit(&mut s, "B", json!({"height": 30}));
+    assert_eq!(why(&s), None);
+    assert!(is_where_it_was(&s) && link(&s).lost);
+    let said = warning(&s).expect("it says so");
+    assert!(said.contains("was lost already when the design was saved; last geometry retained"), "{said}");
+
+    suppress(&mut s, "A", false);
+    assert_eq!((why(&s), warning(&s)), (None, None));
+    assert!(is_where_it_was(&s) && !link(&s).lost);
+}
+
 /// Placed by the rim of its face, the sketch goes up and down with it, and round the face it is still
 /// where it faces. The rim cut in two gives the same height.
 #[test]

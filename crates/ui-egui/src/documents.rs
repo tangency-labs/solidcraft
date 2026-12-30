@@ -748,6 +748,11 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    // A playing filter stops with its tab, unwritten: on the way back it would jump on by the
+    // whole time away.
+    if !presenting && let Some(card) = app.tree.cloud_panel.as_mut() {
+        card.play = None;
+    }
     let picks = crate::browser::take_picks(app);
     let stand_up = crate::stand_up::take_offer(app, presenting);
     let mut shared_follow_held = Vec::new();
@@ -5966,6 +5971,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The diagnostics and a report name the kernel of the design that is shown, not
+    /// the program's: a design on the probe beside one on the program's own.
+    #[test]
+    fn the_reports_name_the_shown_designs_kernel() {
+        use solidcraft_engine::doc::kernel_stamp::RunsOn;
+        use solidcraft_engine::kernel::held_kernel::WorkKernel;
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.home.open = false;
+        let says_probe = |app: &SolveApp| {
+            let ticket = crate::issue_report::ticket::system(app, None).1;
+            let diagnostics = crate::help::diagnostics(app);
+            [ticket.contains("Kernel: all probe ("), diagnostics.contains("Kernel: all probe (")]
+        };
+        assert_eq!(says_probe(&app), [false; 2]);
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::only(probe);
+        assert_eq!(says_probe(&app), [true; 2]);
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::default();
+        assert_eq!(says_probe(&app), [false; 2]);
     }
 
     #[test]

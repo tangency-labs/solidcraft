@@ -109,6 +109,7 @@ pub mod offset_ends;
 pub mod opposite_rounds;
 pub mod outline_side;
 pub mod panel_drill;
+pub mod paper_snap;
 pub mod parted;
 pub mod passing;
 pub mod path;
@@ -141,6 +142,7 @@ pub mod rounded_line;
 pub mod run;
 pub mod runs_along;
 pub mod section_axes;
+pub mod section_line;
 pub mod section_path;
 pub mod section_points;
 pub mod shadow_strips;
@@ -152,6 +154,7 @@ pub mod sheet_walls;
 pub mod simple_region;
 pub mod simple_shape;
 pub mod simplify;
+pub mod size_walls;
 pub mod sketch;
 pub mod space_points;
 pub mod space_section;
@@ -180,6 +183,8 @@ mod plate_layout_tests;
 #[cfg(test)]
 mod space_section_tests;
 #[cfg(test)]
+mod test_rng;
+#[cfg(test)]
 mod unit_vec3_tests;
 
 /// The vector maths traits ([`vec_geom`]), for a glob import.
@@ -190,7 +195,7 @@ pub mod prelude {
     pub use crate::vec_geom::Vec3Geom as _;
 }
 
-pub use aabb2::Aabb2;
+pub use aabb2::{Aabb2, EdgeSnap, Snapped};
 pub use box2::Box2;
 pub use values::{Aabb3, UnitVec3};
 
