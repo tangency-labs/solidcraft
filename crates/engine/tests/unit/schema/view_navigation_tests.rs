@@ -14,6 +14,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
+    assert_keys(input_schema_for::<super::BodyStylesParams>(), &["enabled"]);
     assert_keys(input_schema_for::<AngleReadoutParams>(), &["enabled"]);
     assert_keys(input_schema_for::<super::OriginAxesAcrossViewParams>(), &["enabled"]);
     assert_keys(input_schema_for::<super::ScaleBarParams>(), &["enabled"]);
@@ -737,6 +738,30 @@ fn call(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     Value::Object(p)
 }
 
+#[test]
+fn view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone() {
+    let cmd = "view.body_styles";
+    assert!(!crate::find_command(cmd).unwrap().undoable);
+    for level in ParamCheck::ALL {
+        let mut s = crate::schema::tests::session_at(level);
+        s.execute("solid.box", &json!({"length":10,"width":8,"height":3,"body_name":"Plate"})).unwrap();
+        s.execute("body.visual_style", &json!({"body":"Plate","style":"wireframe"})).unwrap();
+        let before = (s.doc.to_json(), s.undo.len());
+        let described = s.execute("engine.describe", &json!({"command":cmd})).unwrap();
+        assert_eq!(described["input"]["required"], json!(["enabled"]));
+        for enabled in [false, true] {
+            let params = json!({"enabled":enabled});
+            let reply = s.execute(cmd, &params).unwrap();
+            assert_eq!(reply, params);
+            assert!(conforms(&described["output"], &described["output"], &reply));
+            assert_eq!((s.doc.to_json(), s.undo.len()), before);
+        }
+        for bad in [json!({}), json!({"enabled":null}), json!({"enabled":1}), json!({"enabled":"true"}), json!({"enabled":true,"other":true})] {
+            assert!(s.execute(cmd, &bad).is_err(), "{bad}");
+        }
+    }
+}
+
 /// The viewport display toggles read their one optional flag the same way
 /// (`cmd/view_navigation.rs`'s `view_toggle`), so one contract and one result type describe each
 /// of their calls: the flag is a boolean or absent, and the reply is the flag it was given. A
@@ -810,7 +835,7 @@ fn the_mode_commands_publish_contracts_and_schemas() {
         assert!(tools.contains(&format!("\"{name}\"")), "tool {name}: {tools}");
     }
     let styles = serde_json::to_string(&described("view.visual_style")["input"]).unwrap();
-    for name in ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges"] {
+    for name in ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges", "shaded_with_sharp_edges", "shaded_with_faint_tangents"] {
         assert!(styles.contains(&format!("\"{name}\"")), "style {name}: {styles}");
     }
 }
@@ -830,7 +855,14 @@ fn mode_replies_are_todays_json() {
         assert!(conforms(tool, tool, &reply), "{reply} doesn't match {tool}");
         assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
     }
-    for (name, index) in [("shaded_with_edges", 0), ("shaded", 1), ("wireframe", 2), ("shaded_with_hidden_edges", 3)] {
+    for (name, index) in [
+        ("shaded_with_edges", 0),
+        ("shaded", 1),
+        ("wireframe", 2),
+        ("shaded_with_hidden_edges", 3),
+        ("shaded_with_sharp_edges", 4),
+        ("shaded_with_faint_tangents", 5),
+    ] {
         let p = json!({"style": name});
         let reply = s.execute("view.visual_style", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert_eq!(reply, json!({"style": name, "index": index}), "{p}");

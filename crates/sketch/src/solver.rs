@@ -3284,7 +3284,10 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
         if let Some(kept) = before.and_then(|before| corner_walk::keep_corners(sk, &before, &old, &joints, analysis, &mut budget)) {
             report = kept;
         }
-    } else if let Some((stepped, stepped_report)) = before.and_then(|before| solve_in_steps(&before, &old, &joints, analysis, &mut budget)) {
+    } else if let Some((stepped, stepped_report)) = before.and_then(|before| {
+        solve_in_steps(&before, &old, &joints, analysis, &mut budget)
+            .or_else(|| solve_reading_through(&before, &old, &old_values, &joints, analysis, &mut budget))
+    }) {
         *sk = stepped;
         report = stepped_report;
         doubled.clear();
@@ -3420,6 +3423,33 @@ fn solve_in_steps(
         return last.map(|report| (at, report));
     }
     None
+}
+
+/// A value edit neither the jump nor the steps solve, solved once more with the seed also reading
+/// a line's direction from two placed points on it. A line held by one end and a point on it, and
+/// ending on another line, ends far away where the two are all but parallel (93 m in #29608), and
+/// on the other side once they have passed that. The iteration doesn't bring the end back from
+/// there, nor through infinity; the seed puts it where the lines cross. Kept for refused edits, so
+/// that no other edit solves differently. `None` when it doesn't reach the new values keeping
+/// every orientation and every one of the `joints` smooth, or when the sketch is not solved for the
+/// old values.
+fn solve_reading_through(
+    start: &Sketch,
+    old: &DrivingValues,
+    old_values: &[Option<f64>],
+    joints: &[SmoothJoint],
+    analysis: Analysis,
+    budget: &mut Budget,
+) -> Option<(Sketch, SolveReport)> {
+    if !solved_for(start, old) {
+        return None;
+    }
+    let mut at = start.clone();
+    let left = budget.numeric_left().unwrap_or(0);
+    let mut again = Budget::full().for_edit(left).reading_through();
+    let report = solve_from(&mut at, &Hold::default(), None, analysis, Some(old_values), &mut again);
+    budget.charge_numeric(left - again.numeric_left().unwrap_or(0));
+    (report.keeps_orientation() && doubled_joints(&at, joints).is_empty()).then_some((at, report))
 }
 
 /// The values of `sk` that differ from `old` (constraint index, old value, new value); `None` when
