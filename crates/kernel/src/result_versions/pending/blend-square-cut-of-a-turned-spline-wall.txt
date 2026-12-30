@@ -1,1 +1,0 @@
-blend: a wall between two moved copies of a spline, cut square by a plane, keeps its own curve as the cut's edge when it is turned off level, in place of a curve fitted along it (#41915)
