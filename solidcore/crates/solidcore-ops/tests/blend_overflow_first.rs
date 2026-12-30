@@ -1767,3 +1767,60 @@ fn a_three_edge_corner_with_distant_bisector_hole_builds_and_contact_hole_refuse
         other => panic!("expected TooLarge naming <= r*={r_star}, got {other:?}"),
     }
 }
+
+/// Unequal radii (`1.0` and `2.0`) on the two overflowing top edges of a 3-edge corner meeting
+/// a corner hole whose common-ball limit lies between them (`r* = 2 - 0.8 / sqrt(2) = 1.4343`)
+/// must refuse identically regardless of which top edge receives the smaller vs. larger radius
+/// (or the order in which the edges are picked).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form limit in test
+fn an_unequal_radius_three_edge_corner_meeting_a_corner_hole_refuses_in_either_edge_order() {
+    use solidcore_ops::{Error, FitKind};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let e_x = [10.0, 0.0, 12.0];
+    let e_y = [0.0, 10.0, 12.0];
+    let e_z = [0.0, 0.0, 6.0];
+    // Two band holes straddling both R = 1.0 and R = 2.0 (distance [0.7, 2.3] from each edge)
+    // plus a corner hole on the bisector at (2, 2), r = 0.8 (common-ball r* = 1.434315).
+    let holes = [
+        ([10.0, 1.5, 8.0], 0.8, 10.0),
+        ([1.5, 10.0, 8.0], 0.8, 10.0),
+        ([2.0, 2.0, 8.0], 0.8, 10.0),
+    ];
+    let r_star = 2.0 - 0.8 / 2.0_f64.sqrt();
+
+    let mut reported_sizes = Vec::new();
+    for (label, pick_pts, radii) in [
+        ("ex=1.0, ey=2.0", [e_x, e_y, e_z], [1.0, 2.0, 1.5]),
+        ("ex=2.0, ey=1.0", [e_x, e_y, e_z], [2.0, 1.0, 1.5]),
+        ("ey=1.0, ex=2.0", [e_y, e_x, e_z], [1.0, 2.0, 1.5]),
+        ("ey=2.0, ex=1.0", [e_y, e_x, e_z], [2.0, 1.0, 1.5]),
+    ] {
+        let body = cut_blind_holes(
+            solidcore_ops::make_box([0.0; 3], [20.0, 20.0, 12.0]).unwrap(),
+            &holes,
+        );
+        let edges = notch_rim_edges(&body, &pick_pts);
+        match blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                ..
+            }) => {
+                assert!(
+                    size < r_star && (r_star - size) <= 0.02,
+                    "{label}: size {size} against r* {r_star}"
+                );
+                reported_sizes.push(size);
+            }
+            other => panic!("{label}: expected TooLarge naming <= r*={r_star}, got {other:?}"),
+        }
+    }
+    for &s in &reported_sizes[1..] {
+        assert!(
+            (s - reported_sizes[0]).abs() <= 1e-6,
+            "order-dependent refusal sizes: {reported_sizes:?}"
+        );
+    }
+}

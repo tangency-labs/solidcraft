@@ -3897,28 +3897,45 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             // which that contact stays on the face (the corner of the two balls placed on its
             // boundary): open, so less the fit margin.
             if why.is_none() && bounded_cliffs.is_empty() && !rolled_overflow && !concave_crash {
-                let mut worst: Option<(f64, O)> = None;
+                let mut refused_corner = false;
                 for (corner, a, b) in self.overflows_meet_at_a_corner(access, &cliff_rounds)? {
                     let Some(fit) = access.creation_corner_leaves_face(k, corner, a, b)? else {
                         continue;
                     };
-                    // `creation_corner_leaves_face` searches up to twice the radius; refuse
-                    // only when the asked radius actually reaches the open bound where the
-                    // corner ball's contact leaves the face (not when a distant hole or far
-                    // edge lies on the bisector between r and 2r).
-                    let exceeds = access
-                        .creation_solver_fit(a)?
-                        .and_then(|s| {
-                            s.offsets
-                                .map(|[d0, d1]| (smos_max(d0.abs(), d1.abs()), s.fit_margin))
-                        })
-                        .is_none_or(|(radius, margin)| radius > fit - margin);
-                    if exceeds && worst.is_none_or(|(best, _)| fit < best) {
-                        worst = Some((fit, a));
+                    // `creation_corner_leaves_face` searches up to twice the larger radius of
+                    // the pair; refuse only when at least one of the pair's asked radii
+                    // reaches the open bound where the corner ball's contact leaves the face
+                    // (not when a distant hole or far edge lies on the bisector between r and
+                    // 2r). Check both solvers so unequal radii behave identically regardless
+                    // of edge creation order.
+                    let solver_exceeds = |solver: O| -> Result<bool> {
+                        Ok(access
+                            .creation_solver_fit(solver)?
+                            .and_then(|s| {
+                                s.offsets
+                                    .map(|[d0, d1]| (smos_max(d0.abs(), d1.abs()), s.fit_margin))
+                            })
+                            .is_none_or(|(radius, margin)| radius > fit - margin))
+                    };
+                    let a_exceeds = solver_exceeds(a)?;
+                    let b_exceeds = solver_exceeds(b)?;
+                    if a_exceeds || b_exceeds {
+                        refused_corner = true;
+                        // Compare open bounds after subtracting each solver's `fit_margin`:
+                        // `note_open_fit` keeps the least `Self::open_fit` (and its edge).
+                        // Note an exceeding solver first so ties in `open_fit` name an edge
+                        // whose requested radius actually exceeded the bound.
+                        let ordered = if !a_exceeds && b_exceeds {
+                            [b, a]
+                        } else {
+                            [a, b]
+                        };
+                        for solver in ordered {
+                            self.note_open_fit(access, true, fit, FitKind::Radius, solver)?;
+                        }
                     }
                 }
-                if let Some((fit, a)) = worst {
-                    self.note_open_fit(access, true, fit, FitKind::Radius, a)?;
+                if refused_corner {
                     return self.record_no_room(
                         NoRoomReason::RailLeavesFace,
                         "Fillet Error: two rounds whose rails leave the face they roll on meet at a corner (not supported together)",

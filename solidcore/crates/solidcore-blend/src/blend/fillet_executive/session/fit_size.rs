@@ -1117,14 +1117,27 @@ pub fn corner_leaves_face(
     let Some((face, ra, rb)) = shared else {
         return Ok(None);
     };
-    let Some(radius) = a
-        .base()
-        .surface(0)?
-        .map(|s| s.surface.offset_distance().abs())
-    else {
-        return Ok(None);
+    let radius_of = |s: &SolverObject| -> Result<Option<f64>> {
+        let d0 = s
+            .base()
+            .surface(0)?
+            .map(|s| s.surface.offset_distance().abs());
+        let d1 = s
+            .base()
+            .surface(1)?
+            .map(|s| s.surface.offset_distance().abs());
+        Ok(match (d0, d1) {
+            (Some(x), Some(y)) => Some(smos_max(x, y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        })
     };
-    // the bound is looked for up to twice the blend's own size, as for a rail alone
+    let radius = match (radius_of(a)?, radius_of(b)?) {
+        (Some(ra), Some(rb)) => smos_max(ra, rb),
+        (Some(r), None) | (None, Some(r)) => r,
+        (None, None) => return Ok(None),
+    };
+    // the bound is looked for up to twice the larger blend's own size, as for a rail alone
     let max = 2.0 * radius;
     let blended = [blended_of(a)?, blended_of(b)?];
     let search_a = BallSearch::prepare_with_edge(k, target, a)?;
