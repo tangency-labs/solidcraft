@@ -640,6 +640,9 @@ pub struct DeformReply {
     /// Only where that is more than 15: the rows of faces the range needs at least to stay even.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<usize>,
+    /// How many points move past one across the axis from them that is held (frozen or not selected):
+    /// farther than the shortest edge there is long. The surface can cross itself between them.
+    pub passing_held: usize,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -1538,6 +1538,10 @@ impl Form {
     pub fn has_tool_preview(&self) -> bool {
         self.tool_original.is_some()
     }
+    /// The Form a tool started from while it previews, else this one.
+    pub fn before_tool(&self) -> &Form {
+        self.tool_original.as_deref().unwrap_or(self)
+    }
 
     /// Sets what Finish makes. The fitted CAD changes with it, so previews are made again.
     pub fn set_result(&mut self, result: Option<crate::doc::forms::FormResult>) {

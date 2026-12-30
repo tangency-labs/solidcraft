@@ -30,13 +30,23 @@ const ALONG: f64 = 0.5;
 /// An edge of a cage whose ends a twist or a bend turns apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TurningEdge {
-    ends: [Vec3; 2],
+    ends: [End; 2],
     /// By how much of the whole angle.
     apart: f64,
     /// It runs along the axis, so it has to take that turn.
     along: bool,
-    /// Both ends go where the bend puts them, turned about one axis.
-    carried: bool,
+    /// Which way along the axis it runs, 1 or -1, where a bend can be judged to fold it.
+    way: Option<f64>,
+}
+
+/// An end of a [`TurningEdge`]: the place of the control or of the one that leads it, the steps of the
+/// symmetry from there, and the turn as a part of the whole angle, about its direction. One that stays
+/// has none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct End {
+    at: Vec3,
+    steps: usize,
+    turn: Option<Vec3>,
 }
 
 /// The most that one of `edges` that run along the axis turns from one end to the other, as a part
@@ -64,7 +74,8 @@ impl AxisStretch {
     }
 
     /// The part of the deformation `p` takes, 0 to 1.
-    fn share(&self, p: Vec3) -> f64 {
+    #[must_use]
+    pub fn share(&self, p: Vec3) -> f64 {
         let along = self.direction.dot(p - self.origin);
         ((along - self.from) / (self.to - self.from)).clamp(0.0, 1.0)
     }
@@ -144,59 +155,120 @@ impl AxisStretch {
         side: Option<Vec3>,
         symmetry: Option<(&[usize], &SymmetryMap)>,
     ) -> Vec<TurningEdge> {
-        let about = side.map_or(self.direction, |side| self.direction.cross(side));
+        let onward = self.direction * (self.to - self.from).signum();
+        let about = side.map_or(self.direction, |side| onward.cross(side));
         let turn = |&id: &usize| Some((id, about * self.share(*points.get(id)?)));
         let own: BTreeMap<usize, Vec3> = edited.iter().filter_map(turn).collect();
-        let turns = symmetry.map_or_else(
-            || own.clone(),
-            |(partners, map)| turns_with_images(partners, map, &own),
-        );
+        let turns = turns_with_images(symmetry, &own);
+        let end = |id: usize| {
+            let led = turns.get(&id);
+            Some(End {
+                at: *points.get(led.map_or(id, |led| led.lead))?,
+                steps: led.map_or(0, |led| led.steps),
+                turn: led.map(|led| led.turn),
+            })
+        };
+        // Whether an end is the image of its lead beyond a mirror plane or half a turn on.
+        let opposite = |end: &End| {
+            symmetry.is_some_and(|(_, map)| {
+                map.vector(self.direction, end.steps).dot(self.direction) < EPS - 1.0
+            })
+        };
         let turning = |[a, b]: [usize; 2]| {
-            let ends = [*points.get(a)?, *points.get(b)?];
+            let run = *points.get(b)? - *points.get(a)?;
+            let ends = [end(a)?, end(b)?];
             let leads = [a, b]
                 .iter()
                 .any(|id| own.get(id).is_some_and(|t| *t != Vec3::ZERO));
-            let [from, to] = [a, b].map(|id| turns.get(&id).copied());
-            let between = to.unwrap_or(Vec3::ZERO) - from.unwrap_or(Vec3::ZERO);
-            let run = ends[1] - ends[0];
-            let along = self.direction.dot(run).abs();
-            (leads && along > EPS && between != Vec3::ZERO).then(|| TurningEdge {
+            let [from, to] = ends.map(|end| end.turn.unwrap_or(Vec3::ZERO));
+            let run_along = self.direction.dot(run);
+            let along = run_along.abs() > ALONG * run.len();
+            let mut apart = (to - from).len();
+            if side.is_some() && apart <= EPS && opposite(&ends[0]) != opposite(&ends[1]) {
+                // An S: the sections at its ends stay parallel, and both turn against the edge itself.
+                apart = to.len();
+            }
+            // One that stays before the stretch is where the bend would leave it. A copy that follows
+            // turns about a center of its own.
+            let bends = |end: &End| end.turn.is_some() || self.share(end.at) <= EPS;
+            let judged = along || ends.iter().all(|end| end.steps == 0 && bends(end));
+            let counts = leads && apart > EPS && run_along.abs() > EPS;
+            counts.then(|| TurningEdge {
                 ends,
-                apart: between.len(),
-                along: along > ALONG * run.len(),
-                carried: from.is_some() && to.is_some() && between.cross(about).len() <= EPS,
+                apart,
+                along,
+                way: judged.then(|| run_along.signum()),
             })
         };
         edges.into_iter().filter_map(turning).collect()
     }
 
-    /// Why a bend ([`Self::bent`]) folds a cage with these `edges` ([`Self::turning_edges`]): its
-    /// radius, and how far the edges it turns reach toward its centre. `None` where it does not fold:
-    /// always so where the radius is larger than that reach.
-    ///
-    /// An edge folds when it runs backwards afterwards. Along its mean heading its ends are
-    /// `2 sin(half) (radius - reach) + beyond cos(half)` apart, with half the angle it turns by, the
-    /// reach of its middle and the length of it beyond the stretch, which stays straight. No edge may
-    /// turn by half a turn or more: see [`largest_turn`]. One with an end that stays, or whose ends
-    /// turn about different axes, is left to that too.
+    /// How many of the `edited` controls that go from `points` to `places` pass one across the axis from
+    /// them that is held: they move farther than the shortest of `edges` at either of the two is long.
+    /// The surface between them may come to cross itself.
     #[must_use]
-    pub fn folded(&self, edges: &[TurningEdge], side: Vec3, angle: f64) -> Option<[f64; 2]> {
-        if angle == 0.0 {
-            return None;
+    pub fn passing_held(
+        &self,
+        points: &[Vec3],
+        edges: &[[usize; 2]],
+        edited: &BTreeSet<usize>,
+        places: &[Vec3],
+    ) -> usize {
+        let run = |&[a, b]: &[usize; 2]| Some(*points.get(b)? - *points.get(a)?);
+        let mut shortest = BTreeMap::new();
+        for (edge, long) in edges
+            .iter()
+            .filter_map(|edge| Some((edge, run(edge)?.len())))
+        {
+            for id in edge.iter().filter(|_| long > EPS) {
+                let least = shortest.entry(*id).or_insert(long);
+                *least = long.min(*least);
+            }
         }
-        let length = (self.to - self.from).abs();
-        let radius = length / angle.abs();
-        let inward = side * angle.signum();
-        let (mut farthest, mut folds) = (0.0_f64, false);
-        for edge in edges.iter().filter(|edge| edge.carried) {
-            let [a, b] = edge.ends;
-            let reach = inward.dot(a.lerp(b, 0.5) - self.origin);
-            let beyond = (self.direction.dot(b - a).abs() - length * edge.apart).max(0.0);
-            let (sin, cos) = crate::det::sin_cos(angle.abs() * edge.apart / 2.0);
-            folds |= 2.0 * sin * (reach + EPS - radius) >= beyond * cos;
-            farthest = farthest.max(reach);
-        }
-        folds.then_some([radius, farthest])
+        let passes = |moved: usize, stays: usize| {
+            let run = run(&[moved, stays])?;
+            let across = self.direction.dot(run).abs() <= ALONG * run.len();
+            let least = shortest.get(&moved)?.min(*shortest.get(&stays)?);
+            let far = places.get(moved)?.dist(*points.get(moved)?) > least + EPS;
+            (across && far && edited.contains(&moved) && !edited.contains(&stays)).then_some(moved)
+        };
+        let both = edges
+            .iter()
+            .flat_map(|&[a, b]| [passes(a, b), passes(b, a)]);
+        both.flatten().collect::<BTreeSet<_>>().len()
+    }
+
+    /// Whether a bend ([`Self::bent`]) folds a cage with these `edges` ([`Self::turning_edges`], with
+    /// the same `symmetry`): one of them runs backwards afterwards, against the mean heading of the
+    /// axis at its ends. So does one that turns by half a turn or more. Not judged are edges across
+    /// the axis with an end that stays or that follows as a copy.
+    #[must_use]
+    pub fn folded(
+        &self,
+        edges: &[TurningEdge],
+        symmetry: Option<&SymmetryMap>,
+        side: Vec3,
+        angle: f64,
+    ) -> bool {
+        let bent = |end: End| {
+            let place = end.turn.map_or(end.at, |_| self.bent(end.at, side, angle));
+            let turn = end.turn.unwrap_or(Vec3::ZERO);
+            let heading = turn.normalized().map_or(self.direction, |axis| {
+                rotate_about(self.direction, Vec3::ZERO, axis, angle * turn.len())
+            });
+            (
+                symmetry.map_or(place, |map| map.point(place, end.steps)),
+                heading,
+            )
+        };
+        edges.iter().any(|edge| {
+            let Some(way) = edge.way.filter(|_| angle != 0.0) else {
+                return false;
+            };
+            let [(a, from), (b, to)] = edge.ends.map(bent);
+            angle.abs() * edge.apart >= std::f64::consts::PI
+                || (b - a).dot(from + to) * way <= EPS * (to - from).len()
+        })
     }
 }
 
@@ -315,21 +387,33 @@ mod tests {
         assert!(near(got, [r, 4.0, 40.0 - r + 5.0]), "{got:?}");
     }
 
-    /// [`AxisStretch::folded`] for a bend toward x that carries both ends of all `edges`.
-    fn folded(up: &AxisStretch, edges: &[[Vec3; 2]], angle: f64) -> Option<[f64; 2]> {
+    /// [`AxisStretch::folded`] for a bend toward x that carries the ends of all `edges` but the first
+    /// of each where not `moves[0]`, and the second where not `moves[1]`.
+    fn folds(up: &AxisStretch, edges: &[[Vec3; 2]], moves: [bool; 2], angle: f64) -> bool {
         let pairs = (0..edges.len()).map(|i| [2 * i, 2 * i + 1]);
-        let ids = (0..2 * edges.len()).collect();
+        let ids = (0..2 * edges.len()).filter(|id| moves[id % 2]).collect();
         let turning = up.turning_edges(edges.as_flattened(), pairs, &ids, Some(Vec3::X), None);
-        up.folded(&turning, Vec3::X, angle)
+        up.folded(&turning, None, Vec3::X, angle)
+    }
+    fn folded(up: &AxisStretch, edge: [Vec3; 2], angle: f64) -> bool {
+        folds(up, &[edge], [true; 2], angle)
     }
 
     /// Whether an edge runs backwards after a bend about y from z = 0 to 40, worked out from where its
-    /// ends come to and its heading in the middle of its turn.
-    fn runs_back([a, b]: [Vec3; 2], up: &AxisStretch, angle: f64) -> bool {
-        let share = |p: Vec3| (p.z / 40.0).clamp(0.0, 1.0);
-        let (sin, cos) = crate::det::sin_cos(angle * (share(a) + share(b)) / 2.0);
-        let moved = up.bent(b, Vec3::X, angle) - up.bent(a, Vec3::X, angle);
-        (moved.x * sin + moved.z * cos) * (b.z - a.z).signum() <= 0.0
+    /// ends come to, those that `moves` names, and its heading in the middle of its turn.
+    fn runs_back(edge: [Vec3; 2], moves: [bool; 2], up: &AxisStretch, angle: f64) -> bool {
+        let [(a, turn_a), (b, turn_b)] = [0, 1].map(|end| {
+            let p = edge[end];
+            if moves[end] {
+                let share = (p.z / 40.0).clamp(0.0, 1.0);
+                (up.bent(p, Vec3::X, angle), share)
+            } else {
+                (p, 0.0)
+            }
+        });
+        let (sin, cos) = crate::det::sin_cos(angle * (turn_a + turn_b) / 2.0);
+        let moved = b - a;
+        (moved.x * sin + moved.z * cos) * (edge[1].z - edge[0].z).signum() <= 0.0
     }
 
     /// 90 degrees over 40 mm have a radius of 25.4648 mm. An edge inside the stretch folds where its
@@ -341,7 +425,7 @@ mod tests {
         let edge = |[x, z]: [f64; 2], [u, w]: [f64; 2]| {
             [Vec3::new(2.0 + x, 1.0, z), Vec3::new(2.0 + u, 5.0, w)]
         };
-        let bent = |a, b, angle| folded(&up, &[edge(a, b)], angle);
+        let bent = |a, b, angle| folded(&up, edge(a, b), angle);
         for (a, b) in [
             ([25.0, 10.0], [25.0, 30.0]),
             ([-26.0, 10.0], [-26.0, 30.0]),
@@ -352,34 +436,37 @@ mod tests {
             // A slanted edge goes by its middle, 22.5 out here.
             ([5.0, 10.0], [40.0, 30.0]),
         ] {
-            assert_eq!(bent(a, b, quarter), None, "{a:?} {b:?}");
+            assert!(!bent(a, b, quarter), "{a:?} {b:?}");
         }
-        assert_eq!(bent([90.0, 10.0], [90.0, 30.0], 0.0), None);
-        let radius = 80.0 / std::f64::consts::PI;
+        assert!(!bent([90.0, 10.0], [90.0, 30.0], 0.0));
         for (a, b, angle) in [
             ([26.0, 10.0], [26.0, 30.0], quarter),
             ([26.0, 30.0], [26.0, 10.0], quarter),
             ([-26.0, 10.0], [-26.0, 30.0], -quarter),
             ([12.0, 10.0], [40.0, 30.0], quarter),
         ] {
-            let [r, farthest] = bent(a, b, angle).unwrap();
-            assert!((r - radius).abs() < 1e-12 && (farthest - 26.0).abs() < 1e-12);
+            assert!(bent(a, b, angle), "{a:?} {b:?}");
         }
-        // The reach is that of all edges that turn, also of one that its length past the end saves
-        // here, but not of one past the end.
-        let edges = [
-            ([26.0, 10.0], [26.0, 30.0]),
-            ([30.0, 30.0], [30.0, 300.0]),
-            ([90.0, 50.0], [90.0, 60.0]),
-        ];
-        assert_eq!(bent(edges[1].0, edges[1].1, quarter), None);
-        let [_, farthest] = folded(&up, &edges.map(|(a, b)| edge(a, b)), quarter).unwrap();
-        assert!((farthest - 30.0).abs() < 1e-12);
+        // From the far end down to the near one it is the same.
+        let down = AxisStretch::new(Vec3::X * 2.0, Vec3::Z, 40.0, 0.0).unwrap();
+        for (a, b, folds) in [
+            ([5.0, 30.0], [40.0, 10.0], false),
+            ([12.0, 30.0], [40.0, 10.0], true),
+        ] {
+            assert_eq!(folded(&down, edge(a, b), quarter), folds, "{a:?} {b:?}");
+        }
+        // From half a turn on, end to end, there is no way that is forward for both.
+        assert!(!bent([-60.0, 0.0], [60.0, 40.0], f64::to_radians(120.0)));
+        assert!(bent([80.0, 0.0], [5.0, 40.0], f64::to_radians(270.0)));
+        // Its length past the end saves an edge from folding, and one all past the end never folds.
+        for (a, b) in [([30.0, 30.0], [30.0, 300.0]), ([90.0, 50.0], [90.0, 60.0])] {
+            assert!(!bent(a, b, quarter), "{a:?} {b:?}");
+        }
     }
 
     /// Every edge between 13 places along the axis, 5 of them outside the stretch, and 5 across it:
     /// while an edge turns by less than half a turn the check is what its ends show, and a radius just
-    /// above the reach, which is the angle a refusal names, folds none.
+    /// above the reach of its middle folds none.
     #[test]
     fn a_radius_larger_than_the_reach_folds_no_edge() {
         let up = AxisStretch::new(Vec3::ZERO, Vec3::Z, 0.0, 40.0).unwrap();
@@ -398,14 +485,14 @@ mod tests {
                         if angle * turned >= std::f64::consts::PI || turned == 0.0 {
                             continue;
                         }
-                        let refused = folded(&up, &[edge], angle);
-                        let back_now = runs_back(edge, &up, angle);
-                        assert_eq!(refused.is_some(), back_now, "{edge:?} {degrees}");
-                        if let Some([_, reach]) = refused {
+                        let refused = folded(&up, edge, angle);
+                        let back_now = runs_back(edge, [true; 2], &up, angle);
+                        assert_eq!(refused, back_now, "{edge:?} {degrees}");
+                        if refused {
                             back += 1;
-                            let fits = 40.0 / reach * 0.9999;
-                            assert_eq!(folded(&up, &[edge], fits), None, "{edge:?} {fits}");
-                            assert!(!runs_back(edge, &up, fits), "{edge:?} {fits}");
+                            let fits = 80.0 / (x + u) * 0.9999;
+                            assert!(!folded(&up, edge, fits), "{edge:?} {fits}");
+                            assert!(!runs_back(edge, [true; 2], &up, fits), "{edge:?} {fits}");
                         } else {
                             on += 1;
                         }
@@ -414,6 +501,84 @@ mod tests {
             }
         }
         assert!(back > 1000 && on > 1000, "{back} {on}");
+    }
+
+    /// The same edges with one end that stays: the check is what the ends show too, at any radius,
+    /// unless the edge runs across the axis.
+    #[test]
+    fn an_edge_beside_a_point_that_stays_folds_at_a_larger_radius() {
+        let up = AxisStretch::new(Vec3::ZERO, Vec3::Z, 0.0, 40.0).unwrap();
+        let places = [-7.0, 0.0, 9.0, 20.0, 35.0, 40.0, 55.0];
+        let (mut far, mut on) = ([0, 0], 0);
+        for (z, w) in places
+            .iter()
+            .flat_map(|&z| places.map(|w| (z, w)))
+            .filter(|(z, w)| z != w)
+        {
+            for (x, u) in [
+                (-30.0, -30.0),
+                (0.0, 0.0),
+                (15.0, 15.0),
+                (30.0, 30.0),
+                (6.0, 15.0),
+            ] {
+                let edge = [Vec3::new(x, 0.0, z), Vec3::new(u, 0.0, w)];
+                for (end, moves) in [[true, false], [false, true]].into_iter().enumerate() {
+                    if edge[end].z <= 0.0 || (w - z).abs() <= 0.5 * edge[0].dist(edge[1]) {
+                        continue;
+                    }
+                    for degrees in (3..=90).step_by(3) {
+                        let angle = f64::from(degrees).to_radians();
+                        let refused = folds(&up, &[edge], moves, angle);
+                        let back = runs_back(edge, moves, &up, angle);
+                        assert_eq!(refused, back, "{edge:?} {moves:?} {degrees}");
+                        if !refused {
+                            on += 1;
+                        } else if 40.0 / angle > (x + u) / 2.0 {
+                            far[end] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(far[0] > 100 && far[1] > 100 && on > 1000, "{far:?} {on}");
+    }
+
+    /// An edge across the plane x = 0 whose other half follows as the mirror image, or half a turn on:
+    /// it folds when the edited end comes to the plane, wherever the stretch starts and ends.
+    #[test]
+    fn an_edge_across_the_mirror_plane_folds_where_its_end_reaches_it() {
+        let mirror = SymmetryMap::Mirror(MirrorPlane::new(Vec3::X, 0.0).unwrap());
+        let axis = CircularAxis::new(Vec3::ZERO, Vec3::Z, 2).unwrap();
+        let maps = [mirror, SymmetryMap::Circular(axis)];
+        let places = [-9.0, 0.0, 6.0, 23.0, 40.0];
+        let (mut back, mut on) = (0, 0);
+        for (from, to) in places
+            .iter()
+            .flat_map(|&from| places.map(|to| (from, to)))
+            .filter(|(from, to)| from != to)
+        {
+            let stretch = AxisStretch::new(Vec3::ZERO, Vec3::X, from, to).unwrap();
+            for (x, z) in [4.0, 15.0, 31.0, 55.0]
+                .iter()
+                .flat_map(|&x| [-45.0, -8.0, 0.0, 19.0, 45.0].map(|z| (x, z)))
+            {
+                let points = [Vec3::new(-x, 0.0, z), Vec3::new(x, 0.0, z)];
+                let edges = |map| {
+                    let (own, symmetry) = (BTreeSet::from([1]), Some((&[1, 0][..], map)));
+                    stretch.turning_edges(&points, [[0, 1]], &own, Some(Vec3::Z), symmetry)
+                };
+                for angle in (1..=9).flat_map(|n| [-0.17, 0.17].map(|step| step * f64::from(n))) {
+                    let reached = stretch.bent(points[1], Vec3::Z, angle).x <= 0.0;
+                    for map in &maps {
+                        let folded = stretch.folded(&edges(map), Some(map), Vec3::Z, angle);
+                        assert_eq!(folded, reached, "{from}..{to} {x} {z} {angle}");
+                    }
+                    *(if reached { &mut back } else { &mut on }) += 1;
+                }
+            }
+        }
+        assert!(back > 100 && on > 1000, "{back} {on}");
     }
 
     /// Controls at x = -40, -10, 10 and 40, joined in a row, and one 10 mm beside the last that is
@@ -438,6 +603,18 @@ mod tests {
         assert_eq!(most(&out, &[2], None, None), 0.25);
         assert_eq!(most(&out, &[3], Some(Vec3::Z), None), 1.0);
         assert_eq!(most(&out, &[4], None, None), 0.0);
+        // The swept one beside x = 40 is not judged.
+        let way = |ids: &[usize]| {
+            let edges = turning(&out, ids, Some(Vec3::Z), None);
+            edges.iter().map(|edge| edge.way).collect::<Vec<_>>()
+        };
+        assert_eq!(way(&[2]), [Some(1.0); 2]);
+        assert_eq!(way(&[3]), [Some(1.0), None]);
+        // It is where the one that stays lies before the stretch, at either end of the edge.
+        for (before, id) in [(stretch(40.0, 41.0), 4), (stretch(40.001, 39.0), 3)] {
+            let edges = turning(&before, &[id], Some(Vec3::Z), None);
+            assert!(edges.last().unwrap().way.is_some());
+        }
         // Mirrored about x = 0 a twist turns both sides the same way, a bend against each other: over
         // 1 mm the middle edge takes nothing of the first and twice the second. So it does with two
         // arms around z.
@@ -459,6 +636,13 @@ mod tests {
                 assert_eq!(most(&short, ids, side, Some((&partners, map))), turn);
             }
         }
+        // A point at the start of the stretch, but for rounding, follows its partner past it.
+        let far = stretch(-10.0 - 1e-14, 10.0);
+        let ids = [0, 1, 2, 3];
+        assert_eq!(
+            most(&far, &ids, Some(Vec3::Z), Some((&partners, &mirror))),
+            2.0
+        );
         // Each pair goes by the one of it that is edited, on whichever side that is, and an edge between
         // two copies by its original.
         let past = stretch(-60.0, -50.0);
@@ -480,7 +664,142 @@ mod tests {
             Some(Vec3::Z),
             Some((&[1, 2, 0], &arms(3))),
         );
-        assert!((largest_turn(&hub) - 2.0 * side).abs() < 1e-12 && !hub[0].carried);
+        assert!((largest_turn(&hub) - 2.0 * side).abs() < 1e-12);
+        // Nor is an edge across the axis judged between two of six arms, which turn about two axes.
+        let six: Vec<_> = (0..6)
+            .map(|k| arms(6).point(Vec3::new(10.0, -2.0, 0.0), k))
+            .collect();
+        let next = [1, 2, 3, 4, 5, 0];
+        let across = stretch(0.0, 10.0).turning_edges(
+            &six,
+            [[0, 1]],
+            &BTreeSet::from([0]),
+            Some(Vec3::Z),
+            Some((&next, &arms(6))),
+        );
+        assert_eq!(across[0].way, None);
+        // It is on both sides of a mirror along the axis, where each side is edited itself.
+        let sides = [[10.0, -20.0], [11.0, -5.0], [10.0, 20.0], [11.0, 5.0]]
+            .map(|[x, y]| Vec3::new(x, y, 0.0));
+        let mirror = SymmetryMap::Mirror(MirrorPlane::new(Vec3::Y, 0.0).unwrap());
+        let across = out.turning_edges(
+            &sides,
+            [[0, 1], [2, 3]],
+            &BTreeSet::from([0, 1, 2, 3]),
+            Some(Vec3::Z),
+            Some((&[2, 3, 0, 1], &mirror)),
+        );
+        assert_eq!(
+            across.iter().map(|edge| edge.way).collect::<Vec<_>>(),
+            [Some(1.0); 2]
+        );
+    }
+
+    /// Rings of twelve controls, 30 degrees apart: the bend turns all arms about the axis of symmetry,
+    /// and the arms that follow lie elsewhere than it would take them by itself. Worked out by hand from
+    /// where the ends come to: the first edge runs across the axis and is not judged, the second runs
+    /// 3.87 mm backwards at 50 degrees.
+    #[test]
+    fn an_edge_between_arms_folds_by_where_the_arm_that_follows_comes_to() {
+        let ring = |r: f64| {
+            (0..12).map(move |k| {
+                let (sin, cos) = crate::det::sin_cos(f64::from(k) * std::f64::consts::FRAC_PI_6);
+                Vec3::new(r * cos, r * sin, 0.0)
+            })
+        };
+        let map = SymmetryMap::Circular(CircularAxis::new(Vec3::ZERO, Vec3::Z, 3).unwrap());
+        let partners: Vec<usize> = (0..12).map(|k| (k + 4) % 12).collect();
+        let own = BTreeSet::from([10, 11, 0, 1]);
+        for (radius, along, side, [from, to], edge, way, given) in [
+            (
+                40.0,
+                Vec3::Y,
+                Vec3::X,
+                [-43.301, 25.0],
+                [9, 10],
+                None,
+                [(40.0, false), (80.0, false)],
+            ),
+            (
+                50.0,
+                Vec3::X,
+                Vec3::Y,
+                [15.0, 50.0],
+                [1, 2],
+                Some(-1.0),
+                [(41.0, false), (50.0, true)],
+            ),
+        ] {
+            let points: Vec<_> = ring(radius).collect();
+            let stretch = AxisStretch::new(Vec3::ZERO, along, from, to).unwrap();
+            let symmetry = Some((&partners[..], &map));
+            let edges = stretch.turning_edges(&points, [edge], &own, Some(side), symmetry);
+            assert_eq!(edges[0].way, way);
+            for (degrees, folds) in given {
+                let folded = stretch.folded(&edges, Some(&map), side, f64::to_radians(degrees));
+                assert_eq!(folded, folds, "{edge:?} {degrees}");
+            }
+        }
+    }
+
+    /// A grid of 20 by 10 mm faces. The corner of its end passes the control beside it when it moves by
+    /// more than those 10 mm, and none when the whole end moves; along the axis none does.
+    #[test]
+    fn a_control_passes_one_that_stays_beside_it_when_it_moves_farther_than_the_edge() {
+        let points = [
+            [0.0, 0.0],
+            [0.0, 10.0],
+            [20.0, 0.0],
+            [20.0, 10.0],
+            [24.0, 0.0],
+        ]
+        .map(|[x, y]| Vec3::new(x, y, 0.0));
+        let edges = [[0, 1], [2, 3], [0, 2], [1, 3]];
+        let stretch = AxisStretch::new(Vec3::ZERO, Vec3::X, 0.0, 20.0).unwrap();
+        let passing = |edges: &[[usize; 2]], ids: &[usize], up: f64| {
+            let edited = ids.iter().copied().collect();
+            stretch.passing_held(&points, edges, &edited, &points.map(|p| p + Vec3::Z * up))
+        };
+        assert_eq!(
+            [
+                passing(&edges, &[3], 9.9),
+                passing(&edges, &[3], 10.1),
+                passing(&edges, &[2], 10.1)
+            ],
+            [0, 1, 1]
+        );
+        assert_eq!(
+            [
+                passing(&edges, &[2, 3], 50.0),
+                passing(&edges, &[0, 3], 50.0)
+            ],
+            [0, 2]
+        );
+        // A shorter edge at the one that stays counts as well, but not one of no length.
+        let shorter = [&edges[..], &[[2, 4]]].concat();
+        assert_eq!(passing(&[&edges[..], &[[3, 3]]].concat(), &[3], 5.0), 0);
+        assert_eq!(
+            [passing(&edges, &[3], 5.0), passing(&shorter, &[3], 5.0)],
+            [0, 1]
+        );
+    }
+
+    /// Half a turn about z takes a bend toward y along: an S. Its middle edge stays level with the ends'
+    /// turns and takes each in full.
+    #[test]
+    fn an_edge_in_the_middle_of_an_s_turns_by_what_each_end_does() {
+        let map = SymmetryMap::Circular(CircularAxis::new(Vec3::ZERO, Vec3::Z, 2).unwrap());
+        let points = [Vec3::X * -40.0, Vec3::X * 40.0];
+        let stretch = AxisStretch::new(Vec3::ZERO, Vec3::X, 0.0, 40.0).unwrap();
+        let most = |side| {
+            let symmetry = Some((&[1, 0][..], &map));
+            let own = BTreeSet::from([1]);
+            largest_turn(&stretch.turning_edges(&points, [[0, 1]], &own, side, symmetry))
+        };
+        assert_eq!(
+            [Some(Vec3::Y), Some(Vec3::Z), None].map(most),
+            [1.0, 2.0, 2.0]
+        );
     }
 
     #[test]

@@ -76,7 +76,7 @@ fn washout_from_the_middle_to_one_tip_turns_both_tips_alike_in_one_undo_step() {
         assert!(near(now[at(x, y)], turned), "({x}, {y}) went to {:?}", now[at(x, y)]);
     }
     // Two rows of two points a side; the points on the axis and in the middle stay.
-    assert_eq!(reply["deform"], json!({"from":0.0,"to":40.0,"moved":8,"held":0,"edge_turn":15.0}));
+    assert_eq!(reply["deform"], json!({"from":0.0,"to":40.0,"moved":8,"held":0,"edge_turn":15.0,"passing_held":0}));
     let schema = output_schema_for::<params::Reply>();
     assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
     form(&s).symmetry.as_ref().unwrap().validate_reflection(&form(&s).cage).unwrap();
@@ -103,7 +103,7 @@ fn an_omitted_range_is_that_of_the_points_and_starts_at_a_mirror_across_the_axis
     let row = [id(&s, [20.0, -10.0, 0.0]), id(&s, [20.0, 10.0, 0.0])];
     let reply = deform(&mut s, json!({"type":"twist","axis":0,"angle":60,"vertices":row}));
     // The rows beside it stay, so its edges take all 30.
-    assert_eq!(reply["deform"], json!({"from":0.0,"to":40.0,"moved":4,"held":0,"edge_turn":30.0,"rows":4}));
+    assert_eq!(reply["deform"], json!({"from":0.0,"to":40.0,"moved":4,"held":0,"edge_turn":30.0,"rows":4,"passing_held":0}));
     assert!(near(form(&s).control_positions()[row[1]], [20.0, 8.660254038, 5.0]));
 }
 
@@ -122,7 +122,7 @@ fn an_omitted_range_grows_towards_the_side_that_is_selected() {
         let to = if xs.contains(&-40.0) { -40.0 } else { 40.0 };
         let reply = deform(&mut s, json!({"type":"twist","axis":0,"angle":30,"vertices":given}));
         // Alone, the tip turns against the row that stays.
-        let mut told = json!({"from":0.0,"to":to,"moved":moved,"held":0,"edge_turn":15.0});
+        let mut told = json!({"from":0.0,"to":to,"moved":moved,"held":0,"edge_turn":15.0,"passing_held":0});
         if xs.len() == 1 {
             (told["edge_turn"], told["rows"]) = (json!(30.0), json!(2));
         }
@@ -133,7 +133,7 @@ fn an_omitted_range_grows_towards_the_side_that_is_selected() {
     let mut s = wing();
     let (tip, given) = (id(&s, [-40.0, 10.0, 0.0]), rows(&s, &[-40.0]));
     let reply = deform(&mut s, json!({"type":"twist","axis":0,"angle":30,"vertices":given}));
-    assert_eq!(reply["deform"], json!({"from":40.0,"to":-40.0,"moved":2,"held":0,"edge_turn":30.0,"rows":2}));
+    assert_eq!(reply["deform"], json!({"from":40.0,"to":-40.0,"moved":2,"held":0,"edge_turn":30.0,"rows":2,"passing_held":0}));
     assert!(near(form(&s).control_positions()[tip], [-40.0, 8.660254038, 5.0]));
 }
 
@@ -468,7 +468,7 @@ fn a_bend_lifts_both_sides_of_a_symmetric_wing() {
         let steps = undo(&s);
         let reply = deform(&mut s, json!({"type":"bend","axis":0,"direction":2,"from":0,"to":40,"angle":angle,"vertices":arm}));
         // Four rows of three points; the middle one stays.
-        assert_eq!(reply["deform"], json!({"from":0.0,"to":40.0,"moved":12,"held":0,"edge_turn":45.0,"rows":6}));
+        assert_eq!(reply["deform"], json!({"from":0.0,"to":40.0,"moved":12,"held":0,"edge_turn":45.0,"rows":6,"passing_held":0}));
         let now = form(&s).control_positions();
         for ((id, y), [x, z]) in ids.into_iter().zip([10.0, *left, 10.0, *left]).zip([
             [25.464791, 25.464791],
@@ -520,7 +520,7 @@ fn a_bend_that_folds_the_form_is_refused_with_an_angle_that_fits() {
         // As from the panel, whose angle has been radians.
         let refused = refusal(&mut s, bend(77.0 * sign + 1e-10));
         let why = format!(
-            "the Form would fold: it reaches 30.000 mm toward the centre of the bend, whose radius at {} degrees is 29.764 mm. An angle of {} degrees fits. A longer range or another direction may help",
+            "the Form would fold: at {} degrees an edge would run backwards. An angle of {} degrees is accepted. A longer range, another direction or moving the points beside it too may help",
             77.0 * sign,
             76.3 * sign
         );
@@ -528,13 +528,12 @@ fn a_bend_that_folds_the_form_is_refused_with_an_angle_that_fits() {
         deform(&mut s, bend(76.3 * sign));
         s.execute("form.prototype.undo", &json!({})).unwrap();
     }
-    // Where the angle that fits rounds down to none, none is named: 0.1 mm over 1000 mm of reach.
+    // Where the accepted angle rounds down to none, none is named: 0.1 mm over 1000 mm of reach.
     let mut plate = Session::default();
     plate.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[0.1,2000,2000],"segments":[1,1,1],"levels":1})).unwrap();
     let refused = refusal(&mut plate, json!({"type":"bend","axis":0,"direction":2,"angle":1}));
-    assert!(refused.ends_with("whose radius at 1 degrees is 5.730 mm. A longer range or another direction may help"), "{refused}");
-    // Only edges between points it moves count: the lower ones lie away from the centre, and with
-    // the upper tip frozen no edge up there turns.
+    assert!(refused.ends_with("would run backwards. A longer range, another direction or moving the points beside it too may help"), "{refused}");
+    // Only edges it turns count: the lower ones lie away from the centre.
     let row = |s: &Session, z: f64| [[20.0, 30.0, z], [40.0, 30.0, z], [20.0, -30.0, z], [40.0, -30.0, z]].map(|at| id(s, at));
     let (lower, upper) = (row(&s, -30.0), row(&s, 30.0));
     let mut some = bend(90.0);
@@ -543,9 +542,35 @@ fn a_bend_that_folds_the_form_is_refused_with_an_angle_that_fits() {
     some["vertices"] = json!(lower);
     deform(&mut s, some.clone());
     s.execute("form.prototype.undo", &json!({})).unwrap();
-    s.execute("form.prototype.freeze", &json!({"vertices":[upper[1], upper[3]]})).unwrap();
-    some["vertices"] = json!(upper);
-    deform(&mut s, some);
+    // The upper tip alone comes to the row 20 mm before it, which stays, where
+    // tan(a / 2) (40 / a - 30) = 10, and the lower row at x = 20 to the tip after it, where
+    // tan(a / 4) (40 / a + 30) = 20: at a = 39.741 and 71.417 degrees.
+    for (given, angle, fits) in [
+        ([upper[1], upper[3]], 80.0, 39.7),
+        ([upper[1], upper[3]], -50.0, 0.0),
+        ([upper[1], upper[3]], 50.0, 39.7),
+        ([lower[0], lower[2]], 75.0, 71.4),
+    ] {
+        (some["vertices"], some["angle"]) = (json!(given), json!(angle));
+        if fits > 0.0 {
+            let refused = refusal(&mut s, some.clone());
+            assert!(
+                refused.starts_with(&format!(
+                    "the Form would fold: at {angle} degrees an edge would run backwards. An angle of {fits} degrees is accepted. "
+                )),
+                "{refused}"
+            );
+            some["angle"] = json!(fits);
+        }
+        deform(&mut s, some.clone());
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+    }
+    // A frozen root where the bend begins stays there anyway: the edges from it fold as before.
+    let mut s = block([80.0, 60.0, 60.0]);
+    let root = [[0.0, 30.0, 30.0], [0.0, -30.0, 30.0], [0.0, 30.0, -30.0], [0.0, -30.0, -30.0]].map(|at| id(&s, at));
+    s.execute("form.prototype.freeze", &json!({"vertices":root})).unwrap();
+    let refused = refusal(&mut s, json!({"type":"bend","axis":0,"direction":2,"from":0,"to":20,"angle":45}));
+    assert!(refused.starts_with("the Form would fold"), "{refused}");
 }
 
 /// The surface of the box of 80 by 60 by 60 mm ends at (35, 15, 15), but its cage reaches 30 mm to the
@@ -558,7 +583,7 @@ fn a_bend_of_the_surface_points_folds_where_the_cage_does() {
     let bend = |angle: f64| json!({"type":"bend","axis":0,"direction":2,"from":0,"to":35,"angle":angle,"points":"surface"});
     for angle in [80.0, 90.0, 100.0] {
         let refused = refusal(&mut s, bend(angle));
-        assert!(refused.starts_with("the Form would fold: it reaches 30.000 mm") && refused.contains("An angle of 66.8 degrees fits."), "{refused}");
+        assert!(refused.starts_with("the Form would fold") && refused.contains("An angle of 66.8 degrees is accepted."), "{refused}");
     }
     deform(&mut s, bend(60.0));
     let tip = form(&s).surface.vertices[corner];
@@ -568,22 +593,21 @@ fn a_bend_of_the_surface_points_folds_where_the_cage_does() {
 /// Mirrored boxes without a row in their middle: a bend turns the two ends of their long edges against
 /// each other, 88 degrees at 44. Over 40 mm the radius is 52.087 mm, and 40 / 60 of a radian are
 /// 38.197 degrees. Over 20 mm it is 26.044 mm: the ends come to 0.865 mm past the mirror plane, though
-/// neither half of the edge runs backwards by itself; 20 / 48 of a radian are 23.873 degrees.
+/// neither half of the edge runs backwards by itself. They come to it at 43.071 degrees,
+/// where tan a (48 - 20 / a) = 20.
 #[test]
 fn an_edge_across_the_mirror_plane_folds_as_a_whole() {
-    for (height, to, fits) in [(120, 40, 38.1), (96, 20, 23.8)] {
+    for (height, to, fits) in [(120, 40, 38.1), (96, 20, 43.0)] {
         let mut s = Session::default();
         s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[80,60,height],"segments":[1,1,1],"levels":1})).unwrap();
         s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
         let right: Vec<usize> = form(&s).control_positions().iter().enumerate().filter(|(_, p)| p.x > 0.0).map(|(id, _)| id).collect();
         let bend = |angle: f64, ids: &[usize]| json!({"type":"bend","axis":0,"direction":2,"from":0,"to":to,"angle":angle,"vertices":ids});
         for ids in [&[][..], right.as_slice()] {
-            // Where both stand against an angle, the one that fits heeds both.
-            for (angle, why) in
-                [(44.0, format!("the Form would fold: it reaches {}.000 mm", height / 2)), (60.0, "one edge would turn by 120 degrees".into())]
-            {
+            // Where both stand against an angle, the accepted one heeds both.
+            for (angle, why) in [(44.0, "the Form would fold: at 44 degrees"), (60.0, "one edge would turn by 120 degrees")] {
                 let refused = refusal(&mut s, bend(angle, ids));
-                assert!(refused.starts_with(&why) && refused.contains(&format!("An angle of {fits} degrees fits.")), "{refused}");
+                assert!(refused.starts_with(why) && refused.contains(&format!("An angle of {fits} degrees is accepted.")), "{refused}");
             }
             deform(&mut s, bend(fits, ids));
             s.execute("form.prototype.undo", &json!({})).unwrap();
@@ -625,10 +649,7 @@ fn an_inserted_edge_adds_rows_and_hides_no_fold() {
     let mut s = block([80.0, 60.0, 60.0]);
     insert_edges(&mut s, |p| p.z < 0.0 && (-1.0..21.0).contains(&p.x));
     let refused = refusal(&mut s, json!({"type":"bend","axis":0,"direction":2,"from":0,"to":20,"angle":60}));
-    assert!(
-        refused.starts_with("the Form would fold: it reaches 22.500 mm") && refused.contains("is 19.099 mm. An angle of 50.9 degrees fits."),
-        "{refused}"
-    );
+    assert!(refused.starts_with("the Form would fold") && refused.contains("An angle of 50.9 degrees is accepted."), "{refused}");
 }
 
 /// A box of 400 by 40 by 8 mm in `rows` along X, mirrored about its middle or not.
@@ -683,14 +704,73 @@ fn an_edge_that_turns_too_far_is_told_and_then_refused() {
         let mut given = given(kind, range, angle);
         let mut s = boxed(rows, mirrored);
         let why = format!(
-            "one edge would turn by {turn} degrees, and from 90 on the Form collapses there: spread the change over at least {needed} rows of faces between From and To, all moving and of even length (Insert Edge adds rows). An angle of {fits} degrees fits."
+            "one edge would turn by {turn} degrees; from 90 on the Form collapses. An angle of {fits} degrees is accepted. The whole angle needs at least {needed} equally long rows of faces between From and To, all moving (Insert Edge)."
         );
         assert_eq!(refusal(&mut s, given.clone()), why);
         given["angle"] = json!(fits);
         deform(&mut s, given);
     }
+    // Half a turn about Y keeps the mirror, but no smaller angle does: none is named.
+    let refused = refusal(&mut boxed(4, true), json!({"type":"twist","axis":1,"angle":180}));
+    assert!(refused.starts_with("this breaks the Form's symmetry: ") && !refused.contains("accepted"), "{refused}");
     let told = deform(&mut boxed(1, false), json!({"type":"taper","axis":0,"scale":0.5}))["deform"].clone();
-    assert_eq!(told, json!({"from":-200.0,"to":200.0,"moved":4,"held":0,"edge_turn":0.0}));
+    assert_eq!(told, json!({"from":-200.0,"to":200.0,"moved":4,"held":0,"edge_turn":0.0,"passing_held":0}));
+}
+
+/// A corner of the tip turned by a goes 20 sin(a / 2), the 10 mm of its edge at 60 degrees, and by a
+/// taper to a scale k 10 (1 - k). The whole tip moves with nothing beside it that stays.
+#[test]
+fn a_point_that_passes_one_of_its_row_that_stays_is_counted() {
+    let mut s = sheet(80.0, 20.0, [4, 2]);
+    let tip = [-10.0, 0.0, 10.0].map(|y| id(&s, [40.0, y, 0.0]));
+    for (ids, given, passing) in [
+        (&tip[2..], json!({"type":"twist","angle":59}), 0),
+        (&tip[2..], json!({"type":"twist","angle":-61}), 1),
+        (&tip[2..], json!({"type":"taper","scale":1.9}), 0),
+        (&tip[2..], json!({"type":"taper","scale":2.1}), 1),
+        (&tip[..], json!({"type":"twist","angle":61}), 0),
+    ] {
+        let mut given = given;
+        (given["axis"], given["from"], given["to"], given["vertices"]) = (json!(0), json!(0), json!(40), json!(ids));
+        assert_eq!(deform(&mut s, given.clone())["deform"]["passing_held"], json!(passing), "{given}");
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+    }
+    // The control point goes half as far again as its surface point: 9.7 mm at 50 degrees, 11.4 at 59.
+    for (angle, passing) in [(50, 0), (59, 1)] {
+        let given = json!({"type":"twist","axis":0,"angle":angle,"from":0,"to":40,"vertices":tip[2..],"points":"surface"});
+        assert_eq!(deform(&mut s, given)["deform"]["passing_held"], json!(passing), "{angle}");
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+    }
+    // Nor beside the partner of the point on the axis, which is selected and has nowhere to go.
+    s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+    let whole = json!({"type":"twist","axis":0,"angle":61,"from":0,"to":40,"vertices":tip});
+    assert_eq!(deform(&mut s, whole)["deform"]["passing_held"], json!(0));
+    // But beside one whose partner is selected before From and takes nothing along: two corners of the
+    // section go 2 * 21.2 sin 60 = 36.7 mm past the one that stays, on edges of 30.
+    s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[80,30,30],"segments":[1,1,1],"levels":1})).unwrap();
+    s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+    let stays = id(&s, [-40.0, 15.0, 15.0]);
+    let others: Vec<_> = (0..8).filter(|&id| id != stays).collect();
+    let given = json!({"type":"twist","axis":0,"angle":120,"from":40,"to":20,"vertices":others});
+    assert_eq!(deform(&mut s, given)["deform"]["passing_held"], json!(2));
+    // One end of a row goes 21 mm on edges of 20. Alone it passes the other end, which a mirror along the
+    // axis takes along.
+    let mut s = sheet(80.0, 20.0, [4, 1]);
+    let end = id(&s, [40.0, 10.0, 0.0]);
+    let given = json!({"type":"taper","axis":0,"scale":3.1,"from":0,"to":40,"vertices":[end]});
+    assert_eq!(deform(&mut s, given.clone())["deform"]["passing_held"], json!(1));
+    s.execute("form.prototype.undo", &json!({})).unwrap();
+    s.execute("form.prototype.symmetry", &json!({"axis":1})).unwrap();
+    assert_eq!(deform(&mut s, given)["deform"]["passing_held"], json!(0));
+    // On a slanted box the edges between two rows of the cage run along the axis, but not all of those
+    // between the surface points: two of these pass one that stays.
+    s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[80,160,80],"segments":[2,1,1],"levels":1})).unwrap();
+    let points = form(&s).control_positions();
+    let slanted: Vec<_> = points.iter().map(|p| [p.x + 2.0 * p.y, p.y, p.z]).collect();
+    s.execute("form.prototype.set_vertices", &json!({"vertices":(0..points.len()).collect::<Vec<_>>(),"positions":slanted})).unwrap();
+    let end: Vec<_> = (0..points.len()).filter(|&id| points[id].x > 1.0).collect();
+    let given = json!({"type":"taper","axis":0,"scale":3,"from":20,"to":40,"vertices":end,"points":"surface"});
+    assert_eq!(deform(&mut s, given)["deform"]["passing_held"], json!(2));
 }
 
 /// A whole turn closes a sheet of eight faces to a ring, 45 degrees each: its end comes back to where
@@ -736,17 +816,18 @@ fn a_frozen_point_stays_where_all_others_move_alike() {
     let mut s = wing();
     let (frozen, beside) = (id(&s, [40.0, 10.0, 0.0]), id(&s, [40.0, -10.0, 0.0]));
     s.execute("form.prototype.freeze", &json!({"vertices":[frozen]})).unwrap();
-    // Its edge along the wing takes all of the turn. Ten points lie off the axis, one of them frozen.
-    let told = |moved, turn: f64| json!({"from":-60.0,"to":-50.0,"moved":moved,"held":1,"edge_turn":turn});
-    let turned = |moved| {
-        let mut told = told(moved, 60.0);
+    // Its edge along the wing takes all of the turn. Ten points lie off the axis, one of them frozen,
+    // and only the bend moves the one beside it on the axis past it.
+    let told = |moved, turn: f64, passing| json!({"from":-60.0,"to":-50.0,"moved":moved,"held":1,"edge_turn":turn,"passing_held":passing});
+    let turned = |moved, passing| {
+        let mut told = told(moved, 60.0, passing);
         told["rows"] = json!(4);
         told
     };
     for (mut given, to, reply) in [
-        (json!({"type":"twist","angle":60}), [40.0, -5.0, -8.660254038], turned(9)),
-        (json!({"type":"taper","scale":0.5}), [40.0, -5.0, 0.0], told(9, 0.0)),
-        (json!({"type":"bend","direction":2,"angle":60}), [-6.730066, -10.0, 82.716935], turned(14)),
+        (json!({"type":"twist","angle":60}), [40.0, -5.0, -8.660254038], turned(9, 0)),
+        (json!({"type":"taper","scale":0.5}), [40.0, -5.0, 0.0], told(9, 0.0, 0)),
+        (json!({"type":"bend","direction":2,"angle":60}), [-6.730066, -10.0, 82.716935], turned(14, 1)),
     ] {
         (given["axis"], given["from"], given["to"]) = (json!(0), json!(-60), json!(-50));
         assert_eq!(deform(&mut s, given.clone())["deform"], reply);

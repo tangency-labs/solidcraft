@@ -256,27 +256,50 @@ pub fn with_images(
     Ok(out)
 }
 
-/// The `turns` of some controls, each about its direction by its length, with those of their copies: as
-/// in [`with_images`] the copy that turns takes the others along. A mirror turns the other way about
-/// the direction's image.
+/// Where a control goes along: the control that leads it, the steps of the symmetry from there, and
+/// its turn, about its direction by its length. One that leads itself takes no step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Led {
+    pub lead: usize,
+    pub steps: usize,
+    pub turn: Vec3,
+}
+
+/// The `turns` of some controls with those of their copies: as in [`with_images`] the first copy that
+/// turns takes along those that do not. A mirror turns the other way about the direction's image.
 pub(crate) fn turns_with_images(
-    partners: &[usize],
-    map: &SymmetryMap,
+    symmetry: Option<(&[usize], &SymmetryMap)>,
     turns: &BTreeMap<usize, Vec3>,
-) -> BTreeMap<usize, Vec3> {
-    let mut out = turns.clone();
+) -> BTreeMap<usize, Led> {
+    let alone = |(&lead, &turn)| {
+        (
+            lead,
+            Led {
+                lead,
+                steps: 0,
+                turn,
+            },
+        )
+    };
+    let mut out: BTreeMap<_, _> = turns.iter().map(alone).collect();
+    let Some((partners, map)) = symmetry else {
+        return out;
+    };
     for copies in groups(partners).filter(|copies| copies.len() > 1) {
-        let turning = |(k, v): (usize, &usize)| {
-            Some((k, *turns.get(v)?)).filter(|(_, turn)| *turn != Vec3::ZERO)
-        };
-        let Some((lead, turn)) = copies.iter().enumerate().find_map(turning) else {
+        // Rounding may leave a copy at the start of the stretch a trace of a turn.
+        let turns_itself = |v: &usize| turns.get(v).is_some_and(|turn| turn.len() > EPS);
+        let turning =
+            |(k, v): (usize, &usize)| Some((k, *v, *turns.get(v).filter(|_| turns_itself(v))?));
+        let Some((first, lead, turn)) = copies.iter().enumerate().find_map(turning) else {
             continue;
         };
-        out.extend(copies.iter().enumerate().map(|(k, &v)| {
-            let steps = k + map.order() - lead;
+        let led = copies.iter().enumerate().filter(|(_, v)| !turns_itself(v));
+        out.extend(led.map(|(k, &v)| {
+            let steps = (k + map.order() - first) % map.order();
             let image = map.vector(turn, steps);
-            let mirrored = matches!(map, SymmetryMap::Mirror(_)) && steps % 2 == 1;
-            (v, if mirrored { -image } else { image })
+            let mirrored = matches!(map, SymmetryMap::Mirror(_)) && steps == 1;
+            let turn = if mirrored { -image } else { image };
+            (v, Led { lead, steps, turn })
         }));
     }
     out

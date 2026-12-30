@@ -10,6 +10,7 @@
 //! the middle to one tip turns both tips. Where two partners would move to places that are no images
 //! of each other the edit would take their mean, which flattens a twist without a word: that is
 //! refused instead.
+use super::edit_curve::with_partners;
 use super::{edit_with_derived_fit, form, params, parse, shown_axis};
 use crate::forms_prototype::Form;
 use crate::params::bad;
@@ -48,10 +49,13 @@ fn own_points(form: &Form, surface: bool) -> Vec<Vec3> {
 /// ends of `vertices` (every point when empty), of the surface points or of the control points.
 /// While a tool previews, those of the Form the tool started from.
 pub fn deform_stretch(s: &Session, axis: Option<usize>, line: Option<&Value>, vertices: &[usize], surface: bool) -> Result<[f64; 2]> {
-    let line = line.map(|line| AxisLine(line.clone()));
-    let (origin, direction) = shown_axis(s, axis, line.as_ref(), CMD)?;
-    let form = s.forms_prototype.as_deref().ok_or_else(|| refused("create a Form first"))?;
-    stretch_of(form.tool_original.as_deref().unwrap_or(form), vertices, origin, direction, surface)
+    let form = s.forms_prototype.as_deref().ok_or_else(|| refused("create a Form first"))?.before_tool();
+    let (origin, direction) = match (axis, line) {
+        // Not as previewed: a preview that turns the whole Form turns its axes too.
+        (Some(axis), None) => form.own_axis(axis)?,
+        _ => shown_axis(s, axis, line.map(|line| AxisLine(line.clone())).as_ref(), CMD)?,
+    };
+    stretch_of(form, vertices, origin, direction, surface)
 }
 fn stretch_of(form: &Form, vertices: &[usize], origin: Vec3, direction: Vec3, surface: bool) -> Result<[f64; 2]> {
     let map = form.symmetry.as_ref().map(|symmetry| symmetry.map()).transpose().map_err(refused)?;
@@ -85,46 +89,68 @@ type Map = Box<dyn Fn(Vec3) -> Vec3>;
 type Turn = (f64, Option<Vec3>);
 
 /// What one edge of the Form takes of a `turn` of the points `ids`: the degrees it turns by, and for an
-/// even shape the rows of faces the change needs, where it has fewer. The edges are those of the
-/// control points, on a refined Form the visible ones, also where surface points lead: the control
-/// points follow them. Refused where an edge would collapse, or where a bend would fold the Form.
-fn turn_per_edge(form: &Form, stretch: AxisStretch, ids: &BTreeSet<usize>, (degrees, side): Turn) -> Result<(f64, Option<usize>)> {
+/// even shape the rows of faces the change needs, where it has fewer. The `edges` are
+/// those of the control points, also where surface points lead: the control points follow them.
+/// Refused where an edge would collapse, or where a bend would fold the Form. The refusal names an
+/// angle that is accepted, or says why even that one is not: `keeps` refuses it.
+fn turn_per_edge(
+    form: &Form,
+    edges: &[[usize; 2]],
+    stretch: AxisStretch,
+    ids: &BTreeSet<usize>,
+    (degrees, side): Turn,
+    keeps: impl Fn(f64) -> Result<()>,
+) -> Result<(f64, Option<usize>)> {
     let map = form.symmetry.as_ref().map(|symmetry| symmetry.map()).transpose().map_err(refused)?;
     let symmetry = form.symmetry.as_ref().zip(map.as_ref()).map(|(symmetry, map)| (symmetry.partners.as_slice(), map));
-    let edges = form.surface.boundaries.iter().map(|(edge, _)| *edge);
-    let edges = stretch.turning_edges(&form.cage.points, edges, ids, side, symmetry);
+    let edges = stretch.turning_edges(&form.cage.points, edges.iter().copied(), ids, side, symmetry);
     let part = largest_turn(&edges);
     let turn = degrees.abs() * part;
     // Never one: an edge across a mirror plane, which turns from both ends, needs more also below 15.
     let rows = ((degrees.abs() / EVEN - EPS).ceil() as usize).max(2);
-    let folded = |degrees: f64| side.and_then(|side| stretch.folded(&edges, side, degrees.to_radians()));
-    // Down to the next 0.1 degrees below the first angle that does not fit, which may come out a hair high.
-    let fitting = |limit: f64| match ((limit * 10.0 - EPS).ceil() - 1.0) / 10.0 * degrees.signum() {
-        0.0 => String::new(),
-        fits => format!(" An angle of {fits} degrees fits."),
+    let folded = |degrees: f64| side.is_some_and(|side| stretch.folded(&edges, map.as_ref(), side, degrees.to_radians()));
+    let fitting = |mut limit: f64| -> Result<String> {
+        loop {
+            // Down to the next 0.1 degrees below the first angle that does not fit, which may come out a hair high.
+            let fits = ((limit * 10.0 - EPS).ceil() - 1.0) / 10.0;
+            if fits <= 0.0 {
+                return Ok(String::new());
+            }
+            if !folded(fits * degrees.signum()) {
+                let fits = fits * degrees.signum();
+                // Half a turn may keep a symmetry that no smaller angle does.
+                keeps(fits)?;
+                return Ok(format!(" An angle of {fits} degrees is accepted."));
+            }
+            // Halve down to where the fold begins.
+            let mut fine = 0.0;
+            limit = fits;
+            for _ in 0..30 {
+                let half = (fine + limit) / 2.0;
+                *(if folded(half * degrees.signum()) { &mut limit } else { &mut fine }) = half;
+            }
+        }
     };
     if turn >= COLLAPSED - EPS {
-        let limit = COLLAPSED / part;
-        let limit = folded(limit.copysign(degrees)).map_or(limit, |[radius, farthest]| limit * radius / farthest);
         return Err(refused(format!(
-            "one edge would turn by {} degrees, and from {COLLAPSED} on the Form collapses there: spread the change over at least {rows} rows of faces between From and To, all moving and of even length (Insert Edge adds rows).{}",
+            "one edge would turn by {} degrees; from {COLLAPSED} on the Form collapses.{} The whole angle needs at least {rows} equally long rows of faces between From and To, all moving (Insert Edge).",
             (turn * 10.0).round() / 10.0,
-            fitting(limit)
+            fitting(COLLAPSED / part)?
         )));
     }
-    if let Some([radius, farthest]) = folded(degrees) {
+    if folded(degrees) {
         return Err(refused(format!(
-            "the Form would fold: it reaches {farthest:.3} mm toward the centre of the bend, whose radius at {} degrees is {radius:.3} mm.{} A longer range or another direction may help",
+            "the Form would fold: at {} degrees an edge would run backwards.{} A longer range, another direction or moving the points beside it too may help",
             // An angle from the panel has been radians.
             (degrees * 1e6).round() / 1e6,
-            fitting(degrees.abs() * radius / farthest)
+            fitting(degrees.abs())?
         )));
     }
     Ok((turn, (turn > EVEN + EPS).then_some(rows)))
 }
 
-/// The change `args` ask for along `stretch`, and how it turns the points; Taper does not.
-fn change(args: &params::Deform, stretch: AxisStretch) -> Result<(Map, Option<Turn>)> {
+/// The change `args` ask for along `stretch`, by `degrees`, and how it turns the points; Taper does not.
+fn change(args: &params::Deform, stretch: AxisStretch, degrees: f64) -> Result<(Map, Option<Turn>)> {
     use params::DeformType::{Bend, Taper, Twist};
     let (kind, takes): (_, &[&str]) = match args.kind {
         Twist => ("twist", &["angle"]),
@@ -135,7 +161,6 @@ fn change(args: &params::Deform, stretch: AxisStretch) -> Result<(Map, Option<Tu
     if let Some((name, _)) = given.iter().find(|(name, given)| *given && !takes.contains(name)) {
         return Err(bad(CMD, format!("`{name}` does not go with `type` {kind}")));
     }
-    let degrees = args.angle.unwrap_or(0.0);
     let angle = degrees.to_radians();
     Ok(match args.kind {
         Twist => {
@@ -190,12 +215,14 @@ pub(super) fn deform(s: &mut Session, p: &Value) -> Result<Value> {
     let held = given - ids.len();
 
     let points = own_points(form, surface);
-    let (map, turn) = change(&args, stretch)?;
-    let mut places: BTreeMap<usize, Vec3> = ids.iter().filter_map(|&id| Some((id, map(*points.get(id)?)))).collect();
-    if let Some(symmetry) = &form.symmetry {
+    // Where the change by `degrees` takes the points, and with symmetry their partners.
+    let placed = |degrees: f64| {
+        let (map, turn) = change(&args, stretch, degrees)?;
+        let places: BTreeMap<usize, Vec3> = ids.iter().filter_map(|&id| Some((id, map(*points.get(id)?)))).collect();
+        let Some(symmetry) = &form.symmetry else { return Ok((places, turn)) };
         symmetry.validate(&form.cage).map_err(refused)?;
         let map = symmetry.map().map_err(refused)?;
-        places = with_images(&points, &symmetry.partners, &map, &places, PARTNER_TOLERANCE).map_err(|torn| {
+        let places = with_images(&points, &symmetry.partners, &map, &places, PARTNER_TOLERANCE).map_err(|torn| {
             let what = match torn {
                 Torn::Copies => "a point and its partner would move to places that do not match",
                 Torn::Fixed => "a point on the mirror plane or axis would leave it",
@@ -203,7 +230,9 @@ pub(super) fn deform(s: &mut Session, p: &Value) -> Result<Value> {
             let other = if matches!(args.kind, params::DeformType::Bend) { "axis, direction or range" } else { "axis or range" };
             refused(format!("this breaks the Form's symmetry: {what}. Choose another {other}, or turn symmetry off"))
         })?;
-    }
+        Ok((places, turn))
+    };
+    let (mut places, turn) = placed(args.angle.unwrap_or(0.0))?;
     let moves = |id: &usize, to: &Vec3| points.get(*id).is_some_and(|from| from.dist(*to) > EPS);
     let moved = places.iter().filter(|(id, to)| moves(id, to)).count();
     if moved == 0 {
@@ -216,7 +245,13 @@ pub(super) fn deform(s: &mut Session, p: &Value) -> Result<Value> {
         };
         return Err(refused(format!("nothing moves: {still}")));
     }
-    let (edge_turn, rows) = turn.map_or(Ok((0.0, None)), |turn| turn_per_edge(form, stretch, &ids, turn))?;
+    // On a refined Form the visible edges.
+    let edges: Vec<_> = form.surface.boundaries.iter().map(|(edge, _)| *edge).collect();
+    let (edge_turn, rows) =
+        turn.map_or(Ok((0.0, None)), |turn| turn_per_edge(form, &edges, stretch, &ids, turn, |degrees| placed(degrees).map(drop)))?;
+    // A partner goes along where the change reaches its point, also one on the axis, which stays.
+    let reached = ids.iter().filter(|&&id| points.get(id).is_some_and(|p| stretch.share(*p) > EPS));
+    let (before, edited) = (form.cage.points.clone(), &with_partners(form, reached) | &ids);
     // Surface points, but for those of a Form Surface, and all points of a refined Form are solved
     // for, and that edit limits how many points it takes. The points that stay are held by it.
     let solved = (surface && form.profile.is_none()) || form.hierarchy.is_some();
@@ -233,7 +268,12 @@ pub(super) fn deform(s: &mut Session, p: &Value) -> Result<Value> {
             let out = if form.hierarchy.is_none() { ". Control points need no solve: turn Move control points on (`points`: control)" } else { "" };
             refused(format!("{e}; {moved} points would move and {} would be held{out}", ids.len() - moved))
         })?;
+    // The control points shape the surface, also where surface points lead: those can pass as well.
+    let mut passing_held = stretch.passing_held(&before, &edges, &edited, &form.cage.points);
+    if surface {
+        passing_held = passing_held.max(stretch.passing_held(&points, &edges, &edited, &own_points(form, true)));
+    }
     let mut reply = form.inspect();
-    reply["deform"] = json!(params::DeformReply { from, to, moved, held, edge_turn, rows });
+    reply["deform"] = json!(params::DeformReply { from, to, moved, held, edge_turn, rows, passing_held });
     Ok(reply)
 }

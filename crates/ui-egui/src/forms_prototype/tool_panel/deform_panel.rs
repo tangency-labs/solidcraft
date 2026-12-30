@@ -47,9 +47,10 @@ impl Inputs {
         inputs
     }
     /// The last of the Form's own axes square to the axis, else the last. Not the normal
-    /// of a mirror plane, to which a mirrored Form cannot bend.
+    /// of a mirror plane, to which a mirrored Form cannot bend. The axes are those without the preview,
+    /// which may turn the whole Form.
     fn fill_direction(&mut self, app: &SolveApp) {
-        let Some(form) = app.session.forms_prototype.as_ref() else { return };
+        let Some(form) = app.session.forms_prototype.as_ref().map(|form| form.before_tool()) else { return };
         let own = |axis| form.own_axis(axis).ok().map(|(_, direction)| direction);
         let axis = if self.axis == NAMED {
             let named = self.names.get(self.name);
@@ -82,6 +83,11 @@ impl Inputs {
 fn steep(app: &SolveApp, report: &serde_json::Value) -> Option<String> {
     let (turn, rows) = (report["edge_turn"].as_f64()?, report["rows"].as_u64()?);
     Some(tr!(app, "forms.deform.steep", degrees = &format!("{turn:.1}"), count = &rows.to_string()))
+}
+/// What to say where points move past points of their row that stay.
+fn beside(app: &SolveApp, report: &serde_json::Value) -> Option<String> {
+    let count = report["passing_held"].as_u64().filter(|&count| count > 0)?;
+    Some(tr!(app, "forms.deform.beside", count = &count.to_string()))
 }
 pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     let invalid = || tr!(app, "forms.prototype.invalid_number").to_owned();
@@ -156,8 +162,10 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if let Some(held) = shown_report(state).and_then(|report| report["held"].as_u64()).filter(|&held| held > 0) {
         show_lines(ui, vec![(tr!(app, "forms.interpolate.held", count = &held.to_string()), false)]);
     }
-    if let Some(steep) = shown_report(state).and_then(|report| steep(app, report)) {
-        show_lines(ui, vec![(steep, false)]);
+    for notice in [steep, beside] {
+        if let Some(line) = shown_report(state).and_then(|report| notice(app, report)) {
+            show_lines(ui, vec![(line, false)]);
+        }
     }
     state.deform = Some(inputs);
 }
@@ -250,7 +258,10 @@ mod tests {
             let line = steep(&app, shown_report(&state).unwrap());
             assert_eq!(line.is_some(), said.is_some(), "{line:?}");
             if let (Some(line), Some(turn)) = (line, said) {
-                assert!(line.contains(turn) && line.contains("at least 3 rows") && line.contains(tr!(app, "forms.prototype.insert_edge")), "{line}");
+                assert!(
+                    line.contains(turn) && line.contains("at least 3 equally long rows") && line.contains(tr!(app, "forms.prototype.insert_edge")),
+                    "{line}"
+                );
                 assert!(above_help(&mut app, &mut state, &line));
                 state.deform.as_mut().unwrap().angle = "abc".into();
                 let refused = tr!(app, "forms.prototype.invalid_number").to_owned();
@@ -258,6 +269,29 @@ mod tests {
             }
             app.forms_prototype.tool_panel = Some(state);
             cancel(&mut app);
+        }
+    }
+
+    /// One corner of the tip goes 2 * 10 sin 30 = 10 mm at 60 degrees, as far as its edge is long, beside
+    /// the rest of its row, which stays.
+    #[test]
+    fn the_panel_says_where_part_of_a_row_stays() {
+        let mut app = wing(None);
+        let corner = at(&app, 40.0, 10.0);
+        app.forms_prototype.selected.insert(corner);
+        start(&mut app, Mode::Deform);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        for (angle, said) in [("59", false), ("61", true)] {
+            let inputs = state.deform.as_mut().unwrap();
+            (inputs.angle, inputs.from, inputs.to) = (angle.into(), "0 mm".into(), "40 mm".into());
+            let given = params(&app, &state).unwrap();
+            compute_sync(&mut app, &mut state, given.clone());
+            update_request(&mut state, Ok(given), 0.0);
+            let line = beside(&app, shown_report(&state).unwrap());
+            assert_eq!(line.is_some(), said, "{line:?}");
+            if let Some(line) = line {
+                assert!(line.contains(": 1.") && above_help(&mut app, &mut state, &line), "{line}");
+            }
         }
     }
 
@@ -355,6 +389,33 @@ mod tests {
             inputs.direction = 0;
             inputs.fill_direction(&app);
             assert_eq!(inputs.direction, direction, "{name}");
+        }
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+    }
+
+    /// With From and To before all points, a twist turns the whole Form and its axes: the box about Z,
+    /// so that its X runs along the world's Y, then about X, so that its Z lies along Y. The next
+    /// preview starts from the Form as it was, and so do the range along X and the direction.
+    #[test]
+    fn a_preview_that_turns_the_whole_form_changes_no_range_and_no_direction() {
+        let mut app = wing(None);
+        app.run("form.prototype.create", json!({"primitive":"box","dimensions":[80,20,20],"segments":[4,1,1],"levels":1})).unwrap();
+        app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[0,0,10]},"name":"Post"})).unwrap();
+        start(&mut app, Mode::Deform);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        for (about, own) in [(2, 0), (0, 2)] {
+            let given = json!({"type":"twist","axis":about,"vertices":[],"from":-100,"to":-50,"angle":90,"points":"control"});
+            compute_sync(&mut app, &mut state, json!({"deform":given}));
+            let turned = app.session.forms_prototype.as_ref().unwrap().own_axis(own).unwrap().1;
+            assert!((turned.y.abs() - 1.0).abs() < 1e-9, "{turned:?}");
+            let inputs = state.deform.as_mut().unwrap();
+            (inputs.axis, inputs.direction) = (0, 0);
+            inputs.fill_range(&app, &[], true);
+            assert_eq!([&inputs.from, &inputs.to], ["-40 mm", "40 mm"]);
+            inputs.axis = NAMED;
+            inputs.fill_direction(&app);
+            assert_eq!(inputs.direction, 1);
         }
         app.forms_prototype.tool_panel = Some(state);
         cancel(&mut app);
