@@ -3469,16 +3469,20 @@ mod tests {
         assert!(made == 2 && error.contains("fit 1 failed native validation"), "{made}: {error}");
         let error = convert(&definition, 0.002).unwrap_err();
         assert!(!check_refused(&error), "the second fit fails for another reason: {error}");
-        // Left to the kernel: its own refusal of the first fit, or a body that passes the check.
+        // Left to the kernel: its own refusal of the first fit, there or at the feature's end, or a
+        // body that passes the check.
         match convert_with(&definition, 0.01, StarFit::Independent) {
             Err(first) => {
                 assert!(check_refused(&first), "{first}");
                 let (error, made) = fits(|| convert(&definition, 0.01).unwrap_err().to_string());
                 assert_eq!((error, made), (first.to_string(), 2));
             }
+            // A body the check at the feature's end refuses comes back itself, for that check to say why.
             Ok((body, report, refused)) => {
-                assert!(!refused && report.solid && report.sampled_deviation_mm <= 0.01, "{report:?}");
-                assert!(crate::kernel::check_kept(&body).is_ok());
+                assert!(report.solid && report.sampled_deviation_mm <= 0.01, "{report:?}");
+                assert_eq!(crate::kernel::check_kept(&body).is_err(), refused);
+                let (kept, made) = fits(|| convert(&definition, 0.01).unwrap().1);
+                assert_eq!((kept.tolerance_mm, made), (0.01, if refused { 2 } else { 1 }));
             }
         }
     }
