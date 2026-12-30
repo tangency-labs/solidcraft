@@ -247,6 +247,10 @@ impl CutFrames {
 
     /// The steps that name the member of the cut line go to the piece they work on.
     fn follow_references(&self, doc: &mut Document, on: &OnFrame<'_>, seen_by: &dyn Fn(&Feature) -> Option<Seen>, lost: &mut Vec<String>) {
+        // The features are shared with other copies of the design until one is changed.
+        if !doc.features.iter().any(|f| names_member(&f.kind, on)) {
+            return;
+        }
         let vals = self.doc.evaluation_values();
         for f in &mut doc.features {
             if !names_member(&f.kind, on) {
@@ -597,9 +601,11 @@ fn copy_column(configs: &mut ConfigTable, from: &Column, to: Column) {
 fn face_of(plane: &PlaneRef) -> Option<&PlaneRef> {
     match plane {
         PlaneRef::Face { .. } => Some(plane),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            face_of(base)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => face_of(base),
         _ => None,
     }
 }
@@ -607,9 +613,11 @@ fn face_of(plane: &PlaneRef) -> Option<&PlaneRef> {
 fn face_of_mut(plane: &mut PlaneRef) -> Option<&mut PlaneRef> {
     match plane {
         PlaneRef::Face { .. } => Some(plane),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            face_of_mut(base)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => face_of_mut(base),
         _ => None,
     }
 }

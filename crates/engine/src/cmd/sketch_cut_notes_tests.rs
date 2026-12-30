@@ -347,7 +347,8 @@ fn every_frame_on_the_line_takes_its_pieces() {
     assert_eq!((body(&mut s, &names[0]).y, body(&mut s, &names[1]).y), ([0.0, 200.0], [200.0, 300.0]));
     let all = shown(&mut s);
     let steel: Vec<[f64; 2]> = all.iter().filter(|b| b.material == "Steel").map(|b| b.y).collect();
-    assert_eq!((all.len(), steel), (6, vec![[0.0, 200.0], [200.0, 300.0]]), "{all:?}");
+    // The pasted `Post` is steel too, as the one it was copied from (#41598).
+    assert_eq!((all.len(), steel), (6, [[0.0, 200.0], [200.0, 300.0]].repeat(2)), "{all:?}");
     let table = &s.doc.configs;
     assert_eq!(table.columns.len(), 2, "{:?}", table.columns);
     assert!(table.rows.iter().all(|r| r.cells == ["Steel", "Steel"]), "{:?}", table.rows);
