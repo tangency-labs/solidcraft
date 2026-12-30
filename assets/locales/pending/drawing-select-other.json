@@ -1,0 +1,37 @@
+{
+  "en": {
+    "ui.drawing_select_other.centre_circle": "Center Circle",
+    "ui.drawing_select_other.symbol": "Symbol"
+  },
+  "en-GB": {
+    "ui.drawing_select_other.centre_circle": "Centre Circle"
+  },
+  "ar": {
+    "ui.drawing_select_other.centre_circle": "دائرة المركز",
+    "ui.drawing_select_other.symbol": "رمز"
+  },
+  "de": {
+    "ui.drawing_select_other.centre_circle": "Lochkreis",
+    "ui.drawing_select_other.symbol": "Symbol"
+  },
+  "he": {
+    "ui.drawing_select_other.centre_circle": "מעגל מרכז",
+    "ui.drawing_select_other.symbol": "סמל"
+  },
+  "ja": {
+    "ui.drawing_select_other.centre_circle": "中心円",
+    "ui.drawing_select_other.symbol": "記号"
+  },
+  "ko": {
+    "ui.drawing_select_other.centre_circle": "중심원",
+    "ui.drawing_select_other.symbol": "기호"
+  },
+  "vi": {
+    "ui.drawing_select_other.centre_circle": "Đường tròn tâm",
+    "ui.drawing_select_other.symbol": "Ký hiệu"
+  },
+  "zh": {
+    "ui.drawing_select_other.centre_circle": "中心圆",
+    "ui.drawing_select_other.symbol": "符号"
+  }
+}
