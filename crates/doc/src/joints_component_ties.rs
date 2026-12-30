@@ -25,6 +25,9 @@ impl Document {
     ///   part inside it, or to something rigid joints hold to the component: such a joint says how the
     ///   part moves in it. A chain that leads to the component any other way does not, so a hinge or
     ///   slider further along it is held where the whole can not move;
+    /// - neither it nor a part joined to it inside there has a joint that is not rigid straight to
+    ///   something outside the component that stands still: the design's origin, a grounded part or one
+    ///   that rigid joints hold to those. Such a joint says how the part moves, whatever its component does;
     /// - nothing in its chain is a component-pattern copy or a mirror image, which its source places.
     ///
     /// Parts joined to each other inside the component get one between them, on the first a joint
@@ -43,6 +46,8 @@ impl Document {
         }
         // The things that stand still are one: 0 in `rigid`, and apart from the chains in `fixed`.
         let (mut joined, mut rigid, mut fixed) = (Joined::new(), Joined::new(), Joined::new());
+        // What the joints that are not rigid lead to from each, still or not.
+        let mut moving = Joined::new();
         let mut order: Vec<u64> = Vec::new();
         for j in &joints {
             let (a, b) = (j.a.occurrence, j.b.occurrence);
@@ -51,6 +56,8 @@ impl Document {
                 if j.kind == JointKind::Rigid {
                     let one = |o| if around.still(o) { 0 } else { o };
                     rigid.entry(one(occ)).or_default().push(one(other));
+                } else {
+                    moving.entry(occ).or_default().push(other);
                 }
                 if !around.still(occ) {
                     let to = if around.still(other) { &mut fixed } else { &mut joined };
@@ -86,6 +93,10 @@ impl Document {
                 let held_to = |o: u64| one.get(&component).is_some_and(|c| one.get(&o) == Some(c));
                 let on_component = |o: u64| if around.still(o) { around.inside(o, component) || held_to(0) } else { o == component || held_to(o) };
                 if to.iter().any(|&o| on_component(o)) {
+                    continue;
+                }
+                let stands = |o: u64| around.still(o) || one.get(&0).is_some_and(|c| one.get(&o) == Some(c));
+                if within.iter().filter_map(|o| moving.get(o)).flatten().any(|&o| stands(o) && !around.inside(o, component)) {
                     continue;
                 }
                 let sources = sources.get_or_insert_with(|| super::driven_seeds(self));

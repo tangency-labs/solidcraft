@@ -10395,26 +10395,57 @@ fn a_component_is_held_by_a_part_inside_it_tied_to_a_held_one() {
     }
 }
 
-/// A part inside a component with a hinge of its own to the base turns on it where the component is
-/// rigid to the base: a hinge on the base is one on the component. Where the component is hinged too,
-/// nothing says that the part moves in it, and the two turn together.
+/// A part inside a component with a hinge of its own to the base turns on it, whatever holds the
+/// component: rigid to the base, or hinged to it on the same axis or another. Each is driven, and the
+/// other stays. So it is where the hinge is on a post that is rigid to the base.
 #[test]
 fn a_part_inside_a_component_hinged_to_the_base_itself() {
     let (rib, bar) = rib_and_bar_ends();
-    for rigid in [true, false] {
-        let mut s = rib_on_a_nested_bar(&["Frame"], &[], "Bar:1", "weld");
-        if rigid {
-            let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
-            run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Base:1", "b": "Frame:1", "at": at, "name": "Hold"}));
-        } else {
-            hinge(&mut s, "Frame:1", [0, 0, 0], "Other");
+    let rigid = |s: &mut Session, part: &str| {
+        let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(s, "joint.as_built", json!({"type": "rigid", "a": "Base:1", "b": part, "at": at, "name": format!("Hold {part}")}));
+    };
+    let turned = |p: Vec3, x: f64| Vec3::new(x - p.y, p.x - x, p.z);
+    for (axis, post) in [(None, false), (Some(0), false), (Some(100), false), (Some(100), true)] {
+        for contact in [false, true] {
+            let row = format!("frame hinged at {axis:?}, post {post}, contact sets {contact}");
+            let mut s = rib_on_a_nested_bar(&["Frame"], &[], if post { "Frame:1" } else { "Bar:1" }, "weld");
+            let mut own = "Hinge";
+            if post {
+                run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+                run(&mut s, "component.create", json!({"name": "Post", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": "Post"}));
+                run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 5, "corner": [-2, -2, -5], "body_name": "Post"}));
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                rigid(&mut s, "Post:1");
+                let at = json!({"occurrence": "Post:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+                run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Post:1", "b": "Bar:1", "at": at, "name": "Own"}));
+                own = "Own";
+            }
+            match axis {
+                Some(x) => hinge(&mut s, "Frame:1", [x, 0, 0], "Other"),
+                None => rigid(&mut s, "Frame:1"),
+            }
+            run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+            assert_eq!(component_ties(&s), [], "{row}");
+            let frame = |s: &Session| solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occ(s, "Frame")), bar);
+            let is_at = |s: &Session, parts: (Vec3, Vec3), at: Vec3, when: &str| {
+                assert!((place(s, "Bar", bar) - parts.0).len() < 1e-6 && (place(s, "Rib", rib) - parts.1).len() < 1e-6, "{row}, {when}");
+                assert!((frame(s) - at).len() < 1e-6, "{row}, {when}: {:?}", frame(s));
+            };
+            run(&mut s, "joint.drive", json!({"joint": own, "value": 90}));
+            let parts = (turned(bar, 0.0), turned(rib, 0.0));
+            is_at(&s, parts, bar, "the part driven");
+            if let Some(x) = axis {
+                run(&mut s, "joint.drive", json!({"joint": "Other", "value": 90}));
+                is_at(&s, parts, turned(bar, f64::from(x)), "the component driven");
+                // Suppressed, its hinge says nothing: the part goes with the component.
+                let mut doc = (*s.doc).clone();
+                doc.assembly.joints.iter_mut().find(|j| j.name == own).unwrap().suppressed = true;
+                let welds = doc.weld_joints(&s.model.state(), &[]);
+                assert_eq!(doc.component_ties(&welds).len(), 1, "{row}, suppressed");
+            }
         }
-        assert_eq!(component_ties(&s).len(), usize::from(!rigid));
-        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
-        assert!((place(&s, "Rib", rib) - Vec3::new(0.0, 250.0, 18.0)).len() < 1e-6, "{:?}", place(&s, "Rib", rib));
-        assert!((place(&s, "Bar", bar) - Vec3::new(0.0, 65.0, 4.0)).len() < 1e-6);
-        let frame = solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occ(&s, "Frame")), bar);
-        assert!((frame - if rigid { bar } else { Vec3::new(0.0, 65.0, 4.0) }).len() < 1e-6, "{frame:?}");
     }
 }
 
@@ -10478,7 +10509,7 @@ fn two_components_with_inner_parts_tied_turn_together_or_not_at_all() {
 
 /// Two parts sliding on each other inside a component, one of them welded to a part outside: only the
 /// first is held in the component, so the slider still moves. A part on a slider to its component gets
-/// nothing.
+/// nothing, and neither do the two where the first has a hinge of its own to the base.
 #[test]
 fn parts_joined_inside_a_component_still_move_against_each_other() {
     let (rib, _) = rib_and_bar_ends();
@@ -10498,6 +10529,13 @@ fn parts_joined_inside_a_component_still_move_against_each_other() {
         } else {
             slide(&mut s, "Frame:1");
             assert_eq!(component_ties(&s), []);
+        }
+        if rail {
+            let mut hinged = Session::new((*s.doc).clone());
+            hinge(&mut hinged, "Rail:1", [0, 0, 0], "Own");
+            assert_eq!(component_ties(&hinged), []);
+            run(&mut hinged, "joint.drive", json!({"joint": "Own", "value": 90}));
+            assert!(near(place(&hinged, "Rib", rib), Vec3::new(0.0, 250.0, 18.0)), "{:?}", place(&hinged, "Rib", rib));
         }
         run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 10}));
         let slid = place(&s, "Rib", rib) - rib;
