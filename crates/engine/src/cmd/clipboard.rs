@@ -354,7 +354,12 @@ impl AnchorPaste<'_> {
 /// marker goes in before them: named after one of those bodies, it takes that body's place and the
 /// later features that name it, and the body is renamed.
 pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSet<String> {
-    let later = s.doc.marker.and_then(|marker| s.doc.features.get(marker..)).unwrap_or_default();
+    body_names_from(s, s.doc.marker.unwrap_or(usize::MAX))
+}
+
+/// The names the features from place `at` on give their bodies.
+pub(in crate::cmd) fn body_names_from(s: &Session, at: usize) -> std::collections::BTreeSet<String> {
+    let later = s.doc.features.get(at..).unwrap_or_default();
     later.iter().flat_map(stored_body_names).cloned().collect()
 }
 

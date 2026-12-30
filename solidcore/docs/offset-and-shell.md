@@ -1762,7 +1762,17 @@ refusal can build the shell without them
 (`a_shell_only_the_certified_run_builds_keeps_the_body_0_70_0_made`,
 `crates/engine/src/tests/robustness.rs`). Two faces measured apart at a corner
 (`OffsetFailure::LoopGapOpen`) are refused at once there, without the rules. A shell that builds
-without the rules therefore keeps its result. No other operation takes them.
+without the rules therefore keeps its result.
+
+Thicken takes them the same way, for a sheet with two faces that touch at an end of the sharp edge
+between them (`Body::faces_touch_at_edge_end`, `thicken_with`), as the walls of a loft from a
+polygon to a circle do at the circle: only in the certified run, and only after the usual rules
+gave no wall that passes its checks. No other operation takes them.
+
+The trace can also come to such a point more than once along one branch. An end that two others
+continue is joined to neither. Where the join leaves such ends over, one is kept of the curves that
+repeat one another (the same ends, the same direction at the point, and middles that agree), and
+they are joined once more.
 
 **The try over meeting branches** (`session::stepping_over_meetings`). The insides of two
 neighbouring walls of a loft can cross in two curves that meet. The march along one of them takes
