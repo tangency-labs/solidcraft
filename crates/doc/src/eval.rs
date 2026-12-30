@@ -47139,7 +47139,7 @@ pub fn combine_tool_placement(
 
 /// Whether a feature's error `e` is work that was stopped (a cancel, out of fuel), no answer about
 /// the bodies: not tried again another way (Tab and Slot in the parts' own frames, Shell by points).
-fn rebuild_stopped(e: &DocError) -> bool {
+pub(crate) fn rebuild_stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()

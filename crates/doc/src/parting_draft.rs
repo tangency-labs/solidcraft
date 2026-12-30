@@ -1041,7 +1041,7 @@ fn free_name(st: &ModelState, want: String) -> String {
 
 /// The face of operand `operand` that face `face` of a result came from, when it came from that
 /// one face alone (a face kept, trimmed, tilted or offset).
-fn from_face(h: Option<&History>, face: usize, operand: usize) -> Option<usize> {
+pub(crate) fn from_face(h: Option<&History>, face: usize, operand: usize) -> Option<usize> {
     let prov = h?.faces.get(face)?;
     let mut src = prov.origins.iter().filter_map(|o| match *o {
         FaceOrigin::Face { operand: op, face } | FaceOrigin::Offset { operand: op, face } if op == operand => Some(face),

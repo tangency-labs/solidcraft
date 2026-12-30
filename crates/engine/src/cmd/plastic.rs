@@ -76,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "Makes the two halves of a mold round a part, as two new bodies: the core, then the cavity (`body_names` names them in that order); \
-             the part stays as it is. body? (the part; default: the only body); plane: the flat parting plane (XY|XZ|YZ|plane name|{origin?, normal}); \
+             the part stays as it is, and what fills a hollow open only at the plane goes with the half it stands on. body? (the part; default: the only body); plane: the flat parting plane (XY|XZ|YZ|plane name|{origin?, normal}); \
              pull?: [x,y,z] (the way the cavity leaves the part; default: the plane's normal); flip?: bool (the pull the other way); \
              the stock is a box: margin? (past the part on every side, default 10 mm), or margins? [-X,+X,-Y,+Y,-Z,+Z], or corners? [[x,y,z],[x,y,z]]; \
              shrinkage? (percent the part's shape is larger in the mold, 0 to 50, default 0). \
@@ -1029,7 +1029,7 @@ mod tests {
             assert!(rel(body_volume(&mut s, "Part"), part) < 1e-9);
 
             let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-            let mut again = Session { doc: doc.into(), ..Session::default() };
+            let mut again = Session::new(doc);
             again.refresh();
             mold_is(&mut again, 60000.0, 296_080.0 / 3.0);
 
@@ -1099,6 +1099,103 @@ mod tests {
         assert!(warning.contains("cannot release the part from the core"), "{r}");
         assert_eq!(warning.matches(":side:").count(), 4, "the four walls: {r}");
         assert!(!warning.contains("from the cavity"), "{r}");
+    }
+
+    /// A 40 x 30 x 20 box, hollowed 2 mm inside its walls from `from` to `to` along z.
+    fn hollowed(from: f64, to: f64) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Block"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [2, 2, from], "length": 36, "width": 26, "height": to - from, "operation": "cut", "name": "Hollow"}),
+        );
+        s
+    }
+
+    /// What fills a lid's inside touches only the core, so the core has it and the mold opens:
+    /// with the lid on the plane, larger in the mold, and under the plane, where the cavity has
+    /// it. A cup open at the top needs no such piece.
+    #[test]
+    fn the_inside_of_a_lid_goes_with_the_half_it_stands_on() {
+        let (block, plug) = (60.0 * 50.0, 36.0 * 26.0 * 18.0);
+        let k: f64 = 1.02;
+        let grown = (40.0 * k + 20.0) * (30.0 * k + 20.0);
+        for (from, to, p, core, cavity) in [
+            (-5.0, 18.0, json!({"plane": "XY"}), block * 10.0 + plug, block * 30.0 - 24000.0),
+            (-5.0, 18.0, json!({"plane": "XY", "shrinkage": 2}), grown * 10.0 + plug * 1.061208, grown * (20.0 * k + 10.0) - 24000.0 * 1.061208),
+            (2.0, 25.0, json!({"plane": {"origin": [0, 0, 20], "normal": [0, 0, 1]}}), block * 30.0 - 24000.0, block * 10.0 + plug),
+            (2.0, 25.0, json!({"plane": "XY"}), block * 10.0, block * 30.0 - 24000.0 + plug),
+        ] {
+            let mut s = hollowed(from, to);
+            let r = run(&mut s, "plastic.core_cavity", p.clone());
+            assert!(r.get("warning").is_none_or(Value::is_null), "{p}: {r}");
+            mold_is(&mut s, core, cavity);
+        }
+
+        // The lid's height changes, and the core's piece with it.
+        let mut s = hollowed(-5.0, 18.0);
+        run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Hollow", "set": {"height": 20}}));
+        mold_is(&mut s, block * 10.0 + 36.0 * 26.0 * 15.0, block * 30.0 - 24000.0);
+
+        // A ledge inside the lid holds the core, and not the cavity.
+        let mut s = hollowed(-5.0, 18.0);
+        run(&mut s, "solid.box", json!({"corner": [2, 2, 4], "length": 5, "width": 26, "height": 3, "operation": "join", "name": "Ledge"}));
+        let ledge = s.doc.features.last().unwrap().id;
+        let r = run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("cannot release the part from the core") && warning.contains(&format!("F{ledge}:")), "{r}");
+        assert!(!warning.contains("from the cavity"), "{r}");
+    }
+
+    /// Nothing can take the filling out of a closed hollow: each half keeps its share, and the
+    /// reply says that it is a piece of its own.
+    #[test]
+    fn the_filling_of_a_closed_hollow_stays_a_piece_of_its_own() {
+        for (level, core, cavity) in [(0.0, 0.0, 36.0 * 26.0 * 16.0), (10.0, 36.0 * 26.0 * 8.0 - 12000.0, 36.0 * 26.0 * 8.0 + 12000.0)] {
+            let mut s = hollowed(2.0, 18.0);
+            let r = run(&mut s, "plastic.core_cavity", json!({"plane": {"origin": [0, 0, level], "normal": [0, 0, 1]}}));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            assert!(warning.contains("the cavity comes out in 2 separate pieces"), "{r}");
+            assert_eq!(warning.contains("the core comes out in 2 separate pieces"), level > 0.0, "{r}");
+            let (below, above) = (3000.0 * (level + 10.0), 3000.0 * (30.0 - level));
+            mold_is(&mut s, below + core, above - 24000.0 + cavity);
+        }
+    }
+
+    /// A ball leaves both halves when it is parted at its middle, and holds the half its middle
+    /// lies in when it is parted anywhere else. The rounds and corners of a part with rounded
+    /// edges lean the way its walls do.
+    #[test]
+    fn a_mold_tells_a_ball_and_rounded_edges_that_come_free_from_those_that_do_not() {
+        for (level, held) in [(0.0, None), (2.0, Some("core")), (-2.0, Some("cavity"))] {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "body_name": "Ball"}));
+            let r = run(&mut s, "plastic.core_cavity", json!({"plane": {"origin": [0, 0, level], "normal": [0, 0, 1]}}));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            match held {
+                None => assert!(warning.is_empty(), "{r}"),
+                Some(half) => {
+                    assert!(warning.contains(&format!("cannot release the part from the {half}")), "at {level}: {r}");
+                    assert_eq!(warning.matches("the part from the").count(), 1, "at {level}: {r}");
+                    assert!(!warning.contains("not known"), "at {level}: {r}");
+                }
+            }
+            // The cap over `level`, by its height.
+            let cap = |h: f64| std::f64::consts::PI * h * h * (30.0 - h) / 3.0;
+            let side = 40.0 * 40.0;
+            mold_is(&mut s, side * (20.0 + level) - cap(10.0 + level), side * (20.0 - level) - cap(10.0 - level));
+        }
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+        let edges = json!([[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10], [20, 0, 20], [40, 15, 20], [20, 30, 20], [0, 15, 20]]);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 4}));
+        run(&mut s, "solid.cylinder", json!({"base": [20, 15, 20], "radius": 6, "height": 8, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[26, 15, 28], [26, 15, 20]], "radius": 1.5}));
+        let r = run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+        assert!(r.get("warning").is_none_or(Value::is_null), "every round leans the way its wall does: {r}");
     }
 
     /// In a component that was moved and turned, the plane, pull and corners are read where the

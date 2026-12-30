@@ -453,7 +453,8 @@ pub struct LipParams {
 
 /// Make the two halves of a mold round a part: a box of stock cut at a flat parting plane, less
 /// the part. It adds two bodies, the core and then the cavity (`body_names` names them in that
-/// order), and leaves the part as it is. The reply's `warning` names the faces the pull cannot
+/// order), and leaves the part as it is. What fills a hollow open only at the plane (a lid's
+/// inside) goes with the half it stands on. The reply's `warning` names the faces the pull cannot
 /// release (undercuts). One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
