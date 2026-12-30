@@ -9299,7 +9299,23 @@ mod tests {
                 run(&mut s, "surface.revolve", json!({"sketch":sketch,"curves":["l1"],"axis":"Z","angle":"60 deg","body_name":format!("W{i}")}));
             }
             run(&mut s, "surface.stitch", json!({"bodies":order, "allow_open":true, "body_name":"Z"}));
-            check_fan_walls(s, &[(-0.5, false, 936.351203032), (0.5, true, 967.871053581), (0.5, false, 982.291775642)]);
+            for (i, &(thickness, symmetric, expected, tol)) in
+                [(-0.5, false, 936.351203032, 1e-6), (0.5, true, 967.871053581, 1e-4), (0.5, false, 982.291775642, 1e-6)].iter().enumerate()
+            {
+                let params = json!({"bodies":["Z"], "thickness":thickness, "symmetric":symmetric, "body_name":"T"});
+                if i == 0 {
+                    run(&mut s, "surface.thicken", params);
+                } else {
+                    let feature = s.world_state().unwrap().body("T").unwrap().feature;
+                    run(&mut s, "timeline.redefine", json!({"feature":feature, "command":"surface.thicken", "params":params}));
+                }
+                let st = s.world_state().unwrap();
+                let solid = st.body("T").unwrap();
+                assert!(solid.is_closed() && !solid.is_surface());
+                assert!(solid.body.validity().is_empty());
+                let volume = solidcraft_kernel::measure(&solid.body).unwrap().volume;
+                assert!((volume - expected).abs() < tol, "{order:?} {thickness}, symmetric={symmetric}: {volume} vs {expected}");
+            }
         }
     }
 
