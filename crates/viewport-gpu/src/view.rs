@@ -21,6 +21,7 @@ use crate::pbr;
 
 mod ao;
 pub mod bead_texture;
+pub mod thread_texture;
 pub use ao::GroundAo;
 mod cell_occlusion;
 mod clouds;

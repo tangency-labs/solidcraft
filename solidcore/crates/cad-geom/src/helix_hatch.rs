@@ -1,6 +1,8 @@
 //! A schematic helical hatch drawn on the triangles of round walls, as a cosmetic thread is
 //! marked: which of many walls a cylinder lies on ([`WallIndex`]), the strokes one triangle of
-//! a wall carries ([`HelixHatch`]), and the strokes of a whole body ([`hatch_mesh`]).
+//! a wall carries ([`HelixHatch`]), and the strokes of a whole body ([`hatch_mesh`]). The walls
+//! themselves can be laid out along the hatch, for a picture that repeats with the strokes
+//! ([`cover_mesh`]).
 
 use std::collections::HashMap;
 
@@ -134,6 +136,10 @@ pub struct HelixHatch {
 /// A corner, its height along the axis from the wall's point, and its angle round it.
 type Corner = ([f64; 3], f64, f64);
 
+/// A point of a marked wall and its phase on the hatch: a whole number on a stroke, rising by one
+/// from each stroke to the next.
+pub type Phased = ([f64; 3], f64);
+
 /// The most strokes one hatch may have along its wall: more is no hatch but a mistake.
 pub const MAX_BANDS: f64 = 65_536.0;
 
@@ -181,9 +187,7 @@ impl HelixHatch {
         std::mem::swap(&mut self.last, &mut self.before);
         self.last.clear();
         let [a, b, c] = triangle;
-        let centre = sub(scaled(add(add(a, b), c), 1.0 / 3.0), self.wall.point);
-        let radial = sub(centre, scaled(self.wall.axis, dot(centre, self.wall.axis)));
-        if (dot(cross(sub(b, a), sub(c, a)), radial) < 0.0) != self.inside {
+        if !self.faces(triangle) {
             return;
         }
         let Some(phases) = self.phases(triangle) else {
@@ -226,6 +230,38 @@ impl HelixHatch {
                 out.len() - 1
             });
             self.last.push((band, at));
+        }
+    }
+
+    /// Whether `triangle` faces the way the marked wall does: to the axis in a bore, away from it
+    /// on a shaft.
+    fn faces(&self, [a, b, c]: [[f64; 3]; 3]) -> bool {
+        let centre = sub(scaled(add(add(a, b), c), 1.0 / 3.0), self.wall.point);
+        let radial = sub(centre, scaled(self.wall.axis, dot(centre, self.wall.axis)));
+        (dot(cross(sub(b, a), sub(c, a)), radial) < 0.0) == self.inside
+    }
+
+    /// Adds the part of `triangle` between the ends of the marked part to `out`, as triangles whose
+    /// corners say their phase. Phases are less a whole number a triangle, so they stay small. A
+    /// triangle facing the other way adds none.
+    pub fn cover(&mut self, triangle: [[f64; 3]; 3], out: &mut Vec<[Phased; 3]>) {
+        if !self.faces(triangle) {
+            return;
+        }
+        let Some(phases) = self.phases(triangle) else {
+            return;
+        };
+        let least = phases.into_iter().fold(f64::INFINITY, f64::min).floor();
+        let [a, b, c] = triangle;
+        let [pa, pb, pc] = phases.map(|p| p - least);
+        let height = |p: [f64; 3]| station(p, self.wall.point, self.wall.axis);
+        let above = kept(&[(a, pa), (b, pb), (c, pc)], |p| height(p) - self.start);
+        let within = kept(&above, |p| self.end - height(p));
+        if let [first, rest @ ..] = within.as_slice() {
+            out.extend(rest.windows(2).filter_map(|w| match w {
+                [p, q] => Some([*first, *p, *q]),
+                _ => None,
+            }));
         }
     }
 
@@ -276,6 +312,25 @@ impl HelixHatch {
     }
 }
 
+/// The part of a convex polygon where `inside` is not negative, for an `inside` linear in the point.
+fn kept(polygon: &[Phased], inside: impl Fn([f64; 3]) -> f64) -> Vec<Phased> {
+    let mut out = Vec::with_capacity(polygon.len() + 1);
+    for (i, (p, s)) in polygon.iter().enumerate() {
+        let Some((q, t)) = polygon.get((i + 1) % polygon.len()) else {
+            continue;
+        };
+        let (from, to) = (inside(*p), inside(*q));
+        if from >= 0.0 {
+            out.push((*p, *s));
+        }
+        if (from < 0.0) != (to < 0.0) {
+            let k = from / (from - to);
+            out.push((add(*p, scaled(sub(*q, *p), k)), s + (t - s) * k));
+        }
+    }
+    out
+}
+
 /// Makes `earlier` run on over `next` when they meet end to end in one straight line, as the
 /// strokes on the two triangles of a flat facet do (within the distance `near`). Whether it did.
 fn lengthen(earlier: &mut [[f64; 3]; 2], next: [[f64; 3]; 2], near: f64) -> bool {
@@ -311,13 +366,48 @@ fn lengthen(earlier: &mut [[f64; 3]; 2], next: [[f64; 3]; 2], near: f64) -> bool
 pub fn hatch_mesh(
     mesh: &Mesh,
     hatches: &mut [HelixHatch],
-    mut cylinder: impl FnMut(u32) -> Option<Wall>,
+    cylinder: impl FnMut(u32) -> Option<Wall>,
     most: usize,
 ) -> Vec<(usize, [[f64; 3]; 2])> {
-    let walls = WallIndex::new(hatches.iter().map(|h| h.wall));
-    let mut on_face: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut out = Vec::new();
     let mut of = Vec::new();
+    each_on_a_wall(mesh, hatches, cylinder, |i, hatch, triangle| {
+        hatch.draw(triangle, &mut out);
+        of.resize(out.len(), i);
+        out.len() < most
+    });
+    out.truncate(most);
+    of.into_iter().zip(out).collect()
+}
+
+/// The marked walls of `mesh` as triangles that say their corners' phases ([`HelixHatch::cover`]),
+/// each with the place of its hatch in `hatches`. `cylinder` as for [`hatch_mesh`].
+#[must_use]
+pub fn cover_mesh(
+    mesh: &Mesh,
+    hatches: &mut [HelixHatch],
+    cylinder: impl FnMut(u32) -> Option<Wall>,
+) -> Vec<(usize, [Phased; 3])> {
+    let mut out = Vec::new();
+    let mut of = Vec::new();
+    each_on_a_wall(mesh, hatches, cylinder, |i, hatch, triangle| {
+        hatch.cover(triangle, &mut out);
+        of.resize(out.len(), i);
+        true
+    });
+    of.into_iter().zip(out).collect()
+}
+
+/// Gives each triangle of `mesh` to the hatches whose wall its face lies on, with their places in
+/// `hatches`, until `visit` says to stop.
+fn each_on_a_wall(
+    mesh: &Mesh,
+    hatches: &mut [HelixHatch],
+    mut cylinder: impl FnMut(u32) -> Option<Wall>,
+    mut visit: impl FnMut(usize, &mut HelixHatch, [[f64; 3]; 3]) -> bool,
+) {
+    let walls = WallIndex::new(hatches.iter().map(|h| h.wall));
+    let mut on_face: HashMap<u32, Vec<usize>> = HashMap::new();
     for (tri, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
         let on = on_face.entry(*face).or_insert_with(|| {
             cylinder(*face)
@@ -331,17 +421,13 @@ pub fn hatch_mesh(
             continue;
         };
         for i in on.iter() {
-            if let Some(hatch) = hatches.get_mut(*i) {
-                hatch.draw(corners.map(Into::into), &mut out);
-                of.resize(out.len(), *i);
+            if let Some(hatch) = hatches.get_mut(*i)
+                && !visit(*i, hatch, corners.map(Into::into))
+            {
+                return;
             }
         }
-        if out.len() >= most {
-            out.truncate(most);
-            break;
-        }
     }
-    of.into_iter().zip(out).collect()
 }
 
 #[cfg(test)]
@@ -573,6 +659,43 @@ mod tests {
             for t in facets(32, 10.0, !inside) {
                 hatch.draw(t, &mut none);
             }
+            assert!(none.is_empty());
+        }
+    }
+
+    /// The marked part of a wall, and no more, is laid out along the hatch: on `n` flat facets of
+    /// radius 2 it is `n · 4 sin(π/n)` round and as high as the marked part, and each corner's phase
+    /// is its height in strokes less its part of a turn, but for a whole number.
+    #[test]
+    fn a_wall_is_covered_between_its_ends_and_says_its_phases() {
+        for (inside, turns) in [(false, 1.0), (true, 1.0), (false, -1.0), (false, 3.0)] {
+            let mut hatch =
+                HelixHatch::new(wall(0.0, 0.0, 2.0), inside, [1.0, 9.0], 0.5, turns).unwrap();
+            let [x, y, ..] = quarter_radials(Z, 1.0);
+            let mut out = Vec::new();
+            for t in facets(32, 10.0, inside) {
+                hatch.cover(t, &mut out);
+            }
+            let area: f64 = out
+                .iter()
+                .map(|[(a, _), (b, _), (c, _)]| {
+                    0.5 * length_squared(cross(sub(*b, *a), sub(*c, *a))).sqrt()
+                })
+                .sum();
+            let want = 32.0 * 4.0 * (std::f64::consts::PI / 32.0).det_sin() * 8.0;
+            assert!((area - want).abs() < 1e-9 * want, "{area} for {want}");
+            for (p, phase) in out.iter().flatten() {
+                assert!(p[2] >= 1.0 - 1e-9 && p[2] <= 9.0 + 1e-9);
+                let turn = dot(*p, y).det_atan2(dot(*p, x)) / std::f64::consts::TAU;
+                let off = phase - ((p[2] - 1.0) / 0.5 - turns * turn);
+                // (between a facet's sides the angle isn't quite linear)
+                assert!((off - off.round()).abs() < 1e-3, "{turns}: {off}");
+            }
+            let mut none = Vec::new();
+            for t in facets(32, 10.0, !inside) {
+                hatch.cover(t, &mut none);
+            }
+            hatch.cover([[f64::NAN, 0.0, 0.0]; 3], &mut none);
             assert!(none.is_empty());
         }
     }

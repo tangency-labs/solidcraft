@@ -16,7 +16,7 @@ use solidcraft_engine::view::{
 };
 use solidcraft_engine::{SectionPlane, Sel};
 use solidcraft_viewport::{Camera, Mat4, Rgb};
-use solidcraft_viewport_gpu::view::bead_texture;
+use solidcraft_viewport_gpu::view::{bead_texture, thread_texture};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -5324,6 +5324,7 @@ fn body_scene(
     let mut thread_markings = solidcraft_engine::cosmetic_threads::Markings::new(&st.threads);
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
     let mut bead_pictures = BeadPictures::new();
+    let (mut grooves, mut grooves_moved_by) = (Vec::new(), Vec::new());
     for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
@@ -5349,9 +5350,12 @@ fn body_scene(
             && resolved.face_looks.values().all(|l| l.opacity >= 0.999)
         {
             let mesh = shown_mesh(app, b, &active_bodies);
-            for ([a, c], sizes) in app.viewport.thread_strokes.of(&mut thread_markings, b, &mesh).iter() {
+            let marks = app.viewport.thread_strokes.of(&mut thread_markings, b, &mesh);
+            for ([a, c], sizes) in &marks.strokes {
                 sc.hatch_line(*a, *c, slots.edge, *sizes);
             }
+            grooves.extend_from_slice(&marks.grooves);
+            grooves_moved_by.resize(grooves.len(), slots.motion);
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
         let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b));
@@ -5638,6 +5642,9 @@ fn body_scene(
         *palette = std::mem::take(palette).with_materials(materials);
     }
     sc.images = bead_pictures.into_values().collect();
+    if !grooves.is_empty() {
+        sc.images.push(thread_texture::grooves(grooves, grooves_moved_by));
+    }
     (sc, made, published)
 }
 
@@ -30708,6 +30715,33 @@ mod tests {
         assert_eq!(count(build_scene(&app)), 0, "inactive bodies are faded and unmarked");
     }
 
+    /// The grooves are drawn where the strokes are: on a plain shaded body, one picture for all the
+    /// threads of a scene, and not in the wireframe or on a see-through body.
+    #[test]
+    fn a_cosmetic_thread_is_drawn_with_its_grooves() {
+        let mut s = solidcraft_engine_app::session();
+        for x in [0, 20] {
+            s.execute("solid.cylinder", &json!({"base":[x,0,0],"radius":3,"height":10,"operation":"new_body"})).unwrap();
+            s.execute("solid.thread", &json!({"face":[x + 3,0,5],"designation":"M6"})).unwrap();
+        }
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let grooves = |app: &SolveApp| -> Vec<usize> {
+            build_scene(app).images.iter().map(|i| i.region.as_ref().map_or(0, |r| r.len()).min(i.moved_by.len())).collect()
+        };
+        let both = grooves(&app);
+        assert!(matches!(both[..], [n] if n > 40), "{both:?}");
+        app.session.visibility.hidden_bodies.push("Body1".into());
+        assert_eq!(grooves(&app), [both[0] / 2]);
+        app.session.visibility.hidden_bodies.clear();
+        app.ui.visual_style = 2;
+        assert!(grooves(&app).is_empty(), "wireframe");
+        app.ui.visual_style = 0;
+        for body in ["Body1", "Body2"] {
+            app.session.doc_mut().appearances.bodies.insert(body.into(), solidcraft_engine::doc::appearance::Look::custom([150, 150, 150], 0.5));
+        }
+        assert!(grooves(&app).is_empty(), "see-through");
+    }
+
     #[test]
     fn cosmetic_threads_mark_internal_and_external_threads_with_no_setting_and_without_editing_the_design() {
         // Test change: was `cosmetic_threads_preference_controls_…`, which turned the removed
@@ -30779,7 +30813,7 @@ mod tests {
         };
         let before = strokes(&app);
         build_scene(&app);
-        assert!(!before.is_empty() && std::sync::Arc::ptr_eq(&before, &strokes(&app)));
+        assert!(!before.strokes.is_empty() && std::sync::Arc::ptr_eq(&before, &strokes(&app)));
         // pegs too small on screen for their edges have no strokes either
         app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)));
         let count = |app: &SolveApp| {
