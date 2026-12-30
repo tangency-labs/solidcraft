@@ -3024,9 +3024,9 @@ struct AppearanceCache {
     /// looks.
     doc: Option<(usize, Colouring)>,
     faces: FaceAppearanceHashes,
-    /// World-state body index order used when automatic body colours (`inspect.colored_bodies`)
-    /// are active, keyed by `Arc::as_ptr(&world) as usize`.
-    body_order_world: Option<usize>,
+    /// Canonical session world and shown world pointers used to build `body_order` when automatic
+    /// body colours (`inspect.colored_bodies`) are active.
+    body_order_worlds: Option<(usize, usize)>,
     body_order: std::collections::HashMap<String, usize>,
     /// Each body's appearance key, reused while the document and its geometry are unchanged.
     keys: std::collections::HashMap<String, u64>,
@@ -3034,21 +3034,35 @@ struct AppearanceCache {
 }
 
 impl AppearanceCache {
-    fn sync_body_order(&mut self, world: Option<&std::sync::Arc<solidcraft_engine::doc::ModelState>>, colored: Colouring) {
+    /// Keep one canonical body-to-index map across scene building, hover feedback and headless
+    /// captures: session evaluation order first (even if progressive open-meshing completed in a
+    /// different order), followed by display-only bodies such as weld beads from `shown`.
+    fn sync_body_order(
+        &mut self,
+        worlds: Option<(&std::sync::Arc<solidcraft_engine::doc::ModelState>, &std::sync::Arc<solidcraft_engine::doc::ModelState>)>,
+        colored: Colouring,
+    ) {
         if !colored.bodies {
-            if self.body_order_world.is_some() {
-                self.body_order_world = None;
+            if self.body_order_worlds.is_some() {
+                self.body_order_worlds = None;
                 self.body_order.clear();
             }
             return;
         }
-        let Some(world) = world else { return };
-        let world_id = std::sync::Arc::as_ptr(world) as usize;
-        if self.body_order_world != Some(world_id) {
-            self.body_order_world = Some(world_id);
+        let Some((canonical, shown)) = worlds else { return };
+        let key = (std::sync::Arc::as_ptr(canonical) as usize, std::sync::Arc::as_ptr(shown) as usize);
+        if self.body_order_worlds != Some(key) {
+            self.body_order_worlds = Some(key);
             self.body_order.clear();
-            for (i, b) in world.bodies.iter().enumerate() {
-                self.body_order.entry(b.name.clone()).or_insert(i);
+            for b in &canonical.bodies {
+                let next = self.body_order.len();
+                self.body_order.entry(b.name.clone()).or_insert(next);
+            }
+            if !std::sync::Arc::ptr_eq(canonical, shown) {
+                for b in &shown.bodies {
+                    let next = self.body_order.len();
+                    self.body_order.entry(b.name.clone()).or_insert(next);
+                }
             }
             self.keys.clear();
         }
@@ -3206,7 +3220,7 @@ fn cached_appearance(
 ) -> std::sync::Arc<ResolvedAppearance> {
     let doc_id = std::sync::Arc::as_ptr(doc) as usize;
     let colored = Colouring::of(app);
-    let world = colored.bodies.then(|| crate::open_meshing::session_world(&app.session));
+    let worlds = colored.bodies.then(|| (crate::open_meshing::still_world(app), crate::open_meshing::shown_world(app)));
     let display = app.display_opacity(&b.name);
     let (identity, auto_body) = {
         let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
@@ -3215,7 +3229,7 @@ fn cached_appearance(
             appearance.faces = face_appearance_hashes(doc);
             appearance.keys.clear();
         }
-        appearance.sync_body_order(world.as_ref(), colored);
+        appearance.sync_body_order(worlds.as_ref().map(|(c, s)| (c, s)), colored);
         let auto_body = appearance.auto_body_color(b, colored);
         let identity = at_display_key(body_appearance_key(doc, b, &appearance.faces, colored, auto_body), display);
         if let Some((key, resolved)) = appearance.bodies.get(&b.name)
@@ -5297,6 +5311,7 @@ fn body_scene(
     let scene_doc = preview_doc.as_deref().unwrap_or(&s.doc);
     let doc = std::sync::Arc::as_ptr(preview_doc.as_ref().unwrap_or(&s.doc)) as usize;
     let colored = Colouring::of(app);
+    let canonical_world = colored.bodies.then(|| crate::open_meshing::still_world(app));
     let keyed: Vec<_> = {
         let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
         if appearance.doc != Some((doc, colored)) {
@@ -5306,7 +5321,7 @@ fn body_scene(
             // key comes back unchanged are still reused.
             appearance.keys.clear();
         }
-        appearance.sync_body_order(Some(st), colored);
+        appearance.sync_body_order(canonical_world.as_ref().map(|c| (c, st)), colored);
         // Each body's appearance key, whether it is faded, and its slots, allocated before the
         // scene's palette is copied so its stable prefix covers them (the colours are written in the
         // loop below, into both the arena and the scene's palette). Copies of a part placed

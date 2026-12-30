@@ -1052,6 +1052,53 @@ fn inspect_menu_toggles_body_colors_without_a_dialog_and_distinguishes_bodies() 
     assert!(!h.app.session.colored_bodies);
 }
 
+#[test]
+fn body_colors_keep_canonical_session_order_and_index_display_only_bodies() {
+    use solidcraft_engine::doc::component_color::automatic_body_color;
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"body_name": "First", "length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    h.app
+        .run("solid.box", json!({"body_name": "Second", "length": 10, "width": 10, "height": 10, "corner": [10, 0, 0], "operation": "new_body"}))
+        .unwrap();
+    h.app.run("inspect.colored_bodies", json!({"enabled": true})).unwrap();
+
+    let canonical = h.app.session.world_state().unwrap();
+    let mut bead = canonical.bodies[0].clone();
+    bead.name = "WeldBead1".into();
+    // Simulate progressive open-meshing completing in reversed order plus a display-only weld bead.
+    let reversed_with_bead = std::sync::Arc::new(canonical.with_bodies(vec![canonical.bodies[1].clone(), canonical.bodies[0].clone(), bead.clone()]));
+    let colored = super::Colouring::of(&h.app);
+
+    let mut cache = super::AppearanceCache::default();
+    cache.sync_body_order(Some((&canonical, &reversed_with_bead)), colored);
+    assert_eq!(cache.auto_body_color(&canonical.bodies[0], colored), Some(automatic_body_color(0)));
+    assert_eq!(cache.auto_body_color(&canonical.bodies[1], colored), Some(automatic_body_color(1)));
+    assert_eq!(cache.auto_body_color(&bead, colored), Some(automatic_body_color(2)));
+
+    // Scene building on the reversed shown world emits each body's canonical colour, matching
+    // cached hover/preview appearance rather than reversed display order.
+    let first_rgba = super::body_face_rgba(&h.app, &canonical.bodies[0]).0;
+    let second_rgba = super::body_face_rgba(&h.app, &canonical.bodies[1]).0;
+    let [r0, g0, b0] = automatic_body_color(0);
+    let [r1, g1, b1] = automatic_body_color(1);
+    let [r2, g2, b2] = automatic_body_color(2);
+    assert_eq!(first_rgba, [r0, g0, b0, 255]);
+    assert_eq!(second_rgba, [r1, g1, b1, 255]);
+    for (shown_idx, expected) in [(0, second_rgba), (1, first_rgba), (2, [r2, g2, b2, 255])] {
+        let mut kept = std::collections::HashMap::new();
+        let (scene, _, _) = super::body_scene(&h.app, &reversed_with_bead, |i| i == shown_idx, false, &mut kept);
+        let merged = scene.merged();
+        let (vertices, remainder) = merged.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>();
+        assert!(remainder.is_empty() && !vertices.is_empty());
+        assert!(
+            vertices.iter().all(|v| vertex_color(&merged, v) == expected),
+            "shown body {shown_idx} ({}) should emit canonical colour {expected:?}",
+            reversed_with_bead.bodies[shown_idx].name
+        );
+    }
+}
+
 /// Every shape the last frame painted in `colour`: point squares, glyph outlines, dimension
 /// lines and arrows.
 fn painted_in(shapes: &[egui::epaint::ClippedShape], colour: egui::Color32) -> usize {
