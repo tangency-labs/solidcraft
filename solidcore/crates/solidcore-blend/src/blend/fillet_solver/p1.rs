@@ -744,6 +744,12 @@ pub struct FilletSolver {
     /// ([`crate::blend::fillet_executive::session::FilletSession::prepare_chamfers`]),
     /// which its surface by its definition keeps (solidcore's, #2486).
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Not upstream: a chamfer kept as its own flat past a crease
+    /// (`FilletSession::offset_rails_to`). [`FilletSolver::chamfer`] is then its definition on
+    /// the faces it was rolled onto, whose setbacks count from where those faces would cross, not
+    /// from the edge, and the chamfer is the flat asked for: no width short of the asked is noted
+    /// of it (`FilletSession::note_rolled_chamfer_widths`).
+    pub chamfer_kept_flat: bool,
     /// Not upstream: whether [`FilletSolver::chamfer`]'s offsets are the ones whose feet are its
     /// sizes along the faces' curves on an exact section
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
@@ -1001,6 +1007,7 @@ impl FilletSolver {
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
+            chamfer_kept_flat: false,
             chamfer_on_curves: false,
             chamfer_section_feet: None,
             chamfer_keeps_own_offset: false,
