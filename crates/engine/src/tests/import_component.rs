@@ -4430,3 +4430,181 @@ fn a_packed_file_without_one_whole_step_file_is_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `Asm`: a 120 × 60 × 6 plate at its origin and an 80 × 20 × 20 bar at `place`, inserted into a
+/// new design with the top of the assembly active.
+fn bar_on_plate(dir: &std::path::Path, place: [[f64; 4]; 4]) -> Session {
+    bar_in_sub_assembly(dir, None, place)
+}
+
+/// [`bar_on_plate`] with the bar at `place` in a sub-assembly at `sub`, where one is given.
+fn bar_in_sub_assembly(dir: &std::path::Path, sub: Option<[[f64; 4]; 4]>, place: [[f64; 4]; 4]) -> Session {
+    let plate = box_solid(Vec3::ZERO, Vec3::new(120.0, 60.0, 6.0)).unwrap();
+    let bar = box_solid(Vec3::ZERO, Vec3::new(80.0, 20.0, 20.0)).unwrap();
+    let product =
+        |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+    let part = |name: &str, body| product(name, vec![ExportBody { name: name.into(), body, color: None }], Vec::new());
+    let beside_plate = match sub {
+        Some(sub) => (3, sub, "Sub-1".into()),
+        None => (2, place, "Bar-1".into()),
+    };
+    let mut products =
+        vec![product("Asm", Vec::new(), vec![(1, at(0.0, 0.0, 0.0), "Plate-1".into()), beside_plate]), part("Plate", &plate), part("Bar", &bar)];
+    if sub.is_some() {
+        products.push(product("Sub", Vec::new(), vec![(2, place, "Bar-1".into())]));
+    }
+    let path = dir.join("asm.step");
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(body_names(&s), ["Bar", "Plate"]);
+    s
+}
+
+/// The slot `name` through the body `target` only: a box with its lowest corner at `corner`.
+fn slot(s: &mut Session, name: &str, target: &str, corner: [f64; 3], size: [f64; 3]) {
+    let [length, width, height] = size;
+    let cut = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "cut", "targets": [target], "name": name});
+    run(s, "solid.box", cut);
+}
+
+fn slot_bar(s: &mut Session, corner: [f64; 3], size: [f64; 3]) {
+    slot(s, "Slot", "Bar", corner, size);
+}
+
+/// Each body's name with its box where the design shows it, by name.
+fn named_boxes(s: &Session) -> Vec<(String, [i64; 6])> {
+    let world = s.world_state().unwrap();
+    let mut out: Vec<_> = world.bodies.iter().map(|b| (b.name.clone(), key(solidcraft_kernel::measure(&b.body).unwrap().bbox))).collect();
+    out.sort();
+    out
+}
+
+/// The bar was cut into `pieces`, each where the bar was and in the bar's own component, and one of
+/// them has the bar's name. The plate is as it was.
+fn assert_bar_pieces(s: &Session, pieces: &[[f64; 6]], what: &str) {
+    let mut expected = pieces.to_vec();
+    expected.push([0.0, 0.0, 0.0, 120.0, 60.0, 6.0]);
+    assert_eq!(shown_boxes(s), boxes(&expected), "{what}: {:?}", named_boxes(s));
+    let bar = s.doc.components.iter().find(|c| c.name == "Bar").unwrap().id;
+    let state = s.model.state();
+    let of_bar: Vec<_> = state.bodies.iter().filter(|b| s.doc.model_body_component(b) == bar).collect();
+    assert_eq!(of_bar.len(), pieces.len(), "{what}: the pieces stay in the bar's component");
+    assert!(of_bar.iter().any(|b| b.name == "Bar"), "{what}: {:?}", named_boxes(s));
+}
+
+/// #45169: a part of an imported assembly cut in two stays where it was. A part's bodies are read
+/// in the assembly's frame and brought into the part's by an offset saved under the body's name,
+/// which the piece without that name has in its geometry instead. A piece that took the name of the
+/// other kept its own frame: one piece lost the placement and the other had it twice. The bar is at
+/// (20, 20, 6); the 4 mm slot across it leaves x 20..58 and x 62..100. The bar takes its placement
+/// with the whole assembly active and with its own component active.
+#[test]
+fn a_part_of_an_imported_assembly_cut_across_stays_in_place() {
+    let dir = temp_dir("cut-across");
+    let halves = [[20.0, 20.0, 6.0, 58.0, 40.0, 26.0], [62.0, 20.0, 6.0, 100.0, 40.0, 26.0]];
+    for active in ["root", "Bar"] {
+        let mut s = bar_on_plate(&dir, at(20.0, 20.0, 6.0));
+        let whole = named_boxes(&s);
+        run(&mut s, "component.activate", json!({"component": active}));
+        slot_bar(&mut s, [58.0, 10.0, 0.0], [4.0, 40.0, 40.0]);
+        assert_bar_pieces(&s, &halves, active);
+        let cut = named_boxes(&s);
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(named_boxes(&s), cut, "{active}: rebuilt");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(named_boxes(&s), whole, "{active}: undone");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(named_boxes(&s), cut, "{active}: redone");
+
+        // Opened from its file, and made again from the timeline alone.
+        let design = dir.join(format!("{active}.sc")).to_string_lossy().to_string();
+        run(&mut s, "file.save_as", json!({"path": design}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": design}));
+        assert_eq!(named_boxes(&opened), cut, "{active}: opened");
+        let made = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(named_boxes(&made), cut, "{active}: made again");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #45169 with the larger piece at either end, and with the part turned a quarter turn about Z as
+/// well: the turned bar spans x 40..60, y 10..90, z 6..26.
+#[test]
+fn unequal_pieces_of_a_moved_or_turned_imported_part_stay_in_place() {
+    let dir = temp_dir("cut-unequal");
+    for x in [36.0, 80.0] {
+        let mut s = bar_on_plate(&dir, at(20.0, 20.0, 6.0));
+        slot_bar(&mut s, [x, 10.0, 0.0], [4.0, 40.0, 40.0]);
+        assert_bar_pieces(&s, &[[20.0, 20.0, 6.0, x, 40.0, 26.0], [x + 4.0, 20.0, 6.0, 100.0, 40.0, 26.0]], "moved");
+    }
+    for y in [26.0, 70.0] {
+        let mut s = bar_on_plate(&dir, turned(60.0, 10.0, 6.0));
+        slot_bar(&mut s, [30.0, y, 0.0], [40.0, 4.0, 40.0]);
+        assert_bar_pieces(&s, &[[40.0, 10.0, 6.0, 60.0, y, 26.0], [40.0, y + 4.0, 6.0, 60.0, 90.0, 26.0]], "turned");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A slot along the bar, and one across a bar at the assembly's origin, which has no placement to
+/// lose: each leaves two pieces in place too.
+#[test]
+fn an_imported_part_cut_along_or_at_the_origin_stays_in_place() {
+    let dir = temp_dir("cut-along");
+    for active in ["root", "Bar"] {
+        let mut s = bar_on_plate(&dir, at(20.0, 20.0, 6.0));
+        run(&mut s, "component.activate", json!({"component": active}));
+        slot_bar(&mut s, [10.0, 28.0, 0.0], [100.0, 4.0, 40.0]);
+        assert_bar_pieces(&s, &[[20.0, 20.0, 6.0, 100.0, 28.0, 26.0], [20.0, 32.0, 6.0, 100.0, 40.0, 26.0]], active);
+
+        let mut s = bar_on_plate(&dir, at(0.0, 0.0, 0.0));
+        run(&mut s, "component.activate", json!({"component": active}));
+        slot_bar(&mut s, [38.0, -10.0, -10.0], [4.0, 40.0, 40.0]);
+        assert_bar_pieces(&s, &[[0.0, 0.0, 0.0, 38.0, 20.0, 20.0], [42.0, 0.0, 0.0, 80.0, 20.0, 20.0]], active);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part two levels down, its sub-assembly turned a quarter turn about Z and the part moved 5 mm
+/// in it: the bar spans x 40..60, y 15..95, z 6..26, and stays there when it is cut near either end.
+#[test]
+fn a_nested_imported_part_cut_across_stays_in_place() {
+    let dir = temp_dir("cut-nested");
+    for y in [30.0, 72.0] {
+        let mut s = bar_in_sub_assembly(&dir, Some(turned(60.0, 10.0, 6.0)), at(5.0, 0.0, 0.0));
+        slot_bar(&mut s, [30.0, y, 0.0], [40.0, 4.0, 40.0]);
+        assert_bar_pieces(&s, &[[40.0, 15.0, 6.0, 60.0, y, 26.0], [40.0, y + 4.0, 6.0, 60.0, 95.0, 26.0]], "nested");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Later cuts of both pieces, the one with the bar's name and the other, leave all four in place:
+/// slots at x 58..62, then x 30..34 through the left piece and x 80..84 through the right one.
+#[test]
+fn a_later_cut_of_each_piece_of_an_imported_part_leaves_it_in_place() {
+    let dir = temp_dir("cut-later");
+    let mut s = bar_on_plate(&dir, at(20.0, 20.0, 6.0));
+    slot_bar(&mut s, [58.0, 10.0, 0.0], [4.0, 40.0, 40.0]);
+    let piece = |from: f64, to: f64| [from, 20.0, 6.0, to, 40.0, 26.0];
+    for (name, whole, x) in [("Left", piece(20.0, 58.0), 30.0), ("Right", piece(62.0, 100.0), 80.0)] {
+        let whole = boxes(&[whole])[0];
+        let target = named_boxes(&s).into_iter().find(|(_, b)| *b == whole).unwrap_or_else(|| panic!("{name}: {:?}", named_boxes(&s))).0;
+        slot(&mut s, name, &target, [x, 10.0, 0.0], [4.0, 40.0, 40.0]);
+    }
+    assert_bar_pieces(&s, &[piece(20.0, 30.0), piece(34.0, 58.0), piece(62.0, 80.0), piece(84.0, 100.0)], "cut again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pattern of the slot cuts the piece that kept the bar's name again, where that piece is shown:
+/// slots at x 38..42 and x 78..82 leave x 20..38, x 42..78 and x 82..100.
+#[test]
+fn a_pattern_of_a_cut_through_an_imported_part_leaves_its_pieces_in_place() {
+    let dir = temp_dir("cut-pattern");
+    let mut s = bar_on_plate(&dir, at(20.0, 20.0, 6.0));
+    slot_bar(&mut s, [38.0, 10.0, 0.0], [4.0, 40.0, 40.0]);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slot"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40}));
+    let piece = |from: f64, to: f64| [from, 20.0, 6.0, to, 40.0, 26.0];
+    assert_bar_pieces(&s, &[piece(20.0, 38.0), piece(42.0, 78.0), piece(82.0, 100.0)], "patterned");
+    let _ = std::fs::remove_dir_all(&dir);
+}

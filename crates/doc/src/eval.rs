@@ -50544,7 +50544,8 @@ mod body_name_tests {
         assert_eq!((b.component, b.transferred, b.source_transform), (5, true, base.source_transform));
     }
 
-    /// A cut that splits a placed body leaves every piece in the body's frame, the first one too:
+    /// A cut that splits a placed body leaves every piece in the body's frame and marked as placed
+    /// there, the first one too, so a later cut of the same feature still finds it in its component:
     /// `lineage::order_lumps` can give the first piece's body a later piece's name and its
     /// `transferred` mark, and that body must then still carry the frame (#21156).
     #[test]
@@ -50553,7 +50554,7 @@ mod body_name_tests {
         let mut taken = std::collections::BTreeSet::new();
         let pieces = named_pieces_of(&base, vec![cube_at(0.0), cube_at(20.0)], &mut taken, 9, &[], &mut 0);
         let names: Vec<_> = pieces.iter().map(|p| (p.name.as_str(), p.feature, p.transferred)).collect();
-        assert_eq!(names, [("Base", 3, false), ("Base (1)", 9, true)]);
+        assert_eq!(names, [("Base", 3, true), ("Base (1)", 9, true)]);
         for p in &pieces {
             assert_eq!((p.component, &p.source_transform), (5, &base.source_transform), "{}", p.name);
         }
