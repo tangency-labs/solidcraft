@@ -1118,17 +1118,34 @@ impl Writer<'_> {
             } else {
                 (reach.into(), reach.into(), (2.0 * reach).into())
             };
-            let up = (start.clone(), above, [cuts, false]);
-            let down = (start.clone().less(below.clone()), below.clone(), [false, cuts]);
-            let both = (start.clone().less(below), whole, [false; 2]);
-            // What goes both ways is written so first: from above the body one way alone is as right,
-            // until the sketch moves into it.
-            spans.extend(match extent.direction {
-                Direction::Symmetric => [both, up, down],
-                _ if extent.through_all2 => [both, up, down],
-                Direction::Negative => [down, up, both],
-                Direction::Positive => [up, down, both],
-            });
+            // One side may end at a distance of its own: how far, and whether the other goes up. That
+            // side cuts nothing while the sketch lies outside the body, and does once it moves in.
+            let own = match &extent.distance2 {
+                Some(far) if !extent.through_all2 => Some((self.length(vals, far)?, extent.direction != Direction::Negative)),
+                _ if !extent.through_all => {
+                    let far = self.length(vals, &extent.distance)?;
+                    let turned = far.value() < 0.0;
+                    Some((if turned { far.negated() } else { far }, (extent.direction == Direction::Negative) != turned))
+                }
+                _ => None,
+            };
+            match own {
+                Some((far, true)) => spans.push((start.less(far.clone()), above.plus(far), [cuts, false])),
+                Some((far, false)) => spans.push((start.less(below.clone()), below.plus(far), [false, cuts])),
+                None => {
+                    let up = (start.clone(), above, [cuts, false]);
+                    let down = (start.clone().less(below.clone()), below.clone(), [false, cuts]);
+                    let both = (start.less(below), whole, [false; 2]);
+                    // What goes both ways is written so first: from above the body one way alone is as
+                    // right, until the sketch moves into it.
+                    spans.extend(match extent.direction {
+                        Direction::Symmetric => [both, up, down],
+                        _ if extent.through_all2 => [both, up, down],
+                        Direction::Negative => [down, up, both],
+                        Direction::Positive => [up, down, both],
+                    });
+                }
+            }
         } else {
             let d = self.length(vals, &extent.distance)?;
             if extent.direction == Direction::Symmetric {

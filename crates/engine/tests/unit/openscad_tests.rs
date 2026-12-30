@@ -1158,6 +1158,44 @@ fn a_cut_through_all_reaches_the_body_from_a_plane_that_moves() {
     }
 }
 
+/// Through All on one side and a distance on the other: each keeps its own way and length. From a
+/// plane outside the plate the side with the distance cuts nothing, and the plane may move in later.
+#[test]
+fn a_cut_through_all_keeps_the_distance_of_its_other_side() {
+    for (at, far, side, wider, extent) in [
+        ("-20", "5", "15", "4", json!({"through_all": true, "distance2": "side"})),
+        ("20", "5", "15", "4", json!({"through_all": true, "distance2": "side", "direction": "negative"})),
+        ("5", "8", "3", "6", json!({"through_all": true, "distance2": "side"})),
+        ("20", "5", "3", "4", json!({"through_all2": true, "distance": "side"})),
+        ("-20", "5", "3", "4", json!({"through_all2": true, "distance": "side", "direction": "negative"})),
+        ("-20", "5", "3", "4", json!({"through_all2": true, "distance": "-side"})),
+    ] {
+        let mut s = crate::session();
+        for (name, value) in [("lift", at), ("side", side)] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{value} mm")}));
+        }
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "lift"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 6}));
+        let mut cut = json!({"sketch": "Sketch1", "operation": "cut"});
+        for (key, value) in extent.as_object().unwrap() {
+            cut[key.as_str()] = value.clone();
+        }
+        run(&mut s, "solid.extrude", cut);
+        let (text, reply) = written(&mut s, "one side through all");
+        assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{extent}: {reply}\n{text}");
+        follows(&mut s, &text, &[("lift", at, far), ("side", side, wider)]);
+    }
+    // With a taper the design drafts each side from the sketch, which no one cone is: facets, and said so.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": -20}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 6}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "through_all": true, "distance2": 15, "taper": "5 deg", "operation": "cut"}));
+    let (text, reply) = written(&mut s, "one side tapered");
+    assert!(text.contains("polyhedron") && !warnings(&reply).is_empty(), "{reply}\n{text}");
+}
+
 /// Holes placed by expressions, and the grid of their copies, go with the plate's thickness and with
 /// their distance from its edges.
 #[test]
