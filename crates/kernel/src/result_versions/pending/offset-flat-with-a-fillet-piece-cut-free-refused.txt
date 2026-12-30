@@ -1,1 +1,0 @@
-offset: Transform Face on a flat whose inside-corner fillet has a piece that slots cut free of it refuses the move, where it moved the flat and left that piece where it was (#42585)

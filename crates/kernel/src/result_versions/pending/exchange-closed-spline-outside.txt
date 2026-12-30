@@ -1,1 +1,0 @@
-exchange: a scaled ball with a corner or non-polar wedge removed keeps the outside of its spline face on STEP import (#42952)
