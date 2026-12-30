@@ -2083,7 +2083,7 @@ impl<'de> Deserialize<'de> for ViewApplyParams {
         } else if let Some(keys) = value.as_object_mut() {
             keys.remove("view");
         }
-        serde_path_to_error::deserialize(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -2363,6 +2363,10 @@ pub struct RedefineSketchResult {
     /// For a world plane put into a component that is moved or turned: how it was stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Features that worked before and fail with the sketch on its new plane. Absent when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<super::edit::FailingFeature>,
     /// What the session reports for every sketch command: the ids of the points, curves,
     /// constraints and dimensions the sketch gained, `{points, curves, constraints, dimensions}`.
     /// The handler leaves it out; the session adds it.

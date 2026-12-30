@@ -21,12 +21,13 @@
 
 use crate::blend::carried_face::plane_normal;
 use crate::blend::fill_past_flat::{across, meet, normal_on, of_face_first, others_at, Flat};
+use crate::blend::fill_past_rim::implicit_of;
 use crate::blend::straight_wedge::{flat_wedge, StraightWedge, CORNER};
 use crate::blend::wall_carried_down::{Prism, Stroke};
 use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
-use crate::surface::implicit::AnalyticSupport;
+use crate::surface::implicit::Implicit;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
@@ -207,18 +208,19 @@ fn behind_corner(
             && (q - sides[0].far).dot(normal).abs() <= loose;
         return Ok(flat.then(|| corner(far, None)));
     }
-    let support = b
-        .face(middle)?
-        .surface
-        .as_ref()
-        .and_then(AnalyticSupport::of);
-    let Some(AnalyticSupport::Cylinder { placement, radius }) = support else {
+    // an earlier blend's face may be held as a B-spline that is a cylinder
+    let Some(Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle: 0.0,
+    }) = implicit_of(k, b, middle)?
+    else {
         return Ok(None);
     };
     let leaves = radius * (1.0 + i0.dot(i1)) / sine;
     let centre = at + i0 * leaves + n0 * radius;
-    let axis = placement.z_axis();
-    let off = placement.origin() - centre;
+    let off = origin - centre;
     let round = radius > tol
         && axis.cross(along).length() <= CORNER
         && (off - along * off.dot(along)).length() <= loose

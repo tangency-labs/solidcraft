@@ -13,8 +13,8 @@
 //! flats, on the side of the mitre's line where the other flat is the further one. [`plan`] finds
 //! such ends before the round is made and lays out that piece as two prisms to be intersected;
 //! the application makes the round and joins the piece on. As either flat may have been the cap,
-//! an end has a piece for each; exact subtraction from the rounded body determines which
-//! pieces are missing. Where a round ends on both flats already, neither is missing.
+//! an end has a piece for each; the one the round left out is the one whose middle is open air
+//! once the round is made, and where a round ends on both flats already, neither is.
 //!
 //! Two flats of one slope and size meet in the edge's end itself. Otherwise the edge ends on one
 //! flat, and a short edge of the other's wall leads backwards, away from the round, from there to
@@ -35,9 +35,9 @@ use crate::blend::straight_wedge::{flat_wedge, StraightWedge, CORNER};
 use crate::blend::wall_carried_down::{Prism, Stroke};
 use crate::eval::vec::VecExt;
 use crate::math::det;
+use crate::query::api_queries::face_get_boundary_loops;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
-use crate::surface::surface::SurfaceKind;
-use crate::topology::{edge, face, vertex, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 use super::carried_face::plane_normal;
@@ -51,6 +51,8 @@ const LEAST: f64 = 1e-4;
 /// What a round's end on one of two flats lacks up to the other.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FillToMitre {
+    /// Which of the planned edges the round is of, by its place among them.
+    pub edge: usize,
     /// The round's section, swept along the edge past both flats.
     pub section: Prism,
     /// The space between the two flats on the piece's side of the line they meet in.
@@ -62,8 +64,44 @@ pub struct FillToMitre {
     /// The same of the wall that runs on down to that flat, where the two flats meet past the
     /// round's contact with it.
     pub wall: Option<[Vec3; 2]>,
-    /// A point of each of the two walls the edge stands between, and that wall's outward normal.
+    /// The two walls of the corner, each as a point and its outward unit normal.
     pub walls: [[Vec3; 2]; 2],
+    /// The rims of the openings in those walls and the two flats, each edge as points along it.
+    pub rims: Vec<Vec<Point3>>,
+}
+
+/// How many points stand for an edge of a rim, its ends with them.
+const RIM_POINTS: u8 = 25;
+
+/// The rims of the openings in the corner's walls and flats, `e` the edge between the walls: the
+/// loops that hold no edge of the corner. An opening that breaks out over a face's own outline is
+/// not among them.
+fn rims(k: &Kernel, b: &Brep, e: EdgeId, feet: [Foot; 2]) -> Result<Vec<Vec<Point3>>> {
+    let own = [e].into_iter().chain(feet.map(|foot| foot.edge));
+    let own: Vec<EdgeId> = own.collect();
+    let mut found = Vec::new();
+    for f in feet.into_iter().flat_map(|foot| [foot.wall, foot.flat]) {
+        let loops = face_get_boundary_loops(b, f)?;
+        let mut edges = loops.edges.into_iter();
+        for count in loops.edge_counts {
+            let rim: Vec<EdgeId> = edges.by_ref().take(count).collect();
+            if rim.iter().any(|x| own.contains(x)) {
+                continue;
+            }
+            for x in rim {
+                let Some(curve) = edge::curve(b, x)? else {
+                    continue;
+                };
+                let over = edge::interval(b, x)?;
+                let points = (0..RIM_POINTS).map(|i| {
+                    let part = f64::from(i) / f64::from(RIM_POINTS - 1);
+                    curve.evaluate_point(k, over.evaluate(part))
+                });
+                found.push(points.collect::<Result<Vec<_>>>()?);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// One wall of the corner where the edge ends: the wall, the flat its foot runs onto, and the
@@ -246,7 +284,7 @@ pub fn plan(
         return Ok(found);
     }
     let tol = (size * 1e-9).max(1e-9);
-    for (&e, &radius) in edges.iter().zip(each) {
+    for (i, (&e, &radius)) in edges.iter().zip(each).enumerate() {
         k.check_cancelled(OP)?;
         let (Some(start), Some(end)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
             continue;
@@ -262,7 +300,11 @@ pub fn plan(
             let Some(w) = flat_wedge(k, b, e, tol)?.filter(|w| w.concave) else {
                 continue;
             };
-            pieces(k, b, &w, v, feet, radius, tol, &mut found)?;
+            let before = found.len();
+            pieces(k, b, &w, v, feet, e, radius, tol, &mut found)?;
+            for fill in found.iter_mut().skip(before) {
+                fill.edge = i;
+            }
         }
     }
     Ok(found)
@@ -282,6 +324,7 @@ fn pieces(
     w: &StraightWedge,
     v: VertexId,
     feet: [Foot; 2],
+    e: EdgeId,
     radius: f64,
     tol: f64,
     found: &mut Vec<FillToMitre>,
@@ -360,7 +403,10 @@ fn pieces(
     };
     for (own, other) in [(w1, w0), (w0, w1)] {
         if let Some(p) = piece(section, own, other, tol) {
-            found.push(p);
+            found.push(FillToMitre {
+                rims: rims(k, b, e, feet)?,
+                ..p
+            });
         }
     }
     Ok(())
@@ -531,13 +577,77 @@ fn piece(section: Section, own: Wall, other: Wall, tol: f64) -> Option<FillToMit
     let inside = spot + out * (0.5 * (reach(over, out, spot) + reach(under, out, spot)));
     let ok = far > 0.0 && height.is_finite() && half.is_finite() && inside.is_finite();
     ok.then_some(FillToMitre {
+        edge: 0,
         section,
         between,
         inside,
         end: [over.at, over.normal],
         wall,
-        walls: [[at, own.normal], [at, other.normal]],
+        walls: [own, other].map(|w| [at, w.normal]),
+        rims: Vec::new(),
     })
+}
+
+/// Whether a volume `missing` of a piece's `whole` one is no more than what the boolean and the
+/// measuring leave.
+#[must_use]
+pub fn is_leftover(missing: f64, whole: f64) -> bool {
+    missing <= whole * 1e-5
+}
+
+/// Points that show, where one of them lies in the material of the body as it was before the round,
+/// that the round lacks `missing`, a part of `fill`'s piece, and not only what an opening leaves
+/// out of it: each lies just behind a wall of the corner, under a corner or an edge's middle of
+/// `missing`, and away from the openings' rims.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and evaluations.
+pub fn behind_walls(k: &Kernel, missing: &Brep, fill: &FillToMitre) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for &e in missing.edge_list() {
+        for v in [
+            edge::start_vertex(missing, e)?,
+            edge::end_vertex(missing, e)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            points.push(vertex::point(missing, v)?);
+        }
+        if let Some(curve) = edge::curve(missing, e)? {
+            points.push(curve.evaluate_point(k, edge::interval(missing, e)?.evaluate(0.5))?);
+        }
+    }
+    let size = points
+        .iter()
+        .fold(0.0_f64, |m, &p| m.max((p - fill.inside).length()));
+    let (tol, step) = ((size * 1e-6).max(1e-9), size * 1e-3);
+    let mut behind = Vec::new();
+    for p in points {
+        let clear = fill
+            .rims
+            .iter()
+            .flat_map(|rim| rim.iter().zip(rim.iter().skip(1)))
+            .all(|(&a, &b)| to_segment(p, a, b) > 10.0 * step);
+        for [at, normal] in fill.walls {
+            if clear && (p - at).dot(normal).abs() <= tol {
+                behind.push(p - normal * step);
+            }
+        }
+    }
+    Ok(behind)
+}
+
+/// How far `p` is from the segment from `a` to `b`.
+fn to_segment(p: Point3, a: Point3, b: Point3) -> f64 {
+    let along = b - a;
+    let long = along.dot(along);
+    let part = if long > 0.0 {
+        ((p - a).dot(along) / long).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p - a - along * part).length()
 }
 
 /// The faces of `piece`, `fill`'s piece as a body, by their place: those of its round, and those
@@ -576,149 +686,4 @@ pub fn faces_of(k: &Kernel, piece: &Brep, fill: &FillToMitre) -> Result<[Vec<usi
         }
     }
     Ok([round, hidden])
-}
-
-/// One bounded opening with a straight rim in a plane.
-#[derive(Debug)]
-pub struct Opening {
-    /// Planes facing into the continued void.
-    pub(in crate::blend) walls: Vec<[Vec3; 2]>,
-}
-
-/// The convex planar openings whose continued void may remove a planned piece, each as
-/// planes `[origin, outward]`. These are the trim's own bounded openings, not separate cliffs.
-///
-/// # Errors
-/// The kernel's errors from reading the opening loops and their walls.
-pub fn openings(k: &Kernel, original: &Brep) -> Result<Vec<Opening>> {
-    super::fillet_executive::session::planar_openings(k, original)
-}
-
-/// Whether all of `missing`, a part of `fill`'s piece, lies in one opening's continued void.
-/// An opening that has both of the edge's own walls among its walls is the channel the round
-/// stands in, as the outlet below a funnel is: the piece is material the round adds inside it,
-/// so that opening takes nothing from the piece and is left out. Every bounding face, edge
-/// and vertex must be certified on the void's side of every wall of that same opening. A
-/// planar face is bounded by its boundary's hull; a curved face needs a certified surface
-/// hull over its entire trim domain. Where the opening cut `missing` off the rest, the two
-/// share the wall, so contact counts as inside, to the tolerance `missing`'s own vertices
-/// carry. Unknown bounds and nonfinite data refuse the certificate; no point is sampled.
-///
-/// # Errors
-/// The kernel's errors from topology, hulls and surface evaluation.
-pub fn in_opening(
-    k: &Kernel,
-    missing: &Brep,
-    openings: &[Opening],
-    fill: &FillToMitre,
-) -> Result<bool> {
-    if missing.face_list().is_empty() || missing.edge_list().is_empty() {
-        return Ok(false);
-    }
-    let mut hull = Vec::new();
-    let mut contact = 0.0_f64;
-    for &e in missing.edge_list() {
-        k.check_cancelled(OP)?;
-        let Some(curve) = edge::curve(missing, e)? else {
-            return Ok(false);
-        };
-        let Some(points) = curve.piece_hull_points(&edge::interval(missing, e)?) else {
-            return Ok(false);
-        };
-        if points.is_empty() {
-            return Ok(false);
-        }
-        hull.extend(points);
-        let (Some(a), Some(b)) = edge::start_end_vertices(missing, e)? else {
-            return Ok(false);
-        };
-        for v in [a, b] {
-            hull.push((vertex::point(missing, v)?, 0.0));
-            contact = contact.max(vertex::tolerance(missing, v)?);
-        }
-    }
-    for &f in missing.face_list() {
-        k.check_cancelled(OP)?;
-        let Some(surface) = face::p2::surface(missing, f)? else {
-            return Ok(false);
-        };
-        if surface.net_is_fitted() {
-            return Ok(false);
-        }
-        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
-            // Extrema of a linear functional over a bounded planar face lie on its boundary.
-            if crate::query::api_queries::face_get_boundary_loops(missing, f)?
-                .edges
-                .is_empty()
-            {
-                return Ok(false);
-            }
-        } else {
-            let domain = face::p2::uv_domain(missing, f)?;
-            let Some((points, error)) = surface.certified_hull(k, &domain)? else {
-                return Ok(false);
-            };
-            let mut any = false;
-            for p in points.into_iter().flatten() {
-                any = true;
-                hull.push((p, error));
-            }
-            if !any {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(openings.iter().any(|opening| {
-        opening.walls.len() >= 3
-            && !fill
-                .walls
-                .iter()
-                .all(|&wall| opening.walls.iter().any(|&w| same_plane(w, wall, contact)))
-            && opening.walls.iter().all(|&[at, normal]| {
-                hull.iter().all(|&(p, error)| {
-                    let scale = p.length() + at.length();
-                    let slack = error * (normal.x.abs() + normal.y.abs() + normal.z.abs())
-                        + 64.0 * f64::EPSILON * scale * normal.length();
-                    p.is_finite()
-                        && at.is_finite()
-                        && normal.is_finite()
-                        && error.is_finite()
-                        && error >= 0.0
-                        && slack.is_finite()
-                        && (p - at).dot(normal) > slack - contact * normal.length()
-                })
-            })
-    }))
-}
-
-/// Whether two planes `[point, outward normal]` are one, facing the same way: neither's point is
-/// further off the other than `tol`, what the normals' own error makes over the distance between the
-/// points, and the rounding of the points themselves.
-fn same_plane([a, m]: [Vec3; 2], [b, n]: [Vec3; 2], tol: f64) -> bool {
-    let least = tol + 1e-9 * (b - a).length() + 64.0 * f64::EPSILON * (a.length() + b.length());
-    m.dot(n) > 0.0
-        && m.cross(n).length() <= CORNER * m.length() * n.length()
-        && (b - a).dot(m).abs() <= least * m.length()
-        && (b - a).dot(n).abs() <= least * n.length()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::same_plane;
-    use crate::Vec3;
-
-    /// Two walls a thousandth apart are two walls, and one wall given by two of its points is one,
-    /// wherever the part lies.
-    #[test]
-    fn walls_are_told_apart_the_same_way_far_from_the_origin() {
-        let normal = Vec3::new(1.0, 0.0, 0.0);
-        for far in [0.0, 1e3, 1e6] {
-            let at = Vec3::new(far, far, 0.0);
-            let beside = Vec3::new(far + 1e-3, far + 5.0, 2.0);
-            let along = Vec3::new(far, far + 5.0, 2.0);
-            assert!(!same_plane([at, normal], [beside, normal], 1e-6), "{far}");
-            assert!(same_plane([at, normal], [along, normal], 1e-6), "{far}");
-            assert!(!same_plane([at, normal], [along, -normal], 1e-6), "{far}");
-        }
-    }
 }
