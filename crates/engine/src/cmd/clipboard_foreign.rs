@@ -204,8 +204,8 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
         return expr::with_unit_on_added_numbers(e, units.trim(), scale, &look).filter(|written| written.len() <= 4096);
     }
     let written = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e));
-    // As long as an expression may be.
-    (written.len() <= 4096).then_some(written)
+    // As long and as deeply nested as an expression may be.
+    (written.len() <= 4096 && expr::eval_with(&written, &look).is_ok()).then_some(written)
 }
 
 /// A clearance hole copied into another design whose bolt is a text parameter or words expression
@@ -256,11 +256,35 @@ pub(super) fn cell_with_unit(cell: &str, units: &str, values: &BTreeMap<String, 
 /// display units. Before such a feature meets other units, write the old `units` into it: its
 /// lengths, the points that place it, and a sketch's typed point (2D and 3D) and text places.
 /// `values` are the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
-/// out of `(…)`. Replies whether anything was written.
-pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
+/// out of `(…)`. A bare number that is a length inside a function or a product gets the unit there: `max(w, 1)`
+/// as `max(w, 1 in)`. Replies whether anything was written, and the lengths no unit could be written into, which read
+/// otherwise in other units.
+pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> (bool, Vec<String>) {
+    keep_lengths(kind, units, values, false)
+}
+
+/// [`keep_length_units`]; with `foreign`, a radius saved before #779 as `(20) / 2` keeps its size too, which in its own
+/// design follows the units.
+fn keep_lengths(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>, foreign: bool) -> (bool, Vec<String>) {
     use solidcraft_doc::expr::{self, Kind};
-    let Some((Kind::Length, scale)) = expr::unit_info(units.trim()) else { return false };
-    let rewritten = |e: &str| length_with_unit(e, units, scale, values);
+    let mut left: Vec<String> = Vec::new();
+    let Some((Kind::Length, scale)) = expr::unit_info(units.trim()) else { return (false, left) };
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    let mut rewritten = |e: &str| {
+        if let Some(written) = length_with_unit(e, units, scale, values) {
+            return Some(written);
+        }
+        // One that doesn't read here is left for the rebuild to report.
+        let value = expr::eval_with(e, &look).ok().filter(|_| !expr::is_literal(e) && (foreign || halved_number(e).is_none()))?;
+        if !value.unitless() && expr::eval_with_units_given(e, &look).is_some() {
+            return None;
+        }
+        let written = expr::with_unit_on_bare_lengths(e, units.trim(), scale, &look).filter(|written| written.len() <= 4096);
+        if written.is_none() && !left.iter().any(|known| known == e) {
+            left.push(e.to_string());
+        }
+        written
+    };
     let mut changed = false;
     for (_, e, input) in kind.inputs_mut() {
         if input == Kind::Length
@@ -284,7 +308,7 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
             changed = true;
         }
     }
-    let FeatureKind::Sketch { sketch, .. } = kind else { return changed };
+    let FeatureKind::Sketch { sketch, .. } = kind else { return (changed, left) };
     for e in sketch.wire_point_exprs_mut() {
         if let Some(new) = rewritten(e) {
             *e = new;
@@ -297,26 +321,27 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
         _ => None,
     });
     for slot in points.chain(texts.flatten()) {
-        if let Some(new) = slot.as_deref().and_then(rewritten) {
+        if let Some(new) = slot.as_deref().and_then(&mut rewritten) {
             *slot = Some(new);
             changed = true;
         }
     }
-    changed
+    (changed, left)
 }
 
 /// [`keep_length_units`] for a feature that moves into another design. Its equation curves keep
 /// their size too: each is marked with the unit its plain numbers were typed in
 /// (`EquationCurve::units`), since a formula such as `h + x` cannot have the unit written into it.
 /// Changing a design's own units leaves its curves unmarked: there a plain number follows the
-/// unit (#9333).
-pub(super) fn keep_foreign_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) {
-    keep_length_units(kind, units, values);
+/// unit (#9333). Returns the lengths that no unit could be written into.
+pub(super) fn keep_foreign_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> Vec<String> {
+    let (_, left) = keep_lengths(kind, units, values, true);
     if let FeatureKind::Sketch { sketch, .. } = kind {
         for equation in &mut sketch.equations {
             equation.units.get_or_insert_with(|| units.trim().to_string());
         }
     }
+    left
 }
 
 /// Rename the parameters (`mapped`, old to new) a sketch's patterns and text words name: their
@@ -416,10 +441,15 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            added.continuous_pipe_seat = feature.continuous_pipe_seat;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
+            // A copied Boundary Surface through a curve network names its face as its original does.
+            added.network_face_history = feature.network_face_history;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
+            // And its reading of units (#33773).
+            added.complex_unit_factors = feature.complex_unit_factors;
             // A pasted cut or join chooses anew which piece keeps a body's name (#29302).
             added.name_kept_by = solidcraft_doc::records_kept_piece(added).then(Vec::new);
             for name in &mut added.param_names {
