@@ -4,6 +4,7 @@ use solidcraft_engine::doc::drawing::auto_marks::AutoKinds;
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
+    angle_format::AngleFormat,
     dimension::{Annotated, DimensionKind, DimensionRole, DimensionTolerance, SecondUnit},
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
@@ -898,6 +899,8 @@ pub(super) struct DimensionEdit {
     decimals: usize,
     /// Which of the reading choices is picked: 0 projected, 1 the true model's.
     reading: usize,
+    /// Angle display override for angular dimensions: 0 drawing default, 1 decimal, 2 taper.
+    angle_format: usize,
     text: String,
     /// 0 normal, 1 auxiliary (shown in parentheses), 2 exact (shown boxed).
     role: usize,
@@ -1122,12 +1125,17 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let ends = [item.first_end, item.second_end].map(ends_choice);
         let own_unit = if let Some(SecondUnit::Unit(unit)) = &item.alternate_unit { Some(unit.unit.clone()) } else { None };
         let second = (second_choice(item.alternate_unit.as_ref()), own_unit, drawing.alternate_unit.as_ref().map(|unit| unit.place));
-        let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default());
+        let angle_format = item.kind.is_angle().then_some(match item.angle_format {
+            None => 0,
+            Some(AngleFormat::Decimal) => 1,
+            Some(AngleFormat::Taper) => 2,
+        });
+        let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), angle_format, item.override_text.clone().unwrap_or_default());
         let limits = (role, tolerance_fields(shows.tolerance.as_ref(), kind == 2, units), of_sketch);
         Some((shown, single, suffix, limits, ends, ends_shown(&item.kind), second))
     });
     let Some((
-        (kind, offset, decimals, reading, text),
+        (kind, offset, decimals, reading, angle_format, text),
         single,
         suffix,
         (role, tolerance, of_sketch),
@@ -1143,6 +1151,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         offset: format!("{offset} mm"),
         decimals,
         reading: reading.unwrap_or(0),
+        angle_format: angle_format.unwrap_or(0),
         text: text.clone(),
         role,
         tolerance: tolerance.clone(),
@@ -1171,6 +1180,11 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         if reading.is_some() {
             let readings = [tr!("ui.drawing_panel.reading_projected"), tr!("ui.drawing_panel.reading_true")];
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.reading"), "drawing:dimension:reading", &mut edit.reading, &readings);
+        }
+        if angle_format.is_some() {
+            let formats = [tr!("ui.drawing_panel.as_drawing"), tr!("ui.drawing_panel.angle_decimal"), tr!("ui.drawing_panel.angle_taper")];
+            edit.angle_format = edit.angle_format.min(formats.len() - 1);
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.angle_format"), "drawing:dimension:angle_format", &mut edit.angle_format, &formats);
         }
         let labels = ["0", "1", "2", "3", "4", "5", "6"];
         edit.decimals = edit.decimals.min(labels.len() - 1);
@@ -1223,6 +1237,14 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     }
     if reading.is_some_and(|now| now != edit.reading) {
         set.insert("reading".into(), json!(if edit.reading == 0 { Reading::Projected } else { Reading::True }));
+    }
+    if angle_format.is_some_and(|now| now != edit.angle_format) {
+        let value = match edit.angle_format {
+            1 => json!("decimal"),
+            2 => json!("taper"),
+            _ => Value::Null,
+        };
+        set.insert("angle_format".into(), value);
     }
     let typed = edit.text.trim();
     if typed != text {
@@ -1825,6 +1847,19 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+    let mut taper = usize::from(drawing.angle_format == AngleFormat::Taper);
+    let angle_changed = ui_kit::row(ui, tr!("ui.drawing_panel.angle_format"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut taper,
+            &[tr!("ui.drawing_panel.angle_decimal"), tr!("ui.drawing_panel.angle_taper")],
+            ui_kit::Segments { workspace_accent: true, ..Default::default() },
+        )
+    });
+    if angle_changed {
+        change_drawing(app, "angle_format", json!(if taper == 0 { "decimal" } else { "taper" }));
+    }
+    settings_note(ui, "ui.drawing_settings.angle_format_help");
     let mut shown = drawing.show_units;
     let check = ui_kit::checkbox(ui, tr!("ui.drawing_panel.show_units"), &mut shown);
     crate::scenario::publish_target("drawing:settings:show_units", check.rect);

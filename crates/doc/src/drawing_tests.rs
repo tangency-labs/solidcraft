@@ -127,6 +127,7 @@ pub(crate) fn plate() -> Drawing {
             tolerance_from: None,
             text_height: None,
             length_format: None,
+            angle_format: None,
             alternate_unit: None,
             first_end: None,
             second_end: None,

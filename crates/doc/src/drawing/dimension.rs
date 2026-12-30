@@ -106,6 +106,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
+use super::angle_format::{AngleFormat, format_taper};
 use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker, measures_sketched};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
@@ -276,12 +277,36 @@ pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> 
     reading_label_in(kind, value, units, decimals, LengthFormat::Decimal)
 }
 
-/// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is always a decimal.
+/// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is formatted as decimal degrees.
 pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
-    profiled_label(kind, value, units, decimals, format, NumberFormat::default())
+    profiled_label(kind, value, units, decimals, format, AngleFormat::Decimal, false, NumberFormat::default())
 }
 
-fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat, number: NumberFormat) -> String {
+/// [`reading_label`] with both [`LengthFormat`] and [`AngleFormat`]. `is_included` is true when
+/// `value` is a cone's included angle `2α`, and false for a half-angle `α`.
+pub fn reading_label_with_formats(
+    kind: LabelKind,
+    value: f64,
+    units: &str,
+    decimals: u8,
+    format: LengthFormat,
+    angle_format: AngleFormat,
+    is_included: bool,
+) -> String {
+    profiled_label(kind, value, units, decimals, format, angle_format, is_included, NumberFormat::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn profiled_label(
+    kind: LabelKind,
+    value: f64,
+    units: &str,
+    decimals: u8,
+    format: LengthFormat,
+    angle_format: AngleFormat,
+    is_included: bool,
+    number: NumberFormat,
+) -> String {
     let length = || {
         // A length before its origin that reads as zero is at it: `0`, never `-0`.
         if value <= 0.0 {
@@ -295,6 +320,11 @@ fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format
     match kind {
         LabelKind::Length => length(),
         LabelKind::Angle => {
+            if angle_format == AngleFormat::Taper
+                && let Some(taper) = format_taper(value, is_included, decimals, &number)
+            {
+                return taper;
+            }
             let number = NumberFormat { trailing_zeros: true, ..number };
             format!("{}°", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees(), number))
         }
@@ -445,10 +475,13 @@ pub struct Dimension {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
     /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
-    /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
-    /// always a decimal.
+    /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_format: Option<LengthFormat>,
+    /// How it writes an angle, when it sets its own: decimal degrees or a diametral taper ratio
+    /// (`1:50`); otherwise the drawing's ([`super::Drawing::angle_format`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_format: Option<AngleFormat>,
     /// Its own second unit (#22084): none, or a unit of its own; otherwise the drawing's
     /// ([`super::Drawing::alternate_unit`]). An angle never shows one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2820,7 +2853,15 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let view = drawing.resolve_view(d.view)?;
-                Ok(lookup.resolve(drawing, d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
+                Ok(lookup.resolve(
+                    drawing,
+                    d,
+                    &view,
+                    units,
+                    d.length_format.unwrap_or(drawing.length_format),
+                    d.angle_format.unwrap_or(drawing.angle_format),
+                    number,
+                ))
             })
             .collect()
     }
@@ -3406,7 +3447,17 @@ impl<'a> Lookup<'a> {
         Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new(), flats: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, drawing: &Drawing, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, rules: NumberFormat) -> Resolved {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &mut self,
+        drawing: &Drawing,
+        d: &Dimension,
+        view: &ResolvedView,
+        units: &str,
+        format: LengthFormat,
+        angle_format: AngleFormat,
+        rules: NumberFormat,
+    ) -> Resolved {
         let alternate = d.second_unit(drawing);
         // A text that shows the measured number follows the model, as a plain dimension does: only
         // one that hides the number is typed over it.
@@ -3417,17 +3468,18 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
+        let is_included = matches!(d.kind, DimensionKind::Cone { .. });
         let second = |mm: f64| alternate.and_then(|alternate| second_value(mm, units, alternate, &rules));
         let unit = unit_after(drawing, units, format);
         let length = |m: Measured| {
-            let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, rules) + &unit;
+            let mut text = profiled_label(LabelKind::Length, m.value, units, d.decimals, format, angle_format, false, rules) + &unit;
             if let Some(second) = second(m.value) {
                 second.push_to(&mut text);
             }
             text
         };
         let origin = format!("0{unit}");
-        let bare = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, rules));
+        let bare = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, angle_format, is_included, rules));
         let unit = if label == Some(LabelKind::Angle) { "" } else { unit.as_str() };
         let number = bare.as_ref().map(|bare| format!("{bare}{unit}"));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));

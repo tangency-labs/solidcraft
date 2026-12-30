@@ -13,6 +13,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<AddParams>(),
         &[
             "alternate_unit",
+            "angle_format",
             "decimals",
             "dry_run",
             "first_end",
@@ -38,6 +39,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<DimensionSet>(),
         &[
             "alternate_unit",
+            "angle_format",
             "decimals",
             "diameter",
             "direction",

@@ -194,6 +194,10 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// How an angular dimension writes its angle: `decimal` (degrees) or `taper` (`1:50`).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub angle_format: Option<String>,
     /// Whether a dimension writes the unit after its length, as `80 mm`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]

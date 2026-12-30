@@ -210,6 +210,7 @@ fn place_one(
         override_text: None,
         text_height: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,

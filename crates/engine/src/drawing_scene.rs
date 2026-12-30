@@ -2210,6 +2210,7 @@ impl Annotation {
 struct Lettering {
     units: String,
     length_format: solidcraft_doc::drawing::length_format::LengthFormat,
+    angle_format: solidcraft_doc::drawing::angle_format::AngleFormat,
     show_units: bool,
     /// The second unit its dimensions' lengths show (#22084).
     alternate_unit: Option<solidcraft_doc::display_units::AlternateUnit>,
@@ -2228,6 +2229,7 @@ impl Lettering {
         Lettering {
             units: units.to_string(),
             length_format: d.length_format,
+            angle_format: d.angle_format,
             show_units: d.show_units,
             alternate_unit: d.alternate_unit.clone(),
             number: d.dimension_number_format(units),

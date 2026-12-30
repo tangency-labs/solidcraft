@@ -218,6 +218,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         override_text: None,
         text_height: None,
         length_format: None,
+        angle_format: None,
         alternate_unit: None,
         first_end: None,
         second_end: None,
@@ -9358,4 +9359,74 @@ fn an_arc_across_a_gap_doesnt_lend_its_far_side() {
     for edge in left {
         assert!(far(edge).unwrap().dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9, "edge {edge}, left of the slot");
     }
+}
+
+/// A sketch diametral taper (`1:10`, #42837) drives both an extruded half-angle and a revolved
+/// tapered journal cone, and a drawing's angular and cone dimensions switch between decimal
+/// degrees and matching `1:10` diametral taper display at both the drawing level (`drawing.set`)
+/// and the individual dimension level (`drawing.dimension.add` / `drawing.dimension.edit`).
+#[test]
+fn sketch_taper_and_drawing_taper_display_match() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    // Half-section of a 1:10 diametral taper journal: axis along X from (0,0) to (50,0),
+    // start radius 10 mm at x=0, end radius 12.5 mm at x=50 (diameter grows by 5 mm over 50 mm = 1:10).
+    let curves = run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 12.5], [0, 10], [0, 0]]}))["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let (l_bot, l_right, l_top, l_left) = (&curves[0], &curves[1], &curves[2], &curves[3]);
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": l_bot}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": l_left}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": l_right}));
+    run(&mut s, "sketch.dimension", json!({"entities": [l_bot], "value": 50}));
+    run(&mut s, "sketch.dimension", json!({"entities": [l_left], "value": 10}));
+    let ang_dim = run(&mut s, "sketch.dimension", json!({"entities": [l_bot, l_top], "type": "angle", "value": "1:10"}));
+    let expected_half_deg = 0.5_f64.atan2(10.0).to_degrees();
+    assert!((ang_dim["measured"].as_f64().unwrap() - expected_half_deg).abs() < 1e-6, "{ang_dim}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
+    let view_id = view["view"].as_str().unwrap().to_string();
+
+    // Pick the bottom edge (y=0, z=10) and tapered top edge (midpoint (25, 11.25, 10)).
+    let added = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"angle": {"a": [25, 0, 10], "b": [25, 11.25, 10]}}}),
+    );
+    let dim_id = added["dimension"].as_str().unwrap().to_string();
+    assert_eq!(added["text"], json!("2.86°"), "{added}");
+
+    // Drawing-level switch to taper formats the half-angle dimension as `1:10`.
+    let inspected = run(&mut s, "drawing.set", json!({"angle_format": "taper"}));
+    assert_eq!(inspected["angle_format"], json!("taper"));
+    let read = run(&mut s, INSPECT, json!({"dimension": dim_id}));
+    assert_eq!(read["text"], json!("1:10"), "{read}");
+
+    // Individual dimension override back to decimal degrees.
+    let edited = s.execute(EDIT, &json!({"dimension": dim_id, "set": {"angle_format": "decimal"}})).unwrap();
+    assert_eq!(edited["changed"], json!(["angle_format"]));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": dim_id}))["text"], json!("2.86°"));
+
+    // Resetting the dimension to null follows the drawing's taper format again.
+    s.execute(EDIT, &json!({"dimension": dim_id, "set": {"angle_format": null}})).unwrap();
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": dim_id}))["text"], json!("1:10"));
+
+    // Switching the drawing back to decimal, adding a dimension with its own taper format shows `1:10`.
+    run(&mut s, "drawing.set", json!({"angle_format": "decimal"}));
+    let taper_dim = run(
+        &mut s,
+        ADD,
+        json!({"view": view_id, "kind": {"angle": {"a": [25, 0, 10], "b": [25, 11.25, 10]}}, "angle_format": "taper"}),
+    );
+    assert_eq!(taper_dim["text"], json!("1:10"), "{taper_dim}");
+
+    // Unknown angle_format is refused cleanly.
+    assert!(s.execute("drawing.set", &json!({"angle_format": "bogus"})).is_err());
+    assert!(s.execute(EDIT, &json!({"dimension": dim_id, "set": {"angle_format": "bogus"}})).is_err());
 }

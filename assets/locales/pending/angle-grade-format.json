@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ui.drawing_panel.angle_decimal": "درجات عشريّة",
+    "ui.drawing_panel.angle_format": "تنسيق الزاوية",
+    "ui.drawing_panel.angle_taper": "استدقاق (1:n)",
+    "ui.drawing_settings.angle_format_help": "يكتب أبعاد الزوايا بالدرجات العشرية أو بنسبة الاستدقاق القطرية (مثل 1:50)."
+  },
+  "de": {
+    "ui.drawing_panel.angle_decimal": "Dezimalgrad",
+    "ui.drawing_panel.angle_format": "Winkelformat",
+    "ui.drawing_panel.angle_taper": "Kegelverhältnis (1:n)",
+    "ui.drawing_settings.angle_format_help": "Stellt Winkelmaße als Dezimalgrad oder als Kegelverhältnis (z. B. 1:50) dar."
+  },
+  "en": {
+    "ui.drawing_panel.angle_decimal": "Decimal",
+    "ui.drawing_panel.angle_format": "Angle format",
+    "ui.drawing_panel.angle_taper": "Taper (1:n)",
+    "ui.drawing_settings.angle_format_help": "Writes angular dimensions as decimal degrees or as a diametral taper ratio (such as 1:50)."
+  },
+  "he": {
+    "ui.drawing_panel.angle_decimal": "מעלות עשרוניות",
+    "ui.drawing_panel.angle_format": "תבנית זווית",
+    "ui.drawing_panel.angle_taper": "שיפוע קוני (1:n)",
+    "ui.drawing_settings.angle_format_help": "מציג מידות זווית במעלות עשרוניות או כיחס התחדדות קוטרי (כגון 1:50)."
+  },
+  "ja": {
+    "ui.drawing_panel.angle_decimal": "十進角度",
+    "ui.drawing_panel.angle_format": "角度の形式",
+    "ui.drawing_panel.angle_taper": "テーパ (1:n)",
+    "ui.drawing_settings.angle_format_help": "角度寸法を十進角度またはテーパ比（1:50 など）で表記します。"
+  },
+  "ko": {
+    "ui.drawing_panel.angle_decimal": "십진 각도",
+    "ui.drawing_panel.angle_format": "각도 형식",
+    "ui.drawing_panel.angle_taper": "테이퍼 (1:n)",
+    "ui.drawing_settings.angle_format_help": "각도 치수를 십진 각도 또는 테이퍼 비율(예: 1:50)로 표시합니다."
+  },
+  "vi": {
+    "ui.drawing_panel.angle_decimal": "Độ thập phân",
+    "ui.drawing_panel.angle_format": "Định dạng góc",
+    "ui.drawing_panel.angle_taper": "Độ côn (1:n)",
+    "ui.drawing_settings.angle_format_help": "Hiển thị kích thước góc theo độ thập phân hoặc tỷ lệ độ côn đường kính (như 1:50)."
+  },
+  "zh": {
+    "ui.drawing_panel.angle_decimal": "十进制度",
+    "ui.drawing_panel.angle_format": "角度格式",
+    "ui.drawing_panel.angle_taper": "锥度 (1:n)",
+    "ui.drawing_settings.angle_format_help": "以十进制度数或锥度比（如 1:50）显示角度尺寸。"
+  }
+}

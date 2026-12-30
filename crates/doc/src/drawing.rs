@@ -77,6 +77,7 @@ use crate::format::{CheckNumbers as _, DRAWING};
 use crate::ids::{self, IdSource};
 use crate::{DocError, Metadata, Result, expr};
 
+pub mod angle_format;
 pub mod auto_marks;
 pub mod balloon;
 pub mod by_id;
@@ -120,6 +121,7 @@ pub use fill::{
 pub use newer::NewerDrawing;
 pub use sketch::{MAX_SHEET_SKETCHES, Owner, SheetSketch, SketchWeights, SolvedSheetSketch};
 
+use angle_format::AngleFormat;
 use balloon::Balloon;
 use by_id::ById;
 use centre_circle::CentreCircle;
@@ -199,6 +201,10 @@ pub struct Drawing {
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
     pub length_format: LengthFormat,
+    /// How an angular dimension writes its angle: decimal degrees, or a diametral taper ratio
+    /// (`1:50`). Saved only when it isn't decimal degrees.
+    #[serde(default, skip_serializing_if = "AngleFormat::is_default")]
+    pub angle_format: AngleFormat,
     /// Whether a dimension writes the unit after its length, as `80 mm`. An angle keeps its degree
     /// sign. Saved only when it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -362,6 +368,7 @@ const RECORD_FIELDS: &[&str] = &[
     "units",
     "drafting_profile",
     "length_format",
+    "angle_format",
     "show_units",
     "alternate_unit",
     "dates",
@@ -708,6 +715,7 @@ impl Drawing {
             units: Units::default(),
             drafting_profile: None,
             length_format: LengthFormat::default(),
+            angle_format: AngleFormat::default(),
             show_units: false,
             alternate_unit: None,
             dates: DateFormat::default(),
@@ -1683,6 +1691,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
+    angle_format: AngleFormat,
+    #[serde(default)]
     show_units: bool,
     #[serde(default)]
     alternate_unit: Option<AlternateUnit>,
@@ -1781,6 +1791,7 @@ impl DrawingWire<'_> {
             units: self.units,
             drafting_profile: self.drafting_profile,
             length_format: self.length_format,
+            angle_format: self.angle_format,
             show_units: self.show_units,
             alternate_unit: self.alternate_unit,
             dates: self.dates,

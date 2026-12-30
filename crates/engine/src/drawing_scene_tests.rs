@@ -264,6 +264,7 @@ fn labels(record: &Sheet) -> Set {
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
+            angle_format: Default::default(),
             show_units: false,
             alternate_unit: None,
             number: Default::default(),
@@ -4327,6 +4328,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 extension_from_point: false,
                 text_height: None,
                 length_format: None,
+                angle_format: None,
                 alternate_unit: None,
             };
             let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);

@@ -24,6 +24,7 @@ use solidcraft_doc::drawing::dimension::{
     SeenCylinder, SetKind, Silhouette, Status, TextPlace, along_view, check_centre_angle, check_centres, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
+use solidcraft_doc::drawing::angle_format::AngleFormat;
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{self, LinearDirection, Reading, SilhouetteSide};
@@ -387,6 +388,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let length_format = (request.length_format.is_some() || request.fraction_denominator.is_some())
         .then(|| super::drawing::length_format(ADD, record.length_format, request.length_format.as_deref(), request.fraction_denominator))
         .transpose()?;
+    let angle_format = request.angle_format.as_deref().map(|format| super::drawing::angle_format(ADD, format)).transpose()?;
     let clear_face_ends = drag.is_none() && matches!(kind, DimensionKind::Faces { .. });
     let new = NewDimension {
         view,
@@ -397,6 +399,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         override_text,
         text_height: request.text_height,
         length_format,
+        angle_format,
         alternate_unit: request.alternate_unit.and_then(|choice| choice.0),
         tolerance,
         role,
@@ -618,6 +621,8 @@ pub(crate) struct NewDimension {
     pub text_height: Option<f64>,
     /// How it writes its length; the drawing's when none.
     pub length_format: Option<LengthFormat>,
+    /// How it writes an angle; the drawing's when none.
+    pub angle_format: Option<AngleFormat>,
     /// Its own second unit; the drawing's when none.
     pub alternate_unit: Option<SecondUnit>,
     pub tolerance: Option<DimensionTolerance>,
@@ -687,6 +692,7 @@ pub(crate) fn placed(
         tolerance_from: new.tolerance_from,
         text_height: new.text_height,
         length_format: new.length_format,
+        angle_format: new.angle_format,
         alternate_unit: new.alternate_unit,
         first_end: new.first_end,
         second_end: new.second_end,
@@ -1697,6 +1703,9 @@ fn change(
             dimension.length_format = Some(super::drawing::length_format(EDIT, now, format, denominator)?);
         }
     }
+    if let Some(format) = &set.angle_format {
+        dimension.angle_format = format.as_deref().map(|f| super::drawing::angle_format(EDIT, f)).transpose()?;
+    }
     if let Some(choice) = &set.alternate_unit {
         dimension.alternate_unit = choice.0.clone();
     }
@@ -2027,6 +2036,7 @@ fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
         ("override_text", a.override_text != b.override_text),
         ("text_height", a.text_height != b.text_height),
         ("length_format", a.length_format != b.length_format),
+        ("angle_format", a.angle_format != b.angle_format),
         ("alternate_unit", a.alternate_unit != b.alternate_unit),
         ("tolerance", a.tolerance != b.tolerance),
         ("role", a.role != b.role),

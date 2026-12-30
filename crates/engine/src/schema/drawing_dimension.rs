@@ -845,6 +845,10 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// How it writes an angle: `decimal` (degrees) or `taper` (`1:50`); the drawing's when not given.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub angle_format: Option<String>,
     /// Its second unit (#22084): `drawing` (the default), `none`, or `{unit, decimals, place}`.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub alternate_unit: Option<SecondUnitChoice>,
@@ -992,6 +996,9 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// How it writes an angle, `decimal` or `taper`, or `null` to write it as the drawing does again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub angle_format: Option<Option<String>>,
     /// Its second unit (#22084): `drawing` to show the drawing's again, `none`, or
     /// `{unit, decimals, place}`.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
