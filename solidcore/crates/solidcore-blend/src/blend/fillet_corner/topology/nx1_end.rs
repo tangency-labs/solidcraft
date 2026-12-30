@@ -49,6 +49,7 @@ use crate::blend::fillet_tangent_rollover::{
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerShape, CornerStep};
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent2d::Extent2d;
 use crate::intersect::point_class::PointClassType;
 use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
@@ -1860,21 +1861,21 @@ fn notch_split(
     let (Some(first), Some(second)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) else {
         return Ok(None);
     };
-    let domains = [
-        first
-            .surface
-            .base_surface()
-            .natural_uv_domain_with_nurb(k)?,
-        second
-            .surface
-            .base_surface()
-            .natural_uv_domain_with_nurb(k)?,
-    ];
+    // S's section can touch a face past its end (the end faces lean out over it), so the faces
+    // are taken extended, as the trace takes them
+    let mut domains = [Extent2d::default(); 2];
+    for (slot, domain) in [first, second].into_iter().zip(&mut domains) {
+        let base = slot.surface.base_surface();
+        *domain = base.natural_uv_domain_with_nurb(k)?;
+        ops.setup_offset_extension(k, base, domain)?;
+    }
     // the ball's section at the edge's parameter t: its centre and its two contacts
     let mut section_at = |t: f64| -> Result<Option<[Point3; 3]>> {
         let Some(section) = edge_section(&mut *ops, k, target, &curve, t, &domains)? else {
             return Ok(None);
         };
+        // (read past a face's end as the solve read them)
+        ops.setup_offset_values(&section, None)?;
         let (Some(s0), Some(s1)) = (ops.solver().surface(0)?, ops.solver().surface(1)?) else {
             return Ok(None);
         };
@@ -1883,8 +1884,8 @@ fn notch_split(
             section.uv_pos(SrfIndex::Second),
         );
         let c = s0.surface.surface.evaluate_point(k, uv0)?;
-        let p0 = s0.surface.base_surface().evaluate_point(k, uv0)?;
-        let p1 = s1.surface.base_surface().evaluate_point(k, uv1)?;
+        let p0 = s0.surface.surface.base_point_extending_for_call(k, uv0)?;
+        let p1 = s1.surface.surface.base_point_extending_for_call(k, uv1)?;
         // (a variable round's ball there has its own radius)
         let ball = if variable {
             (c.distance(p0) - c.distance(p1)).abs() <= tol
@@ -1983,6 +1984,8 @@ fn notch_split(
     };
     let mut t = t_v;
     let (dt, du) = (scale.abs().max(r) * 1e-7, r * 1e-7);
+    // what rounding alone leaves of a residual measured between points this far out
+    let noise = 8.0 * f64::EPSILON * ((at - Point3::ZERO).length() + r);
     let mut converged = false;
     for _ in 0..30 {
         let Some(f) = residual_at(t, u)? else {
@@ -1999,6 +2002,9 @@ fn notch_split(
             converged = true;
             break;
         }
+        converged = f[0].abs() <= noise && f[1].abs() <= noise;
+        // (an arc is not evaluated past its end: the step from there is into the edge)
+        let dt = if t + dt > interval.max() { -dt } else { dt };
         let (Some(ft), Some(fu)) = (residual_at(t + dt, u)?, residual_at(t, u + du)?) else {
             return Ok(None);
         };

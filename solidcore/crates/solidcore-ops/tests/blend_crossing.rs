@@ -2920,3 +2920,96 @@ fn a_sloped_low_step_beside_a_hole_is_refused_not_built_foot_first() {
         }
     }
 }
+
+/// #44220's part: a floor on the cylinder of radius 17 about Y meets a wall at y = 9, a bore of
+/// radius 17 along X takes the floor off from below, and the sides, through (9, 9) and (-9, 9),
+/// lean out by `lean` degrees over the floor. The floor runs out to nothing on the bore just
+/// where the wall and the sides end.
+fn floor_with_knife_tips(lean: f64) -> Body {
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let boxed = |lo: [f64; 3], size: [f64; 3]| make_box(lo, size).unwrap();
+    let rod = |axis: [f64; 3]| {
+        let b = make_cylinder([0.0, 0.0, -40.0], 17.0, 80.0).unwrap();
+        b.transform(&rotation([0.0; 3], axis, quarter).unwrap())
+            .unwrap();
+        b
+    };
+    let op = |a: Body, b: Body, how: BooleanOp| boolean(a, b, how).unwrap().unwrap();
+    let floor = op(
+        boxed([-14.0, 2.0, 9.0], [28.0, 10.0, 19.0]),
+        rod([1.0, 0.0, 0.0]),
+        BooleanOp::Intersect,
+    );
+    let wall = boxed([-14.0, 9.0, 9.0], [28.0, 19.0, 19.0]);
+    let mut b = op(floor, wall, BooleanOp::Union);
+    b = op(b, rod([0.0, 1.0, 0.0]), BooleanOp::Subtract);
+    let lean = lean.to_radians();
+    for (x, turn) in [(9.0, lean), (-9.0, 2.0 * quarter - lean)] {
+        let side = boxed([0.0, -100.0, -100.0], [200.0, 200.0, 200.0]);
+        side.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+            .unwrap();
+        side.transform(&translation([x, 9.0, 0.0]).unwrap())
+            .unwrap();
+        b = op(b, side, BooleanOp::Subtract);
+    }
+    b
+}
+
+/// What a blend of size `r` adds between the floor and the wall of [`floor_with_knife_tips`]: in
+/// polar coordinates about the floor's axis, its section turned as far as the sides and the
+/// bore let it at each point (the midpoint rule).
+#[allow(clippy::disallowed_methods)] // the test's integral, not ops computing geometry
+fn added_between_knife_tips(kind: Blend, lean: f64, r: f64) -> f64 {
+    let slope = det::tan(lean.to_radians());
+    let n = 700;
+    let mid = |i: u32| (f64::from(i) + 0.5) / f64::from(n);
+    let mut sum = 0.0;
+    for i in 0..n {
+        // the depth in front of the wall, close-set where the section runs out
+        let d = r * mid(i) * mid(i);
+        let high = match kind {
+            Blend::Round => r - (r * r - (r - d) * (r - d)).sqrt(),
+            _ => r - d, // a chamfer
+        };
+        let y = 9.0 - d;
+        for j in 0..n {
+            let rho = 17.0 + high * mid(j);
+            let side = det::asin((9.0 + d * slope) / rho);
+            let bore = det::acos(((289.0 - y * y).sqrt() / rho).min(1.0));
+            sum += 2.0 * side.min(bore) * rho * high * 2.0 * r * mid(i);
+        }
+    }
+    sum / f64::from(n * n)
+}
+
+/// #44220: a round and a chamfer in the corner of a floor and a wall end where the floor narrows
+/// to a knife tip: each end lies on the side and on the bore, which meet along an arc (of an
+/// ellipse where the sides lean), and passes from one to the other where that arc, continued
+/// past the vertex, meets the blend.
+#[test]
+fn a_blend_ends_on_two_faces_that_meet_along_an_arc() {
+    all_fixes();
+    for lean in [0.0, 15.0, -15.0] {
+        let part = floor_with_knife_tips(lean);
+        let before = volume(&part);
+        for (kind, r) in [
+            (Blend::Round, 0.1),
+            (Blend::Round, 0.4),
+            (Blend::Round, 1.5),
+            (Blend::Chamfer, 0.1),
+            (Blend::Chamfer, 1.0),
+        ] {
+            let b = part.copy().unwrap();
+            let edge = edge_at(&b, [0.0, 9.0, 17.0]);
+            blend(&b, kind, &[edge], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{lean} {kind:?} {r}: {e}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{lean} {kind:?} {r}: {report}");
+            let (added, want) = (volume(&b) - before, added_between_knife_tips(kind, lean, r));
+            assert!(
+                (added / want - 1.0).abs() < 1e-5,
+                "{lean} {kind:?} {r}: {added} for {want}"
+            );
+        }
+    }
+}
