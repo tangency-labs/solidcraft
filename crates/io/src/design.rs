@@ -2269,11 +2269,13 @@ fn records_whole(text: &[u8], records: &solidcraft_kernel::ImportRecords) -> Res
     Ok(())
 }
 
-/// The import records parts of one design being read. Parts are named by their content, so
+/// The STEP and records parts of one design being read. Parts are named by their content, so
 /// several imports may name one part. Each part is read the first time an import names it, and
-/// every import that names it shares those records. The parts kept hold at most
+/// every import that names it shares the same text or records. The records hold at most
 /// [`MAX_RECORD_BODIES`] bodies together.
 struct RecordsParts {
+    /// One UTF-8 source per STEP part, regardless of how many imports use it.
+    steps: BTreeMap<String, Arc<str>>,
     /// Each part read so far, by name, with its records or why they do not read.
     read: BTreeMap<String, std::result::Result<Arc<solidcraft_kernel::ImportRecords>, String>>,
     /// The bodies of the parts kept so far.
@@ -2312,7 +2314,14 @@ fn resolve_import_blobs<R: Read + Seek>(
     let step_name = step_name.ok_or_else(|| invalid("missing `step_blob` reference"))?;
     match mode {
         BlobReadMode::Full => {
-            *step = std::str::from_utf8(read_inflated_blob(reader, step_name, "step")?).map_err(invalid)?.into();
+            // Charge every reference against the resolved budget, even when its text is shared.
+            let bytes = read_inflated_blob(reader, step_name, "step")?;
+            if let Some(text) = records_parts.steps.get(step_name) {
+                *step = Arc::clone(text);
+            } else {
+                *step = std::str::from_utf8(bytes).map_err(invalid)?.into();
+                records_parts.steps.insert(step_name.to_owned(), Arc::clone(step));
+            }
         }
         BlobReadMode::WrittenStructureOnly => {
             reader.check_blob_named(step_name, "step")?;
@@ -2348,7 +2357,7 @@ fn resolve_mesh_blob<R: Read + Seek>(reader: &mut PackageReader<R>, mesh: &mut M
 
 impl RecordsParts {
     fn new(newer: bool, limit: usize) -> Self {
-        Self { read: BTreeMap::new(), bodies: 0, limit, newer }
+        Self { steps: BTreeMap::new(), read: BTreeMap::new(), bodies: 0, limit, newer }
     }
 
     /// The records of the part named `name`.
@@ -6488,6 +6497,61 @@ mod tests {
             .iter()
             .map(|f| if let FeatureKind::Import { records, .. } = &f.kind { records.as_ref().map(|r| r.as_arc()) } else { None })
             .collect()
+    }
+
+    #[test]
+    fn imports_naming_one_step_part_share_its_text() {
+        let mut doc = document();
+        let mut other = doc.features[0].kind.clone();
+        let FeatureKind::Import { step, .. } = &mut other else { panic!("expected an import") };
+        *step = "ISO-10303-21;\n/* different */\nEND-ISO-10303-21;".into();
+        doc.add_feature(other, None).unwrap();
+
+        let bytes = write_design_container(&doc).unwrap();
+        let mut entries = parts(&bytes);
+        for newer in [false, true] {
+            if newer {
+                mark_newer(&mut entries);
+            }
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.newer_file.is_some(), newer);
+            let steps: Vec<_> = opened
+                .features
+                .iter()
+                .filter_map(|f| match &f.kind {
+                    FeatureKind::Import { step, .. } => Some(step),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(steps.len(), 3);
+            assert!(Arc::ptr_eq(steps[0], steps[1]));
+            assert_ne!(steps[0], steps[2]);
+            if !newer {
+                assert_eq!(write_design_container(&opened).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn imports_naming_one_step_part_still_count_each_reference() {
+        let mut doc = Document::new("Repeated STEP");
+        let mut import = document().features[0].kind.clone();
+        let FeatureKind::Import { step, .. } = &mut import else { panic!("expected an import") };
+        *step = padded_step(32 << 10, false).into();
+        for _ in 0..4 {
+            doc.add_feature(import.clone(), None).unwrap();
+        }
+        let fits = write_design_container(&doc).unwrap();
+        doc.add_feature(import, None).unwrap();
+        let over = write_design_container(&doc).unwrap();
+
+        // The resolved budget is the sum of the STEP and design limits.
+        crate::limits::test_cap::set(Some(64 << 10));
+        let at_limit = crate::read_design(&fits);
+        let above = crate::read_design(&over);
+        crate::limits::test_cap::set(None);
+        assert_eq!(at_limit.unwrap().features.len(), 4);
+        assert!(above.unwrap_err().to_string().contains("resolved payloads too large"));
     }
 
     /// Imports with the same records name one records part, since parts are named by their
