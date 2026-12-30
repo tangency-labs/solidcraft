@@ -3841,6 +3841,12 @@ impl Session {
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
         self.note_copied_bodies();
+        let clean = !self.document_differs();
+        super::old_sections::keep_faces(&mut self.doc, &mut self.model);
+        if clean {
+            self.saved = self.doc.clone();
+            self.forget_dirty_answer();
+        }
         self.background_checks = background;
         self.model.unprime_after(offered);
         #[cfg(test)]

@@ -10289,14 +10289,25 @@ fn offset_of_intersected_tilted_rod_and_loft_follows_size_changes() {
     let got_4 = body_volume(&mut s, "Plate");
     assert!((got_4 - expected_4).abs() < 0.2, "r=4: got {got_4}, want {expected_4}");
 
-    // A design saved before splines had face names (0.72.0): nothing says which of the two splines is
-    // which once they have another number of points, so the plate is refused, not guessed.
+    // A design saved before splines had face names (0.72.0): opening learns each spline's exact
+    // face name at the saved geometry (#43660), so resizing the rod follows cleanly.
     let mut legacy_doc = (*s.doc).clone();
     legacy_doc.sketch_mut(sk_id).unwrap().links[0].curve_edges.clear();
     let mut legacy = Session::new(solidcraft_doc::Document::from_json(&legacy_doc.to_json()).unwrap());
+    assert!(!legacy.is_dirty(), "learning face names on open leaves no unsaved change");
     assert!((body_volume(&mut legacy, "Plate") - got_4).abs() < 1e-9, "opened as it was saved");
     let r_legacy = run(&mut legacy, "parameters.change", json!({"name":"r","expression":"5"}));
-    assert!(r_legacy["errors"].as_array().is_some_and(|e| !e.is_empty()), "legacy r=5: {r_legacy}");
+    assert!(r_legacy["errors"].as_array().is_none_or(Vec::is_empty), "legacy r=5: {r_legacy}");
+    let expected_5 = steiner_plate_volume(5.0, tilt, 1.0, 2.0);
+    let got_legacy_5 = body_volume(&mut legacy, "Plate");
+    assert!((got_legacy_5 - expected_5).abs() < 0.2, "legacy r=5: got {got_legacy_5}, want {expected_5}");
+    // The same curves, in the same order, as the design that was saved with the names.
+    let mut named = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut named, "parameters.change", json!({"name":"r","expression":"5"}));
+    let drawn = |s: &Session| s.model.state().sketch(sk_id).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    assert_eq!(drawn(&legacy), drawn(&named), "legacy r=5");
+    run(&mut legacy, "edit.undo", json!({}));
+    assert!(!legacy.is_dirty(), "undoing the resize leaves no unsaved change");
 
     for (param, expr, r_val) in [("r", "4.01", 4.01), ("r", "5", 5.0), ("len", "110", 5.0)] {
         let out = run(&mut s, "parameters.change", json!({"name": param, "expression": expr}));

@@ -34,7 +34,13 @@ fn curve_ids(s: &Session) -> Vec<String> {
 
 /// Opened and computed again, then opened and made `edit` as the first step, then saved, opened
 /// and put back: the plate has the volume that belongs to the size each time, on the same curves.
+/// Their order may change with the size: a section rebuilt for it goes after the sketch's own curves.
 fn follows(fixture: &str, saved: f64, edit: Value, back: Value, edited: f64, tolerance: f64) {
+    let sorted = |s: &Session| {
+        let mut ids = curve_ids(s);
+        ids.sort();
+        ids
+    };
     let mut s = opened(fixture);
     let ids = curve_ids(&s);
     plate_is(&mut s, saved, tolerance, "as saved");
@@ -43,11 +49,12 @@ fn follows(fixture: &str, saved: f64, edit: Value, back: Value, edited: f64, tol
     run(&mut s, "timeline.compute_all", json!({}));
     plate_is(&mut s, saved, tolerance, "computed again");
     assert_eq!(curve_ids(&s), ids, "computed again");
+    let ids = sorted(&s);
 
     let mut s = opened(fixture);
     run(&mut s, "timeline.edit", edit);
     plate_is(&mut s, edited, tolerance, "edited first");
-    assert_eq!(curve_ids(&s), ids, "edited first");
+    assert_eq!(sorted(&s), ids, "edited first");
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("saved-again.sc");
@@ -58,7 +65,7 @@ fn follows(fixture: &str, saved: f64, edit: Value, back: Value, edited: f64, tol
     plate_is(&mut s, edited, tolerance, "saved again");
     run(&mut s, "timeline.edit", back);
     plate_is(&mut s, saved, tolerance, "put back");
-    assert_eq!(curve_ids(&s), ids, "put back");
+    assert_eq!(sorted(&s), ids, "put back");
 }
 
 fn rod(radius: &str) -> Value {
@@ -101,13 +108,17 @@ fn a_section_0_68_0_cut_exactly_stays_as_it_was() {
 /// 157.559693 for a plate of 2, which the offset's spline fit meets within 1e-4.
 #[test]
 fn an_offset_of_a_section_saved_by_0_73_0_keeps_its_splines() {
-    let (a, b) = (4.0 / 5f64.to_radians().det_cos(), 4.0);
-    let steps = 4096;
-    let turn = std::f64::consts::TAU / f64::from(steps);
-    let length: f64 = (0..steps).map(|i| f64::from(i) * turn).map(|t| (a * t.det_sin()).det_hypot(b * t.det_cos())).sum::<f64>() * turn;
-    let area = std::f64::consts::PI * a * b + length + std::f64::consts::PI;
+    let plate = |radius: f64, thickness: f64| {
+        let (a, b) = (radius / 5f64.to_radians().det_cos(), radius);
+        let steps = 4096;
+        let turn = std::f64::consts::TAU / f64::from(steps);
+        let length: f64 = (0..steps).map(|i| f64::from(i) * turn).map(|t| (a * t.det_sin()).det_hypot(b * t.det_cos())).sum::<f64>() * turn;
+        let area = std::f64::consts::PI * a * b + length + std::f64::consts::PI;
+        thickness * area
+    };
     let height = |mm: &str| json!({"feature": 3, "set": {"extent": {"distance": mm}}});
-    follows("section-splines-0.73.0.sc", 2.0 * area, height("3"), height("2"), 3.0 * area, 1e-4);
+    follows("section-splines-0.73.0.sc", plate(4.0, 2.0), height("3"), height("2"), plate(4.0, 3.0), 1e-4);
+    follows("section-splines-0.73.0.sc", plate(4.0, 2.0), rod("5"), rod("4"), plate(5.0, 2.0), 0.2);
     let s = opened("section-splines-0.73.0.sc");
     assert_eq!(curve_ids(&s), ["s1", "s2", "s3"]);
     assert!(!s.doc.to_json().contains("\"section\""), "an exact section needs no mark");
