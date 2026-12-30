@@ -227,6 +227,15 @@ pub fn turned_about_axis(
         && (apart(off_from, qf) - apart(off_to, qf)).abs() <= tol
 }
 
+/// Whether `to` leaves the point `at` of a body's own frame where `from` puts it, within `tol`: a
+/// ball about that point fills the same space under both rigid placements, however it is turned.
+/// `false` for a number that is not finite.
+#[must_use]
+pub fn turned_about_point(from: &Matrix, to: &Matrix, at: [f64; 3], tol: f64) -> bool {
+    tol.is_finite()
+        && vector::length(vector::sub(apply_point(from, at), apply_point(to, at))) <= tol
+}
+
 /// Whether every coordinate is finite.
 fn finite3(v: [f64; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
@@ -1458,6 +1467,28 @@ mod turned_about_axis_tests {
         assert!(!turned_about_axis(
             &IDENTITY, &IDENTITY, on, [0.0; 3], 50.0, 1e-3
         ));
+    }
+
+    /// Any turn about a point leaves it where it was, whatever its axis; a turn about another point
+    /// and a shift move it, and a number that is not finite is no answer.
+    #[test]
+    fn only_a_turn_about_the_point_keeps_it() {
+        let at = [5.0, -2.0, 1.0];
+        for dir in [[0.0, 0.0, 1.0], [1.0, -2.0, 0.5]] {
+            let about_point = rotation(at, dir, 2.0);
+            let about_origin = rotation([0.0; 3], dir, 2.0);
+            assert!(about_point.is_ok_and(|m| turned_about_point(&IDENTITY, &m, at, 1e-12)));
+            assert!(about_origin.is_ok_and(|m| !turned_about_point(&IDENTITY, &m, at, 1e-3)));
+        }
+        let shifted = translation([0.01, 0.0, 0.0]);
+        assert!(shifted.is_ok_and(|m| !turned_about_point(&IDENTITY, &m, at, 1e-3)));
+        assert!(!turned_about_point(
+            &IDENTITY,
+            &IDENTITY,
+            [f64::NAN; 3],
+            1e-3
+        ));
+        assert!(!turned_about_point(&IDENTITY, &IDENTITY, at, f64::INFINITY));
     }
 
     /// Both placements may move the body: only how the second differs from the first counts.
