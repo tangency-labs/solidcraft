@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.delete_face_fill": "Fill",
+    "ui.delete_face_fill_tip": "A new face closes the hole the deleted faces leave, and the faces around it stay as they are."
+  },
+  "ar": {
+    "ui.delete_face_fill": "ملء",
+    "ui.delete_face_fill_tip": "يغلق وجه جديد الفتحة التي تتركها الوجوه المحذوفة، وتبقى الوجوه المحيطة كما هي."
+  },
+  "de": {
+    "ui.delete_face_fill": "Füllen",
+    "ui.delete_face_fill_tip": "Eine neue Fläche schließt die Öffnung, die die gelöschten Flächen hinterlassen; die Flächen ringsum bleiben, wie sie sind."
+  },
+  "fr": {
+    "ui.delete_face_fill": "Remplir",
+    "ui.delete_face_fill_tip": "Une nouvelle face ferme l’ouverture laissée par les faces supprimées ; les faces autour restent telles quelles."
+  },
+  "he": {
+    "ui.delete_face_fill": "מילוי",
+    "ui.delete_face_fill_tip": "פאה חדשה סוגרת את הפתח שהפאות שנמחקו משאירות, והפאות מסביב נשארות כפי שהן."
+  },
+  "ja": {
+    "ui.delete_face_fill": "塞ぐ",
+    "ui.delete_face_fill_tip": "削除した面が残す穴を新しい面で閉じ、周囲の面はそのまま残します。"
+  },
+  "ko": {
+    "ui.delete_face_fill": "채우기",
+    "ui.delete_face_fill_tip": "삭제한 면이 남긴 구멍을 새 면으로 닫고 주변 면은 그대로 둡니다."
+  },
+  "vi": {
+    "ui.delete_face_fill": "Lấp kín",
+    "ui.delete_face_fill_tip": "Một mặt mới đóng lỗ mà các mặt đã xóa để lại, còn các mặt xung quanh giữ nguyên."
+  },
+  "zh": {
+    "ui.delete_face_fill": "填充",
+    "ui.delete_face_fill_tip": "用一个新面封闭被删除的面留下的孔，周围的面保持不变。"
+  }
+}

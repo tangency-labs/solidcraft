@@ -7972,7 +7972,7 @@ fn delete_face_without_healing_leaves_an_open_surface_body() {
     h.frames(1);
 
     match h.app.dialog.as_mut().map(|d| &mut d.kind) {
-        Some(crate::dialogs::Kind::DeleteFaces { heal }) => {
+        Some(crate::dialogs::Kind::DeleteFaces { heal, .. }) => {
             assert!(*heal, "Delete Face defaults to heal: true");
             *heal = false;
         }
@@ -7992,7 +7992,7 @@ fn delete_face_without_healing_leaves_an_open_surface_body() {
     let feat = doc.features.last().expect("DeleteFace feature");
     h.app.preferences.remember_dialog_values = false;
     let edit_dialog = crate::dialogs::for_feature(&h.app, feat.id, None).expect("edit dialog");
-    assert!(matches!(edit_dialog.kind, crate::dialogs::Kind::DeleteFaces { heal: false }), "heal: false preserved in timeline edit");
+    assert!(matches!(edit_dialog.kind, crate::dialogs::Kind::DeleteFaces { heal: false, .. }), "heal: false preserved in timeline edit");
     h.app.preferences.remember_dialog_values = true;
 
     // The next face.delete invocation remembers heal: false
@@ -8000,7 +8000,7 @@ fn delete_face_without_healing_leaves_an_open_surface_body() {
     h.app.start("face.delete");
     h.frames(1);
     assert!(
-        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: false })),
+        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: false, .. })),
         "heal toggle is remembered across uses"
     );
     crate::dialogs::cancel(&mut h.app);
@@ -8019,7 +8019,7 @@ fn delete_face_defaults_to_heal_true() {
         h.app.start("face.delete");
         h.frames(1);
         assert!(
-            matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: true })),
+            matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: true, .. })),
             "Delete Face in {tab} tab defaults to heal: true"
         );
         crate::dialogs::cancel(&mut h.app);
@@ -8031,7 +8031,7 @@ fn delete_face_defaults_to_heal_true() {
     h.app.start("face.delete");
     h.frames(1);
     assert!(
-        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: true })),
+        matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::DeleteFaces { heal: true, .. })),
         "Delete Face started from search/context menu in Surface tab defaults to heal: true"
     );
     crate::dialogs::cancel(&mut h.app);

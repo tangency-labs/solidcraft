@@ -65,6 +65,7 @@ pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
 pub use feature_refs::LeftOn;
+mod fill_gap;
 mod flush_join;
 pub use face_anchor::After;
 pub use face_anchor::FaceAnchor;

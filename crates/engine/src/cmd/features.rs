@@ -11916,13 +11916,17 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {
     let faces = face_points(s, p, "face.delete")?;
     let picked = faces_body(s, p, &faces);
-    let heal = bool_(p, "heal").unwrap_or(true);
+    let fill = bool_(p, "fill").unwrap_or(false);
+    let heal = bool_(p, "heal").unwrap_or(!fill);
+    if heal && fill {
+        return Err(bad("face.delete", "give `heal` or `fill`, not both: the faces around close the gap, or a new face does"));
+    }
     let grow = bool_(p, "grow").unwrap_or(true);
     add_face_feature(
         &picked,
         s,
         p,
-        FeatureKind::DeleteFace { faces: faces.into_iter().map(FacePick).collect(), body: picked.body.clone().map(BodyName), heal, grow },
+        FeatureKind::DeleteFace { faces: faces.into_iter().map(FacePick).collect(), body: picked.body.clone().map(BodyName), heal, fill, grow },
     )
 }
 

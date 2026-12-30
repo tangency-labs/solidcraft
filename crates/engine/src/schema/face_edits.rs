@@ -17,8 +17,8 @@ fn faces_required(schema: &mut Schema) {
 }
 
 /// Delete faces from a body. With `heal`, the faces around close the gap, as when a rounded edge,
-/// a hole or a boss is taken off; without, the gap stays open and the faces left are a surface
-/// body. One undo step.
+/// a hole or a boss is taken off; with `fill`, a new face closes it; with neither, the gap stays
+/// open and the faces left are a surface body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct DeleteFaceParams {
@@ -31,9 +31,13 @@ pub struct DeleteFaceParams {
     #[serde(default)]
     pub body: Option<String>,
     /// True: the faces around close the gap. False: the gap stays open, and what is left is a
-    /// surface body. Default: true.
+    /// surface body. Default: true, or false with `fill`.
     #[serde(default)]
     pub heal: Option<bool>,
+    /// True: a new face closes each hole the faces leave, on the hole's own edges, and the faces
+    /// around stay as they are, so a solid stays a solid. Not together with `heal`. Default: false.
+    #[serde(default)]
+    pub fill: Option<bool>,
     /// True: where the faces around cannot close the gap the picked faces leave, the faces a
     /// larger pick needs go too (a blind hole's floor with its wall). False: such a pick is
     /// refused. Default: true.
