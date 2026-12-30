@@ -486,7 +486,7 @@ opens the entry's dialog, or runs the entry when its schema says `"x-solidcraft-
 
 An unknown place makes the manifest invalid, as does a `context` slot on an importer or exporter.
 A `context` slot does not bring an entry that only serves a docked panel into the **Plugins** menu.
-SolidCraft 0.75.0 and older refuse a manifest that has one, so the plugin does not load there; set
+SolidCraft 0.77.0 and older refuse a manifest that has one, so the plugin does not load there; set
 [`min_host_version`](#versions) to match.
 
 ### Button and menu labels

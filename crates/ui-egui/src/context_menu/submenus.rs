@@ -1,7 +1,7 @@
 //! The menu of a face, an edge or a body as it is shown: the everyday rows, then the rest in five
 //! submenus whose names and order are the same in all three (#32469). [`super::items`] says what
 //! the menu offers; this only says where each row stands, so no row is lost here: one without a
-//! place keeps its own at the top, above the submenus.
+//! place keeps its own at the top, above the submenus. Plugin rows come last, below SolidCraft's own.
 
 use super::Item;
 use crate::tr;
@@ -79,6 +79,7 @@ fn append(list: &mut Vec<Item>, block: Vec<Item>) {
 pub(super) fn arrange(mut rows: Vec<Item>) -> Vec<Item> {
     let mut menu = take(&mut rows, TOP);
     let end = take(&mut rows, END);
+    let plugins = rows.extract_if(.., |row| super::is_plugin_row(row)).collect();
     let submenus = [
         ("ui.menu.select", tr!("ui.select"), "select", SELECT),
         ("ui.menu.modify", tr!("ui.menu.modify"), "edit", MODIFY),
@@ -98,6 +99,7 @@ pub(super) fn arrange(mut rows: Vec<Item>) -> Vec<Item> {
     }
     append(&mut menu, submenus);
     append(&mut menu, end);
+    append(&mut menu, plugins);
     menu
 }
 

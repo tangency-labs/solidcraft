@@ -1333,6 +1333,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
 
 /// The id of a plugin entry's row: this, then its `plugin_id.entry`.
 const PLUGIN_ROW: &str = "plugin_slot:";
+/// The id of the flyout that holds the plugin rows when there are many.
+const PLUGIN_FLYOUT: &str = "ui.pluginRows";
 /// More plugin rows than this fold into one Plugins flyout, so they never outweigh the menu's own.
 const PLUGIN_ROWS_INLINE: usize = 3;
 
@@ -1354,7 +1356,7 @@ fn plugin_rows(app: &SolveApp, target: &Target) -> Vec<Item> {
         }
     }
     if rows.len() > PLUGIN_ROWS_INLINE {
-        let mut flyout = act("ui.pluginRows", tr!("ui.plugins"), "prefs_plugins");
+        let mut flyout = act(PLUGIN_FLYOUT, tr!("ui.plugins"), "prefs_plugins");
         flyout.children = rows;
         rows = vec![flyout];
     }
@@ -1362,6 +1364,10 @@ fn plugin_rows(app: &SolveApp, target: &Target) -> Vec<Item> {
         rows.insert(0, Item::sep());
     }
     rows
+}
+
+fn is_plugin_row(row: &Item) -> bool {
+    row.id == PLUGIN_FLYOUT || row.id.starts_with(PLUGIN_ROW)
 }
 
 /// The places a plugin's `context` slot can name that `target`'s menu is about. An entry finds
@@ -5387,6 +5393,7 @@ mod tests {
         let (kept, added) = menu.split_at(own.len());
         assert_eq!(ids(kept), own);
         assert_eq!(ids(added), ["-", "plugin_slot:tidy.run"]);
+        assert!(ids(&shown(&h.app, &Target::Viewport)).ends_with(&ids(added)), "last below the submenus too");
         assert_eq!(added[1].label, "tidy · Tidy up");
         assert_eq!(&*added[1].icon, crate::plugin_slots::items(&h.app, crate::plugin_slots::Slot::Context(ContextPlace::Body))[0].icon);
 
@@ -5409,6 +5416,7 @@ mod tests {
         with_plugins(&mut h, &[("few", entries(3)), ("more", entries(1))]);
         let rows = added(&h);
         assert_eq!((rows.len(), rows[1].children.len()), (2, 4), "a separator and one flyout");
+        assert!(ids(&shown(&h.app, &Target::Viewport)).ends_with(&ids(&rows)), "last below the submenus too");
     }
 
     #[test]
