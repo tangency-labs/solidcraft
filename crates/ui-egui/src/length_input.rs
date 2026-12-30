@@ -254,8 +254,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
     use crate::dialogs_sheet::Sm;
     use crate::dialogs_surface::Surf;
     match kind {
-        D::Extrude { distance, distance2, to_offset, to_offset2, start, wall, wall2, .. } => {
-            vec![distance, distance2, to_offset, to_offset2, start, wall, wall2]
+        D::Extrude { distance, distance2, to_offset, to_offset2, start, profile_offset, wall, wall2, .. } => {
+            vec![distance, distance2, to_offset, to_offset2, start, profile_offset, wall, wall2]
         }
         D::Fillet { radius, distance2, setback, .. } => {
             // A setback not typed (or emptied) stands for the command's default and stays so.
@@ -315,6 +315,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
         D::Stock { margin } => vec![margin],
+        // A size not typed keeps the bodies' own and stays so.
+        D::Scale { size, .. } => size.iter_mut().filter(|v| !v.trim().is_empty()).collect(),
         // An empty Tab and Slot row stands for the command's default and stays so.
         D::TabSlot(t) => [&mut t.spacing, &mut t.tab_width, &mut t.end_distance, &mut t.clearance, &mut t.protrusion]
             .into_iter()
@@ -355,7 +357,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         }
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
-            Surf::Extrude { distance, to_offset, .. } => vec![distance, to_offset],
+            Surf::Extrude { distance, to_offset, start, .. } => vec![distance, to_offset, start],
             Surf::Offset { distance, tolerance, .. } => {
                 // The tolerance once one is typed: its box is folded away, empty for the default.
                 let mut values = vec![distance];
@@ -446,6 +448,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
             Asm::Trace(f) => f.length_fields(doc),
             _ => vec![],
         },
+        // The offset along the holes picked; emptied, it stays so and the part sits on its face (#31199).
+        D::Part(k) if !k.offset.trim().is_empty() => vec![&mut k.offset],
         D::Motion(crate::dialogs_motion::Mo::MotionStudy { tracks, .. }) => tracks.iter_mut().flat_map(|t| t.length_fields(doc)).collect(),
         D::SketchModify(k) => {
             use crate::sketch_modify_ui::Mod;

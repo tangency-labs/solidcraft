@@ -14,6 +14,9 @@
 //!
 //! And a cone with a variable round on its rim (solidcraft#29727), 0.04 at its narrowest once it is
 //! moved in, whose two ends meet in a loose edge.
+//!
+//! And a ball and a cone cut flat and opened there, with a wall so thick that the hollow closes
+//! before it reaches the opening (tangency-labs/solidcraft#13704).
 
 #![allow(clippy::disallowed_methods)] // volumes in closed form, not ops geometry
 #![allow(
@@ -27,11 +30,12 @@
 mod solidcraft_fixes;
 
 use solidcore::math::det;
+use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::sweep::{loft, revolve, Curve};
 use solidcore_ops::{
-    make_box, make_cylinder, session, shell, Body, BooleanOp, CheckLevel, Contract, Error,
-    OffsetRefusal, Order, PointClass,
+    make_box, make_cone, make_cylinder, make_sphere, session, shell, Body, BooleanOp, CheckLevel,
+    Contract, Error, OffsetRefusal, Order, PointClass,
 };
 use solidcore_record::brep::Brep as Record;
 use std::f64::consts::{PI, TAU};
@@ -431,4 +435,190 @@ fn a_cone_with_a_variable_rim_round_is_hollowed() {
     let (small, large) = (hollowed(0.14), hollowed(0.28));
     let got = cone.volume(1e-8).unwrap();
     assert!(large < got && got < small, "{got} not in {large}..{small}");
+}
+
+/// Shells `body` by `t` with the faces at `at` open and holds its volume against `want`, to 1e-9.
+#[track_caller]
+fn shells_open_at(body: &Body, at: &[[f64; 3]], t: f64, want: f64) {
+    let order = body.to_record().unwrap().1;
+    let open: Vec<usize> = at
+        .iter()
+        .map(|&p| body.face_at(&order, p, 1e-3).unwrap().expect("a face"))
+        .collect();
+    shell(body, &order, &open, -t).unwrap_or_else(|e| panic!("t {t}: {e}"));
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "t {t}: {}", report.text);
+    let got = body.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-9 * want, "t {t}: {got} for {want}");
+}
+
+/// solidcraft#13704: a ball of radius 5 cut flat at the height `h` and opened there. Its inside is
+/// the ball of radius `5 - t`, whole where it stays below the cut: `t > 5 - h`. The hollow is then
+/// closed, and the opening keeps its face.
+#[test]
+fn a_ball_opened_where_its_hollow_does_not_reach_is_shelled() {
+    all_fixes();
+    for (h, t) in [(4.1, 1.0), (4.5, 1.0), (4.5, 0.6), (4.5, 3.0), (1.0, 4.5)] {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let above = make_cylinder([0.0, 0.0, h], 6.0, 6.0).unwrap();
+        let body = less(ball, above);
+        let whole = PI * (250.0 / 3.0 + 25.0 * h - h * h * h / 3.0);
+        let inside = 4.0 / 3.0 * PI * (5.0_f64 - t).powi(3);
+        shells_open_at(&body, &[[0.0, 0.0, h]], t, whole - inside);
+    }
+}
+
+/// The same ball cut on two sides, along the axis its poles lie on, square to it and between, and
+/// where the cut takes off a piece of its seam: at
+/// the height 4.5, where the hollow of a wall of 1 stays short of the opening, and as far below
+/// the middle or at 2, where the hollow reaches the opening.
+#[test]
+fn a_ball_opened_on_two_sides_keeps_the_opening_its_hollow_does_not_reach() {
+    all_fixes();
+    let (r, t) = (5.0_f64, 1.0);
+    // a ball's part from its middle up to the height `h`
+    let half = |r: f64, h: f64| PI * (r * r * h - h * h * h / 3.0);
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    for (axis, tilt) in [
+        (x, 0.0),
+        (x, 0.7),
+        (x, 0.5 * PI),
+        (y, -0.7),
+        (y, -0.5 * PI),
+        (y, 0.5 * PI),
+    ] {
+        for (low, inside) in [
+            (4.5, 2.0 * half(r - t, r - t)),
+            (2.0, half(r - t, r - t) + half(r - t, 2.0)),
+        ] {
+            let ball = make_sphere([0.0; 3], r).unwrap();
+            let turn = rotation([0.0; 3], axis, tilt).unwrap();
+            ball.transform(&turn).unwrap();
+            let above = make_cylinder([0.0, 0.0, 4.5], 6.0, 6.0).unwrap();
+            let below = make_cylinder([0.0, 0.0, -low - 6.0], 6.0, 6.0).unwrap();
+            let body = less(less(ball, above), below);
+            let whole = half(r, 4.5) + half(r, low);
+            shells_open_at(
+                &body,
+                &[[0.0, 0.0, 4.5], [0.0, 0.0, -low]],
+                t,
+                whole - inside,
+            );
+        }
+    }
+}
+
+/// The volume of a cone of the base radius `r` that narrows by `s` per unit of height.
+fn pointed(r: f64, s: f64) -> f64 {
+    PI * r * r * r / (3.0 * s)
+}
+
+/// The same with a cone from radius 6 to 3 over a height of 4, whose inside is a cone too, and
+/// ends in its tip below the opening from a wall of 2.4 on. Opened at both ends, the hollow still
+/// opens at the wide one, as a pointed pocket.
+#[test]
+fn a_cone_opened_past_the_tip_of_its_hollow_is_shelled() {
+    all_fixes();
+    let (s, slant) = (0.75, 1.25);
+    for t in [2.45, 2.7, 2.9] {
+        let cone = || make_cone([0.0; 3], 6.0, 3.0, 4.0).unwrap();
+        let whole = pointed(6.0, s) - pointed(3.0, s);
+        let (top, bottom) = ([0.0, 0.0, 4.0], [0.0; 3]);
+        let closed = pointed(6.0 - slant * t - s * t, s);
+        shells_open_at(&cone(), &[top], t, whole - closed);
+        let pocket = pointed(6.0 - slant * t, s);
+        shells_open_at(&cone(), &[top, bottom], t, whole - pocket);
+    }
+}
+
+/// The hollow beside the opening is what a body without that cut would have, so a bore up from the
+/// flat bottom of the cone keeps its wall too, wherever the part stands.
+#[test]
+fn a_leaning_cone_with_a_bore_opened_past_the_tip_of_its_hollow_is_shelled() {
+    all_fixes();
+    let (s, slant, t, bore, deep) = (0.05, 1.0025_f64.sqrt(), 2.1, 1.0, 5.0);
+    // from radius 12 down to 2 over 200, the bore's wall 3.1 wide and its top 7.1 up
+    let cone = make_cone([0.0; 3], 12.0, 2.0, 200.0).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -1.0], bore, deep + 1.0).unwrap();
+    let body = less(cone, hole);
+    let whole = pointed(12.0, s) - pointed(2.0, s) - PI * bore * bore * deep;
+    let inside = pointed(12.0 - slant * t - s * t, s) - PI * (bore + t).powi(2) * deep;
+    let turn = rotation([3.0, -7.0, 11.0], [1.0, 2.0, -1.5], 0.8).unwrap();
+    body.transform(&turn).unwrap();
+    let top = [0, 1, 2].map(|i| 200.0 * turn[2][i] + turn[3][i]);
+    shells_open_at(&body, &[top], t, whole - inside);
+}
+
+/// Cones with a hole across them, whose hollow ends below the open top: the ordinary offset builds
+/// them, and they stay as it builds them. The volumes are sums over thin slices.
+#[test]
+fn a_cone_with_a_hole_across_it_keeps_its_hollow_below_the_opening() {
+    all_fixes();
+    // the cone's radii and height; a point of the hole's axis, its direction and radius; the wall
+    let cones = [
+        (
+            [26.8248, 6.5667, 70.1637],
+            (
+                [55.385_937_104_504_72, 83.261_023_120_400_4, 30.7492],
+                [-0.553_859_371_045_047_2, -0.832_610_231_204_003_9, 0.0],
+                1.8856,
+            ),
+            ([0.0, 0.0, 1.0], 8.797_345),
+            60700.613,
+        ),
+        (
+            [132.4842, 40.2499, 187.4585],
+            (
+                [
+                    -31.665_620_929_115_946,
+                    391.070_501_436_660_5,
+                    118.371_667_836_131_11,
+                ],
+                [
+                    0.225_352_176_097_789_87,
+                    -0.965_824_690_279_151_3,
+                    -0.128_058_831_695_327_75,
+                ],
+                10.0358,
+            ),
+            (
+                [
+                    0.655_796_945_611_191_7,
+                    0.053_165_871_619_650_015,
+                    0.753_062_916_509_606_3,
+                ],
+                49.092_679,
+            ),
+            4_751_535.824,
+        ),
+    ];
+    for ([r0, r1, h], (from, along, r), (axis, wall), want) in cones {
+        let turn = |b: &Body, to: [f64; 3]| {
+            // about the line square to Z and `to`
+            let about = [-to[1], to[0], 0.0];
+            if about[0].hypot(about[1]) > 1e-12 {
+                let turn = rotation([0.0; 3], about, det::acos(to[2])).unwrap();
+                b.transform(&turn).unwrap();
+            }
+        };
+        let cone = make_cone([0.0; 3], r0, r1, h).unwrap();
+        turn(&cone, axis);
+        let hole = make_cylinder([0.0; 3], r, 800.0).unwrap();
+        turn(&hole, along);
+        let mut shift = rotation([0.0; 3], [0.0, 0.0, 1.0], 0.0).unwrap();
+        shift[3][..3].copy_from_slice(&from);
+        hole.transform(&shift).unwrap();
+        let body = less(cone, hole);
+        let order = body.to_record().unwrap().1;
+        let top = axis.map(|x| h * x);
+        let open = body.face_at(&order, top, 1e-3).unwrap().expect("the top");
+        shell(&body, &order, &[open], -wall).unwrap_or_else(|e| panic!("wall {wall}: {e}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {wall}: {}", report.text);
+        let got = body.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() < 1e-8 * want,
+            "wall {wall}: {got} for {want}"
+        );
+    }
 }

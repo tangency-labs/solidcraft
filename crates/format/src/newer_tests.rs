@@ -619,8 +619,9 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
 }
 
 #[test]
-fn an_equation_records_own_curve_comes_before_a_degrees_field() {
-    let flat = serde_json::json!({"curve": "w1", "degrees": {"curve": "w2"}});
-    assert_eq!(curve_of(&flat), Some("w1"));
-    assert_eq!(curve_of(&serde_json::json!({"degrees": {"curve": "w2"}})), Some("w2"));
+fn an_equation_records_own_curve_comes_before_a_degrees_or_polar_field() {
+    for tag in ["degrees", "polar"] {
+        assert_eq!(curve_of(&serde_json::json!({"curve": "w1", tag: {"curve": "w2"}})), Some("w1"), "{tag}");
+        assert_eq!(curve_of(&serde_json::json!({tag: {"curve": "w2"}})), Some("w2"), "{tag}");
+    }
 }

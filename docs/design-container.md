@@ -71,7 +71,7 @@ added, 768 MiB by default. These limits guard opening a file. A save is written 
 whatever its size. There are at most 65,534 entries, one for each
 different embedded mesh among them; 0.70 and earlier read at most 10,000. A
 [signed](formats/cose-provenance.md) save holds at most 10,000 signed parts.
-Duplicate/ambiguous entry names, path traversal, ZIP64 and multi-disk packages are
+Duplicate/ambiguous entry names, path traversal, damaged lists of entries and multi-disk packages are
 refused. Entries are read in memory; no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
 checked, along with blob hashes. Hashes detect correspondence and corruption, not trust.
 
@@ -370,9 +370,12 @@ fingerprints the features the same way, otherwise only the model's final state
 saved). The status line says it is rebuilding and shows the saved model. That
 design is `provisional`: view only. Only the view's commands, what the document
 says of itself and the commands that open another design run; everything else
-(edits, saves, exports, picks, measurements, plugins) is refused
-(`PROVISIONAL_REFUSAL`), so nothing acts on, saves or exports a body another
-build computed. The moment the evaluation is done the evaluated design takes the
+(edits, saves, exports, picks, measurements, plugins) waits for the rebuild and
+runs once it is done, in the order asked (`wait_for_rebuild`), so nothing acts
+on, saves or exports a body another build computed. The status line keeps
+saying that it waits; an export says "Exported" with its warnings only when
+its file is written, and one whose tab closed first is reported in Messages as
+not written. Past 1000 waiting commands, one is refused (`PROVISIONAL_REFUSAL`). The moment the evaluation is done the evaluated design takes the
 same tab, keeping the view, also while another tab is shown; a cancelled or
 failed open closes it and says why. A signed file shows nothing, as it adopts no
 cache.
