@@ -155,6 +155,38 @@ fn closing_with_save_waits_for_the_move_w588() {
     }
 }
 
+/// A value changed (4 mm to 9) while a move of 5 waits for a bead goes behind it, and Save behind both: nothing is
+/// written until they are in, nor landed out of turn by the save. Then the file has the move and the value.
+#[test]
+fn a_save_waits_for_a_value_changed_behind_a_waiting_move() {
+    let (mut h, part, held) = part_with_beads_held();
+    drop(held);
+    h.app.run("parameters.add", json!({"name": "W", "expression": "4 mm"})).unwrap();
+    let file = h.dir.join("both.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    let written = std::fs::read(&file).unwrap();
+    let steps = h.app.session.undo.len();
+    let held = crate::weld_wait::hold();
+    moved(&mut h, part, 5).unwrap();
+    h.app.run_heavy("parameters.change", json!({"name": "W", "expression": "9 mm"})).unwrap();
+    crate::toolbar::save(&mut h.app);
+    crate::joint_drag::land(&mut h.app);
+    h.frames(3);
+    let queued: Vec<&str> = h.app.deferred_queue.iter().map(|(id, ..)| id.as_str()).collect();
+    assert_eq!(queued, ["occurrence.move", "parameters.change", crate::weld_wait::SAVE]);
+    assert!(h.app.session.undo.len() == steps && std::fs::read(&file).unwrap() == written, "nothing is in, nothing written");
+
+    drop(held);
+    while crate::weld_wait::waiting(&h.app) || crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    assert_eq!(h.app.session.undo.len(), steps + 2);
+    let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+    let at = saved.occurrences.iter().find(|o| o.id == part).unwrap().transform[3][0];
+    let width = saved.params.iter().find(|p| p.name == "W").map(|p| p.expr.clone());
+    assert!((at - 5.0).abs() < 1e-9 && width.as_deref() == Some("9 mm"), "{at}, {width:?}");
+}
+
 /// W588: a saved design with a move waiting is not torn off into a window of its own, which would read the file without
 /// the move, and a program that asks for no question gets none: its close and its quit are refused.
 #[test]
