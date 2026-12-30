@@ -63,6 +63,11 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 - `sheet.fold`: `line` (sketch + curve) or `points` (`[[x,y,z],[x,y,z]]`), `angle?`, `radius?`,
   `position?` (`centerline`|`start`|`end`|`mould`), `fixed?`, `flip?`, `body?`.
 
+Without `body`, a feature goes on the one sheet its pick lies on, or lies nearest to: the active
+component's own first, then a sheet of a component inside it. Where two of those fit, it is refused
+and names them: give `body`. A fold or a jog whose line lies on two sheets goes on the one `fixed`
+is on, else on the one that alone holds more than half of the line.
+
 ### `sheet.unfold`, `sheet.refold`, `sheet.convert`, `sheet.perforate`
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.
 - `sheet.convert`: `body`, `face` (a point on the large flat face or its name), `rule?`, `bends?`.
@@ -82,7 +87,7 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
   and recorded on the hole (`hardware`: kind, thread, `length`, `part` such as `nut.m3`). `length` is
   required for a stud or standoff and refused for a nut; `diameter?` is the table's size to 0.08 mm over.
 - The hole is a plain through hole: folded, in the flat pattern and in the DXF. It has no thread of its
-  own. Sizes: `docs/hardware-catalogue.md` (nuts M2.5-M8, flush nuts M2.5-M6, studs M3-M8, standoffs M3-M5).
+  own. Sizes: `docs/hardware-catalogue.md` (nuts M2-M8, flush nuts M2.5-M6, studs M3-M8, standoffs M3-M5).
 - A sheet thinner than the hardware needs is refused. A centre nearer an edge, a cut-out or a bend than
   the table's minimum is a `warning` in the reply (the hole is still cut); a bend is measured to where the
   bend starts. A later change of gauge warns instead of failing the timeline.
@@ -124,7 +129,7 @@ describes the body. In a note, `drawing.note.inspect` shows that field with `sta
 note's `fields`; `drawing.check` reports `empty_field` for title block cells only.
 
 ### Inspection
-- `inspect.measure`: `bodies?`, `names_only?`, or `items` (faces and edges) for lengths, areas,
+- `inspect.measure`: `bodies?` or `body?`, `names_only?`, or `items` (faces and edges) for lengths, areas,
   volumes, diameters, distances, centre distances and angles between two faces or edges.
 - `inspect.interference {"bodies":[...]}`: pairs that overlap, with volume, area and bbox.
 - `inspect.clearance {"bodies":[...],"against":[...],"clearance":...}`: gaps and overlaps on exact

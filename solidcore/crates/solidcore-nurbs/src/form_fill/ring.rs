@@ -13,9 +13,11 @@
 //! make four distinct sides, gives `None`.
 
 use cad_geom::bezier::HPoint;
+use cad_geom::det::DetMath;
 use cad_geom::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 
+use super::linkage::Jet;
 use crate::spline_space::Space;
 
 /// Samples per edge for the lengths the ring's sides are evened out by.
@@ -45,6 +47,57 @@ impl RingEdge<'_> {
             self.knots.get(self.points.len()).copied().unwrap_or(0.0),
         ]
     }
+
+    /// The unit tangent and the curvature vector at parameter `t`, `None` where the edge stops.
+    fn bending(&self, t: f64) -> Option<(Vec3, Vec3)> {
+        let space = Space::new(self.degree, self.knots.to_vec()).ok()?;
+        let at = |der: usize| -> Option<(Vec3, f64)> {
+            let [x, y, z, w] = space.eval(self.points, t, der).ok()?;
+            Some((Vec3::new(x, y, z), w))
+        };
+        let ((a, w), (da, dw), (dda, ddw)) = (at(0)?, at(1)?, at(2)?);
+        let p = HPoint {
+            x: a.x,
+            y: a.y,
+            z: a.z,
+            w,
+        }
+        .project()?;
+        let d = (da - p * dw) * (1.0 / w);
+        let dd = (dda - d * (2.0 * dw) - p * ddw) * (1.0 / w);
+        let tangent = d.normalized()?;
+        Some((tangent, (dd - tangent * dd.dot(tangent)) * (1.0 / d.dot(d))))
+    }
+
+    /// How the edge bends at parameter `t` beside a surface through its point there, with unit
+    /// `normal`, `leave` the unit tangent across the shared edge and the height `jet` in the
+    /// frame `(normal x leave, leave)`. `None` where the edge stops or the jet has no second
+    /// form.
+    #[must_use]
+    pub fn curvature_beside(
+        &self,
+        t: f64,
+        jet: &Jet,
+        normal: Vec3,
+        leave: Vec3,
+    ) -> Option<BesideSurface> {
+        let (d, curvature) = self.bending(t)?;
+        let form = jet.form(2, [d.dot(normal.cross(leave)), d.dot(leave)])?;
+        Some(BesideSurface {
+            out_of_plane: d.dot(normal).abs(),
+            excess: (normal.dot(curvature) - form).abs(),
+        })
+    }
+}
+
+/// How an edge bends at a point of a surface ([`RingEdge::curvature_beside`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BesideSurface {
+    /// The sine of the angle between the edge and the surface's tangent plane.
+    pub out_of_plane: f64,
+    /// How far the edge's normal curvature is from the surface's in the edge's direction: 0 for
+    /// a curve on the surface (Meusnier).
+    pub excess: f64,
 }
 
 /// A stretch of a loop edge on one side of the ring: edge `edge` over its parameters `range`
@@ -276,6 +329,83 @@ fn length_at(tables: &[Vec<(f64, f64)>], k: usize, t: f64) -> f64 {
     }
 }
 
+/// The gluing at a ring spoke's foot on the loop ([`foot_gluing`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootGluing {
+    /// Ratio of the two sides' cross derivatives at the foot (`D_a + β·D_b = α·L`).
+    pub beta: f64,
+    /// Component along the spoke `L` (`D_a + β·D_b = α·L`), zero at a smooth point or an
+    /// out-of-plane kink.
+    pub alpha: f64,
+    /// Whether the boundary turns out of the spoke's plane at the foot (the kink vector
+    /// `D_a + β·D_b` stands more than 45° off `L`), so no G1 join across the spoke at `t = 0`
+    /// can keep the spoke in the opening.
+    pub kink: bool,
+}
+
+/// The gluing at a spoke's foot on the loop: `(β, α)` with `D_a + β·D_b = α·L` for the two
+/// patches' derivatives across it away from themselves (there, the loop's two sides' tangents,
+/// run apart) and the spoke's own `L`, least squares in their plane. Where the loop runs
+/// straight on, `α = 0` and `β` is the ratio of the sides' speeds.
+///
+/// Where the boundary turns out of the plane of `L` (two curves meeting at a ridge or crease
+/// whose bisector stands nearly perpendicular to `L`, as two tilted half-ellipses on a tube
+/// do), projecting `D_a + β·D_b` onto `L` gives a vanishing `α`, and holding `D_a + β·D_b = α·L`
+/// forces `L` to scale by `1 / α` straight out of the opening into a tall dome. Whenever the
+/// out-of-plane residual `|D_a + β·D_b − α·L|` exceeds `|α·L|`, `α` is dropped to `0` and
+/// `β = |D_a| / |D_b|`; the foot is flagged `kink = true` only when that out-of-plane bend also
+/// exceeds `angle_tol` (`residual > sin(angle_tol) · |D_a|`, floored at `1e-9 · |D_a|`), so a
+/// near-level rim within the tangency tolerance stays smooth and never frees the seam.
+#[must_use]
+pub fn foot_gluing(da: Vec3, db: Vec3, l: Vec3, angle_tol: f64) -> FootGluing {
+    let (la, lb) = (da.len(), db.len());
+    let ratio = if lb > 0.0 { la / lb } else { 1.0 };
+    let beta_speed = if ratio.is_finite() { ratio } else { 1.0 };
+    // [db, −l]·(β, α) = −da.
+    let (a11, a12, a22) = (db.dot(db), -db.dot(l), l.dot(l));
+    let (r1, r2) = (-db.dot(da), l.dot(da));
+    let det = a11 * a22 - a12 * a12;
+    if !(det.abs() > 1e-300) {
+        return FootGluing {
+            beta: beta_speed,
+            alpha: 0.0,
+            kink: false,
+        };
+    }
+    let beta = (r1 * a22 - a12 * r2) / det;
+    let alpha = (a11 * r2 - a12 * r1) / det;
+    if !(beta.is_finite() && alpha.is_finite()) {
+        return FootGluing {
+            beta: beta_speed,
+            alpha: 0.0,
+            kink: false,
+        };
+    }
+    let residual = (da + db * beta - l * alpha).len();
+    let projected = (l * alpha).len();
+    let sin_tol = if angle_tol.is_finite() && angle_tol > 0.0 {
+        angle_tol
+            .min(std::f64::consts::FRAC_PI_2)
+            .det_sin()
+            .max(1e-9)
+    } else {
+        1e-9
+    };
+    let tol = sin_tol * la;
+    if residual > projected {
+        return FootGluing {
+            beta: beta_speed,
+            alpha: 0.0,
+            kink: residual > tol,
+        };
+    }
+    FootGluing {
+        beta,
+        alpha,
+        kink: false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,6 +425,42 @@ mod tests {
             [r * a1.det_cos(), r * a1.det_sin(), 0.0, 1.0],
         ];
         (vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points)
+    }
+
+    /// Halfway along a quarter circle of radius 2 about the origin, the curvature vector is
+    /// 1/2 towards the centre. Beside a surface with the outward normal there, its second form
+    /// along the arc is -1/2 when the arc lies on it, so a form of -1/5 is 3/10 off. With the
+    /// circle's axis as normal, the arc bends in the tangent plane: its normal curvature is 0.
+    #[test]
+    fn an_arc_beside_a_surface_is_off_by_the_difference_of_their_curvatures() {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let (knots, points) = arc(2.0, 0.0, quarter);
+        let edge = RingEdge {
+            degree: 2,
+            knots: &knots,
+            points: &points,
+        };
+        let (sin, cos) = ((0.5 * quarter).det_sin(), (0.5 * quarter).det_cos());
+        let (out, axis) = (Vec3::new(cos, sin, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let jet = |along: f64| {
+            let mut jet = Jet {
+                order: 2,
+                forms: Default::default(),
+            };
+            jet.forms[0][0] = along;
+            jet
+        };
+        for (along, normal, leave, excess) in [
+            (-0.5, out, axis, 0.0),
+            (-0.2, out, axis, 0.3),
+            (0.0, axis, out, 0.0),
+        ] {
+            let got = edge
+                .curvature_beside(0.5, &jet(along), normal, leave)
+                .unwrap();
+            assert!(got.out_of_plane < 1e-12, "{got:?}");
+            assert!((got.excess - excess).abs() < 1e-12, "{along}: {got:?}");
+        }
     }
 
     /// The point of `edge` at `t`, projected.
@@ -407,5 +573,61 @@ mod tests {
             points: &points,
         };
         assert_eq!(ring_sides(&[edge, edge], &[false, false]), None);
+    }
+
+    /// `foot_gluing` keeps smooth points and in-plane corners exact, and flags out-of-plane
+    /// crease kinks (like two slightly tilted half-ellipses on a tube) with `alpha = 0` so the
+    /// spoke is not blown up by `1 / alpha`.
+    #[test]
+    fn foot_gluing_distinguishes_smooth_in_plane_and_out_of_plane_kinks() {
+        let angle_tol = 0.05_f64.to_radians();
+        // Smooth point with speed ratio 2:1.
+        let smooth = foot_gluing(
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::new(0.0, -2.0, 0.0),
+            Vec3::new(-5.0, 0.0, 0.0),
+            angle_tol,
+        );
+        assert!(!smooth.kink);
+        assert!((smooth.beta - 2.0).abs() < 1e-12);
+        assert!(smooth.alpha.abs() < 1e-12);
+
+        // Near-level rim within angle_tol (e.g. 0.001 mm rise on a 10 mm tube, slope 1e-4):
+        // must NOT flag as a kink (keeps alpha = 0 without freeing the seam).
+        for s in [1e-7_f64, 1e-4] {
+            let gentle = foot_gluing(
+                Vec3::new(0.0, 1.0, -s),
+                Vec3::new(0.0, -1.0, -s),
+                Vec3::new(-5.0, 0.0, 2.5 * s),
+                angle_tol,
+            );
+            assert!(!gentle.kink, "tiny slope {s} must stay smooth: {gentle:?}");
+            assert_eq!(gentle.alpha, 0.0);
+            assert!((gentle.beta - 1.0).abs() < 1e-12);
+        }
+
+        // In-plane 60° lens corner: da + db lies right along -l.
+        let lens = foot_gluing(
+            Vec3::new(0.5, 0.866_025_403_784_438_6, 0.0),
+            Vec3::new(0.5, -0.866_025_403_784_438_6, 0.0),
+            Vec3::new(-5.0, 0.0, 0.0),
+            angle_tol,
+        );
+        assert!(!lens.kink);
+        assert!((lens.beta - 1.0).abs() < 1e-12);
+        assert!((lens.alpha + 0.2).abs() < 1e-12);
+
+        // Out-of-plane kinks above angle_tol for rises 0.1, 1, 3, 6 on a radius-10 cylinder.
+        for s in [0.01_f64, 0.1, 0.3, 0.6] {
+            let g = foot_gluing(
+                Vec3::new(0.0, 1.0, -s),
+                Vec3::new(0.0, -1.0, -s),
+                Vec3::new(-5.0, 0.0, 2.5 * s),
+                angle_tol,
+            );
+            assert!(g.kink, "slope {s} should be an out-of-plane kink: {g:?}");
+            assert_eq!(g.alpha, 0.0);
+            assert!((g.beta - 1.0).abs() < 1e-12);
+        }
     }
 }
