@@ -5008,7 +5008,7 @@ mod tests {
             let picture = dir.join("dot.png");
             image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&picture).unwrap();
             let mut s = Session::default();
-            let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
             run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
             run(&mut s, "canvas.insert", json!({"path": picture, "plane": "XZ", "width": 40, "name": "Free"}));
             run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [20, 15, 10]}, "width": 20, "name": "Top"}));
