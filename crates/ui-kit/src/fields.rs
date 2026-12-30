@@ -3631,6 +3631,165 @@ pub fn inline_name(ui: &mut Ui, rect: egui::Rect, id: egui::Id, value: &mut Stri
     response
 }
 
+/// Frameless single-line search text segment inside a composite search control (`rect`), with
+/// tokenised `font_label` typography, standard Cut/Copy/Paste context menu, and accessibility role.
+/// Delegates to [`inline_search_input_padded`] with `t.space_10` leading and `t.space_8` trailing padding.
+pub fn inline_search_input(ui: &mut Ui, rect: egui::Rect, id: egui::Id, value: &mut String, placeholder: &str) -> Response {
+    let t = Tokens::get();
+    inline_search_input_padded(ui, rect, id, value, placeholder, t.space_10, t.space_8)
+}
+
+/// Frameless single-line search text segment inside `rect` with explicit `(left_pad, right_pad)`
+/// horizontal insets around the editable text rect.
+///
+/// Because `egui::TextEdit` ignores `.margin(...)` when `.frame(egui::Frame::NONE)` is set,
+/// the inner `text_rect` is shrunk explicitly so placeholder text, typed text, caret, selection
+/// highlight, horizontal scrolling, and IME composition all remain inside the padded region,
+/// while clicks in the padding strips still focus the editor with a text cursor.
+pub fn inline_search_input_padded(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    value: &mut String,
+    placeholder: &str,
+    left_pad: f32,
+    right_pad: f32,
+) -> Response {
+    let t = Tokens::get();
+    let enabled = ui.is_enabled();
+    let width = dimension(rect.width());
+    let height = dimension(rect.height());
+    let rect = egui::Rect::from_min_size(rect.min, vec2(width, height));
+    let left_pad = dimension(left_pad);
+    let right_pad = dimension(right_pad);
+    let total_pad = left_pad + right_pad;
+    let (eff_left, eff_right) = if total_pad > 0.0 && width > 0.0 && total_pad >= width {
+        let scale = (width * 0.5 / total_pad).min(1.0);
+        (left_pad * scale, right_pad * scale)
+    } else {
+        (left_pad.min(width), right_pad.min(width))
+    };
+    let text_left = (rect.left() + eff_left).min(rect.right());
+    let text_right = (rect.right() - eff_right).max(text_left);
+    let text_rect = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(text_right, rect.bottom()));
+
+    let mut response = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(text_rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(text_rect));
+            ui.spacing_mut().interact_size.y = height;
+            ui.spacing_mut().text_edit_width = text_rect.width();
+            ui.visuals_mut().weak_text_color = Some(if enabled { t.form_dim } else { t.form_dim.gamma_multiply(0.6) });
+            let resp = ui.add_sized(
+                text_rect.size(),
+                text_input(egui::TextEdit::singleline(value))
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .min_size(vec2(0.0, height))
+                    .desired_width(text_rect.width())
+                    .hint_text(placeholder)
+                    .font(egui::FontId::proportional(t.font_label))
+                    .clip_text(true)
+                    .text_color(if enabled { t.form_ink } else { t.form_dim }),
+            );
+            resp.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, enabled, placeholder);
+                info.current_text_value = Some(value.clone());
+                info
+            });
+            resp
+        })
+        .inner;
+
+    // Make the left and right padding strips clickable (without adding keyboard Tab stops) so
+    // clicking anywhere across `rect` focuses the text input cleanly.
+    let pad_sense = if enabled { egui::Sense::CLICK } else { egui::Sense::hover() };
+    for (salt, strip) in [
+        ("pad_left", egui::Rect::from_min_max(rect.min, egui::pos2(text_rect.left(), rect.bottom()))),
+        ("pad_right", egui::Rect::from_min_max(egui::pos2(text_rect.right(), rect.top()), rect.max)),
+    ] {
+        if strip.width() > 0.0 && strip.height() > 0.0 {
+            let pad_resp = ui.interact(strip, id.with(salt), pad_sense);
+            if enabled {
+                if pad_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                }
+                if pad_resp.is_pointer_button_down_on() || pad_resp.clicked() {
+                    response.request_focus();
+                }
+            }
+            response = response.union(pad_resp);
+        }
+    }
+
+    super::keyboard_focus::note_selects_on_arrival(ui.ctx(), response.id);
+    if response.has_focus() {
+        super::settings_search::note_key_sink(ui.ctx());
+    }
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
+    response
+}
+
+/// Framed multi-line comment editor where `Shift+Enter` inserts a newline and plain `Enter`
+/// reports `committed_by_enter = true` without inserting a trailing line break.
+pub fn framed_comment_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, rows: usize) -> (Response, bool) {
+    let t = Tokens::get();
+    let enabled = ui.is_enabled();
+    let focused = enabled && ui.memory(|m| m.has_focus(id));
+    let enter = focused
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl
+                )
+            })
+        });
+    let border_stroke = if focused {
+        egui::Stroke::new(1.5, t.form_primary)
+    } else if enabled {
+        t.control_border_stroke(t.control_border)
+    } else {
+        t.control_border_stroke(t.control_border.gamma_multiply(0.65))
+    };
+    let fill = if enabled { t.input_fill() } else { t.control_fill.gamma_multiply(0.65) };
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(border_stroke)
+        .corner_radius(t.control_radius)
+        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_6 as i8));
+    let inner_w = (dimension(width) - t.space_16 - 2.0).max(80.0);
+    let shown = frame.show(ui, |ui| {
+        ui.set_min_width(inner_w);
+        ui.add(
+            egui::TextEdit::multiline(value)
+                .id(id)
+                .font(egui::FontId::proportional(t.font_body))
+                .frame(egui::Frame::NONE)
+                .hint_text(hint)
+                .desired_rows(rows.max(1))
+                .desired_width(inner_w)
+                .text_color(if enabled { t.form_ink } else { t.form_dim })
+                .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
+        )
+    });
+    let mut response = shown.inner;
+    t.input_bevel(ui, &shown.response);
+    if response.has_focus() {
+        super::settings_search::note_key_sink(ui.ctx());
+    }
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    response.widget_info(|| {
+        let row_label = label(ui);
+        let name = if row_label.is_empty() { hint } else { solidcraft_ui_text::tr_label(row_label) };
+        let mut info = egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, enabled, name);
+        info.current_text_value = Some(value.clone());
+        info
+    });
+    super::layout::publish_geometry(ui, &response);
+    (response, enter)
+}
+
 /// The placement editor's content size, before its horizontal text margins and outer frame.
 /// Floating owners use the same measurement to place adjacent editors without overlap.
 pub fn placement_field_content_size(ui: &Ui, value: &str) -> egui::Vec2 {
