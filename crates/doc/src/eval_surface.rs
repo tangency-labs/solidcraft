@@ -259,6 +259,49 @@ pub(super) fn eval_refined_weld(
     Ok(())
 }
 
+/// What the Midsurface `kind` asks for, evaluated: its limits, how the sheets are made and its pairs, two
+/// points each.
+fn midsurface_asked(vals: &BTreeMap<String, Value>, kind: &FeatureKind) -> Result<MidsurfaceAsked> {
+    use crate::midsurface as mid;
+    let FeatureKind::SurfaceMidsurface { faces, max_thickness, min_thickness, min_aspect, carry_holes, suppress_holes_below, tolerance, .. } = kind
+    else {
+        return Err(DocError::Invalid("not a Midsurface".into()));
+    };
+    let max = val(vals, max_thickness, Kind::Length)?;
+    let min = match min_thickness {
+        Some(e) => val(vals, e, Kind::Length)?,
+        None => 0.0,
+    };
+    let below = match suppress_holes_below {
+        Some(e) => val(vals, e, Kind::Length)?,
+        None => 0.0,
+    };
+    let picks: Vec<Vec3> = crate::plain(faces);
+    let (pairs, rest) = picks.as_chunks::<2>();
+    if picks.is_empty() || !rest.is_empty() {
+        return Err(DocError::Invalid("Midsurface: `faces` must hold two points for each pair of faces".into()));
+    }
+    let points: Vec<[[f64; 3]; 2]> = pairs.iter().map(|[a, b]| [[a.x, a.y, a.z], [b.x, b.y, b.z]]).collect();
+    // No tolerance stored: each freeform wall's own default. A stored one must stay a
+    // length above 0 (a parameter edit can make it 0, which is not the default).
+    let mid_tolerance = match tolerance {
+        Some(e) => {
+            let t = val(vals, e, Kind::Length)?;
+            if !(t.is_finite() && t > 0.0) {
+                return Err(DocError::Invalid(format!("Midsurface: the tolerance must be a length above 0, not {t}")));
+            }
+            t
+        }
+        None => 0.0,
+    };
+    let defaults = mid::Options::default();
+    let opts =
+        mid::Options { min_thickness: min, max_thickness: max, min_aspect: min_aspect.unwrap_or(defaults.min_aspect), mid_tolerance, ..defaults };
+    Ok((opts, mid::Build { carry_holes: *carry_holes, suppress_holes_below: below }, points))
+}
+
+type MidsurfaceAsked = (crate::midsurface::Options, crate::midsurface::Build, Vec<[[f64; 3]; 2]>);
+
 pub(super) fn eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -1970,65 +2013,16 @@ pub(super) fn eval(
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceMidsurface {
-            body,
-            faces,
-            max_thickness,
-            min_thickness,
-            min_aspect,
-            carry_holes,
-            suppress_holes_below,
-            stitch,
-            remove_original,
-            tolerance,
-            bridge_root_fillets,
-            faces_one_way,
-            sheet_sides,
-        } => {
+        FeatureKind::SurfaceMidsurface { body, faces, stitch, remove_original, bridge_root_fillets, faces_one_way, sheet_sides, .. } => {
             use crate::midsurface as mid;
-            let max = val(vals, max_thickness, Kind::Length)?;
-            let min = match min_thickness {
-                Some(e) => val(vals, e, Kind::Length)?,
-                None => 0.0,
-            };
-            let below = match suppress_holes_below {
-                Some(e) => val(vals, e, Kind::Length)?,
-                None => 0.0,
-            };
-            let picks: Vec<Vec3> = crate::plain(faces);
-            let (pairs, rest) = picks.as_chunks::<2>();
-            if picks.is_empty() || !rest.is_empty() {
-                return Err(DocError::Invalid("Midsurface: `faces` must hold two points for each pair of faces".into()));
-            }
-            let points: Vec<[[f64; 3]; 2]> = pairs.iter().map(|[a, b]| [[a.x, a.y, a.z], [b.x, b.y, b.z]]).collect();
-            let i = body_at(st, body, &picks)?;
+            let (opts, build, points) = midsurface_asked(vals, &f.kind)?;
+            let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // The sheets are built in the solid's frame and placed with this feature's component,
             // so the solid must be in it, as a reduced mesh's source must.
             if doc.model_body_component(&mb) != f.component {
                 return Err(DocError::Invalid("Midsurface: activate the solid's component before building its midsurface".into()));
             }
-            // No tolerance stored: each freeform wall's own default. A stored one must stay a
-            // length above 0 (a parameter edit can make it 0, which is not the default).
-            let mid_tolerance = match tolerance {
-                Some(e) => {
-                    let t = val(vals, e, Kind::Length)?;
-                    if !(t.is_finite() && t > 0.0) {
-                        return Err(DocError::Invalid(format!("Midsurface: the tolerance must be a length above 0, not {t}")));
-                    }
-                    t
-                }
-                None => 0.0,
-            };
-            let defaults = mid::Options::default();
-            let opts = mid::Options {
-                min_thickness: min,
-                max_thickness: max,
-                min_aspect: min_aspect.unwrap_or(defaults.min_aspect),
-                mid_tolerance,
-                ..defaults
-            };
-            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
             let mut built = mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?;
             if !sheet_sides.is_empty() {
                 built = mid::facing_as_saved(&mb.body, &points, sheet_sides, built)?;
