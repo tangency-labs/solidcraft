@@ -10954,9 +10954,10 @@ fn a_mesh_corner_in_view_is_snapped_to_whatever_lies_beside_it() {
             wrong.push(format!("under an inactive part, {by}: {p:?}"));
         }
     }
-    // Cut through the inactive part, seen on its cut: that hides the corner no more than its faces do.
+    // Cut through the inactive part, with the pointer beside it: its cut hides the corner no more than
+    // its faces do.
     h.app.run("inspect.section", json!({"plane": "XY", "at": 6})).unwrap();
-    let p = picked(&mut h, middle, -4.);
+    let p = picked(&mut h, middle, 4.);
     if !near(p, middle) {
         wrong.push(format!("under the cut of an inactive part: {p:?}"));
     }
