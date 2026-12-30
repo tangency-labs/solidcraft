@@ -601,6 +601,13 @@ impl Section {
         Ok(levels)
     }
 
+    /// Whether the weld runs along a straight line, so that no place along it reaches another: passes
+    /// apart in the section are then apart all along. Where a run turns, one pass may meet another
+    /// across the inside of the turn.
+    pub fn runs_straight(&self) -> bool {
+        matches!(self.run, Run::Straight { .. } | Run::Shaped { .. })
+    }
+
     /// The section's height (along y, [`Section::levels`]), its width (along x) and its area; each the largest it is along
     /// walls that drift.
     ///

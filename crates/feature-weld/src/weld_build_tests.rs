@@ -13674,6 +13674,27 @@ fn the_passes_of_a_bead_are_known_to_lie_apart() {
     assert!(one.len() == 1 && (one[0].volume_at(1e-9).unwrap() - 72.0).abs() < 1e-6);
 }
 
+/// The passes laid round a rod are not taken to share nothing with each other: where a run turns, a pass at one
+/// place could meet another at another, so those are compared. Round this rod none do, and all three stay.
+#[test]
+fn the_passes_of_a_bead_that_turns_are_compared() {
+    let rod = solidcraft_kernel::cylinder([0.0, 0.0, 8.0].into(), UP.into(), 10.0, 30.0).unwrap();
+    let plate = block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]);
+    let side = rod.face_hits_by_ray([30.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+    let top = [20.0, 0.0, 8.0];
+    let line = vec![face("rod", side.face, side.point), face("plate", face_at(&plate, UP, top), top)];
+    let s = saved("fillet", &[("z", 8.0)], vec![("line", line)], |s| {
+        (s.face, s.size_by_leg) = ("flat".into(), true);
+        (s.passes_shown, s.passes) = (true, vec![1, 2]);
+    });
+    let parts = [("rod", &rod), ("plate", &plate)];
+    super::asked_once(&parts, || {
+        let passes = build_weld(&s, &parts).unwrap().bodies;
+        assert_eq!(passes.len(), 3);
+        assert!(passes.iter().all(|pass| super::bead_of(pass).is_none()));
+    });
+}
+
 /// #24180 W6 (target 0.1 s a weld): one weld built with its passes and without, best of three,
 /// printed as `PT | case | ms`. A straight fillet of legs 25 laid 1, 2, 3 (six passes; GMAW in
 /// PB, AWS D1.1:2025 Table 5.3) and the block all around laid 1, 2. Run by hand, in a release
