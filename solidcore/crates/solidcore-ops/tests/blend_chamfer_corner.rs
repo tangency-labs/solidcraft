@@ -4370,7 +4370,7 @@ fn curved_end_chamfered(scale: f64, radius: f64, a: f64, b: f64) -> Result<[f64;
 
 /// The index of the edge of `b` nearest `p`: a curved end's edge is held within its tolerance.
 fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
-    let (k, brep) = common::kernel_copy(b);
+    let (k, brep) = kernel_copy(b);
     let q = solidcore::Vec3::new(p[0], p[1], p[2]);
     let distance = |&e: &solidcore::EdgeId| {
         solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
