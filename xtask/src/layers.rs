@@ -52,6 +52,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pen-input", Class::Layer(0)),
     // a tiny kernel of its own built against kernel-api alone, proving an adapter outside the tree can hold bodies (PROBE_CRATES); tests only
     ("kernel-probe", Class::Testkit),
+    // scx's adapter to the kernel interface, on kernel-api and scx's own crates; only the
+    // composition root names it, behind a feature (ROOT_KERNELS)
+    ("kernel-scx", Class::Layer(1)),
     // the derive macros (proc-macro, no workspace dependencies)
     ("derive", Class::Standalone),
     // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
@@ -65,8 +68,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("bookmarks", Class::Standalone),
     // the profiler: timed spans for every layer, the kernel's calls to commands (no workspace dependencies)
     ("profile", Class::Standalone),
-    // a saved design's picture and summary for file browsers, read without the kernel (no workspace dependencies)
-    ("design-preview", Class::Standalone),
+    // a saved design's picture and summary for file browsers, read without the kernel (format only)
+    ("design-preview", Class::Layer(0)),
     // a picture file's header and EXIF orientation, for doc and render alike (no workspace dependencies)
     ("image-orientation", Class::Standalone),
     ("sketch", Class::Layer(1)),
@@ -336,6 +339,12 @@ pub enum Violation {
         krate: String,
         dep: String,
     },
+    /// A crate other than the composition root ([`COMPOSITION_ROOT`]) depends on a kernel it
+    /// hands the router ([`ROOT_KERNELS`]).
+    KernelOutsideRoot {
+        krate: String,
+        dep: String,
+    },
 }
 
 /// The kernel router (docs/design/kernel-layer.md §1): the one crate that names a kernel's adapter.
@@ -343,6 +352,14 @@ pub const ROUTER_CRATE: &str = "solidcraft-kernel";
 /// The kernels' adapters behind the router: only [`ROUTER_CRATE`] depends on one, in any
 /// dependency kind, so every caller goes through the router.
 pub const ADAPTER_PACKAGES: &[&str] = &["solidcraft-kernel-solidcore"];
+
+/// The kernels the composition root hands the router as `HeldKernel`s (docs/design/kernel-layer.md
+/// §3, "Only the composition root names a kernel"): only [`COMPOSITION_ROOT`] depends on one, in
+/// any dependency kind, so the router and every caller know it through the interface alone.
+pub const ROOT_KERNELS: &[&str] = &["solidcraft-kernel-scx"];
+/// The crate that lists the kernels a binary is built with (`compiled_kernels`), for the window
+/// and the CLI alike.
+pub const COMPOSITION_ROOT: &str = "solidcraft-cli";
 
 /// Kernels built against the kernel interface alone, as an adapter outside this tree would be
 /// (docs/design/kernel-layer.md §12): no dependency but `solidcraft-kernel-api`, so a type an
@@ -401,6 +418,12 @@ impl std::fmt::Display for Violation {
                 write!(
                     f,
                     "{krate} depends on kernel adapter `{dep}`; only the router ({ROUTER_CRATE}, crates/kernel) names an adapter: call the kernel through solidcraft_kernel (docs/design/kernel-layer.md §1)"
+                )
+            }
+            Violation::KernelOutsideRoot { krate, dep } => {
+                write!(
+                    f,
+                    "{krate} depends on kernel `{dep}`; only the composition root ({COMPOSITION_ROOT}) names a kernel it hands the router: ask through solidcraft_kernel (docs/design/kernel-layer.md §3)"
                 )
             }
         }
@@ -562,6 +585,7 @@ fn check_with(crates: &[Crate], classify: impl Fn(&str) -> Option<Class>) -> Vec
     out.extend(script_engine_outside_script(crates));
     out.extend(probe_beyond_kernel_api(crates));
     out.extend(adapter_outside_router(crates));
+    out.extend(kernel_outside_root(crates));
     out.sort_by_key(|v| v.to_string());
     out.dedup();
     out
@@ -615,6 +639,21 @@ fn adapter_outside_router(crates: &[Crate]) -> Vec<Violation> {
                 .iter()
                 .filter(|d| ADAPTER_PACKAGES.contains(&d.name.as_str()) && d.name != c.name)
                 .map(|d| Violation::AdapterOutsideRouter { krate: c.name.clone(), dep: d.name.clone() })
+        })
+        .collect()
+}
+
+/// Only the composition root ([`COMPOSITION_ROOT`]) depends on a kernel it hands the router
+/// ([`ROOT_KERNELS`]), in any dependency kind.
+fn kernel_outside_root(crates: &[Crate]) -> Vec<Violation> {
+    crates
+        .iter()
+        .filter(|c| c.name != COMPOSITION_ROOT)
+        .flat_map(|c| {
+            c.deps
+                .iter()
+                .filter(|d| ROOT_KERNELS.contains(&d.name.as_str()) && d.name != c.name)
+                .map(|d| Violation::KernelOutsideRoot { krate: c.name.clone(), dep: d.name.clone() })
         })
         .collect()
 }
@@ -1456,6 +1495,21 @@ mod tests {
         for kind in [Normal, Dev, Build] {
             let v = check(&[c("solidcraft-doc", &[(adapter, kind, true)])]);
             assert!(v.iter().any(|v| matches!(v, Violation::AdapterOutsideRouter { krate, .. } if krate == "solidcraft-doc")), "{kind:?}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_composition_root_names_scx() {
+        let scx = "solidcraft-kernel-scx";
+        assert!(check(&[c(COMPOSITION_ROOT, &[(scx, Normal, true)])]).is_empty());
+        assert!(check(&[c(scx, &[("solidcraft-kernel-api", Normal, true), ("scx-brep", Normal, false)])]).is_empty());
+        // the adapter reaches SolidCraft through the kernel interface, never through the router
+        assert!(!check(&[c(scx, &[(ROUTER_CRATE, Normal, true)])]).is_empty());
+        for krate in [ROUTER_CRATE, "solidcraft-doc", "solidcraft"] {
+            for kind in [Normal, Dev, Build] {
+                let v = check(&[c(krate, &[(scx, kind, true)])]);
+                assert!(v.iter().any(|v| matches!(v, Violation::KernelOutsideRoot { krate: k, .. } if k == krate)), "{krate} {kind:?}: {v:?}");
+            }
         }
     }
 

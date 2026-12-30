@@ -28,9 +28,8 @@ fn painted(s: &Session, name: &str) -> Vec<[u8; 3]> {
 ///
 /// Two later steps pick Joint's face: Grown, its offset by 0.02 (`2π · 8.02 · 10`), and a colour.
 /// Opened, the design is shown as saved, and the rebuild says both came out differently. The
-/// folded sheet does not come back the same from a saved copy, so Joint is shown as rebuilt at
-/// once; Grown is kept as saved, and Undo shows it rebuilt. The offset and the colour are still
-/// on the blend's face.
+/// folded sheet changes through STEP, so Joint keeps its own native records, as does Grown.
+/// Undo shows both rebuilt. The offset and the colour are still on the blend's face.
 #[test]
 fn a_blend_folded_at_an_imported_rims_seam_saved_by_0_69_0_says_it_came_out_differently() {
     let (joint, grown) = (2.0 * PI * 8.0 * 10.0, 2.0 * PI * 8.02 * 10.0);
@@ -48,10 +47,10 @@ fn a_blend_folded_at_an_imported_rims_seam_saved_by_0_69_0_says_it_came_out_diff
     let said = opened.settle_recheck(true);
     let about =
         |body: &str| said.iter().find(|line| line.starts_with(&format!("{body} came out differently"))).unwrap_or_else(|| panic!("{body}: {said:?}"));
-    assert!(about("Joint").contains("it is shown as rebuilt"), "{said:?}");
+    assert!(about("Joint").contains("Undo shows the rebuilt one"), "{said:?}");
     assert!(about("Grown").contains("Undo shows the rebuilt one"), "{said:?}");
     assert_eq!(said.len(), 2, "nothing about the imported tube or the cylinder: {said:?}");
-    areas(&mut opened, "the blend rebuilt, its offset kept as saved", [joint, grown_saved]);
+    areas(&mut opened, "both kept as saved", [joint_saved, grown_saved]);
     run(&mut opened, "edit.undo", json!({}));
     // (the blend's surface runs through 41 stations: its area is right to 1e-6 of itself)
     areas(&mut opened, "both rebuilt", [joint, grown]);
@@ -96,8 +95,8 @@ fn a_blend_between_two_blocks_outlines_keeps_building() {
 /// pi 5 / 3 (16 + 72 + 324)` = 12838.6 mm³, within 0.06 as the blend's rims are cubics through 40
 /// steps round each circle (derived at the kernel's tests of the same blend).
 ///
-/// The design opens as saved, the note says that Low and High came out differently, and both are kept;
-/// Undo shows the one solid.
+/// The design opens as saved, then as the one solid: the note names the blend and says Low and High are
+/// no longer bodies of their own, and Undo shows both as saved.
 #[test]
 fn a_blend_between_coaxial_rims_refused_by_0_69_0_builds_when_opened() {
     let (low, high) = (160.0 * PI, 3240.0 * PI);
@@ -117,9 +116,12 @@ fn a_blend_between_coaxial_rims_refused_by_0_69_0_builds_when_opened() {
     assert_eq!(opened.model.state().bodies.len(), 2, "0.69.0 saved the two cylinders");
     assert!(opened.model.results.iter().any(|r| r.name == "Joint" && r.error.is_some()), "0.69.0 refused the blend");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Low came out differently") && said.contains("High came out differently"), "{said}");
-    cylinders(&mut opened, "kept as saved");
+    assert!(said.contains("Joint failed when this design was saved") && !said.contains("came out differently"), "{said}");
+    assert!(said.contains("Low is no longer a body of its own") && said.contains("High is no longer a body of its own"), "{said}");
+    assert!(said.contains("Undo shows them as they were saved"), "{said}");
     run(&mut opened, "edit.undo", json!({}));
+    cylinders(&mut opened, "kept as saved");
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert_eq!(opened.model.state().bodies.len(), 1, "one solid");
     let got = volume(&mut opened);

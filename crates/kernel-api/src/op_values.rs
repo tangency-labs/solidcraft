@@ -5,6 +5,7 @@
 
 use crate::record::Vec3;
 use crate::record::brep;
+use crate::sweep::SpaceBezier;
 
 /// Why a delete grown past the pick (`delete_faces_grown`) deleted faces beyond it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +286,25 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+}
+
+/// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
+/// that can't be the asked width out from its edge all along.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RuledNote {
+    /// The edge bends tighter than the strip is wide, so the strip folds over itself.
+    Folds {
+        /// The point of the edge where it bends the tightest.
+        at: Vec3,
+        /// The widest strip that does not fold there.
+        up_to: f64,
+    },
+    /// The strip is flat and runs into itself further along: across the neck of a horseshoe.
+    CrossesItself {
+        /// The middle of the edge.
+        at: Vec3,
+    },
 }
 
 /// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
@@ -750,10 +770,21 @@ pub enum SpaceLoftSection {
     Space(crate::PointPath),
 }
 
+/// What pairs the sections of a surface loft in space ([`SpaceLoftSection`]) beside the order of
+/// their curves.
+#[derive(Clone, Copy, Debug)]
+pub enum SpaceLoftGuides<'a> {
+    /// Guide rails (polylines from the first section to the last), `fit` saying how they reshape
+    /// the sections between; none: the plain loft.
+    Rails { rails: &'a [Vec<Vec3>], fit: crate::RailFit },
+    /// Connectors, each a point on every section, in the sections' order.
+    Connectors(&'a [Vec<SpaceLoftPoint>]),
+}
+
 /// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
 /// kernel's body.
 #[derive(Debug)]
-pub enum ClosedLoftSection<'a, B> {
+pub enum ClosedLoftSection<'a, B: ?Sized> {
     /// A closed chain of `body`'s edges, each picked by a point on it.
     Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
     /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
@@ -1237,8 +1268,10 @@ impl PatchSpec {
     }
 }
 
+pub use solidcore_nurbs::loop_bulge::PastLoop;
+
 /// What a general fill achieved (all zero for a planar or height-field patch, which meet their
-/// edges within `face_tolerance` and ask nothing else).
+/// edges within `face_tolerance` and ask nothing else, but for `past`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PatchReport {
     /// Whether the general fill made the face.
@@ -1259,6 +1292,13 @@ pub struct PatchReport {
     pub jumps: [f64; solidcore_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
     /// The farthest point from the surface.
     pub point_gap: f64,
+    /// The corners near which the patch is only tangent (G1) where curvature (G2) or more was
+    /// asked: an edge asked only for position (G0) curves differently there from the face beside
+    /// the other edge, and no surface meets both.
+    pub tangent_corners: usize,
+    /// How far a patch that only has to meet its edges (G0, no points) leaves the heights of its
+    /// loop, where that is worth telling and more than its crown asks for.
+    pub past: Option<PastLoop>,
 }
 
 /// Where a curve of a boundary surface comes from, `B` the kernel's body.
@@ -1687,6 +1727,8 @@ pub enum EdgeSpec {
         degree: usize,
         ctrl: std::sync::Arc<[Vec3]>,
     },
+    /// One rational Bézier piece: of degree 2, any conic (an ellipse's arc, exactly).
+    Rational(Box<SpaceBezier>),
 }
 
 impl EdgeSpec {
@@ -1696,6 +1738,7 @@ impl EdgeSpec {
             EdgeSpec::Line { a, b } => EdgeSpec::Line { a: *b, b: *a },
             EdgeSpec::Arc { a, b, mid } => EdgeSpec::Arc { a: *b, b: *a, mid: *mid },
             EdgeSpec::Chain { degree, ctrl } => EdgeSpec::Chain { degree: *degree, ctrl: ctrl.iter().rev().copied().collect() },
+            EdgeSpec::Rational(s) => EdgeSpec::Rational(Box::new(s.reversed())),
         }
     }
 }
@@ -1713,9 +1756,18 @@ pub enum SurfSpec {
     /// same number of pieces, `a` and `b` running the same way; both chains lie on it as
     /// boundary edges.
     Ruled { a: EdgeSpec, b: EdgeSpec },
+    /// The rational Bézier patch of these control rows (2 to 10, all of one degree), which may bend
+    /// both ways. The face is the whole of it: its one loop is the patch's own sides (the first and
+    /// the last row, and the curves of the rows' first and of their last control points), each an
+    /// [`EdgeSpec::Rational`] of the side's control points and weights (the weights to a common
+    /// factor), or an [`EdgeSpec::Line`] where a side is two points of one weight. One side may be
+    /// a single point; the loop then leaves it out. The way the loop runs tells the outward side:
+    /// no probe is needed.
+    Patch { rows: Vec<SpaceBezier> },
 }
 
-/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces).
+/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces other
+/// than a [`SurfSpec::Patch`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceSpec {
     pub loops: Vec<Vec<EdgeSpec>>,
@@ -1987,6 +2039,16 @@ pub enum SweepToPlane {
     OutOfReach,
     /// The axis direction is zero or not finite.
     Invalid,
+}
+
+/// Result of `mutual_trim_extending_first`: either both surfaces met (with `extended_second`
+/// recording the gap closed in mm when the second surface was extended within its gap cap, and
+/// `further` what came of the first one's further sides), or the second surface stopped short of
+/// the first by `gap` mm.
+#[derive(Clone, Debug)]
+pub enum SecondTrim<B> {
+    Trimmed { a: B, b: B, further: Vec<crate::FurtherSide>, extended_second: Option<f64> },
+    Short { gap: f64 },
 }
 
 #[cfg(test)]
