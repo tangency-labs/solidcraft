@@ -1897,14 +1897,23 @@ pub fn dropdown_picked(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&
 
 /// The dropdown [`super::segmented`] shows when its words don't fit side by side. Like a segment,
 /// an option picked again counts, and option `n` answers to `targets[n]` too. Tokens: the dropdown's.
-pub(super) fn dropdown_in_place_of_segments(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], targets: &[&str]) -> bool {
+pub(super) fn dropdown_in_place_of_segments(
+    ui: &mut Ui,
+    id: &str,
+    selected: &mut usize,
+    options: &[&str],
+    (targets, help): (&[&str], &[&str]),
+) -> bool {
     let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
     let row = label(ui).to_string();
     let mut picked = false;
     let mut restore_focus = false;
     let trigger = dropdown_menu(ui, id, text, |ui| {
         for (index, option) in options.iter().enumerate() {
-            let response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
+            let mut response = ui.selectable_value(selected, index, solidcraft_ui_text::tr_label(option));
+            if let Some(help) = help.get(index) {
+                response = response.backing_on_hover_text(*help);
+            }
             picked |= response.clicked();
             // Non-pointer activation does not trigger the popup's click-to-close.
             if response.clicked() && !response.clicked_by(egui::PointerButton::Primary) {

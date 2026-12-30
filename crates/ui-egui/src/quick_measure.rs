@@ -8,7 +8,7 @@
 //! the selection or the design changes; nothing shows while it computes, or for a selection with
 //! nothing to measure. With the Measure tool open it shows what the panel measured, and asks for a pick
 //! while there is none. A click copies the readout; on the distance between two points or centres it
-//! also opens or closes their X, Y and Z distances (#24308), the Measure tool's ΔX, ΔY and ΔZ, drawn in the view as the
+//! copies their X, Y and Z distances and opens or closes them (#24308), the Measure tool's ΔX, ΔY and ΔZ, drawn in the view as the
 //! Measure tool draws them.
 
 use std::borrow::Cow;
@@ -259,13 +259,17 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
     }
     // The Measure tool draws the X, Y and Z distances itself.
     let pair = measure_tool(app).is_none() && app.quick_measure.result.as_ref().is_some_and(has_offsets);
+    // With X, Y and Z distances a click copies them as well, whether it opens or closes them, so that the
+    // tooltip always has every value on show and all that the click copies.
+    let all = if pair { app.quick_measure.measured(app).map(|r| self::rows(app, &r, true)) } else { None };
+    let text = copied(all.as_ref().unwrap_or(&rows));
     let response = ui.interact(r, egui::Id::unique("sc_quick_measure"), egui::Sense::click());
     let response = if waiting {
         response
     } else {
         let tip = if pair { tr!("measure.quick_copy_xyz") } else { tr!("measure.quick_copy") };
         let note = app.quick_measure.measured(app).and_then(|r| measurement_rows::approximate_note(&r));
-        response.backing_on_hover_text(note.into_iter().chain([copied(&rows), tip.to_string()]).collect::<Vec<_>>().join("\n"))
+        response.backing_on_hover_text(note.into_iter().chain([text.clone(), tip.to_string()]).collect::<Vec<_>>().join("\n"))
     };
     crate::scenario::publish_rect("measure:quick", r);
     painter.rect_filled(r, t.radius_sm, if response.hovered() && !waiting { t.hover } else { t.overlay });
@@ -280,7 +284,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
             app.quick_measure.details = !app.quick_measure.details;
             app.quick_measure.labels = Default::default();
         }
-        ui.ctx().copy_text(copied(&app.quick_measure.rows(app)));
+        ui.ctx().copy_text(text);
         app.set_status(tr!("measure.quick_copied"), false);
     }
     Some(r)

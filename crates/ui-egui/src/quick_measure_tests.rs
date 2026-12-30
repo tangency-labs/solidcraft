@@ -556,7 +556,8 @@ fn a_click_on_a_distance_opens_its_x_y_and_z_distances() {
     // What a click copies is in the tooltip, over what the click does.
     let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
     let tip = crate::measurement_ui_tests::tooltip(&mut h, at);
-    assert_eq!(tip.first().map(String::as_str), Some("Distance 37.4165738677 mm"), "{tip:?}");
+    let whole = "Distance 37.4165738677 mm\nΔX 10 mm\nΔY 20 mm\nΔZ 30 mm";
+    assert!(tip.join("\n").starts_with(whole), "{tip:?}");
     let click = |h: &mut Harness| {
         let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
         let button =
@@ -570,10 +571,15 @@ fn a_click_on_a_distance_opens_its_x_y_and_z_distances() {
     // Shown to the length decimals, copied in full.
     let rows = [("Distance", "37.42 mm"), ("ΔX", "10.00 mm"), ("ΔY", "20.00 mm"), ("ΔZ", "30.00 mm")];
     assert_eq!(h.app.quick_measure.lines(&h.app), rows.map(|(label, value)| row(label, value.into())));
-    assert_eq!(copied, "Distance 37.4165738677 mm\nΔX 10 mm\nΔY 20 mm\nΔZ 30 mm");
+    assert_eq!(copied, whole);
     h.frames(2);
     assert!(crate::scenario::rect_of("measure:label").is_some(), "the distance and its X, Y and Z path are drawn in the view");
-    click(&mut h);
+    // A tooltip comes back once the pointer has moved after a click.
+    h.step(&json!({"move": [5, 5]})).unwrap();
+    let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
+    let tip = crate::measurement_ui_tests::tooltip(&mut h, at);
+    assert!(tip.join("\n").starts_with(whole), "open, every value on show is in the tooltip: {tip:?}");
+    assert_eq!(click(&mut h).as_deref(), Some(whole), "and the click copies them");
     assert_eq!(h.app.quick_measure.lines(&h.app), closed, "a second click closes them");
     // One item has no X, Y and Z distances: a click only copies.
     h.app.session.selection = vec![edge(&h, Vec3::new(5.0, 0.0, 0.0))];

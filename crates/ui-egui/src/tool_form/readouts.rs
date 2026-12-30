@@ -175,7 +175,10 @@ fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout, ends: f32) 
         crate::scenario::publish_rect(&format!("dialog:report:{key}"), rect);
     }
     if let Some(text) = secondary {
-        let galley = ui.painter().layout_no_wrap(text.clone(), small, t.form_dim);
+        // One too long for the row ends in "…": the row's tooltip has the whole of it.
+        let mut line = egui::text::LayoutJob::simple_singleline(text.clone(), small, t.form_dim);
+        line.wrap = egui::text::TextWrapping::truncate_at_width(words);
+        let galley = ui.painter().layout_job(line);
         let rect = Rect::from_min_size(pos2((right - galley.size().x).max(left), bottom - t.space_4), galley.size());
         ui.painter().galley(rect.min, galley, t.form_dim);
         crate::scenario::publish_rect(&format!("dialog:report:{key}:secondary"), rect);

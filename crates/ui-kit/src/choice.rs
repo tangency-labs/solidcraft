@@ -103,7 +103,7 @@ pub fn segmented(ui: &mut Ui, selected: &mut usize, options: &[&str], config: Se
     {
         let before = *selected;
         let id = format!("segments_fallback_{}", label(ui));
-        let picked = super::fields::dropdown_in_place_of_segments(ui, &id, selected, options, targets);
+        let picked = super::fields::dropdown_in_place_of_segments(ui, &id, selected, options, (targets, help));
         return picked || *selected != before;
     }
     let desired = if intrinsic { total.min(dimension(ui.available_width())) } else { dimension(ui.available_width()) };

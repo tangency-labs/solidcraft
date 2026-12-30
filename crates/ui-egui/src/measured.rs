@@ -43,7 +43,8 @@ impl Quantity {
             Quantity::Position(at) => Measured::list(at.map(|v| Measured::mm(app, v, 1))),
             Quantity::Direction(part) => {
                 let decimals = app.preferences.length_decimals.max(DIRECTION_SHOWN);
-                Measured::list(part.map(|v| Measured { shown: rounded(v, decimals.into()), copied: number(v, DIRECTION_PLACES) }))
+                let copied = |v| number(v, DIRECTION_PLACES.max(decimals.into()));
+                Measured::list(part.map(|v| Measured { shown: rounded(v, decimals.into()), copied: copied(v) }))
             }
             Quantity::Nothing => Measured::default(),
         }
@@ -90,7 +91,8 @@ impl Measured {
 
     /// An angle in degrees.
     fn degrees(angle: f64, decimals: u8) -> Measured {
-        Measured { shown: rounded(angle, decimals.min(6).into()), copied: number(angle, ANGLE_PLACES) }.with(|text| format!("{text}°"))
+        let decimals = decimals.min(6).into();
+        Measured { shown: rounded(angle, decimals), copied: number(angle, ANGLE_PLACES.max(decimals)) }.with(|text| format!("{text}°"))
     }
 
     /// Several values on one line: a position's X, Y and Z.
@@ -116,8 +118,10 @@ fn in_unit(v: f64, power: i32, units: &str, decimals: u8) -> Measured {
         _ => "",
     };
     let value = v * scale;
-    let copied = number(value, places(smallest_step(v, power) * scale));
-    Measured { shown: rounded(value, length_precision(value, units, decimals)), copied }.with(|text| format!("{text} {unit}{raised}"))
+    let decimals = length_precision(value, units, decimals);
+    // A digit that is shown is copied too, however little it means.
+    let copied = number(value, places(smallest_step(v, power) * scale).max(decimals));
+    Measured { shown: rounded(value, decimals), copied }.with(|text| format!("{text} {unit}{raised}"))
 }
 
 /// `value` with `decimals` decimals; one that rounds to zero has no sign.
@@ -258,6 +262,21 @@ mod tests {
         assert_eq!(shown_and_copied(&Measured::degrees(126.869_897_645_844, 2)), ("126.87°", "126.869897646°"));
         assert_eq!(number(SQRT_2 / 2.0, DIRECTION_PLACES), "0.7071067812");
         assert_eq!([1.0, -1e-17, 0.5].map(|v| number(v, DIRECTION_PLACES)), ["1", "0", "0.5"]);
+    }
+
+    /// With the decimals of the preferences turned up, a digit that shows is in the copy as well.
+    #[test]
+    fn the_copy_is_never_less_precise_than_what_is_shown() {
+        assert_eq!(shown_and_copied(&Measured::degrees(30.000_004, 6)), ("30.000004°", "30.000004°"));
+        assert_eq!(shown_and_copied(&Measured::degrees(30.000_004, 1)), ("30.0°", "30°"));
+        for (value, power, decimals, shown, copied) in [
+            (1_200.000_001, 2, 6, "1200.000001 mm²", "1200.000001 mm²"),
+            (1_200.000_001, 2, 2, "1200.00 mm²", "1200 mm²"),
+            (20.000_000_1, 1, 8, "20.00000010 mm", "20.0000001 mm"),
+            (20.0, 1, 8, "20.00000000 mm", "20 mm"),
+        ] {
+            assert_eq!(shown_and_copied(&in_unit(value, power, "mm", decimals)), (shown, copied), "{value} mm^{power} at {decimals}");
+        }
     }
 
     #[test]

@@ -810,7 +810,7 @@
     "help.solid.vertex_chamfer": "Coupe le sommet où trois arêtes droites se rejoignent et le remplace par une face plane à la distance indiquée sur chaque arête. Permet de supprimer un coin extérieur vif sur un bloc ou une plaque. Les sommets sont enregistrés sous forme de points. Si un changement de dimensions déplace un sommet, modifiez la fonction et sélectionnez-le de nouveau.",
     "help.solid.wedge": "Crée un coin à partir d’un sommet, des dimensions d’un pavé et des limites en X et Z de sa face d’extrémité suivant Y. Permet de créer des rampes, des blocs effilés et des prismes triangulaires sans esquisse préalable.",
     "help.surface.tspline": "Crée une grille de points de contrôle sur un plan. Déplacez les points pour modeler la surface. Cet outil permet de façonner à la main des panneaux de forme libre et d’affiner les détails sur une seule zone.",
-    "help.view.quick_measure": "Affiche les mesures de la sélection en bas à droite de la vue lorsque l’outil « Mesurer » est fermé.",
+    "help.view.quick_measure": "Affiche les mesures de la sélection en bas à droite de la vue.",
     "help.view.review": "Affiche ou masque la liste des annotations et les épingles de révision sur le modèle. Indiquez les modifications à apporter à l’aide de notes et d’images. Vous pouvez aussi traiter les annotations qu’un agent ou un collègue a laissées avec la conception.",
     "help.view.timeline": "Affiche ou masque la barre de chronologie de l’historique, qui présente les fonctions de la conception. Utilisez cette commande pour réafficher la chronologie après l’avoir fermée depuis son menu.",
     "hole.class_band": "Classe {class} : trou de {low} à {high} mm",
