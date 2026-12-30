@@ -7049,7 +7049,10 @@ fn partial_depth_intersect_sub_extrusion_resolution_layers_refuse_atomically() {
             .execute("solid.extrude", &json!({"sketch":"Tool","distance":distance,"start_offset":offset,"operation":"intersect"}))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("resolution") || error.contains("distance is zero") || error.contains("sheet machining"), "{error}");
+        assert!(
+            error.contains("resolution") || error.contains("distance is zero") || error.contains("too thin") || error.contains("sheet machining"),
+            "{error}"
+        );
         assert_eq!(s.doc.to_json(), before);
         assert!(s.model.state().surface_sheets[0].pockets.is_empty());
         assert!((solidcraft_kernel::measure(&s.world_state().unwrap().body(&name).unwrap().body).unwrap().volume - 15000.0).abs() < 1e-5);
