@@ -1,0 +1,1 @@
+blend: a round or chamfer that runs out past its end beside a flat face next to a cylinder's round can end differently there, where that face can now be moved
