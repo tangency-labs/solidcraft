@@ -46919,6 +46919,22 @@ fn move_turn_line(
     }
 }
 
+/// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as
+/// [`move_turn_line`] finds it on each rebuild; `None` when it is not found. A Move made without an
+/// `origin` keeps this line's point as the one it turns about once the edge is gone.
+pub fn move_turn_point(
+    doc: &Document,
+    st: &ModelState,
+    comp: u64,
+    bodies: &[crate::BodyName],
+    about: &crate::construct::GeoRef,
+    axis: Vec3,
+) -> Option<Vec3> {
+    let mut lost = None;
+    let found = move_turn_line(doc, st, comp, bodies, about, Vec3::ZERO, axis, &mut lost).ok();
+    found.filter(|_| lost.is_none()).map(|(at, _)| at)
+}
+
 /// What a Move does when the edge its turn was picked on is not found: it turns about the line
 /// saved when it was picked and says so (#17974). The one place to change to refuse instead.
 fn lost_turn_line(origin: Vec3, axis: Vec3, why: String, warning: &mut Option<String>) -> Result<(Vec3, Vec3)> {

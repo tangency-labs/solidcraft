@@ -367,6 +367,7 @@ pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::missing_copied_bodies;
+pub use eval::move_turn_point;
 pub use eval::object_height;
 pub use eval::offset_face_names_one_piece;
 pub use eval::on_a_face_exactly;
