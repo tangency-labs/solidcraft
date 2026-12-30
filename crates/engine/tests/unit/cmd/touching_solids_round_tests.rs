@@ -342,3 +342,45 @@ fn an_edge_two_stitched_halves_share_is_blended_on_both() {
     let said = s.execute("solid.chamfer", &uneven).unwrap_err().to_string();
     assert!(said.contains("2 solids of the body touch along the edge") && !said.contains("where 2 edges meet"), "{said}");
 }
+
+/// The same where the round is too large for one of the halves only: the message says that another
+/// solid takes it, and splitting, rounding that one and joining them gives the body it says.
+#[test]
+fn a_round_too_large_for_one_of_two_stitched_halves_says_how_the_other_takes_it() {
+    let (w, h) = (28.482103499375214, 16.90740816508001);
+    let plane = json!({"origin": [14.295546328129836, 15.792742280160693, 9.838317485071821], "normal": [-0.9014174913623729, 0.38611907598223216, 0.2619196539105544]});
+    let rim = json!([[11.50090274107593, 15.87393481648646, 0.10063434248558445]]);
+    let r = 0.5072222449524079;
+    let mut s = crate::session();
+    block(&mut s, "P", ([0.0; 3], [40.0, w, h]));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [15.312963249444682, w / 2.0, -1], "radius": 4.147060697566782, "height": h + 2.0, "operation": "cut", "targets": ["P"]}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [14.0, 8.544631049812564, 10.144444899048006], "length": 12.0, "width": 8.544631049812564, "height": h, "operation": "cut", "targets": ["P"]}),
+    );
+    run(&mut s, "solid.split_body", json!({"body": "P", "plane": plane}));
+    for name in ["P", "P (1)"] {
+        run(&mut s, "surface.unstitch", json!({"body": name}));
+    }
+    let sheets: Vec<Value> = run(&mut s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().map(|b| b["name"].clone()).collect();
+    run(&mut s, "surface.stitch", json!({"bodies": sheets, "body_name": "Sewn"}));
+    let holds = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let was = holds(&mut s);
+    let said = s.execute("solid.fillet", &json!({"body": "Sewn", "edges": rim, "radius": r})).unwrap_err().to_string();
+    assert!(said.contains("larger than the faces beside its edges allow") && said.contains("another one of them takes this blend"), "{said}");
+    // what it says to do
+    run(&mut s, "solid.split_body", json!({"body": "Sewn", "plane": plane}));
+    let on = |body: &str| json!({"body": body, "edges": rim, "radius": r});
+    let alone = s.execute("solid.fillet", &on("Sewn")).unwrap_err().to_string();
+    assert!(!alone.contains("another one of them"), "a solid by itself: {alone}");
+    run(&mut s, "solid.fillet", on("Sewn (1)"));
+    let want = holds(&mut s);
+    assert!(was - want > 0.1, "the other solid loses its edge: {was}, {want}");
+    run(&mut s, "solid.combine", json!({"target": "Sewn", "tools": ["Sewn (1)"], "operation": "join"}));
+    assert_volume(&mut s, want, "split, rounded and joined");
+}

@@ -47,7 +47,7 @@ thread_local! {
 }
 
 /// Whether the caller's stop flag is set: an error of a step then is the stop, not an answer.
-fn stopped() -> bool {
+pub(crate) fn stopped() -> bool {
     solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 

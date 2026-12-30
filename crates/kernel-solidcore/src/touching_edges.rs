@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::history::EdgeOrigin;
-use crate::swept_face::{solids_apart, unless_stopped};
+use crate::swept_face::{solids_apart, stopped, unless_stopped};
 use crate::{KernelError, Result};
 
 /// Where along an edge it is compared with another one, as parts of its interval.
@@ -124,6 +124,8 @@ pub(crate) fn blended_on_each_solid(
     }
     let on = picked_on(&solids, &with);
     let mut blended = std::collections::BTreeSet::new();
+    // the first solid the blend is too large for, and its picks
+    let mut too_large: Option<(String, Vec<usize>)> = None;
     let (mut asked, mut dropped) = (vec![0usize; picked.len()], vec![0usize; picked.len()]);
     for (k, (solid, own)) in solids.iter_mut().enumerate() {
         let (mut group, mut at, mut taken) = (Vec::new(), Vec::new(), Vec::new());
@@ -142,7 +144,19 @@ pub(crate) fn blended_on_each_solid(
         if group.is_empty() {
             continue;
         }
-        let (made, gone) = on_one(solid, &group, &at)?;
+        let (made, gone) = match on_one(solid, &group, &at) {
+            Ok(done) => done,
+            Err(e) if stopped() => return Err(e),
+            Err(e) => match (e, too_large) {
+                // (the others are still asked: what to do depends on whether one of them takes it)
+                (KernelError::TooLarge(why), None) => {
+                    too_large = Some((why, group));
+                    continue;
+                }
+                (_, Some((why, _))) => return Err(KernelError::TooLarge(why)),
+                (e, None) => return Err(e),
+            },
+        };
         for (&i, gone) in group.iter().zip(gone) {
             if let (Some(asked), Some(dropped)) = (asked.get_mut(i), dropped.get_mut(i)) {
                 *asked += 1;
@@ -151,6 +165,10 @@ pub(crate) fn blended_on_each_solid(
         }
         *solid = crate::record::after(made, solid, &crate::record::counts(&[body]));
         blended.insert(k);
+    }
+    if let Some((why, group)) = too_large {
+        let another = group.iter().any(|&i| asked.get(i).is_some_and(|&n| n > 0));
+        return Err(KernelError::TooLarge(if another { format!("{why}; {ANOTHER_TAKES_IT}") } else { why }));
     }
     let solids: Vec<Body> = solids.into_iter().map(|(solid, _)| solid).collect();
     let Some((made, history)) = solids_apart(&solids, &blended)? else { return Err(by_themselves()) };
@@ -215,6 +233,11 @@ fn runs_on(solid: &Body, a: usize, b: usize) -> bool {
     let on = -solidcraft_geom::TANGENT_CHAIN.cos();
     of_a.into_iter().any(|(p, way)| of_b.into_iter().any(|(q, other)| p.dist(q) <= tolerance && way.dot(other) <= on))
 }
+
+/// What helps where the blend is too large for one of the solids that touch along its edge, and
+/// another one takes it.
+const ANOTHER_TAKES_IT: &str = "solids of the body touch along the edge, and another one of them takes this blend: split the body into \
+     its solids, blend that one, then join them again";
 
 /// How a blend is refused where solids touch along its edge and it can't be made on each of them.
 fn by_themselves() -> KernelError {
