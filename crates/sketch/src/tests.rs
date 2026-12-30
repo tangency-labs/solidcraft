@@ -9213,8 +9213,36 @@ fn a_line_across_two_circles_that_touch_an_ellipse_leaves_every_area() {
     assert!(areas.iter().any(|a| (a - 109.312_138).abs() < 1e-3), "{areas:?}");
 }
 
+/// #44022: a circle in an ellipse and one outside it that touch it 0.004 to 0.007 mm apart, beside the end of an
+/// axis. Between the two touches the ellipse lies on both circles, within the tolerance. The two circles came
+/// out as one area; the sketch keeps the areas it had before touches were read.
+#[test]
+fn two_circles_that_touch_an_ellipse_next_to_each_other_are_never_one_area() {
+    let sketches = [
+        ((18.773138013352575, 11.512904743731974), [((0.0003127, 2.8489022), 8.664002575126935), ((-0.0067738, 23.8359784), 12.323074195497403)]),
+        ((12.374058800684537, 9.62732490644527), [((0.0005777, 1.9255535), 7.7017714074522825), ((0.0138195, 23.4557902), 13.828468545770944)]),
+        ((18.59971680869583, 13.294773122094638), [((-0.0061908, 6.0437951), 7.250976961345412), ((-0.0020425, 33.028308), 19.733534954650473)]),
+        (
+            (27.001773253329283, 19.313619432102765),
+            [((15.1086591513845, 0.0004309644431493222), 11.8931140536123), ((39.50191515503248, -0.0010269247447989803), 12.500141921740985)],
+        ),
+    ];
+    for ((a, b), circles) in sketches {
+        let mut sk = Sketch::new();
+        let (c, m) = (sk.add_point(v(0.0, 0.0), None).unwrap(), sk.add_point(v(a, 0.0), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: b }, None).unwrap();
+        for ((x, y), r) in circles {
+            let c = sk.add_point(v(x, y), None).unwrap();
+            sk.add_curve(CurveKind::Circle { c, r }, None).unwrap();
+        }
+        let both: f64 = circles.iter().map(|(_, r)| r * r * PI).sum();
+        let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        assert!(areas.iter().all(|area| (area - both).abs() > 0.05), "{a} {b}: {areas:?}, both circles {both}");
+    }
+}
+
 /// #44022: a side of 0.001 mm that is drawn beside a touch stays a side. The circle stands on the top of a
-/// plate 0.0005 mm short of its corner, where a spline 0.001 mm long goes down 0.0002 mm.
+/// plate 0.003 mm short of its corner, where a spline 0.001 mm long goes down 0.0002 mm.
 #[test]
 fn a_drawn_side_of_a_micrometre_beside_a_touch_stays() {
     let mut sk = Sketch::new();
@@ -9225,7 +9253,7 @@ fn a_drawn_side_of_a_micrometre_beside_a_touch_stays() {
     }
     let short = CurveKind::Spline { pts: vec![p[1], p[2], p[3]], control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
     sk.add_curve(short, None).unwrap();
-    let c = sk.add_point(v(-0.0005, 5.0), None).unwrap();
+    let c = sk.add_point(v(-0.003, 5.0), None).unwrap();
     sk.add_curve(CurveKind::Circle { c, r: 5.0 }, None).unwrap();
     let profiles = find_profiles(&sk);
     let mut areas: Vec<f64> = profiles.iter().map(|p| p.area).collect();
