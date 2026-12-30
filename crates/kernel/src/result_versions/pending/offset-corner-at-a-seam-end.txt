@@ -1,0 +1,1 @@
+offset: a moved face or a shell made with a union inside it builds the first way where a corner lies a hair from the end of a seam (#43995)
