@@ -393,6 +393,7 @@ fn a_blind_holes_wall_alone_takes_its_floor_and_says_so() {
     assert_eq!((grown.body.as_str(), grown.faces.len()), ("Plate", 1));
     assert_eq!(grown.notice(), "Delete Face: also removed 1 face (the face closed in by the pick)");
     assert!(r.get("warning").is_none_or(Value::is_null), "no lasting warning on the feature: {r}");
+    assert_eq!(r["warnings"], json!([grown.notice()]), "the reply says what went too: {r}");
     run(&mut s, "edit.undo", json!({}));
     assert!((volume(&mut s, "Plate") - holed).abs() < 1e-6 * holed, "one undo step");
 }

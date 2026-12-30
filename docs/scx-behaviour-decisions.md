@@ -2010,6 +2010,24 @@ these ends only, where Run on was refused.
 - **To come:** 1e-5 where the rails touch the sections that closely, 1e-4 where they don't.
 - **Decided:** the port coordinator, 2026-12-29.
 
+### 245. Delete Face never takes a chamfer, round or wall that keeps a closed rim (APP-172)
+- **SolidCraft's main:** where the picked faces alone can't go, Delete Face may take more faces along. One rule adds each face that borders the pick and meets at most one other face. It was made for the last side of a wall whose top, ends and other side are picked (#23699). For a chamfered hole main seldom gets there, as it carries the chamfer's cone on to its point.
+- **Before (the port, up to scx 0.4.0):** scx didn't carry that cone on to its point, so this rule took the chamfer, the countersink or the hole's rounded mouth along and filled the whole hole, unasked. The same with a pin: with only its top picked, the whole pin went.
+- **Now:** the edges decide that the face left over shares with faces that stay.
+
+| these edges | example | what happens |
+|---|---|---|
+| open rows with loose ends | the foot of a wall's last side | the face goes along, as before |
+| at least one closed loop, in one edge or several | chamfer, round, countersink, ball-shaped mouth, a pin's wall | the face stays; the step is refused and names it with its place |
+
+- **The refusal**, for example: "the conical face at (30.5, 15, 19.5) can't be carried on to close it. Select it too if it should go." It is only given where the step works with that face picked too.
+- **It is said now:** the reply of `face.delete` lists in `warnings` what went beyond the pick. The window showed it already.
+- **Example:** a plate 40 x 30 x 20, a hole of radius 10 with a 1 mm chamfer, the hole's wall picked: refused; before 24000 mm³, the plain plate. Right is 22606.180 mm³, a pit 11 mm deep, from the next scx on (0.5.0, PF11984); then the step builds without a change here. The rule stays for what scx still refuses.
+- **Existing designs:** a design saved with a hole filled that way keeps its saved shape, also through edits elsewhere, and says why the step no longer builds. With the chamfer picked too the step fills the hole again.
+- **Unchanged:** a blind hole's floor goes with its wall (every edge of it borders the pick). Pattern of picked faces still copies the chamfer with a hole's wall and says so; nothing is taken off the body there.
+- **Decided:** the port coordinator, 2026-12-29.
+- **Tests:** kernel `a_row_of_edges_is_open_only_where_it_has_loose_ends`, `a_face_that_keeps_a_closed_rim_is_named_and_never_taken_along`, `the_grown_entry_takes_the_wall_side_left_standing`; engine `a_blind_holes_wall_alone_takes_its_floor_and_says_so`, `a_hole_filled_over_its_chamfer_stays_as_saved_and_is_never_filled_again`.
+
 ### 246. Two solids that scx can't compare to the end are not taken as the same, and it is said
 - **SolidCraft's main:** Extract to File, Replace with Link, Find Identical Copies and Break Link take two solids as the same when they measure the same and their faces lie in the same places (#42417, #42460). It has no words for a comparison that can't decide.
 - **Before (the port):** equal measures were enough: volume, area, centre and box. So a beam with its two holes nearer the middle, or a plate and its mirror image, counted as a copy.

@@ -42,6 +42,50 @@ fn a_chamfered_holes_wall_delete_0_69_0_refused_runs_the_cone_to_its_apex_when_o
     assert!(rel(volume(&mut s), chamfered) < 1e-6, "the chamfered plate is as saved: {}", volume(&mut s));
 }
 
+/// `delete-face-filled-over-a-chamfer-0.76.0-scx.sc`, saved by a prerelease on scx 0.4.0
+/// (`solidcraft-cli run --save`): the 40 x 30 x 20 plate with a hole of radius 10, its top rim
+/// chamfered 1, a Delete Face on the hole's wall alone, and a block 10 x 10 x 5 beside it. That
+/// version took the chamfer along unasked and filled the hole: 24000. Now the chamfer is never taken
+/// along (decision 245). Opened, the plate stays as it was saved, a message says so, and it stays
+/// through an edit of the block. The rebuild is never the filled plate: either the step is refused and
+/// names the chamfer's cone, which leaves the chamfered plate, or, where scx carries the cone on to its
+/// tip (PF11984), it is the plate with a pit 11 deep, 24000 - 1331 pi / 3.
+#[test]
+fn a_hole_filled_over_its_chamfer_stays_as_saved_and_is_never_filled_again() {
+    use std::f64::consts::PI;
+    let chamfered = 24000.0 - 2000.0 * PI - (331.0 / 3.0 - 100.0) * PI;
+    let of = |s: &mut Session, name: &str| {
+        let all = run(s, "inspect.measure", json!({}));
+        let found: Vec<f64> =
+            all["bodies"].as_array().unwrap().iter().filter(|b| b["name"] == name).filter_map(|b| b["volume_mm3"].as_f64()).collect();
+        assert_eq!(found.len(), 1, "one {name}: {all}");
+        found[0]
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-filled-over-a-chamfer-0.76.0-scx.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(of(&mut s, "Plate"), 24000.0) < 1e-6, "shown as saved");
+    let said = s.settle_recheck(true).join(" ");
+    let refused = said.contains("DeleteFace1") && said.contains("no longer builds");
+    if refused {
+        assert!(said.contains("the conical face at") && said.contains("Select it too if it should go"), "{said}");
+    } else {
+        assert!(said.contains("Plate came out differently"), "{said}");
+    }
+    assert!(rel(of(&mut s, "Plate"), 24000.0) < 1e-6, "kept as saved");
+    let block = json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 8, "body_name": "Block"});
+    run(&mut s, "timeline.redefine", json!({"feature": 5, "command": "solid.box", "params": block}));
+    assert!(rel(of(&mut s, "Block"), 800.0) < 1e-6, "the block follows its edit");
+    assert!(rel(of(&mut s, "Plate"), 24000.0) < 1e-6, "kept through an edit elsewhere");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    let error = error_of(&s, "DeleteFace1");
+    assert_eq!(error.as_ref().is_some_and(|e| e.contains("the conical face at")), refused, "{error:?}");
+    let want = if refused { chamfered } else { 24000.0 - 1331.0 * PI / 3.0 };
+    let got = of(&mut s, "Plate");
+    assert!(rel(got, want) < 1e-6, "the rebuild, refused {refused}: {got} against {want}");
+}
+
 /// `delete-face-cone-past-floor-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --save`): a 40 x 30 x 5 plate, a hole of radius 10 and 4 deep in its top, its rim chamfered 1,
 /// and a Delete Face on the hole's wall and floor. 0.69.0 closed the chamfer's cone at its apex,
