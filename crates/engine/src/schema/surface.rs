@@ -128,6 +128,11 @@ pub struct StitchParams {
     /// without it makes it a solid. Default: false, a result that closes is a solid.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: two sheets that run on into each other across a seam a third ends on are joined
+    /// there, so they face the same way whatever the order they come in. False: sewn in that order,
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub faces_one_way: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -841,7 +846,9 @@ pub struct SurfaceTrimParams {
     #[serde(default)]
     pub extend: Option<bool>,
     /// Mutual trim only (with `with`), default false: the kept pieces are sewn into `body`, and
-    /// `with` is then gone; refused where they share no edge.
+    /// `with` is then gone, the body a Stitch of the kept pieces makes: an edge joins two faces, so
+    /// where a piece ends on the middle or a seam of another the faces are not all joined there, and
+    /// the warning says so. Refused where they meet along no edge.
     #[serde(default)]
     pub stitch: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -1589,7 +1596,7 @@ fn patch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// A patch's `profiles_3d`: 1 to 128 indices of the sketch's planar 3D loops, as listed by
+/// A patch's `profiles_3d`: 1 to 128 indices of the sketch's closed 3D loops, as listed by
 /// `sketch.inspect`, read as `profiles_3d_param` reads it, with its messages.
 fn patch_profiles_3d<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;
@@ -1608,7 +1615,7 @@ fn patch_profiles_3d<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D
 
 fn patch_profiles_3d_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Indices of the sketch's planar 3D-sketch loops to patch, each in its own plane, as `sketch.inspect` lists them under `profiles_3d`: 1 to 128. Without `profiles`, the sketch's own-plane profiles stay untouched.",
+        "description": "Indices of the sketch's closed 3D-sketch loops to patch, as `sketch.inspect` lists them under `profiles_3d`: a planar loop in its own plane, one that lies in no plane (`planar: false`) with one smooth B-spline face on its curves. 1 to 128. Without `profiles`, the sketch's own-plane profiles stay untouched.",
         "type": "array",
         "items": {"type": "integer", "minimum": 0},
         "minItems": 1,
@@ -1661,10 +1668,15 @@ pub struct PatchResult {
     pub feature: FeatureResult,
     /// How much fuller a fitted patch's middle was made (the call's `crown`, 0 by default).
     pub crown: f64,
-    /// How the patch meets the faces beside its loop: `all` when it is not g0, and the edges
-    /// picked with their own `g`; `{}` when every edge is g0.
+    /// How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and
+    /// the edges picked with their own `g`; `{}` when every edge is g0.
     #[schemars(schema_with = "patch_continuity_reply_schema")]
     pub continuity: solidcraft_doc::PatchContinuity,
+    /// The corners near which the patch is only tangent (g1) although g2 or higher was asked:
+    /// an edge asked only g0 curves differently there from the face beside the other edge. Left
+    /// out when there are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tangent_corners: Option<usize>,
 }
 
 fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
@@ -1674,7 +1686,7 @@ fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
         "required": ["edge", "g"]
     });
     json_schema!({
-        "description": "How the patch meets the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
+        "description": "How the patch was asked to meet the faces beside its loop: `all` when it is not g0, and the edges picked with their own `g`; `{}` when every edge is g0.",
         "type": "object",
         "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
     })

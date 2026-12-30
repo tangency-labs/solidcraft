@@ -47,6 +47,8 @@ pub struct ReadOptions {
     pub body_index: Option<usize>,
     /// What becomes of the shapes a FreeCAD file hides.
     pub hidden: crate::HiddenShapes,
+    /// How a STEP file's text is read: as a new import, or as one an older design holds.
+    pub step_mode: solidcraft_kernel::StepReadMode,
     /// Millimetres in one of the file's units, for a file that does not say its own.
     pub mm_per_unit: f64,
     /// Points kept from a scan.
@@ -60,6 +62,7 @@ impl Default for ReadOptions {
             reader: StepReader::default(),
             body_index: None,
             hidden: Default::default(),
+            step_mode: solidcraft_kernel::StepReadMode::default(),
             mm_per_unit: 1.0,
             max_points: crate::DEFAULT_MAX_POINTS,
         }

@@ -100,9 +100,12 @@ pub(crate) fn record(app: &mut SolveApp, ctx: &Context, card: notices::Painted<'
             publish_handle("status:chip", r.center());
             if let Some(button) = toast.buttons.first()
                 && let Some((text, _, true)) = &app.status
-                && solidcraft_engine::io::limits::import_limit_detail(text).is_some()
             {
-                publish_target("toast:import_settings", *button);
+                if solidcraft_engine::io::limits::import_limit_detail(text).is_some() {
+                    publish_target("toast:import_settings", *button);
+                } else if app.offers_convert_mesh().is_some() {
+                    publish_target("toast:convert_mesh", *button);
+                }
             }
         }
         "computing" => {

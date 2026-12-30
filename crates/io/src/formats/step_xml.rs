@@ -28,7 +28,7 @@ impl FormatReader for Reader {
     fn read(&self, file: &mut SourceFile<'_>, _want: ImportTarget, options: &ReadOptions) -> Result<Imported> {
         if !step_xml::is_xml(file.bytes) {
             // STEP in its text form, under this name.
-            let feature = crate::step_text_import_feature(file.bytes, file.path, options.names, None)?;
+            let feature = crate::step_text_import_feature(file.bytes, file.path, options.names, None, options.step_mode)?;
             return Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None, left_out: Default::default() })));
         }
         step_xml::read(file.bytes)?;

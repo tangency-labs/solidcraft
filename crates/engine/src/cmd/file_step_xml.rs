@@ -21,7 +21,7 @@ use solidcraft_io::{StepFeature, vfs};
 
 use super::import::{self, Place, Plan, Slot, Tree};
 use super::{DesignSnapshot, StepOptions, bad};
-use crate::schema::insert_step::StepInserted;
+use crate::schema::insert_step::{StepInserted, StepTask};
 use crate::{EngineError, Result, Session};
 
 /// The most a written rotation may be from an exact one, as [`solidcraft_doc::rotation_deviation`]
@@ -138,8 +138,15 @@ impl PartFiles<'_> {
         if step_xml::is_xml(&bytes) {
             return Err((Why::Nested, None));
         }
-        solidcraft_io::step_import_feature_selection(&bytes, &named, self.options.names, self.options.reader, None)
-            .map_err(|e| (Why::Broken, Some(e.to_string())))
+        solidcraft_io::step_import_feature_selection(
+            &bytes,
+            &named,
+            self.options.names,
+            self.options.reader,
+            None,
+            solidcraft_kernel::StepReadMode::default(),
+        )
+        .map_err(|e| (Why::Broken, Some(e.to_string())))
     }
 
     /// Read `files`, those one shape of the part `index` is in: the keys of the ones that could be
@@ -540,6 +547,8 @@ impl Build<'_> {
         let Self { path, name, options, structure, plan, contents, read, mut said } = self;
         let mut placed = import::add_components(s, &import::component_name(path, name), plan)?;
         let (mut features, mut surface_bodies) = (Vec::new(), Vec::new());
+        // Report each selected file once, however many parts use it. Entity numbers are local to that file.
+        let (mut representations, mut step_tasks, mut told) = (Vec::new(), Vec::new(), HashSet::new());
         // Deleting an import that made its component deletes all there is in it: not for one that
         // shares it with another file of the part, or with the parts of an assembly.
         let assemblies: HashSet<Option<usize>> = plan.places.iter().map(|place| place.parent).collect();
@@ -556,6 +565,10 @@ impl Build<'_> {
                 let layers: Vec<_> = bodies.iter().map(|b| b.layer.clone()).collect();
                 let materials: Vec<_> = bodies.iter().map(|b| b.material.clone()).collect();
                 surface_bodies.extend(super::surfaced_bodies(&sf.import, &sf.body_names));
+                if told.insert(key.as_str()) {
+                    representations.extend(sf.import.representations.iter().map(Into::into));
+                    step_tasks.extend(sf.import.step_tasks.iter().map(|record| StepTask::from_record(record, Some(key))));
+                }
                 let (id, below) = import::add_into_component(
                     s,
                     component,
@@ -648,6 +661,8 @@ impl Build<'_> {
             split_files: None,
             surface_bodies,
             hidden_left_out: None,
+            representations,
+            step_tasks,
             step_import: None,
             pmi: None,
         };

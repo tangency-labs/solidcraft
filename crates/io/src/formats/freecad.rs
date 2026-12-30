@@ -6,6 +6,7 @@ use super::{
     WriteRequest, write::Cadmpeg,
 };
 use crate::{HiddenShapes, IoError, LeftOut, Result, StepFeature, StepNames, StepReader};
+use solidcraft_kernel::StepReadMode;
 
 pub static FORMAT: FormatSpec = FormatSpec {
     id: "fcstd",
@@ -53,7 +54,7 @@ pub(super) fn read(file: &SourceFile<'_>, options: &ReadOptions) -> Result<Impor
         let left_out = records.left_out;
         (crate::records_import_feature(records, file.path, options.names)?, left_out)
     } else {
-        restated(file.bytes, file.path, options.names, options.hidden)?
+        restated(file.bytes, file.path, options.names, options.hidden, options.step_mode)?
     };
     if options.hidden == HiddenShapes::Include
         && let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut feature.kind
@@ -66,9 +67,9 @@ pub(super) fn read(file: &SourceFile<'_>, options: &ReadOptions) -> Result<Impor
 
 /// The solids of a file restated as STEP, with the shapes it hides as `hidden` asks, and which of
 /// them were left out.
-pub(crate) fn restated(bytes: &[u8], file: &str, names: StepNames, hidden: HiddenShapes) -> Result<(StepFeature, LeftOut)> {
+pub(crate) fn restated(bytes: &[u8], file: &str, names: StepNames, hidden: HiddenShapes, mode: StepReadMode) -> Result<(StepFeature, LeftOut)> {
     let read = crate::native_cad::native_cad_restated(bytes, file, hidden).map_err(IoError::Invalid)?;
-    let mut feature = crate::restated_import_feature(read.step, read.warnings, bytes, file, names, None)?;
+    let mut feature = crate::restated_import_feature(read.step, read.warnings, bytes, file, names, None, mode)?;
     hide_places(&mut feature, &read.hidden_places);
     Ok((feature, read.left_out))
 }

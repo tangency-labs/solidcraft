@@ -507,6 +507,10 @@ impl Backend for Remote {
         let reply = self.conn.quick("document.revision", Self::scoped(json!({})), REVISION_TIMEOUT).ok()?;
         DesignState::from_revision_reply(&reply)
     }
+    fn design_state_of(&mut self, document: &Value) -> Option<DesignState> {
+        let reply = self.conn.quick("document.revision", Self::scoped(json!({"document": document})), REVISION_TIMEOUT).ok()?;
+        DesignState::from_revision_reply(&reply)
+    }
     fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
         subscribe_control_stream(&self.conn, on_event)
     }
@@ -954,6 +958,13 @@ impl Backend for Auto {
         match (&mut self.remote, &mut self.headless) {
             (Some(r), _) => r.design_state(),
             (None, Some(h)) => h.design_state(),
+            (None, None) => None,
+        }
+    }
+    fn design_state_of(&mut self, document: &Value) -> Option<DesignState> {
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => r.design_state_of(document),
+            (None, Some(h)) => h.design_state_of(document),
             (None, None) => None,
         }
     }
