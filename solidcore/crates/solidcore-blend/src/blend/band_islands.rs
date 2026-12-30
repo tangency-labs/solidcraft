@@ -245,7 +245,7 @@ pub fn islands_rolled_onto(
                             continue;
                         };
                         tried.extend(faces.iter().copied());
-                        if !rim_in_band(k, b, &rim, e, width)? {
+                        if !rim_in_band(k, b, &rim, e, (width, width))? {
                             continue;
                         }
                         if let Some(mut island) = probe(k, b, faces, &rim)? {
