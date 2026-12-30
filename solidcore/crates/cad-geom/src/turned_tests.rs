@@ -12,7 +12,7 @@ const TOL: Tolerance = Tolerance {
 fn ring(radius: f64, z: f64, from: f64, to: f64) -> Vec<Vec3> {
     (0..=16)
         .map(|i| from + (to - from) * f64::from(i) / 16.0)
-        .map(|a| Vec3::new(radius * a.cos(), radius * a.sin(), z))
+        .map(|a| Vec3::new(radius * a.det_cos(), radius * a.det_sin(), z))
         .collect()
 }
 
@@ -257,4 +257,147 @@ fn a_changed_land_is_found_on_both_sides() {
         (3, 3),
         "{found:?}"
     );
+}
+
+/// From the axis and the lowest shoulder: ⌀12, 10, ⌀8, 18 and ⌀4, whatever is changed next.
+#[test]
+fn each_land_and_shoulder_has_a_dimension_of_its_own() {
+    let s = about(&shaft());
+    let mut found: Vec<(Size, f64)> = s
+        .dimensions(1e-6)
+        .iter()
+        .map(|d| (d.size, d.measured))
+        .collect();
+    found.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let want = [
+        (Size::Diameter, 4.0),
+        (Size::Diameter, 8.0),
+        (Size::Position, 10.0),
+        (Size::Diameter, 12.0),
+        (Size::Length, 18.0),
+    ];
+    assert_eq!(found.len(), want.len());
+    assert!(
+        found
+            .iter()
+            .zip(want)
+            .all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-12),
+        "{found:?}"
+    );
+    assert!(near(
+        &from_lowest(&s.drawn()),
+        &[
+            [2.0, 0.0],
+            [6.0, 0.0],
+            [6.0, 10.0],
+            [4.0, 10.0],
+            [4.0, 18.0],
+            [2.0, 18.0]
+        ]
+    ));
+}
+
+#[test]
+fn a_nominal_value_is_the_roundest_within_the_tolerance() {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+    assert!(
+        near(nominal(7.998, 0.01), 8.0)
+            && near(nominal(7.52, 0.03), 7.5)
+            && near(nominal(3.301, 0.002), 3.3)
+    );
+    // Nothing round within the tolerance, or only zero: as measured.
+    assert!(near(nominal(3.3037, 0.001), 3.3037) && near(nominal(0.004, 0.01), 0.004));
+}
+
+/// The shaft as a mesh of `n` flat sides.
+fn mesh(n: u32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let outline = [
+        [2.0, 0.0],
+        [6.0, 0.0],
+        [6.0, 10.0],
+        [4.0, 10.0],
+        [4.0, 18.0],
+        [2.0, 18.0],
+    ];
+    let mut corners = Vec::new();
+    for i in 0..n {
+        let a = TAU * f64::from(i) / f64::from(n);
+        corners.extend(outline.map(|[r, z]| Vec3::new(r * a.det_cos(), r * a.det_sin(), z)));
+    }
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        for k in 0..6 {
+            let at = |i: u32, k: u32| (i % n) * 6 + k % 6;
+            triangles.extend([
+                [at(i, k), at(i + 1, k), at(i + 1, k + 1)],
+                [at(i, k), at(i + 1, k + 1), at(i, k + 1)],
+            ]);
+        }
+    }
+    (corners, triangles)
+}
+
+/// 24 sides stand 15° apart, their corners on the surface and their middles r(1 − cos 7.5°) inside.
+#[test]
+fn a_meshs_corners_and_cuts_show_how_well_it_holds_the_section() {
+    let s = about(&shaft());
+    let (corners, triangles) = mesh(24);
+    for one in support(&s, &corners, 1e-6) {
+        assert!(
+            one.directions == 24 && (one.gap - TAU / 24.0).abs() < 1e-9 && one.most < 1e-9,
+            "{one:?}"
+        );
+        assert!((one.sag(6.0) - 6.0 * (1.0 - (PI / 24.0).det_cos())).abs() < 1e-9);
+    }
+    // Each cut runs through the middles of the sides, so the ⌀12 land is the farthest off.
+    let cuts = angular_cuts(&s, &corners, &triangles, 12);
+    assert_eq!(cuts.len(), 12);
+    for c in &cuts {
+        assert!(
+            c.off <= 6.0 * (1.0 - (PI / 24.0).det_cos()) + 1e-9 && (c.covered - 1.0).abs() < 0.02,
+            "{c:?}"
+        );
+    }
+    // A sixth of the round left out: a gap of 60° and more, and cuts that find nothing there.
+    let some: Vec<[u32; 3]> = triangles
+        .iter()
+        .copied()
+        .filter(|t| t.iter().all(|c| c / 6 >= 4))
+        .collect();
+    let left: Vec<Vec3> = corners.iter().copied().skip(4 * 6).collect();
+    assert!(
+        support(&s, &left, 1e-6)
+            .iter()
+            .all(|one| one.directions == 20 && (one.gap - 5.0 * TAU / 24.0).abs() < 1e-9)
+    );
+    assert!(
+        angular_cuts(&s, &corners, &some, 12)
+            .iter()
+            .any(|c| c.off.is_infinite() && c.covered == 0.0)
+    );
+}
+
+#[test]
+fn picked_points_say_which_axis_is_meant() {
+    let faces = shaft();
+    let one = &suggest_axes(&faces, &TOL)[0];
+    assert!(holds_points(
+        &faces,
+        one,
+        &[Vec3::new(0.0, 4.0, 12.0), Vec3::new(5.0, 0.0, 10.0)],
+        1e-6
+    ));
+    // Beyond the ⌀8 land's end, and off every surface.
+    assert!(!holds_points(
+        &faces,
+        one,
+        &[Vec3::new(0.0, 4.0, 5.0)],
+        1e-6
+    ));
+    assert!(!holds_points(
+        &faces,
+        one,
+        &[Vec3::new(3.0, 0.0, 14.0)],
+        1e-6
+    ));
 }

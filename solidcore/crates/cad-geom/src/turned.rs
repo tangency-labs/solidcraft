@@ -12,12 +12,15 @@ use std::f64::consts::{PI, TAU};
 
 use cad_values::{Plane, Vec2, Vec3};
 
+use crate::det::DetMath;
 use crate::vec_geom::Vec3Geom;
 
 /// A line in space, `direction` of length 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Axis {
+    /// A point on it.
     pub origin: Vec3,
+    /// Its direction.
     pub direction: Vec3,
 }
 
@@ -49,24 +52,34 @@ impl Axis {
 pub enum Shape {
     /// `axis` of length 1; `outward` where the part's outward normal points away from the axis.
     Cylinder {
+        /// A point on it.
         origin: Vec3,
+        /// Its direction.
         axis: Vec3,
+        /// Its radius.
         radius: f64,
+        /// Whether the material is inside it.
         outward: bool,
     },
     /// The part's outward `normal`, of length 1.
     Plane {
+        /// A point on it.
         point: Vec3,
+        /// The outward normal.
         normal: Vec3,
     },
+    /// Any other surface.
     Other,
 }
 
 /// A face of the part: what it lies on, its area and points of its edges.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Face {
+    /// What it lies on.
     pub shape: Shape,
+    /// Its area.
     pub area: f64,
+    /// Points of its edges.
     pub rim: Vec<Vec3>,
 }
 
@@ -84,6 +97,7 @@ pub struct Tolerance {
 /// An axis the part's cylinders share, with the faces that show it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Suggested {
+    /// The axis.
     pub axis: Axis,
     /// The cylinders about the axis.
     pub cylinders: Vec<usize>,
@@ -151,11 +165,13 @@ fn upward(d: Vec3) -> Vec3 {
 /// A run of one radius: a cylinder about the axis.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Land {
+    /// Its radius.
     pub radius: f64,
     /// Where it starts and ends along the axis.
     pub span: [f64; 2],
     /// Whether the material is inside it (a shaft), not outside it (a bore).
     pub outward: bool,
+    /// Its faces, by index.
     pub faces: Vec<usize>,
     /// The share of the whole ring its faces cover.
     pub covered: f64,
@@ -164,10 +180,13 @@ pub struct Land {
 /// A plane square to the axis between two radii, the inner 0 for a disc.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shoulder {
+    /// Its place along the axis.
     pub at: f64,
+    /// Its inner and outer radius.
     pub radii: [f64; 2],
     /// Whether the outward normal points along the axis, not against it.
     pub up: bool,
+    /// Its faces, by index.
     pub faces: Vec<usize>,
     /// The share of the whole ring its faces cover.
     pub covered: f64,
@@ -189,14 +208,18 @@ pub enum Why {
 /// The section of a turned part about an axis.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HalfSection {
+    /// The axis.
     pub axis: Axis,
+    /// The cylinders.
     pub lands: Vec<Land>,
+    /// The planes.
     pub shoulders: Vec<Shoulder>,
     /// The closed outline, each point's radius (x) and place along the axis (y), once round with
     /// the material on its left.
     pub outline: Vec<Vec2>,
     /// What each edge of the outline is, from its point to the next.
     pub edges: Vec<Edge>,
+    /// The faces it does not explain, by index.
     pub unresolved: Vec<(usize, Why)>,
 }
 
@@ -204,15 +227,20 @@ pub struct HalfSection {
 /// part with no bore there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
+    /// A land.
     Land(usize),
+    /// A shoulder.
     Shoulder(usize),
+    /// Along the axis.
     Axis,
 }
 
 /// Which of two compared sections has a land or shoulder the other lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Only {
+    /// The first section.
     First,
+    /// The second section.
     Second,
 }
 
@@ -383,7 +411,8 @@ fn share(area: f64, whole: f64) -> f64 {
 }
 
 fn partial(unresolved: &mut Vec<(usize, Why)>, faces: &[usize], covered: f64, slack: f64) {
-    if !((covered - 1.0).abs() <= slack) {
+    let whole = (covered - 1.0).abs() <= slack;
+    if !whole {
         unresolved.extend(faces.iter().map(|&i| (i, Why::Partial(covered))));
     }
 }
@@ -467,13 +496,10 @@ fn outline(
         ));
     }
     // A part with no bore through an end closes along the axis, from the disc on top to the one below.
-    let on_axis = |k: usize| {
-        runs.iter()
-            .map(|r| r.0[k])
-            .filter(|p| p.x == 0.0)
-            .collect::<Vec<_>>()
-    };
-    match (on_axis(1).as_slice(), on_axis(0).as_slice()) {
+    let on_axis = |p: Vec2| (p.x == 0.0).then_some(p);
+    let tops: Vec<Vec2> = runs.iter().filter_map(|r| on_axis(r.0[1])).collect();
+    let bottoms: Vec<Vec2> = runs.iter().filter_map(|r| on_axis(r.0[0])).collect();
+    match (tops.as_slice(), bottoms.as_slice()) {
         ([], []) => {}
         ([top], [bottom]) if top.y > bottom.y => runs.push(([*top, *bottom], Edge::Axis)),
         _ => return Err(Refused::Open),
@@ -516,6 +542,308 @@ fn corner(p: Vec2, before: [Vec2; 2]) -> Vec2 {
     } else {
         Vec2::new(p.x, before[0].y)
     }
+}
+
+/// What a dimension of the section gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    /// A land's diameter.
+    Diameter,
+    /// A shoulder's distance from the lowest one.
+    Position,
+    /// The distance of the farthest shoulder from the lowest one.
+    Length,
+}
+
+/// A dimension that holds one edge of the outline, from the axis or from the lowest shoulder.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dimension {
+    /// What it gives.
+    pub size: Size,
+    /// The edge it holds.
+    pub edge: Edge,
+    /// Its value on the part.
+    pub measured: f64,
+}
+
+impl HalfSection {
+    /// The outline in [`HalfSection::plane`].
+    #[must_use]
+    pub fn drawn(&self) -> Vec<Vec2> {
+        let low = reach(self.outline.iter().map(|p| p.y)).map_or(0.0, |r| r[0]);
+        self.outline
+            .iter()
+            .map(|p| Vec2::new(p.x, p.y - low))
+            .collect()
+    }
+
+    /// One dimension for each land and shoulder in the outline's order, those within `tol` of the
+    /// lowest shoulder left out: they lie on it. No two depend on each other.
+    #[must_use]
+    pub fn dimensions(&self, tol: f64) -> Vec<Dimension> {
+        let Some([low, high]) = reach(self.outline.iter().map(|p| p.y)) else {
+            return Vec::new();
+        };
+        let of = |edge: &Edge| match *edge {
+            Edge::Land(k) => self.lands.get(k).map(|l| (Size::Diameter, 2.0 * l.radius)),
+            Edge::Shoulder(k) => self
+                .shoulders
+                .get(k)
+                .map(|s| {
+                    (
+                        if s.at >= high - tol {
+                            Size::Length
+                        } else {
+                            Size::Position
+                        },
+                        s.at - low,
+                    )
+                })
+                .filter(|(_, at)| *at > tol),
+            Edge::Axis => None,
+        };
+        self.edges
+            .iter()
+            .filter_map(|e| {
+                of(e).map(|(size, measured)| Dimension {
+                    size,
+                    edge: *e,
+                    measured,
+                })
+            })
+            .collect()
+    }
+
+    /// How far a point of the half-plane (radius, place along the axis) is from the outline.
+    #[must_use]
+    pub fn off(&self, p: Vec2) -> f64 {
+        let next = self.outline.iter().cycle().skip(1);
+        let sides = self
+            .outline
+            .iter()
+            .zip(next)
+            .zip(&self.edges)
+            .filter(|(_, e)| **e != Edge::Axis);
+        sides
+            .map(|((a, b), _)| to_segment(p, *a, *b))
+            .fold(f64::INFINITY, f64::min)
+    }
+}
+
+fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let (d, v) = (b - a, p - a);
+    let long = d.x * d.x + d.y * d.y;
+    let t = if long > 0.0 {
+        ((v.x * d.x + v.y * d.y) / long).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let e = v - d * t;
+    (e.x * e.x + e.y * e.y).sqrt()
+}
+
+/// The roundest value within `tol` of `measured`: a whole number, else a multiple of 0.5, 0.1, 0.05
+/// or 0.01, else `measured`.
+#[must_use]
+pub fn nominal(measured: f64, tol: f64) -> f64 {
+    // Per unit, so that 0.1's multiples are divided out, not summed.
+    let steps = [1.0, 2.0, 10.0, 20.0, 100.0].map(|per| (measured * per).round() / per);
+    steps
+        .into_iter()
+        .find(|v| (v - measured).abs() <= tol && *v > 0.0)
+        .unwrap_or(measured)
+}
+
+/// What a mesh's corners show of one land.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Support {
+    /// The land, by its index.
+    pub land: usize,
+    /// How many directions from the axis have a corner.
+    pub directions: usize,
+    /// The widest angle between two neighbouring ones, radians.
+    pub gap: f64,
+    /// How far the corners' distances from the axis are from the radius: the root mean square and
+    /// the most.
+    pub rms: f64,
+    /// The largest distance.
+    pub most: f64,
+}
+
+impl Support {
+    /// How far inside a circle of `radius` the middle of a flat facet over the widest gap lies.
+    #[must_use]
+    pub fn sag(&self, radius: f64) -> f64 {
+        radius * (1.0 - (self.gap.min(PI) / 2.0).det_cos())
+    }
+}
+
+/// What the corners of a mesh show of each land: those within `tol` of its radius, between its ends.
+#[must_use]
+pub fn support(section: &HalfSection, corners: &[Vec3], tol: f64) -> Vec<Support> {
+    let Some(frame) = section.plane() else {
+        return Vec::new();
+    };
+    let across = frame.y.cross(frame.x);
+    let seen: Vec<(Vec2, f64)> = corners
+        .iter()
+        .map(|p| {
+            let v = *p - frame.origin;
+            (
+                section.axis.section_point(*p),
+                v.dot(across).det_atan2(v.dot(frame.x)),
+            )
+        })
+        .collect();
+    let of = |(land, l): (usize, &Land)| {
+        let on = seen.iter().filter(|(p, _)| {
+            (p.x - l.radius).abs() <= tol && p.y >= l.span[0] - tol && p.y <= l.span[1] + tol
+        });
+        let (mut angles, mut squares, mut most) = (Vec::new(), 0.0, 0.0_f64);
+        for (p, angle) in on {
+            angles.push(*angle);
+            squares += (p.x - l.radius) * (p.x - l.radius);
+            most = most.max((p.x - l.radius).abs());
+        }
+        let rms = if angles.is_empty() {
+            0.0
+        } else {
+            (squares / angles.len() as f64).sqrt()
+        };
+        angles.sort_by(f64::total_cmp);
+        // Corners over each other are one direction.
+        angles.dedup_by(|b, a| (*b - *a) * l.radius <= tol.min(1e-4 * l.radius));
+        let round = angles.first().map(|a| a + TAU);
+        let gap = angles
+            .iter()
+            .zip(angles.iter().skip(1).copied().chain(round))
+            .map(|(a, b)| b - a)
+            .fold(0.0, f64::max);
+        Support {
+            land,
+            directions: angles.len(),
+            gap: if angles.is_empty() { TAU } else { gap },
+            rms,
+            most,
+        }
+    };
+    section.lands.iter().enumerate().map(of).collect()
+}
+
+/// A mesh cut by one half-plane through the axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cut {
+    /// Its angle about the axis from the section plane, radians.
+    pub angle: f64,
+    /// How far the cut runs from the outline, at most; infinite for no cut.
+    pub off: f64,
+    /// Its length as a share of the outline's.
+    pub covered: f64,
+}
+
+/// `count` half-planes evenly about the axis, each with the mesh's cut against the outline.
+#[must_use]
+pub fn angular_cuts(
+    section: &HalfSection,
+    corners: &[Vec3],
+    triangles: &[[u32; 3]],
+    count: usize,
+) -> Vec<Cut> {
+    let Some(frame) = section.plane() else {
+        return Vec::new();
+    };
+    let across = frame.y.cross(frame.x);
+    let next = section.outline.iter().cycle().skip(1);
+    let sides = section
+        .outline
+        .iter()
+        .zip(next)
+        .zip(&section.edges)
+        .filter(|(_, e)| **e != Edge::Axis);
+    let whole: f64 = sides.map(|((a, b), _)| to_segment(*a, *b, *b)).sum();
+    // Between the corners of an evenly divided round, as half a step from the first.
+    let angle = |i: usize| TAU * (i as f64 + 0.5) / count as f64;
+    let cut = |angle: f64| {
+        let out = frame.x * angle.det_cos() + across * angle.det_sin();
+        let side = frame.y.cross(out);
+        let (mut off, mut long) = (f64::NEG_INFINITY, 0.0);
+        for t in triangles {
+            let Some([a, b, c]) = corner_points(corners, *t) else {
+                continue;
+            };
+            let height = |p: Vec3| (p - frame.origin).dot(side);
+            let crossing = |p: Vec3, q: Vec3| {
+                let (h, k) = (height(p), height(q));
+                ((h < 0.0) != (k < 0.0)).then(|| p + (q - p) * (h / (h - k)))
+            };
+            let mut ends = [crossing(a, b), crossing(b, c), crossing(c, a)]
+                .into_iter()
+                .flatten();
+            let (Some(p), Some(q)) = (ends.next(), ends.next()) else {
+                continue;
+            };
+            let (r, s) = ((p - frame.origin).dot(out), (q - frame.origin).dot(out));
+            if r.max(s) <= 0.0 {
+                continue;
+            }
+            // Kept to this side of the axis.
+            let kept = |p: Vec3, r: f64, q: Vec3, s: f64| {
+                if r < 0.0 {
+                    p + (q - p) * (r / (r - s))
+                } else {
+                    p
+                }
+            };
+            let [p, q] =
+                [kept(p, r, q, s), kept(q, s, p, r)].map(|p| section.axis.section_point(p));
+            let middle = Vec2::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y));
+            off = [p, middle, q]
+                .into_iter()
+                .map(|p| section.off(p))
+                .fold(off, f64::max);
+            long += to_segment(p, q, q);
+        }
+        Cut {
+            angle,
+            off: if long > 0.0 { off } else { f64::INFINITY },
+            covered: share(long, whole),
+        }
+    };
+    (0..count).map(|i| cut(angle(i))).collect()
+}
+
+fn corner_points(corners: &[Vec3], t: [u32; 3]) -> Option<[Vec3; 3]> {
+    let at = |i: u32| {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| corners.get(i))
+            .copied()
+    };
+    Some([at(t[0])?, at(t[1])?, at(t[2])?])
+}
+
+/// Whether each of `points` lies on a cylinder or square plane of `candidate`: the faces picked to
+/// say which axis is meant.
+#[must_use]
+pub fn holds_points(faces: &[Face], candidate: &Suggested, points: &[Vec3], tol: f64) -> bool {
+    let on = |p: Vec3, f: &Face| match f.shape {
+        Shape::Cylinder { radius, .. } => {
+            let at = candidate.axis.section_point(p);
+            let ends = reach(f.rim.iter().map(|q| candidate.axis.section_point(*q).y));
+            (at.x - radius).abs() <= tol
+                && ends.is_some_and(|e| at.y >= e[0] - tol && at.y <= e[1] + tol)
+        }
+        Shape::Plane { point, normal } => (p - point).dot(normal).abs() <= tol,
+        Shape::Other => false,
+    };
+    let of = || {
+        candidate
+            .cylinders
+            .iter()
+            .chain(&candidate.planes)
+            .filter_map(|&i| faces.get(i))
+    };
+    points.iter().all(|p| of().any(|f| on(*p, f)))
 }
 
 /// The volume of the outline turned once round its axis: `π ∮ r² dz`, each edge a cone's frustum.
