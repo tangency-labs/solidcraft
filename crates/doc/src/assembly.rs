@@ -1191,8 +1191,7 @@ impl FeatureKind {
                         };
                     }
                 }
-                let mut flipped = turned;
-                flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
+                let flipped = cad_geom::affine::axis_reversed(&turned, 0);
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
             }
         }
@@ -1206,8 +1205,7 @@ impl FeatureKind {
             let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
             let mut turned = nearest_rotation(&product).unwrap_or(product);
             if linear_determinant(m) <= 0.0 {
-                let [x, y, z, _] = turned[1];
-                turned[1] = [-x, -y, -z, 0.0];
+                turned = cad_geom::affine::axis_reversed(&turned, 1);
                 for angle in [twist, tilt_direction] {
                     *angle = opposite_angle(angle);
                 }
@@ -1246,8 +1244,7 @@ impl FeatureKind {
                 let (lo, hi) = (back(top_x_max), back(top_x_min));
                 *top_x_min = lo;
                 *top_x_max = hi;
-                let mut flipped = turned;
-                flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
+                let flipped = cad_geom::affine::axis_reversed(&turned, 0);
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
             }
         }

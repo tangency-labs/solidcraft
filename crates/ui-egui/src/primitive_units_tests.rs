@@ -579,6 +579,12 @@ fn a_size_switched_between_diameter_and_radius_keeps_its_unit_and_its_text() {
     assert_eq!(scaled("r + 1 mm", true), "2 * (r + 1 mm)");
     assert_eq!(scaled("2 * (r + 1 mm)", false), "r + 1 mm");
     assert_eq!(scaled("", true), "");
+    // The mark of a formula is read only at the start of a text, so it isn't kept inside one.
+    assert_eq!(scaled("=20 mm", false), "10 mm");
+    assert_eq!(scaled("=w / 3", false), "(w / 3) / 2");
+    assert_eq!(scaled("=r", true), "2 * (r)");
+    assert_eq!(scaled("r = 10 mm", true), "2 * (r = 10 mm)");
+    assert_eq!(scaled("2 * (r = 10 mm)", false), "r = 10 mm");
 }
 
 #[test]
@@ -1167,8 +1173,6 @@ fn a_cones_size_row_switches_both_of_its_sizes() {
 fn prism_dialog_makes_a_prism_and_edits_it() {
     use cad_values::Vec3;
     use solidcraft_engine::Sel;
-    use solidcraft_engine::geom::prelude::*;
-    let area = |n: f64, r: f64| 0.5 * n * r * r * (std::f64::consts::TAU / n).det_sin();
     let mut h = design("mm");
     h.app.start("solid.prism");
     h.frames(3);
@@ -1188,7 +1192,7 @@ fn prism_dialog_makes_a_prism_and_edits_it() {
     let rows: Vec<&str> = want.iter().map(|(key, _)| *key).collect();
     assert_eq!(rows, crate::prism_registration::size_rows("diameter"), "the window's checked definition has the same rows");
     ok(&mut h);
-    let (got, by_hand) = (volume(&mut h.app.session), area(6.0, 10.0) * 20.0);
+    let (got, by_hand) = (volume(&mut h.app.session), 5196.152422706632);
     assert!((got - by_hand).abs() < 1e-6 * by_hand, "{got}, by hand {by_hand}");
 
     let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
@@ -1201,7 +1205,7 @@ fn prism_dialog_makes_a_prism_and_edits_it() {
     type_into(&mut h, "height", "30");
     h.frames(2);
     ok(&mut h);
-    let (got, by_hand) = (volume(&mut h.app.session), area(5.0, 10.0) * 30.0);
+    let (got, by_hand) = (volume(&mut h.app.session), 7132.9238722136515);
     assert!((got - by_hand).abs() < 1e-6 * by_hand, "{got}, by hand {by_hand}");
     assert_eq!(h.app.session.doc.features.len(), 1, "the edit changed the prism in place");
 
@@ -1217,7 +1221,54 @@ fn prism_dialog_makes_a_prism_and_edits_it() {
         Some(solidcraft_engine::doc::FeatureKind::Prism { center, .. }) => h.app.session.doc.eval_point(center).unwrap(),
         other => panic!("{other:?}"),
     };
-    assert!(at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-9, "{at:?}");
+    assert_eq!([at.x, at.y, at.z], [10.0, 20.0, 30.0]);
+
+    // A radius typed as a definition stays the radius when the size is shown as a diameter.
+    h.app.start("solid.prism");
+    h.frames(3);
+    size_choice(&mut h, "Radius");
+    type_into(&mut h, "radius", "prism_radius = 10 mm");
+    h.frames(2);
+    size_choice(&mut h, "Diameter");
+    assert_eq!(fields(&h).get(1), Some(&("diameter", "2 * (prism_radius = 10 mm)".to_string())));
+    ok(&mut h);
+    assert_eq!(h.app.session.doc.param("prism_radius").map(|p| p.expr.as_str()), Some("10 mm"));
+    let radius = match h.app.session.doc.features.last().map(|f| &f.kind) {
+        Some(solidcraft_engine::doc::FeatureKind::Prism { radius, .. }) => radius.as_str(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(radius, "prism_radius");
+}
+
+/// A shown component's origin places a prism where the component stands, picked in the window or
+/// selected before it opens.
+#[test]
+fn a_components_origin_places_a_prism() {
+    use solidcraft_engine::Sel;
+    let mut h = design("mm");
+    h.app.run("component.create", json!({"name": "Holder", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Holder:1", "translate": [10, 20, 30]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let id = h.app.session.doc.occurrences.iter().map(|o| o.id).next().unwrap();
+    let origin = Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[id], "O"), feature: None };
+    for selected_first in [false, true] {
+        h.app.session.selection = if selected_first { vec![origin.clone()] } else { Vec::new() };
+        h.app.start("solid.prism");
+        h.frames(3);
+        if !selected_first {
+            let mut d = h.app.dialog.take().unwrap();
+            d.pick(&h.app.session, origin.clone());
+            h.app.dialog = Some(d);
+            h.frames(2);
+            assert_shown(&h, &[("X", "10 mm".into()), ("Y", "20 mm".into()), ("Z", "30 mm".into())]);
+        }
+        ok(&mut h);
+        let at = match h.app.session.doc.features.last().map(|f| &f.kind) {
+            Some(solidcraft_engine::doc::FeatureKind::Prism { center, .. }) => h.app.session.doc.eval_point(center).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!([at.x, at.y, at.z], [10.0, 20.0, 30.0], "selected first: {selected_first}");
+    }
 }
 
 /// The Wedge dialog (#28992) shows its seven sizes in the design's units with a right-triangular

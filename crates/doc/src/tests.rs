@@ -10646,48 +10646,25 @@ fn prism_doc(center: Vec3, sides: usize, [radius, height]: [f64; 2], angles: [f6
     doc
 }
 
-/// Where a prism's corners are, worked out from its numbers.
-fn prism_corners(center: Vec3, sides: usize, [radius, height]: [f64; 2], angles: [f64; 4]) -> Vec<[f64; 3]> {
-    let [taper, twist, tilt, towards] = angles.map(f64::to_radians);
-    let across = radius * (std::f64::consts::PI / sides as f64).det_cos();
-    let top_radius = radius * (across + height * taper.det_tan()) / across;
-    let aside = height * tilt.det_tan();
-    let ring = |r: f64, start: f64, at: Vec3| {
-        (0..sides).map(move |k| {
-            let a = start + std::f64::consts::TAU * k as f64 / sides as f64;
-            [at.x + r * a.det_cos(), at.y + r * a.det_sin(), at.z]
-        })
-    };
-    let top = center + Vec3::new(aside * towards.det_cos(), aside * towards.det_sin(), height);
-    ring(radius, 0.0, center).chain(ring(top_radius, twist, top)).collect()
-}
-
-/// A prism (#15967) has the corners and the volume its numbers give, straight, tapered in and
-/// out, tilted and twisted; its faces are named by the side they are, the same with and without
-/// angles.
+/// A prism (#15967) has the volume its numbers give, straight, tapered in and out, tilted and
+/// twisted; its faces are named by the side they are, the same with and without angles. The
+/// volumes are worked out by hand from the base's area and the size of the top.
 #[test]
-fn a_prism_has_the_corners_and_the_volume_of_its_numbers() {
+fn a_prism_has_the_volume_of_its_numbers_and_named_sides() {
     let at = Vec3::new(3.0, -2.0, 1.0);
-    for (sides, size, angles) in [
-        (6, [10.0, 20.0], [0.0, 0.0, 0.0, 0.0]),
-        (3, [10.0, 20.0], [5.0, 0.0, 0.0, 0.0]),
-        (5, [10.0, 20.0], [-8.0, 0.0, 25.0, 40.0]),
-        (4, [6.0, 15.0], [0.0, 90.0, 0.0, 0.0]),
-        (6, [10.0, 20.0], [-10.0, -60.0, 30.0, 200.0]),
-        (64, [10.0, 5.0], [0.0, 0.0, -15.0, 0.0]),
+    for (sides, size, angles, expected) in [
+        (6, [10.0, 20.0], [0.0, 0.0, 0.0, 0.0], 5196.152422706632),
+        (3, [10.0, 20.0], [5.0, 0.0, 0.0, 0.0], 3613.3456974881556),
+        (5, [10.0, 20.0], [-8.0, 0.0, 25.0, 40.0], 3294.4655698104284),
+        (4, [6.0, 15.0], [0.0, 90.0, 0.0, 0.0], 1080.0),
+        (6, [10.0, 20.0], [-10.0, -60.0, 30.0, 200.0], 3367.4368953480775),
+        (64, [10.0, 5.0], [0.0, 0.0, -15.0, 0.0], 1568.2742452729697),
     ] {
         let what = format!("{sides} sides, {angles:?}");
-        let doc = prism_doc(at, sides, size, angles);
-        assert_points_match(&box_vertices(&doc), &prism_corners(at, sides, size, angles), &what);
         let mut model = Model::new();
-        model.evaluate(&doc);
+        model.evaluate(&prism_doc(at, sides, size, angles));
         let state = model.state();
         let body = &state.bodies[0];
-        let [radius, height] = size;
-        let area = 0.5 * sides as f64 * radius * radius * (std::f64::consts::TAU / sides as f64).det_sin();
-        let across = radius * (std::f64::consts::PI / sides as f64).det_cos();
-        let k = (across + height * angles[0].to_radians().det_tan()) / across;
-        let expected = area * height * (1.0 + k + k * k) / 3.0;
         let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
         assert!((volume / expected - 1.0).abs() < 1e-8, "{what}: {volume}, by hand {expected}");
         let mut names = crate::naming::face_names(body).to_vec();
@@ -10699,6 +10676,40 @@ fn a_prism_has_the_corners_and_the_volume_of_its_numbers() {
             assert!(name.contains(role.as_str()), "{what}: {names:?}");
         }
     }
+}
+
+/// Each angle of a prism goes the way its field says: five sides that lean in by 8 deg, a top
+/// turned 35 deg counter-clockwise, a middle line 25 deg off upright towards 40 deg from X. (Five
+/// sides and 35 deg, so that a turn the other way gives other corners.)
+#[test]
+fn a_prisms_angles_turn_the_way_they_say() {
+    let doc = prism_doc(Vec3::new(3.0, -2.0, 1.0), 5, [10.0, 20.0], [-8.0, 35.0, 25.0, 40.0]);
+    let corners = [
+        [13.0, -2.0, 1.0],
+        [6.090169943749, 7.510565162952, 1.0],
+        [-5.090169943749, 3.877852522925, 1.0],
+        [-5.090169943749, -7.877852522925, 1.0],
+        [6.090169943749, -11.510565162952, 1.0],
+        [15.489738737962, 7.737688745083, 21.0],
+        [8.236335463042, 10.235235782964, 21.0],
+        [3.619602198906, 4.10862381199, 21.0],
+        [8.019707399599, -2.175377659835, 21.0],
+        [15.355855231837, 0.067507816197, 21.0],
+    ];
+    assert_points_match(&box_vertices(&doc), &corners, "a prism with every angle");
+}
+
+/// A size typed as a definition inside a doubled one, `2 * (r = 8)`, defines `r` and keeps the
+/// rest of the text.
+#[test]
+fn a_doubled_definition_defines_its_parameter() {
+    let mut doc = prism_doc(Vec3::ZERO, 6, [10.0, 20.0], [0.0; 4]);
+    let Some(FeatureKind::Prism { height, .. }) = doc.features.first_mut().map(|f| &mut f.kind) else { panic!("a prism") };
+    *height = Expr::new("2 * (r = 8 mm)");
+    doc.define_inline().unwrap();
+    assert_eq!(doc.param("r").map(|p| p.expr.as_str()), Some("8 mm"));
+    let Some(FeatureKind::Prism { height, .. }) = doc.features.first().map(|f| &f.kind) else { panic!("a prism") };
+    assert_eq!(height.as_str(), "2 * (r)");
 }
 
 /// A prism moved through a turn, a mirror or both keeps its corners where the move puts them, and

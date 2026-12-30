@@ -642,7 +642,7 @@ pub struct PrismParams {
     /// How many sides: a whole number from 3 to 64.
     pub sides: NumberExpr,
     /// From the centre to a corner of the base; the first corner lies along X. Give it or
-    /// `diameter`; when both are given, `radius` is used.
+    /// `diameter`; both only when they say the same size.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// The diameter of the circle through the base's corners, instead of `radius`.

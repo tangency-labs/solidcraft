@@ -2574,13 +2574,15 @@ impl Dialog {
         crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
         crate::cut_face::refuse_selected(&mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
-        // Sphere and Torus also go to a sketch point (#9403).
+        // Sphere and Torus also go to a sketch point (#9403) or a component's origin.
         if let Kind::Primitive { cmd, at, .. } = &mut d.kind {
             let sketch_points = !crate::primitive_placement::inputs(cmd).is_empty();
             *at = s.selection.iter().find_map(|sel| match sel {
                 Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
                 Sel::Vertex { point, .. } => Some((*point, None)),
-                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
+                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } | Sel::ConstructionPoint { .. }
+                    if sketch_points =>
+                {
                     crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
                 }
                 _ => None,

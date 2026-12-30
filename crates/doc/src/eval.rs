@@ -1,6 +1,7 @@
 //! Timeline evaluation.
 
 use cad_geom::det::DetMath;
+use cad_geom::regular_prism;
 
 #[path = "eval_full_round.rs"]
 mod full_round;
@@ -9691,23 +9692,15 @@ fn prism_body(
         let turns = (kernel::SweepOptions::MAX_TWIST / std::f64::consts::TAU).round();
         return invalid(format!("the prism's twist must be within {turns} turns"));
     }
-    // The distance from the centre to the middle of a side, at the base and at the top.
-    let half = std::f64::consts::PI / n;
-    let across = r * half.det_cos();
-    let scale = (across + h * taper.det_tan()) / across;
+    let sides = n as usize;
+    let scale = regular_prism::top_scale(sides, r, h, taper);
     if scale < kernel::SweepOptions::MIN_SCALE {
         return invalid("the taper closes the prism before its full height: use a smaller taper, a larger radius or a lower height".into());
     }
     if scale > kernel::SweepOptions::MAX_SCALE {
         return invalid("the taper makes the prism's top over 100 times as wide as its base".into());
     }
-    let corners: Vec<Vec2> = (0..n as usize)
-        .map(|k| {
-            let (sin, cos) = (2.0 * half * k as f64).det_sin_cos();
-            Vec2::new(r * cos, r * sin)
-        })
-        .collect();
-    let region = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+    let region = Region2 { outer: Loop2::polygon(&regular_prism::outline(sides, r)), holes: Vec::new() };
     let turned = |v: Vec3| turn.map_or(v, |t| crate::apply_vector(t, v));
     let (x, y, up) = (turned(Vec3::X), turned(Vec3::Y), turned(Vec3::Z));
     let options = kernel::SweepOptions { twist, scale, ..Default::default() };
@@ -9723,13 +9716,7 @@ fn prism_body(
     // same order. (A sweep along the slanted line scales and twists its outline square to that
     // line, which would tip the top.)
     let made = straight(Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y }, Vec3::Z)?;
-    let slanted = up + (x * towards.det_cos() + y * towards.det_sin()) * tilt.det_tan();
-    let mut place = crate::IDENTITY;
-    for (column, to) in place.iter_mut().zip([x, y, slanted, center]) {
-        for (entry, value) in column.iter_mut().zip([to.x, to.y, to.z]) {
-            *entry = value;
-        }
-    }
+    let place = regular_prism::leaning([x, y, up], center, tilt, towards);
     Ok(Traced::step(kernel::transform_matrix(&made.body, place)?, &[&made]))
 }
 

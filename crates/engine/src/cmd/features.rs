@@ -3829,12 +3829,19 @@ fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
     radius_and_diameter_agree(s, p, cmd, ("radius", "diameter"))?;
     match (optional_expr(p, "radius", cmd)?, optional_expr(p, "diameter", cmd)?) {
         (Some(r), _) => Ok(r),
-        (None, Some(d)) => {
-            let [d] = length_operands(s, [(&d, &typed_length_unit(s))]);
-            Ok(format!("({d}) / 2").into())
-        }
+        (None, Some(d)) => Ok(radius_of(s, &d)),
         _ => Err(bad(cmd, "needs `radius` or `diameter`")),
     }
+}
+
+/// The radius the diameter `d` gives, `(d) / 2`. A radius typed as a definition and shown as a
+/// diameter, `2 * (r = 10 mm)`, is that definition again, so `r` stays the radius.
+fn radius_of(s: &Session, d: &Expr) -> Expr {
+    if let Some((name, radius)) = solidcraft_doc::expr::doubled_definition(d) {
+        return format!("{name} = {radius}").into();
+    }
+    let [d] = length_operands(s, [(d, &typed_length_unit(s))]);
+    format!("({d}) / 2").into()
 }
 
 /// The unit a bare length typed into a command means: the design's units. (A point's bare
@@ -4220,10 +4227,7 @@ fn prim_cone_body(s: &mut Session, p: &Value) -> Result<Value> {
     radius_and_diameter_agree(s, p, cmd, ("top_radius", "top_diameter"))?;
     let top_radius = match (expr(p, "top_radius"), expr(p, "top_diameter")) {
         (Some(r), _) => r,
-        (None, Some(d)) => {
-            let [d] = length_operands(s, [(&d, &typed_length_unit(s))]);
-            format!("({d}) / 2").into()
-        }
+        (None, Some(d)) => radius_of(s, &d),
         // Given but unreadable (a huge number, a list): refused, never a full cone instead.
         (None, None) if p.get("top_radius").is_some() || p.get("top_diameter").is_some() => {
             return Err(bad(cmd, "`top_radius` (or `top_diameter`) must be a length expression"));

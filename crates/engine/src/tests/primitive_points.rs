@@ -2,7 +2,6 @@
 //! follow parameter changes, and are refused when they cannot be read (user report: a cylinder
 //! with `base: ["basin_width/2", …]` silently landed at the origin).
 
-use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -688,17 +687,11 @@ fn wedge_measures_its_prismatoid_and_follows_parameters() {
     assert_eq!(s.doc.features.len(), features, "a refused wedge adds no feature");
 }
 
-/// A prism (#15967) measures its frustum's volume, `A h (1 + k + k^2) / 3` with k the top's size
-/// against the base's, which a twist and a tilt leave as it is; its numbers follow parameters and
-/// survive a save; numbers that make no prism are refused, and add no feature.
+/// A prism (#15967) measures its frustum's volume (worked out by hand), which a twist and a tilt
+/// leave as it is; its numbers follow parameters and survive a save; its size is a radius or a
+/// diameter; numbers that make no prism are refused, and add no feature.
 #[test]
 fn a_prism_measures_its_numbers_and_follows_parameters() {
-    use std::f64::consts::{PI, TAU};
-    let frustum = |n: f64, r: f64, h: f64, taper: f64| {
-        let across = r * (PI / n).det_cos();
-        let k = 1.0 + h * taper.to_radians().det_tan() / across;
-        0.5 * n * r * r * (TAU / n).det_sin() * h * (1.0 + k + k * k) / 3.0
-    };
     let measured = |s: &Session, body: &str| {
         let m = solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap();
         (m.volume, [m.faces, m.edges, m.vertices])
@@ -713,7 +706,7 @@ fn a_prism_measures_its_numbers_and_follows_parameters() {
             "center": ["R / 2", "-2", "7"], "body_name": "P"}),
     );
     let (v, n) = measured(&s, "P");
-    let want = frustum(5.0, 10.0, 20.0, -5.0);
+    let want = 3800.9403241837003;
     assert!((v - want).abs() < 1e-9 * v, "{v}, by hand {want}");
     assert_eq!(n, [7, 15, 10]);
     let (lo, hi) = bbox(&s, "P");
@@ -721,7 +714,7 @@ fn a_prism_measures_its_numbers_and_follows_parameters() {
     run(&mut s, "parameters.change", json!({"name": "R", "expression": "15 mm"}));
     run(&mut s, "parameters.change", json!({"name": "N", "expression": "8"}));
     let (v, n) = measured(&s, "P");
-    let want = frustum(8.0, 15.0, 20.0, -5.0);
+    let want = 11188.497235200384;
     assert!((v - want).abs() < 1e-9 * v, "{v}, by hand {want}");
     assert_eq!(n, [10, 24, 16]);
     let s2 = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
@@ -730,12 +723,27 @@ fn a_prism_measures_its_numbers_and_follows_parameters() {
     // The size as a diameter, twisted.
     run(&mut s, "solid.prism", json!({"sides": 6, "diameter": 20, "height": 30, "twist": "90 deg", "body_name": "T"}));
     let (v, n) = measured(&s, "T");
-    let want = frustum(6.0, 10.0, 30.0, 0.0);
+    let want = 7794.2286340599485;
     assert!((v - want).abs() < 1e-8 * v, "{v}, by hand {want}");
     assert_eq!(n, [8, 18, 12]);
+    // Both sizes when they agree; a radius typed as a definition and shown as a diameter stays
+    // the radius.
+    run(&mut s, "solid.prism", json!({"sides": 6, "radius": 10, "diameter": 20, "height": 30, "body_name": "B"}));
+    run(&mut s, "solid.prism", json!({"sides": 6, "diameter": "2 * (r6 = 10 mm)", "height": 30, "body_name": "D"}));
+    for body in ["B", "D"] {
+        let (v, _) = measured(&s, body);
+        assert!((v - want).abs() < 1e-8 * v, "{body}: {v}, by hand {want}");
+    }
+    assert_eq!(s.doc.param("r6").map(|p| p.expr.as_str()), Some("10 mm"));
+    let kept = match s.doc.features.last().map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Prism { radius, .. }) => radius.as_str(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(kept, "r6");
 
     let features = s.doc.features.len();
     for bad in [
+        json!({"sides": 6, "radius": 10, "diameter": 30, "height": 20}),
         json!({"sides": 2, "radius": 10, "height": 20}),
         json!({"sides": 6.5, "radius": 10, "height": 20}),
         json!({"sides": 6, "height": 20}),

@@ -63,6 +63,18 @@ pub const fn from_axes([x, y, z]: [[f64; 3]; 3], origin: [f64; 3]) -> Matrix {
     ]
 }
 
+/// `m` with the image of its axis `axis` (0 x, 1 y, 2 z) turned to point the other way: the map
+/// that reflects across that axis first, which makes a rotation of a reflection.
+#[must_use]
+#[inline]
+pub fn axis_reversed(m: &Matrix, axis: usize) -> Matrix {
+    let mut out = *m;
+    if let Some([x, y, z, _]) = out.get_mut(..3).and_then(|axes| axes.get_mut(axis)) {
+        (*x, *y, *z) = (-*x, -*y, -*z);
+    }
+    out
+}
+
 /// The translation by `by`.
 ///
 /// # Errors

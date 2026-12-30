@@ -132,6 +132,7 @@ fn coord(s: &Session, v: f64) -> String {
 }
 
 /// Where a pick is in the world: a vertex, or a point on an edge or face, where it was picked; a
+/// shown component's origin where the component stands; a
 /// sketch point where its sketch puts it. A sketch point without a sketch of its own is the open
 /// sketch's, whose ids may have a colon too; any other names its sketch, `<sketch>:<point>`.
 pub(crate) fn world_point(s: &Session, sel: &Sel) -> Option<Vec3> {
@@ -143,6 +144,7 @@ pub(crate) fn world_point(s: &Session, sel: &Sel) -> Option<Vec3> {
     };
     match sel {
         Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => Some(*point),
+        Sel::ConstructionPoint { name, .. } => s.origin_point(name),
         Sel::PlacedSketchPoint { sketch, id, path } => s.world_state().ok()?.placed_sketch_point(*sketch, path, id).map(|(p, _)| p),
         Sel::ExternalSketchPoint { sketch, id } => in_sketch(*sketch, id),
         Sel::SketchPoint { id } => s.active_sketch.and_then(|open| in_sketch(open, id)).or_else(|| {
