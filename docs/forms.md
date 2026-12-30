@@ -251,7 +251,8 @@ and click the button:
   reaches have one more.
 - The edges stay selected. A second click turns them further, and the third brings
   them and the faces back.
-- Two edges of one face turn one after the other, not together.
+- Two edges of one face cannot turn in one click. Select one of them, click, and then
+  do the same with the other.
 - An edge on the open border or beside a face without four sides cannot turn. Nor can
   an edge whose end lies inside the Form and has only three edges, because each of
   its points needs three.

@@ -566,9 +566,12 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
         let faces: Vec<_> = surface::selected_faces(app).into_iter().collect();
         let edges: Vec<_> = app.forms_prototype.elements.iter().filter_map(|e| if let Element::Edge(v) = e { Some(*v) } else { None }).collect();
         if tool == "spin_edge" {
-            // The edges stay selected where they went, so that another click turns them further.
+            // The edges stay selected where they went, so that another click turns them further, and the
+            // active one, which Selection orientation follows, stays the active one.
+            let active = edges.iter().position(|&edge| selection::active(app) == Some(Element::Edge(edge)));
             if let Some(reply) = reply(app, "form.prototype.topology", json!({"tool":tool,"edges":edges})) {
                 let went: Vec<[usize; 2]> = serde_json::from_value(reply["spun_edges"].clone()).unwrap_or_default();
+                app.forms_prototype.selection.active = active.and_then(|at| went.get(at)).copied().map(Element::Edge);
                 app.forms_prototype.elements.extend(went.into_iter().map(Element::Edge));
                 selection::sync(app);
             }
@@ -1147,6 +1150,15 @@ mod tests {
             click_topology(&mut app, &ctx, "spin_edge");
             assert_eq!((app.forms_prototype.elements.clone(), app.status.is_none()), (BTreeSet::from([turned]), true));
         }
+        // Of two edges the active one stays the active one.
+        app.forms_prototype.elements = BTreeSet::from([edge([-15, 0], [-5, 0]), edge([5, 0], [15, 0])]);
+        app.forms_prototype.selection.active = Some(edge([5, 0], [15, 0]));
+        selection::sync(&mut app);
+        click_topology(&mut app, &ctx, "spin_edge");
+        let right = edge([5, -10], [15, 10]);
+        assert_eq!(app.forms_prototype.elements, BTreeSet::from([edge([-15, -10], [-5, 10]), right]));
+        assert_eq!(selection::active(&app), Some(right));
+        app.run("form.prototype.undo", json!({})).unwrap();
         // Two edges of one face are refused, and stay picked.
         let picked = BTreeSet::from([edge([-5, 0], [-5, 10]), edge([5, 0], [5, 10])]);
         app.forms_prototype.elements.clone_from(&picked);
