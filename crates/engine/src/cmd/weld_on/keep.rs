@@ -825,7 +825,8 @@ mod tests {
     fn weld_on_a_deleted_part_takes_its_weld_w911() {
         let (mut s, made) = three();
         s.visibility.hidden_weld_symbols.push(s.doc.welds[0].id);
-        run(&mut s, "config.configure", json!({"welds": [s.doc.welds[0].id]}));
+        let weld = s.doc.welds[0].id;
+        run(&mut s, "config.configure", json!({"welds": [weld]}));
         run(&mut s, "component.delete", json!({"component": made["component"]}));
         assert!(s.doc.welds.is_empty() && s.doc.weld_parts.is_empty() && s.visibility.hidden_weld_symbols.is_empty());
         assert!(s.doc.configs.columns.is_empty(), "{:?}", s.doc.configs.columns);
