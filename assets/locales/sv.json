@@ -3392,7 +3392,6 @@
   "render.scene_review": "Lös och granska",
   "render.scene_review_help": "Granska hela den inbyggda kompositionen innan du tillämpar. Obundna avancerade SCENE-specifikationer ersätts inte.",
   "render.scene_scope_details": "Kompositionens omfattning",
-  "render.scene_stages": "Steg",
   "render.search_appearances": "Sök bland {count} utseenden",
   "render.setup_legacy_environment": "Den här äldre uppsättningen använder miljörotation eller intensitet i äldre format. Värdena behålls; konvertera dem uttryckligen innan du sparar ett fullständigt bildjobb.",
   "render.setup_name": "Inställningsnamn",

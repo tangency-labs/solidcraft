@@ -6075,7 +6075,6 @@
   "render.scene_review": "Resolver y revisar",
   "render.scene_review_help": "Revisa la composición nativa completa antes de aplicar. No se sustituyen las especificaciones SCENE avanzadas sin resolver.",
   "render.scene_scope_details": "Alcance de la composición",
-  "render.scene_stages": "Escenarios",
   "render.search_appearances": "Buscar {count} aspectos",
   "render.setup_legacy_environment": "Esta configuración antigua usa rotación o intensidad de entorno heredadas. Se conservan esos valores; conviértelos explícitamente antes de guardar un trabajo de imagen completo.",
   "render.setup_name": "Nombre de configuración",

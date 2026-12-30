@@ -3391,7 +3391,6 @@
   "render.scene_review": "Feloldás és áttekintés",
   "render.scene_review_help": "Az alkalmazás előtt tekintse át a teljes natív kompozíciót. A nem kötött, speciális JELENET-specifikációk nem kerülnek helyettesítésre.",
   "render.scene_scope_details": "A kompozíció hatóköre",
-  "render.scene_stages": "Szakaszok",
   "render.search_appearances": "Keresés {count} megjelenés között",
   "render.setup_legacy_environment": "Ez a régebbi beállítás örökölt környezetforgatást vagy -intenzitást használ. Ezek az értékek megmaradnak; teljes képfeladat mentése előtt kifejezetten alakítsa át őket.",
   "render.setup_name": "Beállítás neve",

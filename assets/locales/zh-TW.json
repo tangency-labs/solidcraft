@@ -4725,7 +4725,6 @@
   "render.scene_review": "解析並審閱",
   "render.scene_review_help": "應用前請審閱完整原生組合；不會替換為未綁定的高級 SCENE 規格。",
   "render.scene_scope_details": "組合範圍",
-  "render.scene_stages": "階段",
   "render.search_appearances": "搜索 {count} 種外觀",
   "render.setup_legacy_environment": "此舊設置使用舊版環境旋轉或強度。這些值會保留；儲存完整圖像任務前，請明確轉換它們。",
   "render.setup_name": "設置名稱",

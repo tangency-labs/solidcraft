@@ -6075,7 +6075,6 @@
   "render.scene_review": "解析并审阅",
   "render.scene_review_help": "应用前请审阅完整原生组合；不会替换为未绑定的高级 SCENE 规格。",
   "render.scene_scope_details": "组合范围",
-  "render.scene_stages": "阶段",
   "render.search_appearances": "搜索 {count} 种外观",
   "render.setup_legacy_environment": "此旧设置使用旧版环境旋转或强度。这些值会保留；保存完整图像任务前，请明确转换它们。",
   "render.setup_name": "设置名称",

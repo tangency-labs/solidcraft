@@ -3391,7 +3391,6 @@
   "render.scene_review": "Proses dan tinjau",
   "render.scene_review_help": "Tinjau komposisi native secara lengkap sebelum menerapkan. Spesifikasi SCENE lanjutan yang tidak terikat tidak digantikan.",
   "render.scene_scope_details": "Cakupan komposisi",
-  "render.scene_stages": "Tahapan",
   "render.search_appearances": "Cari di {count} tampilan",
   "render.setup_legacy_environment": "Setup lama ini memakai rotasi atau intensitas lingkungan versi lama. Nilai tersebut dipertahankan; konversikan secara eksplisit sebelum menyimpan tugas gambar penuh.",
   "render.setup_name": "Nama setup",

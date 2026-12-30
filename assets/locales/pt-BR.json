@@ -6111,7 +6111,6 @@
   "render.scene_review": "Resolver e revisar",
   "render.scene_review_help": "Revise a composição nativa completa antes de aplicar. Especificações avançadas de CENA não vinculadas não são substituídas.",
   "render.scene_scope_details": "Escopo da composição",
-  "render.scene_stages": "Palcos",
   "render.search_appearances": "Pesquisar {count} aparências",
   "render.setup_legacy_environment": "Esta configuração mais antiga usa a rotação ou a intensidade de ambiente antigas. Esses valores são mantidos; converta-os explicitamente antes de salvar um trabalho de imagem completo.",
   "render.setup_name": "Nome da configuração",

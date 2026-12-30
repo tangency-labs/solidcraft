@@ -3401,7 +3401,6 @@
   "render.scene_review": "Avklar og gjennomgå",
   "render.scene_review_help": "Gå gjennom hele den innebygde komposisjonen før du bruker den. Ubundne avanserte SCENE-spesifikasjoner erstattes ikke.",
   "render.scene_scope_details": "Komposisjonens omfang",
-  "render.scene_stages": "Trinn",
   "render.search_appearances": "Søk i {count} utseender",
   "render.setup_legacy_environment": "Dette eldre oppsettet bruker utdatert rotasjon eller intensitet for omgivelsen. Disse verdiene beholdes; konverter dem eksplisitt før du lagrer en full bildejobb.",
   "render.setup_name": "Oppsettsnavn",

@@ -3391,7 +3391,6 @@
   "render.scene_review": "Selesaikan dan tinjau",
   "render.scene_review_help": "Tinjau komposisi natif yang lengkap sebelum menggunakan. Spesifikasi SCENE lanjutan yang tidak terikat tidak digantikan.",
   "render.scene_scope_details": "Skop komposisi",
-  "render.scene_stages": "Peringkat",
   "render.search_appearances": "Cari {count} penampilan",
   "render.setup_legacy_environment": "Persediaan lama ini menggunakan putaran atau keamatan persekitaran warisan. Nilai itu dikekalkan; tukarkannya secara eksplisit sebelum menyimpan kerja imej penuh.",
   "render.setup_name": "Nama persediaan",

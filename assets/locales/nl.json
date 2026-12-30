@@ -3408,7 +3408,6 @@
   "render.scene_review": "Uitwerken en beoordelen",
   "render.scene_review_help": "Bekijk de volledige native compositie voordat je toepast. Niet-gekoppelde geavanceerde SCENE-specificaties worden niet door een alternatief vervangen.",
   "render.scene_scope_details": "Reikwijdte van de compositie",
-  "render.scene_stages": "Fasen",
   "render.search_appearances": "Zoeken in {count} uiterlijken",
   "render.setup_legacy_environment": "Deze oudere opstelling gebruikt verouderde omgevingsrotatie of -intensiteit. Die waarden blijven behouden; converteer ze expliciet voordat je een volledige afbeeldingstaak opslaat.",
   "render.setup_name": "Naam van opstelling",

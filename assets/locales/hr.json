@@ -3389,7 +3389,6 @@
   "render.scene_review": "Razriješi i pregledaj",
   "render.scene_review_help": "Pregledajte potpunu izvornu kompoziciju prije primjene. Nevezane napredne SCENE specifikacije ne zamjenjuju se.",
   "render.scene_scope_details": "Opseg kompozicije",
-  "render.scene_stages": "Faze",
   "render.search_appearances": "Pretraži izglede ({count})",
   "render.setup_legacy_environment": "Ova starija postavka koristi naslijeđenu rotaciju ili intenzitet okruženja. Te vrijednosti zadržavaju se; izričito ih pretvorite prije spremanja punog posla slike.",
   "render.setup_name": "Naziv postavke",

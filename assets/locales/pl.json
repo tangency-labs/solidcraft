@@ -5002,7 +5002,6 @@
   "render.scene_review": "Rozwiąż i przejrzyj",
   "render.scene_review_help": "Przed zastosowaniem przejrzyj całą natywną kompozycję. Niepowiązane zaawansowane specyfikacje SCENE nie są podstawiane.",
   "render.scene_scope_details": "Zakres kompozycji",
-  "render.scene_stages": "Scenografie",
   "render.search_appearances": "Szukaj w wyglądach ({count})",
   "render.setup_legacy_environment": "Te starsze ustawienia używają dawnego obrotu lub natężenia otoczenia. Wartości te zostają zachowane; przed zapisaniem pełnego zadania obrazu przekonwertuj je jawnie.",
   "render.setup_name": "Nazwa ustawień",

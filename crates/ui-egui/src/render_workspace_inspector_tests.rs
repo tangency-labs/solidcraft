@@ -4908,7 +4908,7 @@ fn render_start_after_render_camera_set_uses_set_camera_not_fit_in_desktop_windo
 /// The filled buttons painted at `target`, in the theme's accent.
 fn filled_at(h: &Harness, target: &str) -> usize {
     let area = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("no {target}"));
-    let accent = crate::theme::Tokens::get().form_primary;
+    let accent = solidcraft_theme::Tokens::get().form_primary;
     let mut found = 0;
     for clipped in &h.shapes {
         crate::test_support::each_shape(&clipped.shape, &mut |shape| {

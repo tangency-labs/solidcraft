@@ -6075,7 +6075,6 @@
   "render.scene_review": "Resoldre i revisar",
   "render.scene_review_help": "Reviseu la composició nativa completa abans d'aplicar. Les especificacions SCENE avançades sense vincular no se substitueixen.",
   "render.scene_scope_details": "Abast de la composició",
-  "render.scene_stages": "Escenaris",
   "render.search_appearances": "Cercar entre {count} aparences",
   "render.setup_legacy_environment": "Aquesta configuració antiga fa servir rotació o intensitat d'entorn heretades. Aquests valors es conserven; convertiu-los explícitament abans de desar un treball d'imatge complet.",
   "render.setup_name": "Nom de la configuració",

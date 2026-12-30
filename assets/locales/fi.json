@@ -5214,7 +5214,6 @@
   "render.scene_review": "Ratkaise ja tarkista",
   "render.scene_review_help": "Tarkista koko alkuperäinen koostumus ennen käyttöönottoa. Sitomattomia edistyneitä SCENE-määrityksiä ei korvata.",
   "render.scene_scope_details": "Koostumuksen laajuus",
-  "render.scene_stages": "Näyttämöt",
   "render.search_appearances": "Hae {count} ulkoasusta",
   "render.setup_legacy_environment": "Tämä vanhempi asetelma käyttää vanhaa ympäristön kiertoa tai voimakkuutta. Arvot säilytetään; muunna ne erikseen ennen täyden kuvatyön tallentamista.",
   "render.setup_name": "Asetelman nimi",

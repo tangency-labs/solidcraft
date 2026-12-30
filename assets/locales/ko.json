@@ -6049,7 +6049,6 @@
   "render.scene_review": "해결 및 검토",
   "render.scene_review_help": "적용하기 전에 전체 네이티브 구성을 검토하세요. 연결되지 않은 고급 SCENE 사양은 대체되지 않습니다.",
   "render.scene_scope_details": "구성 범위",
-  "render.scene_stages": "단계",
   "render.search_appearances": "외관 {count}개 검색",
   "render.setup_legacy_environment": "이 이전 설정은 레거시 환경 회전이나 강도를 사용합니다. 그 값은 유지되며, 전체 이미지 작업을 저장하기 전에 명시적으로 변환하세요.",
   "render.setup_name": "설정 이름",

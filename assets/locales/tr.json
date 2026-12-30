@@ -6075,7 +6075,6 @@
   "render.scene_review": "Çöz ve incele",
   "render.scene_review_help": "Uygulamadan önce tam yerli kompozisyonu inceleyin. Bağlanmamış gelişmiş SCENE özellikleri ikame edilmez.",
   "render.scene_scope_details": "Kompozisyon kapsama alanı",
-  "render.scene_stages": "Aşamalar",
   "render.search_appearances": "{count} görünümde ara",
   "render.setup_legacy_environment": "Bu eski kurulum, eski ortam dönüşü veya şiddeti kullanıyor. O değerler korunur; tam bir görüntü işi kaydetmeden önce onları açıkça dönüştürün.",
   "render.setup_name": "Kurulumun adı",

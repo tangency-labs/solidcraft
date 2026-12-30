@@ -6075,7 +6075,6 @@
   "render.scene_review": "Atrisināt un pārskatīt",
   "render.scene_review_help": "Pārskatiet visu iebūvēto kompozīciju pirms lietošanas. Nepiesaistītas papildu SCENE specifikācijas netiek aizstātas.",
   "render.scene_scope_details": "Kompozīcijas tvērums",
-  "render.scene_stages": "Posmi",
   "render.search_appearances": "Meklēt {count} izskatos",
   "render.setup_legacy_environment": "Šis vecākais iestatījums izmanto novecojušu vides pagriezienu vai intensitāti. Šīs vērtības tiek saglabātas; skaidri pārveidojiet tās, pirms saglabājat pilnu attēla uzdevumu.",
   "render.setup_name": "Iestatījuma nosaukums",

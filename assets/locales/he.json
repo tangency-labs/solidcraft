@@ -6075,7 +6075,6 @@
   "render.scene_review": "פתרון וסקירה",
   "render.scene_review_help": "יש לסקור את הקומפוזיציה המקורית המלאה לפני ההחלה. מפרטי SCENE מתקדמים שאינם מקושרים אינם מוחלפים.",
   "render.scene_scope_details": "היקף הקומפוזיציה",
-  "render.scene_stages": "שלבים",
   "render.search_appearances": "חפש בין {count} מראות",
   "render.setup_legacy_environment": "הגדרה ישנה זו משתמשת בסיבוב או בעוצמה ישנים של הסביבה. הערכים האלה נשמרים; יש להמיר אותם במפורש לפני שמירת משימת תמונה מלאה.",
   "render.setup_name": "שם ההגדרה",

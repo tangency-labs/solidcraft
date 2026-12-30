@@ -6075,7 +6075,6 @@
   "render.scene_review": "رسیدگی و بازبینی",
   "render.scene_review_help": "پیش از اعمال، ترکیب بومی کامل را بازبینی کنید. مشخصات پیشرفتهٔ SCENE که متصل نشده‌اند جایگزین نمی‌شوند.",
   "render.scene_scope_details": "دامنهٔ ترکیب",
-  "render.scene_stages": "صحنه‌ها",
   "render.search_appearances": "جست‌وجوی {count} ظاهر",
   "render.setup_legacy_environment": "این چیدمان قدیمی از چرخش یا شدت قدیمی محیط استفاده می‌کند. آن مقادیر حفظ می‌شوند؛ پیش از ذخیرهٔ کار کامل تصویر، صریحاً آن‌ها را تبدیل کنید.",
   "render.setup_name": "نام چیدمان",

@@ -6075,7 +6075,6 @@
   "render.scene_review": "Résoudre et examiner",
   "render.scene_review_help": "Examinez la composition native complète avant d’appliquer. Les spécifications SCENE avancées non liées ne sont pas substituées.",
   "render.scene_scope_details": "Portée de la composition",
-  "render.scene_stages": "Étapes",
   "render.search_appearances": "Rechercher parmi {count} apparences",
   "render.setup_legacy_environment": "Ce préréglage ancien utilise une rotation ou une intensité d’environnement héritée. Ces valeurs sont conservées ; convertissez-les explicitement avant d’enregistrer une tâche d’image complète.",
   "render.setup_name": "Nom du préréglage",

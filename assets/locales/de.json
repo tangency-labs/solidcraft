@@ -6021,7 +6021,6 @@
   "render.scene_review": "Auflösen und prüfen",
   "render.scene_review_help": "Prüfen Sie die vollständige native Zusammenstellung, bevor Sie sie anwenden. Nicht zugeordnete erweiterte SCENE-Spezifikationen werden nicht ersetzt.",
   "render.scene_scope_details": "Umfang der Zusammenstellung",
-  "render.scene_stages": "Phasen",
   "render.search_appearances": "{count} Erscheinungsbilder durchsuchen",
   "render.setup_legacy_environment": "Dieses ältere Setup verwendet eine veraltete Umgebungsdrehung oder -intensität. Diese Werte bleiben erhalten; wandeln Sie sie ausdrücklich um, bevor Sie einen vollständigen Bildauftrag speichern.",
   "render.setup_name": "Name des Setups",

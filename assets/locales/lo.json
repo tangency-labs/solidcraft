@@ -3110,7 +3110,6 @@
   "render.scene_review": "ແກ້ໄຂ ແລະ ກວດສອບ",
   "render.scene_review_help": "ກວດສອບອົງປະກອບຕົ້ນສະບັບທັງໝົດກ່ອນນຳໃຊ້. ການກຳນົດ SCENE ຂັ້ນສູງທີ່ບໍ່ໄດ້ຜູກມັດຈະບໍ່ຖືກປ່ຽນແທນ.",
   "render.scene_scope_details": "ຂອບເຂດອົງປະກອບ",
-  "render.scene_stages": "ສາກ",
   "render.search_appearances": "ຄົ້ນຫາຈາກ {count} ຮູບລັກສະນະ",
   "render.setup_legacy_environment": "ການຈັດຕັ້ງລຸ້ນເກົ່ານີ້ໃຊ້ການໝູນ ຫຼື ຄວາມເຂັ້ມສະພາບແວດລ້ອມແບບເກົ່າ. ຄ່າຍັງຖືກຮັກສາໄວ້; ປ່ຽນຄ່າຕ່າງຫາກກ່ອນບັນທຶກວຽກຮູບພາບເຕັມ.",
   "render.setup_name": "ຊື່ການຈັດຕັ້ງ",

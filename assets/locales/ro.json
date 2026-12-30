@@ -3391,7 +3391,6 @@
   "render.scene_review": "Rezolvă și revizuiește",
   "render.scene_review_help": "Revizuiți compoziția nativă completă înainte de aplicare. Specificațiile avansate SCENE neasociate nu sunt substituite.",
   "render.scene_scope_details": "Domeniul compoziției",
-  "render.scene_stages": "Etape",
   "render.search_appearances": "Caută aspecte ({count})",
   "render.setup_legacy_environment": "Această configurație mai veche folosește rotația sau intensitatea mediului în format vechi. Valorile sunt păstrate; convertiți-le explicit înainte de a salva o lucrare completă de imagine.",
   "render.setup_name": "Numele configurării",

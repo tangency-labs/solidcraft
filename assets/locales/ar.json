@@ -6075,7 +6075,6 @@
   "render.scene_review": "الحل والمراجعة",
   "render.scene_review_help": "راجع التركيب الأصلي الكامل قبل التطبيق. لا تُستبدل مواصفات SCENE المتقدمة غير المربوطة.",
   "render.scene_scope_details": "نطاق التركيب",
-  "render.scene_stages": "المراحل",
   "render.search_appearances": "ابحث في {count} مظهرًا",
   "render.setup_legacy_environment": "يستخدم هذا الإعداد الأقدم دورانًا أو شدة قديمة للبيئة. يُحتفظ بتلك القيم؛ حوّلها صراحةً قبل حفظ مهمة صورة كاملة.",
   "render.setup_name": "اسم الإعداد",

@@ -6075,7 +6075,6 @@
   "render.scene_review": "Xử lý và xem xét",
   "render.scene_review_help": "Xem xét toàn bộ tổ hợp gốc trước khi áp dụng. Không tự động thay thế bằng các thông số kỹ thuật SCENE nâng cao chưa liên kết.",
   "render.scene_scope_details": "Phạm vi tổ hợp",
-  "render.scene_stages": "Giai đoạn",
   "render.search_appearances": "Tìm trong {count} diện mạo",
   "render.setup_legacy_environment": "Thiết lập cũ này sử dụng góc xoay hoặc cường độ môi trường kiểu cũ. Các giá trị đó được giữ lại; hãy chủ động chuyển đổi trước khi lưu toàn bộ tác vụ hình ảnh.",
   "render.setup_name": "Tên thiết lập",

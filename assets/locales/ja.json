@@ -6075,7 +6075,6 @@
   "render.scene_review": "解決して確認",
   "render.scene_review_help": "適用前にネイティブ構成の全体を確認してください。未接続の高度なSCENE仕様への暗黙の置換はありません。",
   "render.scene_scope_details": "構成の範囲",
-  "render.scene_stages": "ステージ",
   "render.search_appearances": "{count} 件の外観を検索",
   "render.setup_legacy_environment": "この旧設定には従来の環境回転または強度が含まれています。値は保持されます。画像ジョブ全体を保存する前に明示的に変換してください。",
   "render.setup_name": "セットアップ名",

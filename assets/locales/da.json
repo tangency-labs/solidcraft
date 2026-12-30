@@ -3390,7 +3390,6 @@
   "render.scene_review": "Afklar og gennemgå",
   "render.scene_review_help": "Gennemgå hele den indbyggede komposition, før den anvendes. Ubundne avancerede SCENE-specifikationer erstattes ikke.",
   "render.scene_scope_details": "Kompositionens omfang",
-  "render.scene_stages": "Kulisser",
   "render.search_appearances": "Søg i {count} udseender",
   "render.setup_legacy_environment": "Denne ældre opsætning bruger ældre omgivelsesrotation eller -intensitet. Værdierne bevares; konvertér dem udtrykkeligt, før du gemmer et fuldt billedjob.",
   "render.setup_name": "Opsætningsnavn",

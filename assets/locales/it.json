@@ -4012,7 +4012,6 @@
   "render.scene_review": "Risolvi ed esamina",
   "render.scene_review_help": "Esamina la composizione nativa completa prima di applicarla. Le specifiche SCENE avanzate non associate non vengono sostituite.",
   "render.scene_scope_details": "Ambito della composizione",
-  "render.scene_stages": "Fasi",
   "render.search_appearances": "Cerca tra {count} aspetti",
   "render.setup_legacy_environment": "Questa impostazione precedente usa la rotazione o l'intensità dell'ambiente nel formato obsoleto. Questi valori vengono conservati; convertili esplicitamente prima di salvare un lavoro immagine completo.",
   "render.setup_name": "Nome dell'impostazione",

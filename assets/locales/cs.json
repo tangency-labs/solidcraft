@@ -5466,7 +5466,6 @@
   "render.scene_review": "Vyřešit a zkontrolovat",
   "render.scene_review_help": "Před použitím zkontrolujte celou nativní kompozici. Nenavázané pokročilé specifikace SCENE se nedosazují.",
   "render.scene_scope_details": "Rozsah kompozice",
-  "render.scene_stages": "Fáze",
   "render.search_appearances": "Hledat mezi {count} vzhledy",
   "render.setup_legacy_environment": "Toto starší nastavení používá zastaralé natočení nebo intenzitu prostředí. Tyto hodnoty zůstávají zachovány; před uložením úplné úlohy obrazu je výslovně převeďte.",
   "render.setup_name": "Název nastavení",
