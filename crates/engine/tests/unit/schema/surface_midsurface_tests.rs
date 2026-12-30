@@ -2357,7 +2357,9 @@ fn a_round_and_a_freeform_wall_turn_to_the_side_saved() {
         assert!(sides.len() == 1 && made.len() == 1 && (made[0] || what == "bowl"), "{what}: {sides:?} {made:?}");
         let other = if sides == ["first"] { "second" } else { "first" };
         let turned = reopened_with(&s, &json!([other]));
-        assert_eq!((outward(&turned), halfway_warning(&turned).as_str()), (vec![!made[0]], ""), "{what}");
+        assert_eq!(outward(&turned), vec![!made[0]], "{what}");
+        // A freeform wall's sheet always tells how near it lies to the true mid-surface.
+        assert!(!halfway_warning(&turned).contains("saved"), "{what}: {}", halfway_warning(&turned));
     }
 }
 
@@ -2402,6 +2404,12 @@ fn sides_that_contradict_each_other_are_said() {
             }
         });
         assert_eq!((faces_up(&twice, 1.0), halfway_warning(&twice).contains("is there twice")), (up, contradict), "{again}");
+        // An edit down to the pair as it is there the second time keeps the side shown.
+        let mut twice = twice;
+        let points = twice.doc.find_feature("Halfway").map(|f| f.kind.face_points()).unwrap_or_default();
+        let faces: Vec<[f64; 3]> = points[4..].iter().map(|p| [p.x, p.y, p.z]).collect();
+        twice.execute("timeline.edit", &json!({"feature": "Halfway", "set": {"faces": faces}})).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(faces_up(&twice, 1.0), up, "{again}, once");
     }
 }
 
