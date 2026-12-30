@@ -10198,6 +10198,9 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
             "size_by",
             "coil_height",
             "height_measure",
+            "closed_start",
+            "closed_end",
+            "ground_ends",
         ],
         _ => &[],
     }
@@ -14710,7 +14713,24 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // Keep the primitive section in the dialog while a sketch supplies the profile. The
             // dialog has no end cut control to clear one an edited coil kept.
-            if coil_profile && matches!(k.as_str(), "diameter" | "section_size" | "section" | "section_position" | "start_angle" | "end_cut") {
+            if coil_profile
+                && matches!(
+                    k.as_str(),
+                    "diameter"
+                        | "section_size"
+                        | "section"
+                        | "section_position"
+                        | "start_angle"
+                        | "end_cut"
+                        | "closed_start"
+                        | "closed_end"
+                        | "ground_ends"
+                )
+            {
+                continue;
+            }
+            // Ground ends are the closed ends' own: none without closed turns.
+            if cmd == "solid.coil" && k == "ground_ends" && !dense::coil_has_closed_ends(&d.extra) {
                 continue;
             }
             m.entry(k.clone()).or_insert_with(|| v.clone());
@@ -17470,6 +17490,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             start_angle,
             clockwise,
             end_cut,
+            closed_start,
+            closed_end,
+            ground_ends,
             sizing,
             operation,
             targets: _,
@@ -17571,6 +17594,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             if *end_cut == solidcraft_engine::doc::CoilEndCut::Square {
                 d.extra.insert("end_cut".into(), json!("square"));
+            }
+            for (key, turns) in [("closed_start", closed_start), ("closed_end", closed_end)] {
+                if let Some(turns) = turns {
+                    d.extra.insert(key.into(), json!(turns.to_string()));
+                }
+            }
+            if *ground_ends {
+                d.extra.insert("ground_ends".into(), json!(true));
             }
             // The way it was sized: the Size by mode, the height as typed and the measure, so
             // editing reopens it as it was made (#31021). A record the coil has left since (its own

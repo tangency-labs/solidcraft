@@ -28598,6 +28598,9 @@ fn feature_tools_with_constructor(
             start_angle,
             clockwise,
             end_cut,
+            closed_start,
+            closed_end,
+            ground_ends,
             sketch,
             profiles,
             ..
@@ -28691,6 +28694,16 @@ fn feature_tools_with_constructor(
             let k = if *reversed { -k } else { k };
             let p = val(vals, pitch, Kind::Length)?;
             let n = val(vals, turns, Kind::Unitless)?;
+            let closed_turns = |e: &Option<crate::Expr>| e.as_ref().map_or(Ok(0.0), |e| val(vals, e, Kind::Unitless));
+            let closed = crate::coil_ends::ClosedTurns { start: closed_turns(closed_start)?, end: closed_turns(closed_end)? };
+            if !closed.is_none() && (sketch.is_some() || !matches!(end_cut, crate::CoilEndCut::Axial)) {
+                return Err(DocError::Invalid(
+                    "closed turns need a coil with a section of its own and axial ends: they do not go with a `sketch` or a square `end_cut`".into(),
+                ));
+            }
+            if *ground_ends && closed.is_none() {
+                return Err(DocError::Invalid("ground ends need closed turns at an end: give the coil closed turns".into()));
+            }
             if sketch.is_some()
                 && (diameter.is_some()
                     || section_size.is_some()
@@ -28803,10 +28816,33 @@ fn feature_tools_with_constructor(
                 }
             };
             let region = Region2 { outer, holes: Vec::new() };
-            let body = kernel::sweep_helix(&plane, &region, *base, axis, pitch, n).map_err(|e| coil_sweep_error(e, n))?;
+            let body = if closed.is_none() {
+                kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)
+            } else {
+                // The pitch along the turns climbs along the axis whichever way the coil turns.
+                let turned = if *clockwise { -1.0 } else { 1.0 };
+                let pitches: Vec<_> = closed.pitches(n, p, s)?.into_iter().map(|(turn, pitch)| (turn, turned * pitch)).collect();
+                kernel::sweep_helix_pitches(&plane, &region, *base, axis, n, &pitches)
+            };
+            let body = body.map_err(|e| coil_sweep_error(e, n))?;
             // Its ends are `start` and `end`, as a sweep's are; its sides, drawn from no sketch,
             // stay named from geometry (#19178).
-            let coil = if own_body { crate::lineage::ProfileRoles::swept(None, Some(&region)).tool(body, None) } else { Traced::unnamed(body) };
+            let roles = crate::lineage::ProfileRoles::swept(None, Some(&region));
+            let mut coil = if own_body { roles.tool(body, None) } else { Traced::unnamed(body) };
+            if *ground_ends {
+                // Each closed end is cut flat across the axis: the bottom one keeps what is above
+                // its plane, the top one what is below. The section's plane holds the axis (closed
+                // ends are axial), so its normal lies in the flat.
+                let level = crate::coil_ends::GROUND_LEVEL * s;
+                let top = closed.climb(n, p, s) - level;
+                for (turns, level, above, cap) in [(closed.start, level, true, "bottom"), (closed.end, top, false, "top")] {
+                    if turns > 0.0 {
+                        let flat = Plane { origin: *base + k * level, x, y: -plane.normal() };
+                        coil = half_space_traced(&coil, &flat, above, cap)?
+                            .ok_or_else(|| DocError::Invalid("grinding the coil's ends leaves nothing of it".into()))?;
+                    }
+                }
+            }
             Ok(vec![coil.with_recipe(tool_recipe_in(doc, f, vals, st))])
         }
         FeatureKind::Loft {

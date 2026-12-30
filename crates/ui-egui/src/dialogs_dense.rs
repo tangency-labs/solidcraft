@@ -2170,7 +2170,55 @@ fn coil_section_rows(host: &mut impl ToolBody, extra: &mut serde_json::Map<Strin
             extra.insert("start_angle".into(), json!(angle));
         }
     }
+    coil_closed_rows(host, extra) || enter
+}
+
+/// Whether a Coil dialog's options ask for closed turns at either end: a count that is not a plain 0.
+pub(crate) fn coil_has_closed_ends(extra: &serde_json::Map<String, Value>) -> bool {
+    ["closed_start", "closed_end"]
+        .iter()
+        .any(|key| extra.get(*key).and_then(Value::as_str).is_some_and(|turns| !turns.trim().is_empty() && parse_number(turns.trim()) != Some(0.0)))
+}
+
+/// The primitive coil's closed end turns, how many at each end, and with any, whether those ends are
+/// ground flat. Counts of 0 stay out of the parameters. A coil made with square ends, which only a
+/// command sets, takes none.
+fn coil_closed_rows(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) -> bool {
+    if extra.get("end_cut").and_then(Value::as_str) == Some("square") {
+        return false;
+    }
+    let mut enter = false;
+    for (key, label) in [("closed_start", "ui.coil_closed_start"), ("closed_end", "ui.coil_closed_end")] {
+        let mut turns = extra.get(key).and_then(Value::as_str).unwrap_or("0").to_string();
+        let before = turns.clone();
+        enter |= render(host, [Field::step(key, label, &mut turns, "0", "1", &closed_turns_step).with_help(tr!("ui.coil_closed_tip"))]);
+        if turns != before {
+            if turns.trim() == "0" {
+                extra.remove(key);
+            } else {
+                extra.insert(key.into(), json!(turns));
+            }
+        }
+    }
+    if coil_has_closed_ends(extra) {
+        let mut ground = extra.get("ground_ends").and_then(Value::as_bool).unwrap_or(false);
+        let before = ground;
+        render(host, [Field::toggle("ground_ends", "ui.coil_ground_ends", &mut ground).with_help(tr!("ui.coil_ground_tip"))]);
+        if ground != before {
+            if ground {
+                extra.insert("ground_ends".into(), json!(true));
+            } else {
+                extra.remove("ground_ends");
+            }
+        }
+    }
     enter
+}
+
+/// A count of closed turns an arrow steps by one, never below 0; an expression is left as typed.
+fn closed_turns_step(text: &str, delta: i64) -> Option<String> {
+    let next = parse_number(text.trim())? + delta as f64;
+    (next >= 0.0).then(|| next.to_string())
 }
 
 /// An angle text field stepped by `delta` arrows of `step_deg`: a plain number moves and keeps

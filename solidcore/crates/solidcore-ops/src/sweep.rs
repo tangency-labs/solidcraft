@@ -4339,6 +4339,16 @@ pub enum ScrewWalls {
     Joined,
 }
 
+impl ScrewWalls {
+    /// The kernel's name for it.
+    const fn kernel(self) -> screw::Walls {
+        match self {
+            Self::Pieces => screw::Walls::Pieces,
+            Self::Joined => screw::Walls::Joined,
+        }
+    }
+}
+
 /// The options of [`screw_sweep_with`].
 #[derive(Debug, Clone, Copy)]
 pub struct ScrewSweepOptions<'a> {
@@ -4409,6 +4419,59 @@ pub fn screw_sweep_faces_with(
     Ok((body, curves))
 }
 
+/// A screw sweep whose pitch changes along its turns: a spring with closed end turns. `pitches`
+/// are `(turn, pitch)` pairs, turns ascending within `[0, turns]`, pitches all of one sign; the
+/// pitch is linear between them and held before the first and after the last, so the walls run
+/// on tangent where it starts or stops changing. The turns may not meet: every pitch must exceed
+/// the section's height along the axis. Entry `i` of the list beside the body is the index into
+/// `profile` of the curve that face `i` of its record is a wall of, `None` for a cap, as
+/// [`screw_sweep_faces_with`] gives them.
+///
+/// # Errors
+/// Those of [`screw_sweep`]; [`Error::Refused`] for a law out of range or turns that meet.
+pub fn screw_sweep_pitches(
+    profile: &[Curve],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    turns: f64,
+    pitches: &[(f64, f64)],
+    tolerance: f64,
+    walls: ScrewWalls,
+) -> Result<(Body, Vec<Option<usize>>)> {
+    const CALL: &str = "screw_sweep_pitches";
+    let ok = coord_ok(&origin)
+        && turns.is_finite()
+        && (1e-3..=SCREW_MAX_TURNS).contains(&turns)
+        && tolerance.is_finite()
+        && (1e-6..1e3).contains(&tolerance)
+        && (1..=SCREW_MAX_LAW).contains(&pitches.len())
+        && pitches.iter().all(|(t, p)| t.is_finite() && p.is_finite());
+    if !ok {
+        return Err(Error::Argument);
+    }
+    let built = run(CALL, |k| {
+        let made = parsed!(parse(k, profile));
+        let built = screw::screw_sweep_pitches(
+            k,
+            &made.curves,
+            v3(origin),
+            v3(axis),
+            turns,
+            pitches,
+            tolerance,
+            walls.kernel(),
+        );
+        match built {
+            Ok(swept) => Ok(finish_closed(k, swept.brep, Expect::SOLID)?.map(|b| (b, swept.walls))),
+            Err(e) => Ok(Err(status(e))),
+        }
+    })?;
+    let (brep, walls) = built?;
+    let body = Body::new(brep);
+    let curves = body.with_record(CALL, |_, _, order| Ok(wall_curves(&order.faces, &walls)))??;
+    Ok((body, curves))
+}
+
 /// The call's name: the radial sweep's with a law, the screw sweep's without.
 fn screw_call(options: &ScrewSweepOptions<'_>) -> &'static str {
     if options.law.is_some() {
@@ -4458,10 +4521,7 @@ fn screw_swept(
         }
     }
     let call = screw_call(options);
-    let walls = match walls {
-        ScrewWalls::Pieces => screw::Walls::Pieces,
-        ScrewWalls::Joined => screw::Walls::Joined,
-    };
+    let walls = walls.kernel();
     let built = run(call, |k| {
         let made = parsed!(parse(k, profile));
         let built = screw::screw_sweep_with_walls(

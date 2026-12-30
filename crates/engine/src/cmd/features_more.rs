@@ -2,6 +2,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_doc::coil_ends::{CLOSED_PITCH, ClosedTurns, GROUND_LEVEL};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{AlignFrame, FeatureKind, RibEndMode, RibGrowth};
 use solidcraft_doc::{BodyName, Expr, SketchId};
@@ -44,6 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "diameter (optional when axis is a circular edge, a cylinder face or a flat end face with a round outline: it then follows that circle); two of revolutions (or turns), height, pitch; height_measure?: center_line|overall (what height measures: the helix's centre line, the default, or end to end; overall with square ends needs pitch); section_size (a circle's diameter, a square's or an equilateral triangle's side); section?: circular|square|triangle (a triangle points at the axis); section_position?: inside|center|outside; \
          base?: [x,y,z] (numbers in mm or length expressions; default: the origin); axis?: X|Y|Z|[x,y,z]|revolve axis reference|{face: [x,y,z]} on a flat end face (the coil starts at the face's centre, or its round outline's, and grows along its outward normal; reversed grows into the body) (default Z; use {type: sketch_axis, axis: x|y} for the profile sketch's axis; picked references supply their base and stay linked); start_angle?; clockwise?: bool; reversed?: bool (grow against the axis; the hand set by clockwise is kept); \
          end_cut?: axial|square (the wire's ends in a plane through the axis, the default, or square to the wire); \
+         closed_start?, closed_end?: number (closed end turns, counted among the revolutions: that many turns at that end climb only the section size and a hundredth, so they lie against each other, and over the turn beside them the pitch grows to `pitch`; default 0; need a pitch greater than that, axial ends and no `sketch`; `height` counts them), ground_ends?: bool (each closed end cut flat across the axis, a quarter of the section left at the tip; default false); \
          sketch? (a sketch; its plane is the section plane, so its placement sets the radius and start phase), profiles? (default: all; one closed profile without holes); \
          operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false), targets?",
         feature_common_doc!(all_bodies_touched),
@@ -105,7 +107,11 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let profile_mode = given("sketch");
     if profile_mode {
-        if let Some(k) = ["diameter", "section_size", "section", "section_position", "start_angle", "end_cut"].into_iter().find(|k| given(k)) {
+        if let Some(k) =
+            ["diameter", "section_size", "section", "section_position", "start_angle", "end_cut", "closed_start", "closed_end", "ground_ends"]
+                .into_iter()
+                .find(|k| given(k))
+        {
             return Err(bad(cmd, format!("`{k}` does not apply with `sketch`: the section comes from the sketch")));
         }
     } else if given("profiles") {
@@ -166,6 +172,24 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             check_expr(s, value, kind, cmd, what)?;
         }
     }
+    // Closed end turns climb less than the pitch, which the height counts.
+    let closed_start = closed_turns(s, p, "closed_start", cmd)?;
+    let closed_end = closed_turns(s, p, "closed_end", cmd)?;
+    let ground_ends = bool_(p, "ground_ends").unwrap_or(false);
+    let has_closed = closed_start.is_some() || closed_end.is_some();
+    if has_closed && str_(p, "end_cut").is_some_and(|c| c.eq_ignore_ascii_case("square")) {
+        return Err(bad(cmd, "`closed_start` and `closed_end` need axial ends: they do not go with `end_cut: square`"));
+    }
+    if ground_ends && !has_closed {
+        return Err(bad(cmd, "`ground_ends` needs closed turns at an end: give `closed_start` or `closed_end`"));
+    }
+    let closed_size = if has_closed {
+        let size = req_expr(cmd, p, "section_size")?;
+        check_expr(s, &size, Kind::Length, cmd, "section_size")?;
+        Some(size)
+    } else {
+        None
+    };
     // The height as typed and which of the three were given, kept with the feature so an edit
     // reopens the coil as it was sized (#31021); the overall measure works the height out below.
     let (typed_height, has_turns, has_pitch) = (height.clone(), turns.is_some(), pitch.is_some());
@@ -183,27 +207,45 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             built_length(s, &s.doc.with_design_unit(h, Kind::Length)),
             built_length(s, &s.doc.with_design_unit(pt, Kind::Length)),
         )
-        && (n * pt - h).abs() > 1e-6 * h.abs().max((n * pt).abs()).max(1e-9)
+        && let Some(climb) = coil_climb(s, n, pt, closed_size.as_ref(), [&closed_start, &closed_end])
+        && (climb - h).abs() > 1e-6 * h.abs().max(climb.abs()).max(1e-9)
     {
+        let less = if has_closed { ", less what the closed turns climb short of it," } else { "" };
         return Err(bad(
             cmd,
             format!(
-                "`revolutions` {n} times `pitch` {pt} mm is {} mm, not the `height` {h} mm: give two of `revolutions`, `height` and `pitch`",
-                n * pt
+                "`revolutions` {n} times `pitch` {pt} mm{less} is {climb} mm, not the `height` {h} mm: give two of `revolutions`, `height` and `pitch`"
             ),
         ));
     }
+    // The turns that climb as closed ones do, and how far they climb.
+    let closed_climb = closed_size.as_ref().map(|size| {
+        let text = |e: &Option<Expr>| e.as_ref().map_or_else(|| "0".to_owned(), |e| solidcraft_doc::expr::without_formula_marker(e).to_string());
+        let closed = ClosedTurns::closed_text(&text(&closed_start), &text(&closed_end));
+        let [size] = length_operands(s, [(size, &unit)]);
+        let climbed = format!("{CLOSED_PITCH} * ({size}) * {closed}");
+        (closed, climbed)
+    });
     let mut from_height = None;
     let (turns, pitch) = match (turns, height, pitch) {
         (Some(n), _, Some(pt)) => (n, pt),
         (Some(n), Some(h), None) => {
             let [h] = length_operands(s, [(&h, &unit)]);
-            (n.clone(), format!("({h}) / ({})", solidcraft_doc::expr::without_formula_marker(&n)).into())
+            let turns = solidcraft_doc::expr::without_formula_marker(&n);
+            let pitch = match &closed_climb {
+                None => format!("({h}) / ({turns})"),
+                Some((closed, climbed)) => format!("(({h}) - {climbed}) / (({turns}) - {closed})"),
+            };
+            (n.clone(), pitch.into())
         }
         (None, Some(h), Some(pt)) => {
             from_height = Some((h.clone(), pt.clone()));
             let [h, by] = length_operands(s, [(&h, &unit), (&pt, &unit)]);
-            (format!("({h}) / ({by})").into(), pt)
+            let turns = match &closed_climb {
+                None => format!("({h}) / ({by})"),
+                Some((closed, climbed)) => format!("(({h}) - {climbed}) / ({by}) + {closed}"),
+            };
+            (turns.into(), pt)
         }
         _ => return Err(bad(cmd, "give two of `revolutions`, `height` and `pitch`")),
     };
@@ -276,12 +318,36 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             start_angle,
             clockwise,
             end_cut,
+            closed_start,
+            closed_end,
+            ground_ends,
             sizing,
             operation,
             targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
             target_features,
         },
     )
+}
+
+/// A Coil's closed turns at one end, `key`: a number or an expression, `None` where it is left out or
+/// a plain 0.
+fn closed_turns(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
+    let Some(turns) = coil_expr(p, key, cmd)? else { return Ok(None) };
+    check_expr(s, &turns, Kind::Unitless, cmd, key)?;
+    let n = s.doc.eval(&turns, Kind::Unitless).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+    if !(n >= 0.0) {
+        return Err(bad(cmd, format!("`{key}` must be 0 or more turns (it was {n})")));
+    }
+    Ok((n > 0.0 || !solidcraft_doc::expr::is_literal(&turns)).then_some(turns))
+}
+
+/// How far a coil of `turns` at `pitch` climbs, its `closed` turns at the start and the end (`size`
+/// the section they are closed on) counted as they climb. `None` where a value can't be read now.
+fn coil_climb(s: &Session, turns: f64, pitch: f64, size: Option<&Expr>, closed: [&Option<Expr>; 2]) -> Option<f64> {
+    let Some(size) = size else { return Some(turns * pitch) };
+    let size = built_length(s, &s.doc.with_design_unit(size, Kind::Length)).ok()?;
+    let [start, end] = closed.map(|e| e.as_ref().map_or(Some(0.0), |e| s.doc.eval(e, Kind::Unitless).ok()));
+    Some(ClosedTurns { start: start?, end: end? }.climb(turns, pitch, size))
 }
 
 /// A coil whose revolutions come from its height and pitch is refused when they work out to none:
@@ -1826,7 +1892,16 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
     let square = str_(p, "end_cut").is_some_and(|c| c.eq_ignore_ascii_case("square"));
     if !square {
         let [h, size] = length_operands(s, [(&h, &unit), (&size, &unit)]);
-        return Ok(Some(format!("({h}) - ({size})").into()));
+        // A ground end is cut above the wire's centre there, where another end reaches half the
+        // section past it.
+        let mut ground = 0.0;
+        if bool_(p, "ground_ends").unwrap_or(false) {
+            for key in ["closed_start", "closed_end"] {
+                ground += f64::from(u8::from(closed_turns(s, p, key, cmd)?.is_some()));
+            }
+        }
+        let past = 1.0 - ground * (0.5 + GROUND_LEVEL);
+        return Ok(Some(if ground > 0.0 { format!("({h}) - ({past}) * ({size})").into() } else { format!("({h}) - ({size})").into() }));
     }
     // Square ends: the pitch angle needs the pitch, which with `revolutions` would itself come from
     // the height this works out.
@@ -1854,7 +1929,22 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
 /// does not hold. A coil without a record has nothing to hold.
 pub fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
     use solidcraft_doc::{CoilEndCut, CoilSection};
-    let FeatureKind::Coil { sizing: Some(sizing), sketch, axis_ref, diameter, pitch, turns, section_size, section, position, end_cut, .. } = kind
+    let FeatureKind::Coil {
+        sizing: Some(sizing),
+        sketch,
+        axis_ref,
+        diameter,
+        pitch,
+        turns,
+        section_size,
+        section,
+        position,
+        end_cut,
+        closed_start,
+        closed_end,
+        ground_ends,
+        ..
+    } = kind
     else {
         return true;
     };
@@ -1866,6 +1956,9 @@ pub fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
         "end_cut": if *end_cut == CoilEndCut::Square { "square" } else { "axial" },
         "section": if *section == CoilSection::Triangle { "triangle" } else { "circular" },
         "section_position": match position { -1 => "inside", 1 => "outside", _ => "center" },
+        "closed_start": closed_start,
+        "closed_end": closed_end,
+        "ground_ends": ground_ends,
     });
     if sketch.is_none()
         && diameter.is_none()
@@ -1882,7 +1975,8 @@ pub fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
     let (Ok(h), Ok(pt), Ok(n)) = (built_length(s, &centre), built_length(s, pitch), s.doc.eval(turns, Kind::Unitless)) else {
         return false;
     };
-    (n * pt - h).abs() <= 1e-6 * h.abs().max(1.0)
+    let size = section_size.as_ref().filter(|_| closed_start.is_some() || closed_end.is_some());
+    coil_climb(s, n, pt, size, [closed_start, closed_end]).is_some_and(|climb| (climb - h).abs() <= 1e-6 * h.abs().max(1.0))
 }
 
 /// The diameter a Coil's picked axis gives it now (a circular edge, a cylinder face, a flat end

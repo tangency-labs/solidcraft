@@ -14,7 +14,7 @@
 //! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`],
 //! [`mutual_trim`].
 //! Sweeps and lofts: [`sweep`], [`sweep_with`], [`sweep_whole_sides`], [`sweep_point_path_with`],
-//! [`sweep_helix`], [`sweep_helix_radial`], [`swept_volume`], [`loft`], [`loft_with_rails`],
+//! [`sweep_helix`], [`sweep_helix_radial`], [`sweep_helix_pitches`], [`swept_volume`], [`loft`], [`loft_with_rails`],
 //! [`loft_regions`], [`loft_to_point`], [`loft_to_point_tangent`], [`loft_to_point_with_rails`].
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -1205,7 +1205,7 @@ pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, 
 /// # Errors
 /// The kernel's refusal (a zero pitch or axis, too many turns, a profile crossing the axis).
 pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
-    helical(plane, region, &Helix { origin: axis_origin, axis, pitch, turns, law: None, continuous_flanks: false })
+    helical(plane, region, &Helix { origin: axis_origin, axis, pitch, pitches: None, turns, law: None, continuous_flanks: false })
 }
 
 /// [`sweep_helix`] with the profile moved off the axis as it turns, `offset` piecewise linear
@@ -1225,7 +1225,18 @@ pub fn sweep_helix_radial(
     law: &[(f64, f64)],
     continuous_flanks: bool,
 ) -> Result<Body> {
-    helical(plane, region, &Helix { origin: axis_origin, axis, pitch, turns, law: Some(law), continuous_flanks })
+    helical(plane, region, &Helix { origin: axis_origin, axis, pitch, pitches: None, turns, law: Some(law), continuous_flanks })
+}
+
+/// [`sweep_helix`] with a pitch that changes along the turns: linear between `pitches`' (turn,
+/// pitch) pairs, turns ascending within [0, `turns`], held before the first and after the last. A
+/// spring with closed end turns.
+///
+/// # Errors
+/// As [`sweep_helix`]; turns that meet where the pitch is least.
+pub fn sweep_helix_pitches(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, turns: f64, pitches: &[(f64, f64)]) -> Result<Body> {
+    let pitch = pitches.first().map_or(0.0, |(_, pitch)| *pitch);
+    helical(plane, region, &Helix { origin: axis_origin, axis, pitch, pitches: Some(pitches), turns, law: None, continuous_flanks: false })
 }
 
 /// A helical sweep made by the registered kernel the route asks first for it, else by the
@@ -2218,6 +2229,8 @@ mod tests {
             rec(sweep_helix_radial(&xz, &off, o, z, 2.0, 1.5, &law, true)),
             rec(adapter::sweep_helix_radial(&xz, &off, o, z, 2.0, 1.5, &law, true))
         );
+        let pitches = [(0.0, 1.5), (1.5, 3.0)];
+        assert_eq!(rec(sweep_helix_pitches(&xz, &off, o, z, 1.5, &pitches)), rec(adapter::sweep_helix_pitches(&xz, &off, o, z, 1.5, &pitches)));
         let sections = [(Plane::XY, sq(2.0)), (Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, sq(1.0))];
         assert_eq!(rec(loft(&sections)), rec(adapter::loft(&sections)));
         let rails = [vec![Vec3::new(2.0, 2.0, 0.0), Vec3::new(1.5, 1.5, 2.5), Vec3::new(1.0, 1.0, 5.0)]];

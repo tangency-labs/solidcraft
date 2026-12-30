@@ -34,6 +34,7 @@ pub use clipboard::plane_expressions;
 pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
 pub use clipboard::remap_topology_faces;
+pub mod coil_ends;
 pub mod component_color;
 mod component_removal;
 pub use component_removal::RemovedTree;

@@ -6279,6 +6279,103 @@ fn a_coils_overall_height_is_its_height_end_to_end() {
     }
 }
 
+/// #24873: a spring of 8 revolutions with a closed turn at each end. The section stays in the plane
+/// through the axis, so by Pappus's theorem the volume is the section's area times the way of its
+/// centre round the axis, whatever the pitch does: 2 x 2 x 8 x 2 pi 10. A closed turn climbs 1.01 x 2,
+/// and the turn beside it half that and half the pitch, so the coil climbs 5 x 5 + 3 x 2.02 = 31.06.
+#[test]
+fn a_coil_with_closed_ends_climbs_less_and_keeps_its_wire() {
+    use std::f64::consts::PI;
+    let coil = |extra: Value| {
+        let mut p = json!({"diameter": 20, "revolutions": 8, "pitch": 5, "section": "square", "section_size": 2, "body_name": "Coil"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.coil", p);
+        let (lo, hi, _) = z_x(&mut s, "Coil");
+        let m = measure(&mut s);
+        assert_eq!((&m["body_count"], &m["bodies"][0]["closed"]), (&json!(1), &json!(true)), "{m}");
+        (volume(&mut s), lo, hi, s)
+    };
+    let wire = 4.0 * 8.0 * 2.0 * PI * 10.0;
+    let (v, lo, hi, s) = coil(json!({"closed_start": 1, "closed_end": 1}));
+    assert!(rel(v, wire) < 1e-6, "{v} against {wire}");
+    assert!((lo + 1.0).abs() < 1e-6 && (hi - 32.06).abs() < 1e-6, "{lo} to {hi}");
+    // The second turn lies a hundredth of the wire above the first; the body's own pitch is 5.
+    assert!(in_body(&s, "Coil", [10.0, 0.01, 0.99]) && !in_body(&s, "Coil", [10.0, 0.01, 1.01]) && in_body(&s, "Coil", [10.0, 0.01, 1.03]));
+    assert!(in_body(&s, "Coil", [10.0, 0.01, 2.02 + 3.51 + 5.0]) && !in_body(&s, "Coil", [10.0, 0.01, 2.02 + 3.51 + 7.5]));
+    // One end closed, turning the other way, growing down: 5 x 6.5 + 1.5 x 2.02.
+    let (v, lo, hi, _) = coil(json!({"closed_end": 1, "clockwise": true, "reversed": true}));
+    assert!(rel(v, wire) < 1e-6 && (hi - 1.0).abs() < 1e-6 && (lo + 36.53).abs() < 1e-6, "{v}, {lo} to {hi}");
+    // Ground, each end is cut half a millimetre above the wire's centre at its tip. There the wire
+    // stands 1.5 of its 2 mm below the plane, and it climbs clear after 1.5 / 2.02 of a turn, so a
+    // wedge of 2 x 1.5 / 2 on that arc goes at each end.
+    let (v, lo, hi, _) = coil(json!({"closed_start": 1, "closed_end": 1, "ground_ends": true}));
+    let wedge = 2.0 * (1.5 / 2.0) * (1.5 / 2.02) * 2.0 * PI * 10.0;
+    assert!(rel(v, wire - 2.0 * wedge) < 1e-6, "{v} against {}", wire - 2.0 * wedge);
+    assert!((lo - 0.5).abs() < 1e-9 && (hi - 30.56).abs() < 1e-6, "{lo} to {hi}");
+}
+
+/// A height counts the closed turns as they climb: the pitch or the revolutions it gives make the
+/// coil that tall, on the centre line, overall and ground.
+#[test]
+fn a_height_counts_a_coils_closed_turns() {
+    let made = |extra: Value| {
+        let mut p = json!({"diameter": 20, "section": "square", "section_size": 2, "closed_start": 1, "closed_end": "n", "body_name": "Coil"});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": ""}));
+        run(&mut s, "solid.coil", p);
+        let (lo, hi, _) = z_x(&mut s, "Coil");
+        let feature = s.doc.features.last().unwrap().clone();
+        assert!(super::coil_sizing_holds(&s, &feature.kind), "the record gives the coil");
+        let solidcraft_doc::FeatureKind::Coil { pitch, turns, .. } = &feature.kind else { panic!("not a coil") };
+        let n = s.doc.eval(turns, solidcraft_doc::expr::Kind::Unitless).unwrap();
+        (n, s.doc.eval(pitch, solidcraft_doc::expr::Kind::Length).unwrap(), hi - lo)
+    };
+    let near = |(n, pitch, span): (f64, f64, f64), want: f64| {
+        assert!((n - 8.0).abs() < 1e-9 && (pitch - 5.0).abs() < 1e-9 && (span - want).abs() < 1e-6, "{n} turns at {pitch}, {span} tall");
+    };
+    near(made(json!({"height": 31.06, "pitch": 5})), 33.06);
+    near(made(json!({"height": 31.06, "revolutions": 8})), 33.06);
+    near(made(json!({"height": 31.06, "revolutions": 8, "pitch": 5})), 33.06);
+    near(made(json!({"height": 33.06, "pitch": 5, "height_measure": "overall"})), 33.06);
+    near(made(json!({"height": 30.06, "revolutions": 8, "height_measure": "overall", "ground_ends": true})), 30.06);
+}
+
+#[test]
+fn a_coil_refuses_closed_ends_it_cannot_make() {
+    let mut s = Session::default();
+    let coil = json!({"diameter": 20, "revolutions": 8, "pitch": 5, "section_size": 2});
+    for (extra, why) in [
+        (json!({"closed_start": 4, "closed_end": 3}), "take 9 revolutions, more than the coil's 8"),
+        (json!({"closed_start": 1, "pitch": 2}), "a pitch of more than 2.02 mm"),
+        (json!({"closed_start": 1, "pitch": -5}), "a pitch of more than 2.02 mm"),
+        (json!({"closed_start": -1}), "`closed_start` must be 0 or more"),
+        (json!({"closed_end": "2 mm"}), "closed_end"),
+        (json!({"closed_end": 1, "end_cut": "square"}), "axial ends"),
+        (json!({"ground_ends": true}), "needs closed turns"),
+        (json!({"ground_ends": true, "closed_start": 0}), "needs closed turns"),
+        (json!({"closed_end": 1, "height": 40}), "is 35.53 mm, not the `height` 40 mm"),
+    ] {
+        let mut p = coil.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let e = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{extra}: {e}");
+        assert!(s.doc.features.is_empty(), "{extra}");
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.coil", &json!({"sketch": "Section", "revolutions": 8, "pitch": 5, "closed_end": 1})).unwrap_err().to_string();
+    assert!(e.contains("`closed_end` does not apply with `sketch`"), "{e}");
+}
+
 /// #31021: how the coil was sized is kept with it — the Size by mode, the height as typed and what
 /// the height measures — so editing reopens it as it was made. A coil sized by revolutions and
 /// pitch, the original way, keeps none of it.

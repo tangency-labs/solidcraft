@@ -3697,6 +3697,18 @@ pub enum FeatureKind {
         /// Where the wire ends; axial when absent.
         #[serde(default, skip_serializing_if = "CoilEndCut::is_axial")]
         end_cut: CoilEndCut,
+        /// Closed turns at the end the coil starts from (#24873), counted among `turns`: they climb
+        /// hardly more than the wire is high ([`crate::coil_ends`]). None when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "Closed turns at the start")]
+        closed_start: Option<Expr>,
+        /// Closed turns at the end the coil climbs to, as `closed_start`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(unitless = "Closed turns at the end")]
+        closed_end: Option<Expr>,
+        /// Each closed end ground flat, square to the axis.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ground_ends: bool,
         /// How the coil was sized when it was made (#31021): the dialog's mode, the height as
         /// typed and what it measures, so editing reopens it as it was made. The coil itself
         /// reads only `pitch` and `turns`. Absent in older designs.

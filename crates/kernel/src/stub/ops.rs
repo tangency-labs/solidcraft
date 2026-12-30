@@ -498,6 +498,15 @@ pub fn sweep_helix(_plane: &Plane, _region: &Region2, _axis_origin: Vec3, _axis:
     refused("sweep helix")
 }
 
+/// `sweep_helix` with a pitch that changes along the turns, linear between `pitches`' (turn,
+/// pitch) pairs.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_helix_pitches(_plane: &Plane, _region: &Region2, _axis_origin: Vec3, _axis: Vec3, _turns: f64, _pitches: &[(f64, f64)]) -> Result<Body> {
+    refused("sweep helix pitches")
+}
+
 /// `sweep_helix` with the profile moved off the axis as it turns, `offset` piecewise linear
 /// through `law`'s (turn, offset) pairs; `continuous_flanks` joins the spline walls across
 /// cylinder seams.

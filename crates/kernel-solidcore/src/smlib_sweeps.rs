@@ -86,7 +86,7 @@ pub(crate) use imp::{
     extrusion_sources, face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails,
     loft_sections_to_point, loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain,
     path_curve, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
-    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    screw_pitches, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 
 pub(crate) use imp::extrude_box;
@@ -4156,6 +4156,20 @@ mod imp {
         // Walls within a ten-thousandth of the pitch of the true screw surfaces.
         let tolerance = (pitch.abs() * 1e-4).clamp(1e-6, 1e-2);
         let (brep, faces) = Brep::screw_sweep_faces(&c, p(origin), p(axis), pitch, turns, tolerance).map_err(|e| failed("screw sweep", e))?;
+        let body = body_of(brep, "screw sweep")?;
+        let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], true)?;
+        with_history(body, &named_by_curve(roles, &faces, pieces)?, pieces)
+    }
+
+    /// [`screw`] with a pitch that changes along the turns, linear between `pitches`' (turn, pitch)
+    /// pairs: a spring's closed end turns.
+    pub(crate) fn screw_pitches(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3, turns: f64, pitches: &[(f64, f64)]) -> Result<Body> {
+        let c = curves(plane, pieces)?;
+        // Walls within a ten-thousandth of the least pitch: its turns lie nearest each other.
+        let least = pitches.iter().map(|(_, pitch)| pitch.abs()).fold(f64::INFINITY, f64::min);
+        let tolerance = (least * 1e-4).clamp(1e-6, 1e-2);
+        let (brep, faces) = Brep::screw_sweep_pitches(&c, p(origin), p(axis), turns, pitches, tolerance)
+            .map_err(|e| failed("screw sweep with a changing pitch", e))?;
         let body = body_of(brep, "screw sweep")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], true)?;
         with_history(body, &named_by_curve(roles, &faces, pieces)?, pieces)

@@ -5978,6 +5978,36 @@ fn a_square_ended_coil_edited_onto_a_profile_is_accepted() {
     assert!(matches!(kind, FeatureKind::Coil { sketch: Some(_), .. }), "{kind:?}");
 }
 
+/// #24873: the Coil dialog's closed turns, its Grind ends flat shown and sent only with them, and an
+/// edit that opens with what the coil has.
+#[test]
+fn a_coil_dialogs_closed_ends_are_made_and_reopen() {
+    let mut h = Harness::new();
+    h.app.start("solid.coil");
+    h.settle();
+    let sent = |h: &Harness| {
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        commands.into_iter().find(|(id, _)| id == "solid.coil").expect("the Coil command").1
+    };
+    let plain = sent(&h);
+    assert!(plain.get("closed_start").is_none() && plain.get("closed_end").is_none() && plain.get("ground_ends").is_none(), "{plain}");
+    let extra = &mut h.app.dialog.as_mut().unwrap().extra;
+    extra.insert("ground_ends".into(), json!(true));
+    extra.insert("closed_start".into(), json!("0.0"));
+    assert!(sent(&h).get("ground_ends").is_none(), "none without closed turns");
+    h.app.dialog.as_mut().unwrap().extra.insert("closed_end".into(), json!("1"));
+    assert_eq!(sent(&h)["ground_ends"], json!(true));
+    let made = {
+        let params = sent(&h);
+        h.app.dialog = None;
+        h.app.run("solid.coil", params).unwrap()
+    };
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert_eq!((d.extra.get("closed_start"), d.extra.get("closed_end")), (None, Some(&json!("1"))));
+    assert_eq!(d.extra.get("ground_ends"), Some(&json!(true)));
+}
+
 /// #31021: a coil made by Height reopens in the editor with the Size by mode, the height as typed
 /// and its measure, and OK rebuilds the coil the same way. A coil made by revolutions and pitch
 /// reopens as it always did.

@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.coil_closed_end": "Closed turns at the end",
+    "ui.coil_closed_start": "Closed turns at the start",
+    "ui.coil_closed_tip": "End turns that lie against each other, as at the ends of a compression spring. They count among the revolutions.\nBeside them the pitch grows to the coil's own over one turn. 0 keeps the pitch to the end.",
+    "ui.coil_ground_ends": "Grind ends flat",
+    "ui.coil_ground_tip": "Cuts each closed end flat, square to the axis, so the spring stands on it. A quarter of the wire is left at the tip."
+  },
+  "ar": {
+    "ui.coil_closed_end": "اللفات المغلقة في النهاية",
+    "ui.coil_closed_start": "اللفات المغلقة في البداية",
+    "ui.coil_closed_tip": "لفات طرفية يستند بعضها إلى بعض، كما في طرفي نابض الضغط. وهي محسوبة ضمن عدد اللفات.\nوبجوارها تزداد الخطوة إلى خطوة الملف خلال لفة واحدة. القيمة 0 تُبقي الخطوة حتى الطرف.",
+    "ui.coil_ground_ends": "تجليخ الطرفين بشكل مستوٍ",
+    "ui.coil_ground_tip": "يقطع كل طرف مغلق بشكل مستوٍ متعامد مع المحور ليقف النابض عليه. ويبقى ربع السلك عند رأس الطرف."
+  },
+  "de": {
+    "ui.coil_closed_end": "Angelegte Windungen am Ende",
+    "ui.coil_closed_start": "Angelegte Windungen am Anfang",
+    "ui.coil_closed_tip": "Endwindungen, die aneinander liegen, wie an den Enden einer Druckfeder. Sie zählen zu den Umdrehungen.\nDaneben wächst die Steigung über eine Windung auf die der Spirale. 0 behält die Steigung bis zum Ende bei.",
+    "ui.coil_ground_ends": "Enden plan schleifen",
+    "ui.coil_ground_tip": "Schneidet jedes angelegte Ende eben und rechtwinklig zur Achse ab, sodass die Feder darauf steht. An der Spitze bleibt ein Viertel des Drahts stehen."
+  },
+  "he": {
+    "ui.coil_closed_end": "כריכות סגורות בסוף",
+    "ui.coil_closed_start": "כריכות סגורות בהתחלה",
+    "ui.coil_closed_tip": "כריכות קצה הנשענות זו על זו, כמו בקצות קפיץ לחיצה. הן נכללות במספר הסיבובים.\nלידן הפסיעה גדלה לפסיעת הסליל לאורך כריכה אחת. 0 שומר על הפסיעה עד הקצה.",
+    "ui.coil_ground_ends": "השחזת קצוות שטוחים",
+    "ui.coil_ground_tip": "חותך כל קצה סגור במישור הניצב לציר, כך שהקפיץ עומד עליו. בקצה התיל נשאר רבע מעוביו."
+  },
+  "ja": {
+    "ui.coil_closed_end": "終了側の密着巻き数",
+    "ui.coil_closed_start": "開始側の密着巻き数",
+    "ui.coil_closed_tip": "圧縮ばねの両端のように、互いに密着する端の巻きです。巻き数に含まれます。\nその隣の 1 巻きで、ピッチがコイル本来のピッチまで広がります。0 にすると端まで同じピッチになります。",
+    "ui.coil_ground_ends": "端面を平らに研削",
+    "ui.coil_ground_tip": "密着した端を軸に垂直な平面で切り、ばねが立つようにします。先端には線材の 4 分の 1 が残ります。"
+  },
+  "ko": {
+    "ui.coil_closed_end": "끝쪽 밀착 권수",
+    "ui.coil_closed_start": "시작쪽 밀착 권수",
+    "ui.coil_closed_tip": "압축 스프링의 양 끝처럼 서로 맞닿는 끝 권선입니다. 회전수에 포함됩니다.\n그 옆 한 바퀴에 걸쳐 피치가 코일의 피치까지 커집니다. 0이면 끝까지 같은 피치입니다.",
+    "ui.coil_ground_ends": "끝을 평평하게 연삭",
+    "ui.coil_ground_tip": "밀착된 각 끝을 축에 수직인 평면으로 잘라 스프링이 설 수 있게 합니다. 끝부분에는 선재의 4분의 1이 남습니다."
+  },
+  "vi": {
+    "ui.coil_closed_end": "Số vòng khép ở cuối",
+    "ui.coil_closed_start": "Số vòng khép ở đầu",
+    "ui.coil_closed_tip": "Các vòng ở đầu lò xo nằm sát nhau, như ở hai đầu lò xo nén. Chúng được tính trong số vòng.\nỞ vòng kế bên, bước xoắn tăng dần đến bước của cuộn. 0 giữ nguyên bước đến tận đầu.",
+    "ui.coil_ground_ends": "Mài phẳng hai đầu",
+    "ui.coil_ground_tip": "Cắt phẳng mỗi đầu khép, vuông góc với trục, để lò xo đứng được trên đó. Ở mút dây còn lại một phần tư dây."
+  },
+  "zh": {
+    "ui.coil_closed_end": "终止端并紧圈数",
+    "ui.coil_closed_start": "起始端并紧圈数",
+    "ui.coil_closed_tip": "彼此贴紧的端圈，如压缩弹簧的两端。它们计入圈数。\n在相邻的一圈内，螺距逐渐增大到线圈本身的螺距。填 0 则螺距保持到端部。",
+    "ui.coil_ground_ends": "磨平端面",
+    "ui.coil_ground_tip": "将每个并紧端切成垂直于轴线的平面，使弹簧能立在上面。线端保留四分之一的线材。"
+  }
+}

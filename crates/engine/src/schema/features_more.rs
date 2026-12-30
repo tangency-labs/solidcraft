@@ -449,6 +449,19 @@ pub struct CoilParams {
     /// wire. Refused with `sketch`.
     #[serde(default)]
     pub end_cut: Option<CoilEndCutParam>,
+    /// Closed turns at the end the coil starts from, counted among its revolutions: they climb only
+    /// the section size and a hundredth of it, so they lie against each other, and over the turn
+    /// beside them the pitch grows to `pitch`. Default: 0. Needs a pitch greater than a closed
+    /// turn's and axial ends; refused with `sketch`. `height` counts the closed turns as they climb.
+    #[serde(default)]
+    pub closed_start: Option<NumberExpr>,
+    /// Closed turns at the end the coil climbs to, as `closed_start`. Default: 0.
+    #[serde(default)]
+    pub closed_end: Option<NumberExpr>,
+    /// Cut each closed end flat across the axis, as a ground spring end: a quarter of the section
+    /// is left at the tip. Needs closed turns at an end. Default: false.
+    #[serde(default)]
+    pub ground_ends: Option<bool>,
     /// A sketch whose profile is the section. Its plane is the section plane, so its placement
     /// sets the radius and the start phase.
     #[serde(default)]

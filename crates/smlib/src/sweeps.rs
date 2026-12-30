@@ -458,6 +458,30 @@ impl Brep {
         r
     }
 
+    /// [`screw_sweep_faces`](Self::screw_sweep_faces) with a pitch that changes along the turns:
+    /// linear between the `(turn, pitch)` pairs of `pitches` (turns strictly ascending within
+    /// [0, `turns`], pitches of one sign), held before the first and after the last. A spring with
+    /// closed end turns. Neighbouring turns may not meet.
+    pub fn screw_sweep_pitches(
+        profile: &[Curve],
+        origin: [f64; 3],
+        direction: [f64; 3],
+        turns: f64,
+        pitches: &[(f64, f64)],
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<Option<usize>>)> {
+        let r = core::sweep::screw_sweep_pitches(profile, origin, direction, turns, pitches, tolerance)
+            .map(|(body, faces)| (Brep::made_core(body), faces));
+        trace::call(
+            "screw_sweep_pitches",
+            &[],
+            &r,
+            |(brep, _)| vec![brep.id],
+            || json!({"profile": trace::curves(profile), "origin": origin, "direction": direction, "turns": turns, "pitches": pitches, "tolerance": tolerance}),
+        );
+        r
+    }
+
     /// Whether `profile` lies in one half-plane through the axis (through `origin` along
     /// `direction`): the test [`screw_sweep`](Self::screw_sweep) makes of its section, so a caller
     /// judging a section judges it as the sweep does.
