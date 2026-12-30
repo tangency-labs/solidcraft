@@ -1024,7 +1024,7 @@ mod tests {
 
 /// A unit quaternion `[w, x, y, z]` of the turn whose matrix has the rows `m[0..3]` (the images
 /// of the axes) as an orthonormal right-handed basis.
-fn turn_of(m: &Matrix) -> [f64; 4] {
+pub(crate) fn turn_of(m: &Matrix) -> [f64; 4] {
     let [c0, c1, c2, _] = rows(m);
     let tr = c0[0] + c1[1] + c2[2];
     let q = if tr > 0.0 {
@@ -1107,7 +1107,7 @@ fn quat_slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
 }
 
 /// The images of the X, Y and Z axes under the turn of a unit quaternion.
-fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
+pub(crate) fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
     [
         [
             1.0 - 2.0 * (y * y + z * z),
