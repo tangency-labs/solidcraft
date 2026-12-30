@@ -348,6 +348,7 @@ form.prototype.detach_surface    Forms independent surface: independent_form_kee
 form.prototype.edit_curve        Forms shaping: a_moved_handle_moves_the_chain_by_its_weights_in_one_undo_step in crates/engine/src/cmd/forms_prototype/edit_curve_tests.rs
 form.prototype.extrude_drag       Forms extrusion: surface_extrusion_targets_evaluated_caps_absolutely_and_preserves_one_history_action in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.finish_options    Forms finishing and validation in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.fit_circle        Forms shaping: the_surface_ring_goes_onto_the_nearest_circle_in_one_undo_step in crates/engine/src/cmd/forms_prototype/fit_circle_tests.rs
 form.prototype.freeze            Forms freezing: frozen_points_hold_through_drags_and_a_drag_of_frozen_points_only_is_refused in crates/engine/src/cmd/forms_prototype/freeze_tests.rs
 form.prototype.insert_edge       Forms topology: local_refinement_insertion_detail_and_drag_extrusion_are_atomic in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.insert_loop       Forms topology: insert_loop_contract_accepts_legacy_edges_and_requires_one_unambiguous_seed in crates/engine/src/cmd/forms_prototype.rs

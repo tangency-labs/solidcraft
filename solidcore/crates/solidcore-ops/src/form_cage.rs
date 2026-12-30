@@ -206,6 +206,39 @@ pub fn chain_curve_through(
         .map(record_chain_curve)
 }
 
+/// A closed ring of points on its circle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RingCircle {
+    /// The middle of the circle.
+    pub center: Vec3,
+    /// The unit normal of its plane, about which the ring runs anticlockwise.
+    pub normal: Vec3,
+    /// The diameter: as asked for, else that of the circle nearest the ring.
+    pub diameter: f64,
+    /// Where each point of the ring goes, evenly spaced, in the ring's order.
+    pub points: Vec<Vec3>,
+}
+
+/// Fit to circle: the circle that the points of the closed `ring` go onto, evenly spaced and with
+/// the least way, in the plane in which the ring covers the largest area. `diameter` (mm) replaces
+/// the diameter of the least-squares circle. Refused in words for a ring that encloses no area.
+pub fn ring_circle(ring: &[Vec3], diameter: Option<f64>) -> solidcore::Result<RingCircle> {
+    let circle = kernel::ring_circle::ring_circle(&checked_controls(ring)?, diameter)?;
+    Ok(RingCircle {
+        center: record_vec3(circle.center),
+        normal: record_vec3(circle.normal),
+        diameter: circle.diameter,
+        points: circle.points.into_iter().map(record_vec3).collect(),
+    })
+}
+
+/// The farthest any of `places` is from the circle about `center` in the plane of the unit
+/// `normal` (mm).
+pub fn off_circle(center: Vec3, normal: Vec3, diameter: f64, places: &[Vec3]) -> f64 {
+    let places: Vec<_> = places.iter().copied().map(vec3).collect();
+    kernel::ring_circle::off_circle(vec3(center), vec3(normal), diameter, &places)
+}
+
 /// Bridge: the points of the rings between two openings that `strands` join with `segments`
 /// rows of faces, ring by ring from the first opening, one point per strand. Each strand's
 /// points lie on a curve that leaves and arrives the way the cage's `faces` reach its two ends,

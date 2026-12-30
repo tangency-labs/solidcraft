@@ -35,6 +35,7 @@ fn nan() -> cad_values::Vec3 {
 /// Control cages: primitives, extrusion, projection, offsets and cubic tensor fits.
 pub mod form_cage {
     use super::{Result, refused};
+    use crate::stub::unanswered;
     use cad_values::Vec3;
 
     /// The most controls an editable cage may have (solidcore's bound).
@@ -213,6 +214,29 @@ pub mod form_cage {
         on_curve: bool,
     ) -> Result<ChainCurve> {
         refused("Form chain curve")
+    }
+
+    /// A closed ring of points on its circle.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct RingCircle {
+        /// The middle of the circle.
+        pub center: Vec3,
+        /// The unit normal of its plane.
+        pub normal: Vec3,
+        /// The diameter.
+        pub diameter: f64,
+        /// Where the ring's points go.
+        pub points: Vec<Vec3>,
+    }
+
+    /// Refused: no kernel puts a ring on a circle.
+    pub fn ring_circle(ring: &[Vec3], diameter: Option<f64>) -> Result<RingCircle> {
+        refused("Form ring circle")
+    }
+
+    /// Unanswered: no distance.
+    pub fn off_circle(center: Vec3, normal: Vec3, diameter: f64, places: &[Vec3]) -> f64 {
+        unanswered("form_services::form_cage::off_circle", f64::NAN)
     }
 
     /// Refused: no kernel places the rings of a bridge.

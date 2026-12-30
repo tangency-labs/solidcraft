@@ -689,6 +689,53 @@ nothing, and makes no Undo step, when no point would move by more than
 opened again on an edited chain fits a new curve to the new shape; it does not
 bring the old handles back.
 
+**Fit to circle** beside it makes a closed loop of cage edges round: the rim
+of a hole, a border inside a flat place, a section around a tube. Select the
+edges of one closed loop (a double click on an edge selects its loop) and open
+**Fit to circle…**. The points of the loop go onto a circle, evenly spaced,
+and no point or face is added. The circle lies in the plane in which the loop
+covers the largest area. **Diameter** starts with that of the circle nearest
+the loop's points, by least squares, about whose centre another diameter is
+taken too; the points turn around the circle as little as they can. Eight
+points on the outline of a 20 mm square, its corners and the middles of its
+sides, come out at 24.495 mm. The view previews the circle, Apply is one Undo
+step, and a loop that lies evenly on its circle already is left as it is,
+without a step.
+
+With **Move control points** off, the diameter is that of the surface: the
+surface passes through the circle at each point of the loop, and SolidCraft
+solves for the control points, under the same limits as Edit by Curve. With it
+on, the control points go onto the circle, and a smooth surface runs inside
+it. Between its points the surface follows its own curve, not the circle, and
+the panel says how far off it is. The rim of a hole and a loop with a full
+crease stay close to it: with 8 points within 0.12% of the radius (0.012 mm on
+a 20 mm circle), with 4 points within 2.8%. A smooth loop inside the Form is
+pulled by the points beside it as well. Eight points in a flat sheet of 10 mm
+faces, put on a 20 mm circle, leave the surface about 1 mm off it, and 16
+points in a sheet of 5 mm faces about 0.6 mm. The distance is measured on the
+surface as displayed, and left out with **Preview detail** at 0 or 1 and on a
+Form Surface, where the display shows too little of it.
+
+A loop comes out round or not at all. One with a frozen point or a point on
+the rim of a Form Surface, which stay where they are, is refused, and the
+message says how many there are. With symmetry on, the partners of the loop
+follow it, and a loop that is its own mirror image or its own turned copy
+stays so. A loop with a point that symmetry holds on its plane or axis and
+that is not its own image cannot become round and is refused, and so is one
+with points on both sides that is not its own image: select the edges of one
+side. An open chain and a loop that encloses no area, such as one that crosses
+itself, are refused as well. With Match on, detach it first: Match puts its rim
+back on the support. Edit Face in Form mode shows the control net of a CAD
+face, where even steps on a circle do not make a round edge, and Fit to circle
+is refused there.
+
+Scripts use `form.prototype.fit_circle` with `edges`, `diameter` (that of the
+nearest circle when left out) and `points` (`surface`, or `control` for the
+control points). The result's `fit_circle` has the loop's `vertices` in order,
+the `diameter`, `center` and `normal` of the circle, and with surface points
+the `deviation`, how far the displayed surface is off the circle along the
+loop, where the display shows it.
+
 Crease edits on refined forms follow the selected logical edge or point into
 the active refinement. The operation is available on forms without Match or a
 derived trim wall.
@@ -1201,6 +1248,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.interpolate` | Move Form points until the surface passes through where they are |
 | `form.prototype.edit_curve` | Move a chain of points with a curve through a few handles |
+| `form.prototype.fit_circle` | Put the points of a closed loop on a circle, evenly spaced |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
 | `form.surface`, `form.pipe`, `form.extrude`, `form.revolve` | Start source-driven Forms |

@@ -15,6 +15,9 @@ mod edit_curve;
 #[cfg(test)]
 mod edit_curve_tests;
 mod extrude;
+mod fit_circle;
+#[cfg(test)]
+mod fit_circle_tests;
 #[cfg(test)]
 mod freeze_tests;
 #[cfg(test)]
@@ -32,6 +35,7 @@ const PULL: TypedContract<params::Pull> = TypedContract::new();
 const SMOOTH: TypedContract<params::Smooth> = TypedContract::new();
 const INTERPOLATE: TypedContract<params::Interpolate> = TypedContract::new();
 const EDIT_CURVE: TypedContract<params::EditCurve> = TypedContract::new();
+const FIT_CIRCLE: TypedContract<params::FitCircle> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
 const ISOLATE: TypedContract<params::Isolate> = TypedContract::new();
@@ -161,6 +165,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.edit_curve", "Edit Form by Curve", crate::checked!("form.prototype.edit_curve", edit_curve::edit_curve)).icon("edit")
         .noundo().doc_only().contract(&EDIT_CURVE).output(output_schema_for::<params::Reply>)
         .params("edges: [[a,b]] Form edges that join end to end into one chain, open or closed; handles?: 2..16 on an open chain, 3..16 on a closed one, at most the chain's points (5 open, 6 closed, fewer on a shorter chain); positions?: [[x,y,z]] mm, one per handle in the chain's order (the handles that bring the curve nearest the chain as it is); points?: surface|control; on_curve?: bool (false). The curve is the smooth spline through the handles; handle j has the place along the curve that chain point stations[j] has along the chain. Every chain point keeps its offset from the curve: it moves by as much as the curve has moved at its own place along the chain since it was fitted, so the fitted curve moves nothing; with on_curve the points go onto the curve there, which evens the chain out. The reply's edit_curve gives vertices (the chain in order), closed, handles, stations, curve (a polyline to draw) and held (frozen points and the rim of a Form Surface, which the curve does not move; a frozen point keeps its control point, and the surface there still follows the points moved beside it). Symmetry partners follow. A chain that is its own image under the Form's symmetry has handles that are images of each other: positions that are not meet at their mean, one at a point on the plane or axis goes onto it, and the handles are told as used; a chain that holds partners of its points without being its own image is refused. The handles of a chain that is its own image under the Form's symmetry: an even count where no point stays in place, a multiple of the sectors on a ring around the axis; omitted, the nearest count that has such places. One undoable edit; a chain that would not move is left as it is."),
+    CommandSpec::new("form.prototype.fit_circle", "Fit Form Loop to Circle", crate::checked!("form.prototype.fit_circle", fit_circle::fit_circle)).icon("edit")
+        .noundo().doc_only().contract(&FIT_CIRCLE).output(output_schema_for::<params::Reply>)
+        .params("edges: [[a,b]] Form edges that join end to end into one closed loop; diameter?: mm (that of the least-squares circle of the loop's points); points?: surface|control. The points go onto a circle in the plane in which the loop covers the largest area, at even steps and with the least way; none is added. The reply's fit_circle gives vertices (the loop in order), diameter, center, normal and, with surface points, deviation: the evaluated Form passes through the circle at each point and is up to that far off it between them (mm), measured on the displayed surface; omitted at levels 0 and 1 and on a Form Surface. Symmetry partners follow. Refused for an open chain, a loop that encloses no area, one with a point that would not go onto the circle (a frozen point, the rim of a Form Surface, a point that symmetry holds on its plane), one that holds partners of its points without being its own image under the symmetry, with Match and in Edit Face. One undoable edit; a loop that is that circle already is left as it is."),
     CommandSpec::new("form.prototype.symmetry", "Form Symmetry", crate::checked!("form.prototype.symmetry", symmetry)).icon("mirror")
         .noundo().doc_only().contract(&SYMMETRY).output(output_schema_for::<params::Reply>)
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
@@ -316,6 +323,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("smooth", args.smooth.is_some(), smooth),
         ("interpolate", args.interpolate.is_some(), interpolate),
         ("edit_curve", args.edit_curve.is_some(), edit_curve::edit_curve),
+        ("fit_circle", args.fit_circle.is_some(), fit_circle::fit_circle),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("make_circular", args.make_circular.is_some(), make_circular),
         ("unweld", args.unweld.is_some(), unweld),
@@ -340,16 +348,13 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     next.symmetry_off = told["symmetry_off"] == true;
     let mut reply = next.inspect();
     // What Pull found (points that stay, the offset kept or not) is part of its preview too, and so
-    // are what Interpolate did, what a Weld within a distance joins and that Weld or Unweld turned
-    // symmetry off.
-    for key in ["pull", "interpolate", "weld", "symmetry_off"] {
+    // are what Interpolate did, what a Weld within a distance joins, that Weld or Unweld turned
+    // symmetry off, the curve of Edit by Curve with the handles the tool shows, and the circle of
+    // Fit to circle.
+    for key in ["pull", "interpolate", "weld", "symmetry_off", "edit_curve", "fit_circle"] {
         if let Some(value) = told.get(key) {
             reply[key] = value.clone();
         }
-    }
-    // The curve of Edit by Curve, with the handles the tool shows.
-    if let Some(curve) = told.get("edit_curve") {
-        reply["edit_curve"] = curve.clone();
     }
     s.forms_prototype = Some(next);
     Ok(reply)

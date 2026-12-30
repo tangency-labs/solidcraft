@@ -574,6 +574,22 @@ A connection made by alternating rectangular projections on two parts.
 - **Elsewhere:** box joint, finger joint.
 - **For translators:** a woodworking connection, not an anatomical joint.
 
+### Fit to circle
+
+A Form edit that puts the points of a closed loop of cage edges onto one circle, evenly spaced.
+
+The circle is the one nearest the points, in the plane in which the loop covers the largest area,
+or has a given diameter about the same centre. No point is added. Compare *Edit by Curve*, whose
+curve is dragged by handles and has no diameter.
+
+- **In SolidCraft:** `form.prototype.fit_circle` with `edges`, `diameter` and `points`; **Fit to
+  circle…** beside **Edit by Curve…**; the `deviation` it tells is how far the surface is off the
+  circle between the loop's points.
+- **Don't use:** round, fillet (they take the edge off a body); circle alone (the sketch tool).
+- **Elsewhere:** circularize, circle.
+- **For translators:** the points are moved to fit the circle, the circle is not resized to fit
+  something; the circle is not a sketch circle.
+
 ### flexible occurrence
 
 An occurrence of a linked subassembly that has the joints of the linked design, so that its components move.

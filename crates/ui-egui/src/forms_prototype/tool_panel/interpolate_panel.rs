@@ -6,7 +6,7 @@ pub(super) fn params(state: &State) -> serde_json::Value {
     json!({"interpolate":{"vertices":state.vertices}})
 }
 /// A distance in mm: three decimals, and a power of ten for one too small for them.
-fn mm(value: &serde_json::Value) -> String {
+pub(super) fn mm(value: &serde_json::Value) -> String {
     match value.as_f64() {
         None => "?".to_owned(),
         Some(0.0) => "0".to_owned(),

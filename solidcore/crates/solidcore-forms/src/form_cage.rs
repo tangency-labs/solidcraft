@@ -14,6 +14,7 @@ pub mod extrusion;
 pub mod interpolate;
 pub mod projection;
 pub mod pull;
+pub mod ring_circle;
 pub mod smooth;
 
 /// Maximum number of authored path points accepted by a primitive cage.

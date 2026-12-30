@@ -657,11 +657,19 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     });
-    let r = crate::ui_kit::button(ui, tr!(app, "forms.edit_curve.button"), crate::ui_kit::Button::Normal);
-    crate::scenario::publish_handle("forms_edit_curve", r.rect.center());
-    if r.clicked() {
-        action = Some(tool_panel::Mode::EditCurve);
-    }
+    // Wrapped: in some languages the two do not fit beside each other.
+    ui.horizontal_wrapped(|ui| {
+        for (label, handle, mode) in [
+            (tr!(app, "forms.edit_curve.button"), "forms_edit_curve", tool_panel::Mode::EditCurve),
+            (tr!(app, "forms.fit_circle.button"), "forms_fit_circle", tool_panel::Mode::FitCircle),
+        ] {
+            let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                action = Some(mode);
+            }
+        }
+    });
     if let Some(mode) = action {
         tool_panel::start(app, mode);
     }

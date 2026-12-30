@@ -622,6 +622,36 @@ pub struct EditCurveReply {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct FitCircle {
+    /// The loop: edges of the Form as [a, b] point IDs that join end to end into one closed
+    /// chain, in any order.
+    pub edges: Vec<[usize; 2]>,
+    /// The diameter in mm. Omitted: that of the circle nearest the loop's points (least squares).
+    pub diameter: Option<f64>,
+    /// `surface` (the points of the evaluated Form go onto the circle) or `control` (cage points).
+    #[serde(default)]
+    pub points: ProjectionPoints,
+}
+/// The circle of Fit to circle: `fit_circle` in the reply of `form.prototype.fit_circle` and of
+/// its preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct FitCircleReply {
+    /// The loop's points in order, by ID.
+    pub vertices: Vec<usize>,
+    /// The diameter of the circle (mm).
+    pub diameter: f64,
+    /// The middle of the circle (mm).
+    pub center: [f64; 3],
+    /// The unit normal of its plane; the loop runs anticlockwise about it.
+    pub normal: [f64; 3],
+    /// With surface points: the farthest the loop of the displayed surface is from the circle,
+    /// which it passes through at its points (mm). Left out at a Preview detail of 0 or 1 and on a
+    /// Form Surface, where the edges are drawn with too few places to tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<f64>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Symmetry {
     pub axis: Option<usize>,
 }
@@ -831,6 +861,7 @@ pub struct ToolPreview {
     pub smooth: Option<Smooth>,
     pub interpolate: Option<Interpolate>,
     pub edit_curve: Option<EditCurve>,
+    pub fit_circle: Option<FitCircle>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
@@ -1035,6 +1066,9 @@ pub struct Reply {
     /// chain's points in order and the curve to draw.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_curve: Option<EditCurveReply>,
+    /// The circle of Fit to circle, in its own reply and in its preview's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit_circle: Option<FitCircleReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

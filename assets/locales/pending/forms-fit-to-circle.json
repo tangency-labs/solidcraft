@@ -1,0 +1,90 @@
+{
+  "en": {
+    "cmd.form.prototype.fit_circle": "Fit Form Loop to Circle",
+    "forms.fit_circle.button": "Fit to circle…",
+    "forms.fit_circle.deviation": "Between its points the loop on the surface is up to {deviation} mm off the circle.",
+    "forms.fit_circle.diameter": "Diameter",
+    "forms.fit_circle.diameter_range": "Enter a diameter greater than 0.",
+    "forms.fit_circle.help": "The points of the loop go onto a circle, evenly spaced, in the plane in which the loop covers the largest area. No point is added. The diameter starts with that of the nearest circle; type another one to change it. It is measured on the surface, or between the control points with Move control points on. Between its points the surface can be a little off the circle: more points around the loop make it rounder.",
+    "forms.fit_circle.loop": "Closed loop of {count} points",
+    "forms.fit_circle.select_loop": "Select the edges of one closed loop for Fit to circle: edges that join end to end without branching.",
+    "forms.fit_circle.title": "Fit to circle"
+  },
+  "ar": {
+    "cmd.form.prototype.fit_circle": "ملاءمة حلقة شكل حر مع دائرة",
+    "forms.fit_circle.button": "ملاءمة مع دائرة…",
+    "forms.fit_circle.deviation": "بين نقاطها تبتعد الحلقة على السطح عن الدائرة بمقدار يصل إلى {deviation} مم.",
+    "forms.fit_circle.diameter": "القطر",
+    "forms.fit_circle.diameter_range": "أدخل قطرًا أكبر من 0.",
+    "forms.fit_circle.help": "تنتقل نقاط الحلقة إلى دائرة بتباعد متساوٍ، في المستوى الذي تغطي فيه الحلقة أكبر مساحة. لا تُضاف أي نقطة. يبدأ القطر بقطر أقرب دائرة؛ اكتب قطرًا آخر لتغييره. يُقاس على السطح، أو بين نقاط التحكم عند تشغيل تحريك نقاط التحكم. بين نقاطها قد يبتعد السطح قليلًا عن الدائرة: النقاط الأكثر حول الحلقة تجعلها أكثر استدارة.",
+    "forms.fit_circle.loop": "حلقة مغلقة من {count} من النقاط",
+    "forms.fit_circle.select_loop": "حدّد حواف حلقة مغلقة واحدة للملاءمة مع دائرة: حواف يتصل بعضها ببعض طرفًا بطرف دون تفرّع.",
+    "forms.fit_circle.title": "ملاءمة مع دائرة"
+  },
+  "de": {
+    "cmd.form.prototype.fit_circle": "Formschleife an Kreis anpassen",
+    "forms.fit_circle.button": "An Kreis anpassen…",
+    "forms.fit_circle.deviation": "Zwischen ihren Punkten liegt die Schleife auf der Fläche bis zu {deviation} mm neben dem Kreis.",
+    "forms.fit_circle.diameter": "Durchmesser",
+    "forms.fit_circle.diameter_range": "Einen Durchmesser größer als 0 eingeben.",
+    "forms.fit_circle.help": "Die Punkte der Schleife kommen in gleichen Abständen auf einen Kreis, in der Ebene, in der die Schleife die größte Fläche bedeckt. Es kommt kein Punkt hinzu. Der Durchmesser beginnt mit dem des nächstliegenden Kreises; zum Ändern einen anderen eingeben. Er wird auf der Fläche gemessen oder, mit Kontrollpunkte bewegen, zwischen den Kontrollpunkten. Zwischen ihren Punkten kann die Fläche etwas neben dem Kreis liegen: Mehr Punkte entlang der Schleife machen sie runder.",
+    "forms.fit_circle.loop": "Geschlossene Schleife aus {count} Punkten",
+    "forms.fit_circle.select_loop": "Für An Kreis anpassen die Kanten einer geschlossenen Schleife auswählen: Kanten, die Ende an Ende ohne Verzweigung aneinanderliegen.",
+    "forms.fit_circle.title": "An Kreis anpassen"
+  },
+  "he": {
+    "cmd.form.prototype.fit_circle": "התאמת לולאה של צורה חופשית למעגל",
+    "forms.fit_circle.button": "התאמה למעגל…",
+    "forms.fit_circle.deviation": "בין הנקודות שלה הלולאה על המשטח סוטה מהמעגל בעד {deviation} מ״מ.",
+    "forms.fit_circle.diameter": "קוטר",
+    "forms.fit_circle.diameter_range": "יש להזין קוטר גדול מ-0.",
+    "forms.fit_circle.help": "נקודות הלולאה עוברות אל מעגל במרווחים שווים, במישור שבו הלולאה מכסה את השטח הגדול ביותר. לא נוספת אף נקודה. הקוטר מתחיל בזה של המעגל הקרוב ביותר; יש להקליד קוטר אחר כדי לשנות אותו. הוא נמדד על המשטח, או בין נקודות הבקרה כאשר הזזת נקודות בקרה פועלת. בין הנקודות המשטח יכול לסטות מעט מהמעגל: יותר נקודות סביב הלולאה הופכות אותה לעגולה יותר.",
+    "forms.fit_circle.loop": "לולאה סגורה של {count} נקודות",
+    "forms.fit_circle.select_loop": "יש לבחור את הקצוות של לולאה סגורה אחת להתאמה למעגל: קצוות שמתחברים קצה לקצה ללא הסתעפות.",
+    "forms.fit_circle.title": "התאמה למעגל"
+  },
+  "ja": {
+    "cmd.form.prototype.fit_circle": "フォームのループを円に合わせる",
+    "forms.fit_circle.button": "円に合わせる…",
+    "forms.fit_circle.deviation": "点と点の間で、サーフェス上のループは円から最大 {deviation} mm 離れます。",
+    "forms.fit_circle.diameter": "直径",
+    "forms.fit_circle.diameter_range": "0 より大きい直径を入力してください。",
+    "forms.fit_circle.help": "ループの点が、ループの面積が最も大きくなる平面上の円に等間隔で並びます。点は追加されません。直径は最も近い円の値から始まり、別の値を入力すると変わります。直径はサーフェス上で測られ、「制御点を移動」がオンのときは制御点の間で測られます。点と点の間ではサーフェスが円から少し離れることがあります。ループの点が多いほど丸くなります。",
+    "forms.fit_circle.loop": "{count} 点の閉じたループ",
+    "forms.fit_circle.select_loop": "「円に合わせる」には、閉じたループ 1 つのエッジを選択してください。枝分かれせずに端と端でつながるエッジです。",
+    "forms.fit_circle.title": "円に合わせる"
+  },
+  "vi": {
+    "cmd.form.prototype.fit_circle": "Khớp vòng của hình vào đường tròn",
+    "forms.fit_circle.button": "Khớp vào đường tròn…",
+    "forms.fit_circle.deviation": "Giữa các điểm, vòng trên bề mặt lệch khỏi đường tròn tối đa {deviation} mm.",
+    "forms.fit_circle.diameter": "Đường kính",
+    "forms.fit_circle.diameter_range": "Nhập đường kính lớn hơn 0.",
+    "forms.fit_circle.help": "Các điểm của vòng được đưa lên một đường tròn, cách đều nhau, trong mặt phẳng mà vòng có diện tích lớn nhất. Không có điểm nào được thêm. Đường kính bắt đầu bằng đường kính của đường tròn gần nhất; nhập giá trị khác để thay đổi. Đường kính được đo trên bề mặt, hoặc giữa các điểm điều khiển khi bật Di chuyển điểm điều khiển. Giữa các điểm, bề mặt có thể lệch một chút khỏi đường tròn: càng nhiều điểm quanh vòng thì vòng càng tròn.",
+    "forms.fit_circle.loop": "Vòng khép kín gồm {count} điểm",
+    "forms.fit_circle.select_loop": "Chọn các cạnh của một vòng khép kín cho Khớp vào đường tròn: các cạnh nối đầu với nhau mà không rẽ nhánh.",
+    "forms.fit_circle.title": "Khớp vào đường tròn"
+  },
+  "zh": {
+    "cmd.form.prototype.fit_circle": "将造型的环拟合到圆",
+    "forms.fit_circle.button": "拟合到圆…",
+    "forms.fit_circle.deviation": "在各点之间，曲面上的环偏离圆最多 {deviation} mm。",
+    "forms.fit_circle.diameter": "直径",
+    "forms.fit_circle.diameter_range": "请输入大于 0 的直径。",
+    "forms.fit_circle.help": "环上的点会等间距地移到一个圆上，该圆位于环所围面积最大的平面内。不会添加点。直径从最接近的圆的直径开始；输入其他值即可更改。直径在曲面上测量；打开“移动控制点”时，在控制点之间测量。在各点之间，曲面可能会稍微偏离圆：环上的点越多，环就越圆。",
+    "forms.fit_circle.loop": "由 {count} 个点组成的闭合环",
+    "forms.fit_circle.select_loop": "请为“拟合到圆”选择一个闭合环的边：首尾相连且没有分支的边。",
+    "forms.fit_circle.title": "拟合到圆"
+  },
+  "ko": {
+    "cmd.form.prototype.fit_circle": "자유형 형상의 루프를 원에 맞추기",
+    "forms.fit_circle.button": "원에 맞추기…",
+    "forms.fit_circle.deviation": "점과 점 사이에서 곡면의 루프는 원에서 최대 {deviation} mm 벗어납니다.",
+    "forms.fit_circle.diameter": "지름",
+    "forms.fit_circle.diameter_range": "0보다 큰 지름을 입력하세요.",
+    "forms.fit_circle.help": "루프의 점들이 루프의 면적이 가장 큰 평면에서 같은 간격으로 원 위에 놓입니다. 점은 추가되지 않습니다. 지름은 가장 가까운 원의 지름으로 시작하며, 다른 값을 입력하면 바뀝니다. 지름은 곡면에서 측정하며, 제어점 이동이 켜져 있으면 제어점 사이에서 측정합니다. 점과 점 사이에서는 곡면이 원에서 조금 벗어날 수 있습니다. 루프의 점이 많을수록 더 둥글어집니다.",
+    "forms.fit_circle.loop": "점 {count}개로 된 닫힌 루프",
+    "forms.fit_circle.select_loop": "원에 맞추기에 사용할 닫힌 루프 하나의 모서리를 선택하세요. 갈라지지 않고 끝과 끝이 이어지는 모서리입니다.",
+    "forms.fit_circle.title": "원에 맞추기"
+  }
+}

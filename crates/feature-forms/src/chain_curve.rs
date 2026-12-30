@@ -1,12 +1,13 @@
-//! Edit by Curve for Form points: which points a set of cage edges strings into one chain, and
-//! in which order. The curve through the chain and the points' places on it are the kernel's.
+//! Edit by Curve and Fit to circle for Form points: which points a set of cage edges strings into
+//! one chain, and in which order. The curve through the chain, the circle of a ring and the
+//! points' places on them are the kernel's.
 use super::symmetry::Symmetry;
 use super::{Result, bad};
 use cad_values::Vec3;
 use solidcraft_kernel::form_services::form_cage;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use solidcraft_kernel::form_services::form_cage::{ChainCurve, MAX_CURVE_HANDLES};
+pub use solidcraft_kernel::form_services::form_cage::{ChainCurve, MAX_CURVE_HANDLES, RingCircle, off_circle};
 
 /// The points of a chain of edges in order. A closed chain goes on from its last point to its
 /// first, which is listed once.
@@ -131,6 +132,12 @@ pub fn fitted(points: &[Vec3], closed: bool, handles: usize, image: &[usize]) ->
 /// symmetry.
 pub fn through(points: &[Vec3], closed: bool, image: &[usize], rest: &[Vec3], handles: &[Vec3], on_curve: bool) -> Result<ChainCurve> {
     form_cage::chain_curve_through(points, closed, Some(image), rest, handles, on_curve).map_err(|error| bad(&error.to_string()))
+}
+
+/// The circle that the points of a closed chain go onto, evenly spaced: the one nearest them, or
+/// with `diameter` (mm) that size about the same centre.
+pub fn ring_circle(points: &[Vec3], diameter: Option<f64>) -> Result<RingCircle> {
+    form_cage::ring_circle(points, diameter).map_err(|error| bad(&error.to_string()))
 }
 
 #[cfg(test)]
