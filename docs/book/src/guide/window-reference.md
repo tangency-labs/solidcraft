@@ -159,7 +159,7 @@ tree are also in the Browser panel's **⋯** menu and can be rebound in **Prefer
 Shortcuts**. Browser search (`Ctrl+F`) matches group names too.
 
 Components start closed, so a large assembly opens as a
-short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
+short list; open one with its fold arrow, or use **Find in › Find in Browser** on a body to open the rows
 down to it (**Preferences › Interface › Components start open** opens every component from the
 start, as before). **Preferences › Layout › Browser rows start closed** (off by default) starts
 folders closed too, and components whatever **Components start open** says: they open with
@@ -197,6 +197,14 @@ the extra room, and scrolls only when the rows do not fit. Turn off **Select hid
 with Select Other** in Preferences › Sketch & selection to restore the original visible-only
 list under the pointer. Picking a hidden object leaves its
 visibility unchanged, so an Extrude profile can be chosen through a covering body.
+
+On a drawing sheet, right-click and choose **Select Other…** in the menu for the same list: every
+object under the pointer, by its name in the browser, and the automatic center marks and center
+lines there. The row the pointer is on lights its object on the sheet, and a click selects it in
+place of the topmost. Shift or Ctrl/Cmd, held at the right-click or at the click on the row, adds it
+to the selection or takes it out, as a click on the sheet does; an automatic center mark or center
+line always replaces the selection. While the one you chose stays selected, the next right-click on
+the same things is about it.
 
 Hold over a closed cavity to list the faces the pointer crosses inside the solid, nearest first
 within that body. Hover a face row to see its shape through the wall. With Extrude open, click
@@ -424,7 +432,17 @@ different folders, the sketch keeps a row of its own. The timeline along the bot
 features in creation order, so picking **Under their feature** while the History is only at the
 bottom also turns on **Show History in the Browser**.
 
-Feature Folders can contain joints as well as features; closing a folder hides both behind one tile.
+**Folders** keep the features of a long History together. Right-click a feature, or one of several
+selected features, in the History or in the Browser's Features folder:
+
+- **New Folder** puts them in a new folder and asks for its name. The features must be next to each
+  other in the History.
+- **Move to Folder** lists the design's folders. Features that are not next to the folder move there;
+  SolidCraft refuses the move when a feature would fail in its new place.
+- **Move out of Folder** takes them out again.
+
+The same entries are in a folder's own menu, and **New Folder** and **Move to Folder** are in the
+command search. A folder can hold joints as well as features; closing it hides both.
 
 Click the view button in the History's header, with History placed at the **Bottom**, for a multi-track
 component matrix view that maps features across their owning components, visualizes cross-component actions

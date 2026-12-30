@@ -3,11 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_values::{Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
+use solidcraft_doc::ModelBody;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::auto_marks::{
-    CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, arc_candidates, axis_lines, bolt_circles, circular_edges, grid_lines,
-    group_candidates, hole_marks, resolve_exclusions,
+    CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, arc_candidates, axis_lines, bolt_circles, circles_across, circular_edges,
+    grid_lines, group_candidates, hole_marks, resolve_exclusions,
 };
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::{ARMS, CentreStyle};
@@ -16,7 +17,7 @@ use solidcraft_doc::drawing::view::{Cut, ResolvedView};
 use solidcraft_feature_drawing::{detail_window, drawing_centre_mark};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::line::{LineGroup, LineKind, Pen, Pens};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
@@ -31,13 +32,10 @@ use crate::{Result, Session};
 /// ([`CentreStyle::DEFAULT`]). A drawing's own style may set another ([`Drawing::centre_style`]).
 pub const CENTRE_MARK_OVERSHOOT_MM: f64 = CentreStyle::DEFAULT.extension_mm;
 
-fn view_line_group(drawing: &Drawing, view: u64) -> LineGroup {
-    drawing.resolve_view(view).map(|resolved| resolved.line_group.value).unwrap_or_else(|_| {
-        drawing
-            .view(view)
-            .and_then(|v| drawing.sheets.iter().find(|sheet| sheet.id == v.sheet))
-            .and_then(|sheet| sheet.line_group)
-            .unwrap_or(drawing.line_group)
+fn view_pens(drawing: &Drawing, view: u64) -> Pens {
+    drawing.resolve_view(view).map(|resolved| resolved.pens()).unwrap_or_else(|_| match drawing.view(view) {
+        Some(v) => drawing.sheet_pens(v.sheet),
+        None => Pens::new(drawing.line_group, drawing.line_weights),
     })
 }
 fn apart_why(apart: &str) -> String {
@@ -130,13 +128,12 @@ pub(super) fn centre_groups(
     let resolved = s.doc.resolve_centre_marks(&s.model, drawing, &wanted);
     let wanted_lines: Vec<_> = lines.iter().map(|line| line.id).collect();
     let resolved_lines = s.doc.resolve_centre_lines(&s.model, drawing, &wanted_lines);
-    let view_info: BTreeMap<_, _> = frames
-        .keys()
-        .map(|&id| (id, (drawing_view::unsupported_centre_view(drawing, id), view_line_group(drawing, id), iso_view(drawing, id))))
-        .collect();
+    let view_info: BTreeMap<_, _> =
+        frames.keys().map(|&id| (id, (drawing_view::unsupported_centre_view(drawing, id), view_pens(drawing, id), iso_view(drawing, id)))).collect();
     let mut groups = Vec::new();
     for (i, mark) in marks.into_iter().enumerate() {
-        let (apart, line_group, iso) = view_info.get(&mark.view).copied().unwrap_or((None, drawing.line_group, false));
+        let (apart, line_group, iso) =
+            view_info.get(&mark.view).copied().unwrap_or((None, Pens::new(drawing.line_group, drawing.line_weights), false));
         let result = if let Some(apart) = apart {
             Err(format!("centre annotations on {apart} are not supported yet"))
         } else {
@@ -176,7 +173,8 @@ pub(super) fn centre_groups(
         });
     }
     for (i, line) in lines.into_iter().enumerate() {
-        let (apart, line_group, iso) = view_info.get(&line.view).copied().unwrap_or((None, drawing.line_group, false));
+        let (apart, line_group, iso) =
+            view_info.get(&line.view).copied().unwrap_or((None, Pens::new(drawing.line_group, drawing.line_weights), false));
         let result = if let Some(apart) = apart {
             Err(format!("centre annotations on {apart} are not supported yet"))
         } else {
@@ -214,7 +212,8 @@ pub(super) fn centre_groups(
     let wanted_circles: Vec<_> = circles.iter().map(|circle| circle.id).collect();
     let resolved_circles = s.doc.resolve_centre_circles(&s.model, drawing, &wanted_circles);
     for (i, circle) in circles.into_iter().enumerate() {
-        let (apart, line_group, iso) = view_info.get(&circle.view).copied().unwrap_or((None, drawing.line_group, false));
+        let (apart, line_group, iso) =
+            view_info.get(&circle.view).copied().unwrap_or((None, Pens::new(drawing.line_group, drawing.line_weights), false));
         let result = if let Some(apart) = apart {
             Err(format!("centre annotations on {apart} are not supported yet"))
         } else {
@@ -401,7 +400,7 @@ fn view_automatic(
         sources.iter().any(|edge| excluded.contains(&(edge.body.clone(), edge.origin_feature, edge.path.clone(), edge.name.clone())))
     };
     let kinds = drawing.auto_kinds(id);
-    let line_group = view.line_group.value;
+    let line_group = view.pens();
     let cross = |mark: &MarkCandidate| {
         let centre = frame.to_paper(view.basis.to_world(mark.center)) + at;
         let radius = mark.radius * frame.scale().factor();
@@ -617,13 +616,18 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
     let mut lines = Vec::new();
     for item in &shown.bodies {
         let Some(body) = shown.body(item) else { return Err(bad(CMD, "a shown body no longer exists")) };
-        if body.body.is_mesh() {
+        // A section of its cut faces alone leaves out reference parts, as they aren't cut.
+        let alone = view.cut.as_ref().is_some_and(|cut| cut.faces_only.is_some());
+        if body.body.is_mesh() || (alone && item.reference) {
             continue;
         }
         // A section view marks only what its cut keeps. A part drawn uncut keeps all of it.
         let cut = view.cut.as_ref().filter(|cut| !item.reference && drawing_view::not_cut_yet_kind(cut.line.kind()).is_none());
         let mut found = circular_edges(body, &item.path, &view.basis).map_err(|e| bad(CMD, e.to_string()))?;
-        found.retain(|edge| cut_keeps(cut, view.basis.offset(edge.depth).to_world(edge.center)));
+        match cut.filter(|cut| cut.faces_only.is_some()) {
+            Some(cut) => found = cut_circles(found, body, cut, &view.basis)?,
+            None => found.retain(|edge| cut_keeps(cut, view.basis.offset(edge.depth).to_world(edge.center))),
+        }
         edges.extend(found);
         if edges.len() > MAX_GROUP_EDGES {
             return Err(bad(CMD, format!("more than {MAX_GROUP_EDGES} automatic-mark edges to group")));
@@ -639,11 +643,35 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 /// How near, in millimetres, a point and a cutting line count as the same place.
 const ON_CUT_MM: f64 = 1e-6;
 
+/// The circles that a section showing its cut faces alone marks, of `found`, the circular edges of `body`
+/// on its plane `basis`: those in the cutting plane, and every round wall the plane runs through, as the
+/// circle the cut leaves of it (a countersink's at that height, not a rim's). The wall's rims name it.
+fn cut_circles(found: Vec<CircularEdge>, body: &ModelBody, cut: &Cut, basis: &Plane) -> Result<Vec<CircularEdge>> {
+    let Some(on) = cut.line.points().first().map(|point| basis.height(cut.parent.to_world(*point))) else { return Ok(Vec::new()) };
+    let walls: BTreeSet<u32> = found.iter().flat_map(|edge| edge.faces.iter().copied()).collect();
+    let circles = circles_across(body, &basis.offset(on), &walls).map_err(|e| bad(CMD, e.to_string()))?;
+    let across = |edge: CircularEdge| {
+        if (edge.depth - on).abs() <= ON_CUT_MM {
+            return vec![edge];
+        }
+        let cut = edge.faces.iter().filter_map(|face| circles.get(face));
+        cut.map(|&(center, radius)| CircularEdge { center, radius, ..edge.clone() }).collect()
+    };
+    Ok(found.into_iter().flat_map(across).collect())
+}
+
 /// Whether a section view's `cut` keeps the model point `at`: it lies on the arrows' side of the
-/// cutting line, or on the line. Without a cut everything is kept.
+/// cutting line, or on the line. A section of its cut faces alone keeps only what lies on the line, for
+/// nothing behind it is drawn. Without a cut everything is kept.
 fn cut_keeps(cut: Option<&Cut>, at: Vec3) -> bool {
     let Some(cut) = cut else { return true };
     let p = cut.parent.to_local(at);
+    if cut.faces_only.is_some() {
+        return match cut.line.points() {
+            &[a, b, ..] => cad_geom::loop_lines::foot(p, [a, b]).is_some_and(|on_line| on_line.dist(p) <= ON_CUT_MM),
+            _ => false,
+        };
+    }
     let mut around = Aabb2::EMPTY;
     around.add(p);
     let Ok(region) = cut.line.kept(around) else { return true };
@@ -671,7 +699,7 @@ fn cut_keeps_part(cut: Option<&Cut>, ends: [Vec3; 2]) -> bool {
 /// The plain cross, as a drawing with no centre style of its own draws it: [`group_ends`] with every
 /// arm `overshoot` past the circle, for the tests that build a mark alone.
 #[cfg(test)]
-pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64, line_group: LineGroup, iso: bool) -> Result<Group> {
+pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64, line_group: impl Into<Pens>, iso: bool) -> Result<Group> {
     group_ends(id, centre, [radius; 2], [overshoot; 4], line_group, iso, &CentreStyle::DEFAULT, None)
 }
 
@@ -686,11 +714,12 @@ fn group_ends(
     centre: Vec2,
     radii: [f64; 2],
     overshoot: [f64; 4],
-    line_group: LineGroup,
+    line_group: impl Into<Pens>,
     iso: bool,
     style: &CentreStyle,
     along: Option<[Vec2; 2]>,
 ) -> Result<Group> {
+    let line_group = line_group.into();
     let (gap, mark) = (style.gap_mm, style.mark_mm);
     let lines = match along {
         Some(along) => drawing_centre_mark::projected_turned_strokes(centre, radii, overshoot, gap, mark, along),
@@ -764,25 +793,27 @@ pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
 
 /// A pitch circle on paper ([`drawing_centre_mark::pitch_circle`]): its two halves chain-dashed as
 /// a bolt circle's are, and a centre line through each hole. Points and radii are paper mm.
-fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overshoot: f64, line_group: LineGroup, iso: bool) -> Result<Group> {
+fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overshoot: f64, line_group: impl Into<Pens>, iso: bool) -> Result<Group> {
+    let pens = line_group.into();
     let (halves, lines) = drawing_centre_mark::pitch_circle(centre, radius, holes, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
-    let d = LineKind::Centre.width_mm(line_group);
+    let (d, line_group) = (pens.width_mm(Pen::Centre), pens.group);
     let round = halves.map(|half| Item::Stroke {
         path: vec![half],
         closed: false,
         width_mm: d,
         pattern: Some(chain(radius * std::f64::consts::PI, line_group, iso)),
     });
-    let items = round.into_iter().chain(lines.into_iter().map(|line| stroke(line, line_group, iso))).collect();
+    let items = round.into_iter().chain(lines.into_iter().map(|line| stroke(line, pens, iso))).collect();
     Ok(Group { object: id, kind: ObjectKind::CentreLine, items })
 }
 
 /// The pitch circle of a bolt pattern as a chain-dashed stroke of two half circles, `radius`
 /// paper millimetres about `centre`, each with a long dash centred at its middle. A radius that is
 /// not finite and positive has no strokes.
-pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64, line_group: LineGroup, iso: bool) -> Group {
+pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64, line_group: impl Into<Pens>, iso: bool) -> Group {
     use std::f64::consts::PI;
-    let d = LineKind::Centre.width_mm(line_group);
+    let pens = line_group.into();
+    let (d, line_group) = (pens.width_mm(Pen::Centre), pens.group);
     let mut items = Vec::new();
     if centre.is_finite() && radius.is_finite() && radius > 0.0 {
         for start in [0.0, PI] {
@@ -793,10 +824,10 @@ pub(super) fn bolt_circle_group(id: u64, centre: Vec2, radius: f64, line_group: 
     Group { object: id, kind: ObjectKind::CentreMark, items }
 }
 
-pub(super) fn stroke(line: cad_values::Seg2, line_group: LineGroup, iso: bool) -> Item {
+pub(super) fn stroke(line: cad_values::Seg2, pens: Pens, iso: bool) -> Item {
     let (a, b) = (line.start(), line.end());
     let length = solidcraft_feature_drawing::ops::paper_gaps::straight_length([a.x, a.y], [b.x, b.y]);
-    let d = LineKind::Centre.width_mm(line_group);
+    let (d, line_group) = (pens.width_mm(Pen::Centre), pens.group);
     Item::Stroke { path: vec![line], closed: false, width_mm: d, pattern: Some(chain(length, line_group, iso)) }
 }
 

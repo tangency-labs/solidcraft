@@ -16,13 +16,13 @@ use solidcraft_doc::drawing::balloon::balloons_by_row;
 use solidcraft_doc::drawing::length_format::{DEFAULT_DENOMINATOR, LengthFormat};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::view::{Diagonal, MAX_VIEW_DEPTH, View, ViewKind};
-use solidcraft_doc::drawing::{self, Drawing, SheetComponent, Source, template};
+use solidcraft_doc::drawing::{self, Drawing, OnSheet, SheetComponent, Source, template};
 use solidcraft_doc::drawing_view::ViewDirection;
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::Warning;
 use solidcraft_geom::drawing_view::ProjectedSide;
 use solidcraft_geom::paper::annotate::EndStyle;
-use solidcraft_geom::paper::line::LineGroup;
+use solidcraft_geom::paper::line::{LineGroup, LineWeights, Pen, Weight};
 use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
@@ -48,7 +48,7 @@ const TEMPLATE_SAVE_CONTRACT: TypedContract<TemplateSaveParams> = TypedContract:
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.create", "Create Drawing", crate::checked!("drawing.create", create)).any_part().icon("new").doc_only().contract(&CREATE_CONTRACT).params(
-        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]})",
+        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); line_weights?: {layer: width}, a width for any of its layers of lines (visible, hidden, tangent, centre, dimension, section_line, hatching, section_outline: the outline of the material a section cuts, drawn only with a weight of its own, sketch) drawn instead of the line group's: a number of millimetres from 0.05 to 2.11, or text such as \"0.014 in\" (default: the template's); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model). reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]})",
     ),
     CommandSpec::new("drawing.template.apply", "Apply Drawing Template", crate::checked!("drawing.template.apply", template_apply))
         .in_drawing()
@@ -102,14 +102,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         "drawing: id or name (one only one drawing has) → deleted: its id; closed when it was open (one undo step of the model)",
     ),
     CommandSpec::new("drawing.inspect", "Inspect Drawing", inspect).in_drawing().icon("inspect").noundo().doc_only().params(
-        "→ {id, name, profile (the effective drafting profile, or null if unreadable), profile_differs_from_library: {saved_version, library_version} or null, profile_note: why the saved profile is unreadable, or null, units, projection, updates: automatic or deferred, language, font, line_group, tangent_edges: hide or show (what its views follow unless one chooses), length_format: \"decimal\" or {fractional_inch: {denominator}}, alternate_unit: {unit, decimals, place} or null, dates: how its revision dates show, as drawing.set takes it, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, margins: {left_mm, right_mm, top_mm, bottom_mm} and filing_margin (both null without a border), title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides ({cell: the text typed over it, or {message: id} for a built-in template's words, as the title block's labels}), dpi, line_group (its own, or null for the drawing's), terminator (how its dimension lines and leaders end, or null for a filled arrow), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], edge_indications: [each as saved: {id, view, edge, along?, at, indication}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
+        "→ {id, name, profile (the effective drafting profile, or null if unreadable), profile_differs_from_library: {saved_version, library_version} or null, profile_note: why the saved profile is unreadable, or null, units, projection, updates: automatic or deferred, language, font, line_group, line_weights: {layer: mm} (the layers it sets; the rest are the line group's), tangent_edges: hide or show (what its views follow unless one chooses), length_format: \"decimal\" or {fractional_inch: {denominator}}, alternate_unit: {unit, decimals, place} or null, dates: how its revision dates show, as drawing.set takes it, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, margins: {left_mm, right_mm, top_mm, bottom_mm} and filing_margin (both null without a border), title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides ({cell: the text typed over it, or {message: id} for a built-in template's words, as the title block's labels}), dpi, line_group (its own, or null for the drawing's), line_weights (its own, over the drawing's), terminator (how its dimension lines and leaders end, or null for a filled arrow), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id, gdt: {frames: [{id, view, text?: as ⌖ | ⌀0.1Ⓜ | A | B, none while its standard or pick refuses it}], datums: [{id, view, letters}]}, the feature control frames and datum features in its views, by id (drawing.gdt.frame.inspect and drawing.gdt.datum.inspect say what each controls and where it sits): what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], edge_indications: [each as saved: {id, view, edge, along?, at, indication}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
     ),
     CommandSpec::new("drawing.set", "Drawing Settings", crate::checked!("drawing.set", set))
         .in_drawing()
         .icon("settings")
         .doc_only()
         .contract(&SET_CONTRACT)
-        .params("name?, profile?: a built-in drafting profile id or complete profile record, copied to this drawing and used to format its dimensions. language?: a BCP 47 tag; a drawing saved before the words SolidCraft gives a sheet followed it prints them as it did until its language or profile is set, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: 3.5); a dimension may still set a height of its own. line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly (a view's own choice wins). revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. alternate_unit?: the second unit its dimensions' lengths show (#22084): {unit: a length unit such as in or mm, decimals: 0 to 8, place: brackets (after the first value, as 25 [0.984 in]) or below (on a line under it)}, or null for none (the default). dates?: how its revision dates show: iso (2026-12-21, what a new drawing has), day_month_year_slash (21/12/2026), month_day_year_slash (12/21/2026) or day_month_year_dot (21.12.2026), a day typed in that format stored as ISO and other text as typed; or computer, what a drawing saved before formats has: every date as typed, those the app fills in written as the computer's region writes them. One undo step."),
+        .params("name?, profile?: a built-in drafting profile id or complete profile record, copied to this drawing and used to format its dimensions. language?: a BCP 47 tag; a drawing saved before the words SolidCraft gives a sheet followed it prints them as it did until its language or profile is set, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: 3.5); a dimension may still set a height of its own. line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. line_weights?: {layer: width or null}, merged into the ones it has, a width for any of its layers of lines (visible, hidden, tangent, centre, dimension, section_line, hatching, section_outline: the outline of the material a section cuts, drawn only with a weight of its own, sketch) drawn instead of the line group's: a number of millimetres from 0.05 to 2.11, or text such as \"0.014 in\"; null for a layer follows the line group again, null for the whole object clears them all; a sheet may set its own. tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly (a view's own choice wins). revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. alternate_unit?: the second unit its dimensions' lengths show (#22084): {unit: a length unit such as in or mm, decimals: 0 to 8, place: brackets (after the first value, as 25 [0.984 in]) or below (on a line under it)}, or null for none (the default). dates?: how its revision dates show: iso (2026-12-21, what a new drawing has), day_month_year_slash (21/12/2026), month_day_year_slash (12/21/2026) or day_month_year_dot (21.12.2026), a day typed in that format stored as ISO and other text as typed; or computer, what a drawing saved before formats has: every date as typed, those the app fills in written as the computer's region writes them. One undo step."),
     CommandSpec::new("drawing.properties", "Drawing Properties", properties).in_drawing().icon("settings").noundo().doc_only().params(
         "→ metadata: the drawing's properties as saved (other tools' keys too); properties: project, part_number, revision, author, organization, description, material, finish and license, each its text or null. The design properties' rules (document.metadata).",
     ),
@@ -126,6 +126,40 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// A sheet's `terminator` as given, refused as `cmd` in the words every end style is.
 pub(super) fn end_style(cmd: &str, v: &Value) -> Result<EndStyle> {
     serde_json::from_value::<EndStyleParam>(v.clone()).map(|style| style.0).map_err(|e| bad(cmd, format!("`terminator` {e}")))
+}
+
+/// `given` (a command's `line_weights`) laid over `weights` (#25625): an object of layers, each a
+/// width (a number of millimetres, or text with `mm`, `in` or `"`) or `null` to follow the line group
+/// again; `null` for the whole object clears every layer. Layers it doesn't name are kept.
+pub(super) fn line_weights(cmd: &str, weights: &mut LineWeights, given: &Value) -> Result<()> {
+    let layers = || Pen::NAMES.join(", ");
+    match given {
+        Value::Null => {
+            *weights = LineWeights::default();
+            Ok(())
+        }
+        Value::Object(map) => {
+            let mut next = *weights;
+            for (name, value) in map {
+                let pen =
+                    Pen::named(name).ok_or_else(|| bad(cmd, format!("`line_weights`: `{name}` is not a layer; the layers are {}", layers())))?;
+                let weight = match value {
+                    Value::Null => None,
+                    Value::Number(n) => Some(
+                        n.as_f64()
+                            .ok_or_else(|| bad(cmd, format!("`line_weights.{name}` must be a number")))
+                            .and_then(|mm| Weight::mm(mm).map_err(|why| bad(cmd, format!("`line_weights.{name}`: {why}"))))?,
+                    ),
+                    Value::String(text) => Some(Weight::parse(text).map_err(|why| bad(cmd, format!("`line_weights.{name}`: {why}")))?),
+                    _ => return Err(bad(cmd, format!("`line_weights.{name}` must be a width in millimetres, text such as \"0.014 in\", or null"))),
+                };
+                next.set(pen, weight);
+            }
+            *weights = next;
+            Ok(())
+        }
+        _ => Err(bad(cmd, format!("`line_weights` must be an object of layers ({}), or null", layers()))),
+    }
 }
 
 /// A sheet's `line_group` as given, refused as `cmd` in the words every line group is.
@@ -215,6 +249,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(LineGroupParam(group)) = request.line_group {
         d.line_group = group;
+    }
+    if let Some(given) = &request.line_weights {
+        line_weights(cmd, &mut d.line_weights, given)?;
     }
     if let Some(TangentEdgesParam(edges)) = request.tangent_edges {
         d.tangent_edges = Some(edges);
@@ -564,8 +601,9 @@ fn by_view(objects: &[u64], view_of: impl Fn(u64) -> Option<u64>) -> BTreeMap<u6
 
 /// What sheet `id` shows as `drawing.inspect` lists it, from the one rule the Browser and a sheet's delete
 /// read ([`Drawing::on_sheet`]): its views ([`sheet_views`]), each with the dimensions, balloons and notes in
-/// it, and the notes on the sheet itself, its tables, images and revision tags, each list by id.
-fn sheet_contents(d: &Drawing, id: u64) -> [(&'static str, Value); 5] {
+/// it, and the notes on the sheet itself, its tables, images and revision tags, each list by id, and the
+/// GD&T in its views ([`sheet_gdt`]).
+fn sheet_contents(d: &Drawing, id: u64) -> [(&'static str, Value); 6] {
     let on = d.on_sheet(id);
     let in_views = [
         by_view(&on.dimensions, |object| d.dimension(object).map(|dimension| dimension.view)),
@@ -580,7 +618,25 @@ fn sheet_contents(d: &Drawing, id: u64) -> [(&'static str, Value); 5] {
         ("tables", json!(encoded(&on.tables))),
         ("images", json!(encoded(&on.images))),
         ("revision_tags", json!(encoded(&on.tags))),
+        ("gdt", sheet_gdt(d, &on)),
     ]
+}
+
+/// The feature control frames and datum features `on` a sheet as `drawing.inspect` lists them, each
+/// with its view and what it says. Where one sits is its own inspect's to answer: that lays its view
+/// out, and this reply is also what making and opening a drawing give.
+fn sheet_gdt(d: &Drawing, on: &OnSheet) -> Value {
+    let standard = d.gdt_standard_in_use();
+    let frames = on.feature_frames.iter().filter_map(|id| d.feature_frame(*id)).map(|frame| {
+        let mut entry = json!({"id": ids::encode(frame.id), "view": ids::encode(frame.view)});
+        if let Ok(text) = frame.check(standard).and_then(|()| frame.frame(standard).text().map_err(|e| e.0.to_string())) {
+            entry["text"] = json!(text);
+        }
+        entry
+    });
+    let datums = on.datum_features.iter().filter_map(|id| d.datum_feature(*id));
+    let datums = datums.map(|datum| json!({"id": ids::encode(datum.id), "view": ids::encode(datum.view), "letters": datum.letters}));
+    json!({"frames": frames.collect::<Vec<_>>(), "datums": datums.collect::<Vec<_>>()})
 }
 
 /// A sheet's views `on` (by id, as [`Drawing::on_sheet`] lists them) as `drawing.inspect` lists them:
@@ -651,6 +707,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
             "scale": sheet.scale,
             "line_group": sheet.line_group,
             "terminator": sheet.terminator,
+            "line_weights": sheet.line_weights,
             "documents": sheet.documents.map(|c| json!({"source": ids::encode(c.source), "component": c.component})),
             "excluded": sheet.excluded,
         });
@@ -673,6 +730,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         "profile_differs_from_library": profile.as_ref().ok().and_then(|p| p.differs_from_library()).map(|(saved, library)| json!({"saved_version": saved, "library_version": library})),
         "profile_note": profile.err().map(|error| error.to_string()),
         "line_group": d.line_group,
+        "line_weights": d.line_weights,
         "text_height": d.text_height,
         "tangent_edges": d.tangent_edges.unwrap_or_default(),
         "view_letters": d.view_letters,
@@ -800,6 +858,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(LineGroupParam(group)) = request.line_group {
             d.line_group = group;
+        }
+        if let Some(given) = &request.line_weights {
+            line_weights(cmd, &mut d.line_weights, given)?;
         }
         if let Some(TangentEdgesParam(edges)) = request.tangent_edges {
             d.tangent_edges = Some(edges);
