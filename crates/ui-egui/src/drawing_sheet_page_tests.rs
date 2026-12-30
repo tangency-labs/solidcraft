@@ -3381,6 +3381,80 @@ fn centre_line_tool_makes_a_pitch_circle_from_four_picked_holes() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].holes.len(), 3, "one undo step takes back the fourth hole");
 }
 
+/// The card's Lines from center runs a pitch circle's lines out from its centre, at once for the one
+/// being made and for the next, and off again. It starts off (#33884).
+#[test]
+fn centre_line_tool_can_start_a_pitch_circles_lines_at_its_centre() {
+    let (mut h, _) = bolt_circle_plate();
+    let from_centre =
+        |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().centre_circles.iter().map(|c| c.from_centre).collect::<Vec<_>>();
+    let toggle = |h: &mut Harness| {
+        let at = h.widget("Lines from center").unwrap();
+        h.step(&json!({"click": at})).unwrap();
+        settle(h);
+        h.frames(4);
+    };
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(from_centre(&h), [false], "off unless asked for");
+    toggle(&mut h);
+    assert_eq!(from_centre(&h), [true], "the circle on the sheet follows");
+    assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 4, "still being made");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(from_centre(&h), [false], "one undo step");
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(from_centre(&h), [true]);
+    // The next circle takes the option as the card shows it.
+    h.app.run("drawing.center_circle.remove", json!({"circle": first_circle(&h)})).unwrap();
+    h.frames(30);
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(from_centre(&h), [true], "kept while the tool is in hand");
+    toggle(&mut h);
+    assert_eq!(from_centre(&h), [false]);
+}
+
+/// Lines from center changes only where a pitch circle's lines start: an overshoot typed since the
+/// holes were picked, even one that will be refused, waits for Apply (#33884).
+#[test]
+fn centre_line_tool_lines_from_center_leaves_a_typed_overshoot_for_apply() {
+    use crate::drawing_workspace::centre_line::{apply, set_overshoot};
+    let (mut h, _) = bolt_circle_plate();
+    let circle = |h: &Harness| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.centre_circles.len(), 1);
+        (drawing.centre_circles[0].from_centre, drawing.centre_circles[0].overshoot_mm)
+    };
+    let toggle = |h: &mut Harness| {
+        let at = h.widget("Lines from center").unwrap();
+        h.step(&json!({"click": at})).unwrap();
+        settle(h);
+        h.frames(4);
+    };
+    for (x, y) in RIMS {
+        click_paper(&mut h, x, y);
+    }
+    assert_eq!(circle(&h), (false, 2.0));
+    set_overshoot(&mut h.app, "5 mm");
+    toggle(&mut h);
+    assert_eq!(circle(&h), (true, 2.0), "the typed 5 mm is not applied by the switch");
+    set_overshoot(&mut h.app, "-1 mm");
+    toggle(&mut h);
+    assert_eq!(circle(&h), (false, 2.0), "nor does a length that is refused stop it");
+    set_overshoot(&mut h.app, "5 mm");
+    toggle(&mut h);
+    apply(&mut h.app);
+    assert_eq!(circle(&h), (true, 5.0), "Apply takes both");
+}
+
+/// The open drawing's first pitch circle, by its id.
+fn first_circle(h: &Harness) -> String {
+    solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].id)
+}
+
 /// With the Dimension tool in hand, a pitch circle under the pointer is shaded, and picked, before
 /// the holes' lines when it is nearer or as near: between the holes, and where it crosses a hole's
 /// rim. Nearer a rim than the circle, the rim is the edge. The circle is picked alone, and the next
@@ -12647,4 +12721,59 @@ fn dimension_tool_measures_to_the_far_side_of_a_round_top() {
         assert!(newest.is_some(), "{end:?}: a dimension reading {value} was placed: {:?}", status(&h));
     }
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 2);
+}
+
+/// The note panel's Angle field turns a note, shows the turn when it is opened again, refuses what
+/// isn't a number of degrees, and levels the note when it is emptied (#34834).
+#[test]
+fn the_note_panel_turns_a_note_and_levels_it_again() {
+    let (mut h, _) = plate_sheet();
+    let made = h.app.run("drawing.note.add", json!({"anchor":{"sheet":"Sheet 1"},"at":[60,40],"content":"Fold line"})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(made["note"].as_str().unwrap()).unwrap();
+    let saved = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap().rotation;
+    let click = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap().center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.frames(2);
+    };
+    let reopen = |h: &mut Harness| {
+        crate::drawing_workspace::edit_object(&mut h.app, "note", id);
+        h.frames(4);
+    };
+    let open = |h: &mut Harness| {
+        reopen(h);
+        click(h, "dialog:widget:Angle");
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+    };
+    // What stands in the Angle field.
+    let angle = |h: &Harness| {
+        let field = crate::scenario::rect_of("dialog:widget:Angle").unwrap();
+        h.shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if field.contains(text.visual_bounding_rect().center()) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    open(&mut h);
+    h.step(&json!({"text":"-30,5"})).unwrap();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), 329.5);
+    reopen(&mut h);
+    assert_eq!(angle(&h), ["329.5°"], "the panel shows the turn it saved");
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), 329.5, "OK on an untouched panel keeps the turn");
+    assert!(crate::scenario::rect_of("dialog:widget:Angle").is_none(), "and closes it");
+    open(&mut h);
+    h.step(&json!({"text":"steep"})).unwrap();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), 329.5, "OK is off while the angle isn't a number");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    crate::drawing_workspace::close_panel(&mut h.app);
+    h.frames(2);
+    open(&mut h);
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    click(&mut h, "dialog:button::OK");
+    assert_eq!(saved(&h), 0.0);
 }

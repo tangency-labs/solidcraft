@@ -20,6 +20,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "ap242_edition",
             "bodies",
+            "check_uncertainty",
             "face_names",
             "instance_suffix",
             "named_selections",
@@ -163,6 +164,7 @@ fn schemas_and_the_key_check_agree() {
             "component_bodies",
             "components",
             "copper",
+            "design_units",
             "folder",
             "format",
             "geometry",

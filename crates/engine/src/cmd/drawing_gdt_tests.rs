@@ -1060,6 +1060,166 @@ fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_
     assert_eq!(s.doc.annotations.planes.len(), 1);
 }
 
+const AUDIT: &str = "annotation.check.audit";
+
+/// A shop checklist, independent of the installed checker. Two identical Ø12 ±0.05
+/// bores, a note about the second size only, and a position frame referencing A.
+fn first_bore_report() -> (Session, Value) {
+    let mut s = model_fixture();
+    run(&mut s, "solid.cylinder", json!({"radius":6,"height":42,"base":[60,-1,15],"axis":"Y","operation":"cut","targets":["Box"],"name":"Second"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on":{"view":"front"}}))["plane"].as_u64().unwrap();
+    let mut diameter = |x: i32| {
+        run(
+            &mut s,
+            "sketch.dimension",
+            json!({"sketch":plane,"entities":[{"edge":[x,0,15],"body":"Box"}],"type":"diameter","text_at":[x,35],
+            "tolerance":{"plus":0.05,"minus":0.05}}),
+        );
+        let sketch = &s.doc.annotations.plane(plane).unwrap().sketch;
+        sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id.clone()
+    };
+    let first = diameter(46);
+    let second = diameter(66);
+    assert_ne!(first, second);
+    let datum = datum_on(&mut s, plane, [40.0, 20.0, 0.0]);
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane":plane,"controls":{"dimension":second},"at":[70,40],
+        "characteristic":"position","diameter":true,"tolerance_mm":0.1,"datums":[{"letters":"A"}]}),
+    )["id"]
+        .clone();
+    let scope = json!({"document":"Plate rev A","plane":plane,"catalog_version":"shop-1","edition":"iso1101_2017_iso5459_2024"});
+    let sizes = json!({"rule":"size_pair","target":{"dimension":first}});
+    let exception = json!({"rule":"local_exception","target":{"dimension":second}});
+    let reference = json!({"rule":"datum_scope","target":{"frame":frame}});
+    let catalog = json!({"scope":scope,"obligations":[
+        {"key":sizes,"source":"internal_advice","basis":"Compare the two size limits","applicability":"applicable","dependencies":[{"dimension":second}],
+         "review":{"implementation":"v1","positive_test":"equal","negative_test":"different"}},
+        {"key":exception,"source":"internal_advice","basis":"Shop exception on bore two","applicability":"applicable"},
+        {"key":reference,"source":"internal_advice","basis":"Check the common datum","applicability":"applicable","dependencies":[{"datum":datum}]}
+    ]});
+    let report = json!({"scope":scope,"checks":[
+        {"key":reference,"implementation":"v1","outcome":"passed","evidence":"A found"},
+        {"key":sizes,"implementation":"v1","outcome":"passed","evidence":"Both sizes 11.95 to 12.05"}
+    ]});
+    (s, json!({"catalog":catalog,"report":report}))
+}
+
+fn audit_row<'a>(result: &'a Value, rule: &str) -> &'a Value {
+    result["rows"].as_array().unwrap().iter().find(|row| row["obligation"]["key"]["rule"] == rule).unwrap()
+}
+
+#[test]
+fn annotation_check_audit_finds_the_omission_in_the_first_report() {
+    let (mut s, mut p) = first_bore_report();
+    run(&mut s, "annotation.standard", json!({"standard":"iso"}));
+    let saved = (s.doc.to_json(), s.undo.len(), s.redo.len());
+    let result = run(&mut s, AUDIT, p.clone());
+    let schema = crate::schema::output_schema_for::<crate::schema::annotation_audit::AuditResult>();
+    assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &result), "{result}");
+    assert_eq!(result["declared"], 3);
+    assert_eq!(result["applicable"], 3);
+    assert_eq!(result["evaluated"], 2);
+    assert_eq!(result["violations"], 0);
+    assert_eq!(result["missing_checks"], 1);
+    let missing = audit_row(&result, "local_exception");
+    assert_eq!(missing["assessment"], "missing_check");
+    assert_eq!(missing["obligation"]["key"], p["catalog"]["obligations"][1]["key"]);
+    assert!(missing["check"].is_null());
+    assert_eq!(audit_row(&result, "size_pair")["review_matches"], true);
+    assert_eq!(audit_row(&result, "datum_scope")["review_matches"], false);
+    assert_eq!(saved, (s.doc.to_json(), s.undo.len(), s.redo.len()));
+    // A check for the other bore cannot discharge this exception, even under the same rule ID.
+    let mut wrong_bore = p.clone();
+    let first = &p["catalog"]["obligations"][0]["key"]["target"];
+    wrong_bore["report"]["checks"].as_array_mut().unwrap().push(json!({
+        "key":{"rule":"local_exception","target":first},"implementation":"v2","outcome":"passed","evidence":"First bore only"
+    }));
+    let wrong = run(&mut s, AUDIT, wrong_bore);
+    assert_eq!(wrong["missing_checks"], 1);
+    assert_eq!(wrong["unmapped"][0]["key"]["target"], *first);
+
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.0).unwrap());
+    p["report"]["checks"].as_array_mut().unwrap().reverse();
+    p["catalog"]["obligations"].as_array_mut().unwrap().reverse();
+    assert_eq!(run(&mut reopened, AUDIT, p), result);
+}
+
+#[test]
+fn annotation_check_audit_keeps_waivers_and_unmapped_checks_out_of_the_count() {
+    let (mut s, mut p) = first_bore_report();
+    let waiver = json!({"accepted_by":"Inspection lead","reason":"Manual review scheduled"});
+    p["catalog"]["obligations"][1]["waiver"] = waiver.clone();
+    let waived = run(&mut s, AUDIT, p.clone());
+    assert_eq!(waived["missing_checks"], 1);
+    assert_eq!(waived["evaluated"], 2);
+    assert_eq!(audit_row(&waived, "local_exception")["obligation"]["waiver"], waiver);
+    let key = p["catalog"]["obligations"][1]["key"].clone();
+    let check = json!({"key":key,"implementation":"v2","outcome":"finding","evidence":"Exception applied to both bores"});
+    p["report"]["checks"].as_array_mut().unwrap().push(check.clone());
+    let checked = run(&mut s, AUDIT, p.clone());
+    assert_eq!(checked["evaluated"], 3);
+    assert_eq!(checked["violations"], 1);
+    assert_eq!(audit_row(&checked, "local_exception")["assessment"], "finding");
+    p["catalog"]["obligations"].as_array_mut().unwrap().remove(1);
+    let unmapped = run(&mut s, AUDIT, p);
+    assert_eq!(unmapped["evaluated"], 2);
+    assert_eq!(unmapped["unmapped"], json!([check]));
+}
+
+#[test]
+fn annotation_check_audit_does_not_count_uncertainty_or_lost_dependencies() {
+    let (mut s, mut p) = first_bore_report();
+    p["catalog"]["obligations"][1]["applicability"] = json!({"uncertain":"Source note illegible"});
+    p["report"]["checks"][1]["outcome"] = json!("missing_geometry");
+    let uncertain = run(&mut s, AUDIT, p.clone());
+    assert_eq!(uncertain["evaluated"], 1);
+    assert_eq!(audit_row(&uncertain, "local_exception")["assessment"], "unknown_applicability");
+    assert_eq!(audit_row(&uncertain, "size_pair")["assessment"], "missing_geometry");
+    p["catalog"]["obligations"][1]["applicability"] = json!({"not_applicable":"Exception withdrawn"});
+    p["report"]["checks"][1]["outcome"] = json!("passed");
+    p["report"]["checks"][1]["implementation"] = json!("v2");
+    let datum = p["catalog"]["obligations"][2]["dependencies"][0].clone();
+    run(&mut s, "annotation.datum.delete", datum.clone());
+    let lost = run(&mut s, AUDIT, p);
+    assert_eq!(lost["evaluated"], 1);
+    assert_eq!(audit_row(&lost, "size_pair")["review_matches"], false);
+    assert_eq!(audit_row(&lost, "local_exception")["assessment"], "not_applicable");
+    assert_eq!(audit_row(&lost, "datum_scope")["assessment"], "missing_geometry");
+    assert_eq!(audit_row(&lost, "datum_scope")["unavailable"], json!([datum]));
+}
+
+#[test]
+fn annotation_check_audit_pins_the_edition_and_rejects_bad_declarations() {
+    let (mut s, mut p) = first_bore_report();
+    assert_eq!(run(&mut s, AUDIT, p.clone())["explicit_standard"], false);
+    run(&mut s, "document.units", json!({"units":"in"}));
+    assert!(refused(&mut s, AUDIT, p.clone()).contains("edition"));
+    run(&mut s, "annotation.standard", json!({"standard":"asme"}));
+    for side in ["catalog", "report"] {
+        p[side]["scope"]["edition"] = json!("asme_y14_5_2018");
+    }
+    run(&mut s, "document.units", json!({"units":"mm"}));
+    let asme = run(&mut s, AUDIT, p.clone());
+    assert_eq!(asme["explicit_standard"], true);
+    assert_eq!(asme["evaluated"], 2);
+    for (field, value) in [
+        ("/catalog/obligations", json!([])),
+        ("/catalog/scope/edition", json!("unknown")),
+        ("/report/scope/catalog_version", json!("other")),
+        ("/report/scope/document", json!("other")),
+        ("/catalog/obligations/1/applicability", json!({"not_applicable":""})),
+        ("/catalog/obligations/0/applicability", json!({"not_applicable":"excluded"})),
+        ("/catalog/obligations/1/key", p["catalog"]["obligations"][0]["key"].clone()),
+        ("/report/checks/0/key", p["report"]["checks"][1]["key"].clone()),
+    ] {
+        let mut bad = p.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        refused(&mut s, AUDIT, bad);
+    }
+}
+
 /// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.
 #[test]
 fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing() {
@@ -5449,6 +5609,281 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     };
     assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
+}
+
+// #43408: dimensions on a plane that lies on a face of a part standing moved or turned.
+
+/// A plate 60 x 40 x 8 mm, body `P`, in component `Plate` of `parent`: the component's id and its placement's. The design's
+/// root is active.
+fn plate(s: &mut Session, parent: u64) -> (u64, u64) {
+    let made = run(s, "component.create", json!({"name": "Plate", "parent": parent, "grounded": false}));
+    run(s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "body_name": "P", "operation": "new"}));
+    run(s, "component.activate", json!({"component": 0}));
+    (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap())
+}
+
+fn move_by(s: &mut Session, occurrence: u64, by: [i32; 3]) {
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "translate": by}));
+}
+
+/// Turn a placement about an axis through the design's origin: 90 degrees about x takes (x, y, z) to (x, -z, y).
+fn turn(s: &mut Session, occurrence: u64, axis: [i32; 3], angle: &str) {
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "axis": axis, "angle": angle, "origin": [0, 0, 0]}));
+}
+
+fn plane_on(s: &mut Session, component: u64, face: Value) -> u64 {
+    run(s, "annotation.plane.add", json!({"component": component, "name": "Top", "on": {"face": face}}))["plane"].as_u64().unwrap()
+}
+
+/// The dimension between two corners of the plate.
+fn between(s: &mut Session, plane: u64, a: [f64; 3], b: [f64; 3]) {
+    let ends = json!([{"vertex": a, "body": "P"}, {"vertex": b, "body": "P"}]);
+    run(s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "type": "aligned", "text_at": [10, 10]}));
+}
+
+/// What the dimensions of `plane` read.
+fn plane_texts(s: &mut Session, plane: u64) -> Vec<String> {
+    let listed = run(s, "annotation.list", json!({}));
+    let items = listed["items"].as_array().unwrap().iter().filter(|i| i["plane"] == plane);
+    items.map(|i| i["text"].as_str().unwrap().to_string()).collect()
+}
+
+/// The ends of the first dimension of `plane` where they are drawn are `want`.
+fn ends_at(s: &Session, plane: u64, want: [[f64; 3]; 2]) {
+    let plane = s.doc.annotations.plane(plane).unwrap();
+    let sketch = crate::cmd::annotation::plane_now(s, plane).sketch;
+    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).unwrap();
+    for (i, [x, y, z]) in want.into_iter().enumerate() {
+        let at = frame.to_world(sketch.point(i + 1).unwrap());
+        assert!(at.dist(Vec3::new(x, y, z)) < 1e-6, "end {i}: {at:?}, not {:?}", [x, y, z]);
+    }
+}
+
+/// Nothing is wrong with the annotations, and a reopened design reads the same.
+fn nothing_wrong(s: &mut Session, plane: u64) {
+    assert_eq!(run(s, "annotation.check", json!({}))["findings"], json!([]));
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    assert_eq!(reopened.doc.annotations, s.doc.annotations);
+    assert_eq!(plane_texts(&mut reopened, plane), plane_texts(s, plane));
+}
+
+/// Lying on its side: the edge of 40 mm, the diagonal, and what a STEP file says of the edge.
+#[test]
+fn a_dimension_on_a_face_of_a_turned_part_measures_the_face() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    turn(&mut s, placed, [1, 0, 0], "90 deg");
+    let top = plane_on(&mut s, part, json!([30, -8, 20]));
+    between(&mut s, top, [0.0, -8.0, 0.0], [0.0, -8.0, 40.0]);
+    between(&mut s, top, [0.0, -8.0, 0.0], [60.0, -8.0, 40.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40", "72.111"]);
+    ends_at(&s, top, [[0.0, -8.0, 0.0], [0.0, -8.0, 40.0]]);
+    nothing_wrong(&mut s, top);
+
+    let path = std::env::temp_dir().join(format!("solidcraft-turned-part-pmi-{}.step", std::process::id()));
+    let reply = run(&mut s, "file.export_step", json!({"path": path, "bodies": ["P"], "pmi": true}));
+    assert_eq!(reply["pmi"]["dimensions"], 2, "{reply}");
+    let step = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let nominal = step.split(';').filter(|record| record.contains("'nominal value'"));
+    let mut values: Vec<f64> =
+        nominal.map(|record| record.split("LENGTH_MEASURE(").nth(1).unwrap().split(')').next().unwrap().trim().parse().unwrap()).collect();
+    values.sort_by(f64::total_cmp);
+    assert!(values.len() == 2 && (values[0] - 40.0).abs() < 1e-6 && (values[1] - 72.111_025_509_279_78).abs() < 1e-6, "{values:?}");
+}
+
+/// A plate 90 x 55 x 12 mm turned by 30 degrees, as the issue was confirmed with: its edge of 55 mm read 47.6314 and the
+/// diagonal of the face, √(90² + 55²) = 105.4751, read 101.8271.
+#[test]
+fn a_dimension_on_a_face_of_a_tilted_part_measures_the_face() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Plate", "parent": 0, "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 90, "width": 55, "height": 12, "body_name": "P", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    turn(&mut s, made["occurrence"].as_u64().unwrap(), [1, 0, 0], "30 deg");
+    // Where the turn takes (x, y, 12), on the plate's top.
+    let (cos, sin) = (0.866_025_403_784_438_6, 0.5);
+    let on_top = |x: f64, y: f64| [x, y * cos - 12.0 * sin, y * sin + 12.0 * cos];
+    let top = plane_on(&mut s, made["component"].as_u64().unwrap(), json!(on_top(45.0, 27.5)));
+    between(&mut s, top, on_top(0.0, 0.0), on_top(0.0, 55.0));
+    between(&mut s, top, on_top(0.0, 0.0), on_top(90.0, 55.0));
+    assert_eq!(plane_texts(&mut s, top), ["55", "105.4751"]);
+    ends_at(&s, top, [on_top(0.0, 0.0), on_top(0.0, 55.0)]);
+    nothing_wrong(&mut s, top);
+}
+
+/// Moved, and turned about the face's own normal: the dimension is on the part.
+#[test]
+fn a_dimension_on_a_face_of_a_moved_part_is_drawn_on_it() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    move_by(&mut s, placed, [100, 0, 0]);
+    let top = plane_on(&mut s, part, json!([130, 20, 8]));
+    between(&mut s, top, [100.0, 0.0, 8.0], [100.0, 40.0, 8.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[100.0, 0.0, 8.0], [100.0, 40.0, 8.0]]);
+    nothing_wrong(&mut s, top);
+
+    // A quarter turn takes (x, y) to (-y, x): the edge lies along x.
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    turn(&mut s, placed, [0, 0, 1], "90 deg");
+    let top = plane_on(&mut s, part, json!([-20, 30, 8]));
+    between(&mut s, top, [0.0, 0.0, 8.0], [-40.0, 0.0, 8.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[0.0, 0.0, 8.0], [-40.0, 0.0, 8.0]]);
+    nothing_wrong(&mut s, top);
+}
+
+/// The plane is on the second placement of a part, which lies on its side 100 mm up; and a part in a unit that was turned.
+#[test]
+fn the_placement_the_face_was_picked_on_counts() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, 0);
+    let second = run(&mut s, "occurrence.copy", json!({"component": part}))["occurrence"].as_u64().unwrap();
+    turn(&mut s, second, [1, 0, 0], "90 deg");
+    move_by(&mut s, second, [0, 0, 100]);
+    let top = plane_on(&mut s, part, json!({"point": [30, -8, 120], "path": [second]}));
+    between(&mut s, top, [0.0, 0.0, 8.0], [0.0, 40.0, 8.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[0.0, -8.0, 100.0], [0.0, -8.0, 140.0]]);
+    nothing_wrong(&mut s, top);
+
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Unit", "parent": 0, "grounded": false}));
+    let (unit, unit_placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    let (part, placed) = plate(&mut s, unit);
+    turn(&mut s, unit_placed, [1, 0, 0], "90 deg");
+    move_by(&mut s, placed, [5, 0, 0]);
+    let top = plane_on(&mut s, part, json!([35, -8, 20]));
+    between(&mut s, top, [5.0, -8.0, 0.0], [5.0, -8.0, 40.0]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[5.0, -8.0, 0.0], [5.0, -8.0, 40.0]]);
+    nothing_wrong(&mut s, top);
+}
+
+/// A dimension measures the part and not where it stands: turned afterwards, twice, it reads the same, and so does one
+/// added then. One made on a turned part reads the same when the part is put back.
+#[test]
+fn a_dimension_reads_the_same_when_the_part_is_turned_afterwards() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    let top = plane_on(&mut s, part, json!([30, 20, 8]));
+    assert_eq!(s.doc.annotations.plane(top).unwrap().sketch, solidcraft_sketch::Sketch::new(), "nothing new is saved");
+    between(&mut s, top, [0.0, 0.0, 8.0], [0.0, 40.0, 8.0]);
+    turn(&mut s, placed, [1, 0, 0], "90 deg");
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    between(&mut s, top, [0.0, -8.0, 0.0], [60.0, -8.0, 40.0]);
+    nothing_wrong(&mut s, top);
+    // A second plane, made now.
+    let turned = plane_on(&mut s, part, json!([30, -8, 20]));
+    between(&mut s, turned, [0.0, -8.0, 0.0], [0.0, -8.0, 40.0]);
+    for (axis, angle) in [([0, 1, 0], "30 deg"), ([0, 1, 0], "-30 deg"), ([1, 0, 0], "-90 deg")] {
+        turn(&mut s, placed, axis, angle);
+        assert_eq!(
+            (plane_texts(&mut s, top), plane_texts(&mut s, turned)),
+            (vec!["40".into(), "72.111".into()], vec!["40".to_string()]),
+            "{axis:?} {angle}"
+        );
+    }
+    nothing_wrong(&mut s, turned);
+}
+
+/// The copy of a turned part has the plane too, and a dimension put on it measures the copy.
+#[test]
+fn a_dimension_on_the_plane_of_a_copied_turned_part_measures_it() {
+    let mut s = Session::default();
+    let (part, placed) = plate(&mut s, 0);
+    turn(&mut s, placed, [1, 0, 0], "90 deg");
+    plane_on(&mut s, part, json!([30, -8, 20]));
+    let copy = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 0, 60]}));
+    let copied = s.doc.annotations.planes.last().unwrap();
+    assert_eq!(copied.component, copy["component"].as_u64().unwrap());
+    let top = copied.id;
+    let ends_on = |body: &str| json!([{"vertex": [0, -8, 60], "body": body}, {"vertex": [0, -8, 100], "body": body}]);
+    let params = json!({"sketch": top, "entities": ends_on("P (2)"), "type": "aligned", "text_at": [10, 10]});
+    run(&mut s, "sketch.dimension", params);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+    ends_at(&s, top, [[0.0, -8.0, 60.0], [0.0, -8.0, 100.0]]);
+}
+
+/// SolidCraft 0.76.0 saved `annotation-plane-on-turned-part-0.76.0.sc`: the plate with a plane and a dimension of 40 mm,
+/// then turned, then a second plane with that edge, which read 0, and the diagonal, which read 60. No value changes;
+/// the check names the second plane, and one made again measures.
+#[test]
+fn a_plane_saved_on_a_turned_part_by_0_76_0_reads_as_it_did_and_is_named() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/annotation-plane-on-turned-part-0.76.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let [before, after] = [0, 1].map(|i| s.doc.annotations.planes[i].id);
+    assert_eq!((plane_texts(&mut s, before), plane_texts(&mut s, after)), (vec!["40".to_string()], vec!["0".into(), "60".into()]));
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let findings: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap(), f["object"].clone())).collect();
+    assert_eq!(findings, [("turned_part", json!({"kind": "plane", "id": after}))], "{checked}");
+
+    let part = s.doc.annotations.planes[1].component;
+    let again = plane_on(&mut s, part, json!([30, -8, 20]));
+    between(&mut s, again, [0.0, -8.0, 0.0], [0.0, -8.0, 40.0]);
+    run(&mut s, "annotation.plane.delete", json!({"plane": after}));
+    assert_eq!(plane_texts(&mut s, again), ["40"]);
+    nothing_wrong(&mut s, again);
+}
+
+/// A bevel of 4 x 4 mm with a plane on it, then 4 x 6: the face has tilted and the saved plane has not. The dimension
+/// along it is right, and the part was never turned: it is not named.
+#[test]
+fn a_plane_on_a_face_that_an_edit_tilted_is_not_said_to_be_on_a_turned_part() {
+    let mut s = Session::default();
+    let (part, _) = plate(&mut s, 0);
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 8]], "distance": 4, "distance2": 4, "name": "Bevel"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let bevel = plane_on(&mut s, part, json!([2, 20, 6]));
+    between(&mut s, bevel, [4.0, 0.0, 8.0], [4.0, 40.0, 8.0]);
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance2": 6}}));
+    assert_eq!(plane_texts(&mut s, bevel), ["40"]);
+    nothing_wrong(&mut s, bevel);
+}
+
+/// Each placement is within the tolerance of a rotation, and the two together are not: the plane is made all the same.
+#[test]
+fn a_plane_is_put_on_a_part_whose_placements_are_rounded() {
+    let mut s = Session::default();
+    let unit = run(&mut s, "component.create", json!({"name": "Unit", "parent": 0, "grounded": false}))["component"].as_u64().unwrap();
+    let (part, _) = plate(&mut s, unit);
+    for occurrence in &mut s.doc_mut().occurrences {
+        for (i, axis) in occurrence.transform.iter_mut().take(3).enumerate() {
+            axis[i] = 1.000_006;
+        }
+        assert!(solidcraft_doc::is_placement(&occurrence.transform));
+    }
+    s.refresh();
+    // (1.000006 twice is 1.000012)
+    let (y, z) = (40.0 * 1.000_012, 8.0 * 1.000_012);
+    let top = plane_on(&mut s, part, json!([30.0, 20.0, z]));
+    let kept = s.doc.annotations.plane(top).unwrap().sketch.plane_placement;
+    assert!(kept.is_none_or(|kept| solidcraft_doc::is_placement(&kept)), "{kept:?}");
+    between(&mut s, top, [0.0, 0.0, z], [0.0, y, z]);
+    assert_eq!(plane_texts(&mut s, top), ["40"]);
+}
+
+/// The plane that 0.76.0 saved on the turned plate, copied: a dimension put on the copy's plane measures the copy.
+#[test]
+fn a_copied_plane_of_0_76_0_on_a_turned_part_knows_where_the_copy_stands() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/annotation-plane-on-turned-part-0.76.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let part = s.doc.annotations.planes[1].component;
+    let new = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 0, 60]}))["component"].as_u64().unwrap();
+    let copied: Vec<u64> = s.doc.annotations.planes.iter().filter(|p| p.component == new).map(|p| p.id).collect();
+    let on_copy = json!([{"vertex": [0, -8, 60], "body": "P (2)"}, {"vertex": [0, -8, 100], "body": "P (2)"}]);
+    for plane in copied.iter().copied() {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": on_copy, "type": "aligned", "text_at": [10, 10]}));
+        assert_eq!(plane_texts(&mut s, plane), ["40"]);
+    }
+    assert_eq!(copied.len(), 2);
+    ends_at(&s, copied[1], [[0.0, -8.0, 60.0], [0.0, -8.0, 100.0]]);
 }
 
 /// The import keeps the source, including text that disagrees. Reviewing it changes neither
