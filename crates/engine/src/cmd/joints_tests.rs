@@ -5136,7 +5136,7 @@ fn placement_analysis_preserves_held_loop_constraints_and_diagnostics() {
     }
     // A degenerate origin remains an error even in a placement-only trial.
     let mut broken = (*s.doc).clone();
-    broken.assembly.joints[0].b.snap = solidcraft_doc::joints::Snap::Point { point: Vec3::ZERO, z: Some(Vec3::ZERO), x: None };
+    broken.assembly.joints[0].b.snap = solidcraft_doc::joints::Snap::Point { point: Vec3::ZERO, z: Some(Vec3::ZERO), x: None, slot_faces: None };
     let full = joints::solve(&broken, &s.model.state());
     let placement = joints::solve_holding_with_analysis(&broken, &s.model.state(), &BTreeMap::new(), Analysis::Placement);
     assert!(!full.errors.is_empty());
@@ -9226,7 +9226,8 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
     doc.components = vec![
         Component { id: part, name: "Part".into(), parent: 0, ..Default::default() },
         Component { id: moved, name: "Moved".into(), parent: 0, ..Default::default() },
-    ];
+    ]
+    .into();
     // Each pair of placements shares a place, and the odd one is turned about Z by an angle of
     // its own.
     doc.occurrences = (1..=n)

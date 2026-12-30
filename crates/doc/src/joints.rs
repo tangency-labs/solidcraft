@@ -175,6 +175,10 @@ pub enum Snap {
     /// A point, z along `z` (default +Z) and x toward `x` laid square to z (default: one chosen
     /// from z alone).
     Point {
+        /// The exact face around a slot opening and its two round walls, in that order.
+        /// Keep the original point and z so older readers still place it on the picked rim.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot_faces: Option<Box<[String; 3]>>,
         point: Vec3,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         z: Option<Vec3>,
@@ -474,7 +478,7 @@ impl Snap {
     /// can cache its resolved frame by body identities).
     fn uses_body_only_cache(&self) -> bool {
         match self {
-            Snap::FaceCenter { .. } | Snap::Edge { .. } | Snap::CircleCenter { .. } => true,
+            Snap::FaceCenter { .. } | Snap::Edge { .. } | Snap::CircleCenter { .. } | Snap::Point { slot_faces: Some(_), .. } => true,
             Snap::BetweenFaces { snap: None, .. } => true,
             Snap::BetweenFaces { snap: Some(inner), .. } => {
                 matches!(
@@ -496,6 +500,9 @@ impl Snap {
         }
         if let Snap::CircleCenter { end: Some(end), .. } = self {
             out.push(end);
+        }
+        if let Snap::Point { slot_faces: Some(names), .. } = self {
+            out.extend(names.iter());
         }
         if let Snap::Edge { edge, face, corner, .. } = self {
             out.extend(edge.iter().chain(face.iter()).chain(corner.iter()));
@@ -525,6 +532,7 @@ impl Snap {
                 out.extend(end.iter_mut());
                 out.extend(x.as_mut().into_iter().flat_map(XRef::geometry_names_mut));
             }
+            Snap::Point { slot_faces: Some(names), .. } => out.extend(names.iter_mut()),
             Snap::Edge { edge, face, corner, .. } => out.extend(edge.iter_mut().chain(face.iter_mut()).chain(corner.iter_mut())),
             Snap::BetweenFaces { a, b, snap } => {
                 out.extend([&mut a.face, &mut b.face]);
@@ -594,7 +602,7 @@ impl Snap {
         match self {
             Snap::Frame { origin, z, x } => origin.is_finite() && z.is_finite() && x.is_none_or(|x| x.is_finite()),
             Snap::FaceCenter { pick, x, .. } | Snap::CircleCenter { pick, x, .. } => pick.is_finite() && x_ok(x),
-            Snap::Point { point, z, x } => point.is_finite() && z.is_none_or(|z| z.is_finite()) && x.is_none_or(|x| x.is_finite()),
+            Snap::Point { point, z, x, .. } => point.is_finite() && z.is_none_or(|z| z.is_finite()) && x.is_none_or(|x| x.is_finite()),
             Snap::Edge { pick, axis, .. } => pick.is_finite() && axis.is_none_or(|a| a.dir().is_finite()),
             Snap::Plane { pick, x, .. } | Snap::Axis { pick, x, .. } => pick.is_none_or(|p| p.is_finite()) && x_ok(x),
             Snap::BetweenFaces { a, b, snap } => {
@@ -644,6 +652,7 @@ impl Snap {
     /// face, a between-faces pick's two walls), not those that only turn it.
     fn own_faces(&self) -> Vec<&String> {
         match self {
+            Snap::Point { slot_faces: Some(names), .. } => names.iter().collect(),
             Snap::FaceCenter { face, .. } | Snap::CircleCenter { face, .. } | Snap::Edge { face, .. } => face.iter().collect(),
             Snap::BetweenFaces { a, b, snap } => {
                 let mut out = vec![&a.face, &b.face];
@@ -2423,7 +2432,13 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
     };
     match &o.snap {
         Snap::Frame { origin, z, x } => frame_with_x_policy(*origin, *z, *x, matching && x.is_some()).ok_or_else(bad),
-        Snap::Point { point, z, x } => frame_with_x_policy(*point, z.unwrap_or(Vec3::Z), *x, matching && x.is_some()).ok_or_else(bad),
+        Snap::Point { point, z, x, slot_faces } => {
+            let (at, normal) = match slot_faces {
+                Some(names) => face::slot_middle(doc, st, component_of(doc, o.occurrence)?, names)?,
+                None => (*point, z.unwrap_or(Vec3::Z)),
+            };
+            frame_with_x_policy(at, normal, *x, matching && x.is_some()).ok_or_else(bad)
+        }
         Snap::FaceCenter { pick, face, x, mesh_centre } => {
             // A named planar face gives its own centre and normal; a named round face (e.g. from
             // a design saved before cylindrical `face` picks became `circle_center`) gives its
@@ -4887,6 +4902,7 @@ fn snap_names(doc: &Document, snap: &Snap, out: &mut Vec<String>) {
         }
     };
     match snap {
+        Snap::Point { slot_faces: Some(names), .. } => out.extend(names.iter().map(|n| face(n))),
         Snap::FaceCenter { face: f, .. } => out.extend(f.as_deref().map(face)),
         Snap::CircleCenter { face: f, end, .. } => {
             out.extend(f.as_deref().map(face));
@@ -5727,7 +5743,7 @@ fn reads_placements(st: &ModelState, o: &JointOrigin) -> bool {
             | Snap::SketchPoint { sketch: _, point: _, x } => turn(x),
             Snap::Frame { origin: _, z: _, x: _ }
             | Snap::Edge { pick: _, edge: _, face: _, corner: _, axis: _ }
-            | Snap::Point { point: _, z: _, x: _ } => false,
+            | Snap::Point { slot_faces: _, point: _, z: _, x: _ } => false,
         }
     }
     // Every plane but a construction plane is found in the world and mapped into its part.
@@ -5753,7 +5769,8 @@ fn reads_placements(st: &ModelState, o: &JointOrigin) -> bool {
             | PlaneRef::Perpendicular { .. }
             | PlaneRef::SquareToLine { .. }
             | PlaneRef::Face { .. }
-            | PlaneRef::Sketch { .. } => true,
+            | PlaneRef::Sketch { .. }
+            | PlaneRef::Attached { .. } => true,
         }
     }
     fn axis(a: &AxisRef) -> bool {
@@ -6544,8 +6561,9 @@ pub use reach::ball_values_from_rotation_vector;
 #[path = "joints_face.rs"]
 mod face;
 pub use face::{
-    between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_off_surface_torus, face_is_round, face_name_at, face_names_holding,
-    named_face_spot, pin_end, round_edge_axis_at, round_end_at, round_ends_at, round_face_end_near, single_rim_end, torus_flat_rim_centre,
+    MAX_OUTLINE_EDGES, between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_off_surface_torus, face_is_round, face_name_at,
+    face_names_holding, named_face_spot, pin_end, round_edge_axis_at, round_end_at, round_ends_at, round_face_end_near, single_rim_end, slot_middles,
+    torus_flat_rim_centre,
 };
 #[path = "joints_relations.rs"]
 mod relations;
@@ -7156,7 +7174,11 @@ mod tests {
         let (s_component, s) = place(&mut doc, "S", 0);
         let (_, p) = place(&mut doc, "P", s_component);
         let (_, q) = place(&mut doc, "Q", s_component);
-        let side = |occurrence: u64, inside: Vec<u64>| JointOrigin { occurrence, inside, snap: Snap::Point { point: Vec3::ZERO, z: None, x: None } };
+        let side = |occurrence: u64, inside: Vec<u64>| JointOrigin {
+            occurrence,
+            inside,
+            snap: Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None },
+        };
         let template = chain(1, 0.0).joints[0].clone();
         let joint = |a: JointOrigin, b: JointOrigin| Joint { a, b, ..template.clone() };
         assert_eq!(joint(side(p, vec![]), side(q, vec![])).owner(&doc), s, "between P and Q: S's");
@@ -7533,7 +7555,7 @@ mod tests {
     /// Revolute joints 1…n (joint 1 at `start`, the others at 0) linked 1 → 2 → … → n with
     /// ratio 2, the links stored from the end of the chain; joint 3 limited to ±50.
     pub(super) fn chain(n: u64, start: f64) -> Assembly {
-        let origin = JointOrigin::new(0, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+        let origin = JointOrigin::new(0, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
         let joints = (1..=n)
             .map(|id| Joint {
                 id,
@@ -8049,6 +8071,21 @@ mod tests {
     }
 
     #[test]
+    fn joint_slot_middle_keeps_legacy_points_and_rewrites_all_three_names_on_copy() {
+        let mut saved = serde_json::json!({"type":"point","point":[9.0,6.0,0.0],"z":[0.0,0.0,-1.0]});
+        let legacy: Snap = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), saved);
+        assert!(legacy.face_names().is_empty());
+        saved["slot_faces"] = serde_json::json!(["F1:-z", "F3:side:a1", "F3:side:a2"]);
+        let mut slot: Snap = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&slot).unwrap(), saved);
+        for name in slot.face_names_mut() {
+            *name = format!("copy:{name}");
+        }
+        assert_eq!(slot.face_names(), vec!["copy:F1:-z", "copy:F3:side:a1", "copy:F3:side:a2"]);
+    }
+
+    #[test]
     fn between_faces_snap_serde_backwards_compat_and_nesting_guard() {
         // v73 JSON without `snap` deserializes identically with `snap: None`, and re-serializes without `snap`.
         let legacy_json = r#"{"type":"between_faces","a":{"pick":[10.0,0.0,0.0],"face":"F1:-x"},"b":{"pick":[30.0,0.0,0.0],"face":"F1:+x"}}"#;
@@ -8492,7 +8529,8 @@ mod tests {
     /// other by four revolute joints, one of which closes the loop. The base is the design itself
     /// (`base` 0) or a grounded part (`base` 4), placed off the origin.
     pub(super) fn linkage(base: u64) -> Document {
-        let pin = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None });
+        let pin =
+            |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None, slot_faces: None });
         let mut asm = chain(4, 0.5);
         asm.links.clear();
         let ends = [(pin(base, 0.0), pin(1, 0.0)), (pin(1, 30.0), pin(2, 0.0)), (pin(2, 70.0), pin(3, 60.0)), (pin(base, 80.0), pin(3, 0.0))];
@@ -8529,7 +8567,8 @@ mod tests {
         asm.links.clear();
         for j in &mut asm.joints {
             let axis = Vec3::new(0.1 * (j.id % 3) as f64, 0.05 * (j.id % 2) as f64, 1.0).normalized();
-            let pin = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: axis, x: None });
+            let pin =
+                |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: axis, x: None, slot_faces: None });
             (j.a, j.b) = (pin(j.id - 1, if j.id == 1 { 0.0 } else { 10.0 }), pin(j.id, 0.0));
             (j.values, j.limits) = (vec![0.03 * j.id as f64 - 0.2], vec![None]);
         }
@@ -8630,7 +8669,9 @@ mod tests {
         let changes: [(&str, Change); 5] = [
             ("values", |doc| doc.assembly.joints[0].values = vec![0.7]),
             ("a joint suppressed", |doc| doc.assembly.joints[2].suppressed = true),
-            ("an origin moved", |doc| doc.assembly.joints[1].a.snap = Snap::Point { point: Vec3::new(33.0, 0.0, 0.0), z: None, x: None }),
+            ("an origin moved", |doc| {
+                doc.assembly.joints[1].a.snap = Snap::Point { point: Vec3::new(33.0, 0.0, 0.0), z: None, x: None, slot_faces: None }
+            }),
             ("the base moved", |doc| doc.occurrences[3].transform = mat_mul(&shift(9.0, 1.0, 2.0), &rot_x(0.2))),
             ("a parameter", |doc| {
                 doc.params.push(crate::Param { name: "w".into(), expr: "2".into(), unit: String::new(), comment: String::new(), model: false })
@@ -8758,7 +8799,7 @@ mod tests {
         assert!(st.body("Tool").is_none(), "the tool is used up");
 
         let [kept, other, result] = [kept, other, result].map(|c| doc.occurrences.iter().find(|o| o.component == c).unwrap().id);
-        let at = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None });
+        let at = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None, slot_faces: None });
         let mut asm = chain(2, 0.5);
         asm.links.clear();
         let ends = [
@@ -8813,7 +8854,7 @@ mod tests {
         assert!(face.is_some(), "the post's face has a name");
 
         let [goal, arm, cap] = [goal, arm, cap].map(|c| doc.occurrences.iter().find(|o| o.component == c).unwrap().id);
-        let at = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None });
+        let at = |occurrence, x: f64| JointOrigin::new(occurrence, Snap::Point { point: Vec3::new(x, 0.0, 0.0), z: None, x: None, slot_faces: None });
         let (turned, side) = if goal_grounded { (arm, arm) } else { (goal, 0) };
         let ends =
             [(at(0, 0.0), at(turned, 0.0)), (JointOrigin::new(side, Snap::FaceCenter { pick, face, x: None, mesh_centre: false }), at(cap, 0.0))];
@@ -8941,7 +8982,9 @@ mod tests {
             ("values", |doc| doc.assembly.joints[0].values = vec![0.7]),
             ("a joint suppressed", |doc| doc.assembly.joints[2].suppressed = true),
             ("a joint's type", |doc| doc.assembly.joints[1].kind = JointKind::Slider),
-            ("an origin moved", |doc| doc.assembly.joints[1].a.snap = Snap::Point { point: Vec3::new(33.0, 0.0, 0.0), z: None, x: None }),
+            ("an origin moved", |doc| {
+                doc.assembly.joints[1].a.snap = Snap::Point { point: Vec3::new(33.0, 0.0, 0.0), z: None, x: None, slot_faces: None }
+            }),
             ("an offset", |doc| doc.assembly.joints[1].offset = 3.0),
             ("a mate's option", |doc| doc.assembly.joints[1].center_faces = true),
             ("the base moved", |doc| doc.occurrences[3].transform = mat_mul(&shift(9.0, 1.0, 2.0), &rot_x(0.2))),
