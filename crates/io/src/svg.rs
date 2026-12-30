@@ -16,6 +16,8 @@ use std::ops::Range;
 use crate::sketch2d::{Geom2, MAX_DRAWING_BYTES, MAX_ENTITIES};
 use crate::{IoError, Result};
 
+mod css;
+
 const MAX_DEPTH: usize = 256;
 /// The deepest chain of references (`use` inside `use`) read (#15538).
 const MAX_USE_DEPTH: usize = 16;
@@ -317,6 +319,8 @@ pub struct SvgLeftOut {
     /// `<switch>` elements with no child whose conditions hold (none in English), where the first
     /// child that draws something was used.
     pub switch_fallbacks: usize,
+    /// The file's `<style>` sheets have more rules, or ask for more matching, than is read.
+    pub style_sheet_cut: bool,
 }
 
 impl SvgLeftOut {
@@ -334,6 +338,9 @@ impl SvgLeftOut {
         }
         if self.switch_fallbacks > 0 {
             out.push(format!("{} <switch> element(s) have no version in English, so the first one in each was used", self.switch_fallbacks));
+        }
+        if self.style_sheet_cut {
+            out.push("part of the file's style sheet was not read, so some of what it hides or sizes may come in as if it had none".into());
         }
         out
     }
@@ -1118,6 +1125,8 @@ struct SvgReader<'a> {
     unheld: Option<HashSet<usize>>,
     /// The geometry read so far.
     out: Out,
+    /// The rules of the file's `<style>` sheets.
+    sheet: css::Sheet,
     /// The references being read, so that a reference that leads back to itself is not read twice.
     chain: Vec<String>,
     /// Elements read while following references.
@@ -1247,9 +1256,10 @@ impl SvgReader<'_> {
                 text_run = TextRun::default();
                 after_text = Some(text_depth);
             }
-            let a = attrs(&e);
+            let mut a = attrs(&e);
             let parent = stack.last().copied().or(root).unwrap_or(base);
             let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+            self.sheet.apply(&name, &mut a);
             // A `symbol` or `svg` a reference points at is drawn in the box the reference gives it,
             // not where it is defined (#15538).
             let referenced = first && target.is_some() && matches!(name.as_str(), "symbol" | "svg");
@@ -1538,12 +1548,14 @@ fn read_svg_out(text: &str, dpi: f64, keep_empty_fields: bool) -> Result<Out> {
         ids: HashMap::new(),
         indexed: false,
         unheld: None,
+        sheet: css::Sheet::read(text),
         out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new(), keep_empty_fields, unread_runs: 0, left_out: SvgLeftOut::default() },
         chain: Vec::new(),
         work: 0,
         use_bytes: 0,
     };
     reader.read_span(0..text.len(), Tf::ID, 0, None)?;
+    reader.out.left_out.style_sheet_cut = reader.sheet.cut;
     Ok(reader.out)
 }
 
@@ -2028,6 +2040,79 @@ mod tests {
             let check = solidcraft_kernel::validity(&bodies[0]);
             assert!(check.ok() && matches!(check.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{name}: {check:?}");
         }
+    }
+
+    /// A `<style>` sheet hides elements and sizes text by class, id or element name, as a
+    /// presentation attribute or the element's own `style` would.
+    #[test]
+    fn a_style_sheet_hides_and_sizes_what_it_names() {
+        // The x of each horizontal line drawn, in user units.
+        let drawn = |sheet: &str, attributes: &[&str]| -> Vec<f64> {
+            let lines: String = attributes.iter().enumerate().map(|(i, a)| format!(r#"<path d="M{i} 0h0.5" {a}/>"#)).collect();
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{lines}<style>{sheet}</style></svg>"#);
+            let px = px_mm_at(SVG_DEFAULT_DPI);
+            read_svg(&svg)
+                .unwrap()
+                .iter()
+                .map(|g| match g {
+                    Geom2::Line(a, _) => (a.x / px).round(),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let sheet = "/* a { */ @media print { .p { display: none } } .st0{fill:none;display:none} path#gone, .a.b {visibility:hidden}";
+        let marked = [r#"class="x st0""#, r#"id="gone""#, r#"class="a b""#, r#"class="a""#, r#"class="p""#];
+        assert_eq!(drawn(sheet, &marked), [3.0, 4.0]);
+        // A sheet beats a presentation attribute; the element's own style beats a sheet, unless
+        // the sheet says `!important`. The id beats the class, the later rule the earlier.
+        let sheet = "<![CDATA[ .h{display:none} .s{display:inline} #k{display:inline} .i{display:none!important} ]]>";
+        let marked = [
+            r#"class="h" display="inline""#,
+            r#"class="h" style="display:inline""#,
+            r#"class="h s""#,
+            r#"class="s h""#,
+            r#"class="h" id="k""#,
+            r#"class="i" style="display:inline""#,
+        ];
+        assert_eq!(drawn(sheet, &marked), [1.0, 2.0, 3.0, 4.0]);
+        // A winning `!important` also beats the element's own `display:none`. Marks inside a
+        // string are not the sheet's structure, a value that is none decides nothing, and two
+        // ids ask for both.
+        assert_eq!(drawn(".a{display:inline!important}", &[r#"class="a" style="display:none""#]), [0.0]);
+        let sheet = r#".o{font-family:"{"} .h{display:none} .q{font-family:"a;display:none;b"}"#;
+        assert_eq!(drawn(sheet, &[r#"class="h""#, r#"class="q""#, r#"class="o""#]), [1.0, 2.0]);
+        let sheet = ".n{visibility:nonsense} #a#b{display:none}";
+        assert_eq!(drawn(sheet, &[r#"class="n" visibility="hidden""#, r#"id="b""#]), [1.0]);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>text{font-size:4px} .big{font-size:32px}</style><style type="text/plain">.big{font-size:1px}</style>
+            <text x="0" y="0">a</text><text x="0" y="40" class="big" font-size="2">b</text></svg>"#;
+        let heights: Vec<f64> = read_svg(svg)
+            .unwrap()
+            .iter()
+            .filter_map(|g| match g {
+                Geom2::Text { height, .. } => Some(*height),
+                _ => None,
+            })
+            .collect();
+        assert!(heights.len() == 2 && (heights[1] / heights[0] - 8.0).abs() < 1e-9, "{heights:?}");
+    }
+
+    /// A sheet with more rules than are kept is read up to the limit: the drawing still comes in,
+    /// with a warning.
+    #[test]
+    fn a_style_sheet_past_its_limit_is_read_that_far_and_warned_of() {
+        let svg = |fillers: usize| {
+            let fillers = ".f{display:none}".repeat(fillers);
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><style>.first{{display:none}}{fillers}.last{{display:none}}</style>
+                <path class="first" d="M0 0h1"/><path class="last" d="M0 1h1"/><path d="M0 2h1"/></svg>"#
+            )
+        };
+        let whole = read_svg_drawing(&svg(4094)).unwrap();
+        assert_eq!(whole.geometry.len(), 1);
+        assert!(whole.left_out.warnings().is_empty(), "{:?}", whole.left_out);
+        let cut = read_svg_drawing(&svg(4095)).unwrap();
+        assert_eq!(cut.geometry.len(), 2);
+        assert!(cut.left_out.warnings().iter().any(|w| w.contains("style sheet")), "{:?}", cut.left_out);
     }
 
     /// #9641: a file with nothing to import says why (an embedded picture, shapes from another
@@ -2654,6 +2739,7 @@ mod tests {
                 ids: ids.clone(),
                 indexed: true,
                 unheld: None,
+                sheet: Default::default(),
                 out: Out {
                     g: Vec::new(),
                     warnings: Vec::new(),
