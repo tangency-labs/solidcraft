@@ -408,6 +408,54 @@ fn a_background_tab_stars_from_the_libraries_as_they_are_now() {
     assert_eq!(starred["look"]["color"], json!("#0a1496"), "the look as it is now");
 }
 
+/// The library places are the user's, not a design's: added, changed, refreshed and removed through
+/// a design in a background tab, they change as through the shown one, and every tab sees it.
+#[test]
+fn places_changed_through_a_background_tab_change_for_every_tab() {
+    let (shop, other) = (Shop::new("places-behind"), Shop::new("places-behind-too"));
+    let mut h = Harness::new();
+    let background = send_behind(&mut h);
+    let shown = h.app.session.document_id.clone();
+    let behind = |h: &mut Harness, id: &str, params: Value| -> Value {
+        let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
+        assert_eq!(out["ok"], json!(true), "{id}: {out}");
+        out["result"].clone()
+    };
+    let rows = |h: &Harness| -> Vec<(Option<String>, bool)> {
+        h.app.preferences.library_places.iter().map(|row| (row.place.path().map(str::to_string), row.read_only)).collect()
+    };
+
+    behind(&mut h, "library.places.add", json!({"path": shop.path(), "kind": "library"}));
+    assert_eq!(rows(&h), [(Some(shop.path()), false)], "added");
+    h.frame();
+    finish(&mut h);
+    assert_eq!(places(&mut h)[0]["libraries"][0]["name"], json!("Shop"), "the shown tab lists its library");
+
+    behind(&mut h, "library.places.set", json!({"path": shop.path(), "read_only": true}));
+    assert_eq!(rows(&h), [(Some(shop.path()), true)], "set");
+
+    shop.named("user.places-behind", "Renamed shop");
+    behind(&mut h, "library.places.refresh", json!({"path": shop.path()}));
+    h.frame();
+    finish(&mut h);
+    assert_eq!(places(&mut h)[0]["libraries"][0]["name"], json!("Renamed shop"), "refreshed");
+    let listed = behind(&mut h, "library.places.list", json!({}));
+    assert_eq!(listed["places"][1]["libraries"][0]["name"], json!("Renamed shop"), "the background tab lists it too: {listed}");
+
+    behind(&mut h, "library.places.remove", json!({"path": shop.path()}));
+    assert!(rows(&h).is_empty() && places(&mut h).is_empty(), "removed: {:?}", rows(&h));
+
+    // A batch's next step sees the step before it.
+    let steps = json!([
+        {"command": "library.places.add", "params": {"path": other.path(), "kind": "library"}},
+        {"command": "library.places.set", "params": {"path": other.path(), "read_only": true}},
+    ]);
+    let out = h.call_queued("engine.batch", json!({"document": background, "commands": steps})).0;
+    assert_eq!(out["result"]["completed"], json!(2), "{out}");
+    assert_eq!(rows(&h), [(Some(other.path()), true)], "a batch");
+    assert_eq!(h.app.session.document_id, shown, "the shown tab stayed");
+}
+
 /// A dry run's batch (`discard`) leaves the user's picks as they were, in the shown tab and in a
 /// background one: its client puts only the design back.
 #[test]

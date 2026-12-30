@@ -2816,10 +2816,12 @@ pub(crate) struct BackgroundSavedEvent {
 
 /// Window-wide configuration and shared collectors passed to background-tab tool execution
 /// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
-/// is only read, except the user's libraries and library picks ([`crate::library_picks::keep`]).
+/// is only read, except the user's libraries, their places and the library picks
+/// ([`crate::library_picks::keep`]).
 pub(crate) struct BackgroundContext<'a> {
     pub(crate) preferences: &'a mut crate::prefs::Prefs,
-    /// The user's libraries, which each command reads and a library write updates.
+    /// The user's libraries, which each command reads; a library write or `library.places.*` updates
+    /// them.
     pub(crate) library_places: &'a mut crate::library_places::Places,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
@@ -3204,8 +3206,9 @@ fn execute_background(
         Some(reply) => Ok(reply),
         None => session.execute(id, &params).map_err(|e| e.to_string()),
     };
-    // The user's libraries and library picks, as the window's own commands keep them.
+    // The user's libraries, their places and the library picks, as the window's own commands keep them.
     let result = match result {
+        Ok(v) if id.starts_with("library.places.") => crate::library_places::command(session, bg.preferences, bg.library_places, id, &v),
         Ok(v) if crate::library_places::writes(id) => {
             crate::library_places::adopt(session, bg.library_places);
             Ok(v)
