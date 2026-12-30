@@ -67,7 +67,7 @@ fn with_unit(doc: &Document, e: &str, unit: &str, scale: f64) -> Option<String> 
 /// The length `e` typed in this design, with the design's unit written in where that is not mm: a
 /// text that is kept is read again with its bare numbers in mm. `None`: the unit can't be written
 /// ([`with_unit`]).
-fn kept_length(doc: &Document, e: &str) -> Option<String> {
+pub(crate) fn kept_length(doc: &Document, e: &str) -> Option<String> {
     use solidcraft_doc::expr;
     let typed = doc.with_design_unit(e, Kind::Length);
     let unit = expr::length_unit_or_mm(&doc.units);

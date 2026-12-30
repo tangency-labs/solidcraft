@@ -6967,6 +6967,32 @@ fn bare_profile_numbers_are_in_the_design_units() {
     assert!((f(&props["width"]) - 25.4).abs() < 1e-9, "{props}");
 }
 
+/// #43834: so are they in a formula. The wall of a 2 x 2 in tube typed as `1/4` is a quarter of an
+/// inch, as a frame member builds it; the inserted profile had 0.25 mm. A slope stays in degrees.
+#[test]
+fn profile_numbers_in_a_formula_are_in_the_design_units() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
+    let area = (2.0 * 2.0 - 1.5 * 1.5) * 25.4 * 25.4;
+    let bar = |width: &str| json!({"profile": {"kind": "bar", "width": width, "height": "1"}});
+    let tube = |wall: &str| json!({"profile": {"kind": "rect_tube", "width": "2", "height": "2", "wall": wall, "outer_radius": 0}});
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for (i, wall) in ["0.25", "1/4", "1/8 + 1/8", "p + 1/8", "1/4 in"].into_iter().enumerate() {
+        let r = run(&mut s, "frame.profile.properties", tube(wall));
+        assert!(rel(f(&r["area"]), area) < 1e-9, "{wall}: {r}");
+        let mut beside = tube(wall);
+        beside["at"] = json!([200 * i, 0]);
+        let r = run(&mut s, "frame.profile.insert", beside);
+        assert!(rel(f(&r["section"]["area"]), area) < 1e-9, "{wall}: {r}");
+    }
+    let r = run(&mut s, "frame.profile.properties", bar("5/2"));
+    assert!((f(&r["width"]) - 63.5).abs() < 1e-9, "{r}");
+    let channel = json!({"kind": "channel", "width": "2", "height": "4", "web": "1/4", "flange": "0.25", "flange_slope": "10/2"});
+    let r = run(&mut s, "frame.profile.properties", json!({"profile": channel}));
+    assert!((f(&r["profile"]["web"]) - 6.35).abs() < 1e-9 && (f(&r["profile"]["flange_slope"]) - 5.0).abs() < 1e-9, "{r}");
+}
+
 #[test]
 fn members_follow_a_frame_sketch_in_another_component() {
     let mut s = Session::default();

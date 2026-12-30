@@ -24,6 +24,40 @@ fn thickness_map_before(s: &Session, b: &ModelBody) -> Option<Arc<ThicknessMap>>
     Some(s.thickness_map_within(b, budget))
 }
 
+/// #43834: in an inch design a limit typed as `1/4` is a quarter of an inch, as `0.25` is: the 0.2 in
+/// walls of a tray are found. It looked for walls under 0.25 mm and found none. A bare number beside
+/// a parameter is in inches too, and still is when the parameter changes.
+#[test]
+fn a_thickness_limit_typed_as_a_formula_is_in_the_designs_unit() {
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let limits = |s: &Session| match s.analysis {
+        Some(crate::SurfaceAnalysis::Thickness { min, max, edge_margin, .. }) => (min, max.unwrap_or(f64::NAN), edge_margin),
+        _ => panic!("no thickness analysis"),
+    };
+    let close = |a: (f64, f64, f64), b: (f64, f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9 && (a.2 - b.2).abs() < 1e-9;
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
+    run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
+    run(&mut s, "solid.shell", json!({"faces": [[50.8, 25.4, 25.4]], "thickness": "0.2"}));
+    let thin = |s: &mut Session, min: &str| run(s, "inspect.thickness", json!({"min": min}))["bodies"][0]["below_min"].as_u64();
+    let inches = thin(&mut s, "0.25 in");
+    assert!(inches.is_some_and(|n| n > 0), "{inches:?}");
+    for min in ["0.25", "1/4", "1/8 + 1/8", "p + 1/8"] {
+        assert_eq!(thin(&mut s, min), inches, "{min}");
+    }
+    assert_eq!(thin(&mut s, "(1/4) * 1 mm"), Some(0));
+    run(&mut s, "inspect.thickness", json!({"min": "p + 1/8", "max": "1/2", "edge_margin": "1/16"}));
+    assert!(close(limits(&s), (6.35, 12.7, 1.5875)), "{:?}", limits(&s));
+    run(&mut s, "parameters.change", json!({"name": "p", "expression": "1/4"}));
+    assert!(close(limits(&s), (9.525, 12.7, 1.5875)), "{:?}", limits(&s));
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 2, "height": 1}));
+    run(&mut s, "inspect.thickness", json!({"min": "1/4"}));
+    assert!((limits(&s).0 - 0.25).abs() < 1e-12, "a millimetre design reads as before");
+}
+
 /// Bodies [`thickness_shares`] has read on this thread so far.
 fn shared() -> usize {
     SHARED_BODIES.with(std::cell::Cell::get)
