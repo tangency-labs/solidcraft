@@ -1,0 +1,1 @@
+blend: a curvature-continuous round between two faces with one axis (a rod's or a hole's rim, the foot of a round boss) is one section turned about it, exact to rounding, where it was a traced net within the tolerance

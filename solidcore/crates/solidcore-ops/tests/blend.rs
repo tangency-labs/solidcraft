@@ -43246,6 +43246,73 @@ fn a_wide_round_over_a_short_boss_loses_nothing_of_itself() {
     }
 }
 
+/// Curvature rounds of round edges, each one station's section turned about the edge's axis. The
+/// section takes off the area the ball's circle does, `(1 - pi / 4) r^2` between square faces,
+/// its centroid the same `c` from both. A rod's rim of radius `R` so loses `2 pi (R - c)` times
+/// that area and a hole's rim `2 pi (R + c)` times it: together `4 pi R (1 - pi / 4) r^2`,
+/// whatever the section's shape, and the foot of a boss gains what the rim of a hole loses. Each
+/// is read back from its record with its surface proved again.
+#[test]
+fn curvature_rounds_of_round_edges_take_off_the_turned_section() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let run = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    for (big, r, at) in [
+        (15.0, 3.0, [0.0; 3]),
+        (15.0, 0.2, [0.0; 3]),
+        (15.0, 14.5, [0.0; 3]),
+        (400.0, 30.0, [0.0; 3]),
+        (15.0, 3.0, [4000.0, -2500.0, 900.0]),
+    ] {
+        let what = format!("R {big}, r {r}, at {at:?}");
+        let [x, y, z] = at;
+        let (wide, high) = (6.0 * big, 3.0 * big);
+        let block = || make_box([x - 0.5 * wide, y - 0.5 * wide, z], [wide, wide, high]).unwrap();
+        let change = |b: Body, rim: [f64; 3]| {
+            let before = volume(&b);
+            let rim = edge_at(&b, rim);
+            blend(&b, Blend::Curvature, &[rim], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let made = volume(&b);
+            let (record, _) = b.to_record().unwrap();
+            let read = volume(&Body::from_record(&record, true).unwrap().0);
+            assert!(
+                (made - read).abs() <= 1e-12 * made,
+                "{what}: {made}, read {read}"
+            );
+            made - before
+        };
+        let rod = change(
+            make_cylinder(at, big, high).unwrap(),
+            [x - big, y, z + high],
+        );
+        let hole = change(
+            run(
+                block(),
+                make_cylinder([x, y, z - 1.0], big, high + 2.0).unwrap(),
+                Subtract,
+            ),
+            [x - big, y, z + high],
+        );
+        let boss = change(
+            run(
+                block(),
+                make_cylinder([x, y, z + 0.5 * high], big, high).unwrap(),
+                Union,
+            ),
+            [x - big, y, z + high],
+        );
+        let pi = PI;
+        let want = 4.0 * pi * big * (1.0 - 0.25 * pi) * r * r;
+        let near = 1e-7 * want + 1e-11 * wide * wide * high;
+        assert!(
+            (rod + hole + want).abs() < near && (hole + boss).abs() < near,
+            "{what}: rod {rod}, hole {hole}, boss {boss} for {want}"
+        );
+    }
+}
+
 /// [`stepped_block`] with a boss of radius 0.5 and `height` on its floor, its axis 1 from the
 /// wall.
 fn short_boss(height: f64) -> Body {

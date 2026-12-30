@@ -433,6 +433,26 @@ impl FilletSurfaceGenerator {
         if let Self::GnSection(g) = self {
             let center =
                 center_line.ok_or_else(|| SolidError::invalid_input(OP, "NULL centre line"))?;
+            // between faces with one axis, one station's section turned about it
+            let [uv1, uv2] = uv;
+            let radius = match ball.and_then(|b| b.radii) {
+                Some([r0, r1]) if r0 == r1 => r0,
+                _ => 0.0,
+            };
+            match crate::blend::fillet_section::revolved::revolved_round(
+                k,
+                approx_tol_3d,
+                (g.order, g.thumbweight, radius),
+                center,
+                [&mut *rail1, &mut *rail2],
+                surfaces,
+                [&mut *uv1, &mut *uv2],
+            ) {
+                Ok(Some(s)) => return Ok((s, None)),
+                Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+                Ok(None) | Err(_) => {}
+            }
+            let uv = [uv1, uv2];
             return g
                 .create_surface(k, approx_tol_3d, center, [rail1, rail2], surfaces, uv)
                 .map(|s| (s, None));

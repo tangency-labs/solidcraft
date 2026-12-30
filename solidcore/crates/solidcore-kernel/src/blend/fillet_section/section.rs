@@ -431,7 +431,7 @@ fn unit_normal(k: &Kernel, s: &Surface, uv: Point2) -> Result<Vec3> {
 }
 
 /// A station's foot on face f at sigma^i eps^e.
-fn foot(st: &GnStation, f: usize, i: usize, e: usize) -> Vec3 {
+pub(super) fn foot(st: &GnStation, f: usize, i: usize, e: usize) -> Vec3 {
     let [a, b] = &st.f;
     let fs = if f == 0 { a } else { b };
     let [x, y, z] = &fs.a;

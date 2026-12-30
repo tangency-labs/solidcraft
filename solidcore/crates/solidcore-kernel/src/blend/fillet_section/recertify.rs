@@ -38,7 +38,8 @@
 //!
 //! A round built in closed form between a plane and a wall pushed out of it
 //! ([`super::wall_plane`]) is not such a Hermite net: its certificate is the closed form's
-//! ([`super::wall_plane::closed_form_distance`]), tried first.
+//! ([`super::wall_plane::closed_form_distance`]), tried first; nor is the net of a curvature round
+//! between faces with one axis ([`super::revolved`]), one station's section turned.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -908,6 +909,13 @@ fn recertify_in_frame(
             Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
             Ok(None) | Err(_) => {}
         }
+        // a curvature round between two faces with one axis, one station's section turned
+        // (`revolved`)
+        match super::revolved::revolved_distance(k, pb, bound, shift, reach) {
+            Ok(Some(proved)) => return Ok(Tried::Proved(proved)),
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
     }
     let d = pb.definition();
     let n = d.order as usize;
@@ -1250,7 +1258,7 @@ fn recertify_in_frame(
 /// `ExtendRefused` where the section's weight vanishes past `[0, 1]`; `InvalidInput` for rows
 /// not of the section's degree, a thumbweight not enclosed, a weight of the rows not
 /// positive or a growth not finite.
-fn section_growth(
+pub(super) fn section_growth(
     order: u32,
     ld: usize,
     reach: f64,

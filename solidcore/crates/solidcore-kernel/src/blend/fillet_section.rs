@@ -129,6 +129,7 @@ pub mod form;
 pub mod interval;
 pub mod offset_box;
 pub mod recertify;
+pub mod revolved;
 pub mod section;
 pub mod series;
 pub mod setback_station;
