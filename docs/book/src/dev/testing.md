@@ -22,7 +22,7 @@ committed, uncommitted and untracked files, and:
 
 - formats the code;
 - runs the quick checks of `cargo xtask ci` (assets, lists, skills, layers, ui-containers,
-  mesh-decisions, and `shared`, `licences --check` and `icons` for what the change can affect);
+  mesh-decisions, step-records, and `shared`, `licences --check` and `icons` for what the change can affect);
 - runs `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, the same build as
   `cargo xtask ci`, so a change that breaks another crate still fails;
 - tests only the packages whose files changed, as `scripts/ci/affected.py --owners` maps them,
@@ -45,8 +45,9 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 `cargo test`, which runs the heavy tests and the doc tests too and takes much longer: install it
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
-CI checks the rest. On the pull request it tests the packages that depend on yours and runs
-web-offline-test; the merge queue (and `main`) adds the wasm build of the application crates,
+CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
+compiles what depends on them and runs web-offline-test; the merge batch adds the tests of what
+depends on them, the wasm build of the application crates,
 the doc tests, the heavy tests and the action matrix sample, so a green pull request run does
 not show that those pass.
 

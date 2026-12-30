@@ -163,7 +163,7 @@ impl<'a> Bodies<'a> {
             return Missing::Gone;
         }
         let (what, active) = (format!("the body `{}`", seen.body), doc.configs.active.as_deref());
-        if let Some(why) = super::markups::hidden_why(self.s, &[seen.feature], active, &what) {
+        if let Some(why) = super::markups::hidden_why(self.s, &[seen.feature], active, &what, &super::markups::MARKUP) {
             return Missing::Hidden(why);
         }
         if configuration != active {
