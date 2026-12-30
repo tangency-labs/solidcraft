@@ -240,7 +240,7 @@ fn lost(app: &mut SolveApp, id: u64) -> Option<String> {
 }
 
 /// Sends what the card changed on `placed`, one undo step; nothing when nothing did. Whether it is
-/// saved: a refusal goes on the status line in the engine's words and leaves the card open.
+/// saved: a refusal goes on the status line and leaves the card open.
 fn save(app: &mut SolveApp, placed: &EdgeIndication) -> bool {
     let Some(draft) = app.drawing_workspace.edge_indication.as_ref() else { return false };
     let Ok(indication) = draft.fields.indication() else { return false };
@@ -261,7 +261,7 @@ fn run(app: &mut SolveApp, command: &str, params: Value) -> bool {
     match app.run(command, params) {
         Ok(_) => true,
         Err(error) => {
-            app.set_status(error, true);
+            super::say_refused(app, command, &error);
             false
         }
     }
