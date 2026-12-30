@@ -34,7 +34,7 @@
 
 use cad_geom::det::DetMath;
 use cad_geom::loop_corner::{arc_holds, arc_started_at, curve_ends_at, semicircle, side_round};
-use cad_geom::plate_layout::seg_distance;
+use cad_geom::plate_layout::{seg_closest_along, seg_distance};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, ArcMap, regions_apart};
@@ -441,10 +441,8 @@ fn union_wall(chains: &[(usize, &Chain)], shape: &WallShape, stray: f64, placed:
                 others().find(|band| seg_distance(&band.seg, end.1) <= MERGE_TOL).is_some_and(|band| {
                     // But where a corner of the straight end hangs short of that wall, above an arc that
                     // bends away or a line met at a slant, only the round joins the two.
-                    let hangs = |corner: Vec2| {
-                        let on = band.seg.point_at(band.seg.closest_param(corner));
-                        (on - corner).dot(end.2) < -MERGE_TOL && !others().any(|other| other.contains(corner))
-                    };
+                    let hangs =
+                        |corner: Vec2| seg_closest_along(&band.seg, corner, end.2) < -MERGE_TOL && !others().any(|other| other.contains(corner));
                     ![from, to].into_iter().any(hangs)
                 })
             };

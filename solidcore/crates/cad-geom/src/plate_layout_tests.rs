@@ -789,3 +789,43 @@ fn distances_off_a_line_are_square_to_it() {
     );
     assert!(distances_off_line(&[v(1.0, 1.0)], v(2.0, 2.0), v(2.0, 2.0)).is_empty());
 }
+
+/// Seen up the y axis: a line across it 3 below; a line at 45 degrees, whose closest point to
+/// (4, 0) is (2, 2); the upper half of a circle of radius 5, whose closest point to (6, 8) is
+/// (3, 4). A point on the segment is 0 from it, and past a line's end the end is the closest.
+#[test]
+fn the_closest_point_of_a_segment_is_measured_along_a_direction() {
+    let up = v(0.0, 1.0);
+    let across = Seg2::Line {
+        a: v(-10.0, -3.0),
+        b: v(10.0, -3.0),
+    };
+    let slant = Seg2::Line {
+        a: v(0.0, 0.0),
+        b: v(10.0, 10.0),
+    };
+    let arc = Seg2::Arc {
+        center: Vec2::ZERO,
+        radius: 5.0,
+        start: 0.0,
+        sweep: PI,
+    };
+    for (seg, p, dir, want) in [
+        (&across, v(1.0, 0.0), up, -3.0),
+        (&across, v(1.0, 0.0), -up, 3.0),
+        (&across, v(1.0, 0.0), v(1.0, 0.0), 0.0),
+        (&across, v(1.0, -3.0), up, 0.0),
+        (&across, v(14.0, 0.0), v(1.0, 0.0), -4.0),
+        (&slant, v(4.0, 0.0), up, 2.0),
+        (&slant, v(4.0, 0.0), v(1.0, 0.0), -2.0),
+        (&arc, v(6.0, 8.0), up, -4.0),
+        (&arc, v(6.0, 8.0), v(1.0, 0.0), -3.0),
+        (&arc, v(0.0, 5.0), up, 0.0),
+    ] {
+        let got = seg_closest_along(seg, p, dir);
+        assert!(
+            (got - want).abs() < 1e-12,
+            "{seg:?} from {p:?} along {dir:?}: {got}"
+        );
+    }
+}

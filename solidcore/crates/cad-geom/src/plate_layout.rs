@@ -329,6 +329,13 @@ pub fn seg_distance(seg: &Seg2, p: Vec2) -> f64 {
     }
 }
 
+/// How far along the unit vector `dir` the point of `seg` closest to `p` lies from `p`: negative
+/// where it lies behind `p`, 0 beside it and where `p` is on `seg`.
+#[must_use]
+pub fn seg_closest_along(seg: &Seg2, p: Vec2, dir: Vec2) -> f64 {
+    (seg.point_at(seg.closest_param(p)) - p).dot(dir)
+}
+
 /// The distance from `p` to the strip `s`: its width about its line, from its start out (both
 /// ways when it has none).
 #[must_use]
