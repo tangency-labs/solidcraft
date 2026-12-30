@@ -54,14 +54,28 @@ fn polyline_dist(e: &[Vec3], point: Vec3) -> f64 {
     e.windows(2).map(|w| point.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min)
 }
 
-/// The mesh edge a selection means: by index if it still passes through the point, otherwise
-/// (or with no index) the nearest.
-fn edge_index(m: &Mesh, index: Option<usize>, point: Vec3) -> Option<usize> {
+/// The edge of `b`, drawn in `m`, a selection means: by index if it still passes through the point,
+/// as drawn or on its own curve, otherwise (or with no index) the nearest. A point on no drawn line
+/// goes by the exact curves: two circles nearer each other than their drawn lines lie inside them
+/// are told apart.
+fn edge_index(b: &solidcraft_doc::ModelBody, m: &Mesh, index: Option<usize>, point: Vec3) -> Option<usize> {
     let tol = m.bounds().diagonal().max(1.0) * 1e-6;
-    if let Some(index) = index.filter(|&i| m.edges.get(i).is_some_and(|e| polyline_dist(e, point) < tol)) {
+    let exact = |edge: usize| solidcraft_kernel::edge_distance(&b.body, edge, point).ok().flatten();
+    if let Some(index) = index
+        && let Some(drawn) = m.edges.get(index)
+        && (polyline_dist(drawn, point) < tol || exact(index).is_some_and(|d| d < tol))
+    {
         return Some(index);
     }
-    m.edges.iter().enumerate().min_by(|(_, a), (_, b)| polyline_dist(a, point).total_cmp(&polyline_dist(b, point))).map(|(i, _)| i)
+    let drawn: Vec<f64> = m.edges.iter().map(|e| polyline_dist(e, point)).collect();
+    let (nearest, off) = drawn.iter().copied().enumerate().min_by(|(_, x), (_, y)| x.total_cmp(y))?;
+    if off < tol || b.body.is_mesh() {
+        return Some(nearest);
+    }
+    // A drawn line lies within the display tolerance of its curve: no edge further off is nearer.
+    let reach = off + 2.0 * b.display_tol();
+    let near = drawn.iter().copied().enumerate().filter(|(_, d)| *d <= reach);
+    near.map(|(edge, d)| (edge, exact(edge).unwrap_or(d))).min_by(|(_, x), (_, y)| x.total_cmp(y)).map(|(edge, _)| edge)
 }
 
 fn face_tris(m: &Mesh, f: usize) -> Vec<[Vec3; 3]> {
@@ -554,7 +568,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
             let m = b.mesh();
-            let index = if is_stand_in(body) { *index } else { edge_index(&m, Some(*index), *point)? };
+            let index = if is_stand_in(body) { *index } else { edge_index(b, &m, Some(*index), *point)? };
             let pts = m.edges.get(index)?;
             let rim = m.circular_rim(index);
             if rim.len() > 1 {
@@ -1372,7 +1386,7 @@ fn resolve_pick(st: &solidcraft_doc::ModelState, face: bool, value: &Value) -> s
         let index = m.surface_patch(index).first().copied().unwrap_or(index);
         return Ok(Sel::Face { body, index, point });
     }
-    let resolved = edge_index(&m, index, point)
+    let resolved = edge_index(b, &m, index, point)
         .filter(|&i| index.is_some() || m.edges.get(i).is_some_and(|e| polyline_dist(e, point) <= solidcraft_doc::appearance::pick_tolerance(b)))
         .or(index)
         .ok_or_else(|| format!("no edge of '{body}' at the picked point"))?;

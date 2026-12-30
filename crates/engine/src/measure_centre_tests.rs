@@ -2347,3 +2347,37 @@ fn an_axis_and_a_sketch_line_measure_to_the_exact_wall_rim_and_body() {
         }
     }
 }
+
+/// A disc of radius 200 with a 0.02 mm chamfer has two circles, of diameter 400 and 399.96, much
+/// nearer each other than their drawn lines lie inside them. A pick exactly on either measures that
+/// circle, by its index and without, and so does a click on its drawn line.
+#[test]
+fn an_edge_picked_on_its_own_curve_is_the_one_measured() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 200, "height": 20}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[200, 0, 20]], "distance": 0.02}));
+    let edges = run(&mut s, "model.edges", json!({"body": "Body1"}))["edges"].as_array().unwrap().clone();
+    let mesh = s.model.state().bodies[0].mesh();
+    for (radius, z) in [(200.0, 19.98), (199.98, 20.0)] {
+        let on = |p: &Value| {
+            let at = |i: usize| p[i].as_f64().unwrap();
+            ((at(0) * at(0) + at(1) * at(1)).sqrt() - radius).abs() < 1e-6 && (at(2) - z).abs() < 1e-6
+        };
+        let edge = edges.iter().find(|e| on(&e["start"]) && on(&e["mid"])).unwrap();
+        let index = edge["index"].as_u64().unwrap() as usize;
+        let own = (0..24).map(|k| {
+            let turn = (f64::from(k) + 0.37) * TAU / 24.0;
+            [radius * turn.det_cos(), radius * turn.det_sin(), z]
+        });
+        let drawn = mesh.edges[index].windows(2).step_by(7).map(|w| [(w[0].x + w[1].x) / 2.0, (w[0].y + w[1].y) / 2.0, (w[0].z + w[1].z) / 2.0]);
+        for point in own.chain(drawn) {
+            for pick in
+                [json!({"type": "edge", "body": "Body1", "point": point}), json!({"type": "edge", "body": "Body1", "point": point, "index": index})]
+            {
+                let measured = run(&mut s, "inspect.measure", json!({"items": [pick]}));
+                let diameter = measured["diameter"].as_f64().unwrap();
+                assert!((diameter - 2.0 * radius).abs() < 1e-6, "{pick}: {diameter}, not {}", 2.0 * radius);
+            }
+        }
+    }
+}
