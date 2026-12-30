@@ -1054,7 +1054,7 @@ pub(crate) fn valid_box_width(width: f64) -> bool {
 /// `line` broken between words so that each row holds as many of them as fit in `width`, by what
 /// `measure` says a row takes. A word is never cut: one wider than the box stands on a row of its
 /// own and sticks out. The spaces at a break go; all others stay.
-fn rows_in_box<'a>(line: &'a str, width: f64, mut measure: impl FnMut(&str) -> Result<f64>) -> Result<Vec<&'a str>> {
+fn rows_in_box(line: &str, width: f64, mut measure: impl FnMut(&str) -> Result<f64>) -> Result<Vec<&str>> {
     let most = width * (1.0 + BOX_ROUNDING);
     let mut rows = Vec::new();
     let mut rest = line.trim_end_matches(' ');
