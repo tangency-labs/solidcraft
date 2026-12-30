@@ -370,7 +370,7 @@ impl XRef {
         }
     }
 
-    fn geometry_names(&self) -> Vec<&String> {
+    pub(crate) fn geometry_names(&self) -> Vec<&String> {
         match self {
             Self::Face { face, .. }
             | Self::Planar { planar_face: face, .. }
