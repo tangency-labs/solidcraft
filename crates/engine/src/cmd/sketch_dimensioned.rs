@@ -123,7 +123,10 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             let rhs = s.doc.with_design_unit(rhs, kind);
             match kind {
                 // As its dimension will read it: `5/2` in an inch design is 2.5 in.
-                Kind::Length => super::drawn_value(&s.doc, &rhs, kind, false)?,
+                Kind::Length => {
+                    crate::cmd::features::typed(&rhs)?;
+                    solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &rhs, kind)?
+                }
                 _ => crate::cmd::features::typed_value(&s.doc, &rhs, kind)?,
             }
         };
