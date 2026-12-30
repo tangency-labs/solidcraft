@@ -703,6 +703,16 @@ pub(super) fn entry_params_renamed<'a>(entry: &mut Arc<crate::SheetSketchEdit>, 
     Ok(n)
 }
 
+/// `drawing`, saved with `from`, with its references to bodies renamed or built by another feature
+/// (Break Link) on the way to `to` as `to` names them. `None` when none changes. Break Link noted a
+/// body by the name it had when it ran, so its log is followed before the renames and again after
+/// them: a body renamed before Break Link, or after it, keeps its references.
+fn bodies_as_in(from: &Document, drawing: &Drawing, to: &Document, explicit: &[(&str, &str)]) -> Option<Drawing> {
+    let early = from.drawing_as_remade_in(drawing, to);
+    let named = from.drawing_as_named_in_with(early.as_ref().unwrap_or(drawing), to, explicit).or(early);
+    from.drawing_as_remade_in(named.as_ref().unwrap_or(drawing), to).or(named)
+}
+
 /// `doc` with its drawing `id`, and the item numbers of the bill of materials views `numbers`, as
 /// `step` has them: those views are the ones the drawing's step renumbered.
 fn drawing_from(
@@ -715,10 +725,9 @@ fn drawing_from(
 ) -> Arc<Document> {
     let mut doc = doc.clone();
     if let Some(then) = step.drawing(id) {
-        // Bodies and parameters renamed since the step keep their references.
-        let then = step.drawing_as_named_in_with(then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
-        // And bodies another feature builds since (Break Link) keep theirs.
-        let then = step.drawing_as_remade_in(&then, &doc).map_or(then, Arc::new);
+        // Bodies and parameters renamed since the step, and bodies another feature builds since
+        // (Break Link), keep their references.
+        let then = bodies_as_in(step, then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
         let then = drawing::with_params_as_named(&then, params).map_or(then, Arc::new);
         // And its views' positions follow the joints that changed their type since.
         let then = step.drawing_as_jointed_in(&then, &doc, doc.drawing(id).map(|now| &**now)).map_or(then, Arc::new);
@@ -742,8 +751,7 @@ fn drawings_from(
 ) -> Arc<Document> {
     let current = |d: &Arc<Drawing>| {
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
-        let bodies = now.drawing_as_named_in_with(n, &step, explicit);
-        let bodies = now.drawing_as_remade_in(bodies.as_ref().unwrap_or(n), &step).or(bodies);
+        let bodies = bodies_as_in(now, n, &step, explicit);
         let renamed = drawing::with_params_as_named(bodies.as_ref().unwrap_or(n), params).or(bodies);
         let renamed = now.drawing_as_jointed_in(renamed.as_ref().unwrap_or(n), &step, Some(&**d)).or(renamed);
         match renamed {

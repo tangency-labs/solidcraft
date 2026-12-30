@@ -146,7 +146,14 @@ fn a_template_applied_gives_each_sheet_its_format() {
 #[test]
 fn a_template_applied_replaces_only_its_sheets_format() {
     let sketch = |id, sheet, name: &str, format| {
-        Arc::new(SheetSketch { id, owner: Owner::Sheet(sheet), name: name.into(), sketch: solidcraft_sketch::Sketch::new(), format })
+        Arc::new(SheetSketch {
+            id,
+            owner: Owner::Sheet(sheet),
+            name: name.into(),
+            sketch: solidcraft_sketch::Sketch::new(),
+            format,
+            weights: Default::default(),
+        })
     };
     let mut template = made("iso-a3-part");
     template.sketches.push(sketch(77, template.sheets[0].id, "New frame", true));

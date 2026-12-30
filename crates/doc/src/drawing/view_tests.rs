@@ -632,6 +632,7 @@ fn the_views_rules_are_kept_on_reading() {
         terminator: None,
         saved_zones: false,
         scale: None,
+        line_weights: Default::default(),
     }));
     let other_id = ids::encode(other);
     assert_eq!(
