@@ -7,7 +7,7 @@ use crate::lineage::{Lineage, Operand};
 use crate::sheet;
 use crate::{EmbossFace, RibEndMode};
 use cad_geom::det::DetMath;
-use cad_geom::extrude::{WallSection, point_on_polyline, wall_faces_back, wall_probe_stride, wall_samples};
+use cad_geom::extrude::{WallSection, point_on_polyline, wall_faces_back, wall_probe_stride, wall_samples, wall_side_samples, wall_station};
 use cad_geom::panel_drill;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_geom::profile::Region2Geom;
@@ -1992,6 +1992,8 @@ fn rib_tool_normal(
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
     }
+    // Just inside the wall's sides, so a ray doesn't run down a face flush with one.
+    let beside: Vec<[Vec3; 2]> = wall_side_samples(&along, t * 0.49).into_iter().map(|side| side.map(|q| ss.plane.to_world(q))).collect();
     let along: Vec<Vec3> = along.into_iter().map(|q| ss.plane.to_world(q)).collect();
     let normal = ss.plane.normal();
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
@@ -2007,8 +2009,10 @@ fn rib_tool_normal(
     let hits = |sign: f64| -> Result<Vec<(Vec3, f64, f64)>> {
         let dir = normal * sign;
         let mut out = Vec::new();
-        for q in &along {
-            let entry = rib_entry(&probes, *q, dir, limit, tol)?;
+        for (q, [left, right]) in along.iter().zip(&beside) {
+            let ray = |from: Vec3| rib_entry(&probes, from, dir, limit, tol);
+            // A wall over a hole narrower than itself ends on the material around it (#45094).
+            let entry = wall_station(ray(*q)?, [ray(*left)?, ray(*right)?], tol);
             if let Some((h, out_d)) = entry.filter(|(h, _)| *h <= limit) {
                 out.push((*q, h, out_d));
             }

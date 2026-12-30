@@ -163,6 +163,40 @@ pub fn wall_samples(path: &[Vec2], width: f64, normal: bool) -> (f64, Vec<Vec2>)
     )
 }
 
+/// The points `half` to each side of every station of a wall, across its path: where a wall
+/// along the sketch normal looks beside an opening under its line.
+pub fn wall_side_samples(stations: &[Vec2], half: f64) -> Vec<[Vec2; 2]> {
+    let last = stations.len().saturating_sub(1);
+    stations
+        .iter()
+        .enumerate()
+        .map(|(i, &q)| {
+            let (before, after) = (stations[i.saturating_sub(1)], stations[(i + 1).min(last)]);
+            let across =
+                Vec2Geom::normalized(after - before).map_or(Vec2::default(), |d| d.perp() * half);
+            [q + across, q - across]
+        })
+        .collect()
+}
+
+/// Where a wall ends at one station, as `(entry, exit)` distances along its travel: what its
+/// middle meets, or, where the middle goes through an opening narrower than the wall, the farther
+/// of the two sides. An opening is one the middle leaves the material of both sides behind in,
+/// by more than `tol`; a pocket or a groove, whose floor lies within them, is filled as before.
+pub fn wall_station(
+    middle: Option<(f64, f64)>,
+    sides: [Option<(f64, f64)>; 2],
+    tol: f64,
+) -> Option<(f64, f64)> {
+    let [Some(left), Some(right)] = sides else {
+        return middle;
+    };
+    match middle {
+        Some((entry, _)) if entry < left.1.max(right.1) - tol => middle,
+        _ => Some(if left.0 >= right.0 { left } else { right }),
+    }
+}
+
 /// Normal walls use every station. In-plane walls probe a subset for direction.
 pub fn wall_probe_stride(count: usize, normal: bool) -> usize {
     if normal { 1 } else { (count / 24).max(1) }
@@ -287,6 +321,35 @@ mod tests {
 
     /// A wall leaning 45 degrees moves as far across as along; the lean is found again from
     /// where the wall ends, whichever way it leans and runs.
+    #[test]
+    fn a_station_over_an_opening_ends_on_its_sides() {
+        let side = Some((10.0, 15.0));
+        // Through the hole: to a part behind, or to nothing.
+        assert_eq!(wall_station(Some((25.0, 30.0)), [side, side], 1e-7), side);
+        assert_eq!(wall_station(None, [side, side], 1e-7), side);
+        // A pocket's floor, a step under one side, and an edge of the part are as they were.
+        let floor = Some((12.0, 15.0));
+        assert_eq!(wall_station(floor, [side, side], 1e-7), floor);
+        assert_eq!(wall_station(floor, [side, floor], 1e-7), floor);
+        assert_eq!(
+            wall_station(Some((25.0, 30.0)), [side, None], 1e-7),
+            Some((25.0, 30.0))
+        );
+    }
+
+    #[test]
+    fn wall_side_samples_lie_across_the_path() {
+        let stations = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(2.0, 0.0),
+        ];
+        for (i, [left, right]) in wall_side_samples(&stations, 0.5).into_iter().enumerate() {
+            assert_eq!(left, Vec2::new(i as f64, 0.5));
+            assert_eq!(right, Vec2::new(i as f64, -0.5));
+        }
+    }
+
     #[test]
     fn a_leaning_wall_moves_by_the_tangent_of_its_draft() {
         assert!((draft_offset(5.0, -FRAC_PI_4) - 5.0).abs() < 1e-12);
