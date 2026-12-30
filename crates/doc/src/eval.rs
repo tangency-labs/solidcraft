@@ -9918,7 +9918,8 @@ fn import_names_stored(f: &Feature, made: &[ModelBody]) -> Vec<bool> {
 
 /// Copies a body produced by feature `f` for an [`EvalCache`] change entry without retaining the
 /// superseded `before` naming chain or auxiliary cut/section caches. Replaying a change always
-/// re-stamps non-saved, non-transfer bodies in [`ModelState::stamp`].
+/// re-stamps non-saved, non-transfer bodies in [`ModelState::stamp`], which names a blend's rounds
+/// by where it found its edges: that is kept.
 ///
 /// A transferred body keeps its names, which are worked out from the body it was moved from (and
 /// that body's earlier model state): they are detached from it here, as a cached whole state's
@@ -9933,7 +9934,7 @@ fn strip_change_body(b: &ModelBody, f: &Feature) -> Option<ModelBody> {
             copy.names = crate::naming::try_detach_for_cache(b)?;
         }
     } else if !copy.names.is_saved() {
-        copy.names = crate::naming::NameCell::default();
+        copy.names = crate::naming::NameCell::default().blended_at(b.names.blend_picks().cloned());
     }
     Some(copy)
 }
@@ -21362,6 +21363,19 @@ fn resolve_saved_picks(
     lost.sort_unstable();
     lost.dedup();
     Ok((lost, found))
+}
+
+/// The edges of blend `feature`, found at the points `here` on `body` (each with its place in the
+/// saved `edges`), for naming the rounds (#44699). `None` when every edge is still at its pick: the
+/// picks tell the rounds apart then. Once one has moved, every edge is given by its middle: a pick
+/// can lie near an edge's end, farther from its own round than another edge's middle.
+fn moved_blend_edges(body: &Body, feature: u64, edges: &[crate::Position], here: &[(usize, Vec3)]) -> Option<crate::naming::BlendPicks> {
+    if here.iter().all(|(i, q)| edges.get(*i).is_some_and(|p| p.0 == *q)) {
+        return None;
+    }
+    let points: Vec<Vec3> = here.iter().map(|(_, q)| *q).collect();
+    let middles = kernel::blend_edge_middles(body, &points).ok().filter(|m| m.len() == here.len())?;
+    Some(crate::naming::BlendPicks { feature, middles: here.iter().map(|(i, _)| *i).zip(middles).collect() })
 }
 
 fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a str> {
@@ -43218,10 +43232,10 @@ fn eval_feature_kind(
             for (ti, nb) in blended {
                 if let Some(slot) = st.bodies.get_mut(ti) {
                     let (name, feat) = (slot.name.clone(), slot.feature);
-                    *slot = ModelBody::traced_new(name, nb, feat);
-                    // Its rounds are named after the edges where they are now (#44699).
                     let here: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
-                    slot.names = std::mem::take(&mut slot.names).blended_at((!here.is_empty()).then(|| Arc::new(here)));
+                    let moved = moved_blend_edges(&slot.body, f.id, edges, &here);
+                    *slot = ModelBody::traced_new(name, nb, feat);
+                    slot.names = std::mem::take(&mut slot.names).blended_at(moved.map(Arc::new));
                 }
             }
             Ok(())

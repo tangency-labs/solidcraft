@@ -1845,7 +1845,7 @@ fn assert_on_the_ears_round(s: &Session, at: i32) {
 
 /// One fillet on two corners names each round after its own edge however far an edit moves them
 /// (#44699). The rounds have no exact history here, so geometry tells their edges: by where the
-/// edges are now, not by the saved picks, which one of the two rounds can both be nearest to.
+/// edges are now, not by the saved picks: both rounds can be nearest to the same one.
 #[test]
 fn the_rounds_of_one_fillet_keep_their_own_edges_when_the_part_gets_much_shorter() {
     // The names of the edges, in order, so that no numbering of the kernel's counts.
