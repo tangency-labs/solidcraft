@@ -5749,9 +5749,12 @@ impl SurfaceSheet {
         // each bend's band off the line's panel by itself and leaves nothing of it, and the part
         // built then no longer follows the sketch (#44468).
         if let Some(short) = solidcraft_feature_sheet_metal::contour_line_too_short(segs, depth, rule.thickness, rule.bend_radius, flip, SMOOTH) {
+            let line = curves.get(short.at).map_or("", |(c, _)| c.as_str());
+            if short.needed.is_infinite() {
+                return err(format!("the contour line after `{line}` runs straight back along it: no bend joins them"));
+            }
             return err(format!(
-                "the contour line `{}` is {} mm long, but the bends at its ends need {} mm",
-                curves.get(short.at).map_or("", |(c, _)| c.as_str()),
+                "the contour line `{line}` is {} mm long, but the bends at its ends need {} mm",
                 crate::eval::show_mm(short.length),
                 crate::eval::show_mm(short.needed)
             ));

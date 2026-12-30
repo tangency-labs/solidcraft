@@ -9,10 +9,6 @@ use cad_values::Seg2;
 use crate::det;
 use crate::prelude::*;
 
-/// Two lines that turn to within this of a half turn (radians) run back on each other: no round
-/// joins them.
-const BACK: f64 = 5e-5;
-
 /// A line of a profile with less length than the rounds at its ends take.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShortLine {
@@ -20,7 +16,8 @@ pub struct ShortLine {
     pub at: usize,
     /// How long it is.
     pub length: f64,
-    /// How much the rounds at its ends take together.
+    /// How much the rounds at its ends take together; infinite where the next line runs straight
+    /// back along it, which no round joins.
     pub needed: f64,
 }
 
@@ -30,8 +27,8 @@ pub struct ShortLine {
 /// by the second where it turns right. A smooth joint takes nothing off a line, and neither do a
 /// free end and a corner beside a curve.
 ///
-/// `None` where every line has the length, and from the first corner that turns back on itself on,
-/// where no round fits however long the lines are.
+/// The nearer a corner is to a half turn, the more its round takes, without bound. `None` where
+/// every line has the length.
 #[must_use]
 pub fn line_short_of_its_rounds(
     profile: &[Seg2],
@@ -42,7 +39,7 @@ pub fn line_short_of_its_rounds(
     let mut before = 0.0;
     for (at, piece) in profile.iter().enumerate() {
         let after = match profile.get(at + 1) {
-            Some(next) => taken(piece, next, radii, smooth)?,
+            Some(next) => taken(piece, next, radii, smooth),
             None => 0.0,
         };
         let needed = before + after;
@@ -57,23 +54,23 @@ pub fn line_short_of_its_rounds(
     None
 }
 
-/// What the round where `a` ends and `b` starts takes off each of them; `None` where `b` runs back
-/// on `a`.
-fn taken(a: &Seg2, b: &Seg2, [left, right]: [f64; 2], smooth: f64) -> Option<f64> {
+/// What the round where `a` ends and `b` starts takes off each of them; infinite where `b` runs
+/// straight back along `a`.
+fn taken(a: &Seg2, b: &Seg2, [left, right]: [f64; 2], smooth: f64) -> f64 {
     if !matches!((a, b), (Seg2::Line { .. }, Seg2::Line { .. })) {
-        return Some(0.0);
+        return 0.0;
     }
     let (from, to) = (a.end_tangent(), b.start_tangent());
     let across = from.cross(to);
     let turn = det::atan2(across.abs(), from.dot(to));
     if turn <= smooth {
-        return Some(0.0);
+        return 0.0;
     }
-    if PI - turn <= BACK {
-        return None;
+    if turn >= PI {
+        return f64::INFINITY;
     }
     let radius = if across > 0.0 { left } else { right };
-    Some(radius * det::tan(turn / 2.0))
+    radius * det::tan(turn / 2.0)
 }
 
 #[cfg(test)]
@@ -121,16 +118,34 @@ mod tests {
         assert_eq!(split(7.0), None);
     }
 
-    /// Nothing is taken where one line runs on into the next, and nothing is said of a corner that
-    /// turns back on itself.
+    /// Nothing is taken where one line runs on into the next.
     #[test]
-    fn a_smooth_joint_takes_nothing_and_a_corner_that_turns_back_is_not_judged() {
+    fn a_smooth_joint_takes_nothing() {
         let straight = lines(&[[0.0, 0.0], [0.1, 0.0], [9.0, 0.0]]);
         assert_eq!(
             line_short_of_its_rounds(&straight, [2.0; 2], 1e-6, 1e-5),
             None
         );
-        let back = lines(&[[0.0, 0.0], [5.0, 0.0], [1.0, 0.0]]);
-        assert_eq!(line_short_of_its_rounds(&back, [2.0; 2], 1e-6, 1e-5), None);
+    }
+
+    /// Lines 40 long, the second back along the first but for an angle d: the corner turns by
+    /// pi - d, and a round of radius 2 takes 2 / tan(d / 2) of each. Straight back, none fits.
+    #[test]
+    fn a_corner_that_all_but_turns_back_is_held_to_what_its_round_takes() {
+        let back = |d: f64| {
+            let end = [-40.0 * det::cos(d), 40.0 * det::sin(d)];
+            let l = lines(&[[-40.0, 0.0], [0.0, 0.0], end]);
+            line_short_of_its_rounds(&l, [2.0; 2], 1e-6, 1e-5).map(|s| (s.at, s.needed))
+        };
+        for d in [1e-2, 6e-5, 4.8e-5, 1e-7] {
+            let (at, needed) = back(d).unwrap();
+            let need = 2.0 / det::tan(d / 2.0);
+            assert!(
+                at == 0 && (needed / need - 1.0).abs() < 1e-6,
+                "{d}: {needed}"
+            );
+        }
+        assert_eq!(back(0.0), Some((0, f64::INFINITY)));
+        assert_eq!(back(0.2), None);
     }
 }

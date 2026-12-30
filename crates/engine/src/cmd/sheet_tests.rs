@@ -1727,7 +1727,20 @@ fn a_contour_flange_refuses_a_line_too_short_for_the_bends_at_its_ends() {
     }
 }
 
-/// The U of the test above under each option: through the middle of the sheet a bend takes
+/// Two lines 40 long, the second back along the first but for 4.8e-5 rad: the bend between them
+/// takes 2.5 / tan(2.4e-5) = 104166.67 of each. It built all the same. Straight back, no bend joins
+/// them, however long they are.
+#[test]
+fn a_contour_flange_refuses_a_line_that_all_but_runs_back_along_the_one_before() {
+    let d = 4.8e-5_f64;
+    let said = bent_lines(&[[-40.0, 0.0], [0.0, 0.0], [-40.0 * d.det_cos(), 40.0 * d.det_sin()]], json!({})).1.unwrap_or_default();
+    assert!(said.contains("the contour line `l1` is 40 mm long, but the bends at its ends need 104166.6"), "{said}");
+    let said = bent_lines(&[[-40.0, 0.0], [0.0, 0.0], [-30.0, 0.0]], json!({})).1.unwrap_or_default();
+    assert!(said.contains("the contour line after `l1` runs straight back along it: no bend joins them"), "{said}");
+}
+
+/// The U of `a_contour_flange_refuses_a_line_too_short_for_the_bends_at_its_ends` under each
+/// option: through the middle of the sheet a bend takes
 /// 2.5 + 0.75 = 3.25; flipped, the sketch is on the outside; with a radius of its own, 1, a bend
 /// takes 1; the other side of the plane and the width each way change nothing but the width.
 #[test]
