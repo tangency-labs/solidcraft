@@ -2969,7 +2969,11 @@ impl Dialog {
             Kind::Scale { factor, .. } => ("Scale", ValueKind::Unitless, factor),
             Kind::OffsetFaces { distance } => ("Distance", ValueKind::Length, distance),
             Kind::Sheet(k) => return k.primary(&self.inputs),
-            Kind::Surface(k) => return k.primary(),
+            Kind::Surface(k) => {
+                let changing = matches!(k, crate::dialogs_surface::Surf::Offset { .. }) && crate::dialogs_offset_changing::changes(&self.extra);
+                let (label, kind, value) = k.primary()?;
+                (if changing { "ui.offset_start_distance" } else { label }, kind, value)
+            }
             Kind::Plastic(k) => return k.primary(),
             Kind::SketchModify(k) => return k.primary(move_field),
             _ => return None,

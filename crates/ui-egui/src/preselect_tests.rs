@@ -5957,7 +5957,9 @@ fn offset_surface_dialog_takes_a_distance_that_changes() {
         *distance = "2 mm".into();
     }
     assert_eq!(apply_commands(&app, &d).unwrap().remove(0).1["distance"], json!("2 mm"), "one distance as before");
+    assert_eq!(d.primary().unwrap().0, "Distance");
     d.extra.insert("changing".into(), json!(true));
+    assert_eq!(d.primary().unwrap().0, "ui.offset_start_distance", "the box on the canvas says which one it is");
     d.extra.insert("end_distance".into(), json!("4 mm"));
     d.extra.insert("mid".into(), json!([[0.75, "3 mm"], [0.25, "5 mm"]]));
     assert!(apply_commands(&app, &d).unwrap_err().contains("direction"), "no direction yet");
