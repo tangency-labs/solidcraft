@@ -4148,3 +4148,112 @@ fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
         }
     }
 }
+
+/// A 40 x 30 plate 2 thick (Part), its midsurface Halfway (Mid, one sheet at z = 1) and an offset of
+/// that sheet by 3 (Off).
+fn plate_midsurface_and_offset() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2, "corner": [0, 0, 0], "body_name": "Part"})).unwrap();
+    s.execute("surface.midsurface", &json!({"body": "Part", "max_thickness": "5 mm", "body_name": "Mid", "name": "Halfway"})).unwrap();
+    s.execute("surface.offset", &json!({"body": "Mid", "faces": [[20, 15, 1]], "distance": 3, "body_name": "Off"})).unwrap();
+    s
+}
+
+/// The height body `name` lies at, a flat sheet.
+fn level(s: &Session, name: &str) -> f64 {
+    let bounds = s.model.state().body(name).unwrap_or_else(|| panic!("no {name}")).body.exact_bounds().unwrap();
+    assert!(bounds.max.z - bounds.min.z < 1e-6, "{name}: {bounds:?}");
+    bounds.min.z
+}
+
+/// `s`'s design as a build before the sides were saved has it: no feature says any.
+fn without_sides(s: &Session) -> solidcraft_doc::Document {
+    let mut doc = serde_json::to_value(&*s.doc).unwrap();
+    for f in doc["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("sheet_sides");
+    }
+    serde_json::from_value(doc).unwrap()
+}
+
+/// `s`'s design without saved sides, and the model of it another build saved that numbers the plate's
+/// faces the other way: Mid faces the other way there, and its offset lies on the other side.
+fn saved_facing_the_other_way(dir: &std::path::Path, s: &Session, name: &str) -> std::path::PathBuf {
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    for body in saved.bodies.iter_mut().filter(|b| b.is_surface()) {
+        let z = body.exact_bounds().unwrap().min.z;
+        *body = solidcraft_kernel::reverse_faces(body, &[Vec3::new(20.0, 15.0, z)]).unwrap();
+        if (z - 1.0).abs() > 1e-6 {
+            let mirrored = solidcraft_kernel::Translation::new(0.0, 0.0, 2.0 * (1.0 - z));
+            *body = solidcraft_kernel::translate(body, mirrored).unwrap();
+        }
+    }
+    with_stale_model(dir, name, &without_sides(s), &saved)
+}
+
+/// #42580: a plate's midsurface saved by another build facing the other way than this build makes it,
+/// with an offset made from it. Opened in a window or by a script, both lie on the side saved, one line
+/// says so, and no body is kept as a copy. Saved, the design opens again as it is, with nothing to
+/// say and no feature built again.
+#[test]
+fn an_older_midsurface_opens_facing_as_it_was_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = plate_midsurface_and_offset();
+    let here = level(&s, "Off");
+    let path = saved_facing_the_other_way(dir.path(), &s, "older.sc");
+    for in_window in [true, false] {
+        let mut opened = if in_window { windowed() } else { Session::default() };
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let mut said: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+        said.extend(opened.settle_recheck(true));
+        assert!((level(&opened, "Off") - (2.0 - here)).abs() < 1e-6, "window {in_window}: {}: {said:?}", level(&opened, "Off"));
+        assert!(matches!(said.as_slice(), [one] if one.starts_with("Halfway: ") && one.contains("a sheet facing the other way")), "{said:?}");
+        let names = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&opened), names(&s), "window {in_window}: no saved copy");
+        assert!(opened.undo.is_empty(), "part of opening the design");
+
+        let again = dir.path().join(format!("again-{in_window}.sc"));
+        opened.execute("file.save_as", &json!({"path": again})).unwrap();
+        crate::wait_for_kept_designs();
+        let mut reopened = Session::default();
+        let reply = reopened.execute("doc.open", &json!({"path": again})).unwrap();
+        assert!(reply.get("warnings").is_none(), "{reply}");
+        assert_eq!((reopened.model.recomputed, reopened.is_dirty()), (0, false));
+        reopened.execute("timeline.compute_all", &json!({})).unwrap();
+        assert!((level(&reopened, "Off") - (2.0 - here)).abs() < 1e-6, "built again: {}", level(&reopened, "Off"));
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The same design edited before its rebuild beside the window ends: the offset made 4 lies 4 from the
+/// sheet on the side saved.
+#[test]
+fn an_older_midsurface_keeps_the_side_saved_through_an_edit_before_its_rebuild_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = plate_midsurface_and_offset();
+    let up = level(&s, "Off") > 1.0;
+    let mut opened = windowed();
+    opened.execute("doc.open", &json!({"path": saved_facing_the_other_way(dir.path(), &s, "edited.sc")})).unwrap();
+    let offset = opened.doc.find_feature("Halfway").map(|f| f.id + 1).unwrap();
+    opened.execute("feature.edit", &json!({"feature": offset, "distance": "4 mm"})).unwrap();
+    let said = opened.settle_recheck(true).join("\n");
+    let want = if up { 1.0 - 4.0 } else { 1.0 + 4.0 };
+    assert!((level(&opened, "Off") - want).abs() < 1e-6, "{}, not {want}: {said}", level(&opened, "Off"));
+    crate::wait_for_kept_designs();
+}
+
+/// What the check costs an open: a design whose midsurface came out as it was saved is built once, with
+/// no feature built again, and stays without saved sides. One without a Midsurface isn't asked.
+#[test]
+fn an_older_midsurface_that_faces_as_saved_is_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = plate_midsurface_and_offset();
+    let doc = without_sides(&s);
+    let path = with_stale_model(dir.path(), "same.sc", &doc, &s.model.saved(&s.doc).unwrap());
+    let mut opened = Session::default();
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    assert_eq!(opened.model.recomputed, opened.doc.features.len(), "each feature once");
+    assert_eq!(opened.doc.features, doc.features);
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+    crate::wait_for_kept_designs();
+}
