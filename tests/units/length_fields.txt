@@ -639,6 +639,12 @@ inspect.section .slice LengthExpr
 inspect.section.measure .at LengthExpr
 inspect.section.measure .offset LengthExpr
 inspect.section.measure .plane<Plane>.origin Point3
+inspect.shaft_and_bushing .bushing<BushingParams>.diameter<SizeParam> LengthExpr
+inspect.shaft_and_bushing .bushing<BushingParams>.length<SizeParam> LengthExpr
+inspect.shaft_and_bushing .shaft<ShaftParams>.bore<SizeParam> LengthExpr
+inspect.shaft_and_bushing .shaft<ShaftParams>.diameter<SizeParam> LengthExpr
+inspect.shaft_and_bushing .shaft<ShaftParams>.load<TransverseLoad>.at LengthExpr
+inspect.shaft_and_bushing .shaft<ShaftParams>.supports[] LengthExpr
 inspect.socket_reach .edge Point3
 inspect.thickness .edge_margin LengthExpr
 inspect.thickness .max LengthExpr
