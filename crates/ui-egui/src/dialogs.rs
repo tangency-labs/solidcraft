@@ -15758,9 +15758,10 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
 
 /// The pick of the saved position `p` of hole `f`, and its place in the model shown: the face there
 /// of a body the hole cuts. The position is in that body's own frame, where a body of another part
-/// can have a face at the same place: with no face there on its own bodies (an opening), it is the
-/// place alone, not that part's face. Where several of its bodies touch there, it is the face the
-/// hole goes into, not the first body's (#44853).
+/// can have a face at the same place. Where several of its bodies touch there, it is the face the
+/// hole goes into, not the first body's (#44853). Over an opening of the body it goes into, it is
+/// the place alone. A hole on none of its bodies has the face of another body, only where the model
+/// shows that body (#17358), else the place alone.
 fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> (Sel, Vec3) {
     let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
     let world = crate::open_meshing::session_world(s);
@@ -15775,7 +15776,10 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
         return (Sel::Face { body, index, point }, point);
     }
     let point = home.as_deref().or(own.first().copied()).map_or(p, |name| stored_on(&stored_frames(s), name, p));
-    (Sel::Face { body: String::new(), index: 0, point }, point)
+    match own.first().filter(|_| home.is_none()).and_then(|_| face_sel_shown(s, point)) {
+        Some(Sel::Face { body, index, point }) => (Sel::Face { body, index, point }, point),
+        _ => (Sel::Face { body: String::new(), index: 0, point }, point),
+    }
 }
 
 /// The body, as the model shows it, that hole `f` placed at `p` in its body's own frame goes into:
@@ -15789,7 +15793,8 @@ pub(crate) fn hole_home(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec
     let world = crate::open_meshing::session_world(s);
     let mut own = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name()));
     let d = axis_now(s, &pt_expr(direction))?;
-    let into = |b: &solidcraft_engine::doc::ModelBody| solidcraft_engine::doc::hole_direction_into(b, p).is_some_and(|n| cut.len() == 1 || n.dot(d) > 0.0);
+    let into =
+        |b: &solidcraft_engine::doc::ModelBody| solidcraft_engine::doc::hole_direction_into(b, p).is_some_and(|n| cut.len() == 1 || n.dot(d) > 0.0);
     own.find(|b| st.body(b.definition_name()).is_some_and(into)).map(|b| b.name.clone())
 }
 

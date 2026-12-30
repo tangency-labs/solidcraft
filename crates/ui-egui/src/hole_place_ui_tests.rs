@@ -611,6 +611,46 @@ fn editing_a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_keeps_it_
     }
 }
 
+/// #44846: the same hole with its part and the Rod's moved together: the place is on the Rod where
+/// the model shows it, not on a part made earlier that has the same rod in its own frame and stands
+/// elsewhere, and OK leaves the hole there.
+#[test]
+fn editing_a_hole_on_a_moved_body_it_does_not_cut_keeps_it_there() {
+    let p = Vec3::new(20.0, 20.0 + 5.0 * 7.5f64.to_radians().det_sin(), 17.0 + 5.0 * 7.5f64.to_radians().det_cos());
+    let by = Vec3::new(0.0, 0.0, 50.0);
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    let rod = |name: &str| json!({"radius": 5, "height": 40, "base": [0, 20, 17], "axis": "X", "operation": "new", "body_name": name});
+    for (part, body, to) in [("Decoy", "Other", [200, 0, 0]), ("Lid", "Rod", [0, 0, 50]), ("Base", "Block", [0, 0, 50])] {
+        let made = h.app.run("component.create", json!({"name": part, "grounded": false})).unwrap();
+        if body == "Block" {
+            h.app
+                .run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": body}))
+                .unwrap();
+        } else {
+            h.app.run("solid.cylinder", rod(body)).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": made["occurrence"], "translate": to})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "Base"})).unwrap();
+    let at = p + by;
+    let hole = json!({"position": [at.x, at.y, at.z], "direction": [0, 0, -1], "diameter": 1, "depth": 1.5, "participants": ["Block"], "name": "H"});
+    let hole = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.settle();
+    let (_, saved) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": hole}})).unwrap();
+    h.frames(3);
+    let seeded = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(seeded.as_slice(), [Sel::Face { body, point, .. }] if body == "Rod" && point.dist(at) < 1e-6), "{seeded:?}");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (again, position) = last_hole(&h);
+    assert_eq!(again, hole, "the same feature");
+    assert!(position.dist(saved) < 1e-6, "OK keeps the hole at {saved:?}, not at {position:?}");
+}
+
 /// Single holes on two faces with the depth typed as `ScrewDepth = 5`: OK runs one command per
 /// hole, the first defines `ScrewDepth` and both holes use it, instead of the second hole being
 /// refused because the parameter already exists.

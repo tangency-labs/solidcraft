@@ -2657,6 +2657,22 @@ fn automatic_cut_of_sheet_metal_keeps_the_mesh_beside_it() {
     }
 }
 
+/// #44853: a hole whose `face_body` is a shown mesh, on the face it shares with a solid, drills the
+/// solid while another body is hidden, as without `face_body`: the mesh isn't named to be cut.
+#[test]
+fn a_hole_picked_on_a_mesh_drills_the_solid_it_touches() {
+    let mut s = imported_box();
+    for (name, corner) in [("Under", [0, 0, -10]), ("Away", [50, 0, 0])] {
+        let block = json!({"corner": corner, "length": 10, "width": 20, "height": 10, "operation": "new", "body_name": name});
+        run(&mut s, "solid.box", block);
+    }
+    run(&mut s, "browser.visibility", json!({"items": ["Away"], "visible": false}));
+    run(&mut s, "solid.hole", json!({"position": [5, 10, 0], "diameter": 4, "depth": 3, "face_body": "Mesh"}));
+    for (name, left) in [("Under", 2000.0 - 12.0 * PI), ("Away", 2000.0), ("Mesh", 6000.0)] {
+        assert!(rel(body_volume(&mut s, name), left) < 1e-6, "{name}: {}", body_volume(&mut s, name));
+    }
+}
+
 /// #33717: an imported mesh is a component of its own. With that component active, a cut that
 /// names no body cuts the solid of the root, which it meets, and leaves the mesh alone, shown or
 /// hidden: 10 x 10 x 5 = 500 mm³ of the 4000 mm³ block for the sketched cut, 20 x 20 x 3 = 1200
