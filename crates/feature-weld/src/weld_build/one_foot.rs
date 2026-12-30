@@ -21,7 +21,7 @@ use std::collections::BTreeSet;
 use solidcraft_kernel::bead::JointRead;
 use solidcraft_kernel::{Body, EdgeCurveKind, PointClass, affine};
 
-use super::edge_stack::{not_picked, not_picked_long};
+use super::edge_stack::{not_picked, not_picked_long, tells_not_picked};
 use super::meant::covered;
 use super::{
     BuiltWeld, GAP_SLACK, NEIGHBOUR_REACH, NO_BEAD_ON, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, apart_legs, arr, bends, bends_for_face,
@@ -214,13 +214,47 @@ pub(super) fn freed(s: &WeldSettings, parts: &[(&str, &Body)], laid: Result<(Bui
     let said = laid.as_ref().map_or(usize::MAX, |(built, _)| remarks(&built.notices));
     // (across a gap a foot clicked may be missing in it)
     let short = !on_whole_joint(s) && laid.is_ok() && missed(s, parts);
-    if on_whole_joint(s) || (said == 0 && !short) {
+    // (or the bead was made on the foot it fits alone, and nothing says that the joint goes on; the other, clicked too, gets what fits there)
+    let bare = said == 0 && laid.as_ref().is_ok_and(|(built, _)| foot_untold(s, parts, built));
+    if on_whole_joint(s) || (said == 0 && !short && !bare) {
         return laid;
     }
-    match alone(s, parts, short).or_else(|| if short { lifted(s, parts) } else { None }) {
-        Some(own) if short || laid.is_err() || (remarks(&own.notices) < said && !own.notices.iter().any(cut_down)) => Ok((own, None)),
+    match alone(s, parts, short || bare).or_else(|| if short { lifted(s, parts) } else { None }) {
+        Some(own) if short || laid.is_err() || ((bare || remarks(&own.notices) < said) && !own.notices.iter().any(cut_down)) => Ok((own, None)),
         _ => laid,
     }
+}
+
+/// Whether the fillet `s`, laid as `built`, has a bead on some feet of a joint and none on another, and says nothing of it: where an
+/// opening leaves no room for the leg before one foot, the straight bead is made on the others alone ([`super::between_openings`]).
+fn foot_untold(s: &WeldSettings, parts: &[(&str, &Body)], built: &BuiltWeld) -> bool {
+    let told = |n: &WeldNotice| tells_not_picked(n) || matches!(n, WeldNotice::Fillet(FilletNotice::StopsAtGap { .. }));
+    if on_whole_joint(s) || s.contact.is_some() || built.notices.iter().any(told) {
+        return false;
+    }
+    let Ok(line) = picked(s, "line", parts) else { return false };
+    let behind = s.side == "other" && !s.both_sides;
+    fillet_joints(&line, parts).0.iter().any(|pick| {
+        let pick = if behind { far_pick(pick, parts) } else { Some(*pick) };
+        let Some(named) = pick.and_then(|pick| joint_faces(&pick, parts)) else { return false };
+        // (most walls have one foot: told by their own edges, before contacts are looked for)
+        if named.1[0].0 == named.1[1].0 || own_feet(&named, parts).len() < 2 {
+            return false;
+        }
+        let beaded = |foot: &Foot| foot.iter().any(|&path| covered(path, &built.bodies));
+        feet(&named, parts).iter().any(|line| line.iter().any(beaded) && !line.iter().all(beaded))
+    })
+}
+
+/// How high the edges stand over the floor of the joint `named` that its wall's side ends in at the bottom, within a fillet's reach.
+fn own_feet(named: &Named, parts: &[(&str, &Body)]) -> Vec<f64> {
+    let [wall, floor] = standing(named, parts).map(|k| named.1[k]);
+    let (body, side, off) = (parts[wall.0].1, wall.1, off_floor(named, parts));
+    let edges = body.edge_faces_and_points();
+    let looks_down =
+        |f: &u32| *f as usize != side && body.face_plane_normal(*f as usize).ok().flatten().is_some_and(|n| dot(n.value, floor.2) < -0.9);
+    let own = edges.iter().filter(|(faces, _)| faces.contains(&(side as u32)) && faces.iter().any(looks_down));
+    own.filter_map(|(_, points)| height(&[[arr(*points.first()?), arr(*points.last()?)]], &off)).filter(|h| *h <= NEIGHBOUR_REACH).collect()
 }
 
 /// Whether the fillet `s` built whole leaves out a foot clicked: one that starts within the standard's limit and ends further
@@ -449,7 +483,7 @@ pub(super) fn only_clicked(s: &WeldSettings, parts: &[(&str, &Body)], built: &mu
     let in_feet = |named: &Named| uneven(named, parts) || round::feet(named, parts).is_some();
     let off_the_floor = |pick: &FilletPick| stand_apart(pick, parts) || joint_faces(pick, parts).is_some_and(|named| in_feet(&named));
     let gapped = || built.notices.iter().any(of_the_gap) || picks.iter().any(off_the_floor);
-    if pieces.iter().map(Vec::len).sum::<usize>() < 2 && !gapped() {
+    if pieces.iter().map(Vec::len).sum::<usize>() < 2 && !gapped() && !foot_untold(s, parts, built) {
         return Ok(());
     }
     let far = s.both_sides || s.side == "other";
@@ -1124,19 +1158,14 @@ fn over_another(parts: &[(&str, &Body)], pair: [usize; 2], under: [f64; 3], down
 
 /// Whether the wall of the joint `named` stands on feet of unequal height ([`one_wall`]).
 fn uneven(named: &Named, parts: &[(&str, &Body)]) -> bool {
-    let [(part, side, _), (floor, ..)] = standing(named, parts).map(|k| named.1[k]);
+    let [(part, ..), (floor, ..)] = standing(named, parts).map(|k| named.1[k]);
     if part == floor {
         return false;
     }
     let off = off_floor(named, parts);
     let differ = |heights: Vec<f64>| heights.iter().any(|h| (h - heights[0]).abs() > TOUCH);
     // (most walls have one foot: told by their own edges, before contacts are looked for)
-    let (body, up) = (parts[part].1, named.1[standing(named, parts)[1]].2);
-    let edges = body.edge_faces_and_points();
-    let looks_down = |f: &u32| *f as usize != side && body.face_plane_normal(*f as usize).ok().flatten().is_some_and(|n| dot(n.value, up) < -0.9);
-    let own = edges.iter().filter(|(faces, _)| faces.contains(&(side as u32)) && faces.iter().any(looks_down));
-    let low = own.filter_map(|(_, points)| height(&[[arr(*points.first()?), arr(*points.last()?)]], &off)).filter(|h| *h <= NEIGHBOUR_REACH);
-    differ(low.collect()) && feet_off(named, parts).iter().any(|line| differ(line.iter().filter_map(|foot| height(foot, &off)).collect()))
+    differ(own_feet(named, parts)) && feet_off(named, parts).iter().any(|line| differ(line.iter().filter_map(|foot| height(foot, &off)).collect()))
 }
 
 /// [`feet`], of a leaning wall with those further off than a fillet bridges, in line with one that is not: a click there
