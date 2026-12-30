@@ -1563,6 +1563,27 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// `body` with its B-spline and NURBS faces `faces` (ids in its topology, each once) smoothed:
+    /// the control points inside each move to lower its thin-plate energy as `opts` says, none
+    /// farther than `opts.tolerance`. Each face keeps its edges, and with `opts.keep_edges` its
+    /// tangents across them too, and the way it points, so the body is as closed or open as it was.
+    /// A face of another kind has no control points to move and is refused by name, as is a trimmed
+    /// face by a kernel that can't smooth one. The router has checked the options.
+    ///
+    /// The report is over the faces together: the energies summed, the largest movement. Held by
+    /// this kernel, with its history over `[body]`: the smoothed faces modified, everything else
+    /// kept; where no control point is free to move, all of it kept. `None`: the router runs
+    /// solidcore's.
+    #[allow(clippy::type_complexity)]
+    fn fair_faces(
+        &self,
+        _body: &dyn HeldBody,
+        _faces: &[u64],
+        _opts: &crate::op_values::FairOptions,
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, crate::op_values::FairReport), BackendError>> {
+        None
+    }
+
     /// The faces of `body` nearest `at` moved `distance` along their normals, held by this kernel
     /// with its history over `[body]`. `None`: the router runs solidcore's.
     fn offset_faces(&self, _body: &dyn HeldBody, _at: &[crate::Vec3], _distance: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {

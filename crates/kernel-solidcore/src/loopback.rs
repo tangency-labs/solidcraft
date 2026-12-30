@@ -714,6 +714,21 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Some(Ok((Self::hold_made(body), notes)))
     }
 
+    fn fair_faces(
+        &self,
+        body: &dyn HeldBody,
+        faces: &[u64],
+        opts: &crate::FairOptions,
+    ) -> Option<Result<(Arc<dyn HeldBody>, crate::FairReport), BackendError>> {
+        let own = Self::own(body)?;
+        let made = crate::fair::faired(own, &Self::indices(faces)?, opts).and_then(|(made, report)| {
+            // A body left as it is still has its history over `[body]`: everything kept.
+            let unmoved = || own.clone().with_history(<crate::history::History as crate::history::BodyHistory>::identity(own), &[own]);
+            Ok((made.map_or_else(unmoved, Ok)?, report))
+        });
+        Some(made.map(|(body, report)| (Self::hold_made(body), report)).map_err(BackendError::from))
+    }
+
     fn mutual_trim(
         &self,
         a: &dyn HeldBody,

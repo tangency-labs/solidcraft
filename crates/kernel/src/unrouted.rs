@@ -774,11 +774,22 @@ pub fn replace_matched_face(base: &Body, face: usize, skin: &Body, cut: bool, to
 }
 
 /// [`solidcraft_kernel_solidcore::fair_faces`], marking the OffsetFaces operation's family used.
+/// Asked first of the kernel holding the body, adopted over `[body]`; else solidcore's.
 #[allow(clippy::too_many_arguments)]
 pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(Body, FairReport)> {
-    let _ = which(OpKind::OffsetFaces);
-    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
-    solidcraft_kernel_solidcore::fair_faces(body, faces, opts)
+    let op = OpKind::OffsetFaces;
+    let _ = which(op);
+    let picks = || solidcraft_kernel_solidcore::checks::fair_faces(body.face_count(), faces);
+    let check = || opts.checked().and_then(|_| picks()).map(drop);
+    let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
+        let ids = adopt::face_ids(body, k.backend().0, &picks().ok()?)?;
+        k.fair_faces(*held.first()?, &ids, opts)
+    };
+    let adopt = |(made, report)| Ok((adopt::made_from(made, body)?, report));
+    if let Some(made) = crate::surface_ops::held_as(&[body], op.name(), check, ask, adopt) {
+        return made;
+    }
+    crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::fair_faces(body, faces, opts))
 }
 
 /// [`solidcraft_kernel_solidcore::match_surface_with_warning`], marking the OffsetFaces operation's family used,

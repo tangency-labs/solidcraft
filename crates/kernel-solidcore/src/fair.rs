@@ -795,6 +795,12 @@ pub fn fair_surface(surface: &NurbsSurface, opts: &FairOptions) -> Result<(Nurbs
 /// control point, and the energy trace as the sum at each step (a face that stops early keeps its
 /// last energy for the steps the others still take).
 pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(Body, FairReport)> {
+    let (faired, report) = faired(body, faces, opts)?;
+    Ok((faired.unwrap_or_else(|| body.clone()), report))
+}
+
+/// [`fair_faces`], with no body where the run leaves `body` as it is.
+pub(crate) fn faired(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(Option<Body>, FairReport)> {
     let opts = opts.checked()?;
     body.require_brep("fair")?;
     let mut record = crate::native::brep_record(body)?;
@@ -839,7 +845,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
         },
     };
     if changed.is_empty() {
-        return Ok((body.clone(), report));
+        return Ok((None, report));
     }
     let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| crate::smlib_error("fair: SMLib", e))?;
     let (result, order) = crate::native::body_from_smlib_ordered(&smlib)?;
@@ -847,7 +853,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     // modified, each edge kept. Where SMLib's order is not the record's the history is not known.
     let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
     if !kept || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
-        return Ok((result, report));
+        return Ok((Some(result), report));
     }
     let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
     for &i in &changed {
@@ -855,7 +861,7 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
             f.change = Change::Modified;
         }
     }
-    Ok((result.with_history(history, &[body])?, report))
+    Ok((Some(result.with_history(history, &[body])?), report))
 }
 
 /// The report for a B-spline face whose every control point `opts` holds, which the run leaves
