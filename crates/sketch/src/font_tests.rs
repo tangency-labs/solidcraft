@@ -851,11 +851,11 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
     let (_, custom_missing) = sk.text_source_geometry_with_missing(&make_src("HxO\u{2161}x", Some(&custom_font), false)).unwrap();
     assert_eq!(custom_missing, ['x', '\u{2161}']);
 
-    // Bold saved text falling back to the requested font's regular face has used_builtin == false.
-    let reg_fallback = sk.saved_text_source_geometry_with_missing(&make_src("Hx", Some(&custom_font), true)).unwrap();
-    assert!(!reg_fallback.used_builtin);
-    assert!(reg_fallback.note.is_some());
-    assert_eq!(reg_fallback.missing, ['x']);
+    // Bold saved text in a font without a bold face is set in that font, drawn heavier.
+    let heavier = sk.saved_text_source_geometry_with_missing(&make_src("Hx", Some(&custom_font), true)).unwrap();
+    assert!(!heavier.used_builtin);
+    assert!(heavier.note.is_none());
+    assert_eq!(heavier.missing, ['x']);
 
     // Unknown saved font falling back to built-in Liberation Sans has used_builtin == true.
     let builtin_fallback = sk.saved_text_source_geometry_with_missing(&make_src("A\u{2161}H", Some("NoSuchFamily 98765"), false)).unwrap();

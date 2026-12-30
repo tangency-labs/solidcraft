@@ -6854,7 +6854,6 @@
   "sketch_text.italic": "Slīpraksts",
   "sketch_text.loading_fonts": "Meklē instalētos fontus…",
   "sketch_text.new_line_hint": "Shift+Enter sāk jaunu rindu; Enter pabeidz tekstu.",
-  "sketch_text.no_bold": "Iebūvētajam fontam nav treknraksta: izvēlieties instalētu fontu",
   "sketch_text.on_path": "Teksts seko savam ceļam: līkne nosaka tā novietojumu",
   "sketch_text.path_clear": "Noņemt tekstu no tā līknes",
   "sketch_text.path_hint": "Skices līkne, kurai teksts seko: noklikšķiniet šeit, tad uz līknes",

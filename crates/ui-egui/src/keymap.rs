@@ -348,6 +348,21 @@ pub fn key_name(key: egui::Key, mods: egui::Modifiers) -> String {
     s
 }
 
+/// Whether `key` is the one a shortcut calls `name`: either side of a modifier key, `Shift` say.
+pub(crate) fn is_key(key: egui::Key, name: &str) -> bool {
+    Modifier::of(key).map_or_else(|| egui::Key::from_name(name) == Some(key), |m| m.name() == name)
+}
+
+/// Whether `name`, as a shortcut names it, is a key [`key_held`] can follow.
+pub(crate) fn known_key(name: &str) -> bool {
+    egui::Key::from_name(name).is_some() || egui::Key::ALL.iter().any(|key| is_key(*key, name))
+}
+
+/// Whether the key a shortcut calls `name` is down.
+pub(crate) fn key_held(input: &egui::InputState, name: &str) -> bool {
+    input.keys_down.iter().any(|key| is_key(*key, name))
+}
+
 /// The modifiers in a shortcut name, before the key. `modifier` is the modifier the pressed key
 /// is, when it is one: a modifier key is the shortcut itself, so it is not named twice (#4582).
 fn modifier_prefix(mods: egui::Modifiers, modifier: Option<Modifier>) -> String {
@@ -731,7 +746,11 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
-        if repeat && matches!(id, "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
+        if id == crate::snap_cycle::HOLD {
+            crate::snap_cycle::press(app, key, repeat);
+            return;
+        }
+        if repeat && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
             return;
         }
         if id == DRAG_ZOOM {
@@ -961,13 +980,14 @@ fn key_source(app: &SolveApp, id: &str) -> Option<String> {
 fn modifier_keys(app: &mut SolveApp, ui: &mut egui::Ui, query: &str) {
     use crate::tool_modifiers::{Platform, PreviewModifier};
     let platform = Platform::of(ui.ctx());
+    let heading = tr!(app, "prefs.modifier_keys");
     let label = tr!(app, "prefs.preview_reselect_modifier");
     let binding = app.preferences.preview_reselect_modifier;
     let key = binding.shown_label(platform, app);
-    if !query.is_empty() && ![label, "preview_reselect", key, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
+    if !query.is_empty() && ![label, "preview_reselect", key, heading, "Modifier Keys"].iter().any(|text| text.to_lowercase().contains(query)) {
         return;
     }
-    ui.strong(app.tr_label("Modifier Keys"));
+    ui.strong(heading);
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
         let combo = ui.allocate_ui(egui::vec2(160.0, ui_kit::row_height()), |ui| {
@@ -1669,7 +1689,13 @@ mod tests {
         let before = h.app.session.doc.clone();
         let camera = h.app.cam;
         let tab = h.app.ui.tab.clone();
-        for (style, index) in [("shaded_with_edges", 0), ("shaded", 1), ("shaded_with_hidden_edges", 3)] {
+        for (style, index) in [
+            ("shaded_with_edges", 0),
+            ("shaded", 1),
+            ("shaded_with_hidden_edges", 3),
+            ("shaded_with_sharp_edges", 4),
+            ("shaded_with_faint_tangents", 5),
+        ] {
             h.app.run("view.visual_style", json!({"style":style})).unwrap();
             h.call("ui.key", json!({"key":"E","shift":true}));
             assert_eq!(h.app.ui.visual_style, 2);

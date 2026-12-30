@@ -163,9 +163,11 @@ impl Lcg {
 }
 
 fn same(s: &Session, a: Vec3) {
-    let old = format!("{:?}", old_hole_wall(s, a));
-    assert_eq!(format!("{:?}", hole_wall(s, a)), old, "{a:?}");
-    assert_eq!(format!("{:?}", hole_wall_in(hole_scene(s).as_ref(), a)), old, "{a:?}");
+    // The face a wall was found on (#36051) is the search's own note, which the old code lacks.
+    let walls = |r: Result<Option<(HoleWall, Vec<u64>)>>| format!("{:?}", r.map(|w| w.map(|(w, path)| (HoleWall { face: None, ..w }, path))));
+    let old = walls(old_hole_wall(s, a));
+    assert_eq!(walls(hole_wall(s, a)), old, "{a:?}");
+    assert_eq!(walls(hole_wall_in(hole_scene(s).as_ref(), a)), old, "{a:?}");
 }
 
 fn scenes() -> usize {

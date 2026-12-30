@@ -30,6 +30,20 @@ fn bracket(level: ParamCheck) -> Session {
     )
 }
 
+/// A straight path clear of its support. The diagonal on the L bracket
+/// starts against the wall, so a tilted cap can start inside the part.
+fn above_plate(level: ParamCheck) -> Session {
+    session(
+        level,
+        &[
+            ("solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5})),
+            ("sketch.create", json!({"plane":"XY","offset":10,"name":"RibSketch"})),
+            ("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})),
+            ("sketch.finish", json!({})),
+        ],
+    )
+}
+
 /// Two 20 mm cubes, `A` and `B`, overlapping where 10 ≤ x ≤ 20.
 fn boxes(level: ParamCheck) -> Session {
     session(
@@ -97,14 +111,19 @@ fn schemas_and_the_key_check_agree() {
             "depth",
             "direction",
             "draft",
+            "end_mode",
+            "end_offset",
             "extend",
             "fillet",
             "flip",
+            "growth",
             "name",
             "operation",
             "participants",
             "pull",
             "sketch",
+            "start_mode",
+            "start_offset",
             "symmetric",
             "thickness",
             "touching",
@@ -410,6 +429,29 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
 }
 
 #[test]
+fn rib_path_end_contract_checks_both_modes_and_lengths() {
+    let schema = input_schema_for::<RibParams>();
+    let schema = schema.as_value();
+    for id in ["solid.rib", "solid.web"] {
+        let valid = with(&with(&rib(), "start_mode", json!("distance")), "start_offset", json!("1 mm"));
+        assert!(conforms(schema, schema, &valid));
+        assert!(crate::schema::issues(id, &valid).is_empty());
+        for (key, v) in [
+            ("start_mode", json!("nearest")),
+            ("end_mode", json!({"auto":null})),
+            ("end_mode", json!(false)),
+            ("start_offset", json!(true)),
+            ("end_offset", json!(1e10)),
+        ] {
+            let p = with(&valid, key, v);
+            assert!(!conforms(schema, schema, &p), "{id} {p}");
+            assert!(!crate::schema::issues(id, &p).is_empty(), "{id} {p}");
+            assert!(bracket(ParamCheck::Strict).execute(id, &p).is_err(), "{p}");
+        }
+    }
+}
+
+#[test]
 fn rib_root_fillet_accepts_blank_lengths_in_strict_mode() {
     let schema = input_schema_for::<RibParams>();
     let schema = schema.as_value();
@@ -485,6 +527,21 @@ fn the_schemas_take_what_the_handlers_take() {
             with(&rib(), "sketch", json!([1])),
         ],
     );
+    let custom = with(&rib(), "direction", json!("custom"));
+    // The Z axis and the plate's vertical edge point up. Flip them towards the plate.
+    let down = with(&custom, "flip", json!(true));
+    for command in ["solid.rib", "solid.web"] {
+        agree(
+            above_plate,
+            command,
+            input_schema_for::<RibParams>(),
+            &[
+                with(&custom, "growth", json!([0, 3, -4])),
+                with(&down, "growth", json!({"axis":"Z"})),
+                with(&down, "growth", json!({"edge":[0,0,-2.5]})),
+            ],
+        );
+    }
     agree(
         boxes,
         "solid.boundary_fill",

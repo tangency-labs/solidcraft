@@ -9,6 +9,7 @@ use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
 use cadmpeg_ir::math::{Point3, Vector3};
 use cadmpeg_ir::topology::FaceLoops;
 use solidcore::math::det;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 fn cube() -> CadIr {
     cadmpeg_ir::examples::unit_cube().unwrap()
@@ -321,8 +322,8 @@ fn a_face_or_loop_used_twice_in_a_region_refuses_it() {
     );
 }
 
-/// A vertex 5 mm from its edges: the faces the refusals name, one at a time, are left out of an
-/// open surface of the others; only faces a refusal names, and never all of them.
+/// A vertex 5 mm from its edges: the three faces at that corner of the cube, which one refusal
+/// names, are left out of an open surface of the other three.
 #[test]
 fn a_vertex_far_from_its_edges_leaves_the_faces_at_it_out() {
     let mut ir = cube();
@@ -342,12 +343,14 @@ fn a_vertex_far_from_its_edges_leaves_the_faces_at_it_out() {
         .filter(|n| n.starts_with("left out: "))
         .collect();
     assert!(
-        s.sheet && !left_out.is_empty() && s.brep.faces.len() + left_out.len() == 6,
+        s.sheet && left_out.len() == 1 && s.brep.faces.len() == 3,
         "{} faces, {left_out:?}",
         s.brep.faces.len()
     );
     assert!(
-        left_out.iter().all(|n| n.contains("off its curve")),
+        left_out
+            .iter()
+            .all(|n| n.contains("off its curve") && n.contains("3 faces that cannot be read: ")),
         "{left_out:?}"
     );
 }
@@ -669,6 +672,143 @@ fn a_placement_scaling_unevenly_is_refused() {
     let (c, s) = (0.6, 0.8);
     let turned = [[c, -s, 0.0, 3.0], [s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
     assert!(geometry::Similarity::of(turned).is_ok());
+}
+
+/// The ellipse of semi-axes 10 and 6 about (1, 2, 3), in the plane of `x` = (0.6, 0, 0.8) and
+/// `y` = (0, 1, 0), and its point at the angle `t`.
+fn tilted_ellipse() -> (
+    cadmpeg_ir::geometry::analytic::EllipseCurve,
+    impl Fn(f64) -> [f64; 3],
+) {
+    // The axis is x × y.
+    let ellipse = cadmpeg_ir::geometry::analytic::EllipseCurve::try_new(
+        Point3::new(1.0, 2.0, 3.0),
+        Vector3::new(-0.8, 0.0, 0.6),
+        Vector3::new(0.6, 0.0, 0.8),
+        10.0,
+        6.0,
+    )
+    .unwrap();
+    let at = |t: f64| {
+        let (sin, cos) = det::sin_cos(t);
+        [
+            1.0 + 10.0 * cos * 0.6,
+            2.0 + 6.0 * sin,
+            3.0 + 10.0 * cos * 0.8,
+        ]
+    };
+    (ellipse, at)
+}
+
+/// `source` trimmed to run from `start` to `end` (back from `end` when `sense` is false), its
+/// parameter from 0, as cadmpeg's readers state it.
+fn trimmed(
+    source: &cadmpeg_ir::geometry::SolvedCurveGeometry,
+    [start, end]: [f64; 2],
+    sense: bool,
+) -> cadmpeg_ir::geometry::SolvedCurveGeometry {
+    use cadmpeg_ir::geometry::curve_payloads::SubsetCurveConstruction;
+    SubsetCurveConstruction::try_new(tid("curve", 0), [start, end], sense, None)
+        .unwrap()
+        .local_cache(source)
+        .unwrap()
+}
+
+/// An ellipse trimmed to start off its axes, which cadmpeg states as the unit circle under a map
+/// that stretches it, is read as the ellipse itself: its semi-axes 10 and 6, and each point where
+/// the trimmed curve has it, `start + s` along the ellipse (`end - s` when it runs back). Under a
+/// placement that turns, scales by 2 and moves it as well, the same, placed.
+#[test]
+fn an_ellipse_trimmed_to_start_off_its_axes_is_read_as_the_ellipse() {
+    use cadmpeg_ir::geometry::{CurveGeometry, PlacedCurve, SolvedCurveGeometry};
+    let (ellipse, at) = tilted_ellipse();
+    let ellipse = SolvedCurveGeometry::Ellipse(ellipse);
+    // A quarter turn about z, twice the size, moved by (5, 0, -7).
+    let rows = [
+        [0.0, -2.0, 0.0, 5.0],
+        [2.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, -7.0],
+    ];
+    let placed = |[x, y, z]: [f64; 3]| [5.0 - 2.0 * y, 2.0 * x, 2.0 * z - 7.0];
+    // Half a turn is π + 1 ulp: at π itself cadmpeg keeps the ellipse.
+    for start in [0.5, 1.0, FRAC_PI_2, 3.0, PI.next_up(), 4.0, -0.3, 6.0, 20.0] {
+        for sense in [true, false] {
+            let end = start + 2.0;
+            let local = trimmed(&ellipse, [start, end], sense);
+            assert!(matches!(local, SolvedCurveGeometry::Transformed(_)));
+            let outer = cadmpeg_ir::transform::Transform::affine(rows).unwrap();
+            let moved = SolvedCurveGeometry::Transformed(
+                PlacedCurve::try_new(Box::new(local.clone()), outer).unwrap(),
+            );
+            for (g, size) in [(local, 1.0), (moved, 2.0)] {
+                let what = format!("from {start}, forward {sense}, size {size}");
+                let read = geometry::curve(&CurveGeometry::Solved(g), fit()).unwrap();
+                let Some(geometry::Carrier::Stretched {
+                    frame,
+                    radii,
+                    ahead,
+                }) = read
+                else {
+                    panic!("{what}: {read:?}")
+                };
+                assert!((radii[0] - 10.0 * size).abs() < 1e-13 * 20.0, "{what}");
+                assert!((radii[1] - 6.0 * size).abs() < 1e-13 * 20.0, "{what}");
+                assert!(dot3(frame.x_axis, frame.y_axis).abs() < 1e-15, "{what}");
+                for s in [0.0, 0.7, 2.0] {
+                    let (sin, cos) = det::sin_cos(s - ahead);
+                    let p: [f64; 3] = std::array::from_fn(|i| {
+                        frame.origin[i]
+                            + radii[0] * cos * frame.x_axis[i]
+                            + radii[1] * sin * frame.y_axis[i]
+                    });
+                    let on = at(if sense { start + s } else { end - s });
+                    let want = if size == 1.0 { on } else { placed(on) };
+                    for (p, want) in p.iter().zip(want) {
+                        assert!((p - want).abs() < 1e-12, "{what}, at {s}: {p} vs {want}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A map that stretches is read on a circle or ellipse alone. One that flattens the circle to a
+/// segment or a point, one on another kind of curve, and one whose rounding is past the tolerance
+/// (a circle 1e9 mm across, some 1e-5 mm) are refused.
+#[test]
+fn a_stretched_curve_that_is_no_ellipse_is_refused() {
+    use cadmpeg_ir::geometry::analytic::{CircleCurve, LineCurve};
+    use cadmpeg_ir::geometry::{CurveGeometry, PlacedCurve, SolvedCurveGeometry};
+    let z = Vector3::new(0.0, 0.0, 1.0);
+    let x = Vector3::new(1.0, 0.0, 0.0);
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let circle = |r| SolvedCurveGeometry::Circle(CircleCurve::try_new(o, z, x, r).unwrap());
+    let read = |g, columns: [[f64; 2]; 2]| {
+        let [u, w] = columns;
+        let rows = [
+            [u[0], w[0], 0.0, 0.0],
+            [u[1], w[1], 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let t = cadmpeg_ir::transform::Transform::affine(rows).unwrap();
+        let g = SolvedCurveGeometry::Transformed(PlacedCurve::try_new(Box::new(g), t).unwrap());
+        geometry::curve(&CurveGeometry::Solved(g), fit())
+    };
+    let stretch = [[2.0, 0.0], [0.0, 1.0]];
+    assert!(read(circle(1.0), stretch).is_ok());
+    let line = SolvedCurveGeometry::Line(LineCurve::try_new(o, x).unwrap());
+    for (g, columns, why) in [
+        (circle(1.0), [[2.0, 1.0], [4.0, 2.0]], "scales unevenly"),
+        (circle(1.0), [[2.0, 1.0], [0.0, 0.0]], "scales unevenly"),
+        (circle(1.0), [[0.0, 0.0], [0.0, 0.0]], "scales unevenly"),
+        (line, stretch, "scales unevenly"),
+        (circle(5e8), stretch, "past the tolerance"),
+    ] {
+        match read(g, columns) {
+            Err(m) => assert!(m.contains(why), "{columns:?}: {m}"),
+            other => panic!("{columns:?}: {other:?}"),
+        }
+    }
 }
 
 /// A shell's wire edges and free vertices, which a record of faces cannot hold yet, are noted on
@@ -1654,6 +1794,81 @@ fn an_extruded_ellipse_without_a_solved_form_is_read_by_its_definition() {
     }
 }
 
+/// The segment prism with its top arc trimmed out of the ellipse at −60°, so that its parameter
+/// runs from 0 to 120°, is the same closed prism, read as it is and with its edge moved onto the
+/// exact ellipse for a writer ([`restate_stretched_ellipses`]).
+#[test]
+fn a_prism_with_a_trimmed_ellipse_edge_is_closed() {
+    use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition as D;
+    use cadmpeg_ir::geometry::surface_payloads::LinearSweepSurfaceConstruction;
+    use cadmpeg_ir::geometry::{CurveGeometry, SolvedCurveGeometry};
+    let up = |c| {
+        D::LinearSweep(
+            LinearSweepSurfaceConstruction::try_new(c, Vector3::new(0.0, 0.0, 5.0)).unwrap(),
+        )
+    };
+    let mut ir = segment_prism(up, Sense::Forward);
+    let third = std::f64::consts::FRAC_PI_3;
+    let (curve, edge): (cadmpeg_ir::ids::CurveId, cadmpeg_ir::ids::EdgeId) =
+        (tid("curve", 1), tid("edge", 1));
+    let top = ir.geometry.curves.iter_mut().find(|c| c.id == curve);
+    let geometry = &mut top.unwrap().geometry;
+    let local = trimmed(geometry.solved().unwrap(), [-third, third], true);
+    assert!(matches!(local, SolvedCurveGeometry::Transformed(_)));
+    *geometry = CurveGeometry::Solved(local);
+    let arc = ir.geometry.edges.iter_mut().find(|e| e.id == edge).unwrap();
+    arc.carrier =
+        cadmpeg_ir::topology::EdgeCarrier::new(Some(curve), Some([0.0, 2.0 * third])).unwrap();
+    let mut restated = ir.clone();
+    restate_stretched_ellipses(&mut restated);
+    let arc = restated.geometry.edges.iter().find(|e| e.id == edge);
+    // From −60° to 60° of the ellipse, which CADIR has from 300° to 420°.
+    let [from, to] = arc.unwrap().param_range().unwrap().get();
+    assert!((from - 5.0 * third).abs() < 1e-14 * 10.0, "{from}");
+    assert!((to - 7.0 * third).abs() < 1e-14 * 10.0, "{to}");
+    let on = arc.unwrap().curve().unwrap();
+    let on = restated.geometry.curves.iter().find(|c| c.id == *on);
+    assert!(matches!(
+        on.unwrap().geometry.solved(),
+        Some(SolvedCurveGeometry::Ellipse(_))
+    ));
+    let theta = 2.0 * third;
+    let expected = 0.6 * 50.0 * (theta - det::sin(theta)) * 5.0;
+    for (name, ir) in [("as it is", &ir), ("restated", &restated)] {
+        let s = one(ir);
+        assert_eq!((s.brep.faces.len(), s.brep.edges.len()), (4, 6), "{name}");
+        let v = volume(&s);
+        assert!(
+            (v - expected).abs() < 1e-6 * expected,
+            "{name}: {v} vs {expected}"
+        );
+    }
+}
+
+/// An interval moved onto a restated ellipse starts within the first turn, its length kept: 2.0 to
+/// 3.5 less π wraps to the end of the turn, a start a rounding either side of a whole turn is 0,
+/// and one within the turn stays.
+#[test]
+fn an_interval_on_a_restated_ellipse_starts_in_the_first_turn() {
+    let tau = 2.0 * PI;
+    for (interval, ahead, want) in [
+        ([2.0, 3.5], PI, [2.0 + PI, 3.5 + PI]),
+        ([0.0, 1.5], 2.0, [tau - 2.0, tau - 0.5]),
+        ([3.0, 4.0], 1.0, [2.0, 3.0]),
+        ([20.0, 21.0], 1.0, [19.0 - 3.0 * tau, 20.0 - 3.0 * tau]),
+        ([1.0, 2.0], 1f64.next_up(), [0.0, 1.0]),
+        ([1f64.next_up(), 2.0], 1.0, [0.0, 1.0]),
+        ([tau.next_down(), 7.0], 0.0, [0.0, 7.0 - tau]),
+    ] {
+        let got = geometry::first_turn(interval, ahead);
+        assert!((0.0..tau).contains(&got[0]), "{interval:?}: {got:?}");
+        assert!(want[0] != 0.0 || got[0] == 0.0, "{interval:?}: {got:?}");
+        for (got, want) in got.iter().zip(want) {
+            assert!((got - want).abs() < 1e-14, "{interval:?}: {got} vs {want}");
+        }
+    }
+}
+
 /// A procedural revolution's normal against the definition's own (∂angle × ∂directrix): a
 /// revolution about an axis and a native one `transposed` run u round the axis, as the
 /// definition does; a native one not transposed runs u along the directrix, the other way.
@@ -1947,6 +2162,45 @@ fn many_faces_with_one_bound_on_a_cylinder_are_left_out_together() {
         .collect();
     assert_eq!(left.len(), 1, "one read left all ten out: {:?}", s.notes);
     assert!(left[0].contains("(10 such faces: "), "{left:?}");
+}
+
+/// A body with more faces that cannot be read (here their surfaces are missing) than there are
+/// reads: one refusal names them all, so one more read leaves them out together. Left out one at
+/// a time, they were more than the reads made and the whole body was refused.
+#[test]
+fn many_faces_that_cannot_be_read_are_left_out_together() {
+    let mut ir = cube();
+    let face = ir.geometry.faces.first().unwrap().clone();
+    for k in 0..10 {
+        ir.geometry.faces.push(Face {
+            id: tid("face", k),
+            surface: tid("surface", k),
+            loops: cadmpeg_ir::topology::FaceLoops::unspecified(Vec::new()),
+            ..face.clone()
+        });
+    }
+    let bodies = read_bodies(&ir, None);
+    assert!(bodies.failures.is_empty(), "{:?}", bodies.failures);
+    let s = &bodies.read[0].solid;
+    assert_eq!(s.brep.faces.len(), 6, "{:?}", s.notes);
+    let left: Vec<&String> = s
+        .notes
+        .iter()
+        .filter(|n| n.starts_with("left out: "))
+        .collect();
+    assert_eq!(left.len(), 1, "one read left all ten out: {:?}", s.notes);
+    assert!(
+        left[0].contains("10 faces that cannot be read: "),
+        "{left:?}"
+    );
+    // Each face keeps its own reason.
+    for k in 0..10 {
+        let surface: cadmpeg_ir::ids::SurfaceId = tid("surface", k);
+        assert!(
+            left[0].contains(&format!(": missing surface {surface}")),
+            "{left:?}"
+        );
+    }
 }
 
 /// A refusal that names its face by the face's id in the model (as this reader names a face it
