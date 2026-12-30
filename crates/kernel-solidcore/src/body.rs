@@ -1643,7 +1643,7 @@ impl Body {
             RecordCell::Held(cell) if cell.body.backend().0 == kernel => cell.numbering()?,
             // A body `kernel` imported for an operation on it (solidcore's, or another kernel's):
             // that kernel's ids of its record's faces; none when it did not import it.
-            RecordCell::Held(_) | RecordCell::Ready(_) | RecordCell::Moved(_) => {
+            RecordCell::Held(_) | RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Stored(_) => {
                 return crate::held::imports::of(kernel, &self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
             }
         };
@@ -1658,7 +1658,7 @@ impl Body {
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
         let numbering = match &self.record {
             RecordCell::Held(cell) => cell.numbering(),
-            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Stored(_) => None,
         };
         Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces, numbering)))
     }
@@ -1688,7 +1688,7 @@ impl Body {
     pub fn held_body(&self) -> Option<&dyn solidcraft_kernel_api::HeldBody> {
         match &self.record {
             RecordCell::Held(h) => Some(&*h.body),
-            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Stored(_) => None,
         }
     }
 
@@ -2308,7 +2308,7 @@ impl Body {
     pub fn held_record_reads(&self) -> Option<(bool, u64)> {
         match &self.record {
             RecordCell::Held(h) => Some((h.made(), h.reads())),
-            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Stored(_) => None,
         }
     }
 
