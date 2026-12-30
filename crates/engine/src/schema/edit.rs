@@ -1234,7 +1234,7 @@ pub struct FeatureInput {
     pub param: Option<String>,
     /// Its expression.
     pub expression: String,
-    /// The unit its number is read in. Arithmetic without a unit is read in `design_units`.
+    /// The unit its number is read in. Length arithmetic without a unit is read in `design_units`.
     pub unit: String,
 }
 
