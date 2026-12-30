@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.number_pad": "Show a number pad for fingers and pens",
+    "prefs.number_pad_tip": "A value field tapped with a finger or a pen gets a number pad. Off: it gets the system keyboard, for a tablet used with a keyboard or a mouse the system takes for a pen."
+  },
+  "ar": {
+    "prefs.number_pad": "إظهار لوحة أرقام للأصابع والأقلام",
+    "prefs.number_pad_tip": "يظهر عند النقر على حقل قيمة بإصبع أو قلم لوحة أرقام. عند الإيقاف: تظهر لوحة مفاتيح النظام، وهو مناسب لجهاز لوحي يُستخدم مع لوحة مفاتيح أو لفأرة يعدّها النظام قلمًا."
+  },
+  "de": {
+    "prefs.number_pad": "Ziffernblock für Finger und Stifte zeigen",
+    "prefs.number_pad_tip": "Ein mit Finger oder Stift angetipptes Wertefeld bekommt einen Ziffernblock. Aus: Es bekommt die Bildschirmtastatur des Systems, für ein Tablet mit Tastatur oder eine Maus, die das System für einen Stift hält."
+  },
+  "he": {
+    "prefs.number_pad": "הצגת לוח ספרות לאצבעות ולעטים",
+    "prefs.number_pad_tip": "שדה ערך שנגעו בו באצבע או בעט מקבל לוח ספרות. כבוי: הוא מקבל את מקלדת המערכת, למשל בטאבלט עם מקלדת או בעכבר שהמערכת מזהה כעט."
+  },
+  "ja": {
+    "prefs.number_pad": "指とペンの入力にテンキーを表示",
+    "prefs.number_pad_tip": "指またはペンで値フィールドをタップするとテンキーが表示されます。オフ：システムのキーボードが表示されます。キーボード付きのタブレットや、システムがペンと認識するマウスに使います。"
+  },
+  "ko": {
+    "prefs.number_pad": "손가락과 펜에 숫자 패드 표시",
+    "prefs.number_pad_tip": "손가락이나 펜으로 값 필드를 탭하면 숫자 패드가 나타납니다. 끔: 시스템 키보드가 나타납니다. 키보드와 함께 쓰는 태블릿이나 시스템이 펜으로 인식하는 마우스에 사용하세요."
+  },
+  "vi": {
+    "prefs.number_pad": "Hiện bàn phím số cho ngón tay và bút",
+    "prefs.number_pad_tip": "Một ô giá trị được chạm bằng ngón tay hoặc bút sẽ hiện bàn phím số. Tắt: ô đó dùng bàn phím của hệ thống, dành cho máy tính bảng dùng với bàn phím hoặc chuột mà hệ thống coi là bút."
+  },
+  "zh": {
+    "prefs.number_pad": "为手指和笔显示数字键盘",
+    "prefs.number_pad_tip": "用手指或笔点按数值字段时显示数字键盘。关闭：改用系统键盘，适用于配有键盘的平板电脑，或被系统识别为笔的鼠标。"
+  }
+}

@@ -218,10 +218,12 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         override_text: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         tolerance: None,
         role: None,
+        tolerance_from: None,
         choose_diameter: false,
         fit_sheet: false,
         clear_face_ends: false,
@@ -2468,23 +2470,62 @@ fn an_overall_size_reads_the_width_of_a_plate_with_rounded_corners() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
-/// An overall size for a body name that doesn't exist says so and names the bodies there are; for
-/// the name of a feature, it says that is a feature; only a mesh body is refused as a mesh (#30345).
-#[test]
-fn an_overall_size_for_a_missing_body_names_the_bodies_there_are() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "name": "Part1", "body_name": "Box"}));
-    let dir = std::env::temp_dir().join(format!("solidcraft-overall-mesh-{}", std::process::id()));
+/// Puts a 20 mm cube into `s` as a mesh, through an STL file in a temporary folder of its own named
+/// after `test`: the mesh body's name.
+fn insert_mesh_cube(s: &mut Session, test: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("solidcraft-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let stl = dir.join("cube.stl");
     let mut cube = Session::default();
     run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [150, 0, 0], "body_name": "Cube"}));
     run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
-    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    run(s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
     let _ = std::fs::remove_dir_all(&dir);
     let state = s.model.state();
-    let mesh = state.bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    state.bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap()
+}
+
+/// A dimension, balloon, centre mark or datum given a mesh body's edge or face by index says that
+/// it is a mesh body and that Convert Mesh is the way out, with or without the mesh's path; a name
+/// no body has keeps its own message. After Convert Mesh the same pick is taken (#41170).
+#[test]
+fn a_mesh_bodys_edge_is_refused_as_a_mesh_with_the_way_out() {
+    let mut s = Session::default();
+    let mesh = insert_mesh_cube(&mut s, "dimension-mesh-edge");
+    let placed = s.doc.occurrences.first().map(|o| o.id).unwrap();
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let edge = json!({"body": mesh, "index": 0});
+    let said = format!("`{mesh}` is a mesh body, which has no edges or faces to pick; use Convert Mesh to make it a solid first");
+    for (id, p) in [
+        (ADD, json!({"view": v, "kind": {"length": {"edge": edge}}})),
+        (ADD, json!({"view": v, "kind": {"length": {"edge": {"body": mesh, "index": 0, "path": [placed]}}}})),
+        (ADD, json!({"view": v, "kind": {"faces": {"a": edge, "b": {"body": mesh, "index": 1}}}})),
+        ("drawing.balloon.add", json!({"view": v, "edge": edge, "at": [0, 0]})),
+        ("drawing.center_mark.add", json!({"view": v, "edge": edge, "overshoot_mm": 2})),
+        ("drawing.gdt.datum.add", json!({"view": v, "controls": {"edge": edge}, "at": [0, 30]})),
+    ] {
+        let why = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {id} {p}"));
+        assert!(why.contains(&said), "{id} {p}: {why}");
+    }
+    let overall = refused(&mut s, json!({"view": v, "kind": {"overall": {"body": mesh}}}));
+    assert!(overall.contains("mesh body") && overall.contains("use Convert Mesh to make it a solid first"), "{overall}");
+    let missing = refused(&mut s, json!({"view": v, "kind": {"length": {"edge": {"body": "Nope", "index": 0}}}}));
+    assert!(missing.contains("no body `Nope`") && !missing.contains("mesh"), "{missing}");
+    run(&mut s, "mesh.convert", json!({"body": mesh}));
+    // The front view shows four of the cube's edges end on; the others can be measured.
+    let measured = (0..12).filter(|i| s.execute(ADD, &json!({"view": v, "kind": {"length": {"edge": {"body": mesh, "index": i}}}})).is_ok()).count();
+    assert_eq!(measured, 8, "the converted cube's edges can be picked");
+}
+
+/// An overall size for a body name that doesn't exist says so and names the bodies there are; for
+/// the name of a feature, it says that is a feature; only a mesh body is refused as a mesh (#30345).
+#[test]
+fn an_overall_size_for_a_missing_body_names_the_bodies_there_are() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "name": "Part1", "body_name": "Box"}));
+    let mesh = insert_mesh_cube(&mut s, "overall-mesh");
     let (mut s, view) = drawn_from_the_front(s);
     let v = ids::encode(view);
     let mut refusal = |body: &str| refused(&mut s, json!({"view": v, "kind": {"overall": {"body": body}}}));
@@ -2673,16 +2714,126 @@ fn a_cones_overall_height_reads_from_its_apex_to_its_base() {
     reads(&add(&mut s, view, json!({"overall": {"body": "Dome", "direction": "vertical"}})), 10.0, "10.00");
 }
 
-/// A rod turned 30° about Y has no flat face square to the front view's height, and its rims are
-/// rounds no overall supports, so its height is refused, saying why. A corner of a rim may be the
-/// extreme on one side, but not on both (#28319).
+/// A round pipe mitred at its ends has no corner at its long points, only the ellipses its rims are
+/// there, so its length reads between the points where those turn back (#28319). A frame of 40 mm
+/// pipe on a 600 x 400 rectangle: 600 + 2 x 20 = 640 and 400 + 2 x 20 = 440 from the top, and 40
+/// high seen along a member. An L's member, square at its free end, is 600 + 20 = 620. With a pipe
+/// of 60 mm the same dimension reads 660, and turned by 90° the 640 long member is 640 high.
 #[test]
-fn a_refused_overall_size_says_no_flat_face_bounds_it() {
+fn a_mitred_round_pipes_overall_length_reads_between_its_long_points() {
+    let pipes = |points: serde_json::Value, turned: bool| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "40", "unit": "mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+        run(&mut s, "sketch.line", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        let tube = json!({"kind": "round_tube", "diameter": "D", "wall": 3});
+        run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube, "corner": "mitre", "body_name": "Pipe"}));
+        if turned {
+            run(&mut s, "solid.move", json!({"bodies": ["Pipe"], "translate": [0, 0, 0], "axis": [0, 0, 1], "angle": 90}));
+        }
+        s
+    };
+    let overall = |body: &str, direction: &str| json!({"overall": {"body": body, "direction": direction}});
+    let rectangle = || json!([[0, 0], [600, 0], [600, 400], [0, 400], [0, 0]]);
+    let (mut s, view) = drawn_from(pipes(rectangle(), false), NamedView::Top);
+    for (body, direction, size) in [("Pipe", "horizontal", 640.0), ("Pipe (2)", "vertical", 440.0), ("Pipe (3)", "horizontal", 640.0)] {
+        let length = add(&mut s, view, overall(body, direction));
+        reads(&length, size, &format!("{size:.2}"));
+        assert_eq!(length["foreshortened"], json!(false), "{length}");
+    }
+    let length = add(&mut s, view, overall("Pipe", "horizontal"));
+    assert_eq!(length["record"]["kind"]["linear"]["a"]["extreme"], json!("low"), "{length}");
+    // Seen upside down, the view's horizontal runs the other way: the ends stay where they are.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"view": {"direction": [0, 0, -1], "up": [0, -1, 0]}}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": length["dimension"]})), 640.0, "640.00");
+    in_the_model(&mut s, "parameters.change", json!({"name": "D", "expression": "60"}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": length["dimension"]})), 660.0, "660.00");
+    let (mut s, view) = drawn_from(pipes(rectangle(), false), NamedView::Front);
+    reads(&add(&mut s, view, overall("Pipe", "horizontal")), 640.0, "640.00");
+    reads(&add(&mut s, view, overall("Pipe (2)", "vertical")), 40.0, "40.00");
+    let (mut s, view) = drawn_from(pipes(json!([[0, 0], [600, 0], [600, 400]]), false), NamedView::Top);
+    reads(&add(&mut s, view, overall("Pipe", "horizontal")), 620.0, "620.00");
+    reads(&add(&mut s, view, overall("Pipe (2)", "vertical")), 420.0, "420.00");
+    let (mut s, view) = drawn_from(pipes(rectangle(), true), NamedView::Top);
+    reads(&add(&mut s, view, overall("Pipe", "vertical")), 640.0, "640.00");
+}
+
+/// The outermost point of an ellipse keeps the side it was picked on, and where the edge was cut
+/// away on that side the dimension says so instead of reading to the other end (#28319). The upper
+/// half of an ellipse with radii 10 and 5 about the origin, seen from the top with upwards at
+/// (1, 1)/sqrt(2), reaches sqrt((10² + 5²) / 2) = 7.906 up, and the post's corner is
+/// 40/sqrt(2) = 28.284 below the origin: 36.190. With upwards at (0.2, 1), over its length 1.0198,
+/// it reads (sqrt(2² + 5²) + 40) / 1.0198 = 44.504. Upwards at (1, -0.1) that side is cut away,
+/// and the ellipse turns back only at its other end. While the other end of the dimension is lost,
+/// this one still finds its point, so it isn't repaired.
+#[test]
+fn an_ellipses_outermost_point_is_never_swapped_for_its_other_end() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 10, "body_name": "Half"}));
+    let below = json!({"length": 40, "width": 20, "height": 30, "corner": [-20, -20, -10], "operation": "cut", "targets": ["Half"]});
+    run(&mut s, "solid.box", below);
+    let post = json!({"length": 5, "width": 5, "height": 10, "corner": [0, -40, 0], "operation": "new", "body_name": "Post"});
+    run(&mut s, "solid.box", post);
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let up = |s: &mut Session, way: [f64; 2]| {
+        let set = json!({"view": {"direction": [0, 0, -1], "up": [way[0], way[1], 0]}});
+        run(s, "drawing.view.edit", json!({"view": ids::encode(view), "set": set}));
+    };
+    up(&mut s, [1.0, 1.0]);
+    let side = json!({"extreme": {"point": [0, 5, 10]}, "side": "high"});
+    let height = add(&mut s, view, json!({"linear": {"a": side, "b": [0, -40, 10], "direction": "vertical"}}));
+    let read = |s: &mut Session| run(s, INSPECT, json!({"dimension": height["dimension"]}));
+    reads(&height, (125.0f64 / 2.0).sqrt() + 40.0 / 2f64.sqrt(), "36.19");
+    for way in [[-1.0, -1.0], [1.0, 1.0]] {
+        up(&mut s, way);
+        reads(&read(&mut s), (125.0f64 / 2.0).sqrt() + 40.0 / 2f64.sqrt(), "36.19");
+    }
+    for way in [[0.2, 1.0], [-0.2, -1.0]] {
+        up(&mut s, way);
+        reads(&read(&mut s), (29f64.sqrt() + 40.0) / 1.04f64.sqrt(), "44.50");
+    }
+    for way in [[1.0, -0.1], [-1.0, 0.1]] {
+        up(&mut s, way);
+        let cut = read(&mut s);
+        assert_eq!(cut["status"], json!("unmeasurable"), "{cut}");
+        assert!(cut["why"].as_str().is_some_and(|why| why.contains("no outermost point along the direction measured")), "{cut}");
+    }
+    up(&mut s, [1.0, 1.0]);
+    let post = height["record"]["kind"]["linear"]["b"]["origin_feature"].clone();
+    in_the_model(&mut s, "timeline.delete", json!({"feature": post}));
+    assert_eq!(read(&mut s)["status"], json!("lost"));
+    let pick = json!({"corner": {"centre": {"point": [0, 5, 10]}}});
+    let refusal = s.execute(REPAIR, &json!({"dimension": height["dimension"], "slot": "a", "pick": pick})).unwrap_err().to_string();
+    assert!(refusal.contains("this reference still finds what it names"), "{refusal}");
+}
+
+/// A rod turned 30° about Y has no flat face square to the front view's height, and no corner at its
+/// highest point: its rims' outermost points bound it, 40 cos 30° + 2 x 10 sin 30° = 44.64 apart
+/// (#28319).
+#[test]
+fn a_turned_rods_overall_height_reads_between_its_rims() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Rod"}));
     run(&mut s, "solid.move", json!({"bodies": ["Rod"], "translate": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
     let (mut s, view) = drawn_from_the_front(s);
-    let refusal = refused(&mut s, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Rod", "direction": "vertical"}}}));
+    let height = add(&mut s, view, json!({"overall": {"body": "Rod", "direction": "vertical"}}));
+    reads(&height, 20.0 * 3f64.sqrt() + 10.0, "44.64");
+}
+
+/// A ball stretched to an egg and turned 30° about Y has no flat face, no round and no edge that
+/// reaches its height, so its height is refused, saying why (#28319).
+#[test]
+fn a_refused_overall_size_says_no_flat_face_bounds_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "body_name": "Egg"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Egg"], "factors": [1, 1, 2]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Egg"], "translate": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let refusal = refused(&mut s, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Egg", "direction": "vertical"}}}));
     assert!(refusal.contains("no flat face square to the view's height"), "{refusal}");
 }
 
@@ -2885,6 +3036,27 @@ fn an_outermost_point_keeps_its_side_when_a_tilted_view_is_turned_round() {
     assert!((value(&mut s) - away).abs() < 1e-6);
     turn(&mut s, -1.0);
     assert!((value(&mut s) - away).abs() < 1e-6, "{} is not {away}", value(&mut s));
+}
+
+/// A dimension across a disc is taken in every direction, also where it ends close to the place the
+/// rim's edge starts (#36399): the side's straight seam edge ends there, about 35.13 degrees round,
+/// and never keeps the rim from being found. Across a disc of radius R it reads 2 x R, with its ends
+/// either way round.
+#[test]
+fn a_dimension_across_a_disc_ends_close_to_where_its_rim_starts() {
+    for radius in [5.0, 50.0, 200.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 10, "operation": "new", "body_name": "Disc"}));
+        let (mut s, top) = drawn_from(s, NamedView::Top);
+        for degrees in [34.8_f64, 35.0, 35.1, 35.128, 35.2, 35.3, 35.5, 215.0] {
+            let (sin, cos) = cad_geom::det::sin_cos(degrees.to_radians());
+            let (x, y) = (radius * cos, radius * sin);
+            let across = json!({"linear": {"a": [-x, -y, 10], "b": [x, y, 10], "direction": {"along": [cos, sin]}}});
+            let read = s.execute(ADD, &json!({"view": ids::encode(top), "kind": across})).unwrap_or_else(|e| panic!("R {radius} at {degrees}: {e}"));
+            let value = read["value"].as_f64().unwrap_or_else(|| panic!("R {radius} at {degrees}: {read}"));
+            assert!((value - 2.0 * radius).abs() < 1e-6, "R {radius} at {degrees}: {read}");
+        }
+    }
 }
 
 /// When the rim no longer reaches its outermost point the dimension says so (#28247): a ring's
@@ -3093,6 +3265,39 @@ fn a_pocket_depth_can_be_placed_on_a_full_section() {
         "{exported}"
     );
     assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
+}
+
+/// A section of its cut face alone takes the dimensions of the part's faces it shows edge-on (#37702):
+/// 16 mm across the bar and 10 mm up, whether it is turned into the front view or drawn beside it, and
+/// 20 mm once the bar is that wide.
+#[test]
+fn a_cut_face_alone_takes_the_bodys_dimensions() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "16 mm"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": "W", "height": 10, "center": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [210, 148.5]}));
+    let mut across = Vec::new();
+    for only in ["revolved", "removed"] {
+        let line = json!({"kind": "full", "points": [[210, 135], [210, 160]], "arrows": "right"});
+        let section = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line_mm": line, "cut_only": only}));
+        for (direction, value, text) in [("horizontal", 16.0, "16.00"), ("vertical", 10.0, "10.00")] {
+            let kind = json!({"overall": {"body": "Bar", "direction": direction}});
+            let added = run(&mut s, ADD, json!({"view": section["view"], "kind": kind, "offset_mm": 10}));
+            reads(&added, value, text);
+            assert_eq!(added["exact"], true, "{added}");
+            if direction == "horizontal" {
+                across.push(added["dimension"].clone());
+            }
+        }
+    }
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "W", "expression": "20 mm"}));
+    run(&mut s, "drawing.open", drawing);
+    for dimension in across {
+        reads(&run(&mut s, INSPECT, json!({"dimension": dimension})), 20.0, "20.00");
+    }
 }
 
 /// A dimension says its feature failed, with why, and that it is suppressed: the words a script reads.
@@ -3644,7 +3849,9 @@ fn each_slot_reaches_its_own_reference() {
                 Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
                 Ok(Slot::Point(ModelPoint::Intersection(_))) => Some("intersection".into()),
                 Ok(Slot::Point(ModelPoint::Crossing(c))) => Some(c.crossing.edge.name.clone()),
+                Ok(Slot::Point(ModelPoint::Centre(_))) => Some("centre point".into()),
                 Ok(Slot::Face(f)) => Some(f.name.clone()),
+                Ok(Slot::Centre(_)) => Some("centre annotation".into()),
                 Ok(Slot::Arm(AngleArm::Edge(e))) => Some(e.name.clone()),
                 Ok(Slot::Arm(AngleArm::Axis(line))) => Some(line.axis.name.clone()),
                 Err(e) => {
@@ -3656,6 +3863,47 @@ fn each_slot_reaches_its_own_reference() {
             assert_eq!(reached, expected, "{wanted:?} of {kind:?}");
         }
     }
+}
+/// A centre kind's slots (#32487): a pitch circle's dimension's `circle`, and `a` and `b` of a
+/// dimension between centres or of an angle between centre lines. A centre annotation there is a
+/// centre slot; a model point or edge among them is the model slot a linear or angle dimension has.
+#[test]
+fn each_centre_slot_reaches_its_own_reference() {
+    use solidcraft_doc::drawing::dimension::{AngleLine, CentreEnd};
+
+    let edge = ModelEdge { body: "Box".into(), origin_feature: 1, name: "edge e".into(), path: Vec::new() };
+    let point = ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        body: "Box".into(),
+        origin_feature: 1,
+        edges: vec!["corner p".into()],
+        centre: false,
+        end_of_first: None,
+        extreme: None,
+        extreme_along: None,
+        path: Vec::new(),
+    });
+    let (direction, reading) = (LinearDirection::Aligned, Reading::Projected);
+    let reached = |kind: &mut DimensionKind, wanted: SlotParam| match slot(kind, wanted) {
+        Ok(Slot::Centre(_)) => Some("centre annotation".to_string()),
+        Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
+        Ok(Slot::Edge(e)) => Some(e.name.clone()),
+        Ok(_) => Some("another slot".into()),
+        Err(e) => {
+            assert!(e.to_string().contains("this dimension's slots are"), "{e}");
+            None
+        }
+    };
+    let mut pitch = DimensionKind::Pitch { circle: 7, diameter: true };
+    assert_eq!(reached(&mut pitch, SlotParam::Circle).as_deref(), Some("centre annotation"));
+    assert_eq!(reached(&mut pitch, SlotParam::A), None);
+    let mut centres = DimensionKind::Centres { a: CentreEnd::Mark(7), b: CentreEnd::Point(point), direction, reading };
+    assert_eq!(reached(&mut centres, SlotParam::A).as_deref(), Some("centre annotation"));
+    assert_eq!(reached(&mut centres, SlotParam::B).as_deref(), Some("corner p"));
+    assert_eq!(reached(&mut centres, SlotParam::Circle), None);
+    let mut angle =
+        DimensionKind::CentreAngle { a: AngleLine::Edge(edge.clone()), b: AngleLine::Radius { circle: 7, hole: edge }, reading, other_side: false };
+    assert_eq!(reached(&mut angle, SlotParam::A).as_deref(), Some("edge e"));
+    assert_eq!(reached(&mut angle, SlotParam::B).as_deref(), Some("centre annotation"), "a radius is named by its circle");
 }
 
 /// A read changes nothing in the document: no undo step, nothing to save, the same document. Only
@@ -7550,7 +7798,7 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
     let view_id = drawing.views[0].id;
     let centre = drawing.view_centre(view_id).unwrap();
     let on_sheet = crate::drawing_view::on_sheet(&s, drawing, view_id, "test").unwrap();
-    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents.model, centre, "test").unwrap();
+    let frame = crate::drawing_view::view_frame(&drawing.resolve_view(view_id).unwrap(), &on_sheet.extents, centre, "test").unwrap();
     let above_id = solidcraft_doc::ids::decode(above["dimension"].as_str().unwrap()).unwrap();
     let below_id = solidcraft_doc::ids::decode(below["dimension"].as_str().unwrap()).unwrap();
     let dim_ids = [above_id, below_id];
@@ -8676,6 +8924,40 @@ fn a_crossing_the_section_draws_wins_over_a_corner_hidden_bodies_share() {
     let wall = wall_past_hidden_boxes(&[[15.0, 0.0, 0.0], [10.0, -5.0, -5.0]]);
     assert_eq!(wall["record"]["kind"]["linear"]["b"]["crossing"]["edge"]["body"], json!("Tube"), "{wall}");
     assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
+}
+
+/// A dimension takes the drawing's second unit unless it chooses (#22084): `none`, or a unit of its
+/// own, on `drawing.dimension.add` or `edit`, and `drawing` takes the drawing's again. The box's top
+/// edge, 80 mm, reads 3.15 in after it or 8.0 cm under it; an angle never shows one; a word or record
+/// it can't read is refused with nothing changed.
+#[test]
+fn a_dimension_shows_the_drawings_second_unit_or_its_own() {
+    let (mut s, view) = front_view();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.set", json!({"units": "mm", "alternate_unit": {"unit": "in", "decimals": 2, "place": "brackets"}}));
+    let added = run(&mut s, ADD, json!({"view": view, "kind": {"length": {"edge": [40, 0, 30]}}, "decimals": 0}))["dimension"].clone();
+    let text = |s: &mut Session| run(s, INSPECT, json!({"dimension": added}))["text"].as_str().map(str::to_owned);
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "none"}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80"), "none of its own");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": {"unit": "cm", "decimals": 1, "place": "below"}}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80\n8.0 cm"), "its own, under the first");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing"}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's again");
+    // With a tolerance, the limits it allows, rounded inward: 79.9 to 80.1 mm is 3.146 to 3.153 in.
+    let own = json!({"unit": "in", "decimals": 3, "place": "brackets"});
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": own, "tolerance": {"plus": 0.1, "minus": 0.1}}})).unwrap();
+    let toleranced = text(&mut s).unwrap();
+    assert!(toleranced.starts_with("80") && toleranced.ends_with(" [3.153/3.146 in]"), "{toleranced}");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing", "tolerance": null}})).unwrap();
+    let steps = s.undo.len();
+    for hostile in [json!("inches"), json!({"unit": "deg", "decimals": 1, "place": "below"}), json!({"unit": "in"}), json!(2)] {
+        assert!(s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}})).is_err(), "{hostile}: accepted");
+        assert_eq!(s.undo.len(), steps, "{hostile}: nothing changed");
+    }
+    let own = json!({"unit": "in", "decimals": 2, "place": "brackets"});
+    let angle = run(&mut s, ADD, json!({"view": view, "kind": {"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}, "decimals": 1, "alternate_unit": own}));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": angle["dimension"]}))["text"], json!("90.0°"), "an angle shows none");
 }
 
 /// #38838: a dimension can end at the centre of a slot, given by either of its round ends. A slot of

@@ -111,7 +111,7 @@ use crate::geom::solution_array::{SolutionArray, SolutionObject};
 use crate::geom::tol::is_zero_to_tol;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::intersect::adv_surface_intersector::{AdvSurfaceIntersector, InteriorCurves};
+use crate::intersect::adv_surface_intersector::{side_arcs, AdvSurfaceIntersector, InteriorCurves};
 use crate::kernel::Kernel;
 use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -1015,6 +1015,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
         // out intersection curves (each pass pops one; none adds any)
         // (not upstream: one bound on the trace steps of all the start points, HANG-52)
         self.base.put_starts_on_knot_lines(k)?;
+        let shared_ends = side_arcs::exact_starts(&self.base)?;
         prioritize_grazing_cylinder_starts(k, &mut self.base)?;
         self.base.set_trace_budget(true);
         while let Some(&start) = self.base.start_points.last() {
@@ -1068,6 +1069,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 // boundary cluster
                 self.base.remove_end_tangent_clusters(k)?;
 
+                side_arcs::join_at_the_tips(k, &mut self.base, &shared_ends)?;
                 // create the curves from the points in m_vCurvePoints
                 self.base.flush_curve(k, &mut out)?;
                 self.base.drop_found_knot_line_starts(k, &out.curves_3d)?;
@@ -1179,6 +1181,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
             &mut deviations,
         )?;
 
+        let mut near_passes = Vec::new();
         // not upstream (#25935): end crossing curves that stopped short of a singular point
         // on it, then (WR-77; the fork's sm_SplitCurvesAtSingularPoints) split crossing
         // curves at singular points (parallel normals) they pass through
@@ -1208,6 +1211,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut surface2_uv_curves,
                 &mut curve_types,
                 &mut deviations,
+                &mut near_passes,
             )?;
         }
 
@@ -1220,11 +1224,13 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 self.base.surface(SrfIndex::Second),
                 self.base.this_approx_tol_3d,
                 self.base.uv_domains,
+                crate::math::min2(root1.size().length(), root2.size().length()),
                 &mut curves_3d,
                 &mut surface1_uv_curves,
                 &mut surface2_uv_curves,
-                &curve_types,
+                &mut curve_types,
                 &mut deviations,
+                near_passes,
             )?;
         }
 

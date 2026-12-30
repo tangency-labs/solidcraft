@@ -15,8 +15,9 @@
 //!
 //! 1. builds the opening's column: the floor's outline seen along the walls' direction
 //!    ([`PastOpening::profile`], each boundary edge's wall's trace, as
-//!    [`crate::blend::fill_past_rim`] reads it) extruded along the direction from below the
-//!    floor to above the end face ([`PastOpening::levels`]). Its sides are the opening's walls'
+//!    [`crate::blend::fill_past_rim`] reads it) extruded along the direction from the floor
+//!    to above the end face ([`PastOpening::levels`], trimmed by [`PastOpening::floor_bound`]
+//!    when the floor is a tilted plane or a cone about the direction). Its sides are the opening's walls'
 //!    own surfaces, so it lies within the part's own outline wherever the opening's walls do
 //!    (an opening that breaks out through the part's outer wall has that wall among its walls,
 //!    and the column stops there);
@@ -56,8 +57,9 @@ use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
 
 const OP: &str = "blend::past_opening::plan";
 
-/// How far the column reaches past the floor below and the end face above, and the support
-/// solids past the column, in radii of the round: room for the round's section about the edge.
+/// How far the column reaches past the end face above (and below a floor trimmed by
+/// [`PastOpening::floor_bound`]), and the support solids past the column, in radii of the
+/// round: room for the round's section about the edge.
 const MARGIN: f64 = 4.0;
 
 /// How near the picked edges' middles lie to the filled part's edges that carry them, and the
@@ -125,6 +127,11 @@ pub struct PastOpening {
     pub profile: Vec<Vec<Piece>>,
     /// The column's extent along the direction from the frame's origin.
     pub levels: [f64; 2],
+    /// The void side of the floor, when the floor is a tilted plane or a cone about
+    /// [`Self::direction`]: trimming the column to this side keeps it from reaching below the
+    /// floor through a thin back wall. `None` when [`Self::levels`]`[0]` already stops at a
+    /// perpendicular planar floor, or when the floor has no such bounding surface.
+    pub floor_bound: Option<Support>,
     /// The material of the round's two faces at its end, carried on.
     pub supports: [Support; 2],
     /// The material of the faces the opening's walls rise to over the floor (the part's top
@@ -735,9 +742,11 @@ fn plan_at(
             floor_hi = floor_hi.max(hi);
         }
         let [_, wall_hi] = face_levels(k, b, wall, end, d)?;
+        let turn = near / size;
         // the end stands above the floor
-        let under = match exact_implicit_of(k, b, floor)? {
-            Some(i) => level_under(&i, end, d, near / size),
+        let floor_implicit = exact_implicit_of(k, b, floor)?;
+        let under = match floor_implicit {
+            Some(i) => level_under(&i, end, d, turn),
             None => None,
         };
         if under.unwrap_or(floor_hi) >= -tol {
@@ -750,13 +759,36 @@ fn plan_at(
             continue;
         };
         let margin = MARGIN * radius;
-        let levels = [floor_lo - margin, wall_hi.max(0.0) + margin];
+        let top_level = wall_hi.max(0.0) + margin;
+        // Stop the column at the floor so it never reaches through a thin wall or boss behind
+        // the opening into space on the far side (#41236): a perpendicular planar floor sets
+        // the exact lower level directly (rotation-invariant); a tilted plane or cone about `d`
+        // trims the raw column on its void side (`floor_bound`), with a margin below `floor_lo`
+        // keeping that cut transverse; any other floor starts at `floor_lo`.
+        let (exact_floor, trim_floor) = match floor_implicit {
+            Some(Implicit::Plane { normal, .. }) if normal.cross(d).length() <= turn => {
+                (under, false)
+            }
+            Some(Implicit::Plane { .. }) => (None, true),
+            Some(Implicit::Cone {
+                axis, tan_angle, ..
+            }) if axis.cross(d).length() <= turn && tan_angle != 0.0 => (None, true),
+            _ => (None, false),
+        };
+        let levels = if let Some(at) = exact_floor {
+            [at, top_level]
+        } else if trim_floor {
+            [floor_lo - margin, top_level]
+        } else {
+            [floor_lo, top_level]
+        };
+        let support_lo = floor_lo.min(levels[0]) - margin;
         let [o, x, y] = frame;
         let corners: Vec<Point3> = (0..8)
             .map(|i| {
                 let px = if i & 1 == 0 { plo[0] } else { phi[0] };
                 let py = if i & 2 == 0 { plo[1] } else { phi[1] };
-                let h = if i & 4 == 0 { levels[0] } else { levels[1] };
+                let h = if i & 4 == 0 { support_lo } else { top_level };
                 o + x * px + y * py + d * h
             })
             .collect();
@@ -764,6 +796,17 @@ fn plan_at(
             return Ok(None);
         };
         let reach = (last - first).length() + margin;
+        let floor_bound = if trim_floor {
+            let t_floor = b.edge(fe)?.interval.evaluate(0.5);
+            support(k, b, floor, fu, t_floor, &corners, reach)?.map(Support::turned_over)
+        } else {
+            None
+        };
+        let levels = if trim_floor && floor_bound.is_none() {
+            [floor_lo, top_level]
+        } else {
+            levels
+        };
         let mut supports = Vec::with_capacity(2);
         for s in [s0, s1] {
             let Some(su) = edge::edgeuse_of_face(b, e, Some(s))? else {
@@ -861,6 +904,7 @@ fn plan_at(
             frame,
             profile,
             levels,
+            floor_bound,
             supports: [*a, *c],
             lids,
             end,

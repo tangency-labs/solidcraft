@@ -175,6 +175,92 @@ fn showing_a_placement_shows_the_bodies_hidden_under_it() {
     assert!(s.body_visible("Box"), "the first placement's body is untouched");
 }
 
+/// #42537: hiding a component and showing it again leaves the bodies hidden one by one under it
+/// hidden, with other work active, under a parent, and beside another placement of the same part.
+#[test]
+fn hiding_and_showing_a_component_leaves_its_bodies_as_they_were() {
+    for outer_parent in [false, true] {
+        let mut s = Session::default();
+        let (_, assembly) = created(&mut s, "Assembly");
+        let (_, part) = created(&mut s, "Part");
+        for n in 1..=5 {
+            run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"corner":[n * 3,0,0],"body_name":format!("Body{n}")}));
+        }
+        let (_, child) = created(&mut s, "Child");
+        run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Child body"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence":assembly,"translate":[50,0,0]}))["occurrence"].as_u64().unwrap();
+        let (other, _) = created(&mut s, "Other");
+        run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"Other body"}));
+        let copy_bodies = s.occurrence_bodies(&[copy, part], false).unwrap();
+        assert_eq!(copy_bodies.len(), 5);
+        let copy_hidden = copy_bodies[0].clone();
+        run(&mut s, "browser.visibility", json!({"items":["Body1","Body2",copy_hidden],"visible":false}));
+        run(&mut s, "browser.visibility", json!({"paths":[[assembly,part,child]],"visible":false}));
+        let before = s.visibility.clone();
+        let path = if outer_parent { vec![assembly] } else { vec![assembly, part] };
+        let bodies = s.occurrence_bodies(&path, true).unwrap();
+        let drawn = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), s.body_visible(&b.name))).collect::<Vec<_>>();
+        let original_drawn = drawn(&s);
+
+        // By hand: five bodies, two hidden. Hide changes one parent flag, so all five
+        // disappear and the two body flags stay set. The other copy keeps one of five hidden.
+        assert_eq!(s.active_component, other);
+        run(&mut s, "browser.visibility", json!({"paths":[path],"visible":false}));
+        assert_eq!(s.visibility.hidden_bodies, before.hidden_bodies);
+        assert!(s.occurrence_hidden(&[assembly, part, child]));
+        assert!(bodies.iter().all(|name| !s.body_visible(name)));
+        for name in &copy_bodies {
+            assert_eq!(s.body_visible(name), *name != copy_hidden, "the other copy: {name}");
+        }
+        assert!(s.body_visible("Other body"));
+        let hidden = s.visibility.clone();
+        let hidden_drawn = drawn(&s);
+
+        // The existing file representation preserves both lists and effective drawing state.
+        let mut saved = (*s.doc).clone();
+        saved.visibility = hidden.clone();
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_json_checked().unwrap()).unwrap());
+        assert_eq!(reopened.visibility, hidden);
+        assert_eq!(drawn(&reopened), hidden_drawn);
+
+        run(&mut s, "component.activate", json!({"component":0}));
+        let out = run(&mut s, "browser.visibility", json!({"paths":[path],"visible":true}));
+        // One setting changes, the hide of the component itself: everything is as before it.
+        assert_eq!(out["changed"], 1);
+        assert_eq!(s.visibility, before);
+        assert_eq!(drawn(&s), original_drawn);
+        assert!(!s.body_visible("Body1") && !s.body_visible("Body2") && s.body_visible("Body3"));
+        assert!(!s.body_visible("Child body"));
+        let shown_drawn = drawn(&s);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, hidden);
+        assert_eq!(drawn(&s), hidden_drawn);
+        assert_eq!(s.active_component, 0, "undoing visibility does not change the active work");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(drawn(&s), shown_drawn);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before);
+        assert_eq!(drawn(&s), original_drawn);
+
+        // Shown while it isn't hidden itself, it shows the bodies hidden under it (#33539).
+        run(&mut s, "browser.visibility", json!({"paths":[path],"visible":true}));
+        assert_eq!(s.visibility.hidden_bodies, std::slice::from_ref(&copy_hidden));
+        // With every body under it hidden one by one, hiding and showing it brings them back:
+        // otherwise Show would change nothing on the screen.
+        run(&mut s, "browser.visibility", json!({"items":bodies,"visible":false}));
+        run(&mut s, "browser.visibility", json!({"paths":[path],"visible":false}));
+        run(&mut s, "browser.visibility", json!({"paths":[path],"visible":true}));
+        assert_eq!(s.visibility.hidden_bodies, std::slice::from_ref(&copy_hidden));
+
+        // Show All is explicitly recursive, including the independently hidden child and copy.
+        run(&mut s, "browser.show_all", json!({}));
+        assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.hidden_occurrences.is_empty());
+        assert!(s.world_state().unwrap().bodies.iter().all(|b| s.body_visible(&b.name)));
+    }
+}
+
 /// The same as above, but the hidden body is under a linked subassembly's first placement
 /// (`structure: true`, its components kept) rather than a local copy: #33539's own case, whose
 /// `hidden_bodies` entry is the linked design's bare body name, not a placement-suffixed one
@@ -308,6 +394,7 @@ fn ambiguous_component_names_are_refused_without_changing_the_session() {
     assert!(!s.redo.is_empty(), "exercise refusal with an existing redo step");
     let commands = [
         ("component.delete", json!({"component":"A"})),
+        ("component.delete", json!({"components":[second, "A"]})),
         ("component.rename", json!({"component":"A","name":"Changed"})),
         ("component.activate", json!({"component":"A"})),
         ("component.create", json!({"name":"Child","parent":"A"})),
@@ -1901,6 +1988,30 @@ fn pasted_bodies_go_into_the_component_where_the_body_is() {
     assert_eq!(s.selection, vec![crate::Sel::Body { name: copy.clone() }]);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.state().body(&copy).is_none());
+}
+
+/// #41338: a body given twice was copied twice in the same place. The same body in two placements
+/// is two picks, each copied where that placement shows it.
+#[test]
+fn a_body_pasted_twice_from_one_placement_is_refused() {
+    let mut s = Session::default();
+    let (part, occurrence) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": occurrence, "translate": [100, 0, 0]}));
+    let shown: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let [first, second] = &shown[..] else { panic!("{shown:?}") };
+    let before = s.doc.to_json();
+    for (bodies, twice) in [(json!([first, first]), first), (json!([first, second, second]), second)] {
+        let e = s.execute("component.copy_bodies", &json!({"bodies": bodies, "component": 0})).unwrap_err().to_string();
+        assert!(e.contains(&format!("body `{twice}` was listed more than once")), "{bodies}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{bodies}");
+    }
+    let out = run(&mut s, "component.copy_bodies", json!({"bodies": [first, second], "component": 0}));
+    let world = s.world_state().unwrap();
+    let mut at: Vec<f64> = out["bodies"].as_array().unwrap().iter().map(|b| world.body(b.as_str().unwrap()).unwrap().mesh().bounds().min.x).collect();
+    at.sort_by(f64::total_cmp);
+    assert!(at.len() == 2 && at[0].abs() < 1e-6 && (at[1] - 100.0).abs() < 1e-6, "{at:?} in {out}, from component {part}");
 }
 
 /// #34353: a body with an offset of its own (as a STEP import places a body in its part) is
@@ -5635,5 +5746,140 @@ fn a_view_moving_a_placement_by_a_hundredth_blocks_a_pattern_and_a_rounding_move
             assert!(e.contains("is shown in an exploded view"), "moved by {step}: {e}");
             assert_eq!(s.doc.occurrences.len(), count, "nothing placed");
         }
+    }
+}
+
+/// Occurrence `path`'s place in the design.
+fn placed_at(s: &Session, path: &[u64]) -> solidcraft_doc::Mat {
+    s.doc.path_placement(path).unwrap().1
+}
+
+fn same_place(a: solidcraft_doc::Mat, b: solidcraft_doc::Mat, what: &str) {
+    assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{what}: {a:?} != {b:?}");
+}
+
+/// A captured position is a move along the parent's axes. Moved into a turned component and out
+/// again, the part stays where it is in the design, also once the timeline is built again.
+#[test]
+fn a_captured_position_stays_put_when_its_part_moves_into_a_turned_component() {
+    let mut s = Session::default();
+    let (_, part) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [0, 50, 0], "axis": [0, 0, 1], "angle": "30 deg", "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let (holder, holder_at) = created(&mut s, "Holder");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": holder_at, "translate": [200, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let before = placed_at(&s, &[part]);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": holder}));
+    same_place(placed_at(&s, &[holder_at, part]), before, "moved in");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [300, 300, 0]}));
+    same_place(placed_at(&s, &[holder_at, part]), before, "after a later feature");
+    let reopened = Session::new(serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+    same_place(placed_at(&reopened, &[holder_at, part]), before, "reopened");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": "root"}));
+    same_place(placed_at(&s, &[part]), before, "moved out again");
+}
+
+/// A captured move typed with a parameter keeps it where the move reads the same along the new
+/// parent's axes, and is refused where it would have to turn.
+#[test]
+fn a_captured_position_typed_with_a_parameter_follows_only_an_unturned_parent() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "40 mm"}));
+    let (_, part) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": ["gap", "0", "0"]}]}));
+    let (turned, turned_at) = created(&mut s, "Turned");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": turned_at, "axis": [0, 0, 1], "angle": "90 deg"}));
+    let (shifted, shifted_at) = created(&mut s, "Shifted");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": shifted_at, "translate": [0, 70, 0]}));
+    let before = placed_at(&s, &[part]);
+    let features = s.doc.features.clone();
+    let e = s.execute("occurrence.reparent", &json!({"occurrence": part, "parent": turned})).unwrap_err().to_string();
+    assert!(e.contains("typed with parameters"), "{e}");
+    assert_eq!(s.doc.features, features, "a refusal changes nothing");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": shifted}));
+    same_place(placed_at(&s, &[shifted_at, part]), before, "moved in");
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "60 mm"}));
+    near(&json!(placed_at(&s, &[shifted_at, part])[3][0]), 60.0);
+}
+
+/// A World capture of a part at the root is replayed against its parent's frame of that moment,
+/// so it is turned with the Local ones where a later capture turns the new parent, and left as
+/// typed where none does.
+#[test]
+fn a_world_capture_before_the_new_parent_turns_stays_put() {
+    for (turn_later, typed) in [(true, false), (true, true), (false, true)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "10 mm"}));
+        let (_, part) = created(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let (holder, holder_at) = created(&mut s, "Holder");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        // The holder's quarter turn, as a capture of its own.
+        let turn = json!({"moves": [{"occurrence": holder_at, "rotate_axis": [0, 0, 1], "angle": "90 deg"}]});
+        if !turn_later {
+            run(&mut s, "component.capture_position", turn.clone());
+        }
+        // Along Z the typed distance keeps its axis in the turned holder.
+        let z = if typed { json!("gap") } else { json!(10) };
+        for (x, space) in [(10, "world"), (-10, "local")] {
+            run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": part, "translate": [x, 0, z], "space": space}]}));
+        }
+        if turn_later {
+            run(&mut s, "component.capture_position", turn);
+        }
+        let before = placed_at(&s, &[part]);
+        let features = s.doc.features.clone();
+        run(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": holder}));
+        same_place(placed_at(&s, &[holder_at, part]), before, &format!("turn later {turn_later}, typed {typed}"));
+        if !turn_later {
+            let world = |f: &[solidcraft_doc::Feature]| {
+                f.iter().find_map(|f| match &f.kind {
+                    solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => {
+                        moves.iter().find(|m| m.space == solidcraft_doc::MoveSpace::World).cloned()
+                    }
+                    _ => None,
+                })
+            };
+            assert_eq!(world(&s.doc.features), world(&features), "left as typed");
+        }
+        if typed {
+            run(&mut s, "parameters.change", json!({"name": "gap", "expression": "30 mm"}));
+            near(&json!(placed_at(&s, &[holder_at, part])[3][2]), 60.0);
+        }
+    }
+}
+
+/// Whether a move typed with a parameter may stay is decided by the new parent's frame, not by
+/// what the parameter holds today.
+#[test]
+fn a_typed_capture_is_refused_for_a_turned_parent_whatever_the_parameter_holds() {
+    for (value, key, typed) in [
+        ("0 mm", "translate", json!(["gap", "0", "0"])),
+        ("40 mm", "translate", json!(["gap", "0", "0"])),
+        ("0 mm", "origin", json!(["gap", "0", "0"])),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": value}));
+        let (_, part) = created(&mut s, "Part");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let mut step = json!({"occurrence": part, "rotate_axis": [0, 0, 1], "angle": if key == "origin" { "30 deg" } else { "0 deg" }});
+        step[key] = typed.clone();
+        run(&mut s, "component.capture_position", json!({"moves": [step]}));
+        let (turned, turned_at) = created(&mut s, "Turned");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": turned_at, "axis": [0, 0, 1], "angle": "90 deg"}));
+        let features = s.doc.features.clone();
+        let e = s.execute("occurrence.reparent", &json!({"occurrence": part, "parent": turned})).unwrap_err().to_string();
+        assert!(e.contains("typed with parameters"), "{value} {key} {typed}: {e}");
+        assert_eq!(s.doc.features, features, "a refusal changes nothing");
     }
 }
