@@ -1627,38 +1627,131 @@ fn a_foot_round_taller_than_its_boss_rolls_onto_the_round_above_it() {
     }
 }
 
-/// The roll above the wall's end that then fails is refused as it is without the roll, naming the
-/// size that fits (SolidCraft #37515): a boss of radius 10.538, 0.4748 high, on a disc r 20, 5
-/// thick, its top rounded by 0.178, then its foot by 0.7084. The wall left under the top's round
-/// is 0.4748 - 0.178 = 0.2968 high, so the size named is under that. At the named size r the foot
-/// round is the square r by r less a quarter disc, turned about the axis: area r^2 (1 - pi/4),
-/// first moment about the wall r^3 (5/6 - pi/4), so it adds 2 pi r^2 (R (1 - pi/4) +
-/// r (5/6 - pi/4)) (Pappus).
+/// A boss's foot rounded by more than the wall left under its top edge's round builds the same
+/// wherever the boss's cylinder starts, at its foot or at its far end, on the plate or hanging
+/// under it (SolidCraft #43033: a cylinder ending at the foot was refused). A boss of radius 10, 5
+/// high, on a plate 40 by 40 by 10, its outer edge rounded by 2, then its foot; a foot round of 4
+/// gives 17734.396 from the sections of [`boss_rounded_top_then_foot`].
 #[test]
-fn a_foot_round_too_large_for_its_low_boss_names_a_size_that_fits() {
+fn a_foot_round_rolls_onto_the_round_above_it_from_either_end_of_the_wall() {
+    all_fixes();
+    for foot_round in [3.1, 4.0, 4.9] {
+        for hangs_under in [false, true] {
+            for starts_at_foot in [true, false] {
+                check_boss_on_plate(foot_round, hangs_under, starts_at_foot);
+            }
+        }
+    }
+}
+
+/// Builds the part of the test above and checks its volume.
+fn check_boss_on_plate(foot_round: f64, hangs_under: bool, starts_at_foot: bool) {
+    let case = format!("foot {foot_round}, under {hangs_under}, from its foot {starts_at_foot}");
+    let pi = std::f64::consts::PI;
+    let radius = 10.0;
+    let height = 5.0;
+    let outer_round = 2.0;
+    let plate_thickness = 10.0;
+
+    let foot_z = if hangs_under { 0.0 } else { plate_thickness };
+    let outer_z = if hangs_under {
+        -height
+    } else {
+        plate_thickness + height
+    };
+    let lowest_z = f64::min(foot_z, outer_z);
+
+    let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, plate_thickness]).unwrap();
+    // a cylinder starts at its lower end, unless it is turned over in place
+    let boss = make_cylinder([0.0, 0.0, lowest_z], radius, height).unwrap();
+    let foot_is_lower_end = !hangs_under;
+    if starts_at_foot != foot_is_lower_end {
+        let middle = [0.0, 0.0, lowest_z + height / 2.0];
+        let turn_over = rotation(middle, [1.0, 0.0, 0.0], pi).unwrap();
+        boss.transform(&turn_over).unwrap();
+    }
+    let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+
+    let outer_edge = [edge_at(&part, [0.0, -radius, outer_z])];
+    blend(
+        &part,
+        Blend::Round,
+        &outer_edge,
+        &[outer_round],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let foot_edge = [edge_at(&part, [0.0, -radius, foot_z])];
+    blend(
+        &part,
+        Blend::Round,
+        &foot_edge,
+        &[foot_round],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+    assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+
+    let plate_volume = 40.0 * 40.0 * plate_thickness;
+    let boss_volume = pi * radius * radius * height;
+    let rounds_volume = pi * low_boss_rounds_change(radius, height, outer_round, foot_round);
+    let want = plate_volume + boss_volume + rounds_volume;
+    if foot_round == 4.0 {
+        assert!((want - 17_734.396).abs() < 1e-3, "{want}");
+    }
+    let got = volume(&part);
+    assert!(rel(got, want) < 1e-7, "{case}: {got} {want}");
+}
+
+/// A low boss's foot rounded by more than the boss is high rolls onto its top's round, a thin
+/// torus (SolidCraft #37515, #43033): a boss of radius 10.538, 0.4748 high, on a disc r 20, 5
+/// thick, its top rounded by 0.178, then its foot by 0.7084. The ball touches the top's round at
+/// 0.2968 + 0.178 (0.7084 - 0.2968) / 0.8864 = 0.3795 above the plate, under the boss's top, so
+/// the round exists: 6452.482551 by [`low_boss_rounds_change`]'s sections.
+#[test]
+fn a_foot_round_past_its_low_boss_rolls_onto_the_round_above_it() {
     all_fixes();
     let pi = std::f64::consts::PI;
-    let (disc, thick, radius, height, top, foot) = (20.0, 5.0, 10.538, 0.4748, 0.178, 0.7084);
-    let plate = make_cylinder([0.0; 3], disc, thick).unwrap();
-    let boss = make_cylinder([0.0, 0.0, thick], radius, height).unwrap();
-    let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
-    let at = [edge_at(&part, [0.0, -radius, thick + height])];
-    blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
-    let at = [edge_at(&part, [0.0, -radius, thick])];
-    let refused = blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled);
-    let Err(Error::TooLarge {
-        size, builds: true, ..
-    }) = refused
-    else {
-        panic!("{refused:?}");
-    };
-    assert!(size > 0.29 && size < height - top, "{size}");
-    blend(&part, Blend::Round, &at, &[size], &[], Corners::Filled).unwrap();
+    let disc_radius = 20.0;
+    let disc_thickness = 5.0;
+    let radius = 10.538;
+    let height = 0.4748;
+    let top_round = 0.178;
+    let foot_round = 0.7084;
+
+    let disc = make_cylinder([0.0; 3], disc_radius, disc_thickness).unwrap();
+    let boss = make_cylinder([0.0, 0.0, disc_thickness], radius, height).unwrap();
+    let part = boolean(disc, boss, BooleanOp::Union).unwrap().unwrap();
+
+    let top_edge = [edge_at(&part, [0.0, -radius, disc_thickness + height])];
+    blend(
+        &part,
+        Blend::Round,
+        &top_edge,
+        &[top_round],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let foot_edge = [edge_at(&part, [0.0, -radius, disc_thickness])];
+    blend(
+        &part,
+        Blend::Round,
+        &foot_edge,
+        &[foot_round],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
     assert!(part.check(CheckLevel::All).unwrap().is_valid());
-    // the top round takes the same section off the boss's corner, its moment inward
-    let added = 2.0 * size * size * (radius * (1.0 - pi / 4.0) + size * (5.0 / 6.0 - pi / 4.0));
-    let taken = 2.0 * top * top * (radius * (1.0 - pi / 4.0) - top * (5.0 / 6.0 - pi / 4.0));
-    let want = pi * (disc * disc * thick + radius * radius * height + added - taken);
+
+    let disc_volume = pi * disc_radius * disc_radius * disc_thickness;
+    let boss_volume = pi * radius * radius * height;
+    let rounds_volume = pi * low_boss_rounds_change(radius, height, top_round, foot_round);
+    let want = disc_volume + boss_volume + rounds_volume;
+    assert!((want - 6_452.482_551).abs() < 1e-5, "{want}");
     let got = volume(&part);
     assert!(rel(got, want) < 1e-7, "{got} {want}");
 }
