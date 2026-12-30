@@ -119,6 +119,27 @@ mod tests {
         assert!(deep("6", "20 mm").is_err());
         assert!(saved(json!({"weld_type":"fillet","depths":[{"at":0,"depth":3},{"at":50,"depth":4}]})).is_err());
     }
+    /// Layers of a surfacing weld that are no whole number or over the most, and a partly filled plug
+    /// without its depth, are refused in a new weld and open as saved in an older design.
+    #[test]
+    fn weld_create_refuses_what_an_older_design_still_opens_with() {
+        let s = Session::default();
+        for (p, why) in [
+            (json!({"weld_type":"surfacing","size":{"t":3,"n":2.5}}), "whole number"),
+            (json!({"weld_type":"surfacing","size":{"t":3,"n":25}}), "whole number"),
+            (json!({"weld_type":"plug","penetration":"partial","size":{"h":1}}), "depth of filling"),
+            (json!({"weld_type":"fillet","both_sides":true,"other_side":{"weld_type":"plug","penetration":"partial","size":{"h":1}}}), "other side"),
+        ] {
+            let told = crate::cmd::weld::settings_of(&s, &p).unwrap_err().to_string();
+            assert!(told.contains(why), "{p}: {told}");
+            let record = json!({"id":1,"number":1,"settings":p,"symbol":null});
+            let opened: solidcraft_doc::weld::WeldRecord = serde_json::from_value(record).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert_eq!(opened.settings.size.get("n"), p["size"]["n"].as_f64().as_ref(), "{p}");
+        }
+        for p in [json!({"weld_type":"surfacing","size":{"t":3,"n":20}}), json!({"weld_type":"plug","penetration":"partial","size":{"s":2}})] {
+            crate::cmd::weld::settings_of(&s, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        }
+    }
     /// A fillet weld's face set on each half (#24180 W23): `face2` and size `h2` are saved.
     #[test]
     fn weld_create_saves_a_face_on_each_half_of_a_fillet() {

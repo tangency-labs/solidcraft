@@ -976,7 +976,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     }
     let angle_from = raw.remove("angle_from");
     let mut settings: WeldSettings = serde_json::from_value(Value::Object(raw)).map_err(|e| bad(cmd, e.to_string()))?;
-    settings.validate().map_err(|e| bad(cmd, e))?;
+    settings.validate().and_then(|()| settings.validate_new()).map_err(|e| bad(cmd, e))?;
     if let Some(from) = angle_from {
         settings.angle = Some(picked_angle(s, cmd, &settings, &from)?);
         settings.validate().map_err(|e| bad(cmd, e))?;
@@ -1648,6 +1648,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let name = record.name();
         let settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
         settings.validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        // (a weld saved before a check was added keeps its other settings open to change)
+        if record.settings.validate_new().is_ok() {
+            settings.validate_new().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        }
         let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
         let symbol = if built { settings.symbol().ok() } else { record.symbol.clone() };
         edited.push((index, settings, symbol));
