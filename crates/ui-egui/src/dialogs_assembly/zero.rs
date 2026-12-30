@@ -119,7 +119,7 @@ pub(super) fn rows(app: &SolveApp, host: &mut impl ToolBody, f: &mut ZeroForm) -
         &key,
         Control::FocusedExpression { id: "sc_zero_value", label: tr!("joint.zero_to"), value: &mut f.to, select_all: &mut f.focus },
     )]);
-    // A part joined to a feature that rebuilds can move with its new shape.
+    // A body of a feature that rebuilds, or built on one, can change its place.
     match rebuilds(app, f) {
         Some(line) => {
             host.show([Field::hint("zero_hint", tr!("joint.zero_hint_rebuilds"))]);

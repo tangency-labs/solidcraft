@@ -8236,8 +8236,10 @@ fn set_zero_names_the_features_that_will_rebuild_before_ok() {
     h.settle();
     let text = text_in_dialog(&h).join(" ").replace('\n', " ");
     assert!(text.contains("will rebuild") && text.contains(&feature), "{feature}: {text}");
-    // A part joined to that feature can move, so the window doesn't say that none does.
-    assert!(text.contains("move parts joined to them") && !text.contains("No part moves"), "{text}");
+    // Its body can change its place, so the window doesn't say that nothing moves. A joined part
+    // that would move has the zero refused, which it says as well.
+    assert!(text.contains("mirrored, patterned and moved bodies too") && !text.contains("No part moves"), "{text}");
+    assert!(text.contains("not set if a joined, mirrored or patterned part would move"), "{text}");
 }
 
 /// Scroll the open dialog down until `handle` is in view, as a user does in a form longer than the
