@@ -320,6 +320,7 @@ pub(crate) mod frame_watch;
 mod history_off_thread_tests;
 #[cfg(test)]
 mod insert_design_ahead_tests;
+mod move_copy_operation;
 mod move_preview;
 pub use file_load::running_summary as file_load_running_summary;
 pub use file_picker::{FilePickerFuture, FilesPickerFuture, OpenFilter};

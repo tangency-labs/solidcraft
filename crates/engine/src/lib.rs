@@ -1676,6 +1676,12 @@ impl ComputedCommands {
         Ok(())
     }
 
+    /// What each computed command replied, in order, with its id: a follow-up
+    /// ([`Self::execute_after`]) names the bodies they made.
+    pub fn replies(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.steps.iter().map(|step| (step.id.as_str(), &step.reply))
+    }
+
     /// The design as the computed commands leave it.
     pub fn computed_doc(&self) -> &Arc<Document> {
         &self.computed.doc
