@@ -381,6 +381,9 @@ pub struct WeldPanelState {
     /// The colour of beads without one of their own, from the settings; none: weld blue. Not the
     /// weld's: nothing of it is saved.
     pub standard_bead: Option<[u8; 3]>,
+    /// Whose limits the design's welds are accepted by, as the design has it. Not the weld's: a
+    /// choice is the whole design's, made at once ([`WeldPanelEvent::Limits`]).
+    pub limits: solidcraft_engine::doc::weld_acceptance::Acceptance,
     /// The beads' own colour as typed, #RRGGBB (W68); empty: weld blue.
     pub bead_colour: String,
     /// The beads without their process's texture (W73).
@@ -537,6 +540,7 @@ impl Default for WeldPanelState {
             symbol_colour: String::new(),
             symbol_font_search: String::new(),
             standard_bead: None,
+            limits: Default::default(),
             bead_colour: String::new(),
             plain_texture: false,
             passes_shown: false,
@@ -1178,6 +1182,8 @@ pub enum WeldPanelEvent {
     EditMade(u64),
     /// The weld's 3D symbol back to its default place, as dragging left it (W17).
     SymbolPlaceReset,
+    /// The limits the design's welds are accepted by, chosen beside the symbol's standard.
+    Limits(solidcraft_engine::doc::weld_acceptance::Acceptance),
     /// A row of the "Will create" list (its place) shown in the panel to be edited (#24180 W7).
     EditRow(usize),
 }

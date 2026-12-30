@@ -1809,6 +1809,20 @@ The space left between frame members where they meet, for a weld to fill.
 - **Elsewhere:** weld gap, root gap, root opening.
 - **For translators:** not a sheet metal hem gap and not a clearance.
 
+### weld limits
+
+The values past which a finished weld is not accepted, taken from one named document.
+
+The choice belongs to the design and stands beside its weld symbol standard, since a customer may
+ask for the symbols of one standard and accept by another. By default the symbol standard decides;
+one without limits of its own gives none, and its welds are not judged.
+
+- **In SolidCraft:** **Weld limits** in the weld symbol's window; `weld.standard`'s `limits`
+  (`from_symbols`, `iso5817`, `aws_d1_1`); `weld_acceptance` in a design file.
+- **Don't use:** tolerance (a weld's own setting), quality level (B, C or D, chosen for each weld).
+- **Elsewhere:** acceptance criteria.
+- **For translators:** not where a weld starts and ends.
+
 ### weld symbol
 
 A mark identifying the type of weld required at a joint.

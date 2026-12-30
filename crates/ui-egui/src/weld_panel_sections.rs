@@ -1099,7 +1099,7 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, fou
                 egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height(height).auto_shrink([false, size.y <= 0.0]).show(ui, |ui| {
                     crate::tool_form::groups::stack(ui, |ui| {
                         let between = (gap - ui.spacing().item_spacing.x).max(0.0);
-                        desktop_fields(ui, |host| symbol_form::top(host, state));
+                        desktop_fields(ui, |host| symbol_form::top(host, state, &mut event));
                         // the symbol as the form: the marks at the arrow's corner, the two sides of
                         // the reference line with the line between them, the tail at its end
                         ui.horizontal_top(|ui| {

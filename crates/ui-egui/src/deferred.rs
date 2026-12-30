@@ -20,6 +20,7 @@
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
 //! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. A paste of
 //! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
+//! So does the choice of a design's weld limits, which builds the welds judged by them (#40780).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -390,7 +391,7 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
 fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND || crate::paste_job::runs(id)
+    id == crate::break_links::COMMAND || id == "weld.standard" || crate::paste_job::runs(id)
 }
 
 impl DocJobs {

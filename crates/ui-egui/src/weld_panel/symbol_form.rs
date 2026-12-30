@@ -43,6 +43,44 @@ fn standard(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
 }
 
+/// Whose limits the design's welds are accepted by, beside the symbols' standard: with the
+/// document and level this weld is judged by.
+fn limits(sink: &mut FieldsSink<'_>, state: &WeldPanelState, event: &mut WeldPanelEvent) {
+    use solidcraft_engine::doc::{weld::WeldSettings, weld_acceptance::Acceptance};
+    let current = Acceptance::ALL.iter().position(|a| *a == state.limits).unwrap_or(0);
+    let mut selected = current;
+    let settings = WeldSettings {
+        weld_type: state.weld_type.info().label.strip_prefix("ui.weld.type.").unwrap_or_default().into(),
+        symbol_standard: state.symbol_standard.clone(),
+        quality: Some(state.quality.clone()),
+        acceptance: state.limits,
+        ..WeldSettings::default()
+    };
+    let hint = match settings.judged_by() {
+        Some(by) => tr!("ui.weld.limits.judged_by", limits = by),
+        None if settings.is_judged() => tr!("ui.weld.notice.no_limits").to_owned(),
+        None => tr!("ui.weld.limits.help").to_owned(),
+    };
+    render(
+        sink,
+        [
+            Field::segments(
+                "weld_limits",
+                tr!("ui.weld.limits"),
+                &mut selected,
+                &[tr!("ui.weld.limits.from_symbols"), tr!("ui.weld.limits.iso5817"), tr!("ui.weld.limits.aws_d1_1")],
+                &["weld:symbol:limits:from_symbols", "weld:symbol:limits:iso5817", "weld:symbol:limits:aws_d1_1"],
+            ),
+            Field::hint("weld_limits_hint", &hint),
+        ],
+    );
+    if selected != current
+        && let Some(chosen) = Acceptance::ALL.get(selected)
+    {
+        *event = WeldPanelEvent::Limits(*chosen);
+    }
+}
+
 /// The weld is on the arrow side, and on the other side, as the record keeps them: one side, or
 /// the arrow side with `both_sides`.
 fn sides_on(state: &WeldPanelState) -> (bool, bool) {
@@ -324,11 +362,13 @@ pub(super) fn tail_block(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group_titled(host, "symbol_tail", "Tail", |sink| tail(sink, state));
 }
 
-/// The top of the editor: the convention the symbol is drawn in.
-pub(super) fn top(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+/// The top of the editor: the convention the symbol is drawn in, and whose limits the design's
+/// welds are accepted by.
+pub(super) fn top(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
     let title = format!("{} · {}", state.number, tr(state.weld_type.info().label));
     group_titled(host, "symbol", &title, |sink| {
         standard(sink, state);
+        limits(sink, state, event);
         render(
             sink,
             [Field::hint(

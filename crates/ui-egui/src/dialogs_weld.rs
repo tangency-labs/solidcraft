@@ -64,6 +64,8 @@ pub struct WeldDialog {
     pub(crate) extent_grips: Vec<egui::Rect>,
     /// The picks name joints of different types (#24180 W7): the welds one OK makes.
     mixed: Mixed,
+    /// The choice of limits still being worked out ([`choose_limits`]): the operation's number.
+    limits_run: Option<u64>,
 }
 
 /// A view selection that names joints of different types (#24180 W7, his choice A): the welds it
@@ -693,6 +695,8 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             for look in ["symbol", "bead_colour", "plain_texture", "symbol_look", "field_weld", "tail_text", "wps", "filler", "ndt", "density"] {
                 fields.remove(look);
             }
+            // (the design's own choice, not the weld's: another one judges the bead again, #40780)
+            fields.insert("limits".into(), json!(app.session.doc.weld_acceptance.name()));
         }
         asked.to_string()
     };
@@ -2097,6 +2101,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
         WeldPanelEvent::AllSketchPoints => all_sketch_points(app, d),
         WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
+        WeldPanelEvent::Limits(limits) => choose_limits(app, d, limits),
         // W17: the edited weld's 3D symbol back to its default place, one undo step (a weld not
         // made yet has none to reset)
         WeldPanelEvent::SymbolPlaceReset => {
@@ -2111,6 +2116,56 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         _ => {}
     }
     true
+}
+
+/// The limits the design's welds are accepted by, chosen in the panel: set for the whole design at
+/// once, the welds they judge otherwise worked out beside the window.
+fn choose_limits(app: &mut SolveApp, d: &mut Dialog, limits: solidcraft_engine::doc::weld_acceptance::Acceptance) {
+    let run = crate::operations::serial();
+    let done = app.run_heavy_as("weld.standard", json!({ "limits": limits.name() }), run);
+    match (done, &mut d.kind) {
+        (Ok(_), Kind::Weld(state)) => {
+            state.panel.limits = limits;
+            state.limits_run = Some(run);
+            d.error = None;
+        }
+        (Ok(_), _) => {}
+        (Err(error), _) => d.refuse(app, error),
+    }
+}
+
+/// The panel shows the design's limits, or those chosen while they are being worked out.
+fn follow_limits(app: &SolveApp, state: &mut WeldDialog) {
+    if !state.limits_run.is_some_and(|run| app.heavy_waiting(run)) {
+        state.limits_run = None;
+        state.panel.limits = app.session.doc.weld_acceptance;
+    }
+}
+
+/// Name the welds that a change of the symbols' standard or of the limits puts out of tolerance, or
+/// back within it, and those it leaves without limits (`weld.standard`'s reply).
+pub(crate) fn tell_judged(app: &mut SolveApp, reply: &Value) {
+    let changed = reply["changed"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let named = |of: &dyn Fn(&Value) -> bool| {
+        let named = changed.iter().filter(|w| of(w)).filter_map(|w| match (w["number"].as_str()?, w["limits"].as_str()) {
+            (number, Some(limits)) => Some(format!("{number} ({limits})")),
+            (number, None) => Some(number.to_owned()),
+        });
+        named.collect::<Vec<_>>().join(", ")
+    };
+    let judged = |w: &Value| w["limits"].is_string();
+    let out = named(&|w| judged(w) && w["out_of_tolerance"] == true);
+    let within = named(&|w| judged(w) && w["out_of_tolerance"] == false);
+    let without = named(&|w| !judged(w));
+    let told = [
+        (!out.is_empty()).then(|| tr!(app, "ui.weld.limits.out", welds = &out)),
+        (!within.is_empty()).then(|| tr!(app, "ui.weld.limits.within", welds = &within)),
+        (!without.is_empty()).then(|| tr!(app, "ui.weld.limits.without", welds = &without)),
+    ];
+    let told = told.into_iter().flatten().collect::<Vec<_>>().join(" ");
+    if !told.is_empty() {
+        app.set_localized_status(told, false);
+    }
 }
 
 /// After the shared tool host applied the dialog's weld (the production path, whose panel body
@@ -2233,6 +2288,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             state.panel.number = nth_number(app, state.mixed.at);
         }
         list_made(app, state);
+        follow_limits(app, state);
         // why the weld cannot be placed yet, in red above the fields (never scrolls the panel)
         if let Some(why) = &state.why {
             host.show([crate::tool_form::Field::warning("weld_why", why)]);
@@ -2379,6 +2435,10 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                 "around_ends_flush" => {
                     let text = tr!(app, "ui.weld.notice.around_ends_flush").to_owned();
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.around_ends_flush", text: Some(text), action: None })
+                }
+                "no_limits" => {
+                    let text = tr!(app, "ui.weld.notice.no_limits").to_owned();
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.no_limits", text: Some(text), action: None })
                 }
                 "convex_built_flat" => {
                     let text = tr!(app, "ui.weld.notice.convex_built_flat").to_owned();

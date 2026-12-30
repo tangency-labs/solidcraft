@@ -2856,6 +2856,9 @@ impl SolveApp {
             }
         }
         if let Ok(v) = &done {
+            if id == "weld.standard" {
+                dialogs_weld::tell_judged(self, v);
+            }
             if matches!(id, "render.lights.solo" | "render.lights.mute") {
                 render_workspace::light::apply_visibility(self, id, v);
             }

@@ -1529,8 +1529,7 @@ pub struct PlateOffset {
 /// What a note of an offset past its limit says before it names the limit's document.
 const MISALIGNED: &str = "linear misalignment (ISO 6520-1 no. 507) past ";
 /// How a note ends on a groove its weld does not fill, all along it, under ISO 5817.
-const UNDERFILLED: &str =
-    "that ISO 5817 permits at no quality level (Table 1, no. 1.14 allows it only as short imperfections)";
+const UNDERFILLED: &str = "that ISO 5817 permits at no quality level (Table 1, no. 1.14 allows it only as short imperfections)";
 
 impl PlateOffset {
     /// The notice where the offset is past the limit of `family`: ISO 5817's at level B

@@ -1,0 +1,98 @@
+{
+  "en": {
+    "ui.weld.limits": "Weld limits",
+    "ui.weld.limits.aws_d1_1": "AWS D1.1",
+    "ui.weld.limits.from_symbols": "From symbols",
+    "ui.weld.limits.help": "The design's fillet, groove and edge welds are judged by these limits. Welds of this type have rules of their own.",
+    "ui.weld.limits.iso5817": "ISO 5817",
+    "ui.weld.limits.judged_by": "This weld is judged by {limits}. The choice counts for all welds of the design.",
+    "ui.weld.limits.out": "Out of tolerance now: {welds}.",
+    "ui.weld.limits.within": "Within tolerance now: {welds}.",
+    "ui.weld.limits.without": "No limits chosen, not judged: {welds}.",
+    "ui.weld.notice.no_limits": "No limits chosen: the weld's symbol standard has none here, so the weld is not judged. Choose them under Weld limits."
+  },
+  "ar": {
+    "ui.weld.limits": "حدود اللحام",
+    "ui.weld.limits.aws_d1_1": "AWS D1.1",
+    "ui.weld.limits.from_symbols": "حسب الرموز",
+    "ui.weld.limits.help": "تُقيَّم لحامات الزاوية والأخدود والحافة في التصميم وفق هذه الحدود. للحامات من هذا النوع قواعدها الخاصة.",
+    "ui.weld.limits.iso5817": "ISO 5817",
+    "ui.weld.limits.judged_by": "يُقيَّم هذا اللحام وفق {limits}. ينطبق الاختيار على كل لحامات التصميم.",
+    "ui.weld.limits.out": "خارج التفاوت المسموح الآن: {welds}.",
+    "ui.weld.limits.within": "ضمن التفاوت المسموح الآن: {welds}.",
+    "ui.weld.limits.without": "لم تُختر حدود، ولا يُقيَّم: {welds}.",
+    "ui.weld.notice.no_limits": "لم تُختر حدود: لا توجد هنا حدود لمعيار رموز هذا اللحام، لذلك لا يُقيَّم اللحام. اخترها ضمن حدود اللحام."
+  },
+  "de": {
+    "ui.weld.limits": "Grenzwerte für Schweißnähte",
+    "ui.weld.limits.aws_d1_1": "AWS D1.1",
+    "ui.weld.limits.from_symbols": "Nach Symbolen",
+    "ui.weld.limits.help": "Kehl-, Stumpf- und Stirnnähte der Konstruktion werden nach diesen Grenzwerten beurteilt. Für Nähte dieses Typs gelten eigene Regeln.",
+    "ui.weld.limits.iso5817": "ISO 5817",
+    "ui.weld.limits.judged_by": "Diese Naht wird nach {limits} beurteilt. Die Auswahl gilt für alle Schweißnähte der Konstruktion.",
+    "ui.weld.limits.out": "Jetzt außerhalb der Toleranz: {welds}.",
+    "ui.weld.limits.within": "Jetzt innerhalb der Toleranz: {welds}.",
+    "ui.weld.limits.without": "Keine Grenzwerte gewählt, nicht beurteilt: {welds}.",
+    "ui.weld.notice.no_limits": "Keine Grenzwerte gewählt: Für die Symbolnorm der Naht sind hier keine hinterlegt, daher wird die Naht nicht beurteilt. Wähle sie unter Grenzwerte für Schweißnähte."
+  },
+  "he": {
+    "ui.weld.limits": "גבולות ריתוך",
+    "ui.weld.limits.aws_d1_1": "AWS D1.1",
+    "ui.weld.limits.from_symbols": "לפי הסמלים",
+    "ui.weld.limits.help": "ריתוכי פינה, השקה ומקצוע בתכן נבחנים לפי גבולות אלה. לריתוכים מסוג זה יש כללים משלהם.",
+    "ui.weld.limits.iso5817": "ISO 5817",
+    "ui.weld.limits.judged_by": "ריתוך זה נבחן לפי {limits}. הבחירה חלה על כל הריתוכים בתכן.",
+    "ui.weld.limits.out": "כעת מחוץ לסבולת: {welds}.",
+    "ui.weld.limits.within": "כעת בתוך הסבולת: {welds}.",
+    "ui.weld.limits.without": "לא נבחרו גבולות, לא נבחן: {welds}.",
+    "ui.weld.notice.no_limits": "לא נבחרו גבולות: לתקן הסמלים של הריתוך אין כאן גבולות, ולכן הריתוך אינו נבחן. בחר אותם תחת גבולות ריתוך."
+  },
+  "ja": {
+    "ui.weld.limits": "溶接の許容限界",
+    "ui.weld.limits.aws_d1_1": "AWS D1.1",
+    "ui.weld.limits.from_symbols": "記号の規格に従う",
+    "ui.weld.limits.help": "デザインのすみ肉溶接、突合せ溶接、エッジ溶接はこの許容限界で判定されます。この種類の溶接には独自の規則があります。",
+    "ui.weld.limits.iso5817": "ISO 5817",
+    "ui.weld.limits.judged_by": "この溶接は {limits} で判定されます。この選択はデザインのすべての溶接に適用されます。",
+    "ui.weld.limits.out": "公差外になった溶接: {welds}。",
+    "ui.weld.limits.within": "公差内になった溶接: {welds}。",
+    "ui.weld.limits.without": "許容限界が未選択のため判定されない溶接: {welds}。",
+    "ui.weld.notice.no_limits": "許容限界が選択されていません: この溶接の記号の規格に対する限界値がないため、溶接は判定されません。「溶接の許容限界」で選択してください。"
+  },
+  "ko": {
+    "ui.weld.limits": "용접 한계값",
+    "ui.weld.limits.aws_d1_1": "AWS D1.1",
+    "ui.weld.limits.from_symbols": "기호 표준에 따름",
+    "ui.weld.limits.help": "설계의 필렛, 맞대기, 모서리 용접을 이 한계값으로 판정합니다. 이 유형의 용접에는 별도의 규칙이 있습니다.",
+    "ui.weld.limits.iso5817": "ISO 5817",
+    "ui.weld.limits.judged_by": "이 용접은 {limits}(으)로 판정됩니다. 이 선택은 설계의 모든 용접에 적용됩니다.",
+    "ui.weld.limits.out": "이제 공차를 벗어난 용접: {welds}.",
+    "ui.weld.limits.within": "이제 공차 이내인 용접: {welds}.",
+    "ui.weld.limits.without": "한계값이 선택되지 않아 판정하지 않는 용접: {welds}.",
+    "ui.weld.notice.no_limits": "한계값이 선택되지 않음: 용접의 기호 표준에 대한 한계값이 여기에 없어 용접을 판정하지 않습니다. 용접 한계값에서 선택하십시오."
+  },
+  "vi": {
+    "ui.weld.limits": "Giới hạn mối hàn",
+    "ui.weld.limits.aws_d1_1": "AWS D1.1",
+    "ui.weld.limits.from_symbols": "Theo ký hiệu",
+    "ui.weld.limits.help": "Các mối hàn góc, giáp mối và hàn cạnh của thiết kế được đánh giá theo các giới hạn này. Mối hàn loại này có quy tắc riêng.",
+    "ui.weld.limits.iso5817": "ISO 5817",
+    "ui.weld.limits.judged_by": "Mối hàn này được đánh giá theo {limits}. Lựa chọn áp dụng cho mọi mối hàn của thiết kế.",
+    "ui.weld.limits.out": "Hiện ngoài dung sai: {welds}.",
+    "ui.weld.limits.within": "Hiện trong dung sai: {welds}.",
+    "ui.weld.limits.without": "Chưa chọn giới hạn, không đánh giá: {welds}.",
+    "ui.weld.notice.no_limits": "Chưa chọn giới hạn: tiêu chuẩn ký hiệu của mối hàn không có giới hạn nào ở đây, nên mối hàn không được đánh giá. Hãy chọn trong Giới hạn mối hàn."
+  },
+  "zh": {
+    "ui.weld.limits": "焊缝验收限值",
+    "ui.weld.limits.aws_d1_1": "AWS D1.1",
+    "ui.weld.limits.from_symbols": "按符号标准",
+    "ui.weld.limits.help": "设计中的角焊缝、对接焊缝和边缘焊缝按这些限值评定。此类型的焊缝有自己的规则。",
+    "ui.weld.limits.iso5817": "ISO 5817",
+    "ui.weld.limits.judged_by": "此焊缝按 {limits} 评定。该选择适用于设计中的所有焊缝。",
+    "ui.weld.limits.out": "现在超出公差：{welds}。",
+    "ui.weld.limits.within": "现在处于公差内：{welds}。",
+    "ui.weld.limits.without": "未选择限值，不作评定：{welds}。",
+    "ui.weld.notice.no_limits": "未选择限值：此焊缝的符号标准在这里没有限值，因此不评定该焊缝。请在“焊缝验收限值”中选择。"
+  }
+}

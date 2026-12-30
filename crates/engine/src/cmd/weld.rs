@@ -1220,9 +1220,8 @@ fn follow_standard(s: &Session, welds: &mut [WeldRecord], name: &str, cmd: &str)
             // a symbol built from the settings follows them, as weld.edit's does; one the
             // weld was given stays
             let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
-            by_leg(s, &mut weld.settings).map_err(|why| {
-                bad(cmd, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
-            })?;
+            by_leg(s, &mut weld.settings)
+                .map_err(|why| bad(cmd, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name())))?;
             if built {
                 weld.symbol = weld.settings.symbol().ok();
             }

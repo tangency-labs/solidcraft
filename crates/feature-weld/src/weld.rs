@@ -1240,8 +1240,7 @@ impl WeldSettings {
     /// accepted by ([`Self::family`]; ISO 10042's rows when its quality names it), with the user's own silent band where set
     /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(self.family(), joint, deviation, sizes, level)
-            .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
+        tolerance(self.family(), joint, deviation, sizes, level).map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 }
 /// ISO 4063:2023 forms: `135`, a group `13`, a variant `131-D`, a hybrid `522+15`.

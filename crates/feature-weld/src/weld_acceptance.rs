@@ -81,8 +81,8 @@ impl WeldSettings {
         matches!(self.weld_type.as_str(), "fillet" | "butt" | "edge")
     }
 
-    /// The document and level this weld is judged by, as the Weld panel names them: `ISO 5817, level
-    /// C`, `AWS D1.1`. `None` with no limits chosen, or for a type they do not judge.
+    /// The document and level this weld is judged by, as the Weld panel names them: `ISO 5817 C`,
+    /// `AWS D1.1`. `None` with no limits chosen, or for a type they do not judge.
     pub fn judged_by(&self) -> Option<&'static str> {
         if !self.is_judged() {
             return None;
@@ -90,7 +90,7 @@ impl WeldSettings {
         if self.weld_type == "butt" {
             // (its plate offset is held to level B whatever its own level)
             return match self.groove_family() {
-                Family::Iso | Family::IsoAluminium => Some("ISO 5817, level B"),
+                Family::Iso | Family::IsoAluminium => Some("ISO 5817 B"),
                 Family::Aws => Some("AWS D1.1"),
                 Family::NoLimits => None,
             };
@@ -101,8 +101,8 @@ impl WeldSettings {
             Level::D => names[2],
         };
         match self.family() {
-            Family::Iso => Some(level(["ISO 5817, level B", "ISO 5817, level C", "ISO 5817, level D"])),
-            Family::IsoAluminium => Some(level(["ISO 10042, level B", "ISO 10042, level C", "ISO 10042, level D"])),
+            Family::Iso => Some(level(["ISO 5817 B", "ISO 5817 C", "ISO 5817 D"])),
+            Family::IsoAluminium => Some(level(["ISO 10042 B", "ISO 10042 C", "ISO 10042 D"])),
             Family::Aws => Some("AWS D1.1"),
             Family::NoLimits => None,
         }
