@@ -13085,6 +13085,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             if *chamfer {
                 let mut p = with_single_body(json!({"edges": edges, "distance": radius}), sels(d, 0));
+                fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 match *ctype {
                     1 => p["distance2"] = json!(distance2),
                     2 => p["angle"] = json!(angle),
@@ -14813,9 +14814,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     }
                     p["edges"] = Value::Array(pts.into_iter().map(pt).collect());
                     p["body"] = json!(body);
-                    if fillet {
-                        fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
-                    }
+                    fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
                     Ok((cmd.to_string(), p))
                 })
                 .collect();
@@ -16980,7 +16979,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                 }
             }
-            if let FeatureKind::Fillet { faces, .. } = &f.kind
+            if let FeatureKind::Fillet { faces, .. } | FeatureKind::Chamfer { faces, .. } = &f.kind
                 && let Some(input) = d.inputs.first_mut()
             {
                 // The third face is the saved bevel, never an additional user pick.

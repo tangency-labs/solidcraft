@@ -1734,6 +1734,7 @@ fn fillet_as_fitted(
 /// Resolve one ordered face reference against the current solid, using its persistent
 /// name on replay. A shared point alone cannot identify which body to round.
 fn fillet_face(st: &ModelState, f: &Feature, body: &Option<crate::BodyName>, slot: usize, face: &crate::FacePick) -> Result<(usize, usize)> {
+    let blend = if matches!(f.kind, FeatureKind::Chamfer { .. }) { "chamfer" } else { "fillet" };
     let mut hit = None;
     for (ti, mb) in st.bodies.iter().enumerate() {
         if body.as_ref().is_some_and(|b| b.0 != mb.name) {
@@ -1745,12 +1746,12 @@ fn fillet_face(st: &ModelState, f: &Feature, body: &Option<crate::BodyName>, slo
         };
         if let Some(fi) = index {
             if hit.is_some() {
-                return Err(DocError::Invalid("fillet face is shared by several bodies: name its body".into()));
+                return Err(DocError::Invalid(format!("{blend} face is shared by several bodies: name its body")));
             }
             hit = Some((ti, fi));
         }
     }
-    hit.ok_or_else(|| DocError::Invalid("fillet face no longer exists".into()))
+    hit.ok_or_else(|| DocError::Invalid(format!("{blend} face no longer exists")))
 }
 
 /// The warning of a fillet some of whose edges a larger round, overflowing its faces, removed
@@ -9889,6 +9890,7 @@ impl Feature {
             self.kind,
             FeatureKind::Thread { .. }
                 | FeatureKind::Fillet { body: Some(_), .. }
+                | FeatureKind::Chamfer { body: Some(_), .. }
                 | FeatureKind::Shell { body: Some(_), .. }
                 | FeatureKind::Draft { body: Some(_), .. }
                 | FeatureKind::OffsetFace { body: Some(_), .. }
@@ -10280,7 +10282,7 @@ impl Feature {
                 read.sketches.dedup();
                 Some(read)
             }
-            FeatureKind::Fillet { edges, faces, body, .. } => {
+            FeatureKind::Fillet { edges, faces, body, .. } | FeatureKind::Chamfer { edges, faces, body, .. } => {
                 // A blend whose stored names reference a suppressed upstream feature depends on
                 // whether that feature is suppressed versus deleted, not only on the live bodies.
                 if blend_suppressed_makers_digest(doc, self).is_some() {
@@ -10289,19 +10291,8 @@ impl Feature {
                 match body {
                     Some(n) if !faces.is_empty() => bodies(body_with_scoped_faces(n)?),
                     Some(n) => bodies(named(std::slice::from_ref(&n.0))?),
-                    // A face-picked fillet without a named body scans every body in `st`.
+                    // A face-picked blend without a named body scans every body in `st`.
                     None if !faces.is_empty() => None,
-                    None => bodies(blend_candidates(st, &crate::plain(edges))?),
-                }
-            }
-            FeatureKind::Chamfer { edges, body, .. } => {
-                // A blend whose stored names reference a suppressed upstream feature depends on
-                // whether that feature is suppressed versus deleted, not only on the live bodies.
-                if blend_suppressed_makers_digest(doc, self).is_some() {
-                    return None;
-                }
-                match body {
-                    Some(n) => bodies(named(std::slice::from_ref(&n.0))?),
                     None => bodies(blend_candidates(st, &crate::plain(edges))?),
                 }
             }
@@ -45248,7 +45239,8 @@ fn eval_feature_kind(
                 }
                 _ => None,
             };
-            let (targets, on_several, lost_at_body) = if edges.is_empty() && matches!(&f.kind, FeatureKind::Fillet { faces, .. } if !faces.is_empty())
+            let (targets, on_several, lost_at_body) = if edges.is_empty()
+                && matches!(&f.kind, FeatureKind::Fillet { faces, .. } | FeatureKind::Chamfer { faces, .. } if !faces.is_empty())
             {
                 (Vec::new(), Vec::new(), 0)
             } else {
@@ -45329,7 +45321,7 @@ fn eval_feature_kind(
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
             // boundary edges. Use the current exact topology after persistent face replay.
-            if let FeatureKind::Fillet { faces, .. } = &f.kind {
+            if let FeatureKind::Fillet { faces, .. } | FeatureKind::Chamfer { faces, .. } = &f.kind {
                 for (slot, face) in faces.iter().enumerate() {
                     let (ti, fi) = fillet_face(st, f, body, slot, face)?;
                     let mb = st.bodies.get(ti).ok_or_else(|| DocError::Invalid("fillet body".into()))?;
@@ -49585,6 +49577,7 @@ mod chain_tests {
             };
             doc.add_feature(plate, None).unwrap();
             let chamfer = FeatureKind::Chamfer {
+                faces: Vec::new(),
                 edges: picks.into_iter().map(crate::Position).collect(),
                 distance: "30".into(),
                 distance2: None,
@@ -49630,6 +49623,7 @@ mod chain_tests {
         };
         doc.add_feature(plate, None).unwrap();
         let chamfer = FeatureKind::Chamfer {
+            faces: Vec::new(),
             edges: [Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 40.0, 10.0)].into_iter().map(crate::Position).collect(),
             distance: "45".into(),
             distance2: None,
@@ -49706,6 +49700,7 @@ mod chain_tests {
         // A quarter of the rim rounded: about a quarter of the 1.05 mm³ the whole rim's round takes.
         assert!(removed < -0.15 && removed > -0.4, "{removed}");
         let bevel = FeatureKind::Chamfer {
+            faces: Vec::new(),
             edges: vec![crate::Position(quarter)],
             distance: "0.5".into(),
             distance2: None,

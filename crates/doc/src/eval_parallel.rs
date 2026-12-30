@@ -940,6 +940,7 @@ mod tests {
             let ch_id = doc
                 .add_feature(
                     FeatureKind::Chamfer {
+                        faces: Vec::new(),
                         edges: vec![Position(Vec3::new(x0 + 10.0, 0.0, (10 + k * 2) as f64))],
                         distance: "1".into(),
                         distance2: None,

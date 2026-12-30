@@ -1675,14 +1675,23 @@ pub struct SetbackParam {
     pub distance: LengthExpr,
 }
 
+/// Faces or edges, one of them at least.
+fn chamfer_selection(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}]));
+}
+
 /// Bevel edges of a body with a flat face: `distance` back from each edge along both faces, or
 /// along the first face with `distance2` along the second, or with the bevel at `angle` from the
 /// first. Giving both `distance2` and `angle` is the handler's to refuse.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[schemars(deny_unknown_fields, transform = chamfer_selection)]
 pub struct ChamferParams {
-    /// The edges to bevel: a point on each, or `{body, index}`.
-    pub edges: EdgeRefs,
+    /// Bevel each face's boundary edges, found again on replay: a point on each face, or its name.
+    #[serde(default)]
+    pub faces: Option<FaceRefs>,
+    /// The edges to bevel: a point on each, or `{body, index}`. Needed without `faces`.
+    #[serde(default)]
+    pub edges: Option<EdgeRefs>,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
     /// `distance2` or `angle` is given. On the rim of a hole or a shaft that a modelled thread
     /// crosses (no `distance2` or `angle`), the bevel cuts the whole rim, and the distance runs

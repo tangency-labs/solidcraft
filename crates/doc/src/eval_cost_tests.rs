@@ -13607,6 +13607,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
     let base_chamfer = doc
         .add_feature(
             FeatureKind::Chamfer {
+                faces: Vec::new(),
                 edges: vec![Position(Vec3::new(20.0, 30.0, 12.0))],
                 distance: "1".into(),
                 distance2: None,
@@ -13738,6 +13739,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
     let arm_chamfer = doc
         .add_feature(
             FeatureKind::Chamfer {
+                faces: Vec::new(),
                 edges: vec![Position(Vec3::new(15.0, 20.0, 10.0))],
                 distance: "1".into(),
                 distance2: None,
@@ -13872,6 +13874,68 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
     assert!(!model.evaluate_shared(&doc), "placement move after geometry edit must reuse the new proof");
     assert!(Arc::ptr_eq(&next_proven, &model.state()));
     assert_world_bit_exact(&doc, &model, "move after fillet edit");
+}
+
+/// A chamfer of a picked face (#43904), which keeps the face's name, costs what one of picked edges
+/// does: moving its component rebuilds nothing, and an edit of another body leaves it cached.
+#[test]
+fn a_chamfer_of_a_picked_face_is_reused_as_one_of_picked_edges() {
+    let mut doc = Document::new("chamfer of a face");
+    let mut block = |name: &str, x: f64| {
+        let part = doc.add_component(Some(name), 0).unwrap();
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+            length: "20".into(),
+            width: "20".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.component = part;
+        f.body_names = vec![name.into()];
+        (part, id)
+    };
+    let (part, _) = block("Bevelled", 0.0);
+    let (_, other) = block("Other", 50.0);
+    let kind = FeatureKind::Chamfer {
+        faces: vec![FacePick(Vec3::new(5.0, 5.0, 10.0))],
+        edges: Vec::new(),
+        distance: "1".into(),
+        distance2: None,
+        angle: None,
+        flip: false,
+        body: Some("Bevelled".into()),
+        tangent_chain: true,
+        measure: crate::ChamferMeasure::NEW,
+        corner: crate::ChamferCorner::Mitre,
+        overflow: crate::FilletOverflow::NEW_CHAMFER,
+    };
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    let names = face_point_names(&doc, &seed.state(), &kind, part).unwrap();
+    assert!(names.len() == 1 && !names[0].is_empty(), "{names:?}");
+    let bevel = doc.add_feature(kind, Some("Bevel")).unwrap();
+    let f = doc.feature_mut(bevel).unwrap();
+    f.component = part;
+    f.face_names = names;
+
+    let mut doc = Arc::new(doc);
+    let mut model = Model::new();
+    assert!(model.evaluate_shared(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    // The integral of (20 - 2t)² over the bevel's height is 400 - 40 + 4/3.
+    assert!((volume(&model, "Bevelled") - (4000.0 - 40.0 + 4.0 / 3.0)).abs() < 1e-6);
+    place(Arc::make_mut(&mut doc), part, rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.3));
+    assert!(!model.evaluate_shared(&doc), "a move of the chamfered part must reuse the model");
+    assert_world_bit_exact(&doc, &model, "chamfer of a face, moved");
+    let FeatureKind::Box { height, .. } = &mut Arc::make_mut(&mut doc).feature_mut(other).unwrap().kind else { panic!("a box") };
+    *height = "12".into();
+    assert!(model.evaluate_shared(&doc));
+    assert_eq!(model.last_recomputed, 1, "only the edited box is built again");
+    assert_world_bit_exact(&doc, &model, "chamfer of a face, the other box edited");
 }
 
 /// Every cross-component dependency (foreign cut target, foreign sketch, From Object on a foreign
@@ -14368,6 +14432,7 @@ fn bench_placement_reuse_parametric() {
         let chf = doc
             .add_feature(
                 FeatureKind::Chamfer {
+                    faces: Vec::new(),
                     edges: vec![Position(Vec3::new(15.0, 20.0, 12.0))],
                     distance: "1".into(),
                     distance2: None,
@@ -22435,6 +22500,7 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
     let chf = doc
         .add_feature(
             FeatureKind::Chamfer {
+                faces: Vec::new(),
                 edges: picks.into_iter().map(Position).collect(),
                 distance: "1".into(),
                 distance2: None,
@@ -23908,6 +23974,7 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
         doc,
         comp,
         FeatureKind::Chamfer {
+            faces: Vec::new(),
             edges: vec![Position(p)],
             distance: "0.3".into(),
             distance2: None,

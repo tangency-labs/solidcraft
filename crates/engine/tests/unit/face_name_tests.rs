@@ -55,6 +55,26 @@ fn a_blend_moving_across_join_keeps_the_named_rim_on_the_consumed_tool() {
     }
 }
 
+/// A chamfer or round of a picked face moves across the Join as one of picked edges does (#43904).
+#[test]
+fn a_blend_of_a_face_moving_across_join_keeps_the_face_on_the_consumed_tool() {
+    for (command, size) in [("solid.chamfer", "distance"), ("solid.fillet", "radius")] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length":30,"width":20,"height":10,"body_name":"Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base":[10,10,10],"radius":4,"height":5,"body_name":"Peg","operation":"new"}));
+        run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Peg"],"operation":"join"}));
+        run(&mut s, command, json!({"body":"Plate","faces":[[10,10,15]],size:1,"name":"Bevel"}));
+        let top = s.doc.features[3].face_names.clone();
+        let original = volume(&mut s, "Plate");
+        for position in [2, 3] {
+            run(&mut s, "timeline.reorder", json!({"feature":"Bevel","position":position}));
+            assert_eq!(s.doc.features[position].face_names, top, "{command}");
+            assert!((volume(&mut s, "Plate") - original).abs() < 1e-6, "{command} at {position}");
+        }
+        assert!(s.execute("timeline.reorder", &json!({"feature":"Bevel","position":1})).is_err(), "{command}");
+    }
+}
+
 /// A `l` x `w` x `h` plate with a through hole of radius 5 in the middle.
 fn plate_with_hole(s: &mut Session, l: f64, w: f64, h: f64) {
     run(s, "solid.box", json!({"length": l, "width": w, "height": h, "body_name": "Plate"}));

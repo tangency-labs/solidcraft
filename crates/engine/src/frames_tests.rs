@@ -946,6 +946,12 @@ fn fillet_faces_setbacks_and_start_map_into_a_moved_component() {
     // The block's top face, rounded all round.
     let (home, moved) = removed(json!({"faces": [[15, 10, 10]], "radius": 1}), json!({"faces": [[65, 10, 10]], "radius": 1}));
     assert!(home > 1.0 && (home - moved).abs() < 1e-6 * home, "faces: {home} against {moved}");
+    // The same face chamfered: what is left of the top 1 mm is the integral of (30 - 2t)(20 - 2t).
+    let mut s = moved_part();
+    let before = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"faces": [[65, 10, 10]], "distance": 1}));
+    let taken = before - volume(&mut s);
+    assert!((taken - (50.0 - 4.0 / 3.0)).abs() < 1e-6, "chamfered faces: {taken}");
     // Three edges meeting at the corner (30, 0, 10), set back 4 mm there.
     let corner =
         |x: f64| json!({"edges": [[x - 15.0, 0, 10], [x, 10, 10], [x, 0, 5]], "radius": 2, "setbacks": [{"vertex": [x, 0, 10], "distance": 4}]});

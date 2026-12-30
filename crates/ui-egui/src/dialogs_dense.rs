@@ -4399,6 +4399,37 @@ mod tests {
         h.app.run("solid.fillet", p).unwrap();
     }
 
+    /// The Chamfer dialog sends a picked face as the face, with the picked edges beside it, one command
+    /// per body; the feature opened again shows the face and sends it back (#43904).
+    #[test]
+    fn chamfer_keeps_a_picked_face_as_the_face() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        for (name, x) in [("A", 0), ("B", 50)] {
+            h.app.run("solid.box", json!({"corner":[x,0,0],"length":20,"width":20,"height":10,"operation":"new_body","body_name":name})).unwrap();
+        }
+        let top = |h: &Harness, x: f64| face_sel(&h.app.session, Vec3::new(x + 5.0, 5.0, 10.0)).unwrap();
+        let bottom_edge = edge_sel(&h.app.session, Vec3::new(10.0, 0.0, 0.0)).unwrap();
+        h.app.session.selection = vec![top(&h, 0.0), bottom_edge, top(&h, 50.0)];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(4);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let count = |p: &Value, k: &str| p.get(k).and_then(Value::as_array).map(Vec::len);
+        let sent: Vec<_> = commands.iter().map(|(c, p)| (c.as_str(), p["body"].as_str(), count(p, "faces"), count(p, "edges"))).collect();
+        assert_eq!(sent, [("solid.chamfer", Some("A"), Some(1), Some(1)), ("solid.chamfer", Some("B"), Some(1), None)], "{commands:?}");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+        h.app.run(&commands[1].0, commands[1].1.clone()).unwrap();
+        let f = h.app.session.doc.features.last().unwrap().clone();
+        assert!(matches!(&f.kind, FeatureKind::Chamfer { faces, edges, .. } if faces.len() == 1 && edges.is_empty()), "{:?}", f.kind);
+        h.app.edit_feature(f.id);
+        let items = h.app.dialog.as_ref().unwrap().items();
+        assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "B"), "{items:?}");
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let again = &commands[0].1["params"];
+        assert_eq!((count(again, "faces"), count(again, "edges")), (Some(1), None), "{again}");
+    }
+
     /// A 1° crease is not a smooth join: Fillet rounds it, so a face pick keeps it.
     #[test]
     fn a_face_pick_keeps_a_one_degree_crease() {

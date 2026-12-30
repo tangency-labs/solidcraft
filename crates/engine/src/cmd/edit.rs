@@ -3908,9 +3908,6 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             if to == BlendTarget::Fillet {
                 return Err("feature is already a fillet".into());
             }
-            if !faces.is_empty() {
-                return Err("cannot convert a fillet picked by faces to a chamfer".into());
-            }
             if !edge_radii.is_empty() {
                 return Err("cannot convert a fillet with per-edge radii to a chamfer".into());
             }
@@ -3943,6 +3940,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 BlendTarget::Fillet,
                 BlendTarget::Chamfer,
                 FeatureKind::Chamfer {
+                    faces: faces.clone(),
                     edges: edges.clone(),
                     distance: radius.clone(),
                     distance2,
@@ -3959,7 +3957,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
+        FeatureKind::Chamfer { faces, edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
@@ -3979,7 +3977,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 BlendTarget::Chamfer,
                 BlendTarget::Fillet,
                 FeatureKind::Fillet {
-                    faces: Vec::new(),
+                    faces: faces.clone(),
                     edges: edges.clone(),
                     radius: distance.clone(),
                     body: body.clone(),
@@ -4991,12 +4989,13 @@ fn only_constraints_changed(
 // exactly one input (or, moving later, the joined result). Never repick by proximity.
 fn blend_across_join(old: &Document, next: &mut Document, after: &solidcraft_doc::Model, from: usize, to: usize) -> Option<()> {
     let f = next.features.get_mut(to)?;
-    let (body, edges) = match &mut f.kind {
-        FeatureKind::Chamfer { body, edges, .. } | FeatureKind::Fillet { body, edges, .. } => (body, edges),
+    let (body, edges, faces) = match &mut f.kind {
+        FeatureKind::Chamfer { body, edges, faces, .. } | FeatureKind::Fillet { body, edges, faces, .. } => (body, edges, faces),
         _ => return None,
     };
     let owner = body.as_ref()?;
-    if edges.is_empty() || f.edge_names.len() != edges.len() || f.edge_names.iter().any(String::is_empty) {
+    let named = |picks: usize, names: &[String]| names.len() == picks && names.iter().all(|n| !n.is_empty());
+    if (edges.is_empty() && faces.is_empty()) || !named(edges.len(), &f.edge_names) || !named(faces.len(), &f.face_names) {
         return None;
     }
     let crossed = if to < from { old.features.get(to..from)? } else { old.features.get(from + 1..=to)? };
@@ -5017,7 +5016,9 @@ fn blend_across_join(old: &Document, next: &mut Document, after: &solidcraft_doc
         for candidate in candidates {
             let Some(b) = state.body(&candidate.0) else { continue };
             let names = solidcraft_doc::naming::edge_names(b);
-            if f.edge_names.iter().all(|n| names.iter().filter(|x| solidcraft_doc::naming::edge_called(b, x, n)).count() == 1) {
+            if f.edge_names.iter().all(|n| names.iter().filter(|x| solidcraft_doc::naming::edge_called(b, x, n)).count() == 1)
+                && f.face_names.iter().all(|n| solidcraft_doc::naming::face_called(b, n).is_some())
+            {
                 if found.is_some() {
                     return None;
                 }

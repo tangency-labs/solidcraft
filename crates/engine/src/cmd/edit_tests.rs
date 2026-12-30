@@ -6874,6 +6874,92 @@ fn face_fillet_keeps_body_identity_with_unrelated_bodies() {
     }
 }
 
+#[cfg(feature = "solidcore")]
+/// A chamfer of a picked face follows the face's edges (#43904): a hole moved before it gets its
+/// rim chamfered too, also after a new distance and in the reopened design.
+#[test]
+fn face_chamfer_takes_the_edges_a_hole_adds_to_the_face() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Block"}));
+    run(&mut s, "solid.chamfer", json!({"faces":[[5,5,20]],"body":"Block","distance":1,"name":"Bevel"}));
+    let volume = |s: &Session| s.model.state().body("Block").unwrap().body.volume_at(1e-3).unwrap();
+    // The top's rectangle shrinks by d at each side over the bevel's height d: what is left of that
+    // layer is the integral of (40 - 2t)(30 - 2t) from 0 to d.
+    let outer = |d: f64| 1200.0 * d - (1200.0 * d - 70.0 * d * d + 4.0 / 3.0 * d * d * d);
+    // At the rim of the hole of radius 4, the cone from radius 4 to 4 + d, less the hole.
+    let rim = |d: f64| PI * d / 3.0 * (16.0 + 4.0 * (4.0 + d) + (4.0 + d) * (4.0 + d)) - 16.0 * PI * d;
+    assert!((volume(&s) - (24000.0 - outer(1.0))).abs() < 1e-6, "{}", volume(&s));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 20]}, "name": "Hole Outline"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole Outline", "distance": -20, "operation": "cut", "name": "Bore"}));
+    let bored = 24000.0 - 320.0 * PI;
+    assert!((volume(&s) - (bored - outer(1.0))).abs() < 1e-6, "the hole after the chamfer keeps its sharp rim: {}", volume(&s));
+    let last = s.doc.features.len() - 1;
+    run(&mut s, "timeline.reorder", json!({"feature": "Bevel", "position": last}));
+    assert!((volume(&s) - (bored - outer(1.0) - rim(1.0))).abs() < 1e-6, "the rim is chamfered too: {}", volume(&s));
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"distance": "2"}}));
+    let want = bored - outer(2.0) - rim(2.0);
+    assert!((volume(&s) - want).abs() < 1e-6, "{} against {want}", volume(&s));
+    let bevel = s.doc.find_feature("Bevel").unwrap();
+    assert!(
+        matches!(&bevel.kind, solidcraft_doc::FeatureKind::Chamfer { faces, edges, .. } if faces.len() == 1 && edges.is_empty()),
+        "{:?}",
+        bevel.kind
+    );
+    assert!(!bevel.face_names.is_empty(), "the face pick has a persistent name");
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.find_feature("Bevel").unwrap().kind, bevel.kind);
+    // Converted to a fillet and back, it keeps the face it was picked by.
+    let kept = |s: &Session| {
+        let f = s.doc.find_feature("Bevel").unwrap();
+        (f.kind.face_points(), f.face_names.clone())
+    };
+    let was = kept(&s);
+    run(&mut s, "solid.convert_blend", json!({"feature": "Bevel", "target": "fillet"}));
+    assert_eq!(kept(&s), was);
+    assert!(volume(&s) > want, "a round of 2 mm takes less than a chamfer of 2 mm");
+    run(&mut s, "solid.convert_blend", json!({"feature": "Bevel", "target": "chamfer"}));
+    assert_eq!(kept(&s), was);
+    assert!((volume(&s) - want).abs() < 1e-6, "{} against {want}", volume(&s));
+}
+
+#[cfg(feature = "solidcore")]
+/// A picked face and an edge that is not on it go in one chamfer; an edge that is on it counts once.
+/// A pattern repeats what the face gave (#43904).
+#[test]
+fn face_chamfer_with_edges_and_in_a_pattern() {
+    let part = |params: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"A"}));
+        run(&mut s, "solid.box", json!({"corner":[100,0,0],"length":20,"width":20,"height":10,"body_name":"B"}));
+        run(&mut s, "solid.chamfer", params);
+        s
+    };
+    let volume = |s: &Session, b: &str| s.model.state().body(b).unwrap().body.volume_at(1e-3).unwrap();
+    let top = [[10, 0, 10], [20, 10, 10], [10, 20, 10], [0, 10, 10]];
+    let picked = part(json!({"faces":[[5,5,10]],"distance":1,"name":"Bevel"}));
+    // The integral of (20 - 2t)² over the bevel's height is 400 - 40 + 4/3.
+    let want = 4000.0 - 40.0 + 4.0 / 3.0;
+    assert!((volume(&picked, "A") - want).abs() < 1e-6, "{}", volume(&picked, "A"));
+    assert!((volume(&picked, "B") - 4000.0).abs() < 1e-6, "the other body stays");
+    let twice = part(json!({"faces":[[5,5,10]],"edges":[[10,0,10]],"body":"A","distance":1}));
+    assert!((volume(&twice, "A") - want).abs() < 1e-6, "{}", volume(&twice, "A"));
+    // A bottom edge of its own: a triangle of area 1/2 along 20 mm.
+    let more = part(json!({"faces":[[5,5,10]],"edges":[[10,0,0]],"body":"A","distance":1}));
+    assert!((volume(&more, "A") - (want - 10.0)).abs() < 1e-6, "{}", volume(&more, "A"));
+    for params in [json!({"faces":[[5,5,10]],"distance":1,"name":"Bevel"}), json!({"edges":top,"distance":1,"name":"Bevel"})] {
+        let mut s = part(params);
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Bevel"],"dir1":[1,0,0],"count1":2,"spacing1":100}));
+        assert!((volume(&s, "B") - want).abs() < 1e-6, "{}", volume(&s, "B"));
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"A"}));
+    let e = s.execute("solid.chamfer", &json!({"distance": 1})).unwrap_err().to_string();
+    assert!(e.contains("edges"), "neither faces nor edges: {e}");
+}
+
 #[test]
 fn mixed_face_fillet_replay_keeps_nominal_and_explicit_radii() {
     let mut s = Session::default();

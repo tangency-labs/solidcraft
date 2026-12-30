@@ -277,7 +277,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHAMFER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "edges: [[x,y,z] | {body, index}] ; ",
+            "edges?: [[x,y,z] | {body, index}], faces?: [point or face name] (chamfer each face's boundary edges); ",
             "distance: expr; ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is cut with it; false: exactly the picked edges); ",
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
@@ -5414,7 +5414,12 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
-    let picks = edge_points(s, p, cmd)?;
+    let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
+    let picks = match &face_picked {
+        Some(picked) => EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() },
+        None => edge_points(s, p, cmd)?,
+    };
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let (distance2, angle) = (optional_expr(p, "distance2", cmd)?, optional_expr(p, "angle", cmd)?);
@@ -5441,22 +5446,23 @@ fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
     }
     let picked_edges = picks.points.len();
-    let mut out = add_feature(
-        s,
-        p,
-        FeatureKind::Chamfer {
-            edges: picks.points.into_iter().map(Position).collect(),
-            distance,
-            distance2,
-            angle,
-            flip,
-            body: picks.body.map(BodyName::from),
-            tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
-            measure: solidcraft_doc::ChamferMeasure::NEW,
-            corner,
-            overflow,
-        },
-    )?;
+    let kind = FeatureKind::Chamfer {
+        faces: faces.into_iter().map(FacePick).collect(),
+        edges: picks.points.into_iter().map(Position).collect(),
+        distance,
+        distance2,
+        angle,
+        flip,
+        body: picks.body.map(BodyName::from),
+        tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
+        measure: solidcraft_doc::ChamferMeasure::NEW,
+        corner,
+        overflow,
+    };
+    let mut out = match &face_picked {
+        Some(picked) => add_face_feature(picked, s, p, kind)?,
+        None => add_feature(s, p, kind)?,
+    };
     tell_moved_picks(&mut out, &picks.moved, picked_edges);
     Ok(out)
 }

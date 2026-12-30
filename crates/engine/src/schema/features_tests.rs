@@ -331,6 +331,7 @@ fn schemas_and_the_key_check_agree() {
             "distance",
             "distance2",
             "edges",
+            "faces",
             "flip",
             "name",
             "overflow",
@@ -1236,7 +1237,9 @@ fn chamfer_check_takes_what_the_schema_allows() {
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": "round"}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "corner": 1}), false),
         (json!({"edges": [[0, 0, 0]]}), false),
-        (json!({"distance": 1}), false),
+        (json!({"faces": [[5, 5, 10]], "distance": 1}), true),
+        (json!({"faces": ["F1:top"], "edges": [[0, 0, 0]], "distance": 1}), true),
+        (json!({"faces": [], "distance": 1}), false),
         (json!({"edges": [], "distance": 1}), false),
         (json!({"edges": [[0, 0, 0]], "distance": true}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": true}), false),
@@ -1250,6 +1253,13 @@ fn chamfer_check_takes_what_the_schema_allows() {
         assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
         assert_eq!(conforms(schema, schema, &p), takes, "{p}");
     }
+    // Neither faces nor edges: the schema refuses it, and so does the command.
+    let none = json!({"distance": 1});
+    assert!(!conforms(schema, schema, &none));
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+    assert!(s.execute("solid.chamfer", &none).is_err());
+    assert_eq!(s.doc.features.len(), 1);
 }
 
 /// #12884: Chamfer replies with `FeatureResult`, with the keys it gave before, in each of its

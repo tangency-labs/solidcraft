@@ -1785,6 +1785,10 @@ pub enum FeatureKind {
         saved_radii: Vec<crate::SavedRadii>,
     },
     Chamfer {
+        /// Faces whose boundary edges are chamfered, found again on every replay
+        /// (`format/pending/chamfer-face-picks.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<FacePick>,
         edges: Vec<Position>,
         #[walk(length = "Distance")]
         distance: Expr,
