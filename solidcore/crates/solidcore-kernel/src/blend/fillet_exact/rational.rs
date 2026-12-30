@@ -61,6 +61,9 @@
 //!   their faces.
 //! - No recursion: the weight-positivity halving is the fork's work list (left half
 //!   first), at most 6 levels deep, as the fork bounds it.
+//! - **Halved where the net zigzags (not the fork, #40911).** The fork halves a segment only
+//!   for a weight that is not positive; a round whose net then doubles back on itself is
+//!   built again with the segments that do so halved as well.
 //! - **Nodal arithmetic.** The nodal quartic is constructed directly in Bernstein form
 //!   on each segment, from the cone direction's symmetric bilinear polar form. Its
 //!   homogeneous quartic is never expanded in powers and converted back: that lost
@@ -89,6 +92,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
 };
+use crate::surface::surface::assert_valid::{control_line_turns_back, fails_net_fold_test};
 use crate::surface::surface::Surface;
 
 /// The operation this module's failures name.
@@ -96,6 +100,9 @@ pub const OP: &str = "blend::fillet_exact::rational";
 
 /// The most spine segments a conic is cut into before the weights are made positive.
 pub const MAX_SPINE_SEGMENTS: f64 = 1.0e5;
+
+/// The most times a spine segment is halved to make its weights positive (the fork's bound).
+const MAX_HALVINGS: u32 = 6;
 
 /// `sm_Poly`: a polynomial by its Bernstein coefficients on `[0, 1]`.
 type Poly = Vec<f64>;
@@ -1245,17 +1252,84 @@ pub fn nodal_quartic(
 /// endpoint-weight normalization, bounded positive-weight subdivision and knot placement.
 /// All arithmetic and traversal orders are preserved from the original builder.
 ///
+/// Not upstream (#40911): a segment is cut only until its weights are positive, and a weight just
+/// above zero throws its control points, divided by it, far past their neighbours. The net then
+/// zigzags along the spine or across it and fails the surface check ([`fails_net_fold_test`]),
+/// though the surface it describes does not fold. The rows' weights carry the factor
+/// `1 + n0.n1` of the ball's arc, which all but vanishes where the arc nears half a turn. Such a
+/// round is built again with the segments whose nets turn back halved too
+/// ([`segment_net_turns_back`]), which brings the control points to the same surface. A round
+/// whose net passes is built once, as is one with no such segment, and one still refused after
+/// the halving stays as it was first built.
+///
 /// # Errors
 ///
 /// Those of the original construction: nonpositive or excessive weight ranges, invalid
-/// canonical data, a surface off its ball or supports, and curve/surface evaluations.
+/// canonical data, a surface off its ball or supports, and curve/surface evaluations. Those of
+/// the net's test.
 pub fn rational_spine_parts(
+    k: &Kernel,
+    blend: &ExactBlend,
+    segs: Vec<Segment>,
+    arc: bool,
+    tol: f64,
+) -> Result<FilletGeomParts> {
+    let (parts, turns_back) = spine_parts_cut(k, blend, segs.clone(), arc, tol, false)?;
+    // with no segment left to halve the second build would repeat the first
+    if !turns_back || !fails_net_fold_test(k, &parts.surface)? {
+        return Ok(parts);
+    }
+    match spine_parts_cut(k, blend, segs, arc, tol, true) {
+        Ok((cut, _)) if !fails_net_fold_test(k, &cut.surface)? => Ok(cut),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        _ => Ok(parts),
+    }
+}
+
+/// Whether the net of a segment's `rows` (homogeneous, of positive weights) turns back on
+/// itself, along the spine or across it, as the surface check reads a net.
+fn segment_net_turns_back(rows: &[VPoly], weights: &[Poly]) -> bool {
+    let deg = rows
+        .iter()
+        .flat_map(|x| &x.a)
+        .chain(weights)
+        .fold(0, |d, p| d.max(degree(p)));
+    let along: Vec<Vec<Point3>> = rows
+        .iter()
+        .zip(weights)
+        .map(|(x, w)| {
+            let [x0, x1, x2] = &x.a;
+            let [x0, x1, x2, w] = [x0, x1, x2, w].map(|p| elevate(p, deg));
+            (0..=deg)
+                .map(|i| {
+                    let wi = at(&w, i);
+                    Point3::new(at(&x0, i) / wi, at(&x1, i) / wi, at(&x2, i) / wi)
+                })
+                .collect()
+        })
+        .collect();
+    along.iter().any(|line| control_line_turns_back(line))
+        || (0..=deg).any(|i| {
+            let across: Vec<Point3> = along.iter().filter_map(|l| l.get(i).copied()).collect();
+            control_line_turns_back(&across)
+        })
+}
+
+/// [`rational_spine_parts`] with the segments halved until every weight is positive and, where
+/// `unfold`, also while a segment's net turns back on itself, at most [`MAX_HALVINGS`] times.
+/// Also whether a segment that could be halved once more turned back.
+///
+/// # Errors
+///
+/// Those of [`rational_spine_parts`].
+fn spine_parts_cut(
     k: &Kernel,
     blend: &ExactBlend,
     mut segs: Vec<Segment>,
     arc: bool,
     tol: f64,
-) -> Result<FilletGeomParts> {
+    unfold: bool,
+) -> Result<(FilletGeomParts, bool)> {
     let r = blend.radius;
     let [o0, o1] = blend.offsets;
     // each segment reparametrised (its weights times c^i) so that its end weights agree,
@@ -1312,6 +1386,7 @@ pub fn rational_spine_parts(
     let mut rows_x: Vec<Vec<VPoly>> = Vec::new();
     let mut rows_w: Vec<Vec<Poly>> = Vec::new();
     let mut done: Vec<Segment> = Vec::new();
+    let mut turned_back = false;
     for sg in &segs {
         let mut todo: VecDeque<(Segment, u32)> = VecDeque::new();
         todo.push_back((sg.clone(), 0));
@@ -1336,8 +1411,11 @@ pub fn rational_spine_parts(
                     all_positive = false;
                 }
             }
-            if !all_positive {
-                if depth >= 6 {
+            let turns_back =
+                all_positive && depth < MAX_HALVINGS && segment_net_turns_back(&sx, &swr);
+            turned_back |= turns_back;
+            if !all_positive || (unfold && turns_back) {
+                if depth >= MAX_HALVINGS {
                     let least = swr.iter().flatten().chain(ss.w.iter()).fold(
                         f64::INFINITY,
                         |least, &coefficient| {
@@ -1565,12 +1643,13 @@ pub fn rational_spine_parts(
             trim: None,
         })?
     };
-    Ok(FilletGeomParts {
+    let parts = FilletGeomParts {
         surface: round,
         rails,
         rail_intervals: rail_ivls,
         center_line: Some(Curve::from(spine)),
-    })
+    };
+    Ok((parts, turned_back))
 }
 
 /// Balances the weights of a round's `nseg` Bézier segments of degree `deg` in u (`nv`
@@ -1811,6 +1890,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let kc =
                 plane_section(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0), &q).unwrap();
@@ -2026,6 +2106,7 @@ mod tests {
             angle: PI / 4.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let normal = Vec3::new(1.0, 0.0, 1.0).unitize().unwrap();
         let near = det::powi(2.0_f64, -26);
@@ -2054,6 +2135,7 @@ mod tests {
                 angle: cone_angle,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let plane_normal = Vec3::new(det::cos(alpha), det::sin(alpha), 0.0)
                 .unitize()
@@ -2067,6 +2149,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let conic = plane_section(plane_point, plane_normal, &cone).unwrap();
             assert_eq!(conic.kind, ConicKind::Parabola, "deg={deg}");
@@ -2169,6 +2252,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let cone = BlendQuadric {
                 kind: QuadricKind::Cone,
@@ -2178,6 +2262,7 @@ mod tests {
                 angle: 0.3,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             for (q, radius) in [(cylinder, 4.0), (cone, 5.0 * det::tan(0.3_f64))] {
                 let kc = plane_section(plane_point, normal, &q).unwrap();
@@ -2216,6 +2301,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let normal = Vec3::new(0.0, 1.0, 0.0);
         for ball in [0.3, 0.966, 1.4] {
@@ -2257,6 +2343,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let q = face.offset(-0.3, 1e-12);
         let (at, normal) = (Point3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 1.0, 0.0));
@@ -2321,6 +2408,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let missed = plane_section(
             Point3::new(0.0, 0.0, 10.0),
@@ -2518,6 +2606,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let a = cyl(Point3::ZERO, Vec3::new(0.0, 0.0, 1.0), 3.5);
         let b = cyl(Point3::new(0.0, 2.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 1.5);
@@ -2589,6 +2678,7 @@ mod tests {
                     angle: 0.0,
                     side: 1.0,
                     tube: 0.0,
+                    level: None,
                 };
                 for (r, rho) in [(3.5, 1.5), (7.0, 1.0)] {
                     let a = cylinder(origin, Vec3::new(0.0, 0.0, 1.0), r * size);
@@ -2969,6 +3059,7 @@ mod tests {
             angle: PI / 6.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let plane = BlendQuadric {
             kind: QuadricKind::Plane,
@@ -2978,6 +3069,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let at = |z: f64| {
             let x = -1.0 + z * sb / cb;

@@ -3,16 +3,16 @@
 //! A newer format number, or a change the file names that this build doesn't have, says a newer
 //! build saved the file ([`crate::Family::newer`]). It may use nothing this build lacks, so the app
 //! reads it as usual. When part of it can't be read, that part stays out of the way and the rest
-//! opens: the app reads the elements of its lists it can ([`NewerFile::keep_element`]), then any
-//! other top-level section it can't read is left out whole ([`leave_out_unreadable`],
-//! [`read_around`]), and a field it doesn't know, which typed reading would drop, is noticed by
-//! comparing the file with what was read ([`NewerFile::compare`]).
+//! opens: the app reads the elements of its lists it can ([`NewerFile::keep_element`],
+//! [`NewerFile::keep_record`]), then any other top-level section it can't read is left out whole
+//! ([`leave_out_unreadable`], [`read_around`]), and a field it doesn't know, which typed reading
+//! would drop, is noticed by comparing the file with what was read ([`NewerFile::compare`]).
 //!
 //! All of these are named in [`NewerFile::not_understood`] and go back into the file when it is
 //! saved ([`NewerFile::restore_into`]), as they came. What can't be put back because the file was
 //! changed around it is what `restore_into` returns.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -51,6 +51,8 @@ pub struct NewerFile {
     sections: Vec<Section>,
     /// Elements left out of a top-level list: its key and the element.
     elements: Vec<(String, Value)>,
+    /// Records left out of a top-level list that tells its records apart by `id`.
+    records: Vec<Record>,
     /// The parts of a container this build has no use for: name and bytes. A blob only one of the
     /// kept pieces refers to is one of them.
     pub parts: Vec<(String, Arc<[u8]>)>,
@@ -67,6 +69,15 @@ struct Section {
     empty: Option<Value>,
 }
 
+/// A record left out of a top-level list.
+#[derive(Clone, Debug, PartialEq)]
+struct Record {
+    key: String,
+    /// Its place in the file's list.
+    at: usize,
+    value: Value,
+}
+
 /// The fields of a record that typed reading dropped.
 #[derive(Clone, Debug, PartialEq)]
 enum Kept {
@@ -80,6 +91,8 @@ enum Kept {
 enum Anchor {
     Id(u64),
     Name(String),
+    /// The curve a sketch's equation record places: it has no id or name of its own.
+    Curve(String),
     /// Its place, good only while the list keeps its length.
     Index {
         at: usize,
@@ -133,6 +146,24 @@ impl NewerFile {
         !self.parts.is_empty()
     }
 
+    /// Non-default fields preserved under a top-level key, even if the list of notices
+    /// was truncated. A newer format number alone says nothing about unread inputs.
+    pub fn any_unread_field_in(&self, key: &str, test: impl Fn(&Value) -> bool) -> bool {
+        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.get(key).is_some_and(|k| unread_field(k, &test)))
+    }
+
+    /// The id of the first kept unread field in the list `key` whose record is still in the
+    /// design according to `live`. Records are matched by their `id` anchor; one without an id
+    /// does not count.
+    pub fn unread_live_field_owner(&self, key: &str, live: impl Fn(u64) -> bool, test: impl Fn(&Value) -> bool) -> Option<u64> {
+        let Some(Kept::Fields(fields)) = &self.kept else { return None };
+        let Some(Kept::Items(items)) = fields.get(key) else { return None };
+        items.iter().find_map(|(anchor, kept)| match anchor {
+            Anchor::Id(id) if live(*id) && unread_field(kept, &test) => Some(*id),
+            _ => None,
+        })
+    }
+
     /// Give `found` every string anything kept back holds, at any depth (a blob's name in a
     /// container is one). One walk answers for every name at once.
     pub fn strings(&self, found: &mut impl FnMut(&str)) {
@@ -148,6 +179,34 @@ impl NewerFile {
         }
         self.sections.iter().for_each(|s| strings_in(&s.value, found));
         self.elements.iter().for_each(|(_, v)| strings_in(v, found));
+        self.records.iter().for_each(|r| strings_in(&r.value, found));
+    }
+
+    /// Give `found` every string anything kept back holds and the name of every field in it, at any
+    /// depth: some records are kept under a name the user gave.
+    pub fn texts(&self, found: &mut impl FnMut(&str)) {
+        fn kept(k: &Kept, found: &mut impl FnMut(&str)) {
+            match k {
+                Kept::Field(v) => texts_in(v, found),
+                Kept::Fields(m) => m.iter().for_each(|(name, x)| {
+                    found(name);
+                    kept(x, found);
+                }),
+                Kept::Items(l) => l.iter().for_each(|(of, x)| {
+                    // (what an element of that name lost goes to a new one that takes its name)
+                    if let Anchor::Name(name) = of {
+                        found(name);
+                    }
+                    kept(x, found);
+                }),
+            }
+        }
+        if let Some(k) = &self.kept {
+            kept(k, found);
+        }
+        let sections = self.sections.iter().map(|s| &s.value);
+        let left_out = self.elements.iter().map(|(_, v)| v).chain(self.records.iter().map(|r| &r.value));
+        sections.chain(left_out).for_each(|v| texts_in(v, found));
     }
 
     /// Say that a section the reader couldn't finish reading is left out. `empty` is what the
@@ -162,6 +221,19 @@ impl NewerFile {
     pub fn keep_element(&mut self, key: &str, element: Value, note: String) {
         self.not_understood.push(note);
         self.elements.push((key.into(), element));
+    }
+
+    /// [`NewerFile::keep_element`] for a list whose records are told apart by `id` and may share a
+    /// name. `at` is the record's place in the file's list ([`NewerFile::left_out`]).
+    pub fn keep_record(&mut self, key: &str, at: usize, record: Value, note: String) {
+        self.not_understood.push(note);
+        self.records.push(Record { key: key.into(), at, value: record });
+    }
+
+    /// The places in the file's list `key` of the records left out of it
+    /// ([`NewerFile::keep_record`]): what was read of the list is the others, in order.
+    pub fn left_out(&self, key: &str) -> BTreeSet<usize> {
+        self.records.iter().filter(|r| r.key == key).map(|r| r.at).collect()
     }
 
     /// Compare the file as it reads (`file`, after the same upgrade as what was read) with what was
@@ -195,16 +267,19 @@ impl NewerFile {
                     put.named.add(format_args!("section `{}`, replaced by what was edited here", section.key));
                 }
             }
-            // The names in each list that elements go back into, made the first time and grown with
-            // each element put back, so the list isn't looked through again for each element.
-            let mut names: HashMap<&str, HashSet<Value>> = HashMap::new();
-            for (key, element) in &self.elements {
+            // What tells the elements of each list apart (`name`, or `id` for a record), for each
+            // list that elements go back into, made the first time and grown with each element put
+            // back, so the list isn't looked through again for each element.
+            let mut tags: HashMap<(&str, &str), HashSet<Value>> = HashMap::new();
+            let elements = self.elements.iter().map(|(key, element)| (key, element, "name"));
+            for (key, element, by) in elements.chain(self.records.iter().map(|r| (&r.key, &r.value, "id"))) {
                 let name = element.get("name");
+                let tag = element.get(by);
                 let back = match top.entry(key.clone()).or_insert_with(|| json!([])) {
                     Value::Array(list) => {
-                        let taken = names.entry(key.as_str()).or_insert_with(|| list.iter().filter_map(|x| x.get("name")).cloned().collect());
-                        // One whose name the list has already stays out.
-                        let free = name.is_none_or(|name| taken.insert(name.clone()));
+                        let taken = tags.entry((key.as_str(), by)).or_insert_with(|| list.iter().filter_map(|x| x.get(by)).cloned().collect());
+                        // One whose name (or id) the list has already stays out.
+                        let free = tag.is_none_or(|tag| taken.insert(tag.clone()));
                         if free {
                             list.push(element.clone());
                         }
@@ -228,6 +303,19 @@ pub fn strings_in(v: &Value, found: &mut impl FnMut(&str)) {
         Value::String(s) => found(s),
         Value::Array(a) => a.iter().for_each(|x| strings_in(x, found)),
         Value::Object(o) => o.values().for_each(|x| strings_in(x, found)),
+        _ => {}
+    }
+}
+
+/// Give `found` every string in `v` and every field's name, at any depth.
+fn texts_in(v: &Value, found: &mut impl FnMut(&str)) {
+    match v {
+        Value::String(s) => found(s),
+        Value::Array(a) => a.iter().for_each(|x| texts_in(x, found)),
+        Value::Object(o) => o.iter().for_each(|(name, x)| {
+            found(name);
+            texts_in(x, found);
+        }),
         _ => {}
     }
 }
@@ -315,6 +403,15 @@ pub fn looks_default(v: &Value) -> bool {
     }
 }
 
+/// A kept field value or its kept children passes `test`.
+fn unread_field(kept: &Kept, test: &impl Fn(&Value) -> bool) -> bool {
+    match kept {
+        Kept::Field(value) => !looks_default(value) && test(value),
+        Kept::Fields(fields) => fields.values().any(|k| unread_field(k, test)),
+        Kept::Items(items) => items.iter().any(|(_, k)| unread_field(k, test)),
+    }
+}
+
 /// A comparison of a file with what was read of it ([`NewerFile::compare`]).
 struct Compare<'c> {
     placeholder_tag: &'c str,
@@ -366,8 +463,11 @@ fn vanished(raw: &Value, known: &Value, path: &Path<'_>, walk: &mut Compare<'_>)
             // Taken when an element looks for its partner by id or name ([`Lists::find`]).
             let mut partners = None;
             let mut items = Vec::new();
+            // Editing a 3D equation curve moves its record to the end of the list.
+            let by_curve = matches!(path.last, Some((_, Step::Key("equations"))));
             for (at, element) in raw.iter().enumerate() {
-                let anchor = anchor_of(element).unwrap_or(Anchor::Index { at, of: raw.len() });
+                let curve = || by_curve.then(|| curve_of(element)).flatten().map(|curve| Anchor::Curve(curve.to_string()));
+                let anchor = anchor_of(element).or_else(curve).unwrap_or(Anchor::Index { at, of: raw.len() });
                 let Some(partner) = walk.lists.find(&mut partners, known, &anchor).and_then(|place| known.get(place)) else { continue };
                 let step = match (element.get("name").and_then(Value::as_str), &anchor) {
                     (Some(name), _) => Step::Name(name),
@@ -392,18 +492,28 @@ fn anchor_of(element: &Value) -> Option<Anchor> {
     element.get("name").and_then(Value::as_str).map(|name| Anchor::Name(name.to_string()))
 }
 
-/// Where in a list the first element with each id, and the first with each name, is. [`Lists`]
+/// The curve an equation record places: in the record, or in its `degrees` wrapper. The record's
+/// own comes first: on a record without the wrapper, a `degrees` field is a newer build's.
+fn curve_of(element: &Value) -> Option<&str> {
+    element.get("curve").or_else(|| element.get("degrees")?.get("curve")).and_then(Value::as_str)
+}
+
+/// Where in a list the first element with each id, name and equation curve is. [`Lists`]
 /// makes it the first time an element looks in a long list by id or name, so the list isn't
 /// looked through from the start for each element that looks for its partner there.
 struct Partners {
     ids: HashMap<u64, usize>,
     names: HashMap<String, usize>,
+    curves: HashMap<String, usize>,
 }
 
 impl Partners {
     fn of(list: &[Value]) -> Partners {
-        let mut partners = Partners { ids: HashMap::new(), names: HashMap::new() };
+        let mut partners = Partners { ids: HashMap::new(), names: HashMap::new(), curves: HashMap::new() };
         for (at, element) in list.iter().enumerate() {
+            if let Some(curve) = curve_of(element) {
+                partners.curves.entry(curve.to_string()).or_insert(at);
+            }
             partners.add(at, element.get("id").and_then(Value::as_u64), element.get("name").and_then(Value::as_str));
         }
         partners
@@ -459,6 +569,8 @@ impl Lists {
             Anchor::Name(name) if list.len() <= SEARCHED_LEN => {
                 list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str()))
             }
+            Anchor::Curve(curve) if list.len() <= SEARCHED_LEN => list.iter().position(|x| curve_of(x) == Some(curve.as_str())),
+            Anchor::Curve(curve) => partners.get_or_insert_with(|| self.take(list)).curves.get(curve).copied(),
             Anchor::Id(id) => partners.get_or_insert_with(|| self.take(list)).ids.get(id).copied(),
             Anchor::Name(name) => partners.get_or_insert_with(|| self.take(list)).names.get(name).copied(),
         }
