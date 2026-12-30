@@ -47,11 +47,11 @@ fn end_moved(d: f64) -> Session {
     s
 }
 
-/// The end of a bent sheet, picked on its flat, is three walls: the flat's, the bend's and the
-/// flange's. Moved in, all three are at the new place and keep their names, so a later pick finds
-/// them. The sheet is built again from its outline then, whose moved line is no line of the sketch.
+/// The end of a bent sheet, picked on its flat, is one face across the flat, the bend and the flange.
+/// Moved in or out, it is one face at the new place and keeps its name, so a later pick finds it.
+/// SolidCraft 0.77.0 gives the same face and name for all three moves.
 #[test]
-fn the_walls_of_a_bent_sheets_end_moved_in_keep_their_names() {
+fn the_end_of_a_bent_sheet_stays_one_face_with_its_name_when_moved() {
     let walls = |s: &mut Session, x: f64| {
         let faces = run(s, "model.select", json!({"kind": "face", "type": "plane"}));
         let at_end = faces["matches"].as_array().unwrap().iter().filter(|f| (f["point"][0].as_f64().unwrap() - x).abs() < 1e-6);
@@ -59,8 +59,8 @@ fn the_walls_of_a_bent_sheets_end_moved_in_keep_their_names() {
         names.sort();
         names
     };
-    let named = ["F2:side:l2", "F3:bend.end0:F2:side:l1", "F3:end0:F2:side:l1"].map(|n| (n.to_owned(), true));
-    for d in [-1.0, -0.1] {
+    let named = [("F2:side:l2".to_owned(), true)];
+    for d in [-1.0, -0.1, 1.0] {
         assert_eq!(walls(&mut end_moved(d), 80.0 + d), named, "moved {d}");
     }
 }
