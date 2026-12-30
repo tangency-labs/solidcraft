@@ -58,7 +58,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("airfoil")
         .contract(&INSERT_AIRFOIL_CONTRACT)
         .output(output_schema_for::<AirfoilInserted>)
-        .params(concat!("path | text: airfoil coordinates (.dat, Selig or Lednicer, told apart by content; format?: \"selig\" | \"lednicer\" overrides); chord: mm (> 0); pivot?: share of the chord that `at` places and `angle` turns about (0 leading edge, 0.25 quarter chord, 1 trailing edge; default 0); at?: [x,y] mm (default [0,0]); angle?: degrees, counter-clockwise about the pivot; flip?: bool, mirror across the chord line; tolerance?: mm within which points join (default 0.0001; a trailing edge within it is closed, else a line closes it); plane?: (when no sketch is active, a new sketch on it; default XY); name?: the new sketch's name. One fit point spline through every point; replies with the point count, the trailing edge's gap, the largest deviation of merged points and the largest bulge of the spline between points", created_doc!())),
+        .params(concat!("path | text: airfoil coordinates (.dat, Selig or Lednicer, told apart by content; format?: \"selig\" | \"lednicer\" overrides) | naca: the number of a NACA 4- or 5-digit section, as text (\"2412\", \"23012\"; sharp?: bool, close its trailing edge to a point); chord: mm (> 0); pivot?: share of the chord that `at` places and `angle` turns about (0 leading edge, 0.25 quarter chord, 1 trailing edge; default 0); at?: [x,y] mm (default [0,0]); angle?: degrees, counter-clockwise about the pivot; flip?: bool, mirror across the chord line; tolerance?: mm within which points join (default 0.0001; a trailing edge within it is closed, else a line closes it); plane?: (when no sketch is active, a new sketch on it; default XY); name?: the new sketch's name. One fit point spline through every point; replies with the point count, the trailing edge's gap, the largest deviation of merged points and the largest bulge of the spline between points", created_doc!())),
     CommandSpec::new("sketch.drawing_bounds", "Drawing Size", crate::checked!("sketch.drawing_bounds", drawing_bounds))
         .icon("svg")
         .noundo().read_only()
@@ -1237,11 +1237,24 @@ fn placement(pivot: Vec2, scale: Vec2, angle: f64, offset: Vec2) -> impl Fn(Vec2
     }
 }
 
-/// Insert an airfoil coordinate file as one fit point spline through its points, at the chord
-/// given, with a line across an open trailing edge (#14202).
+/// Insert an airfoil as one fit point spline through the points of its coordinate file, or of the
+/// NACA section its number stands for (#15529), at the chord given, with a line across an open
+/// trailing edge (#14202).
 fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.insert_airfoil";
-    let text = airfoil_text(p, cmd)?;
+    let naca = match p.get("naca").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) if ["text", "path"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) => {
+            return Err(bad(cmd, "give `naca` or a file (`path` or `text`), not both"));
+        }
+        Some(v) => Some(v.as_str().ok_or_else(|| bad(cmd, "`naca` must be text, such as \"2412\""))?),
+    };
+    let sharp = match p.get("sharp").filter(|v| !v.is_null()) {
+        None => false,
+        Some(_) if naca.is_none() => return Err(bad(cmd, "`sharp` goes with `naca`")),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`sharp` must be true or false"))?,
+    };
+    let text = if naca.is_none() { airfoil_text(p, cmd)? } else { String::new() };
     let chord = p
         .get("chord")
         .and_then(Value::as_f64)
@@ -1268,7 +1281,11 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, MAX_JOIN_MM);
     let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
-    let airfoil = solidcraft_io::read_airfoil(&text, format).map_err(|e| airfoil_error(p, e.to_string()))?;
+    let airfoil = match naca {
+        Some(number) => solidcraft_io::naca_airfoil(number, sharp),
+        None => solidcraft_io::read_airfoil(&text, format),
+    }
+    .map_err(|e| airfoil_error(p, e.to_string()))?;
     if airfoil.points.len() > solidcraft_sketch::MAX_SPLINE_POINTS {
         return Err(airfoil_error(p, format!("{} points; a spline takes at most {}", airfoil.points.len(), solidcraft_sketch::MAX_SPLINE_POINTS)));
     }
@@ -1336,7 +1353,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
             created_sketch: created,
             curves: curves.len(),
             name: airfoil.name,
-            format: airfoil.format.name().to_string(),
+            format: if naca.is_some() { "naca" } else { airfoil.format.name() }.to_string(),
             points: airfoil.points.len(),
             merged,
             trailing_edge: if closed { "closed" } else { "open" }.to_string(),
@@ -4034,6 +4051,44 @@ EOF
         s.execute("solid.extrude", &json!({"distance": 10})).unwrap();
         let v = total_volume(&s);
         assert!((v - 8221.0).abs() < 2.5e-3 * 8221.0, "volume {v} vs 8221.0");
+    }
+
+    /// #15529: a section drawn from its NACA number. 0012 has the area of the thickness formula, and
+    /// a camber line leaves the area of a thin section nearly as it was; extruded, both are solids.
+    #[test]
+    fn a_naca_number_draws_its_section() {
+        for (number, sharp, curves) in [("0012", false, 2), ("0012", true, 1), ("NACA 2412", false, 2), ("23012", true, 1), ("24112", false, 2)] {
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_airfoil", &json!({"naca": number, "sharp": sharp, "chord": 100})).unwrap();
+            assert_eq!((&r["format"], &r["curves"], &r["merged"]), (&json!("naca"), &json!(curves), &json!(0)), "{r}");
+            assert_eq!(r["name"], format!("NACA {}", number.trim_start_matches("NACA ")), "{r}");
+            assert_eq!(r["trailing_edge"], if sharp { "closed" } else { "open" }, "{r}");
+            assert!((r["te_gap"].as_f64().unwrap() - if sharp { 0.0 } else { 0.252 }).abs() < 1e-9, "{r}");
+            let areas = profile_areas(&s, r["sketch"].as_u64().unwrap());
+            let expected = naca_00_area(0.12, 100.0, sharp);
+            assert_eq!(areas.len(), 1, "{number}: {areas:?}");
+            assert!((areas[0] - expected).abs() < 3e-3 * expected, "{number}: area {} vs {expected}", areas[0]);
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"distance": 10})).unwrap();
+            let v = total_volume(&s);
+            assert!((v - 10.0 * areas[0]).abs() < 1e-3 * v, "{number}: volume {v} vs {}", 10.0 * areas[0]);
+        }
+    }
+
+    #[test]
+    fn a_naca_number_is_refused_with_the_reason() {
+        for (p, why) in [
+            (json!({"naca": "2612345", "chord": 100}), "airfoil: a NACA number has 4 or 5 digits, such as 2412 or 23012"),
+            (json!({"naca": "26012", "chord": 100}), "airfoil: the second digit of a 5-digit number is 1 to 5"),
+            (json!({"naca": "2412", "path": "a.dat", "chord": 100}), "give `naca` or a file (`path` or `text`), not both"),
+            (json!({"naca": "2412", "text": "x", "chord": 100}), "give `naca` or a file (`path` or `text`), not both"),
+            (json!({"text": "x", "sharp": true, "chord": 100}), "`sharp` goes with `naca`"),
+        ] {
+            let mut s = Session::default();
+            let e = s.execute("sketch.insert_airfoil", &p).unwrap_err().to_string();
+            assert!(e.contains(why), "{p}: {e}");
+            assert!(s.active_sketch.is_none(), "{p}: a refusal adds no sketch");
+        }
     }
 
     /// #14202: two sections, 100 mm and 60 mm chords 300 mm apart, loft to the volume of the

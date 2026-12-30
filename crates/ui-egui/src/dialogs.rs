@@ -7639,6 +7639,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             // A sheet too thin for the hardware, a size the table lacks: what to change, not a failure
             // of the design, so there is nothing to report.
             render_region(ui, [Field::content("hardware_refusal", Content::Error(&shown_error(&error)))])
+        } else if matches!(&d.kind, Kind::InsertAirfoil(a) if crate::dialogs_insert_airfoil::number_refusal(a).is_some_and(|why| why == error)) {
+            // Said under the number already, and nothing to report (#15529).
+            render_region(ui, Vec::new())
         } else {
             // A fillet's refusal reads in plain words, or not at all where its Setback field already
             // says what is wrong; the kernel's own text stays in the hover text, Copy Details and the

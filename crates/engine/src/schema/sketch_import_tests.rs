@@ -64,7 +64,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<InsertSvgParams>(), &svg);
     assert_keys(
         input_schema_for::<InsertAirfoilParams>(),
-        &["angle", "at", "chord", "flip", "format", "name", "path", "pivot", "plane", "sketch", "text", "tolerance"],
+        &["angle", "at", "chord", "flip", "format", "naca", "name", "path", "pivot", "plane", "sharp", "sketch", "text", "tolerance"],
     );
     assert_keys(input_schema_for::<ExportDxfParams>(), &["curves", "join", "layer", "layers", "path", "sketch", "units"]);
     assert_keys(input_schema_for::<DrawingBoundsParams>(), &["dpi", "fit", "format", "path", "text"]);
@@ -233,6 +233,8 @@ fn the_types_read_like_the_handler() {
     let airfoil = |p: Value| serde_json::from_value::<InsertAirfoilParams>(p).is_ok();
     let airfoil_issues = |p: Value| crate::schema::issues("sketch.insert_airfoil", &p).into_iter().map(|i| i.message).collect::<Vec<_>>();
     assert!(airfoil(json!({"text": "x", "chord": 100})) && airfoil(json!({"path": "a.dat", "chord": 0.5})));
+    assert!(airfoil(json!({"naca": "2412", "chord": 100})) && airfoil(json!({"naca": "23012", "sharp": true, "chord": 100})));
+    assert!(!airfoil(json!({"naca": 2412, "chord": 100})) && !airfoil(json!({"naca": "2412", "sharp": 1, "chord": 100})));
     assert!(airfoil(json!({"text": "x", "path": 5, "chord": 100})) && airfoil(json!({"text": "x", "path": "", "chord": 100})));
     assert!(airfoil(
         json!({"text": "x", "chord": 100, "pivot": -0.5, "at": [1, 2], "angle": -3, "flip": true, "tolerance": 0.01, "format": "Lednicer"})

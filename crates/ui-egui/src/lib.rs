@@ -4398,11 +4398,8 @@ impl SolveApp {
         }
         // The picked section is placed (chord, pivot, position, angle, previewed) before OK adds it.
         if id == "sketch.insert_airfoil" {
-            self.pick_file(tr!("insert_airfoil.filter"), &["dat"], |app, path| {
-                if let Some(path) = path {
-                    dialogs_insert_airfoil::open(app, path);
-                }
-            });
+            // Closing the file dialog leaves a NACA section, drawn from its number.
+            self.pick_file(tr!("insert_airfoil.filter"), &["dat"], dialogs_insert_airfoil::open);
             return;
         }
         // The picked drawing is placed (position and scale, previewed) before OK adds it.

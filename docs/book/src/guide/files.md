@@ -629,7 +629,15 @@ refuses with the file's name and line, and never reads a placeholder as 0.
 The reply says what came in: the name, the layout, the point count, whether the trailing edge is
 open or closed and its gap, how far at most a merged point is from the curve (0 unless points
 merged within the tolerance), and how far at most the spline bows from the straight lines between
-the file points, which shows an overshoot at the nose as a number. A sketch per section and a loft between them make a
+the file points, which shows an overshoot at the nose as a number.
+
+A **NACA 4- or 5-digit section** needs no file: give its number instead, as `naca` ("2412", "23012",
+or "23112" with a reflexed camber line). In the window, **Insert Airfoil** asks for a file first;
+close that dialog to type the number, or type it over a picked file. The section is drawn from the
+published formulas as 81 points, closest together at the nose. Its trailing edge is open by 2.1 % of
+the thickness, as published, unless **Sharp trailing edge** (`sharp`) brings both sides to one point.
+
+A sketch per section and a loft between them make a
 wing. `angle` turns counter-clockwise in the sketch plane, so on the planes below, whose sketch `y`
 points up (+Z), a positive angle lowers the leading edge: the usual washout at the tip.
 

@@ -449,6 +449,15 @@ pub struct InsertAirfoilKeys {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "path_schema")]
     pub path: Option<DrawingPath>,
+    /// In place of a file: the number of a NACA 4- or 5-digit section, as text, "2412" or "23012",
+    /// with or without "NACA" before it. A third digit of 1 in a 5-digit number is a reflexed
+    /// camber line. Refused next to `path` or `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naca: Option<String>,
+    /// With `naca`: `true` closes the trailing edge to a point (the last factor of the thickness
+    /// formula is 0.1036, not 0.1015). Default: false, open as published, by 2.1 % of the thickness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharp: Option<bool>,
     /// The chord in mm, above 0: the file's `x` from 0 to 1 becomes 0 to `chord`.
     #[schemars(with = "PositiveMm")]
     pub chord: PositiveMm,
@@ -494,7 +503,7 @@ pub struct InsertAirfoilKeys {
 /// Insert an airfoil coordinate file (`.dat`, Selig or Lednicer) into a sketch as one fit point
 /// spline through every point of the file, at the chord given, with a line across an open
 /// trailing edge: into the active sketch, or a new one when none is being edited. Give the file as
-/// `path` or as `text`. One undo step.
+/// `path` or as `text`, or a NACA section's number as `naca`. One undo step.
 #[derive(Debug)]
 pub struct InsertAirfoilParams(pub InsertAirfoilKeys);
 
@@ -521,14 +530,17 @@ impl JsonSchema for InsertAirfoilParams {
     }
 }
 
-const INSERT_AIRFOIL: &str = "Insert an airfoil coordinate file (.dat, Selig or Lednicer) into a sketch as one fit point spline through every point of the file, at the chord given, with a line across an open trailing edge: the active sketch, or a new one when none is being edited. Give the file as `path` or as `text`. One undo step.";
+const INSERT_AIRFOIL: &str = "Insert an airfoil coordinate file (.dat, Selig or Lednicer) into a sketch as one fit point spline through every point of the file, at the chord given, with a line across an open trailing edge: the active sketch, or a new one when none is being edited. Give the file as `path` or as `text`, or a NACA section's number as `naca`. One undo step.";
 
-/// The command needs `path` or `text`; the handler says so when both are left out. A `path` it
+/// The command needs `path`, `text` or `naca`; the handler says so when all are left out. A `path` it
 /// reads (no `text`) is not blank and under 4096 bytes (`maxLength` counts characters, so 4095 is
 /// as close as the schema gets).
 fn airfoil_source_required(schema: &mut Schema) {
     let read_path = serde_json::json!({"type": "string", "maxLength": 4095, "pattern": not_blank_pattern()});
-    schema.insert("anyOf".into(), serde_json::json!([{"required": ["text"]}, {"required": ["path"], "properties": {"path": read_path}}]));
+    schema.insert(
+        "anyOf".into(),
+        serde_json::json!([{"required": ["text"]}, {"required": ["path"], "properties": {"path": read_path}}, {"required": ["naca"]}]),
+    );
 }
 
 /// An airfoil file's text, as the handler reads it: at most 1 MiB, or its refusal.
@@ -621,11 +633,12 @@ pub struct AirfoilInserted {
     pub created_sketch: Option<u64>,
     /// How many curves were added: the spline, and a line across an open trailing edge.
     pub curves: usize,
-    /// The name line of the file (empty when it has none).
+    /// The name line of the file (empty when it has none), or "NACA" and the number.
     pub name: String,
-    /// The layout the file was read as: "selig" or "lednicer".
+    /// The layout the file was read as: "selig" or "lednicer"; "naca" for a section drawn from its
+    /// number.
     pub format: String,
-    /// How many points the file gave, a point written twice in a row counted once.
+    /// How many points the file gave (or the section was drawn with), a point written twice in a row counted once.
     pub points: usize,
     /// How many of those became one sketch point with the point before them (within
     /// `tolerance`), so the spline passes near, not through, them.

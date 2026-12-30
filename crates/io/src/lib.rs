@@ -121,6 +121,7 @@ pub mod markups;
 pub mod mjcf;
 #[cfg(test)]
 mod mutate;
+mod naca;
 mod native_cad;
 pub use native_cad::CadmpegOptions;
 pub use native_cad::CouplingForm;
@@ -332,6 +333,7 @@ pub use kicad_in::parse_kicad_board_with;
 pub use kicad_in::read_kicad;
 mod obj;
 pub use mjcf::{MjcfOptions, MjcfPackage, mjcf, mjcf_with};
+pub use naca::naca_airfoil;
 pub use obj::read_obj;
 pub use sdf::MeshUris;
 pub use sdf::SdfDecal;
