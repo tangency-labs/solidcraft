@@ -41893,6 +41893,18 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
+/// Whether a kernel other than solidcore holds `body`: solidcore builds no size to compare with there.
+fn held_elsewhere(body: &kernel::Body) -> bool {
+    body.held_body().is_some_and(|held| held.backend().0 != kernel::api::route::SOLIDCORE)
+}
+
+/// The refusal of a chamfer as too large by the kernel that holds the body ([`held_elsewhere`]), with
+/// the size it names. The size comes without its kind, and is worded as a radius on the way here
+/// ([`kernel::api::BackendError::TooLarge`]): a chamfer has a distance.
+fn too_large_elsewhere(why: &str) -> kernel::KernelError {
+    kernel::KernelError::TooLarge(why.replace("the largest radius that fits is ", "the largest distance that fits is "))
+}
+
 /// A chamfer, equal or by its second distance or angle, its first distance along the face `first`
 /// says.
 fn chamfer_with(
@@ -41912,6 +41924,7 @@ fn chamfer_with(
     };
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
+            Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend as an operation instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
@@ -41973,6 +41986,7 @@ fn chamfer_with(
             other => other?,
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
+            Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             Err(kernel::KernelError::TooLarge(why)) if !REFUSAL_UNREAD.get() => {
                 let hint = kernel::named_fit(&why);
                 return Err(with_largest_fit(why, "distance", || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint))).into());
