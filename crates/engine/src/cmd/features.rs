@@ -6615,11 +6615,16 @@ pub(super) fn copy_keeps_appearance_for(
                 appearance_changes.push((copy.clone(), previous_look));
             }
         }
-        // A new copy, or one whose source changed, takes the source's edge lines, triangle edges
-        // and whether it adds mass; a copy rebuilt from the same body keeps what was set on it.
+        // A new copy, or one whose source changed, takes the source's visual style, edge lines,
+        // triangle edges and mass setting. A copy rebuilt from the same body keeps its overrides.
         if !same_source {
             let mass = s.doc.mass_choice(&source);
             s.doc_mut().set_mass_choice(&copy, mass);
+            if let Some(style) = s.doc.body_visual_styles.get(&source).copied() {
+                s.doc_mut().body_visual_styles.insert(copy.clone(), style);
+            } else {
+                s.doc_mut().body_visual_styles.remove(&copy);
+            }
             if s.doc.edgeless_bodies.contains(&source) {
                 s.doc_mut().edgeless_bodies.insert(copy.clone());
             } else {
