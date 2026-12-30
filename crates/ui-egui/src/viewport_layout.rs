@@ -634,6 +634,14 @@ pub(crate) fn fit_product_bounds(cam: Camera, bounds: &Aabb3, layout: &Layout) -
     fit_bounds(cam, bounds, layout, cam.fov)
 }
 
+/// [`fit_bounds_sized`] in the largest part of the room that `card`, drawn over the view, leaves free.
+pub(crate) fn fit_bounds_beside(cam: Camera, bounds: &Aabb3, layout: &Layout, card: Rect, fov: f64, share: f64) -> Option<Camera> {
+    let mut beside = layout.clone();
+    beside.drawable = free_rect(layout.drawable, &[card]);
+    beside.middle = beside.drawable;
+    fit_bounds_sized(cam, bounds, &beside, fov, share)
+}
+
 pub(crate) fn fit_bounds(cam: Camera, bounds: &Aabb3, layout: &Layout, fov: f64) -> Option<Camera> {
     fit_bounds_sized(cam, bounds, layout, fov, 1.0)
 }

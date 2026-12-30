@@ -1801,7 +1801,7 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         }
         summary.skipped += report.skipped;
         summary.unmeasured += report.unmeasured;
-        unread.extend(report.unmeasured_edges.iter().map(|&edge| unmeasured_edge(body, edge, samples, tolerances)));
+        unread.extend(report.unmeasured_edges.iter().map(|&edge| ContinuityUnmeasured::of(body, edge, samples, tolerances)));
         bodies.push(contract::BodyReport {
             body: body.name.clone(),
             edges: rows,
@@ -2058,32 +2058,6 @@ fn limit(seam: &kernel::SeamReport, tolerances: kernel::ContinuityTolerances) ->
         at: limit.worst.at.into(),
         edge_fraction: limit.worst.edge_fraction,
     })
-}
-
-/// Edge `edge` of `body`, no station of which could be measured, as the details list it.
-fn unmeasured_edge(body: &solidcraft_doc::ModelBody, edge: usize, samples: usize, tolerances: kernel::ContinuityTolerances) -> ContinuityUnmeasured {
-    let points = body.body.edge_curve(edge).map_or_else(Vec::new, |curve| {
-        let [t0, t1] = curve.interval();
-        let steps = samples.saturating_sub(1).max(1);
-        (0..=steps).filter_map(|k| curve.point(t0 + (t1 - t0) * k as f64 / steps as f64)).collect()
-    });
-    ContinuityUnmeasured {
-        points,
-        details: status_details::ContinuityUnmeasuredDetail {
-            body: body.name.clone(),
-            edge,
-            faces: body.body.topology().edge_faces(edge),
-            samples,
-            gap_tolerance_mm: tolerances.gap_mm,
-            angle_tolerance_deg: tolerances.angle_deg,
-            curvature_tolerance_per_mm: tolerances.curvature_per_mm,
-            curvature_change_tolerance_per_mm2: tolerances.curvature_change_per_mm2,
-            curvature_change_rate_tolerance_per_mm3: tolerances.curvature_change_rate_per_mm3,
-            current: true,
-            geometry_key: body.geometry_key(),
-            feature: body.feature,
-        },
-    }
 }
 
 /// The seam `seam` of `body` between `faces` as the viewport shades it and its details list it;
@@ -3194,7 +3168,7 @@ mod tests {
             assert_eq!(e["samples"].as_u64().unwrap() + e["unmeasured_samples"].as_u64().unwrap(), 33, "{e}");
             assert_eq!(e["order"], json!("g0"), "{e}");
         }
-        assert_eq!(v["bodies"][0]["unmeasured_edges"], json!([]), "each edge has an order");
+        assert!(v["bodies"][0].get("unmeasured_edges").is_none(), "each edge has an order: {v}");
         let rows = s.continuity_details();
         assert_eq!(rows.iter().filter(|row| row.unmeasured_samples == 1 && row.samples == 32).count(), 2);
     }

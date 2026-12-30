@@ -2854,6 +2854,34 @@ pub struct ContinuityUnmeasured {
     pub details: status_details::ContinuityUnmeasuredDetail,
 }
 
+impl ContinuityUnmeasured {
+    /// Edge `edge` of `body`, for which `samples` stations were asked, judged with `tolerances`.
+    pub fn of(body: &solidcraft_doc::ModelBody, edge: usize, samples: usize, tolerances: kernel::ContinuityTolerances) -> Self {
+        let points = body.body.edge_curve(edge).map_or_else(Vec::new, |curve| {
+            let [t0, t1] = curve.interval();
+            let steps = samples.saturating_sub(1).max(1);
+            (0..=steps).filter_map(|k| curve.point(t0 + (t1 - t0) * k as f64 / steps as f64)).collect()
+        });
+        Self {
+            points,
+            details: status_details::ContinuityUnmeasuredDetail {
+                body: body.name.clone(),
+                edge,
+                faces: body.body.topology().edge_faces(edge),
+                samples,
+                gap_tolerance_mm: tolerances.gap_mm,
+                angle_tolerance_deg: tolerances.angle_deg,
+                curvature_tolerance_per_mm: tolerances.curvature_per_mm,
+                curvature_change_tolerance_per_mm2: tolerances.curvature_change_per_mm2,
+                curvature_change_rate_tolerance_per_mm3: tolerances.curvature_change_rate_per_mm3,
+                current: true,
+                geometry_key: body.geometry_key(),
+                feature: body.feature,
+            },
+        }
+    }
+}
+
 /// A part of a body's open edge that `inspect.continuity` found no edge of the other body along,
 /// where the viewport shades it. View state only: the design is untouched.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]

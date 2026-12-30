@@ -517,7 +517,11 @@ fn a_click_on_a_row_shows_both_sides_and_the_limiting_place() {
         assert_eq!([at.x, at.y, at.z], limit.at);
         assert_eq!(label, details_now(&h).findings[0].value);
         assert!(details_now(&h).findings[0].selected);
-        assert!(h.widget(&label).is_some(), "drawn beside its row");
+        h.settle();
+        let view = h.app.viewport.rect.unwrap();
+        let card = crate::scenario::rect_of("viewport_status:card").expect("the card stays open");
+        let marker = crate::viewport::projection(&h.app, view).to_screen(at).unwrap();
+        assert!(view.contains(marker) && !card.contains(marker), "{marker:?} is beside the card {card:?}");
         h.app.run("inspect.continuity", json!({"clear": true})).unwrap();
         assert!(crate::viewport_details::located(&h.app).is_none());
     }
@@ -551,23 +555,17 @@ fn an_edge_that_could_not_be_measured_is_no_failure() {
     h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
     h.app.run("inspect.continuity", json!({"edges": [[10, 0, 0]], "samples": 5})).unwrap();
     // No design of our own has such an edge: the measured one is listed as an imported one would be.
-    let seam = h.app.session.continuity.remove(0);
-    let row = seam.details;
-    let details = solidcraft_engine::status_details::ContinuityUnmeasuredDetail {
-        body: row.body.clone(),
-        edge: row.edge,
-        faces: row.faces.clone(),
-        samples: 5,
-        gap_tolerance_mm: 1e-3,
-        angle_tolerance_deg: 1.0,
-        curvature_tolerance_per_mm: 0.01,
-        curvature_change_tolerance_per_mm2: 0.2,
-        curvature_change_rate_tolerance_per_mm3: 0.3,
-        current: true,
-        geometry_key: row.geometry_key,
-        feature: row.feature,
+    let row = h.app.session.continuity.remove(0).details;
+    let tolerances = solidcraft_engine::kernel::ContinuityTolerances {
+        gap_mm: 1e-3,
+        angle_deg: 1.0,
+        curvature_per_mm: 0.01,
+        curvature_change_per_mm2: 0.2,
+        curvature_change_rate_per_mm3: 0.3,
     };
-    h.app.session.continuity_unmeasured.push(solidcraft_engine::ContinuityUnmeasured { points: seam.points, details });
+    let world = h.app.session.world_state().unwrap();
+    let edge = solidcraft_engine::ContinuityUnmeasured::of(world.body(&row.body).unwrap(), row.edge, 5, tolerances);
+    h.app.session.continuity_unmeasured.push(edge);
     h.settle();
     let [finding] = details_now(&h).findings.try_into().unwrap_or_else(|_| panic!("one row"));
     assert_eq!((finding.value.as_str(), finding.warning, finding.target), ("Not measured", false, true));
