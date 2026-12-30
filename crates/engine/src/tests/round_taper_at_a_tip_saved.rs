@@ -17,8 +17,9 @@ fn a_round_taper_at_a_tip_saved_by_0_77_0_is_rebuilt_with_its_curved_seam() {
     let shown = volume(&mut s);
     assert!(rel(shown, saved) < 1e-9, "shown as saved: {shown}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Boss came out differently"), "{said}");
-    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(said.contains("Boss came out differently") && said.contains("Undo"), "{said}");
+    // (the saved solid stays shown until Undo)
+    run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let section = |d: f64| {
         let (w, r) = (2.5 - d, 2.5 + d);
