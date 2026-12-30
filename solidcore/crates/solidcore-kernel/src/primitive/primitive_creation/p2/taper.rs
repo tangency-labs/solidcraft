@@ -517,8 +517,8 @@ fn taper(
     if corner == OffsetCornerType::FilletCorner
         && height.is_finite()
         && height.abs() > brep_tol
-        && lines_and_arcs(a.kernel(brep)?, &composite, &input, brep_tol)?
         && composite.closes_curved_corners_only(a.kernel(brep)?, *normal, direction, brep_tol)?
+        && lines_and_arcs(a.kernel(brep)?, &composite, &input, brep_tol)?
     {
         let input = WallsInput {
             tangent: false,

@@ -2,7 +2,7 @@
 //! `ComputeCrvsNormal`, so outward and inward drafts were exchanged. The area
 //! normal gives each corner rule the requested direction, checked against
 //! closed-form volumes.
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use solidcore::curve::curve::Curve;
 use solidcore::curve::ellipse::Ellipse;
@@ -145,6 +145,16 @@ fn on_circle(c: Vec3, r: f64, degrees: f64) -> Vec3 {
 /// `curves` drafted by `draft` degrees over `height` with round corners: its faces, edges and
 /// vertices, and its volume.
 fn rounded(curves: &[Curve], height: f64, draft: f64) -> ([usize; 3], f64) {
+    let (counts, volume, _) = rounded_with_edges(curves, height, draft);
+    (counts, volume)
+}
+
+/// [`rounded`], with nine points along each edge.
+fn rounded_with_edges(
+    curves: &[Curve],
+    height: f64,
+    draft: f64,
+) -> ([usize; 3], f64, Vec<Vec<Vec3>>) {
     let mut k = Kernel::default();
     let refs: Vec<_> = curves.iter().map(Some).collect();
     let corner = OffsetCornerType::FilletCorner;
@@ -164,7 +174,20 @@ fn rounded(curves: &[Curve], height: f64, draft: f64) -> ([usize; 3], f64) {
         b.edge_list().len(),
         b.vertex_list().len(),
     ];
-    (counts, brep_volume(&k, &mut b, 1e-9, &attributes).unwrap())
+    let edges = b
+        .edge_list()
+        .iter()
+        .filter_map(|&e| b.edge(e).unwrap().curve.as_ref())
+        .map(|curve| {
+            let along = curve.natural_interval();
+            (0..=8)
+                .map(|i| along.evaluate(f64::from(i) / 8.0))
+                .map(|t| curve.evaluate_point(&k, t).unwrap())
+                .collect()
+        })
+        .collect();
+    let volume = brep_volume(&k, &mut b, 1e-9, &attributes).unwrap();
+    (counts, volume, edges)
 }
 
 /// The volume over `height` of the section `area + slope d + bend d^2`, `d` growing to `top`.
@@ -209,8 +232,15 @@ fn a_tip_drafted_out_gets_a_cone_about_it() {
     let around = 20.0 + 2.5 * 0.5 * PI;
     for (height, draft) in [(1.0, 1.0_f64), (1.0, 30.0), (0.2, 30.0), (2.0, 45.0)] {
         let top = height * det::tan(draft.to_radians());
-        let (counts, volume) = rounded(&horn(), height, -draft);
+        let (counts, volume, edges) = rounded_with_edges(&horn(), height, -draft);
         assert_eq!(counts, [11, 23, 14], "{draft} degrees over {height}");
+        // the cone's rim: half a circle of radius `top` about the tip, over it
+        let tip = Vec3::new(5.0, 7.5, height);
+        let rims = edges.iter().filter(|edge| {
+            let far = |q: &Vec3| (q.distance(tip) - top).abs() < 1e-7;
+            edge.iter().all(far) && edge[4].distance(tip + p(0.0, top)) < 1e-7
+        });
+        assert_eq!(rims.count(), 1, "{draft} degrees over {height}");
         assert_volume(volume, steiner(height, top, [area, around, PI]));
     }
 }
@@ -227,8 +257,17 @@ fn a_tip_drafted_in_runs_back_along_its_seam() {
     };
     for (height, draft) in [(1.0, 1.0_f64), (1.0, 30.0), (0.2, 30.0)] {
         let top = height * det::tan(draft.to_radians());
-        let (counts, volume) = rounded(&horn(), height, draft);
+        let (counts, volume, edges) = rounded_with_edges(&horn(), height, draft);
         assert_eq!(counts, [7, 15, 10], "{draft} degrees over {height}");
+        // the seam from the tip: the side at x = 5 - d, sqrt(10 d) below the tip, all the way up
+        let seams = edges.iter().filter(|edge| {
+            let on = |q: &Vec3| {
+                let d = q.z * top / height;
+                (q.x - 5.0 + d).abs() < 1e-7 && ((7.5 - q.y).powi(2) - 10.0 * d).abs() < 1e-6
+            };
+            edge.iter().all(on) && (edge[8].z - edge[0].z).abs() > 0.5 * height
+        });
+        assert_eq!(seams.count(), 1, "{draft} degrees over {height}");
         assert_volume(volume, integrated(height, top, section));
     }
 }
