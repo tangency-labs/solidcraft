@@ -162,6 +162,7 @@ pub mod spread;
 pub mod stepped_lines;
 pub mod stock_surf;
 pub mod strip;
+pub mod support_plane;
 pub mod surf;
 pub mod symmetry;
 pub mod tangent_draft;

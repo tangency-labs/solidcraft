@@ -163,6 +163,13 @@ pub fn wall_samples(path: &[Vec2], width: f64, normal: bool) -> (f64, Vec<Vec2>)
     )
 }
 
+/// How far a wall `width` thick runs on past the face it ends on, so that the two overlap: half
+/// its thickness, and more beside bodies so large (`reach`, the longest diagonal of their boxes)
+/// that this would be lost in their size. The caller keeps it within the material there.
+pub fn wall_overlap(width: f64, reach: f64) -> f64 {
+    (width * 0.5).max((reach * 2.0 + 1.0) / 400.0)
+}
+
 /// Normal walls use every station. In-plane walls probe a subset for direction.
 pub fn wall_probe_stride(count: usize, normal: bool) -> usize {
     if normal { 1 } else { (count / 24).max(1) }
