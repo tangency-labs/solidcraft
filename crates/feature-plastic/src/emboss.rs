@@ -36,6 +36,7 @@ use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Frame, Surface};
 use solidcraft_kernel::api::refusals::NoCroppedSlab;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
+use solidcraft_kernel::history::FaceOrigin;
 use solidcraft_kernel::offset::Surf;
 use solidcraft_kernel::{KernelError, Result, guard};
 use solidcraft_math::numbered::{NumberedLoop, NumberedRegion};
@@ -247,10 +248,32 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
     })
 }
 
+/// One solid piece of a projected emboss or deboss ([`emboss_project_pieces`]).
+pub struct ProjectedPiece {
+    pub body: Body,
+    /// Which faces of `body` came from the slab between the face's offsets: the cap or the floor, and
+    /// the one a little past the picked face on its other side. `None` where the kernel gives no
+    /// history.
+    pub from_slab: Option<Vec<bool>>,
+}
+
+/// The faces of `body` with an origin that `from` takes; `None` without a history.
+fn faces_from(body: &Body, from: impl Fn(&FaceOrigin) -> bool) -> Option<Vec<bool>> {
+    Some(body.history()?.faces.iter().map(|face| face.origins.iter().any(&from)).collect())
+}
+
 /// Build the solid pieces that [`emboss_project_face`] joins to or cuts from `body`, without
 /// applying the final boolean so callers can track each boolean step's kernel lineage. `place`
 /// says in a refusal where the profiles off the face are.
-pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, place: Place) -> Result<Vec<Body>> {
+pub fn emboss_project_pieces(
+    body: &Body,
+    face: usize,
+    at: Vec3,
+    plane: &Plane,
+    regions: &[Region2],
+    depth: f64,
+    place: Place,
+) -> Result<Vec<ProjectedPiece>> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(refuse("needs finite nonzero depth and 1..4096 profiles"));
@@ -439,7 +462,7 @@ fn fitted_pieces(
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
     place: Place,
-) -> Result<Vec<Body>> {
+) -> Result<Vec<ProjectedPiece>> {
     // Every region must reach the face: one that misses it would leave its letter out.
     let mut pieces = Vec::new();
     let mut missed = Vec::new();
@@ -448,6 +471,7 @@ fn fitted_pieces(
             missed.push(i);
             continue;
         };
+        let mut from_slab = faces_from(&piece, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }));
         if let Some((start, end)) = prism_heights {
             // A face can cross the prism more than once: both sides of a tube or of a closed
             // body. Where the crossing nearest the pick alone separates the prism's ends, it is
@@ -458,6 +482,10 @@ fn fitted_pieces(
                 _ => None,
             };
             if let Some(patch) = picked {
+                // The history of a patch is over the whole intersection, not over prism and slab
+                // (#42753).
+                from_slab = from_slab
+                    .and_then(|whole| faces_from(&patch, |o| matches!(o, FaceOrigin::Face { operand: 0, face } if whole.get(*face) == Some(&true))));
                 piece = patch;
             } else {
                 // Otherwise keep the whole intersection where cutting the whole slab leaves
@@ -470,7 +498,7 @@ fn fitted_pieces(
                 }
             }
         }
-        pieces.push(piece);
+        pieces.push(ProjectedPiece { body: piece, from_slab });
     }
     if !missed.is_empty() {
         return Err(not_fitting(&missed, regions, place));
@@ -487,7 +515,7 @@ fn fitted_pieces(
 /// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
 /// on any other face it is projected along the sketch normal.
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?;
+    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?.into_iter().map(|p| p.body).collect();
     guard("emboss", || apply_pieces(body, pieces, depth))
 }
 
@@ -1090,7 +1118,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // Curved and slanted edges, and their pcurves, are fitted within a quarter of the body's
         // tolerance each.
         let wall_form = label.as_ref().and_then(|f| OnForm::of(f, o, axis, radial, tangent));
-        let wall_form = wall_form.zip(selected.nurbs.as_ref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
+        let wall_form = wall_form.zip(selected.nurbs.as_deref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
         // A form on the face's own arcs takes the footprint's angles about its middle.
         let (x_lo, x_hi) = mapped
             .iter()
@@ -1201,7 +1229,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             // here (the cap's frame's quarter grid, as the pcurves are) over the region's box.
             let (nurbs, domain) = if reg.loops().flat_map(|l| &l.lp.segs).any(|seg| !wall.exact(seg)) {
                 let (n, d) = wall.cap_form_turned(&region, rr, cap_turn)?;
-                (Some(n), Some(d))
+                (Some(n.into()), Some(d))
             } else {
                 (None, None)
             };
@@ -2644,7 +2672,7 @@ impl Wrap {
     /// segment `seg`: its pcurves are fitted on that form.
     fn check_wall_form(&self, selected: &AFace, seg: Option<&Seg2>) -> Result<()> {
         let refuse = || fail("the wall's surface form is not one of equal circular arcs");
-        let (Some(on), Some(nurbs), Some(seg)) = (self.wall_form, selected.nurbs.as_ref(), seg) else { return Err(refuse()) };
+        let (Some(on), Some(nurbs), Some(seg)) = (self.wall_form, selected.nurbs.as_deref(), seg) else { return Err(refuse()) };
         let c = seg.start();
         let (mut u, v) = (on.u0 + on.k * on.param(on.delta + on.sigma * c.x / self.r), on.v0 + on.vk * c.y);
         // Onto the face's own turn of a form on the quarter grid (four quarters to a turn); a
@@ -2836,7 +2864,7 @@ impl Wrap {
             v_knots: vec![0.0, 0.0, 1.0, 1.0],
             points: lower.iter().zip(&upper).map(|(a, b)| vec![arr(*a), arr(*b)]).collect(),
         };
-        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] });
+        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] }.into());
         let lp = vec![
             AUse { edge: eb, forward: true, given: line([0.0, 0.0], [1.0, 0.0]) },
             AUse { edge: rb, forward: true, given: line([1.0, 0.0], [1.0, 1.0]) },
@@ -2848,7 +2876,7 @@ impl Wrap {
         let below = self.pcurve(seg, q, on_wall, self.r)?;
         let cap_on_form = OnForm { delta: self.cap_form.delta - cap_turn, ..self.cap_form };
         let above = self.pcurve(seg, q, cap_on_form, rr)?;
-        Ok((AUse { edge: eb, forward: true, given: Some(below) }, AUse { edge: et, forward: true, given: Some(above) }, face))
+        Ok((AUse { edge: eb, forward: true, given: Some(below.into()) }, AUse { edge: et, forward: true, given: Some(above.into()) }, face))
     }
 }
 
@@ -4608,7 +4636,7 @@ mod tests {
         let wall = rec.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { radius, .. } if (radius - 10.).abs() < 1e-9)).unwrap();
         let Surface::Cylinder { frame, .. } = &rec.faces[wall].surface else { panic!("a cylinder") };
         let own = OnForm::of(frame, Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::Y)
-            .and_then(|w| w.on_face(rec.faces[wall].nurbs.as_ref().unwrap(), frame, Vec3::ZERO, Vec3::Z))
+            .and_then(|w| w.on_face(rec.faces[wall].nurbs.as_deref().unwrap(), frame, Vec3::ZERO, Vec3::Z))
             .unwrap();
         assert!(own.phi < QUARTER - 0.1, "{own:?} {:?}", rec.faces[wall].nurbs);
         let under_flange =

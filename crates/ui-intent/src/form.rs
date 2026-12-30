@@ -395,6 +395,8 @@ pub struct PickOutcome {
     /// The host presented the pick (a collapsed group presents none of its fields).
     pub shown: bool,
     pub activate: bool,
+    /// `activate` or `clear` came from the keyboard, which stays on the pick field.
+    pub by_keyboard: bool,
     pub chip_hovered: bool,
     pub clear: bool,
     pub toggle: bool,
