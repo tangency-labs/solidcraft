@@ -980,8 +980,10 @@ fn curve_runs(ids: &[String]) -> Vec<&str> {
 /// edge, so a change that moves the region along the spline changes the count while no other
 /// curve cuts it. The runs of the saved loop, in their order round it, must be the runs of exactly
 /// one profile's outer loop (both anticlockwise, as profiles are found), so the region across a
-/// curve, bounded by the same curves the other way round, never stands for it. Only loops whose
-/// repeats are all consecutive, with three runs or more: two runs read the same both ways round.
+/// curve, bounded by the same curves the other way round, never stands for it. Only loops of three
+/// runs or more: two runs read the same both ways round. A loop that comes back to a curve (along
+/// one circle twice) must fit that profile in one way alone, and no
+/// profile the other way round (decision 242).
 /// Only while a feature is evaluated: a command's pick is checked by the exact rule.
 fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
     if curves.len() > 512 || ss.profiles.len() > 10_000 {
@@ -989,18 +991,22 @@ fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
     }
     let saved = curve_runs(curves);
     let distinct = curves.iter().collect::<BTreeSet<_>>().len();
-    if saved.len() < 3 || saved.len() != distinct || saved.len() == curves.len() {
+    if saved.len() < 3 || saved.len() == curves.len() {
         return None;
     }
-    // Each saved curve is one run, so the profile's runs line up with them from where the first is.
-    let same_cycle = |runs: &[&str]| {
-        runs.len() == saved.len()
-            && runs
-                .iter()
-                .position(|run| Some(run) == saved.first())
-                .is_some_and(|k| saved.iter().zip(runs.iter().cycle().skip(k)).all(|(a, b)| a == b))
+    // How many ways the runs of a loop line up with the saved ones, from any of them.
+    let ways = |runs: &[&str]| {
+        let from = |k: &usize| saved.iter().zip(runs.iter().cycle().skip(*k)).all(|(a, b)| a == b);
+        if runs.len() == saved.len() { (0..runs.len()).filter(from).count() } else { 0 }
     };
-    let mut hits = ss.profiles.iter().enumerate().filter(|(_, profile)| same_cycle(&curve_runs(&profile.outer_curves))).map(|(index, _)| index);
+    let loops: Vec<Vec<&str>> = ss.profiles.iter().map(|profile| curve_runs(&profile.outer_curves)).collect();
+    if saved.len() != distinct {
+        let backwards = |runs: &Vec<&str>| ways(&runs.iter().rev().copied().collect::<Vec<_>>()) > 0;
+        if loops.iter().any(|runs| ways(runs) > 1 || backwards(runs)) {
+            return None;
+        }
+    }
+    let mut hits = loops.iter().enumerate().filter(|(_, runs)| ways(runs) > 0).map(|(index, _)| index);
     let first = hits.next()?;
     hits.next().is_none().then_some(first)
 }

@@ -283,6 +283,57 @@ fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
     assert!(error.contains("no profile of Quarter is bounded by exactly"), "{error}");
 }
 
+/// A region across a circle between two chords, the lower the upper turned half round, so its loop runs
+/// along the circle twice. Saved while each spline was twice as many pieces, it is still that region
+/// where each chord is a line and a spline end to end: its curves follow each other so round one
+/// profile alone. Listed the other way round it is no region, and stays an error. Where each chord
+/// is one spline, the loop reads the same both ways round, and is not told from the other side's.
+#[test]
+fn a_loop_along_a_circle_twice_is_found_with_another_number_of_spline_pieces() {
+    let half = [[0.0, 5.0], [3.0, 7.0], [6.0, 3.0], [9.0, 7.0], [12.0, 5.0]];
+    let whole = [[-12.0, 5.0], [-6.0, 7.0], [0.0, 3.0], [6.0, 7.0], [12.0, 5.0]];
+    for lines in [true, false] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cap"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        for (turn, line) in [(1.0, "l1"), (-1.0, "l2")] {
+            if lines {
+                run(&mut s, "sketch.line", json!({"points": [[-12.0 * turn, 5.0 * turn], [0.0, 5.0 * turn]], "ids": [line]}));
+            }
+            let points = if lines { half } else { whole }.map(|p| p.map(|x| x * turn));
+            run(&mut s, "sketch.spline.control_point", json!({"points": points, "connect": false}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Cap", "profiles": [{"point": [0, 0]}], "distance": 2}));
+        let built = exact_volumes(&s);
+        let id = s.doc.features.last().unwrap().id;
+        let chords: &[&str] = if lines { &["l1", "s1", "l2", "s2"] } else { &["s1", "s2"] };
+        let of_region = |p: &&solidcraft_sketch::Profile| chords.iter().all(|id| p.outer_curves.iter().any(|c| c == id));
+        let profiles = s.model.state().sketches[0].profiles.clone();
+        let now = profiles.iter().find(of_region).unwrap().outer_curves.clone();
+        let splines = now.iter().filter(|c| c.starts_with('s')).count();
+        assert!(splines > 2 && now.len() - splines == if lines { 4 } else { 2 }, "the lines, and the circle twice: {now:?}");
+        let pick = |s: &mut Session, ids: Vec<String>| {
+            let saved = ids.iter().flat_map(|id| vec![id.clone(); if id.starts_with('s') { 2 } else { 1 }]).collect();
+            if let Some(f) = s.doc_mut().feature_mut(id)
+                && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
+            {
+                *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
+            }
+            s.refresh();
+        };
+        pick(&mut s, now.clone());
+        if lines {
+            assert_eq!(last_error(&s), None);
+            let v = exact_volumes(&s);
+            assert!(v.len() == 1 && (v[0] - built[0]).abs() < 1e-9 * built[0], "{v:?} vs {built:?}");
+            pick(&mut s, now.iter().rev().cloned().collect());
+        }
+        let error = last_error(&s).expect("no one region runs so");
+        assert!(error.contains("no profile of Cap is bounded by exactly"), "{error}");
+    }
+}
+
 /// A loop of lines and arcs that lists a curve twice (a circle's two arcs on a band across it)
 /// keeps its saved form: an analytic loop is read as its curves whatever the pieces already.
 #[test]
