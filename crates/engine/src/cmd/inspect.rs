@@ -132,7 +132,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -185,14 +185,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&BODY_LIST_CONTRACT)
         .output(output_schema_for::<ModelEdges>)
-        .params("body: name"),
+        .params("body: name, at?: feature id|name (the body as it was right after that feature, without moving the history marker; not past the marker)"),
     CommandSpec::new("model.faces", "List Faces", crate::checked!("model.faces", model_faces))
         .icon("inspect")
         .noundo().read_only()
         .contract(&BODY_LIST_CONTRACT)
         .output(output_schema_for::<ModelFaces>)
         .params(
-        "body: name → per face: index, name (what face.delete, sheet.convert `face`, solid.shell … take in place of a point), exact, area, centroid (not always on the face), \
+        "body: name, at?: feature id|name (as model.edges' at) → per face: index, name (what face.delete, sheet.convert `face`, solid.shell … take in place of a point), exact, area, centroid (not always on the face), \
          plane_normal, point (a point on the face that picks it), cylinder? ({origin, axis, radius} of a cylindrical face), \
          surface_type (plane|cylinder|cone|sphere|torus|spline|other), cone? ({apex, axis, half_angle_deg}), sphere? ({center, radius}), \
          torus? ({center, axis, major, minor})",
@@ -452,7 +452,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         if ["count_only", "limit", "offset"].iter().any(|k| p.get(k).is_some()) {
             return Err(bad(cmd, MEASURE_ITEMS_NO_PAGING));
         }
-        return super::measure_sel::measure_items(s, items);
+        return super::measure_sel::measure_selections(s, items);
     }
     let region = measure_region(p, cmd)?;
     let limit = read_limit(p.get("limit")).map_err(|e| bad(cmd, e))?;
@@ -1220,9 +1220,36 @@ fn body_of<'a>(st: &'a solidcraft_doc::ModelState, p: &Value, cmd: &str) -> Resu
     st.body(n).ok_or_else(|| bad(cmd, format!("no body `{n}`")))
 }
 
+/// The model `model.edges` and `model.faces` list a body of: the one at the history marker, or
+/// with `at` the one the history holds right after that feature. A body missing there is refused
+/// with the feature's name.
+fn listed_body<'a>(s: &Session, st: &'a mut Option<Arc<solidcraft_doc::ModelState>>, p: &Value, cmd: &str) -> Result<&'a solidcraft_doc::ModelBody> {
+    let at = match p.get("at") {
+        None | Some(Value::Null) => None,
+        Some(v @ (Value::Number(_) | Value::String(_))) => Some(v),
+        Some(_) => return Err(bad(cmd, "`at` must be a feature id or name")),
+    };
+    let Some(at) = at else {
+        return body_of(st.insert(s.world_state()?), p, cmd);
+    };
+    let id = super::edit::feature_id(s, Some(at), cmd)?;
+    let index = s.doc.feature_index(id).ok_or_else(|| bad(cmd, format!("no feature `{at}`")))?;
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    if s.doc.marker.is_some_and(|m| index >= m) {
+        return Err(bad(cmd, format!("{name} is past the history marker, so the history holds no model after it; roll the history forward past it")));
+    }
+    // A feature that was not built (suppressed) leaves the model of the last one before it.
+    let held = s.doc.features.get(..=index).unwrap_or_default().iter().rev().find_map(|f| s.model.result(f.id).filter(|r| !r.skipped));
+    let held = held.map(|r| r.state.clone()).unwrap_or_default();
+    let placed =
+        if s.doc.occurrences.is_empty() { held } else { Arc::new(solidcraft_doc::world_state(&s.doc, &held).map_err(|e| bad(cmd, e.to_string()))?) };
+    let n = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?;
+    st.insert(placed).body(n).ok_or_else(|| bad(cmd, format!("no body `{n}` after {name}")))
+}
+
 fn model_edges(s: &mut Session, p: &Value) -> Result<Value> {
-    let st = s.world_state()?;
-    let b = body_of(&st, p, "model.edges")?;
+    let mut st = None;
+    let b = listed_body(s, &mut st, p, "model.edges")?;
     let edges = edge_rows(b)?;
     reply("model.edges", ModelEdges { body: b.name.clone(), edges, param_warnings: Vec::new() })
 }
@@ -1402,8 +1429,8 @@ fn value_at(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
-    let st = s.world_state()?;
-    let b = body_of(&st, p, "model.faces")?;
+    let mut st = None;
+    let b = listed_body(s, &mut st, p, "model.faces")?;
     let faces = face_rows(b)?;
     reply("model.faces", ModelFaces { body: b.name.clone(), faces, param_warnings: Vec::new() })
 }

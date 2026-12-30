@@ -17,6 +17,8 @@ as OK.
 
 **1. Extrude.** Click **Extrude**, then the sketch's profile: a preview appears with an arrow.
 Drag the arrow, or type the distance (12) and press Enter.
+Tick **Follow Sketch** to take everything drawn in the sketch, also what you draw later; without it
+the feature keeps the profiles you picked. Revolve has it too.
 
 <video src="../media/features/extrude.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Extruding the sketch's profile: clicking it, dragging the arrow, then typing 12 and pressing Enter"></video>
 
@@ -65,7 +67,8 @@ does the same.
 **Move/Copy** (M) can move several parts in succession. Select a body or component, position it
 and click **Apply**. The window stays open with the selection cleared, ready for the next part.
 To move the same part again, select it again. **Done** applies the last move and closes the
-window. **Cancel** discards the current preview and keeps moves and copies already applied.
+window. **Cancel** discards the current preview and keeps moves and copies already applied. In the
+History, a step made with **Create Copy** is named Copy/Move1, one without it Move1.
 
 **Identification Color** lets you mark machining steps. Right-click the stock body in the
 Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
@@ -115,6 +118,11 @@ The Measure tool (**I**) does more. With its **Spacing of several holes** option
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
+
+Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
+lists what the design keeps and measures it again after every change, so you need not pick the same
+faces twice. Click a row to see what it measures, rename it or pick something else. A value that
+can't be measured any more says why and shows no number.
 
 With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
 and combined length, including arc lengths. The curves need not be connected. Two edges also
@@ -290,6 +298,17 @@ start plane outward; on two sides it drafts the first side, and `taper2` (Taper 
 second, which takes the taper when `taper2` is left out. A taper of 6 deg with `taper2: "-6 deg"`
 makes one slope through the profile. A thin wall on two sides or symmetric, and a symmetric
 extrude with Symmetric Offset, are not tapered yet and say so.
+
+**Profile Offset** (`profile_offset` on `solid.extrude`, under Advanced in the Extrude dialog)
+moves every side of the profile by a distance before it is extruded: outward when positive, into
+the material when negative, and the holes of the profile the other way. The sketch, the start and
+the depth stay as they are, so one sketch makes a part and the pocket it goes into: draw a Ø10 mm
+circle, extrude it as the pin, and cut with a Profile Offset of `0.2 mm` for a Ø10.4 mm hole. The
+distance is per side; for a clearance given on the diameter, type `fitGap / 2`. Corners stay sharp
+(a very acute one is cut off square). A hole that closes is filled, and the feature says so. An
+offset that leaves nothing of a profile is refused with the most it can shrink by, and so is one
+larger than the radius a spline of the profile bends with on the side it moves to. It is not for a
+thin wall, whose thickness and side already say where its faces lie, or for a surface extrude.
 
 **Thin Extrude** (`thin: true` on `solid.extrude`, the Thin Extrude box in its dialog) builds a
 wall of constant thickness along sketch curves instead of filling profiles: open chains (a single
@@ -837,8 +856,13 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and **Distance** move the cut. A positive distance cuts more away: into the part from a face,
   against the normal of a plane (below XY, for instance). A negative one moves the cut the other
   way. **Flip** hides the other side of the plane being edited and leaves it where it is.
+  While you type in **Distance** or use another field, the view offers no other plane or points,
+  and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
+  hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
+  still changes the side, and turning the view afterwards doesn't. The choice is remembered.
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
 - Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,
@@ -883,10 +907,17 @@ to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
 
-A design can keep several named sections and switch between them. In the Section Analysis
-dialog, **Saved sections** lists them: click one to show it in place of the section on show,
-type a name and press **Save as…** to keep the section on show, **Rename** or **×** to rename or
-delete one. They are saved with the design. Scripts use `inspect.section.save` (`name`),
+To keep two cuts together, pick the first plane in **Section Analysis** and press **Apply**.
+Pick the second plane and press **Apply** again. Under **Saved sections**, enter a name and
+press **Save as…**. Save the design to keep the named section for the next time you open it.
+
+In the browser's **Analysis** folder, click the eye beside the name to restore the cuts that
+were visible when you saved the section. If only some are visible, the eye brings back the
+missing cuts alongside the others. Click again to hide the group. To replace the current cuts
+instead, click the name under **Saved sections** in the dialog. Use **Rename** or **×** there
+to rename or delete a section.
+
+Scripts use `inspect.section.save` (`name`),
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
 
@@ -1018,12 +1049,16 @@ edited with the sketch commands. Expressions are text (`"30"`, `"30 mm"`, `"widt
 
 ```json
 {"command": "timeline.inspect", "params": {"feature": "Slab"}}
-→ {"type": "extrude", "type_name": "ExtrudeFeature",
+→ {"type": "extrude", "type_name": "ExtrudeFeature", "design_units": "mm",
    "definition": {"sketch": 1, "profiles": {"type": "all"}, "operation": "new_body",
                   "extent": {"distance": "10", "direction": "positive"}},
    "inputs": [{"label": "Distance", "param": "d1", "expression": "10", "unit": "mm"}], …}
 {"command": "timeline.edit", "params": {"feature": "Slab", "set": {"extent": {"distance": "12"}}}}
 ```
+
+`design_units` is the unit of the design. A length typed as arithmetic without a unit, such as
+`1/4`, is read in it. `timeline.add` reads `design_units` too, so a feature copied into a design
+with other units keeps its size.
 
 `inputs` lists the feature's named inputs. `parameters.change {name: "d1", expression}` sets one
 of those directly. Optional fields that are not set do not appear in the definition; they can
@@ -1031,7 +1066,7 @@ still be added through `set`. The fields of the common features:
 
 | Feature | Fields |
 |---|---|
-| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
+| Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `profile_offset`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
 | Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |

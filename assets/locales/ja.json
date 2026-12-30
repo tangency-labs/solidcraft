@@ -3189,7 +3189,7 @@
   "help.sketch.constraint.collinear": "2本の直線を同一直線上に揃えます。切り欠きの両側など、途切れたエッジを揃えるときに使います。",
   "help.sketch.constraint.concentric": "2つの円または円弧の中心を揃えるか、円または円弧の中心をスケッチ点（原点を含む）に一致させます。選択する順序は問いません。",
   "help.sketch.constraint.curvature": "端点で接する2本の曲線を、同じ曲率で続けます (G2)。正接では滑らかさが足りない、見える面などに使います。",
-  "help.sketch.constraint.equal": "直線を同じ長さに、円や円弧を同じ半径に、または楕円を同じサイズにします。1つの寸法で複数の同じ形状を制御するときに使います。",
+  "help.sketch.constraint.equal": "直線の長さ、円と円弧の半径、または楕円の大きさを揃えます。2D スケッチで直線と円弧を選ぶと、直線の長さと円弧に沿った長さが等しくなります。",
   "help.sketch.constraint.fix": "点や曲線を現在の位置に固定、または固定を解除します。ドラッグやスケッチの解決で動いてはいけないジオメトリに使います。",
   "help.sketch.constraint.horizontal": "直線、または2点を結ぶ線を水平にします。",
   "help.sketch.constraint.horizontal_vertical": "直線、または2点を結ぶ線を、近いほうに合わせて水平または垂直にします。外形をスケッチの軸に揃えるときに使います。",
