@@ -389,10 +389,11 @@ pub fn animate(s: &Session, f: &MechanismForm, cmds: &mut Vec<(String, Value)>) 
     let between = |(limited, least, most): &(bool, String, String), kind| end(least, kind).zip(end(most, kind)).filter(|_| *limited);
     let [turn, travel] = &f.limits;
     let turns = between(turn, ValueKind::Angle).or_else(|| {
-        // A rack's travel limits stop its pinion: turned both ways as far as the longer of them.
+        // The rack's travel limits stop its pinion, which way depends on the picks: played as far
+        // both ways as the longer of them lets it go.
         let (lo, hi) = between(travel, ValueKind::Length).filter(|_| f.is_rack())?;
         let far = lo.abs().max(hi.abs()) / size(s, f, 0)?;
-        Some((-far, far))
+        (far < std::f64::consts::TAU).then_some((-far, far))
     });
     let turn = match turns {
         Some((lo, hi)) => crate::dialogs_assembly::back_and_forth(lo.to_degrees(), hi.to_degrees(), f.played),
