@@ -750,7 +750,14 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
             for alone in [false, true] {
-                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
+                let made = sides_in_turns(
+                    &body,
+                    asked,
+                    BlendOptions::default(),
+                    sides,
+                    alone,
+                    OntoEarlier::Allowed,
+                );
                 assert!(made.unwrap().is_none());
             }
         }
@@ -813,7 +820,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         low_asked,
         opts,
         [Side::Concave, Side::Convex],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_none());
@@ -825,7 +833,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         low_asked,
         opts,
         [Side::Convex, Side::Concave],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -856,7 +865,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         tall_asked,
         opts,
         [Side::Concave, Side::Convex],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
@@ -865,7 +875,8 @@ fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round()
         tall_asked,
         opts,
         [Side::Convex, Side::Concave],
-        true
+        true,
+        OntoEarlier::Allowed
     )
     .unwrap()
     .is_some());
