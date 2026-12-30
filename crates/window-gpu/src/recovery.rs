@@ -100,6 +100,11 @@ impl DeviceReset {
         self.unusable.store(true, Ordering::Release);
     }
 
+    /// The painter said so, and the app hasn't taken it yet ([`Self::take_unusable`]).
+    pub(crate) fn unusable(&self) -> bool {
+        self.unusable.load(Ordering::Acquire)
+    }
+
     /// Whether the painter said so ([`Self::mark_unusable`]) since this was last asked: the app
     /// then takes the device for lost.
     pub fn take_unusable(&self) -> bool {
@@ -380,10 +385,11 @@ mod tests {
         assert!(upload(frame(4)), "a small frame uploads");
         let callback = egui_wgpu::Callback::new_paint_callback(Rect::EVERYTHING, Panics);
         assert!(!upload(vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Callback(callback) }]));
-        assert!(!reset.take_unusable(), "another panic: the next frame may well be drawn");
+        assert!(!reset.unusable(), "another panic: no new device, and no repaint for one");
         assert!(upload(frame(4)), "as it is");
         // 300 rectangles: 24,000 bytes of vertices, for which 40,960 are asked.
         assert!(!upload(frame(300)), "the larger buffer is refused");
+        assert!(reset.unusable(), "a repaint lets the app hear of it");
         assert!(reset.take_unusable(), "the app is told, so it asks for a new device");
         assert!(!upload(frame(4)), "the small frame fails from then on");
         assert!(reset.clone().take_unusable() && !reset.take_unusable(), "told again, and once each time");

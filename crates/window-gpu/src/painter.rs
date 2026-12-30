@@ -825,10 +825,15 @@ impl Painter {
             )
         };
         // The device is lost (#25217) or its buffers are of no use (#42766): nothing of this frame
-        // can be drawn. The app is told by the device's own loss, or by `reset`, and asks for a new one (`reset_device`); until then frames are skipped.
+        // can be drawn. The app is told by the device's own loss, or by `reset`, and asks for a new
+        // one (`reset_device`); until then frames are skipped.
         let Some(user_cmd_bufs) = user_cmd_bufs else {
             free_textures(&mut render_state.renderer.write(), &mut self.shadow, textures_delta);
-            self.context.request_repaint_of(viewport_id);
+            // Only `reset` needs another pass for the app to hear of it. After any other panic (a
+            // picture's `prepare`) one would draw an idle window again without end.
+            if self.reset.unusable() {
+                self.context.request_repaint_of(viewport_id);
+            }
             return vsync_sec;
         };
 

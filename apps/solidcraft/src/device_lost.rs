@@ -228,7 +228,7 @@ mod tests {
     }
 
     /// A device given up in a running app doesn't make the next launch draw in software; one given
-    /// up while starting counts as a failed start (#42766).
+    /// up while starting may start again on the software renderer (#42766).
     #[test]
     fn a_device_given_up_counts_as_out_of_memory_only_once_the_app_is_up() {
         assert!(super::is_out_of_memory(Some(super::unusable(true))));
