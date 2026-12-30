@@ -272,6 +272,46 @@ again.
 - **A step that is suppressed or rolled back** can't be looked up yet. It keeps its old reference until
   it's built again, and is looked up then.
 
+### When a new version builds the same design differently
+
+A kernel fix can change the faces and edges of a design nobody edited: a sliver is gone, or two short
+edges are one. A name can go missing that way too. Here, and only here, comparing shapes is not a guess.
+The two builds are of one design, so nothing has moved, and the file still has the saved bodies. The open
+already rebuilds such a design and compares it body by body
+(`crates/engine/src/cmd/open_saved_model.rs`). This adds the picks.
+
+It runs once, when the design is opened and before anything in it is edited. Each pick is compared in the
+model as it was just before its step:
+
+1. **By name.** A pick whose name still finds one face or edge keeps it.
+2. **By shape, if the name is gone.** If exactly one rebuilt face or edge covers the saved one, within
+   the bodies' tolerances, the pick takes it and saves its name. If that one is larger than the saved one,
+   the app says so.
+3. **Otherwise the app asks.** That's so when nothing covers it, when more than one does, or when the file
+   had no room for the model before that step.
+
+A pick whose name is found, but on a face or edge that doesn't overlap the saved one, is shown as well
+and isn't changed without a yes.
+
+The question shows both builds in one view, with a bar to drag across: the saved design on one side, the
+rebuilt one on the other. The pick is marked in both, and a suggestion is only marked, never chosen in
+advance. "It's gone" is always one of the answers.
+
+The clicked point plays no part in this, and none of it runs after an edit. The pick is a name again, and
+if that name is lost later, the app asks.
+
+**Measured** on 519 saved test designs, each built from nothing in 0.69.1 and in 0.77.0. The app changed
+between those two as well, not only the kernel:
+
+| Names | Compared | On something else, no message | Gone |
+|---|---|---|---|
+| With a kernel number in them | 21,097 | 575 | 12,216 |
+| From the history only | 15,170 | 4 | 1,747 |
+
+Of the 1,747 that were gone, 451 had a face or edge in the same place. How many of the others step 2 would
+settle isn't measured. The same comparison is worth running before each release, to see which names it
+would lose.
+
 ## Order of work
 
 Each step is a small PR on one topic:
