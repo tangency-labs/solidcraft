@@ -1299,6 +1299,8 @@ fn a_root_rib_of_a_moved_part_s_sketch_stands_where_the_sketch_is() {
         }
         run(&mut s, command, wall);
         assert!(same(&boxes(&s), &[first]), "{command} {extra}: {:?}", boxes(&s));
+        // Copies of a joined rib with no body to join are not covered: they are added as they are
+        // made, where the sketch's part was drawn.
         if extra["operation"] == "join" {
             continue;
         }
@@ -1311,6 +1313,34 @@ fn a_root_rib_of_a_moved_part_s_sketch_stands_where_the_sketch_is() {
         assert!(same(&boxes(&s), &[up, along(up, aside)]), "{command}, moved on: {:?}", boxes(&s));
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!(same(&boxes(&reopened), &[up, along(up, aside)]), "{command}, opened again: {:?}", boxes(&reopened));
+    }
+}
+
+/// #44880: a face of such a rib that was moved is moved on a pattern's copy of both too, along the
+/// same direction as the model shows it.
+#[test]
+fn a_moved_face_of_a_root_rib_of_a_moved_part_s_sketch_is_moved_on_its_copy() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Holder", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 7], [12, 37]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A quarter turn about Y takes (x, y, z) to (z, y, -x): the wall is x 0 to 8, y 7 to 37,
+    // z -13.5 to -10.5, then 30, -5, 21 along.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Holder:1", "axis": [0, 1, 0], "angle": "90 deg", "translate": [30, -5, 21]}));
+    let rib = json!({"sketch": "Wall", "curves": ["l1"], "thickness": 3, "depth": 8, "direction": "normal", "operation": "new", "name": "R", "body_name": "Rib"});
+    run(&mut s, "solid.rib", rib);
+    let end = json!({"body": "Rib", "face": [38, 17, 9], "translate": [2, 0, 0], "name": "T"});
+    run(&mut s, "solid.transform_face", end);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["R", "T"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50}));
+    let world = s.world_state().unwrap();
+    let mut boxes: Vec<_> = world.bodies.iter().map(|b| b.body.exact_bounds().unwrap()).map(|b| (b.min, b.max)).collect();
+    boxes.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    let by_hand = [2.0, 52.0].map(|y| (Vec3::new(30.0, y, 7.5), Vec3::new(40.0, y + 30.0, 10.5)));
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+    for (got, hand) in boxes.iter().zip(by_hand) {
+        assert!((got.0 - hand.0).len() < 1e-6 && (got.1 - hand.1).len() < 1e-6, "{boxes:?}");
     }
 }
 

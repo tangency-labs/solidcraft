@@ -12795,9 +12795,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             let sketch_component = doc.feature(sketch.0).map(|s| s.component);
             frame = sketch_component.map(|c| doc.component_transform(c));
             reads.drawn_targets(st, f);
-            // A body of its own is taken from there into the rib's component (#44880).
-            if sketch_component.is_some_and(|c| c != f.component) {
+            // A body of its own is taken from there into the rib's component (#44880). Below, a
+            // feature's own component counts without its placement, so that is read here.
+            if let Some(at) = sketch_component.and_then(|c| component_in(doc, f.component, c)) {
                 reads.components.insert(f.component);
+                hash_placement(&at, &mut h);
             }
         }
         // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
