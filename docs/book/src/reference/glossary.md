@@ -1357,6 +1357,22 @@ the feature follows its edges when the part changes.
 - **For translators:** an edge of a body, not a construction axis or a reference plane; the
   distance is a length, not a reference value for light or material.
 
+### relief groove
+
+A small standard groove turned into a shaft where it meets a shoulder, so that a grinding wheel or a
+turning tool runs out and the shaft's round face and the shoulder's face are finished up to the corner.
+
+Its forms (E, F, G, H) and sizes are those of ISO 18388; drawings often still call them DIN 509 grooves.
+Its round can rise a little above the shaft on the shoulder's face, so the hub that sits there needs a
+chamfer.
+
+- **In SolidCraft:** `relief_groove.insert` ("Relief Groove"); the `relief_groove` feature kind; its
+  `form`, `size`, `load`, `radius`, `depth`, `width` and `face_depth` parameters.
+- **Don't use:** undercut (that is a part's shape a mould cannot release, as `inspect.undercuts`
+  finds), relief cut, recess.
+- **Elsewhere:** relief groove, undercut (the English title of DIN 509), grinding relief, runout groove.
+- **For translators:** a groove in a shaft, not sheet metal's bend relief and not a mould's undercut.
+
 ### removed section
 
 The cut face of a cutting line drawn alone, at a place of its own on the drawing sheet.

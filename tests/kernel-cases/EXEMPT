@@ -581,6 +581,7 @@ pointcloud.insert                 point clouds: points drawn, never a body
 pointcloud.list                   point clouds: points drawn, never a body
 pointcloud.reload                 point clouds: points drawn, never a body; tested in crates/engine/src/cmd/point_cloud.rs
 pulley.insert                     timing-belt pulleys built from sketch, extrude and cylinder features: volumes against the outline's area worked out by hand in crates/engine/src/cmd/pulleys_tests.rs
+relief_groove.insert              crates/engine/src/cmd/relief_groove_tests.rs (volumes and faces against closed-form parts), the section's maths in solidcore/crates/cad-geom/src/relief_groove.rs and the size table in crates/doc/src/relief_groove_sizes_tests.rs
 render.aging.describe             rendering: images, cameras, stages
 render.backends                   rendering: images, cameras, stages
 render.batch                      rendering: images, cameras, stages

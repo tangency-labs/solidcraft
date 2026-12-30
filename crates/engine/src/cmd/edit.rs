@@ -6483,6 +6483,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::living_hinge::COMMANDS)
         .chain(super::solid_sweep::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
+        .chain(super::relief_groove::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)

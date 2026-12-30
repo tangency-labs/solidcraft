@@ -1038,6 +1038,11 @@ plastic.snap_fit .position Point3
 plastic.snap_fit .thickness LengthExpr
 plastic.snap_fit .width LengthExpr
 plugin.screen .point Point3
+relief_groove.insert .depth LengthExpr
+relief_groove.insert .edge Point3
+relief_groove.insert .face_depth LengthExpr
+relief_groove.insert .radius LengthExpr
+relief_groove.insert .width LengthExpr
 shaft_spline.insert .bore_face Point3
 shaft_spline.insert .bore_start Point3
 shaft_spline.insert .cutter_diameter LengthExpr

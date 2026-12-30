@@ -418,6 +418,13 @@ pub(crate) mod point_cloud {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod relief_groove {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::relief_groove::*;
+    #[path = "relief_groove_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod render_bindings {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::render_bindings::*;
