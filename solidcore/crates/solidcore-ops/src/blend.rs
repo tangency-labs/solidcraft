@@ -13806,6 +13806,9 @@ pub struct CarriedLoop {
     pub outline: [[f64; 2]; 4],
     /// The slab's extent along the outward normal.
     pub depth: [f64; 2],
+    /// Whether a round kept straight over `faces` can be wrong beside a wall that stands at an angle
+    /// to them, as a leaning hole's does.
+    pub not_straight: bool,
 }
 
 /// Where a round of `body`'s edges at indices `edges` (through `order`), a closed loop round a
@@ -13855,6 +13858,7 @@ pub fn carried_loop_ordered(
             y: [y.x, y.y, y.z],
             outline: found.outline,
             depth: found.depth,
+            not_straight: found.not_straight,
         })))
     })?
 }

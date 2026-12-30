@@ -1104,8 +1104,10 @@ pub fn carry_on_loop<O: CarryOnOps>(
         [bounds.max.x, bounds.max.y, bounds.max.z],
         size,
     );
+    // Beside a wall at an angle to the faces, a leaning hole's, the round straight over them is not
+    // the right one: no sheet is thickened for it that the wider stitch refused, as in `carry_on`.
     let prism = ops
-        .thicken_both_sides(&sheet, room.thickness, true)
+        .thicken_both_sides(&sheet, room.thickness, !plan.not_straight)
         .map_err(failed("thickening the flat faces' sheet"))?;
     let what = "keeping the added material over the flat faces";
     let kept = ops

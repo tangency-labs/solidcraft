@@ -1425,8 +1425,8 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     Ok(out)
 }
 
-/// Whether a cylinder or a cone stands at an angle to the face of `c` beside one of the edges `rim` of
-/// its outer loop, as the wall of a hole that breaks through the face's end does.
+/// Whether a wall stands at an angle to the face of `c` beside one of the edges `rim` of its outer
+/// loop, as the wall of a hole that breaks through the face's end does ([`leaning_wall`]).
 ///
 /// # Errors
 /// A cancellation, and those of the topology queries.
@@ -1439,18 +1439,57 @@ fn leaning_end(
     let up = c.along.cross(c.across);
     for &(e, _) in rim {
         for wall in edge::faces(b, e, None)? {
-            let support = match wall_support(k, b, wall) {
-                Err(e) if e.is_cancelled() => return Err(e),
-                // (one that can't be read is taken as none of these)
-                read => read.ok().flatten(),
-            };
-            if let Some(
-                AnalyticSupport::Cylinder { placement, .. }
-                | AnalyticSupport::Cone { placement, .. },
-            ) = support
-            {
-                let axis = placement.z_axis();
-                if axis.dot(up).abs() > SQUARE && axis.cross(up).length() > SQUARE {
+            if leaning_wall(k, b, wall, up)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `wall` stands at an angle to a flat face whose outward unit normal is `up`: a cylinder or
+/// a cone whose axis is neither along `up` nor square to it, or a plane that is neither square to
+/// that face nor parallel to it, each by more than [`SQUARE`]. The second is the flat wall of a slot
+/// that leans, and of anything else that meets the face at another angle than a right one. A wall
+/// that can't be read is none of these.
+///
+/// # Errors
+/// A cancellation.
+fn leaning_wall(k: &Kernel, b: &Brep, wall: FaceId, up: Vec3) -> Result<bool> {
+    let leans = |d: Vec3| d.dot(up).abs() > SQUARE && d.cross(up).length() > SQUARE;
+    let support = match wall_support(k, b, wall) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        // (one that can't be read is taken as none of these)
+        read => read.ok().flatten(),
+    };
+    match support {
+        // (a cylinder's or a cone's axis, a plane's normal)
+        Some(
+            AnalyticSupport::Cylinder { placement, .. }
+            | AnalyticSupport::Cone { placement, .. }
+            | AnalyticSupport::Plane { placement, .. },
+        ) => Ok(leans(placement.z_axis())),
+        Some(_) => Ok(false),
+        // a plane that its face doesn't name (a spline's net, a swept line)
+        None => match plane_normal(k, b, wall, b.tolerance()) {
+            Err(e) if e.is_cancelled() => Err(e),
+            read => Ok(read.ok().flatten().is_some_and(leans)),
+        },
+    }
+}
+
+/// Whether a wall stands at an angle ([`leaning_wall`]) beside an edge of one of `faces`, the flat
+/// faces of one plane with the outward unit normal `up`, on any of their loops: the wall of a hole
+/// in them that leans, or of one that breaks through their end. What a blend adds is not kept
+/// straight over such faces ([`CarriedLoop::not_straight`]).
+///
+/// # Errors
+/// A cancellation, and those of the topology queries.
+pub fn leaning_beside(k: &Kernel, b: &Brep, faces: &[FaceId], up: Vec3) -> Result<bool> {
+    for &face in faces {
+        for e in face_p4::edges(b, face, None, false, None)? {
+            for wall in edge::faces(b, e, None)? {
+                if !faces.contains(&wall) && leaning_wall(k, b, wall, up)? {
                     return Ok(true);
                 }
             }
@@ -2046,6 +2085,9 @@ pub struct CarriedLoop {
     pub outline: [[f64; 2]; 4],
     /// The slab's extent along the outward normal: from behind the plane to the plane.
     pub depth: [f64; 2],
+    /// Whether a round kept straight over `faces` can be wrong: a wall beside one of them stands at
+    /// an angle to the plane ([`leaning_beside`]), a hole's that leans or a boss's with draft.
+    pub not_straight: bool,
 }
 
 /// How close two unit normals' dot product comes to 1 for the faces to lie on one plane.
@@ -2198,6 +2240,7 @@ pub fn carried_loop(
         [min[0] - margin, min[1] - margin],
         [max[0] + margin, max[1] + margin],
     );
+    let not_straight = leaning_beside(k, b, &faces, normal)?;
     Ok(Some(CarriedLoop {
         faces,
         origin,
@@ -2205,6 +2248,7 @@ pub fn carried_loop(
         y,
         outline: [[a[0], a[1]], [z[0], a[1]], [z[0], z[1]], [a[0], z[1]]],
         depth: [-(2.0 * reach + 1.0), 0.0],
+        not_straight,
     }))
 }
 
