@@ -8554,7 +8554,7 @@ fn a_notched_spline_band_joins_neighbouring_seam_crossings_in_every_orientation(
             wrong.push(format!("{case}: {e:?}"));
         }
         let (volume, check) = volume_and_check(s);
-        if (volume - 23566.0 / 3.0).abs() >= 1e-6 || !check.is_valid() {
+        if !((volume - 23566.0 / 3.0).abs() < 1e-6) || !check.is_valid() {
             wrong.push(format!("{case}: {volume}, {check:?}"));
         }
     }
