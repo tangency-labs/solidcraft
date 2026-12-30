@@ -47,13 +47,14 @@ enum Origin<'a> {
 }
 
 impl Origin<'_> {
-    fn is(&self, other: &Origin<'_>) -> bool {
+    /// Whether both were made from the same thing, in the design saved at `design`.
+    fn is(&self, other: &Origin<'_>, design: Option<&str>) -> bool {
         match (self, other) {
             (Origin::Standard(a), Origin::Standard(b)) => a == b,
             (
                 Origin::Linked { file: a, configuration, importer, inner },
                 Origin::Linked { file: b, configuration: configuration_b, importer: importer_b, inner: inner_b },
-            ) => inner == inner_b && configuration == configuration_b && importer == importer_b && same_link_target(a, b),
+            ) => inner == inner_b && configuration == configuration_b && importer == importer_b && same_link_target(design, a, b),
             _ => false,
         }
     }
@@ -109,7 +110,7 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let origins = origins(s);
     let made: Vec<&Origin<'_>> = origins.iter().filter(|(id, _)| parts.contains(id)).map(|(_, origin)| origin).collect();
     for (id, origin) in &origins {
-        if !parts.contains(id) && made.iter().any(|m| m.is(origin)) {
+        if !parts.contains(id) && made.iter().any(|m| m.is(origin, s.path.as_deref())) {
             parts.push(*id);
         }
     }

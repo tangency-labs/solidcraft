@@ -4903,8 +4903,13 @@ pub(super) fn with_before_settle_reread<T>(hook: impl FnOnce() + 'static, run: i
 /// one the link last read are read again here, as Update Links reads them. A link whose file
 /// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
 /// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
-/// as the linked designs say.
-pub(super) fn settle_old_links(s: &mut Session) {
+/// as the linked designs say. A change the open itself left unsaved (a body kept as it was saved)
+/// stays unsaved.
+///
+/// Returns a warning for the open's reply when a link could not be read. As in Update Links, the
+/// others are still settled then; but when the update as a whole fails, or is cancelled, the design
+/// is put back as it was opened. The next open tries again.
+pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     let own = s.path.as_deref();
     let comps: Vec<u64> = s
         .doc
@@ -4924,11 +4929,67 @@ pub(super) fn settle_old_links(s: &mut Session) {
         .map(|(c, _)| *c)
         .collect();
     if comps.is_empty() || comps.len() > 10_000 {
-        return;
+        return None;
     }
-    if update_links_inner(s, &json!({"components": comps}), true).is_ok() {
-        s.mark_saved();
+    let unsaved = s.is_dirty();
+    let before = s.before_change();
+    let mut failed = Vec::new();
+    let done = update_links_inner(s, &json!({"components": comps}), true, &mut failed);
+    if solidcraft_doc::progress::cancelled() {
+        s.put_back(before);
+        return None;
     }
+    let unread: Vec<String> = match done {
+        Ok(reply) => {
+            if !unsaved {
+                s.mark_saved();
+            }
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            reply["failed"].as_array().into_iter().flatten().map(|f| format!("{}: {}", text(&f["name"]), text(&f["error"]))).collect()
+        }
+        Err(e) => {
+            let unread = unsettled_links(s, &comps, &failed, e);
+            s.put_back(before);
+            unread
+        }
+    };
+    if unread.is_empty() {
+        return None;
+    }
+    // The status line shows the message whole: a design with hundreds of such links names a few.
+    const NAMED: usize = 5;
+    let mut links = unread.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ");
+    if unread.len() > NAMED {
+        links.push_str(&format!("; … (+{})", unread.len() - NAMED));
+    }
+    Some(solidcraft_ui_text::format_with_shared_english("document.old_links_not_read", &[("links", &links)]))
+}
+
+/// Which links the failed update `e` of the links `comps` is about, each once and with the reason:
+/// those it could not read (`failed`), then the others. Read from `s` as the update left it.
+fn unsettled_links(s: &Session, comps: &[u64], failed: &[LinkFailure], e: EngineError) -> Vec<String> {
+    let why = match e {
+        // The update fails for any link of the design whose bodies can't be built, read again or not.
+        EngineError::Other(_) if s.doc.links.values().any(|l| s.model.result(l.feature).is_some_and(|r| r.error.is_some())) => {
+            return unread_or_broken_links(s, failed);
+        }
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    };
+    let rest = comps.iter().filter(|c| failed.iter().all(|f| f.component != **c));
+    failed.iter().map(|f| format!("{}: {}", f.name, f.error)).chain(rest.map(|c| format!("{}: {why}", component_name(s, *c)))).collect()
+}
+
+/// The links an update could not read (`failed`), then the others whose bodies can't be built,
+/// each with the reason.
+fn unread_or_broken_links(s: &Session, failed: &[LinkFailure]) -> Vec<String> {
+    let broken = s.doc.links.iter().filter(|(c, _)| failed.iter().all(|f| f.component != **c));
+    let broken = broken.filter_map(|(c, link)| Some(format!("{}: {}", component_name(s, *c), s.model.result(link.feature)?.error.as_ref()?)));
+    failed.iter().map(|f| format!("{}: {}", f.name, f.error)).chain(broken).collect()
+}
+
+fn component_name(s: &Session, id: u64) -> String {
+    s.doc.components.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.name.clone())
 }
 
 /// Take the linked design's properties (`source`, its `metadata`, which Insert Design seeds a new
@@ -5228,7 +5289,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                         return None;
                     }
                     let stored = link_target(&resolve(s.path.as_deref(), &link.path));
-                    (same_link_target(&stored, &target)
+                    (same_link_target(s.path.as_deref(), &stored, &target)
                         && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
                             == importer.as_ref().map(|i| (&i.id, linked_options(&options))))
                     .then_some((id, stored))
@@ -6250,10 +6311,12 @@ fn apply_evaluated_link(
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
-    update_links_inner(s, p, false)
+    update_links_inner(s, p, false, &mut Vec::new())
 }
 
-fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Result<Value> {
+/// `failed` takes the links that could not be read, for a caller that gets an error: the reply has
+/// them otherwise.
+fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, failed: &mut Vec<LinkFailure>) -> Result<Value> {
     let cmd = "component.update_links";
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
@@ -6633,7 +6696,6 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
 
     // Phase 3: apply all mutations in exact deterministic order without refreshing inside the loop.
     let mut link_warnings: Vec<Vec<String>> = vec![Vec::new(); count];
-    let mut failed: Vec<LinkFailure> = Vec::new();
     let mut read_components: Vec<u64> = Vec::new();
     let mut kept_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
     let mut rebind_queue: Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
@@ -6929,8 +6991,8 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         }
     }
     solidcraft_doc::progress::item(None);
-    // None could be read: nothing to take back either.
-    if post_entries.is_empty() && !failed.is_empty() {
+    // None could be read: nothing to take back either. Opening a design has each from the reply.
+    if post_entries.is_empty() && !failed.is_empty() && !only_if_unchanged {
         if let Some(paths) = failed[0].cycle.clone() {
             return Err(EngineError::LinkCycle { paths });
         }
@@ -7099,6 +7161,10 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     }
 
     if let Some(e) = s.doc.links.values().find_map(|l| s.model.result(l.feature).and_then(|r| r.error.clone())) {
+        // Those it could not read are named with it, as when none could be read.
+        if !failed.is_empty() && !only_if_unchanged {
+            return Err(bad(cmd, unread_or_broken_links(s, failed).join("; ")));
+        }
         return Err(EngineError::Other(e));
     }
     for (slot, cname, tie_before) in tie_queue {
@@ -7147,7 +7213,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         s.forget_deleted_bodies(bodies_before.difference(&now).cloned().collect());
     }
     crate::plugin::record_link_reads(s, &read_components);
-    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
+    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed: std::mem::take(failed), param_warnings: Vec::new() })
 }
 
 /// What an Import feature's bodies are made from: its STEP text and its records.
@@ -8826,7 +8892,8 @@ fn relink_placement(
     // is there stays as it is. The placement comes rigid unless asked for flexible: the joints
     // and the pose it had for itself were its old design's.
     let there = s.doc.links.values().any(|other| {
-        selected_configuration(other) == configuration && same_link_target(&link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
+        selected_configuration(other) == configuration
+            && same_link_target(s.path.as_deref(), &link_target(&resolve(s.path.as_deref(), &other.path)), &link_target(file))
     });
     let mut insert = json!({
         "path": given, "parent": parent, "reuse": true,
@@ -11562,11 +11629,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two sketches on one face of a linked feature, one with a dimension to its outline, both stay
-    /// when the feature is made again as it was. When a slot then cuts the face in two, an extruded
-    /// outline is the piece the sketch was put on, never the other one (#43684).
+    /// An outline drawn from a linked face never goes to the face beside it: where another one of the
+    /// same plane has come under the place that was picked, or the face has become another size, the
+    /// outline is lost and says so, as in 0.77.0, and what is extruded from it is not built (#43684).
     #[test]
-    fn sketches_take_the_outline_of_their_own_piece_of_a_linked_feature_made_again() {
+    fn an_outline_does_not_go_to_the_face_that_took_the_place_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-outline-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two bosses of one height, by where each starts and how wide it is.
+        let bosses = |s: &mut Session, at: [(f64, f64); 2]| {
+            for (k, (x, width)) in at.into_iter().enumerate() {
+                let boss =
+                    json!({"length": width, "width": 10, "height": 10, "corner": [x, 10, 10], "operation": "join", "name": format!("Boss {k}")});
+                run(s, "solid.box", boss);
+            }
+        };
+        // Beside the pick, through the boss the sketch is on.
+        let hole = |s: &mut Session| {
+            run(s, "solid.cylinder", json!({"radius": 1, "height": 40, "base": [22, 12, -5], "operation": "cut", "name": "Hole"}));
+        };
+        let made = [(20.0, 10.0), (40.0, 14.0)];
+        for (case, again, [holed, holed_again], stays) in [
+            ("as they were", made, [false, false], true),
+            ("with its hole as it was", made, [true, true], true),
+            ("the other one under the pick", [(2.0, 10.0), (18.0, 14.0)], [false, false], false),
+            ("a wider one", [(18.0, 14.0), (40.0, 14.0)], [false, false], false),
+            ("a narrower one inside its place", [(22.0, 6.0), (40.0, 14.0)], [false, false], false),
+            ("its hole gone", made, [true, false], false),
+            ("a hole added", made, [false, true], false),
+        ] {
+            let path = dir.join(format!("{}.sc", case.replace(' ', "-")));
+            let mut part = Session::default();
+            run(&mut part, "solid.box", json!({"length": 60, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+            bosses(&mut part, made);
+            if holed {
+                hole(&mut part);
+            }
+            run(&mut part, "file.save", json!({"path": path}));
+
+            let mut s = Session::default();
+            run(&mut s, "component.insert_design", json!({"path": path, "name": "Base"}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [25, 15, 20]}, "name": "Outline"}));
+            run(&mut s, "sketch.finish", json!({}));
+            let extrude =
+                run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 3, "operation": "new_body"}))["feature"].as_u64().unwrap();
+            let volume = |s: &Session| {
+                let state = s.model.state();
+                state.bodies.iter().find(|b| b.feature == extrude).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume)
+            };
+            let before = volume(&s).unwrap();
+            assert!(holed || (before - 300.0).abs() < 1e-6, "{case}: 10 x 10 x 3 as it is made, not {before}");
+
+            if holed {
+                run(&mut part, "timeline.delete", json!({"feature": "Hole"}));
+            }
+            run(&mut part, "timeline.delete", json!({"feature": "Boss 1"}));
+            run(&mut part, "timeline.delete", json!({"feature": "Boss 0"}));
+            bosses(&mut part, again);
+            if holed_again {
+                hole(&mut part);
+            }
+            run(&mut part, "file.save", json!({}));
+            let update = run(&mut s, "component.update_links", json!({}));
+            if stays {
+                assert!((volume(&s).unwrap() - before).abs() < 1e-6, "{case}: {update}");
+                assert_eq!(update["warnings"], json!([]), "{case}");
+            } else {
+                assert_eq!(volume(&s), None, "{case}: built on another face");
+                assert!(update["warnings"].to_string().contains("is lost"), "{case}: {update}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two sketches on one face of a linked feature, one with a dimension to its outline, both stay
+    /// when the feature is made again as it was. When a slot also cuts the face in two in one update,
+    /// neither piece is the face the outline was: it is lost and says so, as in 0.77.0 (#43684).
+    #[test]
+    fn sketches_keep_the_outline_of_a_linked_feature_made_again_until_it_is_cut() {
         use cad_values::Vec3;
 
         let dir = std::env::temp_dir().join(format!("solidcraft-link-remade-outline-{}", std::process::id()));
@@ -11620,8 +11761,10 @@ mod tests {
         let slot = json!({"length": 30, "width": 4, "height": 5, "corner": [15, 18, 16], "operation": "cut", "name": "Slot"});
         run(&mut part, "solid.box", slot);
         run(&mut part, "file.save", json!({}));
-        run(&mut s, "component.update_links", json!({}));
-        same(bounds(&s, outline, "cut in two"), [Vec3::new(22.0, 22.0, 20.0), Vec3::new(38.0, 28.0, 23.0)], "cut in two");
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert!(update["warnings"].to_string().contains("is lost"), "cut in two: {update}");
+        assert!(feature_error(&s, outline).is_some(), "cut in two: {update}");
+        assert!(!s.model.state().bodies.iter().any(|b| b.feature == outline), "cut in two: built on a piece");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13432,7 +13575,7 @@ mod tests {
 
     #[test]
     fn update_links_in_a_scope_reads_no_nested_link_outside_it() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-par-links-scope-update-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let subs = save_scoped_subs(&dir, 10.0);
         let assembly = || {
@@ -16987,9 +17130,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         save_box(&dir.join("a.sc"), 5.0);
         save_box(&dir.join("b.sc"), 6.0);
-        assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
-        assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
+        assert!(super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("a.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("b.sc")));
+        assert!(!super::super::design_link::same_link_target(None, &dir.join("a.sc"), &dir.join("sub").join("a.sc")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16997,7 +17140,7 @@ mod tests {
     /// its folder is allowed, judged against the open design (not the subassembly's folder).
     #[test]
     fn stale_nested_importer_outside_open_design_is_not_hashed() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
+        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sub_dir = dir.join("sub");
         let host_dir = dir.join("host");

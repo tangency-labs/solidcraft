@@ -26,6 +26,8 @@ use solidcraft_engine::{
 };
 
 use crate::SolveApp;
+
+mod submenus;
 pub use crate::context_menu_selection::delete;
 
 /// What a menu is about.
@@ -840,7 +842,25 @@ pub fn radial_items(app: &SolveApp) -> Vec<Item> {
     app.preferences.radial_tools.tools(app.session.active_sketch.is_some()).iter().filter_map(|id| crate::radial_context::item(app, id)).collect()
 }
 
-/// The list of a menu (under the ring for the viewport).
+/// The rows of a menu as it is shown (under the ring for the viewport): [`items`], with the less
+/// common rows of a face, an edge or a body in submenus.
+pub(crate) fn shown(app: &SolveApp, target: &Target) -> Vec<Item> {
+    let rows = items(app, target);
+    let solid = match target {
+        // The Render workspace's body menu is a few rows already.
+        Target::Body { .. } => !crate::render_workspace::active(app),
+        Target::Viewport => {
+            !crate::drawing_workspace::active(app)
+                && app.session.active_sketch.is_none()
+                && (app.session.all_bodies_selected()
+                    || app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. } | Sel::Body { .. })))
+        }
+        _ => false,
+    };
+    if solid { submenus::arrange(rows) } else { rows }
+}
+
+/// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
         Target::Viewport => viewport_items(app),
@@ -1829,7 +1849,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "visible": all_hidden, "paths": occ_paths })));
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
         v.extend(enable_item(app, &occ_paths));
-        v.push(cmd(app, "select.components", "Select All Instances"));
+        v.push(submenus::select(vec![cmd(app, "select.components", "Select All Instances")]));
         v.push(zoom_item(occ_paths.into_iter().map(|path| Sel::Occurrence { path }).collect(), true));
     } else if let Some(sketch) = profile_menu_sketch(app, sel) {
         // Extrude and Revolve act on the selected profiles. The sketch's own menu follows, as on
@@ -2549,7 +2569,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let instances = cmd(app, "select.components", "Select All Instances");
     let instances = if selected_paths.len() > 1 { instances } else { instances.with(json!({"component": placement.component})) };
     let at = entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len());
-    entries.insert(at, instances);
+    entries.insert(at, submenus::select(vec![instances]));
     // One placement of several can show another design on its own, above the row for all of them.
     if app.session.doc.links.contains_key(&placement.component)
         && app.session.doc.occurrences.iter().filter(|o| o.component == placement.component).count() > 1
@@ -4515,7 +4535,7 @@ pub fn describe(app: &SolveApp) -> Value {
     };
     let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
     show_current_keys(app, &mut radial);
-    let mut rows = items(app, &app.menu.target);
+    let mut rows = shown(app, &app.menu.target);
     show_current_keys(app, &mut rows);
     /// A row with its `placeholder` flag, and a flyout's rows likewise.
     fn describe_items(items: Vec<Item>) -> Vec<Value> {
@@ -4622,7 +4642,7 @@ fn extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
 /// level.
 pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut all = Vec::new();
-    let mut level = items(app, target);
+    let mut level = shown(app, target);
     while !level.is_empty() {
         let next = level.iter().flat_map(|item| item.children.iter().cloned()).collect();
         all.append(&mut level);
@@ -4714,11 +4734,11 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         app.menu.radial = false;
     }
     let target = app.menu.target.clone();
-    let mut list = items(app, &target);
+    // The pen wheel is learned by direction: its wedges come from the one list, whatever stands in
+    // a submenu.
+    let mut list = if app.menu.wheel.is_some() { items(app, &target) } else { shown(app, &target) };
     show_current_keys(app, &mut list);
-    for item in &mut list {
-        item.submenu_action = item.id == "ui.appearance";
-    }
+    each_item(&mut list, &mut |item: &mut Item| item.submenu_action = item.id == "ui.appearance" && !item.children.is_empty());
     if target == Target::Workspace {
         list = workspace_rows(list);
     }
@@ -6172,6 +6192,40 @@ mod tests {
         assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a mouse keeps the list");
     }
 
+    /// The wheel's wedges are the first rows of the one list, not of the list with submenus (#32469):
+    /// a direction learned by hand keeps its command, and a body has no Delete on it.
+    #[test]
+    fn the_pen_wheel_keeps_its_directions_whatever_is_in_a_submenu() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Body1"})).unwrap();
+        for (what, picked, delete) in [
+            ("face", json!({"type":"face","body":"Body1","point":[10,5,5]}), false),
+            ("edge", json!({"type":"edge","body":"Body1","point":[10,0,5]}), true),
+            ("body", json!({"type":"body","name":"Body1"}), false),
+        ] {
+            h.app.run("select.set", json!({"items":[picked]})).unwrap();
+            h.settle();
+            let at = h.ctx.content_rect().center();
+            crate::pen_wheel::open(&mut h.app, at, Default::default(), false);
+            h.app.menu.over_geometry = true;
+            h.app.menu.note_at = Some([10.0, 5.0, 5.0]);
+            h.frame();
+            h.frame();
+            let wedges = crate::pen_wheel::wedges(&items(&h.app, &Target::Viewport), "More");
+            assert_eq!(wedges.len(), 8, "{what}");
+            assert_eq!(wedges.iter().any(|wedge| wedge.id == "ui.delete"), delete, "{what}");
+            let center = Menu::marking_center(at, h.ctx.content_rect());
+            for (slot, wedge) in wedges.iter().enumerate() {
+                let on = h.at(&json!({"handle":format!("radial:{}", wedge.id)})).unwrap();
+                let on = pos2(on[0] as f32, on[1] as f32);
+                assert_eq!(Menu::marking_sector(on - center), Some(slot), "{what}: {}", wedge.id);
+            }
+            close(&mut h.app);
+            h.frame();
+        }
+    }
+
     #[test]
     fn an_open_pen_wheel_blocks_delete_and_backspace_from_the_design() {
         for key in ["Delete", "Backspace"] {
@@ -6756,7 +6810,11 @@ mod tests {
         let copy = h.app.run("occurrence.copy", json!({"component": part, "translate": [0, 90, 0]})).unwrap()["occurrence"].as_u64().unwrap();
         let placed = |ids: &[u64]| ids.iter().map(|id| Sel::Occurrence { path: vec![*id] }).collect::<Vec<_>>();
         let row = |h: &Harness, target: &Target| {
-            let row = items(&h.app, target).into_iter().find(|i| i.id == "select.components").expect("the menu offers Select All Instances");
+            // One submenu away, never in the first list.
+            let select: Vec<Item> = shown(&h.app, target).into_iter().filter(|i| i.id == "ui.menu.select").collect();
+            assert_eq!(select.len(), 1);
+            assert!(!shown(&h.app, target).iter().any(|i| i.id == "select.components"));
+            let row = select[0].children.iter().find(|i| i.id == "select.components").expect("Select offers Select All Instances").clone();
             assert_eq!(row.label, "Select All Instances");
             assert!(row.enabled);
             row
