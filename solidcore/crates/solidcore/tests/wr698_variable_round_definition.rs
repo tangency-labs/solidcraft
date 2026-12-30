@@ -20,7 +20,10 @@ use solidcore::blend::fillet_executive::p1::FilletLaw;
 use solidcore::blend::fillet_section::section::{ArcSection, GnLawRound, GnSectionFsg};
 use solidcore::blend::fillet_solver::p1::{FilletSolverType, FilletSurfaceGenerator};
 use solidcore::blend::fillet_standard_solver::p2::{law_in_parameter, CircleBall, LawBall};
-use solidcore::error::{blend::BlendFailure, Reason, Result};
+use solidcore::error::{
+    blend::{BlendFailure, SectionDegeneracy},
+    Reason, Result,
+};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::vector3d::Point3;
 use solidcore::intersect::surface_intersector::p1::TsectPnt;
@@ -229,6 +232,31 @@ fn a_radius_law_reaching_zero_at_the_last_station_reports_its_radius() {
         ),
         "{error}"
     );
+}
+
+#[test]
+fn a_variable_round_rejects_non_finite_station_parameters() {
+    let k = kernel();
+    let law = law_curve();
+    let pts = points();
+    assert!(build_with_law(&k, &law, &pts).is_ok());
+
+    for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bad = pts.clone();
+        bad[1].user_doubles[0] = bad_t;
+        let error = build_with_law(&k, &law, &bad)
+            .err()
+            .expect("non-finite station parameter must fail");
+        assert!(
+            matches!(
+                error.failure().map(|f| &f.reason),
+                Some(Reason::Blend(BlendFailure::SectionDegenerate(
+                    SectionDegeneracy::NoLength
+                )))
+            ),
+            "unexpected error for {bad_t:?}: {error}"
+        );
+    }
 }
 
 #[test]

@@ -73,6 +73,12 @@ fn edge(s: &Session, on: impl Fn(Vec3) -> bool) -> Value {
     json!({"type": "edge", "body": b.name, "index": i, "point": e[e.len() / 2]})
 }
 
+/// The point a result has under `key`.
+fn at(r: &Value, key: &str) -> Vec3 {
+    let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+    Vec3::new(k(0), k(1), k(2))
+}
+
 fn measure(s: &mut Session, items: Vec<Value>) -> Value {
     run(s, "inspect.measure", json!({ "items": items }))
 }
@@ -269,12 +275,322 @@ fn two_holes_measure_centre_to_centre_with_min_and_max() {
     let (ea, eb) = (edge(&s, rim(15.0, 3.0)), edge(&s, rim(45.0, 4.0)));
     let r = measure(&mut s, vec![ea.clone(), eb]);
     assert!(close(&r["center_distance"], 30.0, 1e-9) && close(&r["min"], 23.0, 1e-9) && close(&r["max"], 37.0, 1e-9), "{r}");
+    // The far sides of the two, on the line through their centres (#41441).
+    let (from, to) = (at(&r, "max_from"), at(&r, "max_to"));
+    assert!(from.dist(Vec3::new(12.0, 20.0, 10.0)) < 1e-9 && to.dist(Vec3::new(49.0, 20.0, 10.0)) < 1e-9, "{r}");
     // One rim: Ø, R and circumference first-class.
     let r = measure(&mut s, vec![ea]);
     assert!(close(&r["diameter"], 6.0, 1e-9) && close(&r["radius"], 3.0, 1e-9) && close(&r["circumference"], TAU * 3.0, 1e-9), "{r}");
     // Its length is its circumference, not the length of the polyline drawn for it (#9086).
     assert!(close(&r["items"][0]["length_mm"], TAU * 3.0, 1e-9), "{r}");
     assert_eq!(r["items"][0]["round"], "circle", "{r}");
+}
+
+/// A measured pair's length, ends and components along the axes are of one geometry (#41441), also
+/// with the two exchanged. Circles of radius 3 and 5 with their centres (30, 40), 50, apart: the
+/// nearest points (1.8, 2.4) and (27, 36), 42 apart, the farthest (-1.8, -2.4) and (33, 44), 58.
+/// Radii 4 and 6, centres (20, 21), 29, apart: 19 and 39 along the same line. Radius 20 round
+/// radius 5, centres (3, 4), 5, apart: 10 and 30. A point (7, 24), 25 from the centre of radius 3:
+/// 22 and 28. A line 9 above the centre of radius 5, 40 to the left and 30 to the right: 4, and 5
+/// more than √(40² + 9²) = 41; one 3 above it crosses it at (4, 3).
+#[test]
+fn circles_measure_from_the_points_their_distances_are_between() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let mut circle = |center: [f64; 2], radius: f64| {
+        let made = run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+        json!({"type": "sketch_curve", "id": made["curves"][0]})
+    };
+    let (origin, away) = (circle([0.0, 0.0], 3.0), circle([30.0, 40.0], 5.0));
+    let (left, right) = (circle([100.0, 0.0], 4.0), circle([120.0, 21.0], 6.0));
+    let (round, inside) = (circle([0.0, 200.0], 20.0), circle([3.0, 204.0], 5.0));
+    let under = circle([0.0, 400.0], 5.0);
+    let made = run(&mut s, "sketch.point", json!({"point": [7, 24]}));
+    let point = json!({"type": "sketch_point", "id": made["created"]["points"][0]});
+    let mut line = |y: f64| {
+        let made = run(&mut s, "sketch.line", json!({"points": [[-40.0, 400.0 + y], [30.0, 400.0 + y]]}));
+        json!({"type": "sketch_curve", "id": made["curves"][0]})
+    };
+    let (above, across) = (line(9.0), line(3.0));
+    let along = |start: [f64; 2], way: [f64; 2], by: f64| [start[0] + way[0] * by, start[1] + way[1] * by];
+    let (steep, flat, up) = ([0.6, 0.8], [20.0 / 29.0, 21.0 / 29.0], [0.28, 0.96]);
+    let slant = [40.0 / 1609f64.sqrt(), -3.0 / 1609f64.sqrt()];
+    let cases = [
+        // (the two, near: from, to, length; far: from, to, length)
+        (&origin, &away, ([1.8, 2.4], [27.0, 36.0], 42.0), ([-1.8, -2.4], [33.0, 44.0], 58.0)),
+        (
+            &left,
+            &right,
+            (along([100.0, 0.0], flat, 4.0), along([120.0, 21.0], flat, -6.0), 19.0),
+            (along([100.0, 0.0], flat, -4.0), along([120.0, 21.0], flat, 6.0), 39.0),
+        ),
+        (
+            &round,
+            &inside,
+            (along([0.0, 200.0], steep, 20.0), along([3.0, 204.0], steep, 5.0), 10.0),
+            (along([0.0, 200.0], steep, -20.0), along([3.0, 204.0], steep, 5.0), 30.0),
+        ),
+        (&under, &above, ([0.0, 405.0], [0.0, 409.0], 4.0), (along([0.0, 400.0], [40.0 / 41.0, -9.0 / 41.0], 5.0), [-40.0, 409.0], 46.0)),
+        (&under, &across, ([4.0, 403.0], [4.0, 403.0], 0.0), (along([0.0, 400.0], slant, 5.0), [-40.0, 403.0], 5.0 + 1609f64.sqrt())),
+        (&origin, &point, (along([0.0, 0.0], up, 3.0), [7.0, 24.0], 22.0), (along([0.0, 0.0], up, -3.0), [7.0, 24.0], 28.0)),
+    ];
+    for (a, b, near, far) in cases {
+        let (one, other) = (measure(&mut s, vec![a.clone(), b.clone()]), measure(&mut s, vec![b.clone(), a.clone()]));
+        let sides = [(near, ["min", "from", "to", "delta"]), (far, ["max", "max_from", "max_to", "max_delta"])];
+        for ((from, to, length), [value, start, end, delta]) in sides {
+            for (r, from, to) in [(&one, from, to), (&other, to, from)] {
+                assert!(close(&r[value], length, 1e-9), "{value}: {r}");
+                for (k, (x, y)) in from.into_iter().zip(to).chain([(0.0, 0.0)]).enumerate() {
+                    assert!(close(&r[start][k], x, 1e-9) && close(&r[end][k], y, 1e-9), "{value}: {r}");
+                    assert!(close(&r[delta][k], y - x, 1e-9), "{value}: {r}");
+                }
+            }
+        }
+        assert_eq!(one["distance_mm"], one["min"]);
+    }
+}
+
+/// Circles with no single nearest place: about one axis (radii 3 and 8: 5 and 11), crossing
+/// (radii 10 and 17, centres 21 apart: they meet at (6, ±8), and reach 48), and touching (3 and
+/// 7, centres (6, 8) apart: they meet at (1.8, 2.4)). Whichever place is named lies on both
+/// circles, and exchanging the two exchanges it.
+#[test]
+fn circles_nearest_in_many_places_name_one_of_them() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let cases = [
+        ([5.0, 7.0], 3.0, [5.0, 7.0], 8.0, 5.0, 11.0),
+        ([0.0, 0.0], 10.0, [21.0, 0.0], 17.0, 0.0, 48.0),
+        ([0.0, 0.0], 3.0, [6.0, 8.0], 7.0, 0.0, 20.0),
+    ];
+    for (ca, ra, cb, rb, min, max) in cases {
+        let [a, b] = [(ca, ra), (cb, rb)].map(|(center, radius)| {
+            let made = run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+            json!({"type": "sketch_curve", "id": made["curves"][0]})
+        });
+        let (one, other) = (measure(&mut s, vec![a.clone(), b.clone()]), measure(&mut s, vec![b, a]));
+        for (length, value, start, end) in [(min, "min", "from", "to"), (max, "max", "max_from", "max_to")] {
+            let (from, to) = (at(&one, start), at(&one, end));
+            assert!(close(&one[value], length, 1e-9) && (from.dist(to) - length).abs() < 1e-9, "{one}");
+            let off = |p: Vec3, c: [f64; 2], r: f64| (p.dist(Vec3::new(c[0], c[1], 0.0)) - r).abs();
+            assert!(off(from, ca, ra) < 1e-9 && off(to, cb, rb) < 1e-9, "{one}");
+            assert!(from.dist(at(&other, end)) < 1e-7 && to.dist(at(&other, start)) < 1e-7, "{one}\n{other}");
+        }
+    }
+}
+
+/// Two circles of radius 3 about one axis, 9 above each other: 9 apart straight up, and at most
+/// √(6² + 9²) across the axis. The places named are the same whichever circle is picked first.
+#[test]
+fn equal_circles_above_each_other_name_the_same_places_in_both_orders() {
+    let mut s = Session::default();
+    let [low, high] = [0, 9].map(|z| {
+        let plane = json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        let sketch = run(&mut s, "sketch.create", json!({ "plane": plane }))["sketch"].clone();
+        let made = run(&mut s, "sketch.circle.center", json!({"center": [5, 7], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        json!({"type": "sketch_curve", "id": made["curves"][0], "sketch": sketch})
+    });
+    let (one, other) = (measure(&mut s, vec![low.clone(), high.clone()]), measure(&mut s, vec![high, low]));
+    let (from, to) = (at(&one, "from"), at(&one, "to"));
+    assert!(close(&one["min"], 9.0, 1e-9) && (to - from).dist(Vec3::new(0.0, 0.0, 9.0)) < 1e-9, "{one}");
+    assert!(close(&one["max"], 117f64.sqrt(), 1e-9), "{one}");
+    for (start, end) in [("from", "to"), ("max_from", "max_to")] {
+        assert!(at(&one, start).dist(at(&other, end)) < 1e-7 && at(&one, end).dist(at(&other, start)) < 1e-7, "{one}\n{other}");
+    }
+}
+
+/// An arc that ends before the places where its whole circle would be nearest and farthest is
+/// measured where it is: of radius 5 about (30, 40) from 90° to 150°, against the circle of
+/// radius 3 about the origin. Both places are its ends: (30 - 5 cos 30°, 42.5) and (30, 45).
+#[test]
+fn an_arc_measures_from_its_ends_where_its_circle_would_reach_further() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let circle = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}))["curves"][0].clone();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [30, 40], "start": [30, 45], "sweep": 60}))["curves"][0].clone();
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": circle}), json!({"type": "sketch_curve", "id": arc})]);
+    let (near, far) = (Vec3::new(30.0 - 5.0 * 30f64.to_radians().det_cos(), 42.5, 0.0), Vec3::new(30.0, 45.0, 0.0));
+    assert!(at(&r, "to").dist(near) < 1e-9 && at(&r, "max_to").dist(far) < 1e-9, "{r}");
+    // The circle is drawn with 128 chords, each at most 3 (1 - cos(π / 128)) < 0.001 inside it.
+    assert!(close(&r["min"], near.len() - 3.0, 1e-3) && close(&r["max"], far.len() + 3.0, 1e-3), "{r}");
+    assert!(close(&r["min"], at(&r, "from").dist(near), 1e-9) && close(&r["max"], at(&r, "max_from").dist(far), 1e-9), "{r}");
+}
+
+/// A curve or point drawn in a sketch of its own, on `plane`, as a pick.
+fn drawn(s: &mut Session, plane: Value, command: &str, params: Value) -> Value {
+    let sketch = run(s, "sketch.create", json!({ "plane": plane }))["sketch"].clone();
+    let made = run(s, command, params);
+    run(s, "sketch.finish", json!({}));
+    if command == "sketch.point" {
+        json!({"type": "sketch_point", "id": made["created"]["points"][0], "sketch": sketch})
+    } else {
+        json!({"type": "sketch_curve", "id": made["curves"][0], "sketch": sketch})
+    }
+}
+
+/// A picked pair measured in both orders, the second result's ends exchanged: (length, from, to) of
+/// the nearest points and of the farthest.
+fn both_ways(s: &mut Session, a: &Value, b: &Value) -> [[(f64, Vec3, Vec3); 2]; 2] {
+    let (one, other) = (measure(s, vec![a.clone(), b.clone()]), measure(s, vec![b.clone(), a.clone()]));
+    let read = |r: &Value, value: &str, from: &str, to: &str| (r[value].as_f64().unwrap_or(f64::NAN), at(r, from), at(r, to));
+    [
+        [read(&one, "min", "from", "to"), read(&other, "min", "to", "from")],
+        [read(&one, "max", "max_from", "max_to"), read(&other, "max", "max_to", "max_from")],
+    ]
+}
+
+/// A face ends, so the point of its plane nearest a circle counts only where the face is. A face at
+/// `y` from x = 1 to 2 and z = -1 to 1, and a circle of radius r about the origin, drawn flat: the
+/// nearest is the face's edge at x = 1, √(1 + y²) - r, and the farthest a corner,
+/// √((√(4 + y²) + r)² + 1). (Straight across it would be y - r and y + r.) A face from x = -5 to 5
+/// is reached straight across: y - r.
+#[test]
+fn a_circle_measures_to_a_face_where_the_face_is() {
+    for (r, y) in [(5.0, 9.0), (10.0, 12.0)] {
+        let mut s = Session::default();
+        for (name, x, length) in [("Narrow", 1, 1), ("Wide", -5, 10)] {
+            run(&mut s, "solid.box", json!({"length": length, "width": 3, "height": 2, "corner": [x, y, -1], "operation": "new", "body_name": name}));
+        }
+        let circle = drawn(&mut s, json!("XY"), "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        let face = |name: &str, x: f64| json!({"type": "face", "body": name, "point": [x, y, 0]});
+        let [near, far] = both_ways(&mut s, &circle, &face("Narrow", 1.5));
+        let (near_by, far_by) = (1f64.det_hypot(y) - r, (2f64.det_hypot(y) + r).det_hypot(1.0));
+        for (d, from, to) in near {
+            // The circle is drawn with 128 chords: its corners are up to 0.01 further off.
+            assert!((d - near_by).abs() < 0.01 && (d - from.dist(to)).abs() < 1e-9, "{d} for {near_by}");
+            assert!((to.x - 1.0).abs() < 1e-9 && (to.y - y).abs() < 1e-9, "{to:?}");
+        }
+        for (d, from, to) in far {
+            assert!((d - far_by).abs() < 0.01 && (d - from.dist(to)).abs() < 1e-9, "{d} for {far_by}");
+            assert!((to.x - 2.0).abs() < 1e-9 && (to.y - y).abs() < 1e-9 && (to.z.abs() - 1.0).abs() < 1e-9, "{to:?}");
+        }
+        let [near, _] = both_ways(&mut s, &circle, &face("Wide", 1.5));
+        for (d, from, to) in near {
+            assert!((d - (y - r)).abs() < 1e-9, "{d}");
+            assert!(from.dist(Vec3::new(0.0, r, 0.0)) < 1e-9 && to.dist(Vec3::new(0.0, y, 0.0)) < 1e-9, "{from:?} {to:?}");
+        }
+    }
+}
+
+/// A sketch profile ends too: a rectangle at y = 9, z = -1 to 1, against a circle of radius 5 about
+/// the origin, drawn flat. From x = -1 to 1 it is reached straight across, 4 away, inside its
+/// outline; from x = 1 to 2 at its near side or a corner there, √82 - 5 or more.
+#[test]
+fn a_circle_measures_to_a_profile_where_the_profile_is() {
+    for (x, want) in [([-1, 1], 4.0), ([1, 2], 82f64.sqrt() - 5.0)] {
+        let mut s = Session::default();
+        let plane = json!({"origin": [0, 9, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]});
+        let sketch = run(&mut s, "sketch.create", json!({ "plane": plane }))["sketch"].clone();
+        let corners = json!([[x[0], -1], [x[1], -1], [x[1], 1], [x[0], 1]]);
+        run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let circle = drawn(&mut s, json!("XY"), "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        let [near, _] = both_ways(&mut s, &circle, &json!({"type": "profile", "sketch": sketch, "index": 0}));
+        for (d, from, to) in near {
+            assert!((d - want).abs() < 1e-9 || (want > 4.0 && d >= want - 1e-9 && d < 4.3), "{d} for {want}");
+            assert!((d - from.dist(to)).abs() < 1e-9, "{d} for {want}");
+            assert!(to.x >= f64::from(x[0]) - 1e-9 && (to.y - 9.0).abs() < 1e-9, "{to:?}");
+        }
+    }
+}
+
+/// A whole circle square to a datum plane is as far from it as its exact nearest and farthest
+/// points, which are no corners of the polyline drawn for it: radius 5 with its centre 40 from XZ,
+/// drawn from the direction (0.6, 0.8), gives 35 and 45 at (30, 35) and (30, 45).
+#[test]
+fn a_circle_measures_to_a_datum_plane_from_its_exact_points() {
+    let mut s = Session::default();
+    let plane = json!({"origin": [30, 40, 0], "x_dir": [0.6, 0.8, 0], "y_dir": [-0.8, 0.6, 0]});
+    let circle = drawn(&mut s, plane, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    let datum = json!({"type": "plane", "name": "XZ"});
+    let r = measure(&mut s, vec![circle.clone(), datum.clone()]);
+    assert!(r["closest_exact"].is_null() && r["closest_note"].is_null(), "{r}");
+    let [near, far] = both_ways(&mut s, &circle, &datum);
+    for (found, y) in [(near, 35.0), (far, 45.0)] {
+        for (d, from, to) in found {
+            assert!((d - y).abs() < 1e-9, "{d}");
+            assert!(from.dist(Vec3::new(30.0, y, 0.0)) < 1e-9 && to.dist(Vec3::new(30.0, 0.0, 0.0)) < 1e-9, "{from:?} {to:?}");
+        }
+    }
+}
+
+/// Circles of radius 1000 whose planes lean 0.0000005 rad: straight above each other, 1 apart, the
+/// second comes 0.0005 nearer where it leans down. Side by side, centres (2100, 2800) and 1 up, the
+/// lean moves the near side by 0.0003 only, and the exact points stay: √(1500² + 1.0003²).
+#[test]
+fn circles_in_planes_that_lean_a_little_measure_to_the_low_side() {
+    let mut s = Session::default();
+    let lean = |origin: [i32; 3]| json!({"origin": origin, "x_dir": [1, 0, -5e-7], "y_dir": [0, 1, 0]});
+    let mut circle = |plane: Value| drawn(&mut s, plane, "sketch.circle.center", json!({"center": [0, 0], "radius": 1000}));
+    let (flat, above, beside) = (circle(json!("XY")), circle(lean([0, 0, 1])), circle(lean([2100, 2800, 1])));
+    let [near, _] = both_ways(&mut s, &flat, &above);
+    for (d, from, _) in near {
+        assert!((d - 0.9995).abs() < 1e-6 && from.x > 999.0, "{d} {from:?}");
+    }
+    let [near, _] = both_ways(&mut s, &flat, &beside);
+    for (d, from, _) in near {
+        assert!((d - 1500f64.det_hypot(1.0003)).abs() < 1e-6 && from.dist(Vec3::new(600.0, 800.0, 0.0)) < 1e-3, "{d} {from:?}");
+    }
+}
+
+/// An arc of radius 1000 that leaves out 0.00025 rad on either side of the x axis is measured from
+/// its ends to a point on that axis, 2000 out, and as its whole circle where the arc runs: 1000 to
+/// a point 2000 out along (0.28, 0.96).
+#[test]
+fn an_arc_almost_all_the_way_round_has_no_point_in_its_gap() {
+    let mut s = Session::default();
+    let gap = 0.00025f64;
+    let end = Vec3::new(1000.0 * gap.det_cos(), 1000.0 * gap.det_sin(), 0.0);
+    let arc = json!({"center": [0, 0], "start": [end.x, end.y], "sweep": (TAU - 2.0 * gap).to_degrees()});
+    let arc = drawn(&mut s, json!("XY"), "sketch.arc.center_point", arc);
+    let ahead = drawn(&mut s, json!("XY"), "sketch.point", json!({"point": [2000, 0]}));
+    let aside = drawn(&mut s, json!("XY"), "sketch.point", json!({"point": [560, 1920]}));
+    let [near, _] = both_ways(&mut s, &arc, &ahead);
+    for (d, from, to) in near {
+        assert!((from.y.abs() - end.y).abs() < 1e-6 && (d - end.dist(to)).abs() < 1e-6, "{d} {from:?}");
+    }
+    let [near, _] = both_ways(&mut s, &arc, &aside);
+    for (d, from, _) in near {
+        assert!((d - 1000.0).abs() < 1e-9 && from.dist(Vec3::new(280.0, 960.0, 0.0)) < 1e-6, "{d} {from:?}");
+    }
+}
+
+/// A pin of radius 10 with a groove 2 wide along the side at y = -10: a circle of radius 5 beside
+/// that, its centre 30 from the axis, is nearest one of the groove's edges at x = ±1, not the wall
+/// that was cut away (15): √((30 - √99)² + 1) - 5. A circle of radius 3 about the pin's axis is 7
+/// from the wall, at a place outside the groove.
+#[test]
+fn a_grooved_pin_has_no_wall_in_its_groove() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 3, "height": 12, "corner": [-1, -12, -1], "operation": "cut"}));
+    let wall = hole(&s, 10.0);
+    let level = json!({"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let beside = drawn(&mut s, level.clone(), "sketch.circle.center", json!({"center": [0, -30], "radius": 5}));
+    let inside = drawn(&mut s, level, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    let want = (30.0 - 99f64.sqrt()).det_hypot(1.0) - 5.0;
+    let [near, _] = both_ways(&mut s, &wall, &beside);
+    for (d, from, _) in near {
+        assert!((d - want).abs() < 0.01 && (from.x.abs() - 1.0).abs() < 0.01, "{d} for {want}: {from:?}");
+    }
+    let [near, _] = both_ways(&mut s, &wall, &inside);
+    for (d, from, to) in near {
+        assert!((d - 7.0).abs() < 1e-9 && (from.dist(to) - 7.0).abs() < 1e-9, "{d}");
+        assert!(from.x.abs() > 1.0 - 1e-6 || from.y > 0.0, "{from:?}");
+    }
+}
+
+/// A circle of radius 0.0001 on the edge of one of radius 10000 crosses it: 0 in both orders.
+#[test]
+fn a_tiny_circle_on_the_edge_of_a_huge_one_meets_it() {
+    let mut s = Session::default();
+    let huge = drawn(&mut s, json!("XY"), "sketch.circle.center", json!({"center": [0, 0], "radius": 10000}));
+    let tiny = drawn(&mut s, json!("XY"), "sketch.circle.center", json!({"center": [10000, 0], "radius": 0.0001}));
+    let [near, _] = both_ways(&mut s, &huge, &tiny);
+    for (d, from, to) in near {
+        assert!(d.abs() < 1e-9 && from.dist(to) < 1e-9 && (from.y.abs() - 1e-4).abs() < 1e-9, "{d} {from:?}");
+    }
 }
 
 #[test]
@@ -691,6 +1007,31 @@ fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
     assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");
 }
 
+/// An edge or a face and a whole body measure to the body's exact faces too, and so do those of a
+/// section's cut (#6620). The block's edge and face nearest the ball come nearest it at the corner
+/// (20, 10, 20), 30 from its centre, so 20 from it; cut at X = 20.5, at (20.5, 10, 20).
+#[test]
+fn an_edge_or_a_face_measures_to_the_exact_faces_of_a_whole_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 20.5}));
+    let cut = |kind: &str, point: [f64; 3]| json!({"type": kind, "body": "Block", "plane": 1, "point": point});
+    let ball = json!({"type": "body", "name": "Ball"});
+    let of_cut = Vec3::new(20.5, 10.0, 20.0).len() - 10.0;
+    for (item, want) in [
+        (json!({"type": "edge", "body": "Block", "point": [20, 10.5, 20]}), 20.0),
+        (json!({"type": "face", "body": "Block", "point": [20, 10.5, 20.5]}), 20.0),
+        (cut("cut_edge", [20.5, 10.5, 20.0]), of_cut),
+        (cut("cut_face", [20.5, 10.5, 20.5]), of_cut),
+    ] {
+        for items in [vec![item.clone(), ball.clone()], vec![ball.clone(), item.clone()]] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9) && r.get("closest_exact").is_none(), "{r}");
+        }
+    }
+}
+
 /// A mesh body's triangles are its geometry, so a point measures to them: the corner (20, 10, 20)
 /// comes nearest a 10 mm cube inserted from an STL at its corner (10, 10, 10), √(10² + 10²) away
 /// (#34560).
@@ -723,6 +1064,72 @@ fn a_cylinders_top_circle_is_as_long_as_its_circumference() {
     let r = measure(&mut s, vec![e]);
     assert!(close(&r["circumference"], TAU * 5.0, 1e-9), "{r}");
     assert!(close(&r["items"][0]["length_mm"], TAU * 5.0, 1e-9), "{r}");
+}
+
+/// A datum axis has no ends (#37731): the part measures the same beside it wherever it stands
+/// along it, and its farthest point is the one farthest out from the axis.
+#[test]
+fn an_axis_measures_the_same_all_along_it() {
+    let axis = || json!({"type": "axis", "name": "Z"});
+    for z in [0.0, 1e6, -5e6] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [3, 4, z], "length": 3, "width": 4, "height": 5}));
+        let name = body(&s);
+        // The far corner of the box, 6 and 8 across, and the near one, 3 and 4.
+        let corner = |p: [f64; 3]| json!({"type": "vertex", "body": name, "point": p});
+        for (at, d) in [([6.0, 8.0, z + 5.0], 10.0), ([3.0, 4.0, z], 5.0)] {
+            let r = measure(&mut s, vec![axis(), corner(at)]);
+            assert!(close(&r["distance_mm"], d, 1e-6) && close(&r["max"], d, 1e-6), "{r}");
+            assert!(close(&r["from"][0], 0.0, 1e-6) && close(&r["from"][2], at[2], 1e-6), "the axis at the corner's height: {r}");
+            let r = measure(&mut s, vec![corner(at), axis()]);
+            assert!(close(&r["distance_mm"], d, 1e-6) && close(&r["to"][2], at[2], 1e-6), "{r}");
+        }
+        // The upright edge nearest the axis and the face it bounds, and the whole box.
+        let upright = edge(&s, |p| (p.x - 3.0).abs() < 1e-6 && (p.y - 4.0).abs() < 1e-6);
+        let side = flat(&s, |p| (p.x - 3.0).abs() < 1e-6);
+        for (item, near, far) in [(upright, 5.0, 5.0), (side, 5.0, 73.0_f64.sqrt()), (json!({"type": "body", "name": name}), 5.0, 10.0)] {
+            let r = measure(&mut s, vec![axis(), item]);
+            assert!(close(&r["distance_mm"], near, 1e-6) && close(&r["max"], far, 1e-6), "{z}: {r}");
+        }
+    }
+    // A cylinder beside the axis: 20 to its own axis, 15 to its wall and 25 to the far side of it.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 0, 3e6], "radius": 5, "height": 10}));
+    let wall = hole(&s, 5.0);
+    let r = measure(&mut s, vec![axis(), wall]);
+    assert!(close(&r["center_distance"], 20.0, 1e-6) && close(&r["distance_mm"], 15.0, 0.05) && close(&r["max"], 25.0, 0.05), "{r}");
+}
+
+/// An axis measures to an arc's centre, which can lie far along it from the arc itself: an arc of
+/// radius 100 and 10° about the origin has its centre on the X axis, and the same arc about
+/// (5, 7) has it 7 off the axis.
+#[test]
+fn an_axis_reaches_the_centre_of_a_short_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (centre, off) in [([0.0, 0.0], 0.0), ([5.0, 7.0], 7.0)] {
+        let made = run(&mut s, "sketch.arc.center_point", json!({"center": centre, "start": [centre[0] + 100.0, centre[1]], "sweep": 10}));
+        let (axis, arc) = (json!({"type": "axis", "name": "X"}), json!({"type": "sketch_curve", "id": made["curves"][0]}));
+        for (items, on_axis, on_arc) in [(vec![axis.clone(), arc.clone()], "center_from", "center_to"), (vec![arc, axis], "center_to", "center_from")]
+        {
+            let r = measure(&mut s, items);
+            assert!(close(&r["center_distance"], off, 1e-6) && r["measure"] == "center", "{r}");
+            let at = |key: &str, p: [f64; 2]| close(&r[key][0], p[0], 1e-6) && close(&r[key][1], p[1], 1e-6);
+            assert!(at(on_axis, [centre[0], 0.0]) && at(on_arc, centre), "{r}");
+        }
+    }
+}
+
+/// Two axes come nearest where the endless lines do, and have no farthest points; nor have an
+/// axis and a datum plane.
+#[test]
+fn two_axes_and_an_axis_and_a_plane_have_no_farthest_points() {
+    let mut s = Session::default();
+    let axis = |name: &str| json!({"type": "axis", "name": name});
+    let r = measure(&mut s, vec![axis("X"), axis("Z")]);
+    assert!(close(&r["distance_mm"], 0.0, 1e-9) && close(&r["angle_deg"], 90.0, 1e-9) && r.get("max").is_none(), "{r}");
+    let r = measure(&mut s, vec![axis("Z"), json!({"type": "plane", "name": "YZ"})]);
+    assert!(close(&r["distance_mm"], 0.0, 1e-9) && r.get("max").is_none(), "{r}");
 }
 
 /// An elliptic edge is as long as its exact curve, as `model.edges` lists it, and so is the
@@ -1188,6 +1595,61 @@ fn a_sketch_ellipse_search_that_cannot_close_says_it_is_approximate() {
     assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
 }
 
+/// Two bodies' curved edges (#42337): a conic with its apex near one end and an ellipse. 0.75.0 gave
+/// 50.934968 for the first pair, where the two points named are 50.677175 apart, and too much for
+/// the second too (43.123361 by bisecting both curves down to 1e-8), with nothing said.
+#[test]
+fn a_lopsided_conic_edge_and_an_ellipse_edge_are_measured_where_they_come_nearest() {
+    let major: [f64; 2] = [13.905362695537775 - 1.165, -47.22250726189816 + 49.141];
+    for (up, turn, want) in [(0.0, 0.0, 50.67717524), (7.683348508946888, -0.003912572903252143, 43.12336129)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.conic", json!({"start": [16.322, 12.948], "end": [-18.414, 4.644], "apex": [13.78, 10.685], "rho": 0.79}));
+        run(&mut s, "sketch.line", json!({"points": [[-18.414, 4.644], [16.322, 12.948]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": 1, "distance": 5, "operation": "new", "body_name": "A"}));
+        let (c, center) = ((turn.det_cos(), turn.det_sin()), [1.165, -49.141 + up]);
+        let u = [major[0] * c.0 - major[1] * c.1, major[0] * c.1 + major[1] * c.0];
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.ellipse", json!({"center": center, "major": [center[0] + u[0], center[1] + u[1]], "minor_radius": 5.784}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": 3, "distance": 5, "operation": "new", "body_name": "B"}));
+        let far = [center[0] - u[0], center[1] - u[1], 0.0];
+        let (conic, ellipse) =
+            (json!({"type": "edge", "body": "A", "point": [-3.620958015267178, 7.43175, 0]}), json!({"type": "edge", "body": "B", "point": far}));
+        // The walls stand on these edges side by side, so they are as far apart.
+        let conic_wall = json!({"type": "face", "body": "A", "point": [-3.620958015267178, 7.43175, 2.5]});
+        let ellipse_wall = json!({"type": "face", "body": "B", "point": [far[0], far[1], 2.5]});
+        for pair in
+            [vec![conic.clone(), ellipse.clone()], vec![ellipse, conic.clone()], vec![conic, ellipse_wall.clone()], vec![conic_wall, ellipse_wall]]
+        {
+            let r = measure(&mut s, pair);
+            assert!(close(&r["distance_mm"], want, 1e-6), "{r}: want {want}");
+            assert!(r.get("closest_exact").is_none(), "{r}");
+        }
+    }
+}
+
+/// The two rims of a wall shelled inside a spline side run at one distance: the search can't prove
+/// the last bit of it, keeps the distance it found on the exact edges and says how much less it
+/// could be (#42337).
+#[test]
+fn the_rims_of_a_shelled_spline_wall_say_how_far_their_distance_is_proved() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [20, 8], [40, -4], [60, 9], [80, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40], [80, -40], [80, 0]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "A"}));
+    run(&mut s, "solid.shell", json!({"faces": [[40, -20, 10]], "thickness": 2}));
+    // The spline passes (40, 2.25) at its middle, and the inner rim runs 2 below it.
+    let rim = |y: f64| json!({"type": "edge", "body": "A", "point": [40, y, 10]});
+    let r = measure(&mut s, vec![rim(2.25), rim(0.25)]);
+    assert!(close(&r["distance_mm"], 2.0, 1e-4), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
+}
+
 /// An arc 0.5e-3 rad short of a full turn is measured as an arc, not as the whole circle. The
 /// ellipse (semi-axes 10 and 4, centred at (5, 0)) comes nearest a whole circle of radius 20
 /// about the origin at (20, 0), 5 away; the arc's missing piece is centred there, so the arc
@@ -1268,17 +1730,352 @@ fn mass_properties_of_a_translated_plate_with_an_off_centre_bore() {
     }
 }
 
-/// #30971: a sketch spline isn't measured, and the refusal names it rather than listing "sketch
-/// curves" among what can be measured.
+/// Draws a sketch curve with `command` and gives its pick in sketch `sketch`.
+fn drawn_curve(s: &mut Session, sketch: &Value, command: &str, params: Value) -> Value {
+    let made = run(s, command, params);
+    assert!(made["curves"][0].is_string(), "{made}");
+    json!({"type": "external_sketch_curve", "sketch": sketch, "id": made["curves"][0]})
+}
+
+/// A sketch curve's length as Measure gives it, or why it gives none.
+fn curve_length(s: &mut Session, curve: &Value) -> Result<f64, String> {
+    let r = s.execute("inspect.measure", &json!({"items": [curve]})).map_err(|e| e.to_string())?;
+    r["items"][0]["length_mm"].as_f64().ok_or_else(|| r.to_string())
+}
+
+/// The length of the parabola with control points (0, 0), (10, 20) and (20, 0): the integral of
+/// √(20² + (40 − 80t)²) over t from 0 to 1, which is 10√5 + 5 asinh 2.
+fn parabola_length() -> f64 {
+    10.0 * 5f64.sqrt() + 5.0 * 2f64.det_asinh()
+}
+
+/// #30971: a sketch spline is as long as the body edges it makes when it is extruded: fit point
+/// and control point splines, open (closed by a line along y = 0) and closed.
 #[test]
-fn a_sketch_spline_is_refused_by_name() {
+fn a_sketch_spline_is_as_long_as_the_edge_it_extrudes_to() {
+    let ring = json!([[30, 0], [15, 20], [-15, 20], [-30, 0], [-15, -20], [15, -20]]);
+    for (command, params, open) in [
+        ("sketch.spline.fit_point", json!({"points": [[0, 0], [10, 12], [30, 12], [40, 0]]}), true),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [5, 20], [20, 5], [35, 20], [40, 0]]}), true),
+        ("sketch.spline.control_point_5", json!({"points": [[0, 0], [5, 20], [12, 30], [20, 5], [30, 25], [38, 20], [40, 0]]}), true),
+        ("sketch.spline.fit_point", json!({"points": ring, "periodic": true}), false),
+        ("sketch.spline.control_point", json!({"points": ring, "periodic": true}), false),
+    ] {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        let spline = drawn_curve(&mut s, &sketch, command, params.clone());
+        if open {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let length = curve_length(&mut s, &spline);
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new"}));
+        let name = body(&s);
+        let picks: Vec<Value> = {
+            let st = s.model.state();
+            let m = st.bodies.first().unwrap().mesh();
+            let along_spline = |e: &[Vec3]| e.iter().all(|p| p.z.abs() < 1e-9) && !e.iter().all(|p| p.y.abs() < 1e-9);
+            m.edges
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| along_spline(e))
+                .map(|(i, e)| json!({"type": "edge", "body": name, "index": i, "point": e[e.len() / 2]}))
+                .collect()
+        };
+        assert!(!picks.is_empty(), "{command} {params}: the spline makes an edge");
+        let edges: f64 = picks.into_iter().map(|pick| measure(&mut s, vec![pick])["items"][0]["length_mm"].as_f64().unwrap()).sum();
+        assert!(length.as_ref().is_ok_and(|l| (l - edges).abs() < 1e-6), "{command} {params}: {length:?}, its edges are {edges} long");
+    }
+}
+
+/// #30971: splines and conics whose length has a closed form. A degree 2 spline on three control
+/// points and a conic of rho 0.5 are both the parabola of [`parabola_length`]; a degree 1 spline
+/// is its control polygon, here 5 + 6.
+#[test]
+fn a_sketch_spline_or_conic_measures_its_closed_form_length() {
     let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].clone();
+    for (command, params, want) in [
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [10, 20], [20, 0]], "degree": 2}), parabola_length()),
+        ("sketch.conic", json!({"start": [0, 50], "end": [20, 50], "apex": [10, 70], "rho": 0.5}), parabola_length()),
+        ("sketch.spline.control_point", json!({"points": [[50, 0], [53, 4], [53, 10]], "degree": 1}), 11.0),
+    ] {
+        let curve = drawn_curve(&mut s, &sketch, command, params);
+        let length = curve_length(&mut s, &curve);
+        assert!(length.as_ref().is_ok_and(|l| (l - want).abs() < 1e-6), "{command}: {length:?}, want {want}");
+    }
+}
+
+/// #30971: a spline in a component that is moved and turned keeps its length.
+#[test]
+fn a_sketch_spline_in_a_moved_component_keeps_its_length() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 20], [20, 0]], "degree": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [30, 5, 2], "axis": [1, 2, 0], "angle": "35 deg"}));
+    let placed = s.world_state().unwrap().sketch(sketch.as_u64().unwrap()).unwrap().plane.origin;
+    assert!(placed.dist(Vec3::ZERO) > 1.0, "the sketch moved with its component: {placed:?}");
+    let length = curve_length(&mut s, &spline);
+    let want = parabola_length();
+    assert!(length.as_ref().is_ok_and(|l| (l - want).abs() < 1e-6), "{length:?}, want {want}");
+}
+
+/// `a` and `b` measured both ways round: the distance is `want` each way, the ends swap, and
+/// neither is marked approximate. Returns the point on `a`.
+fn exact_both_ways(s: &mut Session, a: &Value, b: &Value, want: f64) -> Vec3 {
+    let there = measure(s, vec![a.clone(), b.clone()]);
+    let back = measure(s, vec![b.clone(), a.clone()]);
+    let at = |v: &Value| Vec3::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap(), v[2].as_f64().unwrap());
+    for r in [&there, &back] {
+        assert!(close(&r["distance_mm"], want, 1e-6), "want {want}: {r}");
+        assert!(r.get("closest_exact").is_none(), "{r}");
+        assert!((at(&r["from"]).dist(at(&r["to"])) - want).abs() < 1e-6, "the ends are that far apart: {r}");
+    }
+    assert!(at(&there["from"]).dist(at(&back["to"])) < 1e-4, "{there} and {back}");
+    at(&there["from"])
+}
+
+/// A sketch spline or conic measures its exact distance to every other kind of item. Each curve is
+/// the parabola y = 2x − x²/10 from (0, 0) over its top (10, 10) to (20, 0), as a degree 2 spline,
+/// a cubic one (the same curve raised in degree) and a conic; every item lies straight above the
+/// top, where the parabola curves away from it, so the gap is read off the numbers.
+#[test]
+fn a_sketch_spline_or_conic_measures_its_exact_distance_to_other_items() {
+    let third = 40.0 / 3.0;
+    for (command, params) in [
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [10, 20], [20, 0]], "degree": 2})),
+        ("sketch.spline.control_point", json!({"points": [[0, 0], [20.0 / 3.0, third], [third, third], [20, 0]], "degree": 3})),
+        ("sketch.conic", json!({"start": [0, 0], "end": [20, 0], "apex": [10, 20], "rho": 0.5})),
+    ] {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        let curve = drawn_curve(&mut s, &sketch, command, params);
+        let line = drawn_curve(&mut s, &sketch, "sketch.line", json!({"points": [[-5, 13], [25, 13]]}));
+        let circle = drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": [10, 30], "radius": 5}));
+        let ellipse = drawn_curve(&mut s, &sketch, "sketch.ellipse", json!({"center": [10, 50], "major": [18, 50], "minor_radius": 4}));
+        let above = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, 80], [10, 60], [20, 80]], "degree": 2}));
+        run(&mut s, "sketch.point", json!({"point": [10, 17], "id": "over", "connect": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [-10, 100, -5], "body_name": "Block"}));
+        let near_side = |p: Vec3| (p.y - 100.0).abs() < 1e-9;
+        let items = [
+            (line, 3.0),
+            (circle, 15.0),
+            (ellipse, 36.0),
+            (above, 60.0),
+            (json!({"type": "external_sketch_point", "sketch": sketch, "id": "over"}), 7.0),
+            (flat(&s, near_side), 90.0),
+            (edge(&s, |p| near_side(p) && (p.z - 5.0).abs() < 1e-9), 90f64.det_hypot(5.0)),
+            (json!({"type": "body", "name": "Block"}), 90.0),
+        ];
+        for (item, want) in items {
+            let top = exact_both_ways(&mut s, &curve, &item, want);
+            assert!(top.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-3, "{command} against {item}: nearest at its top, not {top:?}");
+        }
+        // The X axis runs through both of the curve's ends.
+        exact_both_ways(&mut s, &curve, &json!({"type": "axis", "name": "X"}), 0.0);
+    }
+}
+
+/// A spline's distance is the least over all its pieces, not one piece's: against points and small
+/// circles all round a wavy open spline and a closed one, it is never more than that of the
+/// nearest of 401 points on each piece, and at most a micrometre less.
+#[test]
+fn a_sketch_spline_of_many_pieces_measures_its_nearest_piece() {
+    let ring = json!([[30, 0], [15, 20], [-15, 20], [-30, 0], [-15, -20], [15, -20]]);
+    let wave = json!([[-40, 0], [-30, 18], [-20, -18], [-10, 18], [0, -18], [10, 18], [20, -18], [30, 18], [40, 0]]);
+    for (command, params) in [
+        ("sketch.spline.fit_point", json!({"points": wave.clone()})),
+        ("sketch.spline.control_point", json!({"points": wave})),
+        ("sketch.spline.fit_point", json!({"points": ring.clone(), "periodic": true})),
+        ("sketch.spline.control_point", json!({"points": ring, "periodic": true})),
+    ] {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        let spline = drawn_curve(&mut s, &sketch, command, params.clone());
+        let probes = [[0.0, 0.0], [3.0, 4.0], [-22.0, 7.0], [35.0, 30.0], [-50.0, -9.0], [8.0, -27.0]];
+        let mut drawn_circles = Vec::new();
+        for (i, at) in probes.iter().enumerate() {
+            run(&mut s, "sketch.point", json!({"point": at, "id": format!("probe{i}"), "connect": false}));
+            drawn_circles.push(drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": at, "radius": 0.25})));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let drawn: Vec<cad_values::Vec2> = {
+            let st = s.world_state().unwrap();
+            let sk = &st.sketch(sketch.as_u64().unwrap()).unwrap().sketch;
+            let index = sk.curve_index(spline["id"].as_str().unwrap()).unwrap();
+            let pieces = sk.exact_segs(index).unwrap();
+            pieces.iter().flat_map(|piece| (0..=400).map(|k| piece.point_at(f64::from(k) / 400.0))).collect()
+        };
+        for (i, at) in probes.iter().enumerate() {
+            let sampled = drawn.iter().map(|p| (p.x - at[0]).det_hypot(p.y - at[1])).fold(f64::INFINITY, f64::min);
+            let point = json!({"type": "external_sketch_point", "sketch": sketch, "id": format!("probe{i}")});
+            // A circle about the same point is nearer by its radius, by the curve-to-curve solve.
+            let circle = drawn_circles[i].clone();
+            for (other, nearer) in [(point, 0.0), (circle, 0.25)] {
+                let r = measure(&mut s, vec![spline.clone(), other]);
+                let (d, want) = (r["distance_mm"].as_f64().unwrap(), sampled - nearer);
+                assert!(d <= want + 1e-9 && d > want - 1e-3, "{command} {params} from {at:?}: {d}, sampled {want}");
+                assert!(r.get("closest_exact").is_none(), "{r}");
+            }
+        }
+    }
+}
+
+/// What a spline is measured against without an exact solve is said to be approximate: a datum
+/// plane and a square sketch region. A region is measured to its outline, so a round one is exact.
+#[test]
+fn a_sketch_spline_against_a_plane_or_a_square_region_says_it_is_approximate() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, 5], [10, 25], [20, 5]], "degree": 2}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 40], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let square = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    drawn_curve(&mut s, &square, "sketch.line", json!({"points": [[0, 40], [20, 40], [20, 60], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    exact_both_ways(&mut s, &spline, &json!({"type": "profile", "sketch": sketch, "index": 0}), 20.0);
+    for (other, want) in [(json!({"type": "plane", "name": "XZ"}), 5.0), (json!({"type": "profile", "sketch": square, "index": 0}), 25.0)] {
+        let r = measure(&mut s, vec![spline.clone(), other]);
+        assert!(close(&r["distance_mm"], want, 0.1), "{r}: want about {want}");
+        assert_eq!(r["closest_exact"], false, "{r}");
+        assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
+    }
+}
+
+/// `a` and `b` measured both ways round: both say the distance is approximate, or neither does.
+fn approximate_both_ways(s: &mut Session, a: &Value, b: &Value, approximate: bool) {
+    for items in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+        let r = measure(s, items);
+        assert!(r["distance_mm"].is_number(), "{r}");
+        assert_eq!(r.get("closest_exact"), approximate.then_some(&json!(false)), "{a} and {b}: {r}");
+        assert_eq!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), approximate, "{r}");
+    }
+}
+
+/// Three pairs of a sketch conic and another curve that measured 10.08, 11.68 and 0.95 mm too large
+/// before the kernel proved its answer (#42337). The distances wanted are from a dense search over
+/// both curves, refined.
+#[test]
+fn a_sketch_conic_and_another_curve_are_measured_where_they_come_nearest() {
+    let conic =
+        |start: [f64; 2], end: [f64; 2], apex: [f64; 2], rho: f64| ("sketch.conic", json!({"start": start, "end": end, "apex": apex, "rho": rho}));
+    for (first, second, want) in [
+        (
+            conic([3.546, -169.232], [165.2614, -154.4482], [-149.3354, -52.5422], 0.786),
+            ("sketch.circle.center", json!({"center": [97.0829, -15.2472], "radius": 76.45})),
+            35.15110151,
+        ),
+        (
+            conic([105.9232, -50.9211], [-116.6672, 119.0345], [181.8739, -146.4918], 0.783),
+            conic([-30.6266, -166.5181], [-143.4502, -126.528], [-87.0228, 21.9385], 0.348),
+            131.36536522,
+        ),
+        (
+            conic([-17.156, 14.2325], [6.9536, -1.6344], [10.3833, -1.9574], 0.873),
+            (
+                "sketch.arc.three_point",
+                json!({
+                    "start": [-48.800159097598936, -35.932556905277735],
+                    "through": [-30.628350369207233, -44.81698839668847],
+                    "end": [-36.53024769839216, -25.46975698486669]
+                }),
+            ),
+            43.09665637,
+        ),
+    ] {
+        let mut s = Session::default();
+        let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+        let a = drawn_curve(&mut s, &sketch, first.0, first.1);
+        let b = drawn_curve(&mut s, &sketch, second.0, second.1);
+        run(&mut s, "sketch.finish", json!({}));
+        approximate_both_ways(&mut s, &a, &b, false);
+        let r = measure(&mut s, vec![a, b]);
+        assert!(close(&r["distance_mm"], want, 1e-6), "{r}: want {want}");
+    }
+}
+
+/// A sketch spline that runs beside a shelled wall's rim at one distance: the kernel can't prove the
+/// last bit of it, and the reply says so as it does for two edges.
+#[test]
+fn a_sketch_spline_beside_an_edge_says_how_far_its_distance_is_proved() {
+    let mut s = Session::default();
+    let points = json!([[0, 0], [20, 8], [40, -4], [60, 9], [80, 0]]);
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0]]}));
-    let id = spline["created"]["curves"][0].as_str().unwrap_or_default().to_string();
-    assert!(!id.is_empty(), "{spline}");
-    let err = s.execute("inspect.measure", &json!({"items": [{"type": "sketch_curve", "id": id}]})).unwrap_err().to_string();
-    assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
+    run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40], [80, -40], [80, 0]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "A"}));
+    run(&mut s, "solid.shell", json!({"faces": [[40, -20, 10]], "thickness": 2}));
+    // The same spline again, on the plane of the open rim.
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}))["sketch"].clone();
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    let inner = json!({"type": "edge", "body": "A", "point": [40, 0.25, 10]});
+    approximate_both_ways(&mut s, &spline, &inner, true);
+    let r = measure(&mut s, vec![spline, inner]);
+    assert!(close(&r["distance_mm"], 2.0, 1e-4), "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.contains("mm less")), "{r}");
+}
+
+/// Only a conic and a curved face or body are approximate, as the kernel doesn't prove those: a conic
+/// is exact against another curve, a point, a line, an axis and a box, and a spline against
+/// everything but a body with a conic edge. A cylinder's flat end is curved too, by its rim.
+#[test]
+fn a_sketch_conic_is_approximate_only_against_curved_faces_and_bodies() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let conic = drawn_curve(&mut s, &sketch, "sketch.conic", json!({"start": [0, 0], "end": [20, 0], "apex": [10, 20], "rho": 0.7}));
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.control_point", json!({"points": [[0, -10], [10, -30], [20, -10]], "degree": 2}));
+    let line = drawn_curve(&mut s, &sketch, "sketch.line", json!({"points": [[-5, 23], [25, 23]]}));
+    let ellipse = drawn_curve(&mut s, &sketch, "sketch.ellipse", json!({"center": [10, 50], "major": [18, 50], "minor_radius": 4}));
+    run(&mut s, "sketch.point", json!({"point": [10, 27], "id": "over", "connect": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [-10, 100, -5], "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, 150, -5], "radius": 8, "height": 10, "operation": "new", "body_name": "Rod"}));
+    let closed = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    drawn_curve(&mut s, &closed, "sketch.conic", json!({"start": [60, 0], "end": [80, 0], "apex": [70, 20], "rho": 0.7}));
+    drawn_curve(&mut s, &closed, "sketch.line", json!({"points": [[80, 0], [60, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": closed, "distance": 5, "operation": "new", "body_name": "Hill"}));
+
+    let point = json!({"type": "external_sketch_point", "sketch": sketch, "id": "over"});
+    let body = |name: &str| json!({"type": "body", "name": name});
+    let near_side = |p: Vec3| (p.y - 100.0).abs() < 1e-9;
+    let (side, rim) = (flat(&s, near_side), edge(&s, |p| near_side(p) && (p.z - 5.0).abs() < 1e-9));
+    let end = json!({"type": "face", "body": "Rod", "point": [10, 150, 5]});
+    let axis = json!({"type": "axis", "name": "X"});
+    for (other, with_conic, with_spline) in [
+        (&point, false, false),
+        (&line, false, false),
+        (&axis, false, false),
+        (&side, false, false),
+        (&rim, false, false),
+        (&body("Block"), false, false),
+        (&ellipse, false, false),
+        (&end, true, false),
+        (&body("Rod"), true, false),
+        (&body("Hill"), true, true),
+    ] {
+        approximate_both_ways(&mut s, &conic, other, with_conic);
+        approximate_both_ways(&mut s, &spline, other, with_spline);
+    }
+    approximate_both_ways(&mut s, &conic, &spline, false);
+}
+
+/// Three or more items measure as round ones only, a spline among them or not.
+#[test]
+fn a_sketch_spline_among_three_items_is_refused() {
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    let spline = drawn_curve(&mut s, &sketch, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, 0]]}));
+    let circle = drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": [60, 0], "radius": 5}));
+    let other = drawn_curve(&mut s, &sketch, "sketch.circle.center", json!({"center": [80, 0], "radius": 5}));
+    let err = s.execute("inspect.measure", &json!({"items": [spline, circle, other]})).unwrap_err().to_string();
+    assert!(err.contains(crate::schema::inspect::MEASURE_ITEM_COUNT), "{err}");
 }
 
 /// Two sketches with a point `corner5` each, a `corner1` in the first only and a `corner9` in the
@@ -1329,10 +2126,11 @@ fn a_sketch_point_measured_with_its_sketch_is_that_sketchs_point() {
     assert!(err.contains(&format!("`sketch` {first} and id `{second}:corner5` name different sketches")), "{err}");
 }
 
-/// A circle against a datum plane is measured along its drawn polyline, and says so: a sketch
-/// circle and a body's rim alike, standing off the plane or cut by it.
+/// A circle square to a datum plane it stands off is measured from its exact nearest point (centres
+/// 40 and 30 off, radius 5: 35 and 25). One the plane cuts, or that lies along it, is measured
+/// along its drawn polyline, and says so: a sketch circle and a body's rim alike.
 #[test]
-fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate() {
+fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate_where_it_is() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let mut circle = |centre: [f64; 2]| {
@@ -1344,9 +2142,10 @@ fn a_circle_measures_to_the_datum_plane_and_is_marked_approximate() {
     let rim = json!({"type": "edge", "body": "Pin", "point": [-25, 1, 10]});
     let mut to = |item: &Value, plane: &str| run(&mut s, "inspect.measure", json!({"items": [item, {"type": "plane", "name": plane}]}));
     let value = |r: &Value, key: &str, i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
-    for (item, plane, want) in [(&off, "XZ", 35.0), (&rim, "XY", 10.0), (&rim, "YZ", 25.0)] {
+    for (item, plane, want, exact) in [(&off, "XZ", 35.0, true), (&rim, "XY", 10.0, false), (&rim, "YZ", 25.0, true)] {
         let r = to(item, plane);
-        assert!(close(&r["distance_mm"], want, 0.05) && r["closest_exact"] == false, "{plane} {r}");
+        assert!(close(&r["distance_mm"], want, if exact { 1e-9 } else { 0.05 }), "{plane} {r}");
+        assert_eq!(r["closest_exact"], if exact { Value::Null } else { json!(false) }, "{plane} {r}");
     }
     // Cut by XZ: 0, at one point on the plane and on the circle (within the polyline's chords).
     for (item, x, y) in [(&across, 80.0, 2.0), (&rim, -30.0, 1.0)] {
@@ -1387,10 +2186,6 @@ fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
     let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "plane", "name": "XY"}, body("Above")]}));
     assert!((r["distance_mm"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
     assert!(r["from"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9 && (r["to"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
-    let at = |r: &Value, key: &str| {
-        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
-        Vec3::new(k(0), k(1), k(2))
-    };
     // The ball (centre 20 above XY): its lowest point is 15 above XY, on its exact surface.
     let (d, r) = to(&mut s, body("Ball"), "XY");
     assert!((d - 15.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
@@ -1400,9 +2195,9 @@ fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
     // A face is read off the display mesh, and says so.
     let (d, r) = to(&mut s, json!({"type": "face", "body": "Ball", "point": [30, -40, 25]}), "XY");
     assert!((d - 15.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
-    // The pin's side stands 40 - 3 from the XZ plane.
+    // The pin's side stands 40 - 3 from the XZ plane: exactly, as its circle does.
     let (d, r) = to(&mut s, json!({"type": "face", "body": "Pin", "point": [-27, 40, 15]}), "XZ");
-    assert!((d - 37.0).abs() < 0.1 && r["closest_exact"] == false, "{r}");
+    assert!((d - 37.0).abs() < 1e-9 && r["closest_exact"].is_null(), "{r}");
     let (d, r) = to(&mut s, body("Pin"), "XZ");
     assert!((d - 37.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
     // Turned, the ball's lowest point is no corner of its display mesh.
@@ -1443,10 +2238,6 @@ fn the_farthest_distance_to_a_datum_plane_is_the_height_above_it() {
     let measure = |s: &mut Session, a: Value, b: Value| run(s, "inspect.measure", json!({"items": [a, b]}));
     let body = |name: &str| json!({"type": "body", "name": name});
     let plane = |name: &str| json!({"type": "plane", "name": name});
-    let at = |r: &Value, key: &str| {
-        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
-        Vec3::new(k(0), k(1), k(2))
-    };
     let max = |r: &Value| r["max"].as_f64().unwrap_or(f64::NAN);
     let (sin, cos) = 17.3_f64.to_radians().det_sin_cos();
     for (name, on, want) in [("Above", "XY", 15.0), ("Below", "XY", 18.0), ("Turned", "XY", 20.0 * cos - 40.0 * sin + 5.0), ("Pin", "XZ", 43.0)] {
@@ -1465,4 +2256,54 @@ fn the_farthest_distance_to_a_datum_plane_is_the_height_above_it() {
     assert!((max(&r) - 43.0).abs() < 0.1, "{r}");
     let r = measure(&mut s, json!({"type": "vertex", "body": "Above", "point": [40, 50, 15]}), plane("XY"));
     assert!((max(&r) - 15.0).abs() < 1e-9, "{r}");
+}
+
+/// An axis, and a sketch line along it, measure to the exact wall, rim and body (#37732). The
+/// cylinder's centre line is sqrt(6² + 8²) = 10 from the Z axis. At radius 10 the axis touches the
+/// wall along z = 2..12, the lower rim at (0, 0, 2) and so the body. At radius 2 each gap is
+/// 10 - 2 = 8, at (6, 8) × 8/10 = (4.8, 6.4). A line along the axis from z = 20 up is
+/// 20 - 2 = 18 above the radius-10 lower rim, and 20 - 12 = 8 above its wall.
+#[test]
+fn an_axis_and_a_sketch_line_measure_to_the_exact_wall_rim_and_body() {
+    for radius in [10.0, 2.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [6, 8, 2], "height": 10, "radius": radius, "body_name": "Roll"}));
+        let rim = json!({"type": "edge", "body": "Roll", "point": [6.0, 8.0 + radius, 2.0]});
+        let wall = json!({"type": "face", "body": "Roll", "point": [6.0, 8.0 + radius, 5.0]});
+        let body = json!({"type": "body", "name": "Roll"});
+        let gap = 10.0 - radius;
+        let axis = json!({"type": "axis", "name": "Z"});
+        for (other, on_rim) in [(&rim, true), (&wall, false), (&body, false)] {
+            for swapped in [false, true] {
+                let items = if swapped { vec![other.clone(), axis.clone()] } else { vec![axis.clone(), other.clone()] };
+                let r = measure(&mut s, items);
+                assert!(close(&r["min"], gap, 1e-7) && close(&r["distance_mm"], gap, 1e-7), "{r}");
+                assert!(r["closest_exact"].is_null(), "{r}");
+                let (from, to): (Vec3, Vec3) = (serde_json::from_value(r["from"].clone()).unwrap(), serde_json::from_value(r["to"].clone()).unwrap());
+                let (on_axis, on_body) = if swapped { (to, from) } else { (from, to) };
+                assert!(on_axis.x.abs() < 1e-7 && on_axis.y.abs() < 1e-7, "{r}");
+                // At radius 2 the body's nearest points run all the way up its wall.
+                if on_rim {
+                    assert!((on_body.z - 2.0).abs() < 1e-7, "{r}");
+                }
+                let k = gap / 10.0;
+                assert!((on_body.x - 6.0 * k).abs() < 1e-6 && (on_body.y - 8.0 * k).abs() < 1e-6, "{r}");
+            }
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [6, 8, 2], "height": 10, "radius": 10, "body_name": "Roll"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 20], [0, 0, 30]]}));
+    let line = json!({"type": "sketch_curve", "id": "w1"});
+    let rim = json!({"type": "edge", "body": "Roll", "point": [6, 18, 2]});
+    let body = json!({"type": "body", "name": "Roll"});
+    for (other, gap) in [(rim, 18.0), (body, 8.0)] {
+        for swapped in [false, true] {
+            let items = if swapped { vec![other.clone(), line.clone()] } else { vec![line.clone(), other.clone()] };
+            let r = measure(&mut s, items);
+            assert!(close(&r["min"], gap, 1e-7), "{r}");
+        }
+    }
 }

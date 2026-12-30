@@ -14,38 +14,67 @@
 //! the result valid and facing out, refuses a result it cannot prove, and keeps the proof on
 //! the result for the next proved operation that takes it (#14830).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use solidcore::boolean::apart::{union_if_apart, Apart};
+use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
-use solidcore::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
+use solidcore::boolean::operand_tolerances::{
+    matched_tolerances, matched_tolerances_or_without_planes, sized_tolerances, CoarserTolerance,
+    WithoutPlanes,
+};
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{
+    brep_zone_tol_3d, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType, ZONE_TOL_3D,
+};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
+use solidcore::mass::integrator::properties::brep_volume_default;
+use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
+use solidcore::surface::sphere::BallTurn;
+use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::api_files::rebuild_native;
+use solidcore::topology::brep::mirror::transform_matrix;
+use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
 };
 use solidcore::topology::brep::p4::shrink_folded_faces;
+use solidcore::topology::brep::p5::transform;
+use solidcore::topology::brep::p9::boundary_reach_of_vertex;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
+use solidcore::topology::edge;
+use solidcore::topology::face::p4::at_faces_between_voids;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
-use solidcore::{Brep, EntityRef, SolidError};
+use solidcore::{Brep, EntityRef, FaceId, SolidError};
+use solidcore_convert::brep::{to_record, Unsupported};
 
-use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
+use crate::body::{
+    finish_under, finish_under_or_keep, level2, make_box, Body, Contract, Expect, Outward, Proof,
+};
 use crate::measure::{locate_points_with_tolerances, Located};
-use crate::session::{read_locked, run_on, run_taking};
-use crate::{Error, Order, Result};
+use crate::session::{
+    combines, failed_so_far, failure_back, later_try, read_locked, run_on, run_taking,
+    trying_again, BallReading,
+};
+use crate::{Error, OpenLoop, Order, PointLocation, Result};
+
+mod sliver;
+mod touching;
+
+pub use touching::kept_so_far;
 
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,6 +85,87 @@ pub enum BooleanOp {
     Subtract,
     /// What is in both.
     Intersect,
+}
+
+/// `run` on `operands`; where it is refused, by the kernel or by the result's own tests, and two
+/// of the operands share a round wall within a hair ([`sm::leaning_walls_copies`], #36787), once
+/// more on copies of them with such walls kept apart. The boolean takes the two walls as one, and
+/// their rims can stand farther apart than the result may carry. Only a body that can be handed on
+/// ([`handed_on`]) or a proved empty answer stands: anything else is the first refusal, which says
+/// what is wrong with the operands as they were given. The same second try follows a first
+/// answer that cannot be handed on, and then its own refusal stands.
+/// That is a later try ([`trying_again`]): it starts no second try of another kind, and is not
+/// made inside one, or the tries would multiply.
+fn past_leaning_walls(
+    k: &mut Kernel,
+    operands: Vec<Brep>,
+    mut run: impl FnMut(&mut Kernel, Vec<Brep>) -> KernelResult<Done>,
+) -> KernelResult<Done> {
+    if later_try() {
+        return run(k, operands);
+    }
+    let copies = match sm::leaning_walls_copies(k, &operands.iter().collect::<Vec<_>>()) {
+        Err(e) if sm::stopped(&e) => return Err(e),
+        copies => copies.unwrap_or(None),
+    };
+    let first = run(k, operands);
+    let Some(copies) = copies else {
+        return first;
+    };
+    let unusable = match &first {
+        Ok(Done::Empty) => return first,
+        Ok(Done::Body(r, _)) => {
+            if handed_on(k, r)? {
+                return first;
+            }
+            true
+        }
+        Err(e) if sm::stopped(e) => return first,
+        Ok(Done::Refused(_)) | Err(_) => false,
+    };
+    match trying_again(|| k.with_leaning_walls_apart(|k| run(k, copies))) {
+        Ok(Done::Empty) => Ok(Done::Empty),
+        Ok(Done::Body(r, outward)) if handed_on(k, &r)? => Ok(Done::Body(r, outward)),
+        Err(e) if sm::stopped(&e) => Err(e),
+        // (where the first try gave a body nothing can take, only this one says what is wrong)
+        again if unusable => again,
+        Ok(_) | Err(_) => first,
+    }
+}
+
+/// Whether `body` can leave the kernel: every shell of it has faces, and it has a record. Two walls
+/// a hair apart can leave a shell with nothing in it, or a solid that touches itself in a way no
+/// record holds. Asked of a copy: making a record gives the body the trims it lacks.
+///
+/// # Errors
+/// A stop of the work.
+fn handed_on(k: &mut Kernel, body: &Brep) -> KernelResult<bool> {
+    for shell in solidcore::topology::brep::p1::shells(k, body, None)? {
+        if body.shell(shell)?.get_faceuses()?.is_empty() {
+            return Ok(false);
+        }
+    }
+    let mut copy = brep_copy(k, body)?;
+    match to_record(k, &mut copy) {
+        Ok(_) => Ok(true),
+        Err(Unsupported::Kernel(e)) if sm::stopped(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// [`past_leaning_walls`] of two operands.
+fn pair_past_leaning_walls(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    mut run: impl FnMut(&mut Kernel, Brep, Brep) -> KernelResult<Done>,
+) -> KernelResult<Done> {
+    past_leaning_walls(k, vec![a, b], |k, both| {
+        let [a, b] = <[Brep; 2]>::try_from(both).map_err(|_| {
+            SolidError::port_invariant("SmApiBoolean", "a pair of operands is not two")
+        })?;
+        run(k, a, b)
+    })
 }
 
 /// What a call gave before it is a result.
@@ -98,9 +208,12 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// elsewhere tolerances only grow. Without it, the validity check of [`finished`] refuses a
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
-fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
+/// Last, a tolerance the `coarser` operand's allows is made one the result's own allows
+/// ([`CoarserTolerance::cover`]).
+fn after_boolean(k: &mut Kernel, r: &mut Brep, coarser: CoarserTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
+    coarser.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
     Ok(())
 }
@@ -162,11 +275,220 @@ fn take(b: &Body) -> (Brep, Proof) {
     b.take_held()
 }
 
+/// Sets how the operation reads the spheres of `b`'s faces: how it takes a point's latitude
+/// ([`Sphere::set_latitude_from_axis`](solidcore::surface::sphere::Sphere::set_latitude_from_axis))
+/// and whether a face may grow up to a pole
+/// ([`Sphere::set_poles_in`](solidcore::surface::sphere::Sphere::set_poles_in)).
+fn read_balls(b: &mut Brep, reading: BallReading) -> KernelResult<()> {
+    for f in b.face_list().to_vec() {
+        if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
+            if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
+                if let SurfaceKind::Sphere(sphere) = surface.kind_mut() {
+                    sphere.set_latitude_from_axis(reading.from_axis);
+                    sphere.set_poles_in(reading.poles_in);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A copy of `ball` turned about its centre by `turn`, for [`crate::session::settling_turned_balls`]:
+/// the same body in the same place, its faces and edges in the same order with the attributes they
+/// carry, only its poles and its seam elsewhere. `None` where `ball` is not one whole ball, a solid
+/// whose only face is spherical.
+///
+/// # Errors
+/// Those of [`Body::copy`]; the kernel's status.
+pub fn turned_ball(ball: &Body, turn: BallTurn) -> Result<Option<Body>> {
+    // (a body of more faces is not copied to find that out)
+    if ball.lock().face_list().len() != 1 {
+        return Ok(None);
+    }
+    let copy = ball.copy()?;
+    let turned = crate::session::with_body("turned_ball", &copy, |k, b| {
+        let &[face] = b.face_list() else {
+            return Ok(false);
+        };
+        let placement = match b.face(face)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Sphere(ball)) => ball.turn_about_centre(turn),
+            _ => return Ok(false),
+        };
+        if !is_manifold_solid(b)? {
+            return Ok(false);
+        }
+        transform(k, b, &placement, None, false)?;
+        Ok(true)
+    })?;
+    Ok(turned.then_some(copy))
+}
+
+/// `done` with its body's spheres read as every other body's are.
+fn balls_put_back(mut done: Done) -> KernelResult<Done> {
+    if let Done::Body(b, _) = &mut done {
+        read_balls(b, BallReading::USUAL)?;
+    }
+    Ok(done)
+}
+
 fn operation(op: BooleanOp) -> BooleanOperation {
     match op {
         BooleanOp::Union => BooleanOperation::Union,
         BooleanOp::Subtract => BooleanOperation::Difference,
         BooleanOp::Intersect => BooleanOperation::Intersection,
+    }
+}
+
+/// Whether `body` has a wall within `reach` of `at`: a face reads as that near, or a cube about `at`
+/// that lies within `reach` of it is partly material. The cube tells where the faces do not: a joined
+/// tube's chamfer can read as not there for most of its length while the body is right
+/// (tangency-labs/solidcraft#39348). `false` where the cube cannot be cut.
+///
+/// # Errors
+/// Those of [`Body::to_record`] and [`Body::face_distances_within`]; a stop of the work.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "where to put the cube and how full it came out: a question to the kernel, not a geometric quantity (docs/layers.md)"
+)]
+fn has_wall_within(body: &Body, at: [f64; 3], reach: f64) -> Result<bool> {
+    let order = body.to_record()?.1;
+    let near = body.face_distances_within(&order, &[at], reach)?;
+    if near.iter().flatten().flatten().any(|d| *d <= reach) {
+        return Ok(true);
+    }
+    // (its corners lie 0.87 of its side from its middle)
+    let side = reach;
+    let before = failed_so_far();
+    let held = make_box(at.map(|x| x - side / 2.0), [side; 3])
+        // (a question about an answer, not an operation: it is not tried again)
+        .and_then(|cube| {
+            let body = body.copy()?;
+            trying_again(|| boolean(body, cube, BooleanOp::Intersect))
+        })
+        .and_then(|part| part.map_or(Ok(0.0), |p| Ok(p.mass_properties(1e-6)?.volume)));
+    match held {
+        Ok(volume) => {
+            let share = volume / (side * side * side);
+            Ok(share > 1e-3 && share < 1.0 - 1e-3)
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => {
+            failure_back(before);
+            Ok(false)
+        }
+    }
+}
+
+/// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
+/// boundary of one of the two goes through the other's material or its void, clear of its boundary,
+/// or that is clear of both boundaries. The result's boundary, its material or its void is known there
+/// from the two alone. A point that does not lie so, or that the kernel cannot place, shows nothing.
+/// Nor does one the result's boundary is known to go through where the result has a wall within
+/// `reach` of it: the operation moved its wall by that little (0: only as far as
+/// [`Body::locate_points`] allows for).
+///
+/// # Errors
+/// Those of [`Body::locate_points`], and with a `reach` those of [`Body::face_distances_within`].
+pub fn refuting_point(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+    reach: f64,
+) -> Result<Option<[f64; 3]>> {
+    let told = told_at(a, b, op, result, points)?;
+    for (point, told) in points.iter().zip(told) {
+        let Some((known, _)) = told.filter(|(known, found)| known != found) else {
+            continue;
+        };
+        if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, known) {
+            if has_wall_within(result, *point, reach)? {
+                continue;
+            }
+        }
+        return Ok(Some(*point));
+    }
+    Ok(None)
+}
+
+/// Whether every one of `points` shows that `result` is right there, as [`refuting_point`] tells it:
+/// `false` too where one shows nothing (tangency-labs/solidcraft#41551, review).
+///
+/// # Errors
+/// Those of [`Body::locate_points`].
+pub fn right_at_every_point(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+) -> Result<bool> {
+    let told = told_at(a, b, op, result, points)?;
+    Ok(told
+        .iter()
+        .all(|t| t.is_some_and(|(known, found)| known == found)))
+}
+
+/// Where each of `points` is in `a` op `b` by the two alone, and where it is in `result`: `None` for
+/// one that shows nothing ([`refuting_point`]).
+fn told_at(
+    a: &Body,
+    b: &Body,
+    op: BooleanOp,
+    result: Option<&Body>,
+    points: &[[f64; 3]],
+) -> Result<Vec<Option<(PointLocation, PointLocation)>>> {
+    if points.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
+    let in_result = result.map(|r| r.locate_points(points)).transpose()?;
+    let at = |i: usize| {
+        let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
+            return None;
+        };
+        // whether the result has material where each of the two does or does not
+        let made = |in_a: bool, in_b: bool| match op {
+            BooleanOp::Union => in_a || in_b,
+            BooleanOp::Intersect => in_a && in_b,
+            BooleanOp::Subtract => in_a && !in_b,
+        };
+        // on a boundary, the result there on either side of it
+        let sides = match (material_at(*of_a), material_at(*of_b)) {
+            (Some(in_a), Some(in_b)) => [made(in_a, in_b); 2],
+            (None, Some(in_b)) if matches!(of_a, PointLocation::OnBoundary) => {
+                [made(true, in_b), made(false, in_b)]
+            }
+            (Some(in_a), None) if matches!(of_b, PointLocation::OnBoundary) => {
+                [made(in_a, true), made(in_a, false)]
+            }
+            _ => return None,
+        };
+        let known = match sides {
+            [true, true] => PointLocation::Inside,
+            [false, false] => PointLocation::Outside,
+            _ => PointLocation::OnBoundary,
+        };
+        let found = match &in_result {
+            None => PointLocation::Outside,
+            Some(located) => match located.get(i) {
+                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => return None,
+                Some(Ok(found)) => *found,
+            },
+        };
+        Some((known, found))
+    };
+    Ok((0..points.len()).map(at).collect())
+}
+
+/// Whether a body has material at a point located in it: `None` on its boundary, or where that is
+/// not told.
+const fn material_at(location: PointLocation) -> Option<bool> {
+    match location {
+        PointLocation::Inside => Some(true),
+        PointLocation::Outside => Some(false),
+        _ => None,
     }
 }
 
@@ -195,37 +517,67 @@ pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 /// As [`boolean`]; under [`Contract::Proved`], [`Error::NotSolidBecause`] too for a result of
 /// proved solids that is not proved valid and facing out.
 pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
+    let taken = touching::few_at_a_time(&a, &b, op, contract)?;
+    touching::kept(taken, || boolean_as_one(a, b, op, contract))
+}
+
+/// [`boolean_with`] of the two bodies as they are.
+fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
     let both = [a, b];
     usable("SmApiBoolean", &both)?;
     // (#33616) the operation whose solids met but none of whose intersection could be
     // imprinted: refused here by that reason. Only here: inside a fillet or an offset the same
     // kernel failure stays the generic one their fallbacks act on.
     let not_imprinted = std::cell::Cell::new(None);
+    let balls = crate::session::ball_reading();
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
         let expect = expect_of(k, &mut operands, contract)?;
         let [(mut ca, _), (mut cb, _)] = operands;
+        if balls != BallReading::USUAL {
+            read_balls(&mut ca, balls)?;
+            read_balls(&mut cb, balls)?;
+        }
         sized_tolerances(k, &mut ca, &mut cb)?;
-        matched_tolerances(k, &mut ca, &mut cb)?;
-        let primary_orig_slots = ca
-            .faces()
-            .ids()
-            .next_back()
-            .map_or(0, |f| f.index().saturating_add(1));
-        let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let held = if op == BooleanOp::Union {
-            Held::of(k, &[&ca, &cb], expect)?
-        } else {
-            Held::default()
-        };
-        let res = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
-        } else {
-            sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
-        };
-        let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
-            .map(|d| held.refute(k, d));
+        let mut without_planes = matched_tolerances_or_without_planes(k, &mut ca, &mut cb)?;
+        let done = pair_past_leaning_walls(k, ca, cb, |k, ca, cb| {
+            // (#39711) The operands for a second try, where the user combines a ball or a ring. Not
+            // inside a later try of another kind, or the tries would multiply; nor where the call's
+            // work is limited, or a valid first answer could be lost to the limit.
+            let second_try = combines()
+                && !later_try()
+                && crate::fuel::limit("SmApiBoolean").is_none()
+                && expect.solid()
+                && (has_ball_or_ring(&ca)? || has_ball_or_ring(&cb)?);
+            let (mut done, mut again) = if second_try {
+                let copies = (
+                    ca.clone_standing_for_self_keeping_definitions()?,
+                    cb.clone_standing_for_self_keeping_definitions()?,
+                );
+                let (first, left) =
+                    k.with_side_pieces(false, |k| matched_pair(k, ca, cb, op, expect, contract));
+                (first, left.then_some(copies))
+            } else {
+                (matched_pair(k, ca, cb, op, expect, contract), None)
+            };
+            // (#37439) The planes' gap tightened both bodies and that boolean is refused, or its
+            // body is not sound: once more without it. Only a sound body with every piece is taken.
+            // Not inside a later try of another kind, or the tries would multiply.
+            if let Some(without) = without_planes.take() {
+                if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
+                    match without_the_gap(k, without, op, expect) {
+                        Ok(Some(body)) => (done, again) = (Ok(body), None),
+                        Err(stop) if stop.is_cancelled() => return Err(stop),
+                        Ok(None) | Err(_) => {}
+                    }
+                }
+            }
+            match again {
+                Some(again) => with_pieces_joined(k, done, again, op, expect, contract),
+                None => done,
+            }
+        });
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -233,6 +585,9 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             ) {
                 not_imprinted.set(Some(e.operation()));
             }
+        }
+        if balls != BallReading::USUAL {
+            return balls_put_back(done?);
         }
         done
     });
@@ -248,9 +603,365 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     result(d, Ok(None))
 }
 
+/// Whether a face of `b` lies on a ball or a ring.
+fn has_ball_or_ring(b: &Brep) -> KernelResult<bool> {
+    for &f in b.face_list() {
+        if let Some(surface) = b.face(f)?.surface.as_ref() {
+            if matches!(
+                surface.kind(),
+                SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `b` may be `other`, such as an operand given back whole: as many faces on each kind of
+/// surface, and the same volume, or one that can't be told. The kinds alone don't say it: a hollow
+/// ring cut down to a sliver has a face on a ring and one on a ball too, as it had before.
+fn may_be(k: &Kernel, b: &Brep, other: &Brep) -> KernelResult<bool> {
+    let kinds = |body: &Brep| -> KernelResult<Vec<_>> {
+        let of = |f: &_| {
+            let surface = body.face(*f)?.surface.as_ref();
+            Ok(surface.map(|s| std::mem::discriminant(s.kind())))
+        };
+        body.face_list().iter().map(of).collect()
+    };
+    let (mine, theirs) = (kinds(b)?, kinds(other)?);
+    let count = |of: &[_], kind| of.iter().filter(|k| *k == kind).count();
+    if mine.len() != theirs.len()
+        || mine
+            .iter()
+            .any(|kind| count(&mine, kind) != count(&theirs, kind))
+    {
+        return Ok(false);
+    }
+    let volume = |body: &Brep| -> KernelResult<Option<f64>> {
+        let mut copy = body.clone_standing_for_self_keeping_definitions()?;
+        match brep_volume_default(k, &mut copy, 1e-8) {
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            volume => Ok(volume.ok().map(f64::abs)),
+        }
+    };
+    Ok(match (volume(b)?, volume(other)?) {
+        (Some(mine), Some(theirs)) => same_volume(mine, theirs),
+        _ => true,
+    })
+}
+
+/// Whether the kernel ran `done` to its end and refused the shape, or gave a body its own check
+/// fails: not where it was stopped, or could not certify what it found.
+///
+/// # Errors
+/// The kernel's from the check of the body, a cancellation among them.
+fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelResult<bool> {
+    Ok(match done {
+        Ok(Done::Body(b, _)) => level2(k, b)?.is_some_and(|check| !check.is_valid()),
+        Ok(Done::Refused(_)) => true,
+        Ok(Done::Empty) => false,
+        Err(e) => !e.is_unported_or_cancelled() && !e.root_cause().is_not_certified(),
+    })
+}
+
+/// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes
+/// tightened them, where that gives a body that is proved and passes the check
+/// [`refused_or_unsound`] makes of the first one, and that has every piece of the operands
+/// ([`has_every_piece`]); else `None`. The refusal before it says the bodies meet, and at the wider
+/// tolerance the boolean can miss a wedge that starts a hair inside the tool.
+///
+/// # Errors
+/// The kernel's, from the matching, the boolean and the checks.
+fn without_the_gap(
+    k: &mut Kernel,
+    operands: WithoutPlanes,
+    op: BooleanOp,
+    expect: Expect,
+) -> KernelResult<Option<Done>> {
+    let (a, b) = operands.matched(k)?;
+    let (first, second) = (brep_copy(k, &a)?, brep_copy(k, &b)?);
+    let mut done = matched_pair(k, a, b, op, expect, Contract::Proved);
+    if refused_or_unsound(k, &mut done)? {
+        return Ok(None);
+    }
+    Ok(match done? {
+        Done::Body(body, outward) if has_every_piece(k, &body, &first, &second, op)? => {
+            Some(Done::Body(body, outward))
+        }
+        Done::Body(..) | Done::Empty | Done::Refused(_) => None,
+    })
+}
+
+/// How near each other the operands' tolerances take two of their points for one.
+fn skin_of(k: &Kernel, a: &Brep, b: &Brep) -> f64 {
+    let zone = |b: &Brep| brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    skin_reach_3d(zone(a).max(zone(b)))
+}
+
+/// Whether `result` is `a` op `b` wherever the operands' boundaries are asked
+/// ([`boundary_points`]). A point of one operand's boundary clear of the other's, by more than a
+/// skin, lies on the result's boundary or on one side of it, and which one is settled by the side
+/// of the other operand it lies on: a piece the boolean missed, whatever else it took, leaves some
+/// on the wrong side. A point that cannot be made or located proves nothing, and the answer is no.
+///
+/// # Errors
+/// A cancellation or a spent work budget.
+fn has_every_piece(
+    k: &Kernel,
+    result: &Brep,
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+) -> KernelResult<bool> {
+    lacks_no_piece(k, (Some(result), false), a, b, op, skin_of(k, a, b))
+}
+
+/// [`has_every_piece`] of a `result` that is empty (`None`) or that `may_be_whole`, an operand
+/// given back, with a `skin` of its own. Every point of a whole operand lies on the result's
+/// boundary, those too that should have gone with the rest, so there that is no longer right by
+/// itself.
+///
+/// # Errors
+/// Those of [`has_every_piece`].
+fn lacks_no_piece(
+    k: &Kernel,
+    (result, may_be_whole): (Option<&Brep>, bool),
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+    skin: f64,
+) -> KernelResult<bool> {
+    for (of, other, tool) in [(a, b, false), (b, a, true)] {
+        let points = match boundary_points(k, of, other, skin_reach_3d(skin)) {
+            Ok(points) => points,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let points: Vec<([f64; 3], f64)> = points.iter().map(|p| ([p.x, p.y, p.z], skin)).collect();
+        let sides = locate_points_with_tolerances(k, other, &points);
+        let found = result.map(|result| locate_points_with_tolerances(k, result, &points));
+        let mut found = found.map(Vec::into_iter);
+        for side in sides {
+            let found = found.as_mut().map(Iterator::next);
+            let within = match side {
+                // the two boundaries meet here: no side to go by
+                Ok(Located::OnBoundary) => continue,
+                Ok(Located::InRegion {
+                    material: Some(within),
+                    ..
+                }) => within,
+                Ok(Located::InRegion { material: None, .. }) | Err(_) => return Ok(false),
+            };
+            // whether the result keeps this part of the boundary, and else the side it lies on
+            let (kept, buried) = match op {
+                BooleanOp::Union => (!within, true),
+                BooleanOp::Intersect => (within, false),
+                BooleanOp::Subtract => (within == tool, false),
+            };
+            let right = match found {
+                // also where the result's own tolerance, wider than the operands', reaches a point
+                // that lies a hair off it
+                Some(Some(Ok(Located::OnBoundary))) => kept || !may_be_whole,
+                Some(Some(Ok(Located::InRegion { material, .. }))) => {
+                    !kept && material == Some(buried)
+                }
+                Some(Some(Err(_)) | None) => false,
+                None => !kept && !buried,
+            };
+            if !right {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether [`lacks_no_piece`] says yes of the bodies as they lie, or of copies turned together.
+/// It places a point by a ray along an axis of space. A ball's cut leaves a sliver of a ring whose
+/// tips lie at the ring's seam, on such an axis, and thinner there than the tolerance: the ray from
+/// the seam's far side runs into a tip, and the point is read inside the sliver (#39711). Turned,
+/// the ray misses it. A piece that is missing is missing either way.
+///
+/// # Errors
+/// A cancellation or a spent work budget.
+fn lacks_no_piece_either_way(
+    k: &mut Kernel,
+    (result, may_be_whole): (Option<&Brep>, bool),
+    a: &Brep,
+    b: &Brep,
+    op: BooleanOp,
+    skin: f64,
+) -> KernelResult<bool> {
+    if lacks_no_piece(k, (result, may_be_whole), a, b, op, skin)? {
+        return Ok(true);
+    }
+    // (a turn that brings no axis near another)
+    let Ok(turn) = crate::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 1.0) else {
+        return Ok(false);
+    };
+    let mut turned = |body: &Brep| -> KernelResult<Brep> {
+        let mut copy = brep_copy(k, body)?;
+        transform_matrix(k, &mut copy, &turn, true)?;
+        Ok(copy)
+    };
+    let copies = turned(a).and_then(|a| Ok((a, turned(b)?, result.map(&mut turned).transpose()?)));
+    match copies {
+        Ok((a, b, result)) => lacks_no_piece(k, (result.as_ref(), may_be_whole), &a, &b, op, skin),
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// `a` op `b` of operands whose tolerances are matched, with [`boolean_with`]'s checks of the
+/// result.
+fn matched_pair(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    op: BooleanOp,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<Done> {
+    let primary_orig_slots = a
+        .faces()
+        .ids()
+        .next_back()
+        .map_or(0, |f| f.index().saturating_add(1));
+    let witnesses = Witnesses::of(k, &a, &b, op, expect)?;
+    let coarser = CoarserTolerance::of([&a, &b]);
+    let held = if op == BooleanOp::Union {
+        Held::of(k, &[&a, &b], expect)?
+    } else {
+        Held::default()
+    };
+    let res = if op == BooleanOp::Union {
+        sm::boolean_union_constrained(k, a, b).map(|body| (body, None))
+    } else {
+        sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(op))
+    };
+    let done = finish_or_refute_empty(
+        k,
+        res,
+        witnesses,
+        expect,
+        contract,
+        primary_orig_slots,
+        coarser,
+    )
+    .and_then(|d| held.refute(k, d));
+    let done = match op {
+        BooleanOp::Union => misplaced_as_refusal(done),
+        _ => done,
+    };
+    done.and_then(|d| match held.operands.as_slice() {
+        [a, b] => other_order(k, d, a, b, expect),
+        _ => Ok(d),
+    })
+}
+
+/// `first`, a boolean that left the pieces a seam cuts the crossing of two nearly touching surfaces
+/// into as they were traced (#39711). The loop they make may be open, which can lose the crossing
+/// without an error, so `first` is in doubt where it
+/// - was refused, or is a body that is not valid ([`validity_failure`]);
+/// - is empty, or may be an operand given back whole ([`may_be`]).
+///
+/// Then the `operands` are taken again with those pieces joined, and that body is the result where it
+/// is valid and lacks no piece of theirs ([`lacks_no_piece_either_way`]). Where that fails, a
+/// `first` that is empty or may be a whole operand stands only where all it leaves out is a sliver
+/// a boolean's tolerances leave open ([`sliver::leaves_out_a_sliver`]). Else it is refused, as one
+/// whose intersection could not be imprinted: a join tries other ways round after most other
+/// errors, and would give that operand back. An empty `first` that was refused because a point of
+/// an operand stands out ([`Error::EmptyRefuted`]) is empty after all where only such a sliver
+/// does. Every other `first` stands, and a refusal never becomes a whole operand.
+fn with_pieces_joined(
+    k: &mut Kernel,
+    first: KernelResult<Done>,
+    (ca, cb): (Brep, Brep),
+    op: BooleanOp,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<Done> {
+    let is_valid = |k: &mut Kernel, b: &Brep| -> KernelResult<bool> {
+        let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+        match validity_failure(k, &mut copy) {
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            checked => Ok(matches!(checked, Ok(None))),
+        }
+    };
+    let is_whole = |k: &Kernel, b: &Brep| -> KernelResult<bool> {
+        // (a difference is never the second operand)
+        Ok(may_be(k, b, &ca)? || op != BooleanOp::Subtract && may_be(k, b, &cb)?)
+    };
+    let lost = || {
+        SolidError::boolean(
+            "boolean::api_brep::boolean",
+            BooleanFailure::IntersectionNotImprinted,
+        )
+    };
+    let refuted = matches!(first, Ok(Done::Refused(Error::EmptyRefuted { .. })));
+    let whole = match &first {
+        Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }) => return first,
+        Err(_) | Ok(Done::Refused(_)) => false,
+        Ok(Done::Empty) => true,
+        Ok(Done::Body(b, _)) => {
+            let whole = is_whole(k, b)?;
+            if !whole && is_valid(k, b)? {
+                return first;
+            }
+            whole
+        }
+    };
+    let again_a = ca.clone_standing_for_self_keeping_definitions()?;
+    let again_b = cb.clone_standing_for_self_keeping_definitions()?;
+    // (their own copies: those that stand for them share what the boolean remembers of the faces
+    // it splits, and points inside a ball were then placed outside it)
+    let (all_a, all_b) = (brep_copy(k, &ca)?, brep_copy(k, &cb)?);
+    let skin = skin_of(k, &all_a, &all_b);
+    let (second, _) = k.with_side_pieces(true, |k| {
+        matched_pair(k, again_a, again_b, op, expect, contract)
+    });
+    let is_right = |k: &mut Kernel, b: &Brep| -> KernelResult<bool> {
+        let again = is_whole(k, b)?;
+        Ok((whole || !again)
+            && lacks_no_piece_either_way(k, (Some(b), again), &all_a, &all_b, op, skin)?)
+    };
+    match second {
+        Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }) => second,
+        Ok(Done::Body(b, outward)) if is_valid(k, &b)? && is_right(k, &b)? => {
+            Ok(Done::Body(b, outward))
+        }
+        Ok(Done::Empty) if matches!(first, Ok(Done::Empty)) => first,
+        _ if refuted => {
+            if sliver::leaves_out_a_sliver(k, None, &all_a, &all_b, op)? {
+                Ok(Done::Empty)
+            } else {
+                first
+            }
+        }
+        _ if whole => {
+            let result = match &first {
+                Ok(Done::Body(b, _)) if is_valid(k, b)? => Some(&**b),
+                Ok(Done::Empty) => None,
+                _ => return Err(lost()),
+            };
+            if sliver::leaves_out_a_sliver(k, result, &all_a, &all_b, op)? {
+                first
+            } else {
+                Err(lost())
+            }
+        }
+        _ => first,
+    }
+}
+
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
-/// operands. The inputs and the attributes that carry their provenance are kept.
+/// operands. Solid operands whose union is [`Error::NotSolid`], or leaves one of the solids open
+/// to the outside ([`BooleanFailure::SolidLeaks`]), are united once more in reverse order, and
+/// keep that refusal unless it gives a proved solid; after a leak also unless that solid holds
+/// the operands' whole boundaries ([`Held::holds_all`]). The inputs and the attributes
+/// that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
     if inputs.iter().any(|(_, body)| body.is_poisoned()) {
@@ -258,14 +969,23 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
         ));
     }
+    let taken = touching::few_at_a_time(a, b, BooleanOp::Union, Contract::Closed)?;
+    touching::kept(taken, || union_copies_as_one(a, b))
+}
+
+/// [`union_copies`] of the two bodies as they are.
+fn union_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
+    let inputs = [("a", a), ("b", b)];
     let d = run_on("SmApiBoolean", &inputs, |k| {
         let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
         let (cb, source_b) = read_locked(b, |b| brep_copy_with_source_map(k, b))?;
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
-        let first = union_pair(k, ca, cb, expect, Contract::Closed);
-        let Err(original) = first else { return first };
+        let original = match union_in_either_order(k, ca, cb, (a, b), expect) {
+            Err(original) => original,
+            done => return done,
+        };
         if !expect.solid() || !radial_sector_failure(&original) {
             return Err(crossing_in_source_faces(original, &source_a, &source_b));
         }
@@ -326,6 +1046,90 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         }
     })?;
     result(d, Ok(None))
+}
+
+/// The union of copies of two bodies whose [`boolean`] was refused for leaving one of the solids
+/// open to the outside ([`BooleanFailure::SolidLeaks`]), then in reverse order: `None` unless the
+/// operands are solids and that gives a proved solid that holds their whole boundaries. The union
+/// in the order given is what [`boolean`] just tried, in as much time again, so it is made only
+/// where that placed a face by a rule only [`boolean`] has (`by_rule`). Where it then fails in the
+/// radial search at a shared edge, the reverse is judged as in [`union_copies`], and tried by the
+/// rule too. Never with rebuilt operands, as there: a join refused at once is not to be refused
+/// after ten times as long (tangency-labs/solidcraft#42255).
+///
+/// # Errors
+/// The cancellation, the session running out of fuel, and those of copying the bodies.
+pub fn union_after_leak(a: &Body, b: &Body, by_rule: bool) -> Result<Option<Body>> {
+    let inputs = [("a", a), ("b", b)];
+    if inputs.iter().any(|(_, body)| body.is_poisoned()) {
+        return Err(Error::Internal(
+            "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
+        ));
+    }
+    let d = run_on("SmApiBoolean", &inputs, |k| {
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
+        let expect = expect_of(k, &mut operands, Contract::Closed)?;
+        let [(mut ca, _), (mut cb, _)] = operands;
+        let mut radial = false;
+        if by_rule {
+            match union_pair(k, ca, cb, expect, Contract::Closed) {
+                done @ (Ok(Done::Body(..))
+                | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return done,
+                Ok(Done::Empty | Done::Refused(_)) => {}
+                Err(e) => radial = radial_sector_failure(&e),
+            }
+            ca = read_locked(a, |a| brep_copy(k, a))?;
+            cb = read_locked(b, |b| brep_copy(k, b))?;
+        }
+        if !expect.solid() {
+            return Ok(Done::Empty);
+        }
+        if let Some(done) = union_other_way_round(k, cb, ca, expect, !radial)? {
+            return Ok(done);
+        }
+        if !radial {
+            return Ok(Done::Empty);
+        }
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        match union_pair_constrained(k, cb, ca, expect, Contract::Proved) {
+            done @ (Ok(Done::Body(..))
+            | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
+            Ok(Done::Empty | Done::Refused(_)) | Err(_) => Ok(Done::Empty),
+        }
+    })?;
+    result(d, Ok(None))
+}
+
+/// The union of copies of two solids in the order given, the reverse of the one refused: the body
+/// it gives where that is a proved solid, `None` where it is not. After a refusal for a leak
+/// (`whole`) also `None` where that body lacks a piece of an operand's boundary.
+///
+/// A piece of an operand can be left out in this order too, and the rest is still a closed solid:
+/// a wave's crest past a box's face went, with no vertex of the plate on it. So the whole boundary
+/// of both operands is asked, not their vertices alone.
+fn union_other_way_round(
+    k: &mut Kernel,
+    b: Brep,
+    a: Brep,
+    expect: Expect,
+    whole: bool,
+) -> KernelResult<Option<Done>> {
+    let (held, again) = match union_pair_held(k, b, a, expect, Contract::Proved) {
+        Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return Err(e),
+        Ok((held, again @ Done::Body(..))) => (held, again),
+        _ => return Ok(None),
+    };
+    if let (true, Done::Body(r, _)) = (whole, &again) {
+        let holds = held.holds_all(k, r)?;
+        k.check_cancelled("SmApiBoolean")?;
+        if !holds {
+            return Ok(None);
+        }
+    }
+    Ok(Some(again))
 }
 
 fn radial_sector_failure(error: &SolidError) -> bool {
@@ -411,6 +1215,44 @@ fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError
     original
 }
 
+/// The union of `ca` with `cb`, copies of `a` and `b`; where the result's own tests refuse it, of
+/// fresh copies the other way round. Both orders are tried before the walls of the two are kept
+/// apart ([`past_leaning_walls`]), and again after.
+fn union_in_either_order(
+    k: &mut Kernel,
+    mut ca: Brep,
+    mut cb: Brep,
+    (a, b): (&Body, &Body),
+    expect: Expect,
+) -> KernelResult<Done> {
+    sized_tolerances(k, &mut ca, &mut cb)?;
+    matched_tolerances(k, &mut ca, &mut cb)?;
+    pair_past_leaning_walls(k, ca, cb, |k, ca, cb| {
+        let first = united(k, ca, cb, expect, Contract::Closed).map(|(_, done)| done);
+        let leaks = first
+            .as_ref()
+            .is_err_and(|e| matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. })));
+        if expect.solid() && (leaks || matches!(first, Ok(Done::Refused(Error::NotSolid)))) {
+            // A test ray along a wall that only just misses the other operand can put one piece
+            // on the wrong side in this order and on the right side in the other (#38420); so can
+            // a piece that ends a rounding from the other operand's face (#29354).
+            let cb = read_locked(b, |b| brep_copy(k, b))?;
+            let ca = read_locked(a, |a| brep_copy(k, a))?;
+            return match union_other_way_round(k, cb, ca, expect, leaks)? {
+                Some(again) => Ok(again),
+                None => first,
+            };
+        }
+        let first = first?;
+        if !lost_material(&first) {
+            return Ok(first);
+        }
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        other_order(k, first, &ca, &cb, expect)
+    })
+}
+
 fn union_pair(
     k: &mut Kernel,
     mut a: Brep,
@@ -420,11 +1262,43 @@ fn union_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    pair_past_leaning_walls(k, a, b, |k, a, b| {
+        united(k, a, b, expect, contract).map(|(_, done)| done)
+    })
+}
+
+/// [`union_pair`] with what it held of the operands, the walls of the two never taken apart: for
+/// the second tries [`past_leaning_walls`] holds, as [`united_copies`].
+fn union_pair_held(
+    k: &mut Kernel,
+    mut a: Brep,
+    mut b: Brep,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<(Held, Done)> {
+    sized_tolerances(k, &mut a, &mut b)?;
+    matched_tolerances(k, &mut a, &mut b)?;
+    united(k, a, b, expect, contract)
+}
+
+/// One union of operands whose tolerances are matched, with the result's own tests, and what was
+/// held of the operands for them.
+fn united(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<(Held, Done)> {
     let held = Held::of(k, &[&a, &b], expect)?;
-    let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r)?;
-    let done = finished(k, r, expect, contract)?;
-    Ok(held.refute(k, done))
+    let coarser = CoarserTolerance::of([&a, &b]);
+    let done = sm::boolean_union(k, a, b).and_then(|mut r| {
+        after_boolean(k, &mut r, coarser)?;
+        finished(k, r, expect, contract)
+    });
+    let done = misplaced_as_refusal(done)?;
+    let done = held.refute(k, done)?;
+    Ok((held, done))
 }
 
 fn union_pair_constrained(
@@ -436,11 +1310,121 @@ fn union_pair_constrained(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    pair_past_leaning_walls(k, a, b, |k, a, b| {
+        united_constrained(k, a, b, expect, contract)
+    })
+}
+
+/// [`united`] as [`boolean`] takes a union (`boolean_union_constrained`).
+fn united_constrained(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<Done> {
     let held = Held::of(k, &[&a, &b], expect)?;
-    let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r)?;
-    let done = finished(k, r, expect, contract)?;
-    Ok(held.refute(k, done))
+    let coarser = CoarserTolerance::of([&a, &b]);
+    let done = sm::boolean_union_constrained(k, a, b).and_then(|mut r| {
+        after_boolean(k, &mut r, coarser)?;
+        finished(k, r, expect, contract)
+    });
+    let done = misplaced_as_refusal(done)?;
+    held.refute(k, done)
+}
+
+/// The union of `a` with `b` on copies of the two, for the second tries [`past_leaning_walls`]
+/// holds: a refusal here does not itself take the walls apart, so every such try comes first.
+fn united_copies(k: &mut Kernel, a: &Brep, b: &Brep, expect: Expect) -> KernelResult<Done> {
+    let mut ca = brep_copy(k, a)?;
+    let mut cb = brep_copy(k, b)?;
+    sized_tolerances(k, &mut ca, &mut cb)?;
+    matched_tolerances(k, &mut ca, &mut cb)?;
+    united_constrained(k, ca, cb, expect, Contract::Proved)
+}
+
+/// Whether a union was refused as one that lost an operand's material: one of its vertices, or a
+/// separate piece put on the wrong side of the other operand ([`misplaced_as_refusal`]).
+fn lost_material(done: &Done) -> bool {
+    matches!(
+        done,
+        Done::Refused(
+            Error::UnionLostMaterial { .. } | Error::LoopLeftOpen(OpenLoop::PieceMisplaced { .. })
+        )
+    )
+}
+
+/// `done`, a union, with the kernel's error that the result has a separate piece on the wrong side
+/// (tangency-labs/solidcraft#39067) made the refusal it is, so that the union is tried the other
+/// ways one that lost material is ([`other_order`], [`one_at_a_time`]): beside the flat end of a
+/// ring the merge drops a sliver in one order and keeps it in the other
+/// (tangency-labs/solidcraft#38669).
+fn misplaced_as_refusal(done: KernelResult<Done>) -> KernelResult<Done> {
+    match done {
+        Err(e) => match e.boolean_failure() {
+            Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                misplaced: Some(at),
+                ..
+            }) => Ok(Done::Refused(Error::LoopLeftOpen(
+                OpenLoop::PieceMisplaced {
+                    at: [at.x, at.y, at.z],
+                },
+            ))),
+            _ => Err(e),
+        },
+        done => done,
+    }
+}
+
+/// `first`, the union of `a` with `b`. Where it was refused for losing an operand's material,
+/// the union of copies the other way round: the merge copies faces into its first operand, and
+/// which intersections it finds can depend on which that is (four cylinders turned half a
+/// degree apart lose three of them one way and join the other). The second try is taken only
+/// where it gives a body, proved valid and holding both operands' vertices; else `first` stands.
+fn other_order(
+    k: &mut Kernel,
+    first: Done,
+    a: &Brep,
+    b: &Brep,
+    expect: Expect,
+) -> KernelResult<Done> {
+    if !lost_material(&first) {
+        return Ok(first);
+    }
+    match united_copies(k, b, a, expect) {
+        done @ (Ok(Done::Body(..))
+        | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
+        Ok(Done::Empty | Done::Refused(_)) | Err(_) => Ok(first),
+    }
+}
+
+/// `first`, a list's union refused for losing an operand's material: the operands held for it
+/// united one at a time instead, each pair in either order ([`other_order`]). The body is taken
+/// only where it holds every operand's vertices; else `first` stands.
+fn one_at_a_time(k: &mut Kernel, first: Done, held: &Held, expect: Expect) -> KernelResult<Done> {
+    let Some((head, rest)) = held.operands.split_first() else {
+        return Ok(first);
+    };
+    let mut made: Option<(Box<Brep>, Option<Outward>)> = None;
+    for b in rest {
+        let so_far = made.as_ref().map_or(head, |(r, _)| &**r);
+        let step =
+            united_copies(k, so_far, b, expect).and_then(|d| other_order(k, d, so_far, b, expect));
+        match step {
+            Ok(Done::Body(r, outward)) => made = Some((r, outward)),
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Ok(Done::Empty | Done::Refused(_)) | Err(_) => return Ok(first),
+        }
+    }
+    let Some((r, outward)) = made else {
+        return Ok(first);
+    };
+    match held.refute(k, Done::Body(r, outward))? {
+        done @ Done::Body(..) => Ok(done),
+        Done::Empty | Done::Refused(_) => Ok(first),
+    }
 }
 
 /// Intersect copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -453,6 +1437,13 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
         ));
     }
+    let taken = touching::few_at_a_time(a, b, BooleanOp::Intersect, Contract::Closed)?;
+    touching::kept(taken, || intersect_copies_as_one(a, b))
+}
+
+/// [`intersect_copies`] of the two bodies as they are.
+fn intersect_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
+    let inputs = [("a", a), ("b", b)];
     let d = run_on("SmApiBoolean", &inputs, |k| {
         let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
         let (cb, source_b) = read_locked(b, |b| brep_copy_with_source_map(k, b))?;
@@ -514,14 +1505,26 @@ fn intersect_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
-    let primary_orig_slots = a
-        .faces()
-        .ids()
-        .next_back()
-        .map_or(0, |f| f.index().saturating_add(1));
-    let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
-    finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
+    pair_past_leaning_walls(k, a, b, |k, a, b| {
+        let primary_orig_slots = a
+            .faces()
+            .ids()
+            .next_back()
+            .map_or(0, |f| f.index().saturating_add(1));
+        let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
+        let coarser = CoarserTolerance::of([&a, &b]);
+        let res =
+            sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
+        finish_or_refute_empty(
+            k,
+            res,
+            witnesses,
+            expect,
+            contract,
+            primary_orig_slots,
+            coarser,
+        )
+    })
 }
 
 /// Finishes a Boolean result, letting operand-vertex refutation (`EmptyRefuted`) keep priority
@@ -536,6 +1539,7 @@ fn finish_or_refute_empty(
     expect: Expect,
     contract: Contract,
     primary_orig_slots: u32,
+    coarser: CoarserTolerance,
 ) -> KernelResult<Done> {
     let (mut r, empty_crossing) = match res {
         Ok(r) => r,
@@ -555,9 +1559,20 @@ fn finish_or_refute_empty(
         }
         Err(e) => return Err(e),
     };
-    after_boolean(k, &mut r)?;
+    after_boolean(k, &mut r, coarser)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
-        Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
+        Ok((b, outward)) => {
+            if let Some(missed) = witnesses.missed(k, &b, primary_orig_slots)? {
+                return Ok(Done::Refused(missed));
+            }
+            if let Some(at) = witnesses.first_kept(k, &b, primary_orig_slots)? {
+                return Ok(Done::Refused(Error::FirstBodyKept { at }));
+            }
+            Ok(match witnesses.piece_lost(k, &b)? {
+                Some(at) => Done::Refused(Error::PieceLost { at }),
+                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward)),
+            })
+        }
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
             if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
@@ -634,22 +1649,32 @@ fn probe_not_solid_operands(
     Ok(None)
 }
 
-/// One operand's vertices (point and 3D zone tolerance) paired with a copy of the other
+/// One operand's boundary points ([`held_points`]) paired with a copy of the other
 /// operand, which the boolean consumes, and the side of it (material or void) on which a
-/// vertex proves the result is not empty.
+/// point proves the result is not empty.
 struct WitnessCheck {
     points: Vec<([f64; 3], f64)>,
+    /// How many faces, edges and vertices the operand has ([`counts`]).
+    counts: [usize; 3],
+    /// How many shells it has.
+    shells: usize,
     against: Brep,
     material: bool,
 }
 
-/// The witness checks held across a boolean so an empty answer can be verified.
-struct Witnesses(Vec<WitnessCheck>);
+/// The witness checks held across a boolean, which verify an empty answer and that no piece is
+/// lost ([`Witnesses::piece_lost`]), and the second operand's vertices, which verify an
+/// answer that is the first operand whole.
+struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
+
+/// The most vertices of an intersection that are asked whether the second operand holds them
+/// whatever faces it has ([`Witnesses::first_kept`]): a box's, few enough to cost nothing.
+const FEW_VERTICES: usize = 8;
 
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
-            return Ok(Self(Vec::new()));
+            return Ok(Self(Vec::new(), Vec::new()));
         }
         let pairs: &[(&Brep, &Brep, bool)] = match op {
             BooleanOp::Union => &[],
@@ -659,12 +1684,197 @@ impl Witnesses {
         let mut held = Vec::new();
         for &(from, against, material) in pairs {
             held.push(WitnessCheck {
-                points: vertices(k, from)?,
+                points: held_points(k, from)?,
+                counts: counts(from),
+                shells: from.shells().ids().count(),
                 against: against.clone_for_trial_keeping_definitions()?,
                 material,
             });
         }
-        Ok(Self(held))
+        let tool = match op {
+            BooleanOp::Union => Vec::new(),
+            BooleanOp::Subtract | BooleanOp::Intersect => vertices(k, b)?,
+        };
+        Ok(Self(held, tool))
+    }
+
+    /// Not upstream: the refusal of `result`, a difference or an intersection that holds no face
+    /// but the first operand's own (their slots are those below `primary_orig_slots`; the merge
+    /// gives a face it copies in or splits off a new one), where a vertex shows that the operands
+    /// met and the merge took nothing of it ([`Self::tool_missed`], [`Self::leaves_tool`]). A
+    /// result with any other face is not looked at, so a boolean that made one pays nothing.
+    ///
+    /// # Errors
+    /// The kernel's error reading the result's vertices.
+    fn missed(
+        &self,
+        k: &Kernel,
+        result: &Brep,
+        primary_orig_slots: u32,
+    ) -> KernelResult<Option<Error>> {
+        if self.1.is_empty()
+            || result
+                .faces()
+                .ids()
+                .any(|f| f.index() >= primary_orig_slots)
+        {
+            return Ok(None);
+        }
+        if let Some(at) = self.tool_missed(k, result) {
+            return Ok(Some(Error::ToolMissed { at }));
+        }
+        let left = self.leaves_tool(k, result)?;
+        Ok(left.map(|at| Error::IntersectionLeavesTool { at }))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#37976): a vertex of the second operand strictly
+    /// inside the material of `result` ([`Self::missed`]). Every point of the second operand's
+    /// boundary lies on the result's boundary or outside it, so such a vertex shows the
+    /// operands met and the merge took none of it: a ring cut by a coil that touched its bore
+    /// came back whole.
+    fn tool_missed(&self, k: &Kernel, result: &Brep) -> Option<[f64; 3]> {
+        self.1
+            .iter()
+            .zip(locate_points_with_tolerances(k, result, &self.1))
+            .find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(true),
+                        ..
+                    })
+                )
+            })
+            .map(|(&(at, _), _)| at)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#31834): a vertex of `result`, an intersection
+    /// ([`Self::missed`]), outside the second operand. The intersection holds no point outside
+    /// either operand, so such a vertex shows that the merge took nothing off the first: a torus
+    /// whose top a block's corner enters by a hair came back whole. The vertex is located past a
+    /// skin ([`skin_reach_3d`]), which the boolean drops: an operand that stands out of the other
+    /// by no more is its intersection with it.
+    ///
+    /// # Errors
+    /// The kernel's error reading the result's vertices.
+    fn leaves_tool(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+        // (an intersection asks its first operand's vertices for the second's material; a
+        // difference, for its void)
+        let Some(tool) = self.0.first().filter(|check| check.material) else {
+            return Ok(None);
+        };
+        let points: Vec<([f64; 3], f64)> = vertices(k, result)?
+            .into_iter()
+            .map(|(p, tol)| (p, skin_reach_3d(tol)))
+            .collect();
+        Ok(points
+            .iter()
+            .zip(locate_points_with_tolerances(k, &tool.against, &points))
+            .find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(false),
+                        ..
+                    })
+                )
+            })
+            .map(|(&(at, _), _)| at))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#31836): a vertex of `result`, a difference or an
+    /// intersection that holds no face but the first operand's own (as in
+    /// [`Witnesses::tool_missed`]), that lies past twice a skin ([`skin_reach_3d`]) of its
+    /// tolerance on the side of the second operand the operation takes away. All of the result is
+    /// on the other side or on the second operand's boundary, so such a vertex shows the operands
+    /// met and the merge took none of it: a ball that touched a ring all round its hole, both its
+    /// poles clear of the ring, was their intersection whole. An intersection of at most
+    /// [`FEW_VERTICES`] is asked whatever its faces are: the merge can make that ball's face anew.
+    /// A result that is wrong only by a thin band between two walls, at most twice the intersection
+    /// tolerance deep, keeps vertices nearer than that and is let through as before. That depth is
+    /// the default tolerance's also where the operands' own was lowered to tell two walls apart:
+    /// a corner of a thin band is then a hair from the second operand's wall by several times its
+    /// tolerance, and a corner that near proves nothing.
+    ///
+    /// # Errors
+    /// Those of [`vertices`].
+    fn first_kept(
+        &self,
+        k: &mut Kernel,
+        result: &Brep,
+        primary_orig_slots: u32,
+    ) -> KernelResult<Option<[f64; 3]>> {
+        // the first check of either operation holds the second operand
+        let Some(check) = self.0.first() else {
+            return Ok(None);
+        };
+        let few = check.material && result.vertex_list().len() <= FEW_VERTICES;
+        if !few
+            && result
+                .faces()
+                .ids()
+                .any(|f| f.index() >= primary_orig_slots)
+        {
+            return Ok(None);
+        }
+        let points: Vec<_> = vertices(k, result)?
+            .into_iter()
+            .map(|(p, tol)| (p, skin_reach_3d(skin_reach_3d(tol.max(ZONE_TOL_3D)))))
+            .collect();
+        let taken = |k: &Kernel, against: &Brep, points: &[([f64; 3], f64)]| {
+            let located = locate_points_with_tolerances(k, against, points);
+            let mut off = Vec::new();
+            for (&point, l) in points.iter().zip(located) {
+                if matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if m != check.material)
+                {
+                    off.push(point);
+                }
+            }
+            off
+        };
+        let off = taken(k, &check.against, &points);
+        if off.is_empty() {
+            return Ok(None);
+        }
+        // The operand kept here shares what the boolean remembers of the faces it splits, and a
+        // point on a ball was then placed outside it: a copy of its own is asked again.
+        let own = brep_copy(k, &check.against)?;
+        Ok(taken(k, &own, &off).first().map(|&(at, _)| at))
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#39048): a vertex of an operand that shows that
+    /// `result`, a difference or an intersection, lost a piece. A face of a solid has material on
+    /// one side; a face between two void regions bounds a piece whose region the merge marked as
+    /// void, which leaves the body where it is read. A bar whose end stopped 1e-5 short of a
+    /// block's far side cut the block in two, and one half was marked so. Such a face alone proves
+    /// nothing: it may bound a gap thinner than a tolerance. A vertex on it that lies clear of the
+    /// other body, on the side the operation keeps, does. A result with no such face costs one pass
+    /// over its faces for each operand asked.
+    ///
+    /// # Errors
+    /// Those of [`at_faces_between_voids`].
+    fn piece_lost(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+        for check in &self.0 {
+            let points: Vec<(Point3, f64)> = check
+                .points
+                .iter()
+                .map(|&([x, y, z], tol)| (Point3::new(x, y, z), tol))
+                .collect();
+            let on_lost: Vec<([f64; 3], f64)> = at_faces_between_voids(result, &points)?
+                .into_iter()
+                .map(|(p, tol)| ([p.x, p.y, p.z], skin_reach_3d(tol)))
+                .collect();
+            if on_lost.is_empty() {
+                continue;
+            }
+            let located = locate_points_with_tolerances(k, &check.against, &on_lost);
+            if let Some((&(at, _), _)) = on_lost.iter().zip(located).find(|(_, l)| {
+                matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m == check.material)
+            }) {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
     }
 
     fn refute(self, k: &Kernel) -> Done {
@@ -682,12 +1892,74 @@ impl Witnesses {
         }
         Done::Empty
     }
+
+    /// Not upstream (#37969): `done` as it is, or [`Error::IntersectionKeptOutside`] for an
+    /// intersection that came back as a whole operand though part of that operand lies outside
+    /// the other: a point of its boundary in the other's void is in no intersection. An
+    /// intersection of the operands was missed, and every face of one was taken for inside
+    /// (two cylinders overlapping by a hair, the tube and ball of #35905). Only a result with at
+    /// least as many faces, edges and vertices as the operand (more where a wall came back
+    /// split), and as many shells, can be it whole, so others cost nothing. Nor is a result
+    /// with another volume than the operand's it whole ([`hold_the_same`]): the kernel can read a
+    /// point behind a wall of a very small body as outside it, and a right answer there keeps
+    /// that point (a cube held against a tiny tube's chamfer).
+    fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
+        let Done::Body(result, outward) = done else {
+            return done;
+        };
+        let of_result = counts(&result);
+        for (n, check) in self.0.iter().enumerate().filter(|(_, c)| {
+            c.material
+                && c.shells == result.shells().ids().count()
+                && c.counts.iter().zip(of_result).all(|(&of, r)| r >= of)
+        }) {
+            // Well outside only: an operand that comes out by about its tolerance can be within
+            // that of the right result.
+            let wide: Vec<([f64; 3], f64)> = check
+                .points
+                .iter()
+                .map(|&(p, tol)| (p, well_off_tol3d(tol)))
+                .collect();
+            let outside: Vec<(Point3, f64)> = check
+                .points
+                .iter()
+                .zip(locate_points_with_tolerances(k, &check.against, &wide))
+                .filter(|(_, l)| {
+                    matches!(
+                        l,
+                        Ok(Located::InRegion {
+                            material: Some(false),
+                            ..
+                        })
+                    )
+                })
+                .map(|(&(p, tol), _)| (p.into(), tol))
+                .collect();
+            // Kept is a point on a face of the result: a right result can have as many faces,
+            // edges and vertices as the operand (a ring round a chamfered end), and none of the
+            // operand's points outside the other. A read that fails is no evidence.
+            if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
+                // (the operand itself is what the other check is held against)
+                let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
+                if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
+                    continue;
+                }
+                if let Some((at, _)) = outside.get(i) {
+                    return Done::Refused(Error::IntersectionKeptOutside {
+                        at: [at.x, at.y, at.z],
+                    });
+                }
+            }
+        }
+        Done::Body(result, outward)
+    }
 }
 
-/// Not upstream (#35905): the vertices of a union's solid operands, which its result must hold.
+/// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
+/// closed edges (#37969), which its result must hold.
 /// A vertex lies on its operand's boundary, so it lies in the union's material or on its
 /// boundary, never in its void: where the result locates one in a void region past the
-/// vertex's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
+/// point's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
 /// has lost material of that operand, and an intersection of the operands was missed (a tube
 /// whose end lay on a ball came back as the ball alone). Such a result is refused, never
 /// returned. Empty for operands that are not all solids.
@@ -700,10 +1972,16 @@ impl Witnesses {
 /// own walls came back whole, its volume the operands' less their common part to 1e-11 mm^3,
 /// with the seam vertex of two of the pocket's walls located in the result's void, over 1.2 mm
 /// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
-/// vertices clear of the other operand, as the tube's far end was.
+/// points clear of the other operand, as the tube's far end was; a cylinder whose seam, with
+/// both its vertices, lies on the other operand keeps the far side of its rims (#37969).
+///
+/// Nor does a vertex alone prove a loss where it lies outside the result by no more than a skin
+/// ([`skin_reach_3d`]). The boolean takes a wall that parts from another by so little as lying on
+/// it, and drops the skin between them: a coil inside a rod, 2e-5 past its wall, joins to the rod,
+/// its volume right to that skin. There the whole boundary is asked ([`Held::holds_all`]).
 #[derive(Default)]
 struct Held {
-    /// Each vertex: point, 3D zone tolerance, and the operand it is a vertex of.
+    /// Each point ([`held_points`]), its 3D zone tolerance, and the operand it is of.
     points: Vec<([f64; 3], f64, usize)>,
     /// Copies of the operands, which the boolean consumes.
     operands: Vec<Brep>,
@@ -715,14 +1993,14 @@ impl Held {
         if expect.solid() {
             for (i, b) in operands.iter().enumerate() {
                 held.points
-                    .extend(vertices(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
+                    .extend(held_points(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
                 held.operands.push(brep_copy(k, b)?);
             }
         }
         Ok(held)
     }
 
-    /// Whether the vertex `at` (tolerance `tol`) of operand `of` lies on another operand's
+    /// Whether the point `at` (tolerance `tol`) of operand `of` lies on another operand's
     /// boundary.
     fn on_another(&self, k: &Kernel, at: [f64; 3], tol: f64, of: usize) -> bool {
         self.operands.iter().enumerate().any(|(j, b)| {
@@ -734,29 +2012,124 @@ impl Held {
         })
     }
 
-    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
-    /// operand, clear of the other operands' boundaries, in its void.
-    fn refute(&self, k: &Kernel, done: Done) -> Done {
+    /// Whether the vertex `at` (tolerance `tol`), located in `result`'s void, is no proof by itself
+    /// that material was lost: it lies within a skin of the result's boundary.
+    fn in_doubt(k: &Kernel, result: &Brep, at: [f64; 3], tol: f64) -> bool {
+        matches!(
+            locate_points_with_tolerances(k, result, &[(at, skin_reach_3d(tol))]).first(),
+            Some(Ok(Located::OnBoundary))
+        )
+    }
+
+    /// Whether `result` holds every operand to within a skin, asked of the whole boundaries
+    /// ([`boundary_points`]): no point of an operand's lies in the result's void, and none of the
+    /// result's lies in an operand's material, where a union has no boundary (the walls of a notch
+    /// a lost bar crosses, though each edge of the bar has its middle in the block). A point that
+    /// cannot be made or located is no such proof.
+    ///
+    /// # Errors
+    /// A cancellation or a spent work budget.
+    fn holds_all(&self, k: &Kernel, result: &Brep) -> KernelResult<bool> {
+        for b in &self.operands {
+            let skin = skin_reach_3d(brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
+            for (of, against, material) in [(b, result, true), (result, b, false)] {
+                let points = match boundary_points(k, of, against, skin_reach_3d(skin)) {
+                    Ok(points) => points,
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => return Ok(false),
+                };
+                let points: Vec<([f64; 3], f64)> =
+                    points.iter().map(|p| ([p.x, p.y, p.z], skin)).collect();
+                let right = locate_points_with_tolerances(k, against, &points)
+                    .into_iter()
+                    .all(|l| match l {
+                        Ok(Located::OnBoundary) => true,
+                        Ok(Located::InRegion { material: m, .. }) => m == Some(material),
+                        Err(_) => false,
+                    });
+                if !right {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a point of an
+    /// operand, clear of the other operands' boundaries, on nothing but faces with void on both
+    /// sides (#37969: a whole cylinder kept so, with the volume of the other), or in its void,
+    /// unless that point is [`Held::in_doubt`] and the result [`Held::holds_all`].
+    ///
+    /// # Errors
+    /// Those of [`Held::holds_all`].
+    fn refute(&self, k: &Kernel, done: Done) -> KernelResult<Done> {
         let Done::Body(result, outward) = done else {
-            return done;
+            return Ok(done);
         };
         let points: Vec<([f64; 3], f64)> =
             self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
         let located = locate_points_with_tolerances(k, &result, &points);
-        let lost = self.points.iter().zip(located).find(|(&(at, tol, of), l)| {
-            matches!(
-                l,
+        let at: Vec<_> = points.iter().map(|&(p, tol)| (p.into(), tol)).collect();
+        // a read that fails is no evidence
+        let hollow = sm::held_between_voids_only(k, &result, &at).unwrap_or_default();
+        let mut doubted = None;
+        for (i, (&(at, tol, of), l)) in self.points.iter().zip(located).enumerate() {
+            let between_voids = match l {
                 Ok(Located::InRegion {
                     material: Some(false),
                     ..
-                })
-            ) && !self.on_another(k, at, tol, of)
-        });
-        match lost {
-            Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
-            None => Done::Body(result, outward),
+                }) => false,
+                Ok(Located::OnBoundary) if hollow.get(i) == Some(&true) => true,
+                _ => continue,
+            };
+            if self.on_another(k, at, tol, of) {
+                continue;
+            }
+            if between_voids || !Self::in_doubt(k, &result, at, tol) {
+                return Ok(Done::Refused(Error::UnionLostMaterial { at }));
+            }
+            doubted = doubted.or(Some(at));
+        }
+        Ok(match doubted {
+            Some(at) if !self.holds_all(k, &result)? => {
+                Done::Refused(Error::UnionLostMaterial { at })
+            }
+            _ => Done::Body(result, outward),
+        })
+    }
+}
+
+/// The points of `b`'s boundary that [`Held`] and [`Witnesses`] look for, each with its zone
+/// tolerance: its vertices, and the middle of each closed edge. A cylinder has only its seam's two
+/// vertices, and where those lie on the other operand nothing else would tell that the cylinder
+/// was lost (#37969).
+fn held_points(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut points = vertices(k, b)?;
+    for (point, &v) in points.iter_mut().zip(b.vertex_list()) {
+        match boundary_reach_of_vertex(k, b, v, body_tol) {
+            Ok(reach) => point.1 = point.1.max(reach),
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            // an edge's end that does not evaluate says nothing about the point
+            Err(_) => {}
         }
     }
+    for &e in b.edge_list() {
+        let rec = b.edge(e)?;
+        let p = match edge::closed_edge_middle(k, b, e) {
+            Ok(Some(p)) => p,
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            // an edge without a middle to read gives no point
+            Ok(None) | Err(_) => continue,
+        };
+        let tol = if rec.tolerance.is_finite() && rec.tolerance > 0.0 {
+            zone_tol3d(k, rec.tolerance)
+        } else {
+            body_tol
+        };
+        points.push(([p.x, p.y, p.z], tol.max(body_tol)));
+    }
+    Ok(points)
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
@@ -856,39 +2229,61 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         return Err(Error::Argument);
     }
     usable("union_all", &bodies)?;
+    let balls = crate::session::ball_reading();
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
-        let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
-        let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
-        let booleans = AtomicBool::new(false);
-        match sm::union_all_breps_with(k, breps, |kernel, pairs| {
-            crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
-                union_step(wk, a, b, &booleans)
-            })
-        })? {
-            Some(mut r) => {
-                // a pairwise boolean can build geometry the check refuses (#26689), which the
-                // topology tests of `Contract::Closed` let through
-                if contract == Contract::Closed
-                    && expect.solid()
-                    && booleans.load(Ordering::Relaxed)
-                {
-                    if let Some(test) = validity_failure(k, &mut r)? {
-                        // a pairwise union's intersection curve can leave a tangent contact
-                        // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
-                        // the certified cusp heal refits such a curve within half its edge's
-                        // tolerance, raising none, and the result is kept only if it then passes
-                        if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
-                            return Ok(Done::Refused(Error::NotSolidBecause(test)));
+        let mut breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        if balls != BallReading::USUAL {
+            for b in &mut breps {
+                read_balls(b, balls)?;
+            }
+        }
+        let done = past_leaning_walls(k, breps, |k, breps| {
+            let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
+            let booleans = AtomicBool::new(false);
+            let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
+                crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
+                    union_step(wk, a, b, &booleans)
+                })
+            });
+            match united {
+                Err(e) => match misplaced_as_refusal(Err(e))? {
+                    done @ Done::Refused(_) => one_at_a_time(k, done, &kept, expect),
+                    done => Ok(done),
+                },
+                Ok(Some(mut r)) => {
+                    // a pairwise boolean can build geometry the check refuses (#26689), which the
+                    // topology tests of `Contract::Closed` let through
+                    if contract == Contract::Closed
+                        && expect.solid()
+                        && booleans.load(Ordering::Relaxed)
+                    {
+                        if let Some(test) = validity_failure(k, &mut r)? {
+                            // a pairwise union's intersection curve can leave a tangent contact
+                            // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
+                            // the certified cusp heal refits such a curve within half its edge's
+                            // tolerance, raising none, and the result is kept only if it then passes
+                            if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
+                                return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                            }
                         }
                     }
+                    let done = finished(k, r, expect, contract)?;
+                    let done = kept.refute(k, done)?;
+                    if lost_material(&done) {
+                        one_at_a_time(k, done, &kept, expect)
+                    } else {
+                        Ok(done)
+                    }
                 }
-                let done = finished(k, r, expect, contract)?;
-                Ok(kept.refute(k, done))
+                Ok(None) => Ok(Done::Empty),
             }
-            None => Ok(Done::Empty),
+        })?;
+        if balls != BallReading::USUAL {
+            return balls_put_back(done);
         }
+        Ok(done)
     })?;
     result(d, Err(Error::Empty))?.ok_or(Error::Empty)
 }
@@ -906,6 +2301,7 @@ fn union_step(
 ) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
         Apart::NotProved(a, b) => {
@@ -913,8 +2309,568 @@ fn union_step(
             sm::boolean_union_constrained(k, *a, *b)?
         }
     };
-    after_boolean(k, &mut r)?;
+    after_boolean(k, &mut r, coarser)?;
     Ok(r)
+}
+
+/// The input's region boxes and contact verdicts, including unresolved relationships.
+#[derive(Debug)]
+struct MaterialInput {
+    bounds: Vec<Option<solidcore::geom::extent3d::Extent3d>>,
+    contacts: BTreeMap<(usize, usize), solidcore::geom::certified::Verdict>,
+}
+
+/// A source material region, carried by its surviving faces through sessions and copies.
+#[derive(Debug, Clone)]
+struct MaterialOrigin {
+    index: usize,
+    input: Arc<MaterialInput>,
+}
+
+impl PartialEq for MaterialOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && Arc::ptr_eq(&self.input, &other.input)
+    }
+}
+
+impl solidcore::geom::attribute::AttributeHandlers for MaterialOrigin {}
+
+const MATERIAL_ORIGIN_ID: u64 = solidcore::geom::attribute::ids::USER_1 - 14;
+
+/// A material piece's whole boundary, including cavity shells, and its certified enclosure.
+struct MaterialPiece {
+    faces: Vec<FaceId>,
+    bounds: Option<solidcore::geom::extent3d::Extent3d>,
+}
+
+fn material_regions(k: &Kernel, b: &Brep) -> KernelResult<Vec<MaterialPiece>> {
+    let mut regions = Vec::new();
+    for (id, region) in b.regions().iter().filter(|(_, r)| r.is_void() == 0) {
+        let mut faces = BTreeSet::new();
+        for shell in region.get_shells(None, |_, _| Ok(false))? {
+            for fu in b.shell(shell)?.get_faceuses()? {
+                if let Some(face) = b.faceuse(fu)?.face {
+                    faces.insert(face);
+                }
+            }
+        }
+        regions.push(MaterialPiece {
+            faces: faces.into_iter().collect(),
+            bounds: solidcore::boolean::apart::certified_region_box(k, b, id)?,
+        });
+    }
+    Ok(regions)
+}
+
+/// Whether this blend began with separate material pieces. A one-piece input must not
+/// enter the repair even if the construction temporarily creates more regions.
+pub(crate) fn has_material_contacts(b: &Brep) -> bool {
+    b.face_list().iter().any(|&f| {
+        b.entity_attributes(EntityRef::Face(f))
+            .into_iter()
+            .any(|(_, a)| a.attribute_id() == MATERIAL_ORIGIN_ID)
+    })
+}
+
+/// Boundaries of the original pieces after blending, before using result region nesting.
+/// A swallowed loose shell can already be filed inside the filled piece's region. Taking
+/// that region's shells would then copy the ball into both operands, or read it as a cavity.
+/// Edges connect the new blend faces to their supports; common input provenance also keeps
+/// a piece's cavity walls with its outside. An edge shared only by old faces does not weld
+/// their input pieces. The exact contact query sees each whole fill.
+fn blended_material_pieces(k: &Kernel, b: &Brep) -> KernelResult<Vec<MaterialPiece>> {
+    let mut links: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
+    let mut origins: BTreeMap<usize, (MaterialOrigin, FaceId)> = BTreeMap::new();
+    let mut sourced = BTreeSet::new();
+    for &face in b.face_list() {
+        k.check_cancelled("blend::material_boundaries")?;
+        for (_, attr) in b.entity_attributes(EntityRef::Face(face)) {
+            if attr.attribute_id() != MATERIAL_ORIGIN_ID {
+                continue;
+            }
+            let Some(origin) = attr.application_value::<MaterialOrigin>() else {
+                continue;
+            };
+            sourced.insert(face);
+            match origins.get(&origin.index) {
+                Some((first, other)) if Arc::ptr_eq(&first.input, &origin.input) => {
+                    links.entry(face).or_default().push(*other);
+                    links.entry(*other).or_default().push(face);
+                }
+                Some(_) => {}
+                None => {
+                    origins.insert(origin.index, (origin.clone(), face));
+                }
+            }
+        }
+    }
+    for &edge in b.edge_list() {
+        k.check_cancelled("blend::material_boundaries")?;
+        let faces = edge::faces(b, edge, None)?;
+        if let Some(&fresh) = faces.iter().find(|f| !sourced.contains(*f)) {
+            for &face in &faces {
+                if face != fresh {
+                    links.entry(fresh).or_default().push(face);
+                    links.entry(face).or_default().push(fresh);
+                }
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut regions = Vec::new();
+    for &root in b.face_list() {
+        if seen.contains(&root) {
+            continue;
+        }
+        let mut todo = vec![root];
+        let mut faces = BTreeSet::new();
+        while let Some(face) = todo.pop() {
+            k.check_cancelled("blend::material_boundaries")?;
+            if !seen.insert(face) {
+                continue;
+            }
+            faces.insert(face);
+            todo.extend(links.get(&face).into_iter().flatten().copied());
+        }
+        let faces: Vec<_> = faces.into_iter().collect();
+        regions.push(MaterialPiece {
+            bounds: solidcore::boolean::apart::certified_faces_box(k, b, &faces)?,
+            faces,
+        });
+    }
+    Ok(regions)
+}
+
+/// Copy only a piece's boundary, with the existing attribute-carrying face copy. No copy
+/// of the other pieces is made. Alternating flags retain the enclosed voids as voids.
+/// A cut may have divided an original piece into several closed material regions.
+fn material_region_copy(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: &MaterialPiece,
+) -> KernelResult<Brep> {
+    use solidcore::geom::tol::USE_DEFAULT;
+    use solidcore::topology::brep::p3::new_brep;
+    use solidcore::topology::brep::p7::copy_faces_carrying_checked;
+
+    let mut part = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+    // The destination is empty: retain even a source tolerance below the context default.
+    // CopyFaces only grows tolerances and must not widen this region's on construction.
+    part.set_tolerance(b.tolerance());
+    copy_faces_carrying_checked(k, b, &region.faces, &mut part, |_, cause| cause)?;
+    solidcore::topology::brep::p5::set_alternating_void_flags(&mut part)?;
+    if !part.regions().iter().any(|(_, r)| r.is_void() == 0) || !is_manifold_solid(&part)? {
+        return Err(SolidError::invalid_input(
+            "blend::material_region_copy",
+            "the selected boundary does not enclose closed material",
+        ));
+    }
+    Ok(part)
+}
+
+/// Each region needed for a contact query is copied once, not once per pair. The query is
+/// read-only except for the kernel's cached trims. An undecided query proves neither
+/// contact nor separation; the result finalizer may try the exact union without making
+/// its failure a reason to refuse the blend.
+fn material_contact(
+    k: &mut Kernel,
+    b: &mut Brep,
+    regions: &[MaterialPiece],
+    cache: &mut BTreeMap<usize, Brep>,
+    pair: (usize, usize),
+) -> KernelResult<solidcore::geom::certified::Verdict> {
+    use solidcore::geom::certified::Verdict;
+    let (i, j) = pair;
+    for index in [i, j] {
+        if let std::collections::btree_map::Entry::Vacant(slot) = cache.entry(index) {
+            let region = regions.get(index).ok_or_else(|| {
+                SolidError::invalid_input("blend::material_contact", "missing material region")
+            })?;
+            slot.insert(material_region_copy(k, b, region)?);
+        }
+    }
+    let mut a = cache.remove(&i).ok_or_else(|| {
+        SolidError::invalid_input("blend::material_contact", "missing copied material region")
+    })?;
+    let contact = match cache.get_mut(&j) {
+        Some(other) => {
+            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+            solidcore::query::contact::meets(k, &mut a, other, tol).map(|c| c.verdict)
+        }
+        None => Ok(Verdict::Undecided),
+    };
+    cache.insert(i, a);
+    match contact {
+        Err(e) if e.is_cancelled() => Err(e),
+        // A failed optional query is no separation proof. The copies are ready for Join.
+        Err(_) => Ok(Verdict::Undecided),
+        Ok(verdict) => {
+            #[cfg(test)]
+            if MATERIAL_UNION_TEST.with(std::cell::Cell::get) == Some(MaterialUnionTest::Unproved) {
+                return Ok(Verdict::Undecided);
+            }
+            Ok(verdict)
+        }
+    }
+}
+
+/// Remember the input's contacts for a helper without an edge selection. Most blends call
+/// [`remember_material_contacts_at`] at their picked edges first, so this is then a no-op.
+pub(crate) fn remember_material_contacts(k: &mut Kernel, b: &mut Brep) -> KernelResult<()> {
+    if b.regions().iter().filter(|(_, r)| r.is_void() == 0).count() < 2 {
+        return Ok(());
+    }
+    let faces = b.face_list().to_vec();
+    remember_material_contacts_at(k, b, &faces)
+}
+
+/// Remember the input's contacts beside the selected faces, before geometry changes.
+/// Certified-disjoint regions need no copies or exact queries. Unselected box-overlapping
+/// pairs stay unresolved; only a proved input contact may suppress a later union request.
+/// Nested passes keep the outer input's marks.
+pub(crate) fn remember_material_contacts_at(
+    k: &mut Kernel,
+    b: &mut Brep,
+    selected: &[FaceId],
+) -> KernelResult<()> {
+    use solidcore::boolean::apart::boxes_meet;
+    use solidcore::geom::attribute::{Attribute, Behavior};
+    use solidcore::geom::certified::Verdict;
+
+    if b.regions().iter().filter(|(_, r)| r.is_void() == 0).count() < 2
+        || b.face_list().iter().any(|&f| {
+            b.entity_attributes(EntityRef::Face(f))
+                .into_iter()
+                .any(|(_, a)| a.attribute_id() == MATERIAL_ORIGIN_ID)
+        })
+    {
+        return Ok(());
+    }
+    let regions = match material_regions(k, b) {
+        Ok(regions) => regions,
+        Err(e) if e.is_cancelled() => return Err(e),
+        // A failed selection/provenance read is no reason to refuse a blend that builds.
+        Err(_) => return Ok(()),
+    };
+    let selected: BTreeSet<_> = selected.iter().copied().collect();
+    let mut pairs = BTreeSet::new();
+    for (i, a) in regions
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.faces.iter().any(|f| selected.contains(f)))
+    {
+        for (j, other) in regions.iter().enumerate() {
+            k.check_cancelled("blend::remember_material_contacts")?;
+            if i != j && boxes_meet(a.bounds.as_ref(), other.bounds.as_ref()) {
+                pairs.insert((i.min(j), i.max(j)));
+            }
+        }
+    }
+    let mut cache = BTreeMap::new();
+    let mut contacts = BTreeMap::new();
+    for pair in pairs {
+        let contact = match material_contact(k, b, &regions, &mut cache, pair) {
+            Ok(verdict) => verdict,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => Verdict::Undecided,
+        };
+        contacts.insert(pair, contact);
+    }
+    let input = Arc::new(MaterialInput {
+        bounds: regions.iter().map(|r| r.bounds).collect(),
+        contacts,
+    });
+    for (index, region) in regions.iter().enumerate() {
+        for &face in &region.faces {
+            b.add_attribute(
+                EntityRef::Face(face),
+                Attribute::application(
+                    MATERIAL_ORIGIN_ID,
+                    Behavior::Copy,
+                    MaterialOrigin {
+                        index,
+                        input: Arc::clone(&input),
+                    },
+                ),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The input relationship that controls a result pair's treatment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaterialRelationship {
+    /// All source pairs were proved separate.
+    Apart,
+    /// At least one source pair already met: preserve that input decomposition.
+    ExistingContact,
+    /// Missing provenance or an undecided input query is no separation certificate.
+    /// Check the result and try Join; a failed attempt cannot prove overlap.
+    UnresolvedInput,
+}
+
+/// Classify all source pairs. A known input contact takes precedence; otherwise any
+/// unresolved source pair keeps the relationship explicitly unresolved.
+fn material_relationship(
+    b: &Brep,
+    a: &MaterialPiece,
+    other: &MaterialPiece,
+) -> MaterialRelationship {
+    use solidcore::geom::certified::Verdict;
+
+    let origins = |r: &MaterialPiece| {
+        r.faces
+            .iter()
+            .flat_map(|&f| {
+                b.entity_attributes(EntityRef::Face(f))
+                    .into_iter()
+                    .filter(|(_, attr)| attr.attribute_id() == MATERIAL_ORIGIN_ID)
+                    .filter_map(|(_, attr)| attr.application_value::<MaterialOrigin>())
+            })
+            .collect::<Vec<_>>()
+    };
+    let (ours, theirs) = (origins(a), origins(other));
+    let mut relationship = if ours.is_empty() || theirs.is_empty() {
+        MaterialRelationship::UnresolvedInput
+    } else {
+        MaterialRelationship::Apart
+    };
+    for a in &ours {
+        for b in &theirs {
+            if !Arc::ptr_eq(&a.input, &b.input) {
+                relationship = MaterialRelationship::UnresolvedInput;
+                continue;
+            }
+            if a.index == b.index {
+                return MaterialRelationship::ExistingContact;
+            }
+            let pair = (a.index.min(b.index), a.index.max(b.index));
+            if !solidcore::boolean::apart::boxes_meet(
+                a.input.bounds.get(a.index).and_then(Option::as_ref),
+                a.input.bounds.get(b.index).and_then(Option::as_ref),
+            ) {
+                continue;
+            }
+            match a.input.contacts.get(&pair) {
+                Some(Verdict::Yes) => return MaterialRelationship::ExistingContact,
+                Some(Verdict::No) => {}
+                Some(Verdict::Undecided) | None => {
+                    relationship = MaterialRelationship::UnresolvedInput;
+                }
+            }
+        }
+    }
+    relationship
+}
+
+/// Remove the temporary input provenance before returning the blend to its caller.
+pub(crate) fn forget_material_contacts(b: &mut Brep) -> KernelResult<()> {
+    let mut marks = Vec::new();
+    for &face in b.face_list() {
+        for (handle, attr) in b.entity_attributes(EntityRef::Face(face)) {
+            if attr.attribute_id() == MATERIAL_ORIGIN_ID {
+                marks.push((face, handle));
+            }
+        }
+    }
+    for (face, handle) in marks {
+        b.remove_attribute(EntityRef::Face(face), handle)?;
+    }
+    Ok(())
+}
+
+/// Unite only material regions newly reached by faces this blend made. First select candidate
+/// pairs on the body itself using certified boundary boxes; no candidate means no copy/union.
+/// Known input contacts keep their decomposition; unresolved input relationships must
+/// be checked in the result. An exact result separation proof needs no union.
+/// An undecided contact goes through Join's exact union, which also handles containment
+/// and crossings missed by the contact query's bounded witness search. Only proved contacts
+/// make a failed union a refusal; an unproved pair whose copy or union fails stays as given.
+/// Proved pairs unite first, so an optional union cannot prevent their repair.
+/// The other regions keep their topology and attributes, outside the union.
+///
+/// # Errors
+/// Cancellation; a proved contact's union error, or failure to reinsert its result.
+pub(crate) fn unite_material_regions(
+    k: &mut Kernel,
+    b: &mut Brep,
+    changed: &[FaceId],
+) -> KernelResult<bool> {
+    use solidcore::boolean::apart::boxes_meet;
+    use solidcore::geom::certified::Verdict;
+
+    if changed.is_empty() || !has_material_contacts(b) {
+        return Ok(false);
+    }
+    let regions = match blended_material_pieces(k, b) {
+        Ok(regions) => regions,
+        Err(e) if e.is_cancelled() => return Err(e),
+        // No exact contact has been established, so this cannot introduce a new refusal.
+        Err(_) => return Ok(false),
+    };
+    let changed: BTreeSet<_> = changed.iter().copied().collect();
+    let mut candidates = BTreeSet::new();
+    // Only changed regions seed the search. With one fillet this compares n boxes, rather
+    // than walking every pair of the n untouched pieces and then discarding those pairs.
+    for (i, a) in regions
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.faces.iter().any(|f| changed.contains(f)))
+    {
+        for (j, other) in regions.iter().enumerate() {
+            if i == j || !boxes_meet(a.bounds.as_ref(), other.bounds.as_ref()) {
+                continue;
+            }
+            match material_relationship(b, a, other) {
+                MaterialRelationship::ExistingContact => {}
+                MaterialRelationship::Apart | MaterialRelationship::UnresolvedInput => {
+                    candidates.insert((i.min(j), i.max(j)));
+                }
+            }
+        }
+    }
+    let mut cache = BTreeMap::new();
+    let mut contacts = BTreeMap::new();
+    for pair in candidates {
+        k.check_cancelled("blend::unite_material_regions")?;
+        match material_contact(k, b, &regions, &mut cache, pair) {
+            Ok(Verdict::No) => {}
+            Ok(contact) => {
+                contacts.insert(pair, contact);
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            // No contact was proved, including when a piece cannot be copied as closed
+            // material. Its original boundary must stay in the blend unchanged.
+            Err(_) => {}
+        }
+    }
+    if contacts.is_empty() {
+        return Ok(false);
+    }
+    let mut owners: BTreeMap<_, _> = regions.iter().enumerate().map(|(i, _)| (i, i)).collect();
+    let mut reached = BTreeSet::new();
+    let mut proved = false;
+    for certainty in [Verdict::Yes, Verdict::Undecided] {
+        for (&(left, right), &contact) in &contacts {
+            if contact != certainty {
+                continue;
+            }
+            k.check_cancelled("blend::unite_material_regions")?;
+            let i = owners.get(&left).copied().unwrap_or(left);
+            let j = owners.get(&right).copied().unwrap_or(right);
+            if i == j {
+                continue;
+            }
+            let united = match (cache.get(&i), cache.get(&j)) {
+                (Some(a), Some(b)) => material_union(k, a, b),
+                _ => Err(SolidError::invalid_input(
+                    "blend::unite_material_regions",
+                    "a union candidate has no material region",
+                )),
+            };
+            let united = match united {
+                Ok(united) => united,
+                Err(e) if e.is_cancelled() || contact == Verdict::Yes => return Err(e),
+                Err(_) => continue,
+            };
+            proved |= contact == Verdict::Yes;
+            cache.insert(i, united);
+            cache.remove(&j);
+            for (index, owner) in &mut owners {
+                if *owner == i || *owner == j {
+                    reached.insert(*index);
+                    *owner = i;
+                }
+            }
+        }
+    }
+    if reached.is_empty() {
+        return Ok(false);
+    }
+    let removed: Vec<_> = regions
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| reached.contains(i))
+        .flat_map(|(_, r)| r.faces.iter().copied())
+        .collect();
+    let roots: BTreeSet<_> = reached
+        .iter()
+        .filter_map(|i| owners.get(i).copied())
+        .collect();
+    let assembled: KernelResult<Brep> = (|| {
+        // Reinsertion can fail after deleting faces. Commit it only as a whole, with the
+        // same ids, attributes and definitions on every untouched piece.
+        let mut result = b.clone_for_trial_keeping_definitions()?;
+        let mut groups = roots.into_iter().filter_map(|i| cache.remove(&i));
+        if reached.len() == regions.len() {
+            if let Some(first) = groups.next() {
+                result = first;
+            }
+        } else {
+            touching::without(k, &mut result, &removed)?;
+        }
+        // As gather does, insert topology without globally relabelling nesting.
+        for mut group in groups {
+            use solidcore::topology::brep::p3::{
+                merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
+            };
+            if group.tolerance() < result.tolerance() {
+                result.set_tolerance(group.tolerance());
+            }
+            let serial = notify_serial(&mut k.context, &mut group)?;
+            let source_key = move |e| topology_ref(serial, e);
+            with_kernel_callbacks(k, &mut result, |k, target, env| {
+                merge_brep(k, env, target, &group, &source_key, None, None, false)
+            })?;
+        }
+        result.refresh_cached_topology();
+        Ok(result)
+    })();
+    match assembled {
+        Ok(result) => {
+            *b = result;
+            Ok(true)
+        }
+        Err(e) if e.is_cancelled() || proved => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// One candidate union on copies: failure never consumes a previously united group.
+fn material_union(k: &mut Kernel, a: &Brep, b: &Brep) -> KernelResult<Brep> {
+    let a = brep_copy(k, a)?;
+    let b = brep_copy(k, b)?;
+    #[cfg(test)]
+    if MATERIAL_UNION_TEST.with(std::cell::Cell::take).is_some() {
+        // Simulate an attempt that changed an operand before failing. Neither the saved
+        // group nor the blend may receive these partial edits.
+        let mut a = a;
+        let face = a.face_list().first().copied();
+        if let Some(face) = face {
+            a.face_mut(face)?.surface = None;
+        }
+        return Err(SolidError::invalid_input(
+            "blend::material_union",
+            "the test's candidate union failed",
+        ));
+    }
+    union_step(k, a, b, &AtomicBool::new(false))
+}
+
+/// The unit-test failure seam used for blend construction steps: fail one candidate union
+/// with either its measured contact or an unresolved query. Never compiled into the library.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaterialUnionTest {
+    Unproved,
+    Proved,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MATERIAL_UNION_TEST: std::cell::Cell<Option<MaterialUnionTest>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `a` op `b` for sheets of planar faces on one plane (`SmApiBoolean2d`): `None` when either has
@@ -1080,6 +3036,19 @@ fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
     result(d, Ok(None))
 }
 
+/// Not upstream (#37969): whether `a` and `b` hold the same volume ([`same_volume`]). `true`
+/// where that cannot be told.
+fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> bool {
+    let of = |b: &Brep| {
+        let mut b = b.clone_for_trial_keeping_definitions()?;
+        brep_volume_default(k, &mut b, 1e-6)
+    };
+    match (of(a), of(b)) {
+        (Ok(a), Ok(b)) => same_volume(a, b),
+        _ => true,
+    }
+}
+
 /// The topology counts an imprint can change: faces, edges, vertices.
 fn counts(b: &Brep) -> [usize; 3] {
     [
@@ -1167,7 +3136,7 @@ mod tests {
 
     use super::*;
     use crate::session::{self, set_failure_hook, Failure};
-    use crate::{make_box, make_cylinder, CheckLevel};
+    use crate::{make_cylinder, CheckLevel};
     use solidcore_record::brep::Brep as Record;
 
     fn all_fixes() {
@@ -1380,6 +3349,83 @@ mod tests {
         make_box(at, [1.0, 1.0, 1.0]).unwrap()
     }
 
+    /// #36862: two unit cubes, the second moved by half along x. The middle of the first's end face
+    /// lies in the second, that of its start face clear of it. Each right answer passes at both, one
+    /// that lost its part is shown wrong, and a point on both boundaries shows nothing. #35484: a
+    /// point clear of both boundaries is known too: (0.7, 0.5, 0.5) is in both cubes, so in their
+    /// overlap and not in what is left of the first.
+    #[test]
+    fn a_point_on_one_boundary_shows_a_result_that_lost_its_part() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        let (inside, clear) = ([1.0, 0.5, 0.5], [0.0, 0.5, 0.5]);
+        let refuted = |op, result: Option<&Body>, points: &[[f64; 3]]| {
+            refuting_point(&a, &b, op, result, points, 0.0).unwrap()
+        };
+        for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
+            let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
+            assert_eq!(refuted(op, right.as_ref(), &[inside, clear]), None);
+        }
+        // the first cube uncut; an overlap and a union that are empty; the first cube for a union
+        assert_eq!(
+            refuted(BooleanOp::Subtract, Some(&a), &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[clear, inside]),
+            Some(inside)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Union, None, &[clear, inside]),
+            Some(clear)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Union, Some(&a), &[clear, inside]),
+            Some(inside)
+        );
+        let (both, on_both) = ([0.7, 0.5, 0.5], [0.7, 0.0, 0.5]);
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[on_both, [3.0; 3]]),
+            None
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[on_both, both]),
+            Some(both)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Subtract, Some(&a), &[on_both, both]),
+            Some(both)
+        );
+        // #41551: a point that shows nothing does not show that a result is right either
+        let right = |result: Option<&Body>, points: &[[f64; 3]]| {
+            right_at_every_point(&a, &b, BooleanOp::Intersect, result, points).unwrap()
+        };
+        let made = boolean(a.copy().unwrap(), b.copy().unwrap(), BooleanOp::Intersect).unwrap();
+        assert!(right(made.as_ref(), &[inside, clear, both]));
+        assert!(!right(made.as_ref(), &[inside, on_both]));
+        assert!(!right(None, &[clear, inside]));
+    }
+
+    /// tangency-labs/solidcraft#39348: the start face of two joined cubes, moved in by a hundredth, is
+    /// that face for a point on it where walls may lie two hundredths off, and no nearer than it is.
+    /// Moved in by a tenth it is not, nor is a body with nothing there.
+    #[test]
+    fn a_wall_within_reach_of_where_it_belongs_shows_nothing() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        let start = [0.0, 0.5, 0.5];
+        let refuted = |moved: f64, reach: f64| {
+            let result = make_box([moved, 0.0, 0.0], [1.5 - moved, 1.0, 1.0]).unwrap();
+            refuting_point(&a, &b, BooleanOp::Union, Some(&result), &[start], reach).unwrap()
+        };
+        assert_eq!(refuted(0.01, 0.0), Some(start));
+        assert_eq!(refuted(0.01, 0.005), Some(start));
+        assert_eq!(refuted(0.01, 0.02), None);
+        assert_eq!(refuted(0.1, 0.02), Some(start));
+        let empty = refuting_point(&a, &b, BooleanOp::Union, None, &[start], 0.02).unwrap();
+        assert_eq!(empty, Some(start));
+    }
+
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
     /// peg stands in the plate and meets no other. Hub-and-spoke batching combines all 25 apart
     /// pegs side by side first (24 apart unions) and runs a single boolean against the plate,
@@ -1548,6 +3594,93 @@ mod tests {
         Body::from_record(&r, true).unwrap().0
     }
 
+    /// A unit cube at body tolerance `body`, the four edges of its bottom bowed 0.03 up off the
+    /// bottom's plane, at tolerance `wide` with their corners, as a file whose edges lie off
+    /// their faces is read. (A wide tolerance on an edge with no gap says nothing: the boolean
+    /// measures it again and gives it a small one.)
+    fn cube_with_wide_edges(at: [f64; 3], body: f64, wide: f64) -> Body {
+        let (mut r, _) = cube_at_tolerance(at, body).to_record().unwrap();
+        let bottom = |p: [f64; 3]| (p[2] - at[2]).abs() < 1e-9;
+        let points: Vec<[f64; 3]> = r.vertices.iter().map(|v| v.point).collect();
+        for e in &mut r.edges {
+            let [p, q] = e.vertices.map(|v| points[v as usize]);
+            if bottom(p) && bottom(q) {
+                let mid = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, p[2] + 0.06];
+                let [t0, t1] = e.interval;
+                e.curve = solidcore_record::brep::Curve::Spline {
+                    knots: vec![t0, t0, t0, t1, t1, t1],
+                    points: vec![p, mid, q],
+                };
+                e.nurbs = None;
+                e.tolerance = wide;
+            }
+        }
+        r.vertices
+            .iter_mut()
+            .filter(|v| bottom(v.point))
+            .for_each(|v| v.tolerance = wide);
+        Body::from_record(&r, true).unwrap().0
+    }
+
+    /// A cube read at 0.003 with edges 0.08 wide stands through the top of a 10 x 10 x 10 box at
+    /// the default 0.00002, half in it: box less cube 999.5, both 0.5, either 1000.5, whichever
+    /// comes first. With the box first the result had the box's tolerance and the cube's edges,
+    /// which the check refuses (tangency-labs/solidcraft#32173).
+    #[test]
+    fn edges_as_wide_as_an_operand_allows_pass_the_check_in_the_result() {
+        all_fixes();
+        let block = || make_box([0.0; 3], [10.0; 3]).unwrap();
+        let part = || cube_with_wide_edges([4.5, 4.5, 9.5], 0.003, 0.08);
+        assert_eq!(part().check(CheckLevel::All).unwrap().failures, 0);
+        for (name, made, volume) in [
+            (
+                "box - part",
+                boolean(block(), part(), BooleanOp::Subtract),
+                999.5,
+            ),
+            (
+                "part - box",
+                boolean(part(), block(), BooleanOp::Subtract),
+                0.5,
+            ),
+            (
+                "box & part",
+                boolean(block(), part(), BooleanOp::Intersect),
+                0.5,
+            ),
+            ("copies &", intersect_copies(&block(), &part()), 0.5),
+            (
+                "box + part",
+                boolean(block(), part(), BooleanOp::Union),
+                1000.5,
+            ),
+            ("copies +", union_copies(&block(), &part()), 1000.5),
+            ("all", union_all(vec![block(), part()]).map(Some), 1000.5),
+        ] {
+            let r = made.unwrap().unwrap();
+            let check = r.check(CheckLevel::All).unwrap();
+            assert_eq!(check.failures, 0, "{name}: {check}");
+            let v = r.volume(1e-6).unwrap();
+            assert!((v - volume).abs() < 1e-6, "{name}: {v}");
+        }
+    }
+
+    /// A tolerance neither operand's allows is not covered: a cube at 0.00002 with edges 0.08 wide
+    /// fails the check by itself, and so does a box cut by it.
+    #[test]
+    fn edges_wider_than_their_own_body_allows_still_fail_the_check() {
+        all_fixes();
+        let block = make_box([0.0; 3], [10.0; 3]).unwrap();
+        let bad = cube_with_wide_edges([4.5, 4.5, 9.5], 2e-5, 0.08);
+        assert!(bad.check(CheckLevel::All).unwrap().failures > 0);
+        let refused = match boolean(block, bad, BooleanOp::Subtract) {
+            Ok(Some(r)) => r.check(CheckLevel::All).unwrap().failures > 0,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        assert!(refused);
+    }
+
     /// The vertices of a record as points, sorted, with their tolerances.
     fn sorted_vertices(r: &Record) -> Vec<([f64; 3], f64)> {
         let mut v: Vec<([f64; 3], f64)> =
@@ -1649,6 +3782,135 @@ mod tests {
             let a = cube([0.0; 3]);
             let b = cube([1.0 + gap, 0.0, 0.0]);
             assert_eq!(both_routes(&a, &b).is_some(), apart, "gap {gap}");
+        }
+    }
+
+    /// `b` turned by `degrees` about x, then by 37 degrees about z.
+    fn turned(b: Body, degrees: f64) -> Body {
+        let ((s, c), (t, d)) = (sin_cos(degrees), sin_cos(37.0));
+        b.transform(&[
+            [d, t, 0.0, 0.0],
+            [-t * c, d * c, s, 0.0],
+            [t * s, -d * s, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    }
+
+    /// The sine and cosine of `degrees`.
+    #[allow(clippy::disallowed_methods)]
+    fn sin_cos(degrees: f64) -> (f64, f64) {
+        let a = degrees / 180.0 * std::f64::consts::PI;
+        (solidcore::math::det::sin(a), solidcore::math::det::cos(a))
+    }
+
+    const TILTS: [f64; 4] = [0.001, 23.0, 45.0, 89.9];
+
+    /// Two bodies side by side on a turned plane, whose boxes along the world's axes overlap, are
+    /// proved apart along a direction of their own, and their union side by side is the one the
+    /// boolean gives, bit for bit and in the same order: pins of radius 1 with 0.2 between them
+    /// (whose control points overlap at 45 degrees to the grid), cutters ten times as deep, a pin
+    /// beside a post, cones, and two holes of a ring towards its axis.
+    #[test]
+    fn solids_side_by_side_on_a_turned_plane_are_proved_apart() {
+        all_fixes();
+        let post = |x: f64, y: f64| make_box([x, y, 0.0], [1.0, 1.0, 3.0]).unwrap();
+        let pin = |x: f64, y: f64, h: f64| make_cylinder([x, y, 0.0], 1.0, h).unwrap();
+        let spoke = |degrees: f64| {
+            let b = make_cylinder([0.0, 0.0, 4.0], 0.5, 9.0).unwrap();
+            let (s, c) = sin_cos(degrees);
+            b.transform(&[
+                [c, 0.0, -s, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [s, 0.0, c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            b
+        };
+        let across = 2.2 * std::f64::consts::FRAC_1_SQRT_2;
+        let pairs = || {
+            vec![
+                ("pins", pin(0.0, 0.0, 1.0), pin(2.2, 0.0, 1.0)),
+                ("pins across", pin(0.0, 0.0, 3.0), pin(across, across, 3.0)),
+                ("deep cutters", pin(0.0, 0.0, 10.0), pin(0.0, 2.2, 10.0)),
+                ("a pin and a post", pin(0.0, 0.0, 3.0), post(1.2, -0.5)),
+                (
+                    "cones",
+                    crate::make_cone([0.0; 3], 1.0, 0.5, 4.0).unwrap(),
+                    { crate::make_cone([2.2, 0.0, 0.0], 1.0, 0.5, 4.0).unwrap() },
+                ),
+                ("spokes", spoke(0.0), spoke(20.0)),
+            ]
+        };
+        for tilt in TILTS {
+            for (name, a, b) in pairs() {
+                let (a, b) = (turned(a, tilt), turned(b, tilt));
+                let Some([(beside, br), (_, mr)]) = both_routes(&a, &b) else {
+                    panic!("{name} at {tilt}: not proved apart");
+                };
+                assert!(
+                    br == mr,
+                    "{name} at {tilt}: another body than the boolean's"
+                );
+                assert_eq!(beside.check(CheckLevel::All).unwrap().failures, 0, "{name}");
+            }
+        }
+    }
+
+    /// On a turned plane as on a level one, pins nearer than the tolerances, touching or
+    /// overlapping are not proved apart, and pins 1e-3 apart are.
+    #[test]
+    fn turned_pins_are_proved_apart_only_past_their_tolerances() {
+        all_fixes();
+        for tilt in TILTS {
+            for (gap, apart) in [(1e-3, true), (4e-5, false), (5e-6, false), (0.0, false)]
+                .into_iter()
+                .chain([(-0.1, false)])
+            {
+                let pin = |x: f64| turned(make_cylinder([x, 0.0, 0.0], 1.0, 2.0).unwrap(), tilt);
+                let proved = both_routes(&pin(0.0), &pin(2.0 + gap)).is_some();
+                assert_eq!(proved, apart, "gap {gap} at {tilt} degrees");
+            }
+        }
+    }
+
+    /// 25 pins on a turned plane take no boolean, and with one of them moved into its neighbour
+    /// only the one pair of groups that holds the two takes one: 24 pieces of pi r^2 h, less the
+    /// lens two circles of radius r at distance r have in common,
+    /// r^2 (2 pi / 3 - sin 60 degrees).
+    #[test]
+    fn one_overlapping_pair_in_a_turned_pattern_takes_one_boolean() {
+        use solidcore::kernel::WorkCounters;
+        all_fixes();
+        let pins = |tilt: f64, moved: bool| -> Vec<Body> {
+            (0..25)
+                .map(|i| {
+                    let (x, y) = (f64::from(i % 5) * 2.5, f64::from(i / 5) * 2.5);
+                    let x = if moved && i == 12 { x + 1.5 } else { x };
+                    turned(make_cylinder([x, y, 0.0], 1.0, 2.0).unwrap(), tilt)
+                })
+                .collect()
+        };
+        let pi = std::f64::consts::PI;
+        let lens = 2.0 * pi / 3.0 - sin_cos(60.0).0;
+        for tilt in TILTS {
+            for (moved, pieces, want) in
+                [(false, 25, 50.0 * pi), (true, 24, 50.0 * pi - 2.0 * lens)]
+            {
+                let operands = pins(tilt, moved);
+                let (u, ran) =
+                    session::counted(WorkCounters::booleans, || union_all(operands).unwrap());
+                assert_eq!(ran, u64::from(moved), "booleans at {tilt} degrees");
+                assert_eq!(u.solid_count().unwrap(), pieces);
+                let v = u.volume(1e-10).unwrap();
+                assert!(
+                    (v - want).abs() <= 1e-9 * want,
+                    "{tilt} degrees: {v} {want}"
+                );
+                assert_eq!(u.check(CheckLevel::All).unwrap().failures, 0);
+            }
         }
     }
 
@@ -1790,6 +4052,169 @@ mod tests {
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
     }
 
+    /// solidcraft#37976: a result that is the first operand whole is refuted by a vertex of the
+    /// second strictly inside it, and by none that lies outside it or on its boundary. A result
+    /// with a face of its own is not looked at.
+    #[test]
+    fn a_whole_first_operand_is_refuted_by_a_tool_vertex_inside_it() {
+        all_fixes();
+        let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+        // the tool's lowest z: its lower corners lie this high, inside the block's outline
+        let missed = |z: f64, op: BooleanOp, slots: Option<u32>| {
+            let tool = make_box([1.0, 1.0, z], [1.0, 1.0, 8.0]).unwrap();
+            session::run("tool_missed", |k| {
+                let a = block.lock();
+                let b = tool.lock();
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(match w.missed(k, &a, slots.unwrap_or(own))? {
+                    Some(Error::ToolMissed { at }) => Some(at),
+                    _ => None,
+                }))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            let at = missed(3.0, op, None).unwrap();
+            assert!((at[2] - 3.0).abs() < 1e-12, "{at:?}");
+            assert_eq!(missed(4.0, op, None), None, "on the block's top");
+            assert_eq!(missed(5.0, op, None), None, "over the block");
+            assert_eq!(
+                missed(3.0, op, Some(1)),
+                None,
+                "a result with its own faces"
+            );
+        }
+        assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#31834: an intersection that is the first operand whole is refuted by a vertex of
+    /// its own outside the second, and by none that stands out of it by no more than the skin a
+    /// boolean drops. A difference is not: its first operand lies outside the second.
+    #[test]
+    fn a_whole_first_operand_is_no_intersection_where_it_leaves_the_tool() {
+        all_fixes();
+        let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+        // the tool holds the block up to this height, a tenth of the block's length clear of it
+        let left = |top: f64, op: BooleanOp| {
+            let tool = make_box([-0.4, -0.4, -0.4], [4.8, 4.8, top + 0.4]).unwrap();
+            session::run("leaves_tool", |k| {
+                let a = block.lock();
+                let b = tool.lock();
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(match w.missed(k, &a, own)? {
+                    Some(Error::IntersectionLeavesTool { at }) => Some(at),
+                    _ => None,
+                }))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for top in [3.0, 4.0 - 1e-4] {
+            let at = left(top, BooleanOp::Intersect).unwrap();
+            assert!((at[2] - 4.0).abs() < 1e-12, "{top}: {at:?}");
+            assert_eq!(left(top, BooleanOp::Subtract), None, "{top}");
+        }
+        for top in [4.0 - 1.9e-5, 4.0, 5.0] {
+            assert_eq!(left(top, BooleanOp::Intersect), None, "{top}");
+        }
+    }
+
+    /// solidcraft#31836: a first operand that comes back whole is refused where its corners stand
+    /// clear of the second, not where they stand a hair outside it, up to twice a skin at the
+    /// default tolerance (4e-5). A finer tolerance of its own, as a boolean gives operands whose
+    /// walls lie a hair apart, doesn't bring that nearer.
+    #[test]
+    fn a_whole_first_operand_a_hair_past_the_second_is_let_through_at_any_tolerance() {
+        all_fixes();
+        let kept = |past: f64, tolerance: f64, op: BooleanOp| {
+            let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+            // the second operand holds all of the block but its top `past`, or that alone
+            let tool = match op {
+                BooleanOp::Subtract => make_box([-1.0, -1.0, 4.0 - past], [6.0, 6.0, 2.0]),
+                _ => make_box([-1.0, -1.0, -1.0], [6.0, 6.0, 5.0 - past]),
+            }
+            .unwrap();
+            session::run("first_kept", |k| {
+                let (mut a, b) = (block.lock(), tool.lock());
+                a.set_tolerance(tolerance);
+                for id in a.vertex_list().to_vec() {
+                    a.vertex_mut(id)?.tolerance = tolerance;
+                }
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.first_kept(k, &a, own)?.is_some()))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            for tolerance in [1e-5, 1.4e-6] {
+                for (past, refused) in [(1.2e-5, false), (3e-5, false), (1e-4, true), (1.0, true)] {
+                    let found = kept(past, tolerance, op);
+                    assert_eq!(found, refused, "{op:?} {past:e} past at {tolerance:e}");
+                }
+            }
+        }
+    }
+
+    /// solidcraft#37439: two posts on a plate and a bar through both. A result made with a bar that
+    /// stops short of the second post lacks a piece, though the first post's is there; the right one
+    /// lacks none.
+    #[test]
+    fn a_result_that_lacks_one_of_two_pieces_is_told_from_the_right_one() {
+        all_fixes();
+        let posts = || {
+            let plate = make_box([0.0; 3], [10.0, 4.0, 2.0]).unwrap();
+            [1.0, 7.0].into_iter().fold(plate, |part, x| {
+                let post = make_box([x, 1.0, 2.0], [2.0, 2.0, 5.0]).unwrap();
+                boolean(part, post, BooleanOp::Union).unwrap().unwrap()
+            })
+        };
+        let bar = |length: f64| make_box([0.5, 0.5, 4.0], [length, 3.0, 1.0]).unwrap();
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect, BooleanOp::Union] {
+            for (length, whole) in [(9.0, true), (4.0, false)] {
+                let result = boolean(posts(), bar(length), op).unwrap().unwrap();
+                let (part, tool) = (posts(), bar(9.0));
+                let has = session::run("has_every_piece", |k| {
+                    let (r, a, b) = (result.lock(), part.lock(), tool.lock());
+                    Ok(Some(has_every_piece(k, &r, &a, &b, op)?))
+                });
+                assert_eq!(has.unwrap(), Some(whole), "{op:?}, a bar of {length}");
+            }
+        }
+    }
+
+    /// solidcraft#39711: a slot cut across a block. A result whose slot is too shallow lacks a
+    /// piece of the slot's wall, also when the three bodies are turned; the right one lacks none.
+    #[test]
+    fn a_piece_missing_from_a_result_is_missing_when_it_is_turned() {
+        all_fixes();
+        let block = || make_box([0.0; 3], [10.0, 4.0, 4.0]).unwrap();
+        let slot = |low: f64| make_box([3.0, -1.0, low], [2.0, 6.0, 5.0]).unwrap();
+        for (low, whole) in [(1.0, true), (3.0, false)] {
+            let result = boolean(block(), slot(low), BooleanOp::Subtract);
+            let result = result.unwrap().unwrap();
+            let (part, tool) = (block(), slot(1.0));
+            let has = session::run("lacks_no_piece_either_way", |k| {
+                let (r, a, b) = (result.lock(), part.lock(), tool.lock());
+                let op = BooleanOp::Subtract;
+                let skin = skin_of(k, &a, &b);
+                Ok(Some(lacks_no_piece_either_way(
+                    k,
+                    (Some(&r), false),
+                    &a,
+                    &b,
+                    op,
+                    skin,
+                )?))
+            });
+            assert_eq!(has.unwrap(), Some(whole), "a slot down to {low}");
+        }
+    }
+
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
     /// A vertex whose position lies inside the other operand only within its vertex tolerance
     /// (e.g. a coarse imported corner against a fine analytic cylinder) sits on the boundary
@@ -1893,5 +4318,45 @@ mod tests {
             crate::PointClass::OnBoundary
         );
         assert_eq!(tool.classify_point(at).unwrap(), crate::PointClass::Outside);
+    }
+
+    /// #38320: a round bar beside a block's face, its seam `past` outside it, against a union that
+    /// is the block alone. In a whole block only the skin is missing, and the union stands up to
+    /// 3e-5; a bar 0.03 out is lost. Across a slot that is not at the bar's middle, the bar's piece
+    /// in the slot is lost however thin the skin, though the middle of every edge of the bar lies
+    /// in the block.
+    #[test]
+    fn a_union_that_drops_a_bar_stands_only_where_a_skin_is_all_it_lost() {
+        all_fixes();
+        let block = || make_box([0.0; 3], [5.0, 12.0, 40.0]).unwrap();
+        let slot = make_box([3.0, -1.0, 14.85], [3.0, 14.0, 2.68]).unwrap();
+        let narrow = make_box([3.0, -1.0, 9.2], [3.0, 14.0, 0.05]).unwrap();
+        let cut = |tool: Body| {
+            boolean(block(), tool, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let slotted = cut(slot);
+        let narrowly = cut(narrow);
+        for (name, union, past, stands) in [
+            ("whole", &block(), 2e-5, true),
+            ("whole", &block(), 2.5e-5, true),
+            ("whole", &block(), 3e-2, false),
+            ("slotted", &slotted, 2e-5, false),
+            ("slotted", &slotted, 2.5e-5, false),
+            ("narrowly slotted", &narrowly, 2.5e-5, false),
+        ] {
+            let bar = make_cylinder([4.0 + past, 6.0, 1.0], 1.0, 38.0).unwrap();
+            let kept = session::run("held", |k| {
+                let (a, b) = (union.lock(), bar.lock());
+                let held = Held::of(k, &[&a, &b], Expect::SOLID)?;
+                let result = brep_copy(k, &a)?;
+                let done = held.refute(k, Done::Body(Box::new(result), None))?;
+                Ok(Some(matches!(done, Done::Body(..))))
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(kept, stands, "{name}, {past} past");
+        }
     }
 }

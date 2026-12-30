@@ -47,6 +47,7 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
             }
         }
         LinkSource::Body { body } => name(body),
+        LinkSource::FeatureBodies { feature } => name(&app.session.doc.feature_label(*feature)),
         LinkSource::Vertex { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.vertex_named").to_string()
@@ -212,6 +213,7 @@ fn act(app: &mut SolveApp, sketch: u64, entry: Entry, (eye, clicked, secondary):
         let _ = app.run("sketch.link_visibility", json!({"sketch":sketch,"link":entry.link,"visible":entry.hidden}));
     } else if clicked {
         let items = if app.session.active_sketch == Some(sketch) { entry.members } else { vec![Sel::Feature { id: sketch }] };
+        crate::browser::let_go_of_picks(app);
         let _ = app.run("select.set", json!({"items":items}));
     }
     if let Some(at) = secondary {
