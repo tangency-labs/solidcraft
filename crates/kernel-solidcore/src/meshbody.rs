@@ -632,14 +632,15 @@ mod cut_tests {
     /// which side of the loop it is.
     #[test]
     fn the_cut_of_a_round_mesh_is_filled_where_its_points_lie_in_a_row() {
+        use cad_geom::det::DetMath;
         const N: u32 = 12;
         let angle = |i: u32, shift: f64| std::f64::consts::TAU * (f64::from(i) + shift) / f64::from(N);
         let (mut points, mut triangles) = (Vec::new(), Vec::new());
         for i in 0..N {
             for j in 0..N {
                 let (a, b) = (angle(i, 0.0), angle(j, 0.37));
-                let r = 40.0 + 15.0 * b.cos();
-                points.push(Vec3::from([r * a.cos(), r * a.sin(), 15.0 * b.sin()].map(|x| f64::from(x as f32))));
+                let r = 40.0 + 15.0 * b.det_cos();
+                points.push(Vec3::from([r * a.det_cos(), r * a.det_sin(), 15.0 * b.det_sin()].map(|x| f64::from(x as f32))));
                 let at = |i: u32, j: u32| (i % N) * N + j % N;
                 triangles.extend([[at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)]]);
             }
