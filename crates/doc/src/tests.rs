@@ -3052,6 +3052,81 @@ fn moved_and_split(early: bool) -> (Document, u64, u64) {
     (doc, peg, split)
 }
 
+/// A profile picked by its number in a design saved before 0.62 stays the one it was: a circle on
+/// the middle of a face's lower side cuts the half inside the face, as 0.61 built it, and not the
+/// half below it (#16276). A design saved since keeps the numbers it has.
+#[test]
+fn profile_numbers_of_designs_before_0_62_mean_what_they_did() {
+    use serde_json::json;
+    let sketch: serde_json::Value = serde_json::from_str(r#"{"constraints":[],"counters":{"c":1,"j":1,"k":3,"l":4,"p":5},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"},{"a":1,"b":3,"construction":false,"id":"l2","type":"line"},{"a":2,"b":4,"construction":false,"id":"l3","type":"line"},{"a":3,"b":4,"construction":false,"id":"l4","type":"line"},{"c":6,"construction":false,"id":"c1","r":1.25,"type":"circle"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":true,"id":"p1","pos":[7.100000000000528,2.0]},{"fixed":true,"id":"p2","pos":[7.100000000000528,10.0]},{"fixed":true,"id":"p3","pos":[-6.949999999996385,2.0]},{"fixed":true,"id":"p4","pos":[-6.949999999996385,10.0]},{"fixed":false,"id":"p5","pos":[0.07500000000207141,2.0]},{"fixed":false,"id":"c1.center","pos":[0.07500000000207141,2.0]}]}"#).unwrap();
+    let read = |format: &str| {
+        let mut doc = Document::new("halves");
+        add_in(&mut doc, 0, "Sketch", json!({"type": "sketch", "plane": {"type": "origin", "name": "XY"}, "sketch": sketch.clone()}));
+        let sk = doc.find_feature("Sketch").unwrap().id;
+        let extent = json!({"convention": "total_distance", "direction": "positive", "distance": "2"});
+        add_in(
+            &mut doc,
+            0,
+            "One",
+            json!({"type": "extrude", "sketch": sk, "profiles": {"type": "indices", "indices": [1]}, "extent": extent.clone(), "operation": "new_body"}),
+        );
+        let picks = json!({"type": "mixed", "picks": [{"type": "indices", "indices": [0, 2]}, {"type": "points", "points": [[5.0, 8.0]]}]});
+        add_in(&mut doc, 0, "Mixed", json!({"type": "extrude", "sketch": sk, "profiles": picks, "extent": extent, "operation": "new_body"}));
+        let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+        file["format"] = json!(format);
+        file.as_object_mut().unwrap().remove("format_pending");
+        let doc = crate::format::read(&file.to_string()).unwrap();
+        // Saved and read again, the numbers stay.
+        let again = crate::format::read(&doc.to_json()).unwrap();
+        assert_eq!(doc.to_json(), again.to_json());
+        doc
+    };
+    let picks = |doc: &Document| -> Vec<serde_json::Value> {
+        ["One", "Mixed"].iter().map(|n| serde_json::to_value(doc.find_feature(n).unwrap().kind.profile_sels()[0].1).unwrap()).collect()
+    };
+    // 0.61.0 wrote format 88, 0.62.0 format 89.
+    let (old, new) = (picks(&read("solidcraft/88")), picks(&read("solidcraft/89")));
+    assert_eq!((&old[0]["indices"], &old[1]["picks"][0]["indices"]), (&json!([2]), &json!([0, 1])));
+    assert_eq!((&new[0]["indices"], &new[1]["picks"][0]["indices"]), (&json!([1]), &json!([0, 2])));
+
+    let mut doc = read("solidcraft/88");
+    let mixed = doc.find_feature("Mixed").unwrap().id;
+    doc.features.retain(|f| f.id != mixed);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let body = &model.state().bodies[0].body;
+    let bounds = body.exact_bounds().unwrap();
+    assert!((bounds.min.y - 2.0).abs() < 1e-6 && (bounds.max.y - 3.25).abs() < 1e-6, "{bounds:?}");
+}
+
+/// An extrude of every profile makes its bodies in the order of the list: a row of equal circles
+/// crossed by one line comes out as it was drawn, in an older design too (#16276).
+#[test]
+fn bodies_of_equal_circles_in_a_row_come_in_the_order_they_were_drawn() {
+    use serde_json::json;
+    let centres = [0.0, 27.5, 55.0, 82.5, 110.0];
+    let mut sketch = solidcraft_sketch::Sketch::new();
+    sketch.add_line(Vec2::new(-20.0, -40.0), Vec2::new(130.0, -40.0), None, None, None).unwrap();
+    for x in centres {
+        sketch.add_circle(Vec2::new(x, -40.0), 10.0, None, None).unwrap();
+    }
+    let mut doc = Document::new("row");
+    add_in(&mut doc, 0, "Sketch", json!({"type": "sketch", "plane": {"type": "origin", "name": "XY"}, "sketch": sketch}));
+    let sk = doc.find_feature("Sketch").unwrap().id;
+    let extent = json!({"convention": "total_distance", "direction": "positive", "distance": "2"});
+    add_in(&mut doc, 0, "All", json!({"type": "extrude", "sketch": sk, "profiles": {"type": "all"}, "extent": extent, "operation": "new_body"}));
+    let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    file["format"] = json!("solidcraft/88");
+    file.as_object_mut().unwrap().remove("format_pending");
+    for doc in [&doc, &crate::format::read(&file.to_string()).unwrap()] {
+        let mut model = Model::new();
+        model.evaluate(doc);
+        let state = model.state();
+        let row: Vec<f64> = state.bodies.iter().map(|b| b.body.exact_bounds().unwrap()).map(|b| (b.min.x + b.max.x).round() / 2.0).collect();
+        assert_eq!(row, centres);
+    }
+}
+
 /// Only what can be past the limit is marked, and only in a design saved before.
 #[test]
 fn only_older_designs_past_the_naming_limit_read_numbers_for_their_pieces() {

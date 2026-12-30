@@ -5879,15 +5879,6 @@ fn copies_chained_blend(doc: &Document, features: &[FeatureId]) -> bool {
     false
 }
 
-/// Whether a selection picks a profile by its number in the sketch's list.
-fn names_profiles_by_number(sel: &ProfileSel) -> bool {
-    match sel {
-        ProfileSel::Indices { indices } => !indices.is_empty(),
-        ProfileSel::Mixed { picks } => picks.iter().any(|pick| matches!(pick, ProfileSel::Indices { .. })),
-        _ => false,
-    }
-}
-
 fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, Value>, rolled_back: bool, steps: &ImportDigests) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     prev.hash(&mut h);
@@ -6400,11 +6391,6 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // left the flange lying on the plate beside it in the flat: they rebuild once, so a design
         // that comes out differently says so.
         "sheet-relief-along-a-slant".hash(&mut h);
-    }
-    if f.kind.profile_sels().iter().any(|(_, sel)| names_profiles_by_number(sel)) {
-        // Saved features on profiles picked by number predating the numbers of equal halves put
-        // back as up to 0.61 (#16276) rebuild once.
-        "profile-numbers-as-saved-16276".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetRecognize { .. }) {
         // Saved sheet-metal recognitions predating profile areas and centres summed about a

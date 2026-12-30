@@ -698,6 +698,7 @@ pub fn read(s: &str) -> Result<Document> {
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
+        renumber_profiles(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -719,6 +720,7 @@ pub fn read(s: &str) -> Result<Document> {
     keep_mesh_centres(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
+    renumber_profiles(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1264,6 +1266,58 @@ const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
 fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
         crate::project::mark_sampled_sections(d, version);
+    }
+}
+
+/// The first change of 0.62.0 made after the areas of profiles were summed about a point of their
+/// loop (#29898), which saved nothing and has no change of its own.
+const PROFILES_LISTED_AS_NOW: &str = "extrude-to-sketch-point";
+
+/// Give each profile that a feature of `d` picks by its number the number it has today, for a design
+/// just read from before then: profiles of equal size could stand in another order in the list
+/// ([`solidcraft_sketch::profile_numbers_up_to_0_61`]), and the feature took the other one (#16276).
+fn renumber_profiles(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, PROFILES_LISTED_AS_NOW) {
+        return;
+    }
+    fn by_number(pick: &crate::ProfileSel) -> bool {
+        match pick {
+            crate::ProfileSel::Indices { indices } => !indices.is_empty(),
+            crate::ProfileSel::Mixed { picks } => picks.iter().any(by_number),
+            _ => false,
+        }
+    }
+    fn renumber(pick: &mut crate::ProfileSel, now: &[usize]) {
+        match pick {
+            crate::ProfileSel::Indices { indices } => indices.iter_mut().for_each(|n| *n = now.get(*n).copied().unwrap_or(*n)),
+            crate::ProfileSel::Mixed { picks } => picks.iter_mut().for_each(|pick| renumber(pick, now)),
+            _ => {}
+        }
+    }
+    // `profile_sels_mut` leaves out thin extrudes, whose wall can follow the picked profiles' outline.
+    fn picks(kind: &mut crate::FeatureKind) -> Vec<(u64, &mut crate::ProfileSel)> {
+        match kind {
+            crate::FeatureKind::Extrude { sketch, profiles, thin: Some(_), .. } => vec![(sketch.0, profiles)],
+            kind => kind.profile_sels_mut(),
+        }
+    }
+    let mut picked = std::collections::BTreeSet::new();
+    for f in &mut d.features {
+        picked.extend(picks(&mut f.kind).into_iter().filter(|(_, pick)| by_number(pick)).map(|(sketch, _)| sketch));
+    }
+    let numbers: std::collections::BTreeMap<u64, Vec<usize>> = d
+        .features
+        .iter()
+        .filter(|f| picked.contains(&f.id))
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, solidcraft_sketch::profile_numbers_up_to_0_61(sketch))),
+            _ => None,
+        })
+        .collect();
+    for (sketch, pick) in d.features.iter_mut().flat_map(|f| picks(&mut f.kind)) {
+        if let Some(now) = numbers.get(&sketch) {
+            renumber(pick, now);
+        }
     }
 }
 
