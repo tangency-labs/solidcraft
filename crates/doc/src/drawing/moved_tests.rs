@@ -135,7 +135,7 @@ fn every_kind_of_reference_gives_its_body_and_its_path() {
     for runs in [LineEnds::Points { a: point("e"), b: point("f") }, LineEnds::Between { a: edge("e"), b: edge("f") }] {
         d.centre_lines.add([Arc::new(CentreLine { id: id(), view, runs, overshoot_mm: 2.0, end_overshoot_mm: None })]);
     }
-    d.centre_circles.add([Arc::new(CentreCircle { id: id(), view, holes: vec![edge("e"), edge("f")], overshoot_mm: 2.0 })]);
+    d.centre_circles.add([Arc::new(CentreCircle { id: id(), view, holes: vec![edge("e"), edge("f")], overshoot_mm: 2.0, from_centre: false })]);
     for anchor in anchors() {
         d.notes.add([Arc::new(Note {
             id: id(),
@@ -161,6 +161,7 @@ fn every_kind_of_reference_gives_its_body_and_its_path() {
             at,
             characteristic: Characteristic::Position,
             zone: Zone { value_mm: 0.1, shape: ZoneShape::Width, material: None, projected_height_mm: None },
+            tolerance_text: String::new(),
             datums: Vec::new(),
         })]);
         d.datum_features.add([Arc::new(DatumFeature { id: id(), view, controls: controls.clone(), at, letters: "A".into() })]);
