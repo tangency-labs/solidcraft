@@ -216,16 +216,16 @@ pub(super) struct DetailEdit {
 }
 
 #[derive(Clone, PartialEq)]
-struct RegionRows {
-    circle: bool,
+pub(super) struct RegionRows {
+    pub(super) circle: bool,
     /// The centre's X and Y.
-    centre: [String; 2],
+    pub(super) centre: [String; 2],
     /// A circle's radius (twice: the second unused), or a rectangle's width and height.
-    size: [String; 2],
+    pub(super) size: [String; 2],
 }
 
 impl RegionRows {
-    fn of(boundary: DetailBoundary) -> RegionRows {
+    pub(super) fn of(boundary: DetailBoundary) -> RegionRows {
         let (circle, centre, size) = match boundary {
             DetailBoundary::Circle { centre, radius } => (true, centre, [radius, radius]),
             DetailBoundary::Rectangle { min, max } => (false, [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], [max[0] - min[0], max[1] - min[1]]),
@@ -238,7 +238,7 @@ impl RegionRows {
 
     /// The region as typed; none while a number doesn't read or the region isn't one
     /// ([`DetailBoundary::geometry`], the rule `drawing.view.edit` keeps).
-    fn boundary(&self) -> Option<DetailBoundary> {
+    pub(super) fn boundary(&self) -> Option<DetailBoundary> {
         let [x, y] = [parse_number(&self.centre[0])?, parse_number(&self.centre[1])?];
         let [a, b] = [parse_number(&self.size[0])?, parse_number(&self.size[1])?];
         let typed = if self.circle {

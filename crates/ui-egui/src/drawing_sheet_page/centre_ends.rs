@@ -44,7 +44,9 @@ impl Ends {
         }
         // The engine lists the ends in the record's order, so each pairs with its own length.
         let state = sheet.centres.iter().find(|state| state.object == object).filter(|state| state.ends.len() == lengths.len())?;
-        let ends = state.ends.iter().copied().zip(lengths).map(|(end, length)| (end, length, length)).collect();
+        // A cropped section draws no grip where the crop leaves the end out.
+        let drawn = state.ends.iter().copied().zip(lengths).filter(|(end, _)| state.shows(end.end_mm));
+        let ends = drawn.map(|(end, length)| (end, length, length)).collect();
         Some(Ends { object, kind: state.kind, ends, dragged: None })
     }
 

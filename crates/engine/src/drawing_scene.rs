@@ -446,6 +446,16 @@ pub struct CentreState {
     /// A pitch circle's radial lines, each one's unit way out from the circle's centre, in its
     /// holes' order: what names the hole of a radial piece once gaps are cut. Empty for the others.
     pub rays: Vec<Vec2>,
+    /// The window of its detail or cropped view, which cuts what is drawn but not the ends: one
+    /// outside it isn't on the sheet ([`CentreState::shows`]).
+    pub window: Option<Shape>,
+}
+
+impl CentreState {
+    /// Whether its view draws the place `p` of it on the sheet.
+    pub fn shows(&self, p: Vec2) -> bool {
+        self.window.is_none_or(|window| window.contains(p))
+    }
 }
 
 /// One revision tag on a sheet: whether it is in the scene, with why not, or why its text is left out.
@@ -1222,7 +1232,8 @@ pub fn centre_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> R
     {
         let point_of = |(end, past): (&CentreEnd, f64)| circle_points::moved_along(end.from_mm, end.end_mm, -past);
         let near = state.ends.iter().zip(record.ends()).map(point_of).enumerate().filter_map(|(i, p)| Some((i, p?)));
-        if let Some((i, point)) = near.filter(|(_, p)| p.dist(point_mm) <= band_mm).min_by(|x, y| x.1.dist(point_mm).total_cmp(&y.1.dist(point_mm)))
+        if let Some((i, point)) =
+            near.filter(|(_, p)| p.dist(point_mm) <= band_mm && state.shows(*p)).min_by(|x, y| x.1.dist(point_mm).total_cmp(&y.1.dist(point_mm)))
             && let Ok(end) = u8::try_from(i)
         {
             object = CentreObject::LineEnd(line, end);
@@ -1787,8 +1798,8 @@ fn built_sheet(
     marks.sort_by_key(|mark| (matches!(mark.kind, ObjectKind::CentreLine), mark.object));
     let local_marks = marks.clone();
     for mark in &mut marks {
-        if let (Some(group), Some((_, centre))) = (&mark.group, assembly.placed.get(&mark.view)) {
-            mark.group = Some(moved(group, *centre));
+        if let Some((_, centre)) = assembly.placed.get(&mark.view) {
+            mark.move_by(*centre);
         }
     }
     assembly.add_text_obstacles(s, drawing, &marks, &texts, &labels);
@@ -2576,8 +2587,8 @@ fn draw(
         let lines = crate::drawing_view::lines(from, set, &frame, &phantom, &PreparedBodies::default(), CMD)?;
         Ok(crate::drawing_view::phantom_items(&lines, view.pens()))
     };
-    // A detail view shows only its region: its boundary is the region's.
-    let around = view.detail.map_or(around, |region| region.shape().bounds());
+    // A detail or cropped view shows only its region: its boundary is the region's.
+    let around = view.region().map_or(around, |region| region.shape().bounds());
     let lines = frame.boundary(&around).map_err(|e| bad(CMD, e.to_string())).and_then(|rect| {
         // A section of its cut faces alone draws their outlines and nothing behind them.
         let alone = view.cut.as_ref().filter(|cut| cut.faces_only.is_some());
@@ -2626,9 +2637,9 @@ fn draw(
                 group.items.push(item);
                 drew.push(None);
             }
-            // A detail view's lines are cut to its window, each line on its own, so each part keeps
+            // A detail or cropped view's lines are cut to its window, each line on its own, so each part keeps
             // the line's owner. Its pictures carry the window, and each writer cuts their pixels.
-            let window = view.detail.map(|region| crate::drawing_view::detail_window(&region, &frame));
+            let window = view.region().map(|region| crate::drawing_view::detail_window(&region, &frame));
             let (mut group, mut drew) = match &window {
                 Some(window) => match cut_to_window(&group, &drew, window) {
                     Ok(cut) => cut,
@@ -2710,7 +2721,7 @@ fn draw(
                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
             // These paths have not been clipped to a detail or shortened at a break.
-            let covered_edges = if request.hidden && view.cut.is_none() && view.detail.is_none() && view.breaks.is_none() {
+            let covered_edges = if request.hidden && view.cut.is_none() && view.region().is_none() && view.breaks.is_none() {
                 lines.made.covered_edges
             } else {
                 Vec::new()
@@ -6196,7 +6207,7 @@ fn provider_marks(
             s.drawing_scenes.views.get(view).map_or_else(Vec::new, |entry| entry.marks.clone())
         };
         groups.extend(local.into_iter().filter(|mark| owner(mark.object) == Some(*view)).map(|mut mark| {
-            mark.group = mark.group.as_ref().map(|group| moved(group, *centre));
+            mark.move_by(*centre);
             mark
         }));
     }

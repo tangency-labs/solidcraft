@@ -2008,6 +2008,81 @@ fn edit_view_applies_thin_section_hatching_in_one_undo_step() {
     assert_eq!(saved(&h), Some(false));
 }
 
+/// Edit View crops a section view to a circle or a rectangle (#33382), starting from the middle of the
+/// view, and Whole view takes the crop off, each Apply one undo step. No other view offers it.
+#[test]
+fn edit_view_crops_a_section_view() {
+    use solidcraft_engine::doc::drawing::view::DetailBoundary;
+    let (mut h, front) = plate_sheet();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
+    let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
+    let view = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let saved = |h: &Harness| h.app.session.drawing("test").unwrap().section_crop(view);
+    let choose = |h: &mut Harness, name: &str| {
+        h.step(&json!({"click": {"handle": "drawing:edit:crop"}})).unwrap();
+        h.frames(2);
+        let row = h.widget(name).unwrap();
+        h.step(&json!({"click": row})).unwrap();
+        h.frames(2);
+    };
+    let apply = |h: &mut Harness| {
+        let apply = h.widget("Apply").unwrap();
+        h.step(&json!({"click": apply})).unwrap();
+        settle(h);
+    };
+    crate::drawing_workspace::edit_object(&mut h.app, "view", solidcraft_engine::doc::ids::decode(&front).unwrap());
+    h.frames(4);
+    assert!(h.widget("Whole view").is_none(), "a base view isn't cropped");
+    crate::drawing_workspace::edit_object(&mut h.app, "view", view);
+    h.frames(4);
+    choose(&mut h, "Circle");
+    assert_eq!(saved(&h), None, "nothing is saved before Apply");
+    let undo = h.app.session.undo.len();
+    apply(&mut h);
+    let circle = saved(&h).unwrap();
+    assert!(matches!(circle.region, DetailBoundary::Circle { .. }) && !circle.border, "{circle:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    choose(&mut h, "Rectangle");
+    let border = h.widget("Border").unwrap();
+    h.step(&json!({"click": border})).unwrap();
+    h.frames(2);
+    apply(&mut h);
+    let rectangle = saved(&h).unwrap();
+    assert!(matches!(rectangle.region, DetailBoundary::Rectangle { .. }) && rectangle.border, "{rectangle:?}");
+    choose(&mut h, "Whole view");
+    apply(&mut h);
+    assert_eq!(saved(&h), None);
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(saved(&h), Some(rectangle));
+}
+
+/// A selected centre line on a section view has a grip at each end, and only at the ends its crop
+/// shows (#33382), never where the crop cuts the stroke.
+#[test]
+fn a_cropped_section_shows_only_the_grips_of_the_ends_inside() {
+    let (mut h, front) = plate_sheet();
+    let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
+    let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap()["view"].clone();
+    let extents = h.app.run("drawing.view.inspect", json!({"view": section})).unwrap()["extents"].clone();
+    let at = |end: &str, axis: usize| extents[end][axis].as_f64().unwrap();
+    let line = h.app.run("drawing.center_line.add", json!({"view": section, "a": [100, 0, 0], "b": [100, 80, 0], "overshoot_mm": 1.0})).unwrap();
+    let object = solidcraft_engine::doc::ids::decode(line["line"].as_str().unwrap()).unwrap();
+    let grips = |h: &mut Harness| {
+        settle(h);
+        let drawing = h.app.session.drawing("test").unwrap().id;
+        h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing, object }];
+        h.frames(3);
+        ["centre_end_a", "centre_end_b"].map(|grip| crate::scenario::handle_at(grip).is_some())
+    };
+    assert_eq!(grips(&mut h), [true, true]);
+    let middle = (at("min", 0) + at("max", 0)) * 0.5;
+    let crop = json!({"rectangle": {"min": [at("min", 0) - 5.0, at("min", 1) - 5.0], "max": [middle, at("max", 1) + 5.0]}});
+    h.app.run("drawing.view.edit", json!({"view": section, "set": {"crop": crop}})).unwrap();
+    let left = grips(&mut h);
+    assert!(left[0] != left[1], "one end is inside: {left:?}");
+}
+
 /// The Edit View card reads a scale typed as one number or a fraction (#29971): `3` applies as 3:1
 /// and `1/4` as 1:4. Text it can't read says how to write a scale, where Apply was only greyed out.
 #[test]
