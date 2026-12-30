@@ -14,6 +14,9 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
+//! An island on a face the round's faces run on into smoothly, as far as its band reaches, is
+//! watched too: the round rolls on over that face ([`islands_rolled_onto`], solidcraft#38739).
+//!
 //! A round of concave edges watches a solid boss by more probes round its far face's own rim, on
 //! it and a little inside, since it can cover the middle of a short boss and not its far side
 //! (solidcraft#36825). Such a round only adds material, so where one of those reads outside
@@ -34,7 +37,8 @@
 use std::cell::Cell;
 
 use solidcore::blend::band_islands::{
-    chord_radius, holds_more, islands_in_band, left_open, BandIsland,
+    chord_radius, holds_more, islands_in_band, islands_rolled_onto, left_open,
+    may_roll_onto_islands, BandIsland,
 };
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -359,7 +363,7 @@ pub(super) fn round_over(
                 faces
                     .iter()
                     .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
-            })
+            }) || may_roll_onto_islands(b, e).unwrap_or(false)
         })
     });
     if !inner {
@@ -399,7 +403,8 @@ pub(super) fn round_over(
         let concave = picked
             .iter()
             .all(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false));
-        let found = islands_in_band(k, b, &picked)?;
+        let mut found = islands_in_band(k, b, &picked)?;
+        found.extend(islands_rolled_onto(k, b, &picked, &found)?);
         Ok((!found.is_empty()).then_some((found, concave)))
     });
     let (islands, concave) = match islands {

@@ -170,6 +170,37 @@ limits: **Explicit** is a plane curve and has no z(t). Editing a curve between t
 kinds (giving it a z(t), or setting **Form** back to **Explicit**) makes it a new curve, so a
 sketch tool that names it must be pointed at the new one.
 
+## Polar, cylindrical and spherical coordinates
+
+Some curves are easier to describe by *how far out* and *which way round* than by x and y. With
+**Form** on **Parametric**, **Coordinates** says what the rules give. It starts on **Cartesian**,
+which is x, y and z as above.
+
+On a plane sketch the other choice is **Polar**, with two rules: **rho(t)**, the distance from the
+origin, and **phi(t)**, the angle from the x axis:
+
+| Rule in **rho(t)** | Rule in **phi(t)** | Start | End | What you get |
+|---|---|---|---|---|
+| `20` | `t` | `0` | `360` | a circle of radius 20 |
+| `t / 36` | `t` | `0` | `720` | a spiral, two turns |
+| `20 + 4 * cos(6 * t)` | `t` | `0` | `360` | the flower above |
+
+With **3D Sketch** on there are two more kinds:
+
+| **Coordinates** | First rule | Second rule | Third rule |
+|---|---|---|---|
+| **Cylindrical** | **rho(t)**, the distance from the z axis | **phi(t)**, the angle about it from the x axis | **z(t)**, the height |
+| **Spherical** | **r(t)**, the distance from the origin | **theta(t)**, the angle from the z axis | **phi(t)**, the angle about it from the x axis |
+
+A helix is `20`, `t` and `t / 60` in cylindrical coordinates, from `0` to `1080`. A line that winds
+down a ball from its top to its bottom is `20`, `t / 20` and `t` in spherical ones, from `0` to
+`3600`: theta goes from 0 at the top to 180 at the bottom. Leave **z(t)** empty and a cylindrical
+curve stays on the sketch plane; spherical coordinates need all three rules.
+
+An angle rule without a unit is read as in `sin()`: in degrees for a new curve. Write `t rad` when
+the clock counts radians. A curve in these coordinates needs a build that knows them: an older one
+leaves its sketch unread.
+
 ## Changing a curve
 
 Right-click the curve and choose **Edit Equation Curve**. The same window opens with the rules
@@ -198,5 +229,7 @@ another), up to 500. Its points are fixed, so other curves can start at its ends
 a rule uses changes, the points follow. With a `z` formula the curve is a 3D sketch curve (a
 `wires` entry of the sketch) drawn through the same number of fit points, and the 3D sketch
 option must be on. Giving `z` turns a plane curve into a 3D one and `explicit: true` turns it
-back: each is a new curve, whose id the reply names. The pictures on this page come from the
+back: each is a new curve, whose id the reply names. `coordinates` is
+`"cartesian"`, `"cylindrical"` or `"spherical"`; the three formulas stay in `x`, `y` and `z`, in the
+order of the table above, and polar coordinates are cylindrical ones without `z`. The pictures on this page come from the
 scripts in `docs/book/scripts/equation-*.json`.

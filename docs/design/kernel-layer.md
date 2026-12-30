@@ -217,7 +217,7 @@ They include tests and `use` lines, so they show how far each item reaches, not 
 | Transform | `transform_matrix` 49, `transform` 5, `place_matrix` 4 | doc, engine, io |
 | Blends | `fillet` 4, `fillet_*` variants 14, `chamfer_*` 5, `blend_edges` 5, `tangent_chain*` 5, fit notes 20 | doc, engine, ui |
 | Offset family | `offset_faces` 6, `shell` 1, `thicken` 1, `draft` 2, `draft_corners` 3, `offset_surface` 3 | doc |
-| Surfaces | `extend_surface` 4, `boundary_*` 5, `patch_*` 3, `ruled_surface_with` 1, `stitch`/`sew` 4, `untrim` 1, `match_surface` 1, `fair_faces` 1 | doc, engine |
+| Surfaces | `extend_surface` 4, `boundary_*` 5, `patch_*` 3, `ruled_surface_noted` 1, `stitch`/`sew` 4, `untrim` 1, `match_surface` 1, `fair_faces` 1 | doc, engine |
 | Direct edit | `delete_faces`, `remove_faces`, `copy_faces`, `reverse_faces`, `repair` 2 | doc |
 | Queries | `measure` 375, `PointClass` 212, `measure_mass` 29, `face_surface` 57, `edge_circle` 17, `cylinder_face_at` 16, `body_distance` 6, `edge_distance` 9, continuity 40+, combs 6 | everywhere |
 | Display | `MeshTolerance` 154, `mesh_body` 20, `Paint` 12, and `Body::mesh*` | doc, io, engine, ui, gpu |
@@ -697,6 +697,25 @@ lazy, so a body another kernel made exports it only when something asks for it.
   (`crates/kernel`, `held_kernel::holds_all`); the adapter makes and keeps the import and
   renumbers through it (`adopt::import`). One operation at a time is measured this way with
   `cargo xtask naming-corpus --kernel loopback --route fillet=loopback`.
+- **A kernel that reads no record is handed the body in the neutral model.** Where
+  `HeldKernel::import` answers `None`, the adapter has the body written in the model by the kernel
+  that holds it, and `HeldKernel::from_neutral` reads it (`kernel-solidcore`'s `crossing`). The ids
+  that cross with it number the faces and edges, one to one as for a record: a body with a face or
+  an edge in pieces, joined to another or gone is refused, and solidcore runs the operation,
+  counted. What did not cross whole is kept with the import (`Import::not_kept`) and logged. A
+  hand-over that was stopped is made again by the next operation; one that failed is not. A kernel
+  that reads neither is asked once per body, after the body was written. The record stays the first
+  choice as long as a kernel reads it.
+- **A kernel that gives no record writes its body in the neutral model.** Where `HeldBody::export`
+  answers `BackendError::Unsupported`, solidcore reads what `HeldBody::to_neutral` writes, the first
+  time something asks for the body's record (`crossing::record_of`). The body was numbered by its
+  kernel's topology, and its history and names use those numbers. A kernel may write the model in any
+  order, so the record is put in the topology's (`own_order::in_own_order`), by the ids that cross
+  with the faces and edges; the vertices follow from the edges. A record that is put together
+  otherwise is refused with the reason. An edge of no length (a sphere's pole, a cone's tip) has no
+  number: a record has no such edge, so a kernel that keeps one leaves it out of the topology, the
+  history and the mesh it gives. What did not cross whole is kept (`adopt::record_not_kept`) and
+  logged. An export that failed in any other way is a failure as before: the model is not tried.
 
 ### Exact bodies: crossing in memory
 
@@ -724,6 +743,118 @@ the way, and keeps the pcurves the kernel holds instead of fitting them again.
   left is fitting the pcurves of helices on the core's cylinder, which has no closed form on the
   cylinder's NURBS form, on either path.
 - The OCCT adapter still crosses by STEP; moving it onto exact bodies is its own change.
+
+### The neutral model: what a face is, beside its net
+
+Bodies also cross in scx's neutral model (`solidcraft_kernel_api::neutral`, the
+`scx-cadir-model` crate; the adapter's side is `kernel-solidcore/src/neutral`). It carries what
+both kernels have in common. A face that is more than its net has both in the model: the net, and
+a definition made from other surfaces and curves of the model.
+
+| Face | What crosses beside its net |
+|---|---|
+| Round, constant or varying, circular or G2 to G4 | both supports and the side of each it is on, where its section meets them, the spine, the radius or its law along the spine, the order and fullness of the section |
+| Chamfer | the same with a straight section: its two offsets, or its setbacks, and the sizes it was asked by |
+| Offset | the surface and the signed distance along its natural normal |
+| Ball patch | centre and radius |
+| Screw wall (a thread's flank, a coil's side) | the profile, axis, pitch, taper and stations |
+
+- **A radius law goes by the spine's parameter.** The ball at the spine's parameter t has the
+  law's value at that same t, whatever the law's shape: it is not even along the length. The law
+  and the spine cross together with their parameters as stored. The surface is the envelope of the
+  balls (`Stations::RollingBall`); one swept by their great circles is refused by name.
+- **A bound is stated as proved only where the kernel proved it for what is stated.** A round whose
+  two sizes the kernel works out a rounding apart crosses with one size, and its bound is then an
+  estimate (`ClaimBasis::Estimated`). So is the bound of a round another one is made from: the
+  record does not say it was proved. A screw wall is proved again as it is written, with half
+  angles that are half its spans' widths, as the model has them.
+- **A support may itself be a round by its definition**, three deep, as in the record.
+- **The bits cross.** A net's points are written multiplied by their weights, as the record keeps
+  them, so the bound beside a definition is still about the net the reader has.
+- **A definition read is a claim until it is proved.** The adapter makes the record's own
+  definition from it, and the kernel certifies the face's net against that before the face gets
+  it, whatever "Certify geometry" says. A screw wall, which the kernel only labels, is bounded
+  over the whole of its net by the Bernstein coefficients of the difference, never by samples. A
+  ball patch's net and edges must have the kernel's certificate, because the kernel keeps the net
+  without a word where they do not. A net said to be a line, circle or ellipse is bounded the same
+  way and must be proved to run along it one way, and no more than once round. Two breaks of a
+  definition too close together to be told apart in the net cost it. A definition that fails, or that says too little for
+  solidcore, leaves the face on its net, and the reason comes back with the body
+  (`HandedOver::not_kept`). It is never replaced by a guess.
+- **The reader's tolerance is its own.** A net is taken for its definition within 0.001 mm (a
+  screw wall within a ten-thousandth of its pitch where that is more, up to 0.01 mm, as solidcore
+  builds one). A round, a chamfer or an offset is proved within the bound the model states where
+  that is tighter. A tighter bound on a screw wall or a ball asks for no more: those are proved by
+  what they are measured to be. That holds again after a placement.
+- **The bound on a body read is the reader's own.** For a screw wall it is the larger of the
+  sender's and the one the reader has just proved, and for an offset that was placed it is one
+  proved where the net now is. A placement's rounding is added to the others. What the sender
+  claimed, and on what grounds, stays in the model as it came and is not changed to match.
+- **Each round another is made from is proved on its own net.** If it is lost, what is made from it
+  is lost too, and the reason names it. A wall past its profile's range is refused.
+- **A definition is stated for the whole of its net.** Over the net's whole range along the spine,
+  taken through the map, the spine and the law are defined, and each support is defined where the
+  section meets it. A closed curve or a surface direction that is periodic is defined everywhere;
+  one is closed by its own ends, its weights included, not by where it is, and what is not known
+  of its gap counts as a gap. A closed spine is never made longer: past its ends by anything at
+  all, it and its law are taken the one turn round they have, by the writer and the reader alike,
+  or the definition is lost. What else is short by a rounding stands only where going on over it is
+  proved to stay within what a section is solved to and over 0.
+  Where that fails the definition is lost by name; the net still builds the face. The spine's ends
+  are not the edge's ends; the face's trims say what is used. solidcore goes on past those ends by
+  itself, so the writer makes the last pieces longer (the same polynomials, with no new knot) and
+  has the kernel prove the net against the result before it writes it. It never does that to a
+  freeform support, or where a weight or a radius is not seen to stay over 0.
+- **A section stays on its supports between the places it is solved at, too.** The kernel's proof of
+  a net carries a support's polynomial pieces on past their ends, and does not say that a foot
+  stayed on them. So for every rolled round written or read, and each it is made from, the kernel's
+  own enclosure of the solved feet over the whole of a part of the spine is held to the piece of the
+  support that proof takes there, for every part of what the net runs over, to its very ends. The
+  stated feet are where a solve starts and shorten nothing. Where that is not seen, a part is
+  halved, up to a limit on the halvings of one round; what is still not seen loses the definition by
+  name, and the net builds the face. The boxes have to be of the very solution the proof is of,
+  which is proved and not judged by how near two solved feet are. solidcore hands out the pieces its
+  proof took and the box in which each was proved to have one solution. The feet are followed where
+  that proof was run, which moves the round and so rounds its numbers. Where two parts meet, at the
+  stations, and in every piece of the proof however short, one enclosed solution has to lie inside
+  both boxes; without that the definition is lost by name. So a net has to be proved again before
+  its round is written, and by pieces, also where solidcore has a closed form for it. The knots of
+  the spine and of the radius under the net have to be stations. solidcore's own law may have one a
+  rounding from its station (0 for -8e-17), so the writer puts such a knot, off by no more than four
+  epsilons times the larger end's magnitude, on the nearest station, writes the law so, and has the
+  kernel prove the net against that law. The reader moves none. An exact round says nothing of its
+  feet and is not asked.
+- **A foot says only where a reader starts to solve.** It may be missing, a line, or on knots of its
+  own. solidcore's record wants both feet on one row of knots, its stations, so the reader takes the
+  stations from the net's knots along the spine, through the map. Each foot starts on the net's own
+  rail at each station, on the support's knot where it is within a rounding of one, or where it is
+  stated if the net has no rail. The rail is the net's line where the map has 0 or 1 across the
+  section, not its edge: a net may run past a foot. One that stops short of a foot that is not
+  stated has no rail there, and the definition is lost by name. A foot stated farther from that rail
+  than the ball is large is on another branch, and costs the definition by name. The kernel then
+  solves from there and proves the net against what it finds, or the definition is lost. Feet that
+  are on the net's stations already are used as they stand, which is how solidcore's own cross.
+  A net with no knot where the spine or the law has one, or where a foot crosses a knot line of its
+  support, loses its definition by name: solidcore's proof wants a station there, and a net knot at
+  each station. Putting the knot into the net on reading would take three things that are not
+  built. The face's own net changes, and the net of a round another is made from, after the face's
+  edges were held to them: the insertion's rounding, weights included, has to go into the edges'
+  tolerances as well as the bound, and to come out again if the definition is lost. A crossing has
+  no stated place: it has to be solved to within 1e-9 of the support's knot, by the kernel, before
+  there are stations to prove from. And each knot put in for one support or law is a station for the
+  other, so the nets of a chain of rounds have to be done from the innermost out. It is
+  worth building for the crossings, once another kernel writes rounds on freeform supports; rounds
+  on planes and cylinders cross no knot line.
+- **A chamfer whose offsets' rounding is over a thousandth of them is refused.** That is a policy
+  for chamfers in very narrow wedges, not a proof of the offsets' signs. The kernel still checks
+  the sides and distances of those let through.
+- **Coverage begins at the record.** A face the record holds on a net alone crosses as a net. What
+  it was made from earlier cannot be recovered or named.
+- **What only one kernel has crosses as its net, named face by face:** a chamfer whose setbacks
+  are held from the edge at each station, a ball that stands off its supports by two sizes, an
+  offset of a round (written, but the kernel does not read its own record of one back), and
+  another kernel's recipes solidcore has no counterpart for. A second kernel's definition is not
+  carried through solidcore and out again.
 
 ### What each backend loses
 
