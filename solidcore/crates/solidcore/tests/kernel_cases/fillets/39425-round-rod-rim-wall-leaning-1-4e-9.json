@@ -1,0 +1,188 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "angle": 6.283185307179586,
+        "cap": true,
+        "direction": [
+          -0.0,
+          -0.0,
+          -1.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "profile": [
+          {
+            "line": {
+              "end": [
+                0.0,
+                -25.000000126,
+                90.0
+              ],
+              "start": [
+                0.0,
+                -25.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                90.0
+              ],
+              "start": [
+                0.0,
+                -25.000000126,
+                90.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                90.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                -25.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 1
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          1.0
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "39425-round-rod-rim-wall-leaning-1-4e-9",
+  "expected": {
+    "body_count": 1,
+    "faces": 4,
+    "method": "The rod is the frustum pi h (R^2 + R T + T^2) / 3 with R = 25, h = 90, T = R + h * 1.4e-09. The rim's round of 1 takes the figure of the rim's corner, the ball's two contacts and its centre, less the ball's sector between them, turned round the axis (Pappus: 2 pi times its first moment), with the wall leaning by atan(1.4e-09).",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "https://github.com/tangency-labs/solidcraft/issues/39425"
+    ],
+    "tolerance": {
+      "abs_mm": 1e-05
+    },
+    "volume_mm3": [
+      176681.179253,
+      176681.179273
+    ],
+    "what": "a 1 mm round of the rim of a revolved rod, 25 mm in radius and 90 high, whose wall leans by 1.4e-09, a sketch's rounding. Whether the end is square to the wall was judged from the cone's apex, 1.8e10 mm away, and the blend was refused"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 5,
+      "faces": 4,
+      "vertices": 3
+    }
+  },
+  "records": "39425-round-rod-rim-wall-leaning-1-4e-9.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b7"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 17996.293831226612,
+      "body_count": 1,
+      "edges": 5,
+      "faces": 4,
+      "vertices": 3,
+      "volume_mm3": 176681.17926267898
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "https://github.com/tangency-labs/solidcraft/issues/39425"
+  ],
+  "traced_ops": [
+    "revolve",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "a 1 mm round of the rim of a revolved rod, 25 mm in radius and 90 high, whose wall leans by 1.4e-09, a sketch's rounding. Whether the end is square to the wall was judged from the cone's apex, 1.8e10 mm away, and the blend was refused",
+  "why_not": []
+}

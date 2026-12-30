@@ -246,7 +246,7 @@ fn patch_within_its_chord(s: &EvalSurface, from: [f64; 2], to: [f64; 2], tol: f6
     let face = poles::Face::new(s.clone(), 0.0);
     let rules = size::Rules::new(tol, 25.0, None);
     let (h, speed) = size::face_size(s, &uv::domain(s), &rules);
-    let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped, inside: &[] };
     let mut stats = PlanStats::default();
     let plan = plan_face(0, "spline", &face, std::slice::from_ref(&border), &[], &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let Ok(Planned::Face(fp)) = plan else { panic!("{what}: no face") };
@@ -709,6 +709,25 @@ fn a_cylinder_wall_on_the_mesh_path_is_shaped() {
     assert_closed(&w, "cylinder");
 }
 
+/// A face keeps the points its shaping added when its boundary takes new nodes and it is meshed
+/// again. Started from its lattice each time, it asked for other sides in every round, and its
+/// neighbours with it: the 0.02 mm rims of this tube took 85,346 triangles, against 62,734
+/// (tangency-labs/solidcraft#4726, a fine thread that was slow to export).
+#[test]
+fn a_thin_rim_keeps_its_points_from_round_to_round() {
+    let (outer, inner) = (make_cylinder([0.0; 3], 10.0, 20.0).expect("outer"), make_cylinder([0.0, 0.0, -1.0], 9.98, 22.0).expect("inner"));
+    let tube = record(&boolean(outer, inner, BooleanOp::Subtract).expect("cut").expect("a tube"));
+    // The app's standard quality on this body: a chord of 2e-4 of its size.
+    let size = (2.0 * det::powi(20f64, 2) + det::powi(20f64, 2)).sqrt();
+    let (plan, _) = meshed(&tube, &MeshSpec::chord(2e-4 * size), size, None);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{refused:?}");
+    let worst = m.triangles.iter().map(|t| smallest_angle(corners(&m, t))).fold(f64::INFINITY, f64::min);
+    assert!(worst >= 24.9, "smallest angle {worst} degrees");
+    assert!(m.triangles.len() < 70_000, "{} triangles", m.triangles.len());
+    assert_closed(&plan.welded().expect("welded").0, "tube");
+}
+
 /// The axial span is shorter than the imported vertex tolerance. Both circular
 /// rims are real boundaries and the cylinder has finite volume.
 #[test]
@@ -720,7 +739,7 @@ fn a_short_cylinder_keeps_both_rims_when_its_vertices_have_a_larger_tolerance() 
     }
     let wall = body.faces.iter().position(|f| matches!(f.surface, brep::Surface::Cylinder { .. })).expect("cylinder wall");
     let middle = body.faces[wall].domain.map(|[lo, hi]| lo.midpoint(hi));
-    let prepared = super::prepare(&body, 0.01, None, Purpose::Display, &[]).expect("cylinder boundaries");
+    let prepared = super::prepare(&body, 0.01, None, None, Purpose::Display, &[]).expect("cylinder boundaries");
     // The cylinder's NURBS runs from one rim to the other along v, even within the boundary's pole tolerance.
     assert!(!prepared.evals[wall].pole(middle, 1, prepared.boundaries[wall].reach), "the axial generator has two distinct ends");
     let (plan, _) = meshed(&body, &MeshSpec::chord(0.01), 2.0, None);
@@ -783,16 +802,17 @@ fn a_sliver_narrower_than_the_chord_is_not_split_without_end_on_the_mesh_path() 
     assert!(refused.is_empty(), "{refused:?}");
     assert_closed(&w, "lips on a base");
     // The faces named short of their shape, as measured: the crescent's faces 9, 10 and 16 for
-    // corners sharper than the spec, and faces 5 and 7 for the shaping's rounds alone, with a
-    // smallest angle of 25.05 degrees. Faces 11 and 17, the lips' end walls (1 x 18 mm, a side
-    // 0.0001 mm long at a corner), reach the spec at the longest side the body's extent gives with
-    // its edges counted.
+    // corners sharper than the spec, and four faces with one triangle each short of it: 6 and 8
+    // (22.48 degrees) for the shaping's rounds, 11 and 17, the lips' end walls (1 x 18 mm, a side
+    // 0.0001 mm long at a corner), at 17.05. While every round started from the lattice, faces 5
+    // and 7 were named instead (25.05), with 25318 triangles in all and 553 under 24.9 degrees:
+    // 24016 and 518 now.
     let named: Vec<usize> = stats.unshaped.iter().map(|u| u.face).collect();
-    assert_eq!(named, [5, 7, 9, 10, 16], "{:?}", stats.unshaped);
+    assert_eq!(named, [6, 8, 9, 10, 11, 16, 17], "{:?}", stats.unshaped);
     for u in &stats.unshaped {
         let corner = u.limits.contains(&crate::ShapeLimit::Corner);
         assert_eq!(corner, [9, 10, 16].contains(&u.face), "{u:?}");
-        assert!(corner || u.smallest_angle > 25.05, "{u:?}");
+        assert!(corner || u.smallest_angle > 17.05, "{u:?}");
     }
     let most = plan.edges.iter().map(Vec::len).max().unwrap_or(0);
     assert!(most < edges::MAX_EDGE_NODES / 10, "an edge has {most} nodes");
@@ -1011,7 +1031,7 @@ fn a_loop_collapsed_at_a_pole_bounds_no_area_on_the_mesh_path() {
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped, inside: &[] };
     let mut stats = PlanStats::default();
     let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &[], &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let Ok(Planned::Face(fp)) = plan else { panic!("the collapsed loop is left out") };
@@ -1031,7 +1051,7 @@ fn a_loop_collapsed_at_a_pole_with_the_patch_on_its_left_is_refused() {
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped, inside: &[] };
     let mut stats = PlanStats::default();
     let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &[], &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     match plan {
@@ -1224,14 +1244,14 @@ fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
     let face = poles::Face::new(s.clone(), 0.0);
     let rules = size::Rules::new(3.6e-3, 18.0, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped, inside: &[] };
     for (before, after) in [(true, false), (false, true), (true, true)] {
         let l = cusp_loop(&s, 0.0, before, after);
         let mut stats = PlanStats::default();
         let plan = plan_face(0, "rational spline", &face, std::slice::from_ref(&l), &[], &rules, (h, speed), 3.6e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
         let fp = match plan {
             Ok(Planned::Face(fp)) => fp,
-            Ok(Planned::Split(_)) => panic!("before {before}, after {after}: sides split though they are kept"),
+            Ok(Planned::Split(..)) => panic!("before {before}, after {after}: sides split though they are kept"),
             Err(why) => panic!("before {before}, after {after}: {why:?}"),
         };
         assert!(!fp.triangles.is_empty());
@@ -1274,12 +1294,12 @@ fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
     let sliver = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped, inside: &[] };
     let mut stats = PlanStats::default();
     let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &[], &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let fp = match plan {
         Ok(Planned::Face(fp)) => fp,
-        Ok(Planned::Split(sides)) => panic!("the sliver asked for {} sides split", sides.len()),
+        Ok(Planned::Split(sides, _)) => panic!("the sliver asked for {} sides split", sides.len()),
         Err(why) => panic!("the sliver is meshed, not refused: {why:?}"),
     };
     assert_eq!(fp.face, 7);
@@ -1301,7 +1321,7 @@ fn a_tiny_open_patch_within_the_reach_is_never_given_an_empty_plan() {
     let tiny = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped, inside: &[] };
     let mut stats = PlanStats::default();
     let plan = plan_face(9, "spline", &face, std::slice::from_ref(&tiny), &[], &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
@@ -1323,7 +1343,7 @@ fn an_open_patch_with_a_span_under_a_billionth_of_its_domain_is_never_given_an_e
     let thin = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped, inside: &[] };
     let mut stats = PlanStats::default();
     let plan = plan_face(9, "spline", &face, std::slice::from_ref(&thin), &[], &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
@@ -1731,17 +1751,17 @@ fn a_sliver_between_two_lines_on_the_same_vertices_meshes_closed() {
         });
         let brep::Loop::Edges { edges } = &mut b.faces[moved.face as usize].loops[moved.r#loop as usize] else { panic!("edges") };
         // That face's pcurve of it, on the second edge's interval.
-        let brep::Curve2::Spline { knots, points } = &edges[moved.position as usize].pcurve else { panic!("a line's pcurve") };
+        let brep::Curve2::Spline { knots, points } = &*edges[moved.position as usize].pcurve else { panic!("a line's pcurve") };
         assert_eq!((knots.len(), points.len()), (4, 2));
-        edges[moved.position as usize].pcurve = straight([0.0, 1.0], points[0], points[1]);
+        edges[moved.position as usize].pcurve = straight([0.0, 1.0], points[0], points[1]).into();
         let mut face = brep::Face {
             surface: brep::Surface::Plane { origin: xyz(p), u_axis: xyz(along), v_axis: xyz(across) },
             nurbs: None,
             domain: [[0.0, length], [0.0, GAP]],
             loops: vec![brep::Loop::Edges {
                 edges: vec![
-                    brep::OrientedEdge { edge: 0, forward: true, pcurve: straight(first.interval, [0.0, 0.0], [length, 0.0]) },
-                    brep::OrientedEdge { edge: twin, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [length, GAP]) },
+                    brep::OrientedEdge { edge: 0, forward: true, pcurve: straight(first.interval, [0.0, 0.0], [length, 0.0]).into() },
+                    brep::OrientedEdge { edge: twin, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [length, GAP]).into() },
                 ],
             }],
         };
@@ -1784,7 +1804,7 @@ fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64;
     let (next, last) = (&edges[0], edges.last().expect("four edges"));
     // Each use's ends in (u, v), in the loop's order.
     let ends = |oe: &brep::OrientedEdge| {
-        let brep::Curve2::Spline { points, .. } = &oe.pcurve else {
+        let brep::Curve2::Spline { points, .. } = &*oe.pcurve else {
             panic!("a line's pcurve")
         };
         let (a, b) = (points[0], *points.last().expect("points"));
@@ -1800,7 +1820,7 @@ fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64;
     let run = |forward| brep::OrientedEdge {
         edge: spur,
         forward,
-        pcurve: straight([0.0, 1.0], corner, out),
+        pcurve: straight([0.0, 1.0], corner, out).into(),
     };
     edges.splice(0..0, [run(true), run(false)]);
     let used = |position, upper| brep::EdgeUseRef {
@@ -1914,8 +1934,9 @@ fn curved_faces_to_the_chord_alone_take_far_fewer_triangles_within_the_chord() {
             .fold(0.0_f64, f64::max)
     };
     let (walls_chord, walls_shaped) = (count(&wc, true), count(&ws, true));
-    // measured: 1410 to the chord against 3878 shaped
-    assert!(2 * walls_chord <= walls_shaped, "walls: {walls_chord} to the chord against {walls_shaped} shaped");
+    // measured: 1410 to the chord against 2232 shaped (3878 while a face shaped again and again
+    // started from its lattice each round and split its sides at other places)
+    assert!(3 * walls_chord <= 2 * walls_shaped, "walls: {walls_chord} to the chord against {walls_shaped} shaped");
     assert_eq!(count(&wc, false), count(&ws, false), "the planar faces are meshed as shaped");
     // within the chord asked, as the shaped mesh is
     assert!(off(&wc) <= spec.chord * 1.0001, "{} past the chord {}", off(&wc), spec.chord);
@@ -2270,9 +2291,9 @@ fn bent_pole_patch(bump: f64, bend: f64, skew: f64) -> brep::Brep {
         edge(brep::Curve::Line { start: corner0, end: tip }, [0.0, 1.0], [0, 2], 2, false),
     ];
     let uses = vec![
-        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]) },
-        brep::OrientedEdge { edge: 1, forward: true, pcurve: brep::Curve2::Spline { knots: right_knots, points: right.iter().map(|r| r.0).collect() } },
-        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]).into() },
+        brep::OrientedEdge { edge: 1, forward: true, pcurve: brep::Curve2::Spline { knots: right_knots, points: right.iter().map(|r| r.0).collect() }.into() },
+        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]).into() },
     ];
     brep::Brep {
         version: brep::VERSION,
@@ -2536,9 +2557,9 @@ fn sphere_octant(r: f64) -> brep::Brep {
         edge(arc(x, [r, 0.0, r], z), [0, 2], 2, false),
     ];
     let uses = vec![
-        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]) },
-        brep::OrientedEdge { edge: 1, forward: true, pcurve: straight([0.0, 1.0], [1.0, 0.0], [1.0, 1.0]) },
-        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]).into() },
+        brep::OrientedEdge { edge: 1, forward: true, pcurve: straight([0.0, 1.0], [1.0, 0.0], [1.0, 1.0]).into() },
+        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]).into() },
     ];
     brep::Brep {
         version: brep::VERSION,
@@ -2620,9 +2641,9 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     let b = crate::fixtures::fixture("issue_35859_whole_cone");
     let (eval, _) = super::surface::eval_face(&b.faces[0]).expect("the cone evaluates");
     let s = poles::Face::new(eval, 0.01);
-    let rules = size::Rules { tol: 0.5, max_len: 38.89360919881287, turn: None };
+    let rules = size::Rules { tol: 0.5, max_len: 38.89360919881287, turn: None, focus: None };
     let size = (9.723402299703217, [2.1574987446005616, 1.941604022608147]);
-    let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
+    let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped, inside: &[] };
     let z = -25.00000000000004;
     let (apex, vertex) = (Vec3::new(25.847633295472193, 15.0, z), Vec3::new(27.5, 15.0, -27.75000000000004));
     let (v_rim, v_seam, v_apex) = (0.826183352780796, 0.8261833527807957, -0.8261833533649116);
@@ -2650,7 +2671,7 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
         plan_face(174, "rational spline", &s, std::slice::from_ref(&l), lines, &rules, size, 0.01, &mut stats, Lenient::No, Purpose::Mesh(shape))
     };
     let sides = match plan(uv.clone(), pts.clone(), &lines) {
-        Ok(Planned::Split(sides)) => sides,
+        Ok(Planned::Split(sides, _)) => sides,
         Ok(Planned::Face(_)) => panic!("planned with the ring on the circle"),
         Err(why) => panic!("{why:?}"),
     };
@@ -2671,7 +2692,7 @@ fn a_cones_pole_ring_on_its_circles_pcurve_splits_the_seam() {
     let l = seam::Loop { uv, pts };
     let fp = match plan_face(174, "rational spline", &s, std::slice::from_ref(&l), &lines, &rules, size, 0.01, &mut stats, Lenient::No, Purpose::Mesh(kept)) {
         Ok(Planned::Face(fp)) => fp,
-        Ok(Planned::Split(sides)) => panic!("{} sides split again", sides.len()),
+        Ok(Planned::Split(sides, _)) => panic!("{} sides split again", sides.len()),
         Err(why) => panic!("{why:?}"),
     };
     // Corners welded by their points: the polygon's nodes are the plan's first, in loop order.
@@ -2804,7 +2825,7 @@ fn a_narrow_bump_in_an_extruded_spline_side_is_as_high_all_the_way_up() {
         let face = poles::Face::new(s.clone(), 0.0);
         let rules = size::Rules::new(tol, 13.4, None);
         let size = size::face_size(&s, &uv::domain(&s), &rules);
-        let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved };
+        let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved, inside: &[] };
         let mut stats = PlanStats::default();
         let plan = plan_face(0, "spline", &face, std::slice::from_ref(&border), &[], &rules, size, 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
         let Ok(Planned::Face(fp)) = plan else { panic!("{what}: no face") };
@@ -2831,5 +2852,226 @@ fn a_narrow_bump_in_an_extruded_spline_side_is_as_high_all_the_way_up() {
         }
 // A tenth over the chord: the farthest point may lie between the places looked at.
         assert!(worst.0 <= 1.1 * tol, "{what}: {} off the side at {:?}", worst.0, worst.1);
+    }
+}
+
+/// A bar 400 x 20 x 10 with five holes of 8 mm through it, at x = 40, 120, 200, 280 and
+/// 360.
+fn long_bar() -> brep::Brep {
+    let mut bar = make_box([0.0, -10.0, -10.0], [400.0, 20.0, 10.0]).expect("bar");
+    for x in [40.0, 120.0, 200.0, 280.0, 360.0] {
+        let hole = make_cylinder([x, 0.0, -11.0], 4.0, 12.0).expect("hole");
+        bar = boolean(bar, hole, BooleanOp::Subtract).expect("cut").expect("a body");
+    }
+    record(&bar)
+}
+
+/// How many points of `m` lie on the circle of radius `r` about (x, y) at height `z`, each once.
+fn round_points(m: &Mesh, [x, y, z]: [f64; 3], r: f64) -> usize {
+    let on = |p: &P| (p.z - z).abs() < 1e-9 && (det::hypot(p.x - x, p.y - y) - r).abs() < 1e-9;
+    let points: std::collections::BTreeSet<[u64; 2]> = m.positions.iter().filter(|p| on(p)).map(|p| [p.x.to_bits(), p.y.to_bits()]).collect();
+    points.len()
+}
+
+/// The sides of `m`'s triangles that no other triangle has the other way round, its corners told
+/// apart to a nanometre.
+fn open_sides(m: &Mesh) -> usize {
+    let mut sides: BTreeMap<([i64; 3], [i64; 3]), i32> = BTreeMap::new();
+    for t in &m.triangles {
+        let c = corners(m, t).map(|p| [p.x, p.y, p.z].map(|x| (x * 1e6).round() as i64));
+        for (a, b) in [(c[0], c[1]), (c[1], c[2]), (c[2], c[0])] {
+            *sides.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+        }
+    }
+    sides.values().filter(|n| **n != 0).count()
+}
+
+/// How far inside a round face a point lies.
+type Depth = fn([f64; 3]) -> f64;
+
+/// The mesh of a plan that has every face.
+fn whole_mesh(planned: crate::Result<(TessPlan, PlanStats)>) -> Mesh {
+    let (plan, stats) = planned.expect("a plan");
+    assert!(stats.unmeshed.is_empty() && stats.lenient.is_empty(), "{:?} {:?}", stats.unmeshed, stats.lenient);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{refused:?}");
+    m
+}
+
+/// #7961: a plan finer in a box is one closed mesh that keeps the finer chord for all that reaches
+/// into the box, and the coarse one away from it. On a long bar with holes, the box round the middle
+/// hole gives that hole the segments the whole finer plan does, and every other one those of the
+/// coarse plan. On a long rod and a ring the box cuts through the round faces themselves: no facet in
+/// it is past the finer chord and none anywhere past the coarse one. The ring's half away from the
+/// box keeps the coarse plan's facets, and the ring has a fraction of the whole finer plan's.
+#[test]
+fn a_plan_finer_in_a_box_is_closed_and_coarse_outside_it() {
+    let angle = |k: f64| Some(std::f64::consts::PI / k);
+    let (t, finer) = (crate::MeshTolerance { chord: 0.4, angle: angle(9.0) }, crate::MeshTolerance { chord: 0.01, angle: angle(36.0) });
+    let within = |lo: [f64; 3], hi: [f64; 3]| cad_geom::Aabb3 { min: P::new(lo[0], lo[1], lo[2]), max: P::new(hi[0], hi[1], hi[2]) };
+
+    let bar = long_bar();
+    let near = whole_mesh(crate::plan_finer_in(&bar, &t, 400.0, &finer, &within([190.0, -10.0, -10.0], [210.0, 10.0, 0.0])));
+    let (coarse, fine) = (whole_mesh(crate::plan(&bar, &t, 400.0)), whole_mesh(crate::plan(&bar, &finer, 400.0)));
+    assert_eq!(open_sides(&near), 0, "the bar");
+    for z in [-10.0, 0.0] {
+        let count = |m: &Mesh, x: f64| round_points(m, [x, 0.0, z], 4.0);
+        assert!(count(&fine, 200.0) > count(&coarse, 200.0) && count(&coarse, 200.0) >= 4, "{} {}", count(&fine, 200.0), count(&coarse, 200.0));
+        assert_eq!(count(&near, 200.0), count(&fine, 200.0), "the hole in the box, at z = {z}");
+        for x in [40.0, 120.0, 280.0, 360.0] {
+            assert_eq!(count(&near, x), count(&coarse, x), "the hole at x = {x}, z = {z}");
+        }
+    }
+
+    let rod = record(&make_cylinder([0.0, 0.0, 0.0], 10.0, 400.0).expect("rod"));
+    let ring = record(&make_torus([0.0, 0.0, 0.0], 60.0, 10.0).expect("ring"));
+    let rod_off = |c: [f64; 3]| 10.0 - det::hypot(c[0], c[1]);
+    let ring_off = |c: [f64; 3]| 10.0 - det::hypot(det::hypot(c[0], c[1]) - 60.0, c[2]);
+    // The ring's box holds a length of its tube, whole, a quarter turn from the seam round the tube.
+    let cases: [(&str, &brep::Brep, cad_geom::Aabb3, Depth); 2] =
+        [("rod", &rod, within([-11.0, -11.0, 183.0], [11.0, 11.0, 217.0]), rod_off), ("ring", &ring, within([-15.0, 45.0, -11.0], [15.0, 75.0, 11.0]), ring_off)];
+    for (what, b, box_, off) in cases {
+        let near = whole_mesh(crate::plan_finer_in(b, &t, 400.0, &finer, &box_));
+        assert_eq!(open_sides(&near), 0, "{what}");
+        let mut inside = 0;
+        for tri in &near.triangles {
+            let c = corners(&near, tri);
+            // The rod's two flat ends.
+            if what == "rod" && (c.iter().all(|p| p.z.abs() < 1e-9) || c.iter().all(|p| (p.z - 400.0).abs() < 1e-9)) {
+                continue;
+            }
+            let mean = |f: fn(&P) -> f64| c.iter().map(f).sum::<f64>() / 3.0;
+            let m = [mean(|p| p.x), mean(|p| p.y), mean(|p| p.z)];
+            let d = off(m);
+            assert!(d <= 0.4 * 1.001, "{what}: {d} at {m:?}");
+            let (lo, hi) = (box_.min, box_.max);
+            if (lo.x..=hi.x).contains(&m[0]) && (lo.y..=hi.y).contains(&m[1]) && (lo.z..=hi.z).contains(&m[2]) {
+                inside += 1;
+                assert!(d <= 0.01 * 1.001, "{what}: {d} in the box, at {m:?}");
+            }
+        }
+        assert!(inside > 0, "{what}: no facet in the box");
+        if what == "ring" {
+            let (coarse, fine) = (whole_mesh(crate::plan(b, &t, 400.0)), whole_mesh(crate::plan(b, &finer, 400.0)));
+            let away = |m: &Mesh| m.triangles.iter().filter(|t| corners(m, t).iter().all(|p| p.y < 0.0)).count();
+            assert!(away(&near) < 2 * away(&coarse), "{} facets away from the box against {}", away(&near), away(&coarse));
+            assert!(near.triangles.len() * 2 < fine.triangles.len(), "{} facets against {}", near.triangles.len(), fine.triangles.len());
+        }
+    }
+}
+
+/// #7961: the finer facet angle holds in a box so short that no line across the face is put in for
+/// it. The coarse facets of these rods turn 11 and 14 degrees and sag less than the finer chord, so
+/// only the angle tells them from the 5 degree ones asked for in the box; the triangles are divided
+/// there and the rest of the rod keeps its long ones.
+#[test]
+fn a_short_box_holds_the_finer_facet_angle() {
+    for (r, parts) in [(1.0, 16.0), (0.5, 13.0)] {
+        let angle = |k: f64| Some(std::f64::consts::PI / k);
+        let (t, finer) = (crate::MeshTolerance { chord: 0.01, angle: angle(parts) }, crate::MeshTolerance { chord: 0.01, angle: angle(36.0) });
+        let rod = record(&make_cylinder([0.0, 0.0, 0.0], r, 100.0).expect("rod"));
+        let box_ = cad_geom::Aabb3 { min: P::new(-2.0, -2.0, 49.0), max: P::new(2.0, 2.0, 51.0) };
+        let near = whole_mesh(crate::plan_finer_in(&rod, &t, 100.0, &finer, &box_));
+        assert_eq!(open_sides(&near), 0, "r = {r}");
+        // The most a triangle's corners lie apart round the axis, in the box and away from it.
+        let (mut inside, mut away) = (0.0f64, 0.0f64);
+        for tri in &near.triangles {
+            let c = corners(&near, tri);
+            let (lo, hi) = c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
+            if hi - lo < 1e-9 {
+                continue;
+            }
+            let turn = (0..3).map(|k| {
+                let (a, b) = (c[k], c[(k + 1) % 3]);
+                det::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y).abs()
+            });
+            let most = turn.fold(0.0, f64::max);
+            if lo <= 51.0 && hi >= 49.0 {
+                inside = inside.max(most);
+            } else {
+                away = away.max(most);
+            }
+        }
+        let degrees = |x: f64| x.to_degrees();
+        assert!(inside > 0.0 && inside <= (std::f64::consts::PI / 36.0) * (1.0 + 1e-9), "r = {r}: {} degrees in the box", degrees(inside));
+        assert!(away > 1.5 * std::f64::consts::PI / 36.0, "r = {r}: {} degrees away from it", degrees(away));
+        let fine = whole_mesh(crate::plan(&rod, &finer, 100.0));
+        assert!(near.triangles.len() < 4 * fine.triangles.len(), "r = {r}: {} facets against {}", near.triangles.len(), fine.triangles.len());
+    }
+}
+
+/// With the same tolerance in the box as outside it, the plan is the one made without a box, to the
+/// bit: reading the rules by place changes nothing of its own. On a bar with holes, a ring, a ball
+/// sunk into a plate, and a coil whose flanks are narrow bands.
+#[test]
+fn a_box_with_the_same_tolerance_changes_nothing() {
+    let (ball, ball_size) = sunk_ball();
+    let ring = record(&make_torus([0.0, 0.0, 0.0], 60.0, 10.0).expect("ring"));
+    let coil = "smlib_coil_lower_half";
+    for (what, b, size) in [("bar", long_bar(), 400.0), ("ring", ring, 150.0), ("ball", ball, ball_size), ("coil", crate::fixtures::fixture(coil), crate::fixtures::size_of(coil))] {
+        let t = crate::MeshTolerance { chord: size * 1e-3, angle: Some(crate::DISPLAY_ANGLE) };
+        // A box over one half of the body, and one it stays clear of.
+        let all = b.vertices.iter().map(|v| v.point[0]).fold(f64::NEG_INFINITY, f64::max);
+        for lo in [all - 0.4 * size, all + size] {
+            let box_ = cad_geom::Aabb3 { min: P::new(lo, -1e3, -1e3), max: P::new(lo + 1e3, 1e3, 1e3) };
+            let (with, _) = crate::plan_finer_in(&b, &t, size, &t, &box_).expect(what);
+            let (without, _) = crate::plan(&b, &t, size).expect(what);
+            assert!(with == without, "{what}, the box from x = {lo}");
+        }
+    }
+}
+
+/// A plan finer in a box holds an edge to the finer tolerance where the edge itself runs through the
+/// box, also when the chord between its ends passes clear of it. The cubic
+/// x = t - 16 t (t - 1/2)(t - 1), y = t / 100 has ends 1 mm apart and is half a millimetre off that
+/// chord at its quarter points, which a tolerance of 1 mm outside the box takes as it stands: the
+/// edge came out as one chord. The arc of the same ends is the control: far from the box, it keeps
+/// the outside tolerance.
+#[test]
+fn an_edge_that_bows_into_the_box_is_held_to_its_tolerance() {
+    let mut b = record(&make_box([0.0; 3], [1.0, 1.0, 1.0]).expect("box"));
+    let edge = b.edges.iter().position(|e| matches!(e.curve, brep::Curve::Line { .. })).unwrap();
+    // The control points of the cubic: x(t) = -7 t + 24 t^2 - 16 t^3.
+    let points = vec![[0.0; 3], [-7.0 / 3.0, 0.01 / 3.0, 0.0], [10.0 / 3.0, 0.02 / 3.0, 0.0], [1.0, 0.01, 0.0]];
+    b.edges[edge].curve = brep::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points };
+    b.edges[edge].interval = [0.0, 1.0];
+    let [from, to] = b.edges[edge].vertices.map(|v| v as usize);
+    (b.vertices[from].point, b.vertices[to].point) = ([0.0; 3], [1.0, 0.01, 0.0]);
+    let sampled = |x: f64| {
+        let within = cad_geom::Aabb3 { min: P::new(x - 0.02, -0.02, -0.02), max: P::new(x + 0.02, 0.02, 0.02) };
+        let focus = Some(size::Focus { within, tol: 1.0, turn: None });
+        let rules = size::Rules { tol: 0.01, max_len: f64::INFINITY, turn: None, focus };
+        edges::sample_edge(&b, edge, &rules, f64::INFINITY).unwrap()
+    };
+    let near = sampled(-0.5);
+    assert!(near.points.len() > 8, "{} points", near.points.len());
+    let in_box = near.points.iter().filter(|p| (p.x + 0.5).abs() < 0.2).count();
+    assert!(in_box > 1, "the bend in the box is followed: {:?}", near.points);
+    assert!(sampled(-40.0).points.len() < near.points.len(), "far from the box the outside tolerance holds");
+}
+
+/// #33085 on the mesh path: a disc 40 mm across whose rim is cut off 0.02 mm wide and high (a
+/// cylinder and a cone frustum joined). A side of the outer circle 11 degrees long has its chord
+/// 0.09 mm inside the circle, past the inner circle's nodes, so the facet between them faced into
+/// the body: 26 facets of the rim did at a chord of 0.25 mm, and 18 at 0.5 and 1 mm, the largest
+/// 1.16 mm² (the ball screw's journal end has the same two, #36459). Those sides are halved until
+/// the chord clears the strip: at each chord every facet lies on its surface's side, and the mesh
+/// is closed.
+#[test]
+fn a_rim_thinner_than_its_chords_sag_has_no_facet_turned_over_on_the_mesh_path() {
+    let (radius, height, rim) = (20.0, 5.0, 0.02);
+    let disc = make_cylinder([0.0; 3], radius, height - rim).expect("disc");
+    let cut = solidcore_ops::make_cone([0.0, 0.0, height - rim], radius, radius - rim, rim).expect("rim");
+    let b = record(&boolean(disc, cut, BooleanOp::Union).expect("join").expect("a body"));
+    let size = (2.0 * det::powi(2.0 * radius, 2) + det::powi(height, 2)).sqrt();
+    for chord in [0.25, 0.5, 1.0] {
+        let what = format!("thin rim at chord {chord}");
+        let (plan, _) = meshed(&b, &MeshSpec::chord(chord), size, None);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_nothing_folds(&m, &what);
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_closed(&w, &what);
     }
 }
