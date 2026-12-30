@@ -1,0 +1,1 @@
+blend: the clean-up after a fillet replaces a seam a hair beside the kept face's seam, so a fillet that was refused for it and saved with a smaller radius can get the radius asked for (#40674)

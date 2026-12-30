@@ -525,12 +525,8 @@ const PULLED_BOX: &str = include_str!("../../examples/acceptance/forms_pulled_bo
 // to make supersession deterministic without depending on the time spent fitting.
 const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     const app = window.solidcraft;
-    // In place of the design shown, by its id: the linked part of the test before is still open in
-    // another tab, so a `file.new` that names no design is not run over unsaved changes.
-    const newDesign = async () => {
-        const {document_id} = await app.request('document.revision');
-        await app.request('engine.execute', {command: 'file.new', document: document_id});
-    };
+    // A design shown with unsaved changes stays open in its own tab, and the new one opens beside it.
+    const newDesign = () => app.execute('file.new');
     const Worker = window.Worker;
     let hold = false;
     let withheld;
@@ -690,10 +686,13 @@ const FORM_PREVIEW_TEST: &str = r#"(async () => {
         const result = await wait(inspect, state => state.ready || state.error, 'combined preview did not settle');
         if (result.error || !result.ready) throw new Error('combined preview did not display: ' + JSON.stringify(result));
         if (JSON.stringify(await app.execute('form.prototype.inspect')) !== original) throw new Error('combined preview changed its source');
+        // This page is an editing embed: it has no tabs to keep unsaved work in, so a new design is not run over it.
+        const refused = await app.execute('file.new').then(() => '', String);
+        if (!refused.includes('unsaved changes')) throw new Error('a new design dropped unsaved work in an embed: ' + refused);
         return 'Combined Form CAD preview used a worker and preserved its source';
     } finally {
         window.Worker = Worker;
-        await app.execute('file.new');
+        await app.execute('document.close', {discard: true});
     }
 })()"#;
 
@@ -765,8 +764,13 @@ const API_TEST: &str = r#"(async () => {
     await rejects(() => app.request('document.saved', {revision: kept.revision}), 'changed since');
     await rejects(() => app.request('document.import', {text: 'not a design'}), '');
     check((await app.inspect()).bodies.length === 2, 'a refused import leaves the design as it was');
-    check((await app.request('document.import', {text: kept.text})).errors === 0, 'import evaluates the kept design');
+    // This page has tabs (it is no editing embed), so the design with the second box stays open.
+    const imported = await app.request('document.import', {text: kept.text});
+    check(imported.errors === 0, 'import evaluates the kept design');
     check((await app.inspect()).bodies.length === 1, 'import puts the kept design back');
+    const besides = (await app.execute('document.list')).documents.find(d => d.document_id === imported.kept_open?.document_id);
+    check(besides?.dirty && !besides.active, 'the design with unsaved changes stays open beside it');
+    await app.request('engine.execute', {command: 'document.close', params: {discard: true}, document: besides.document_id});
     check((await app.request('document.export')).dirty === false, 'an imported design opens saved');
     const ui = await app.request('ui.inspect');
     check(ui.home === false && ui.viewport[2] > 600, 'model viewport is visible');

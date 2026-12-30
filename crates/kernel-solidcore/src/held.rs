@@ -132,7 +132,10 @@ impl HeldCell {
                 let backend = self.body.backend();
                 log::trace!("the record of a body {backend} holds is made, read at {}:{}", at.file(), at.line());
                 let made = crate::guard("held body export", || {
-                    let (record, not_kept) = match self.body.export() {
+                    // Under no stop token and no watch: the answer is kept for every later read,
+                    // so a stop must not be what the body answers with (#44178).
+                    let ask = || crate::watch::scoped(None, || self.body.export());
+                    let (record, not_kept) = match solidcraft_smlib::stop::unstoppable(ask) {
                         Ok(out) => (out.record, Vec::new()),
                         // Read once for all who ask, so not under the token of the one asking first.
                         Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => {
@@ -476,6 +479,38 @@ pub fn record_reads() -> RecordReads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`Loopback`], of a kernel that stops its export when the work it is asked in is stopped.
+    #[derive(Debug)]
+    struct StoppingExport(Loopback);
+
+    impl HeldBody for StoppingExport {
+        fn backend(&self) -> BackendId {
+            self.0.backend()
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            if crate::watch::stopped() {
+                return Err(BackendError::Cancelled("export".into()));
+            }
+            self.0.export()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Stopped work may be the first to read a held body's record. The record is kept for every
+    /// later read, so the stop is not what it holds: the next work measures the block (#44178).
+    #[test]
+    fn a_record_first_read_by_stopped_work_is_not_a_stop_kept_for_good() {
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(StoppingExport(Loopback(solid.record().clone()))));
+        let stop = crate::Stop::new();
+        stop.stop();
+        let _ = stop.within(|| crate::measure_mass(&held));
+        let after = crate::measure_mass(&held).unwrap();
+        assert!((after.volume - 6000.0).abs() < 1e-6, "{}", after.volume);
+    }
     use crate::Body;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
