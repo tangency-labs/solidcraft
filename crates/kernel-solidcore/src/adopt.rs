@@ -130,10 +130,20 @@ pub fn pieces(made: Vec<Arc<dyn HeldBody>>, body: &Body) -> Result<Vec<Body>> {
     made.into_iter().map(|m| made_from(m, body)).collect()
 }
 
-/// A body a kernel imported from its record for an operation the route sends it ([`import`]):
-/// the body as that kernel holds it. Kept with the record it came from while that lives, so the
-/// result's history ([`made_from`] and the rest) and the faces an operation names ([`face_ids`])
-/// read the import's ids of the record's faces and edges.
+/// What solidcore's record of `body` does not hold of it, by its own face and edge indices, where its
+/// kernel gives no record and solidcore read it from the neutral model: a round that crossed as its
+/// spline, say. Nothing before the record is first read, and for any other body.
+pub fn record_not_kept(body: &Body) -> &[solidcraft_kernel_api::NotKept] {
+    match &body.record {
+        crate::body::RecordCell::Held(cell) => cell.not_kept(),
+        crate::body::RecordCell::Ready(_) | crate::body::RecordCell::Moved(_) => &[],
+    }
+}
+
+/// A body a kernel took over for an operation the route sends it ([`import`]), from its record or
+/// from the neutral model: the body as that kernel holds it. Kept with the record it came from while
+/// that lives, so the result's history ([`made_from`] and the rest) and the faces an operation names
+/// ([`face_ids`]) read the import's ids of the record's faces and edges.
 #[derive(Clone, Debug)]
 pub struct Import(Arc<crate::held::Exchanged>);
 
@@ -141,6 +151,12 @@ impl Import {
     /// The body as the kernel holds it, to ask it for the operation.
     pub fn held(&self) -> &dyn HeldBody {
         &*self.0.cell.body
+    }
+
+    /// What did not cross whole, by the body's own face and edge indices: a round that crossed as
+    /// its spline, say. Nothing for a body imported from its record.
+    pub fn not_kept(&self) -> &[solidcraft_kernel_api::NotKept] {
+        &self.0.not_kept
     }
 }
 
@@ -150,26 +166,40 @@ impl Import {
 /// time it is asked for, and kept by the record's identity while the record lives
 /// ([`crate::held::imports`]). Another kernel's body is imported from the record it exports,
 /// which is in canonical order (the body's own face and edge indices), so the import's ids map to
-/// those exactly as a solidcore record's do. `Ok(None)` when the kernel imports nothing (or the
+/// those exactly as a solidcore record's do. A kernel that imports no record is handed the body in
+/// the neutral model ([`solidcraft_kernel_api::HeldKernel::from_neutral`]), and what did not cross
+/// whole is named ([`Import::not_kept`]). `Ok(None)` when the kernel takes neither (or the
 /// body has no faces: a mesh); an error when the export or the import failed, panicked or maps
-/// the record's faces and edges other than one to one ([`crate::held::Exchanged::of`]). Which
+/// the body's faces and edges other than one to one ([`crate::held::Exchanged::of`]). An error is
+/// kept as an import is, so the kernel is not asked again; one that was stopped is not. Which
 /// kernel to import into, and when, is the router's call.
 pub fn import(body: &Body, kernel: &dyn solidcraft_kernel_api::HeldKernel) -> (std::result::Result<Option<Import>, String>, bool) {
     if body.is_mesh() {
         return (Ok(None), false);
     }
+    let stopped = std::cell::Cell::new(false);
     let import = || {
         let made = crate::guard("import into a routed kernel", || {
             // Another kernel's body exports its record here (a read, counted where it is made).
             let record = body.record.arc();
             body.record_failed("import into a routed kernel")?;
             let exported = solidcraft_kernel_api::Exported { record: (**record).clone(), history: None };
-            let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) else { return Ok(None) };
-            crate::held::Exchanged::of(imported.map_err(crate::KernelError::from)?, record).map(|e| Some(Arc::new(e)))
+            if let Some(imported) = solidcraft_kernel_api::asked::bypassed(|| kernel.import(&exported)) {
+                return crate::held::Exchanged::of(imported.map_err(crate::crossing::failed)?, record).map(|e| Some(Arc::new(e)));
+            }
+            let Some(crossed) = crate::crossing::crossed(body, kernel)? else { return Ok(None) };
+            let exchanged = crate::held::Exchanged::numbered(crossed.imported, record.faces.len(), record.edges.len())?;
+            Ok(Some(Arc::new(crate::held::Exchanged { not_kept: crossed.not_kept, ..exchanged })))
         });
-        made.map_err(|e| e.to_string())
+        made.map_err(|e| {
+            stopped.set(matches!(e, crate::KernelError::Stopped(_)));
+            e.to_string()
+        })
     };
     let (made, fresh) = crate::held::imports::imported(kernel.backend().0, &body.record, import);
+    if stopped.get() {
+        crate::held::imports::forget(kernel.backend().0, &body.record);
+    }
     (made.map(|m| m.map(Import)), fresh)
 }
 
@@ -195,7 +225,7 @@ pub fn split_tool<'a>(tool: &'a SplitTool, sheet: Option<&'a dyn HeldBody>, kern
     Some(match tool {
         SplitTool::Plane(p) => HeldSplitTool::Plane(*p),
         SplitTool::Face { body, face } => HeldSplitTool::Face { body: sheet?, face: body.held_face_ids(kernel, &[*face])?.first().copied()? },
-        SplitTool::Curves { plane, curves, along } => HeldSplitTool::Curves { plane: *plane, curves, along: *along },
+        SplitTool::Curves { plane, curves, along, one_curve } => HeldSplitTool::Curves { plane: *plane, curves, along: *along, one_curve },
         SplitTool::Curves3d { wires } => HeldSplitTool::Curves3d { wires },
     })
 }

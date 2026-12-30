@@ -147,6 +147,7 @@ pub(crate) fn face_role(face: BeadFace) -> String {
 /// What a bead does to the folded solid: the footprint its panel's cell leaves open (in the
 /// flat, clockwise as a cell's holes run) and the bead's faces that close it, in space, with
 /// what each is. `bead` is its place among the sheet's beads.
+#[derive(Clone)]
 pub(crate) struct Form {
     pub bead: usize,
     pub panel: usize,

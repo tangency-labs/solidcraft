@@ -135,6 +135,12 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == "surface.tspline").then(|| (Kind::Tspline(Tspline::default()), inputs(0)))
 }
 
+/// The marks stand on the picked rim, and go with it.
+fn forget_marks(k: &mut Tspline) {
+    k.marks.clear();
+    (k.hover, k.menu, k.drag, k.dropped) = (None, None, None, None);
+}
+
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tspline, picks: &mut Vec<SelInput>) -> bool {
     let doc = &app.session.doc;
     let eval = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
@@ -144,9 +150,10 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tspline, picks: &m
     // Another start picks other things: a plane, or the rim's edges.
     if k.start != was {
         *picks = inputs(k.start);
-        // The marks stood on the rim that was picked.
-        k.marks.clear();
-        (k.hover, k.menu, k.drag, k.dropped) = (None, None, None, None);
+        forget_marks(k);
+    }
+    if k.start == OPENING && picks.first().is_none_or(|i| i.items.is_empty()) {
+        forget_marks(k);
     }
     if k.start == OPENING {
         let rim_picked = picks.first().is_some_and(|i| !i.items.is_empty());
@@ -466,11 +473,30 @@ pub(crate) fn open_menu(app: &mut SolveApp, at: egui::Pos2) -> bool {
     true
 }
 
+/// A right-click on a marker a drag moves: the drag's handle takes the press before the view does, so
+/// the marker's menu opens from here ([`open_menu`]), as in the fill's cage editor.
+pub(crate) fn marks_menu(app: &mut SolveApp, ui: &egui::Ui) {
+    let Some(at) = ui.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos() } else { None }) else { return };
+    if crate::mouse_gesture::took_press(app) || crate::select_other::holding(app) {
+        return;
+    }
+    // Not through a menu or a window that lies over the marker.
+    if ui.rect_contains_pointer(egui::Rect::from_center_size(at, egui::Vec2::splat(1.0))) {
+        open_menu(app, at);
+    }
+}
+
 /// The marker menu's row for an Opening: `corner` or `straight` makes the place a mark of that
 /// kind (a layout's turn or corner becomes one), `none` takes the mark away. The preview lays the
 /// rim out again; where it is refused, the marks go back ([`settle`]).
 pub(crate) fn set_mark(app: &mut SolveApp, m: Marker, word: &str) {
-    let Some(Kind::Tspline(k)) = app.dialog.as_mut().map(|d| &mut d.kind) else { return };
+    if let Some(Kind::Tspline(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        mark_as(k, m, word);
+    }
+}
+
+/// [`set_mark`] on the form itself.
+fn mark_as(k: &mut Tspline, m: Marker, word: &str) {
     let before = k.marks.clone();
     let there = k.marks.iter().position(|(at, _)| same_place(*at, m.at));
     match (there, word) {
@@ -527,7 +553,7 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter
     if !(k.start == OPENING || k.start == FACE) {
         return;
     }
-    let markers = shown_markers(app, proj, k);
+    let mut markers = shown_markers(app, proj, k);
     let Some(k) = marking(app, d) else {
         // A Face's layout, or OK computing: shown, not handled.
         tspline_rim::draw(painter, proj, &markers, None, None, "tspline_fill:");
@@ -539,7 +565,23 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter
     };
     let rim = rim_polylines(app, d);
     let (pointer, press) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten()));
-    let hovered = if k.drag.is_none() { press.or(pointer).and_then(|p| tspline_rim::under(proj, &markers, p)) } else { None };
+    let mut hovered = if k.drag.is_none() { press.or(pointer).and_then(|p| tspline_rim::under(proj, &markers, p)) } else { None };
+    // The drag's handle takes a press on the marker the last frame showed. Where the preview that
+    // comes with this frame moves the layout's turns, that marker is gone from `markers`: the press
+    // is still its, or the click would be lost.
+    if hovered.is_none()
+        && k.drag.is_none()
+        && let Some(m) = k.hover.filter(|m| m.origin == Origin::Turn)
+        && ui.input(|i| i.pointer.primary_pressed())
+        && press.or(pointer).is_some_and(|p| tspline_rim::under(proj, &[m], p).is_some())
+    {
+        hovered = Some(markers.len());
+        markers.push(m);
+    }
+    // The same for one held already: it stays shown until it is let go.
+    if let Some(g) = k.drag.filter(|g| !markers.contains(&g.from)) {
+        markers.push(g.from);
+    }
     let id = egui::Id::unique("sc_tspline_fill_rim_drag");
     let (drag, moved, escaped) = tspline_rim::drag(ui, proj, id, &markers, &rim, k.drag, hovered);
     // Where a plain click would mark the rim: the rim point under the pointer, off the markers.
@@ -574,6 +616,16 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter
     }
     let hover = hovered.and_then(|n| markers.get(n).copied());
     let Kind::Tspline(k) = &mut d.kind else { return };
+    // A plain click on a turn the layout chose pins it as a mark, as the same click does before the
+    // preview has shown its turns. The drag's handle takes the press, so the view's own click never
+    // comes to [`click`].
+    let clicked = k.drag.filter(|g| drag.is_none() && !escaped && g.from.origin == Origin::Turn && ui.input(|i| i.pointer.primary_clicked()));
+    if let Some(g) = clicked {
+        k.drag = None;
+        k.hover = hover;
+        mark_as(k, g.from, "corner");
+        return;
+    }
     k.drag = drag;
     k.hover = hover;
     let Some(g) = moved.filter(|_| !refused) else { return };

@@ -35,7 +35,10 @@ use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use super::profile::{axes, cross2, height, to_local, to_world, Loop2, Region2, Seg2};
-use super::read::{edge_run, planar_pieces, Run};
+use super::read::{
+    circle_through, circular_boundary, curved_rational_run, edge_run, planar_pieces, PlanarPiece,
+    Run,
+};
 use crate::eval::Frame;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -446,11 +449,88 @@ fn cap_loop(
         .iter()
         .zip(runs.iter().cycle().skip(1))
         .all(|(a, b)| a.ends[1].distance(b.ends[0]) <= 2.0 * tol);
-    let joined = segments
+    (!segments.is_empty() && closed && joined(&segments, tol)).then_some(CapLoop { segments, area })
+}
+
+fn joined(segments: &[Seg2], tol: f64) -> bool {
+    segments
         .iter()
         .zip(segments.iter().cycle().skip(1))
-        .all(|(a, b)| a.end().distance(b.start()) <= 2.0 * tol);
-    (!segments.is_empty() && closed && joined).then_some(CapLoop { segments, area })
+        .all(|(a, b)| a.end().distance(b.start()) <= 2.0 * tol)
+}
+
+/// When every edge reads as a chord, its start is the native curve's start in
+/// traversal order. From one start take the farthest start, then the one farthest
+/// off that line. On a finely split circle the baseline approaches a diameter
+/// and the altitude a radius. Two scans of the capped loop, one proposal.
+fn chord_circle(segments: &[Seg2], tol: f64, work: &mut usize) -> Option<(Point2, f64)> {
+    *work = work.checked_sub(segments.len().checked_mul(2)?)?;
+    let a = segments.first()?.start();
+    let starts = segments.iter().map(Seg2::start);
+    let b = starts
+        .clone()
+        .max_by(|p, q| p.distance_squared(a).total_cmp(&q.distance_squared(a)))?;
+    let base = b - a;
+    let area = |p: Point2| cross2(base, p - a).abs();
+    let c = starts.max_by(|p, q| area(*p).total_cmp(&area(*q)))?;
+    if !(area(c) > tol * base.length()) {
+        return None;
+    }
+    circle_through(a, b, c, tol)
+}
+
+/// The common circle of a planar loop in `frame`. The cap reader checks the native spans
+/// (including rational arcs) and their joins. `circle` checks one turn in one direction.
+pub(crate) fn loop_circle(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[(EdgeId, bool)],
+    frame: &Frame,
+    tol: f64,
+) -> Option<(Point2, f64)> {
+    let mut work = super::sheet::READ_WORK;
+    let mut segments = cap_loop(k, b, edges, frame, tol, &mut work)?.segments;
+    if segments.iter().all(|s| matches!(s, Seg2::Arc { .. })) {
+        return circle(&segments, tol);
+    }
+    // A closed edge reads as two halves and already takes a full turn by itself.
+    if segments.len() != edges.len() {
+        return None;
+    }
+    // Propose from the widest resolved arc, or from the loop's endpoints when
+    // every rational arc is shallow enough to read as its chord.
+    let widest = segments
+        .iter()
+        .filter_map(|s| match *s {
+            Seg2::Arc {
+                center,
+                radius,
+                sweep,
+                ..
+            } => Some((center, radius, sweep.abs())),
+            _ => None,
+        })
+        .max_by(|a, b| a.2.total_cmp(&b.2));
+    let (center, radius) = match widest {
+        Some((center, radius, _)) => (center, radius),
+        None => chord_circle(&segments, tol, &mut work)?,
+    };
+    for (segment, &(edge, forward)) in segments.iter_mut().zip(edges) {
+        if matches!(segment, Seg2::Line { .. }) {
+            let run = edge_run(b, edge, forward)?;
+            if !curved_rational_run(&run, frame, tol, &mut work)? {
+                return None;
+            }
+            let pieces = circular_boundary(k, &run, frame, center, radius, tol, &mut work)?;
+            let [PlanarPiece::Seg(arc)] = pieces.as_slice() else {
+                return None;
+            };
+            *segment = *arc;
+        }
+    }
+    // Keep the same joins and one-turn test with the certified arcs in place of chords.
+    circle(&segments, tol)?;
+    joined(&segments, tol).then_some((center, radius))
 }
 
 /// Does the wall `surface` carry the cap boundary `cap` (read in the frame at level `level`)
@@ -621,6 +701,7 @@ struct Certificate {
     volume: Interval,
     lo: f64,
     hi: f64,
+    lean: f64,
 }
 
 struct FaceInfo {
@@ -744,6 +825,7 @@ fn certificate_with_material(
     let mut controls = 262_144usize;
     // the cap reading, the support reading and their <= 8 tol comparison, beside the walls'
     let mut corridor = tol * 16.0;
+    let mut lean: f64 = 0.0;
     let top_edges: BTreeSet<EdgeId> = face_edges(&faces.get(top.0)?.walk).collect();
     let bottom_edges: BTreeSet<EdgeId> = face_edges(&faces.get(bottom.0)?.walk).collect();
     for &wall in &walls {
@@ -753,6 +835,7 @@ fn certificate_with_material(
         if variation > tol * 8.0 {
             return None;
         }
+        lean = lean.max(variation / height_);
         corridor = corridor.max(tol * 16.0 + variation);
         if corridor > tol * 24.0 {
             return None;
@@ -803,6 +886,7 @@ fn certificate_with_material(
             if delta.cross(d).length() > corridor || delta.dot(d).abs() < height_ - tol * 8.0 {
                 return None;
             }
+            lean = lean.max(delta.cross(d).length() / delta.dot(d).abs());
         }
         if upper == 0 || upper != lower_count {
             return None;
@@ -845,6 +929,7 @@ fn certificate_with_material(
         volume,
         lo: bottom.1,
         hi: top.1,
+        lean,
     })
 }
 
@@ -1111,6 +1196,11 @@ pub struct PrismSection {
     pub tolerance: f64,
     /// An enclosure of its volume.
     pub volume: Interval,
+    /// The most its walls are measured to run sideways for each unit of height: 0 for walls that
+    /// run exactly along the normal. [`Self::region`] is the top cap's, so a wall continued to
+    /// another level along its own direction is off the region there by this times the distance
+    /// from [`Self::hi`].
+    pub lean: f64,
 }
 
 /// A whole bound on how far face `f` of `b` strays across the direction `d`: the face lies
@@ -1929,6 +2019,7 @@ fn section_with_material(
         },
         tolerance,
         volume: c.volume,
+        lean: c.lean,
     })
 }
 

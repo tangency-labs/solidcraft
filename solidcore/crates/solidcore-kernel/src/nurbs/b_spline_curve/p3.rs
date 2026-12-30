@@ -160,6 +160,7 @@ use crate::nurbs::b_spline_curve::trim_image::{
     radius_clears_on_surface, sliver_within, speed_clears_on_surface,
 };
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::nurbs::cone_section::ConeSection;
 use crate::nurbs::geom::dist_cpt_cpt;
 use crate::nurbs::nurbs_crv::to_euclid;
 use crate::surface::surface::Surface;
@@ -618,6 +619,46 @@ pub(crate) struct EdgeEnds {
     /// uses lies on a plane, excluding edges supported entirely by multiple planes
     /// (whose intersection is a line; coplanar faces use `faces_tangent`).
     pub bounds_plane: bool,
+    /// Not upstream (tangency-labs/solidcraft#32271): the conic in which a plane and a cone of
+    /// the edge's faces meet. `None` for an edge between other faces.
+    pub section: Option<ConeSection>,
+}
+
+/// The share of its exact section's smallest radius of curvature ([`EdgeEnds::section`]) that an
+/// edge's curve may turn by near the section's tip.
+///
+/// No share follows from how the curve was fitted: a fit is held to its section in position
+/// only, which bounds no curvature. So this is a floor, not a claim about the fit, and it is safe
+/// either way: a curve that turns more tightly is refused, as it is without a section, and one
+/// that passes is known to turn at most five times as tightly as a smooth conic does within the
+/// same few radii, which is no kink at the scale of the faces that meet there. A fifth rather
+/// than all of it, as fits well within the tolerance turned up to four times as tightly at a
+/// conic's tip.
+const SECTION_RADIUS_SHARE: f64 = 0.2;
+
+/// Whether an edge's curve `curve` may turn with the radius `radius` at its parameter `t`, though
+/// that is below the check's `limit`: by no more than [`SECTION_RADIUS_SHARE`] of its exact
+/// section's smallest radius, and only where that share of the section's own radius is below the
+/// limit, so that a fit as good as any would be refused too. The rest of the edge keeps the
+/// limit. `false` on an edge without a section.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] from evaluation; a point that can't be evaluated is `false`.
+fn turns_as_its_section(
+    curve: &BSplineCurve,
+    ends: Option<&EdgeEnds>,
+    t: f64,
+    (radius, limit): (f64, f64),
+) -> Result<bool> {
+    let Some(section) = ends.and_then(|e| e.section.as_ref()) else {
+        return Ok(false);
+    };
+    if radius < SECTION_RADIUS_SHARE * section.least_radius() {
+        return Ok(false);
+    }
+    let point = ignored(curve.evaluate_point(t))?;
+    Ok(point.is_some_and(|p| SECTION_RADIUS_SHARE * section.radius_at(p) < limit))
 }
 
 /// Whether end `end` (0: the start, 1: the end) of `curve` is a zero-speed tangent
@@ -1633,6 +1674,17 @@ impl BSplineCurve {
     /// Those of the degeneracy test; `InvalidInput` for an unclamped knot vector
     /// (upstream reads outside the control points).
     pub fn has_internal_pole(&self, k: &Kernel, tol: f64) -> Result<bool> {
+        self.has_pole_span(k, tol, |_| Ok(true))
+    }
+
+    /// [`BSplineCurve::has_internal_pole`], a span with coincident control points counting
+    /// only where `confirm`, given the index of its first control point, holds too.
+    fn has_pole_span(
+        &self,
+        k: &Kernel,
+        tol: f64,
+        confirm: impl Fn(usize) -> Result<bool>,
+    ) -> Result<bool> {
         let mut rtn = false;
 
         // no work - no BSplineCurve representation
@@ -1664,6 +1716,9 @@ impl BSplineCurve {
         // for every knot span - seek sets of coincident control points
         let mut ii = 0usize;
         while ii + 1 < unique_knots.len() && !rtn {
+            if ii % 1024 == 0 {
+                k.check_cancelled(OP_POLE)?;
+            }
             knot_count += mults
                 .get(ii)
                 .copied()
@@ -1685,10 +1740,36 @@ impl BSplineCurve {
             }
 
             // remember when ivl is degenerate
-            rtn |= test;
+            rtn |= test && confirm(cp_index)?;
             ii += 1;
         }
         Ok(rtn)
+    }
+
+    /// Whether the `degree + 1` control points of this UV trim from index `first` are
+    /// within `tol` of one another's first on `surface`. `true` where the surface cannot
+    /// be evaluated at one (the caller's own measure stands).
+    fn span_is_a_point_on(
+        &self,
+        k: &Kernel,
+        surface: &Surface,
+        first: usize,
+        tol: f64,
+    ) -> Result<bool> {
+        let Some(cur) = self.nurb.as_ref() else {
+            return Ok(true);
+        };
+        let mut start: Option<Point3> = None;
+        for &pw in cur.cpts().iter().skip(first).take(cur.degree() + 1) {
+            let uv = to_euclid(pw);
+            let Some(image) = ignored(surface.evaluate_point(k, Point2::new(uv.x, uv.y)))? else {
+                return Ok(true);
+            };
+            if !start.get_or_insert(image).closer_than(tol, image) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// The first-fundamental-form Cholesky factor `[a, b, c]` used to map a 2D UV trim's
@@ -2093,9 +2174,9 @@ impl BSplineCurve {
     }
 
     /// Not upstream (#22184): this 3D curve cut where its radius of curvature falls below
-    /// the splitter's threshold at an end, or beside one (#15301), so that every piece
-    /// clears its own threshold. Returns `None` when the curve clears the threshold, or when
-    /// no cuts make every piece pass.
+    /// the splitter's threshold at an end, so that every piece clears its own threshold.
+    /// Returns `None` when the curve clears the threshold, when the smallest radius is
+    /// inside the curve, or when no cuts make every piece pass.
     /// The pieces are copies trimmed to consecutive intervals of the natural one
     /// ([`BSplineCurve::trim`]: knot insertion, the parameters kept), in order.
     ///
@@ -2105,11 +2186,6 @@ impl BSplineCurve {
     /// A turn sharp only against the whole curve's speed passes once cut off. The
     /// longest such piece is cut off ([`BSplineCurve::cut_sharp_end`]), and the rest read
     /// again: cut again where it still fails at an end, at most [`SHARP_END_CUTS`] times.
-    ///
-    /// A cubic with a short last leg `l` turns tightest not at its end but just inside it (of
-    /// the order of `l^2` in the parameter), so a smallest radius inside the curve is cut off
-    /// with the nearer end. The piece must hold the bend: one that passes only because the
-    /// bend is left in the rest gains nothing, and the curve is then used as given.
     ///
     /// # Errors
     ///
@@ -2123,28 +2199,25 @@ impl BSplineCurve {
         // the pieces cut off the start, and off the end (the last cut the innermost)
         let (mut head, mut tail): (Vec<Self>, Vec<Self>) = (Vec::new(), Vec::new());
         for _ in 0..=SHARP_END_CUTS {
-            let (small, bend) = rest.read_small_radius(k)?;
-            let end = match (small, bend) {
-                (SmallRadius::Nowhere, _) if head.is_empty() && tail.is_empty() => return Ok(None),
-                (SmallRadius::Nowhere, _) => {
+            match rest.small_radius(k)? {
+                SmallRadius::Nowhere if head.is_empty() && tail.is_empty() => return Ok(None),
+                SmallRadius::Nowhere => {
                     tail.reverse();
                     return Ok(Some(head.into_iter().chain([rest]).chain(tail).collect()));
                 }
-                (SmallRadius::End(end), _) => end,
-                (SmallRadius::Elsewhere, Some(t)) => {
-                    usize::from(t >= rest.natural_interval().evaluate(0.5))
+                SmallRadius::End(end) => {
+                    let Some((piece, left)) = rest.cut_sharp_end(k, end)? else {
+                        return Ok(None);
+                    };
+                    if end == 0 {
+                        head.push(piece);
+                    } else {
+                        tail.push(piece);
+                    }
+                    rest = left;
                 }
-                (SmallRadius::Elsewhere, None) => return Ok(None),
-            };
-            let Some((piece, left)) = rest.cut_sharp_end(k, end, bend)? else {
-                return Ok(None);
-            };
-            if end == 0 {
-                head.push(piece);
-            } else {
-                tail.push(piece);
+                SmallRadius::Elsewhere => return Ok(None),
             }
-            rest = left;
         }
         Ok(None)
     }
@@ -2154,14 +2227,6 @@ impl BSplineCurve {
     /// also identifies whether the minimum is at an end (within `EFF_ZERO` scaled
     /// by the interval).
     fn small_radius(&self, k: &Kernel) -> Result<SmallRadius> {
-        Ok(self.read_small_radius(k)?.0)
-    }
-
-    /// [`BSplineCurve::small_radius`], and with [`SmallRadius::Elsewhere`] the parameter of
-    /// the small radius inside the curve (`None`: the curve cannot be sized or searched).
-    /// Inside the curve a radius is small only below the threshold test 14 of `AssertValid`
-    /// reads too ([`bounded_radius_tol`]): a curve that test takes is not cut for it.
-    fn read_small_radius(&self, k: &Kernel) -> Result<(SmallRadius, Option<f64>)> {
         let domain = self.natural_interval();
         let request = BoundingBoxRequest {
             normal: true,
@@ -2171,10 +2236,9 @@ impl BSplineCurve {
         let Some(bbox) =
             ignored(self.calculate_bounding_box(&domain, request))?.and_then(|b| b.normal)
         else {
-            return Ok((SmallRadius::Elsewhere, None));
+            return Ok(SmallRadius::Elsewhere);
         };
-        let size = bbox.size().length();
-        let (tol, sep) = bounded_scale(size, domain.length());
+        let (tol, sep) = bounded_scale(bbox.size().length(), domain.length());
         let (ok, solutions) = global_property_analysis(
             k,
             self,
@@ -2183,24 +2247,21 @@ impl BSplineCurve {
             sep,
         )?;
         if !ok {
-            return Ok((SmallRadius::Elsewhere, None));
+            return Ok(SmallRadius::Elsewhere);
         }
         let Some(first) = solutions.first() else {
-            return Ok((SmallRadius::Nowhere, None));
+            return Ok(SmallRadius::Nowhere);
         };
         // (a radius that is not a number passes, as in the test)
         if first.solution_value.partial_cmp(&tol) != Some(std::cmp::Ordering::Less) {
-            return Ok((SmallRadius::Nowhere, None));
+            return Ok(SmallRadius::Nowhere);
         }
         let t = first.param(0)?;
         let (on_end, other) = domain.is_value_on_boundary(t, EFF_ZERO * (1.0 + domain.length()));
         Ok(match on_end {
-            false if first.solution_value >= bounded_radius_tol(size, domain.length()) => {
-                (SmallRadius::Nowhere, None)
-            }
-            false => (SmallRadius::Elsewhere, Some(t)),
-            true if other == domain.max() => (SmallRadius::End(0), None),
-            true => (SmallRadius::End(1), None),
+            false => SmallRadius::Elsewhere,
+            true if other == domain.max() => SmallRadius::End(0),
+            true => SmallRadius::End(1),
         })
     }
 
@@ -2208,14 +2269,8 @@ impl BSplineCurve {
     /// end) that passes test 14 ends: the cut moved towards `end` by halving that piece's
     /// interval, from half the curve, until the piece passes; `(piece, rest)`, or `None`
     /// once the piece's bounding box is smaller than the zone tolerance (an edge that short
-    /// is degenerate), the interval halves no more, or the piece no longer holds `bend`, the
-    /// parameter of the small radius where it is inside the curve.
-    fn cut_sharp_end(
-        &self,
-        k: &Kernel,
-        end: usize,
-        bend: Option<f64>,
-    ) -> Result<Option<(Self, Self)>> {
+    /// is degenerate) or the interval halves no more.
+    fn cut_sharp_end(&self, k: &Kernel, end: usize) -> Result<Option<(Self, Self)>> {
         let domain = self.natural_interval();
         let (lo, hi) = (domain.min(), domain.max());
         let zone = zone_tol_3d(k, SmallTopoType::NormalSize);
@@ -2229,9 +2284,6 @@ impl BSplineCurve {
             len *= 0.5;
             let s = if end == 0 { lo + len } else { hi - len };
             if !(s > lo && s < hi) {
-                return Ok(None);
-            }
-            if bend.is_some_and(|t| if end == 0 { t >= s } else { t <= s }) {
                 return Ok(None);
             }
             let cut = if end == 0 { [lo, s] } else { [s, hi] };
@@ -2981,7 +3033,10 @@ impl BSplineCurve {
 
             // The solution value is not necessarily the length of the first
             // derivative, so evaluate it at the solution parameter.
-            for start in &solutions {
+            for (n, start) in solutions.iter().enumerate() {
+                if n % 1024 == 0 {
+                    k.check_cancelled(OP_ASSERT)?;
+                }
                 // solution parameter value
                 let param = start.param(0)?;
 
@@ -3105,6 +3160,19 @@ impl BSplineCurve {
                     let size = curve_box_diagonal(copy_curve, &domain, control);
                     radius_tol = bounded_radius_tol(size, size_t);
                 }
+                // Not upstream (#32271): a conic has no cusp however tightly it turns. A plane
+                // that passes a cone's tip at a small distance cuts it in one whose radius
+                // there is of the size of that distance, true and below any share of the
+                // curve's size. The edge's own curve is held to its section at each point
+                // (`turns_as_its_section` below). A UV trim, which has to follow that curve, is
+                // held to the section's smallest radius: it is measured with one metric for all
+                // of it, so on a cone it can read as a tight turn far from the tip, where its
+                // image is straight, and the proofs on the surface below need the lower limit.
+                if has_metric {
+                    if let Some(section) = ovr.edge_ends.and_then(|e| e.section.as_ref()) {
+                        radius_tol = radius_tol.min(SECTION_RADIUS_SHARE * section.least_radius());
+                    }
+                }
                 radii = radii_ok;
                 rtn &= report(
                     &mut list,
@@ -3115,11 +3183,20 @@ impl BSplineCurve {
                     UNDEF_DOUBLE,
                     |_| {},
                 )?;
+                let mut kinks = Vec::new();
                 if radii {
-                    sols
-                } else {
-                    Vec::new()
+                    for s in sols {
+                        let (r, t) = (s.solution_value, s.param(0)?);
+                        if r < radius_tol
+                            && dim == 3
+                            && turns_as_its_section(self, ovr.edge_ends, t, (r, radius_tol))?
+                        {
+                            continue;
+                        }
+                        kinks.push(s);
+                    }
                 }
+                kinks
             } else {
                 Vec::new()
             };
@@ -3191,7 +3268,10 @@ impl BSplineCurve {
                 }
                 // the whole trim, certified once
                 let mut whole_clears: Option<bool> = None;
-                for (s, &p) in solutions.iter().zip(&params) {
+                for (n, (s, &p)) in solutions.iter().zip(&params).enumerate() {
+                    if n % 1024 == 0 {
+                        k.check_cancelled(OP_ASSERT)?;
+                    }
                     let growth = (p - domain.min()).abs() <= stretch[0]
                         || (p - domain.max()).abs() <= stretch[1];
                     let smooth_on_surface = match on_surface {
@@ -3259,10 +3339,18 @@ impl BSplineCurve {
         if let Some(l) = trim_metric(k, self, ovr.bounded, ovr.trim_surface, &interval)? {
             pole_curve = mapped_trim(self, l);
         }
-        let has_internal_pole = pole_curve
-            .as_ref()
-            .unwrap_or(self)
-            .has_internal_pole(k, pole_tol)?;
+        // Not upstream (#37500): that metric is the surface's at the trim's middle. A short
+        // span elsewhere, on a faster part of the surface (the strip between two knot lines a
+        // hair apart), is a point only if its control points are one on the surface too.
+        let mapped_on = ovr.trim_surface.filter(|_| pole_curve.is_some());
+        let has_internal_pole = pole_curve.as_ref().unwrap_or(self).has_pole_span(
+            k,
+            pole_tol,
+            |first| match mapped_on {
+                Some(surface) => self.span_is_a_point_on(k, surface, first, pole_tol),
+                None => Ok(true),
+            },
+        )?;
         rtn &= report(
             &mut list,
             key,
@@ -3374,6 +3462,7 @@ mod tests {
     use super::*;
     use crate::nurbs::math::{CPoint, NOW};
     use crate::nurbs::nurbs_crv::allocate_nurb_curve;
+    use crate::surface::cone::Cone;
     use std::f64::consts::PI;
 
     /// A non-rational 3D curve of degree `p` through `pts` with `knots`.
@@ -4374,6 +4463,60 @@ mod tests {
         assert!(!idx.contains(&15), "{idx:?}");
     }
 
+    /// #37500: a trim is measured by the metric at its middle, which says nothing of a
+    /// short span on a faster strip of the surface. The sheet's `x` is `10 u` up to `u = 1`,
+    /// rises by `width` over the next `4e-8` of `u` (37.5 per `u` for 1.5e-6), and reaches
+    /// 20 at `u = 2`. The trim's linear pieces are at `u` = 0.2, 1, 1 + 4e-8, 1.8 with
+    /// parameters 0, 2, 2.5, 3, so its middle (1.5) is before the strip, where the speed 10
+    /// maps the middle piece to `10 * 4e-8 = 4e-7`, under the pole tolerance 1e-6. On the
+    /// sheet that piece is `width` long: a pole for 5e-7, none for 1.5e-6.
+    #[test]
+    fn a_trims_short_span_on_a_fast_strip_is_measured_on_that_strip() {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let k = Kernel::default();
+        let gap = 4e-8;
+        let control: Vec<Vec3> = [0.2, 1.0, 1.0 + gap, 1.8]
+            .iter()
+            .map(|&u| Vec3::new(u, 0.5, 0.0))
+            .collect();
+        let trim = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 1,
+            control_points: &control,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 1, 1, 2],
+            knots: &[0.0, 2.0, 2.5, 3.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        for (width, pole) in [(5e-7, true), (1.5e-6, false)] {
+            let rows: Vec<Vec<CPoint>> = [0.0, 10.0, 10.0 + width, 20.0]
+                .iter()
+                .map(|&x| {
+                    [0.0, 10.0]
+                        .iter()
+                        .map(|&y| CPoint::new(x, y, 0.0, 1.0))
+                        .collect()
+                })
+                .collect();
+            let net = NlSurface::new(
+                rows,
+                1,
+                1,
+                vec![0.0, 0.0, 1.0, 1.0 + gap, 2.0, 2.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+            let idx = failed_tests(&k, &trim, Some(&sheet));
+            assert_eq!(idx.contains(&15), pole, "width {width}: {idx:?}");
+        }
+    }
+
     /// [`radius_clears_on_surface`] bounds the radius of the trim's image: on a plane
     /// spanning 600 x 3 over the unit square, the quadratic trim whose image has the
     /// control points `(-1, 1) (0, -1) (1, 1)` about the square's centre (a parabola 200
@@ -5126,6 +5269,7 @@ mod tests {
             interval: Extent1d::from_raw(interval.0, interval.1),
             faces_tangent: [Ok(faces_tangent), Ok(faces_tangent)],
             bounds_plane: false,
+            section: None,
         }
     }
 
@@ -5140,6 +5284,71 @@ mod tests {
             .collect();
         assert_eq!(ok, idx.is_empty(), "{idx:?}");
         idx
+    }
+
+    /// The parabola `x² = 2 d y + d²` in the plane `z = y + d`, up to `x` either side: where that
+    /// plane cuts the cone `x² + y² = z²`. As control points, moved by `by`.
+    fn cone_parabola(d: f64, x: f64, by: Vec3) -> Vec<[f64; 3]> {
+        let y = |xx: f64| (xx - d * d) / (2.0 * d);
+        [(-x, x * x), (0.0, -x * x), (x, x * x)]
+            .map(|(x, xx)| [x + by.x, y(xx) + by.y, y(xx) + d + by.z])
+            .to_vec()
+    }
+
+    /// The section of that cone by the plane `z = y + d`, whose radius at its tip is `d / √2`.
+    fn cone_section(k: &Kernel, d: f64) -> ConeSection {
+        let at = Axis2Placement::new(Vec3::Z, Vec3::X, Vec3::Y);
+        let cone = Cone::create_canonical(k, &at, 1.0, 2.0, 1.0, false, false).unwrap();
+        let apex = cone.apex(k).unwrap().point;
+        assert!(apex.length() < 1e-14, "{apex:?}");
+        let normal = Vec3::new(0.0, -1.0, 1.0) / 2.0_f64.sqrt();
+        cone.section(k, Vec3::Z * d, normal).unwrap().unwrap()
+    }
+
+    /// #32271: a plane that passes a cone's tip at a small distance cuts it in a parabola whose
+    /// radius at its tip is below a ten-thousandth of its size, a kink (test 14) on an edge that
+    /// knows no section. On the edge of that section it is none.
+    ///
+    /// A real kink still is one there: a curve that turns ten times as tightly as the section
+    /// does at the tip, and one that turns only as tightly as the tip, but at a point of the
+    /// section where that is all but straight, by itself or after the tip on the same curve.
+    #[test]
+    fn a_conic_edge_may_turn_as_tightly_as_its_section_and_no_kink_may() {
+        let (d, x, k) = (4e-5, 8e-3, Kernel::default());
+        let bezier = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let tip = cone_parabola(d, x, Vec3::ZERO);
+        let of = |d: f64| EdgeEnds {
+            section: Some(cone_section(&k, d)),
+            ..ends((0.0, 1.0), false)
+        };
+        let nurb = curve(2, &tip, &bezier);
+        assert_eq!(
+            edge_failed_tests(&k, &nurb, Some(&ends((0.0, 1.0), false))),
+            [14]
+        );
+        assert!(edge_failed_tests(&k, &nurb, Some(&of(d))).is_empty());
+        assert_eq!(edge_failed_tests(&k, &nurb, Some(&of(10.0 * d))), [14]);
+
+        // the same bend, its tip on the section's point 50 d beside the section's own tip
+        let beside = Vec3::new(50.0 * d, 1250.0 * d, 1250.0 * d);
+        let radius = cone_section(&k, d).radius_at(beside + Vec3::new(0.0, -d / 2.0, d / 2.0));
+        assert!(radius > 1e5 * d, "{radius}");
+        let kink = curve(2, &cone_parabola(d, x, beside), &bezier);
+        assert_eq!(edge_failed_tests(&k, &kink, Some(&of(d))), [14]);
+
+        // and after the tip on one curve: on straight ahead, then back a little beside itself,
+        // with a radius of 2 |u x v|² / |v - u|³ for the two legs u and v of that turn: 1.3e-5
+        // and 5e-5, tighter and gentler than the tip
+        let [second, third] = [tip[1], tip[2]].map(|[x, y, z]| Vec3::new(x, y, z));
+        let ahead = third - second;
+        for beside in [0.01, 0.02] {
+            let turn = [third + ahead, third + ahead * 0.1 + Vec3::X * beside];
+            let mut both = tip.clone();
+            both.extend(turn.map(|p| [p.x, p.y, p.z]));
+            let both = curve(2, &both, &[0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
+            let failed = edge_failed_tests(&k, &both, Some(&of(d)));
+            assert_eq!(failed, [14], "{beside}");
+        }
     }
 
     #[test]
@@ -5172,6 +5381,7 @@ mod tests {
                 Ok(true),
             ],
             bounds_plane: false,
+            section: None,
         };
         assert!(c
             .assert_valid_on_edge(&k, None, true, ObjectKey(7), None, Some(&unported))
@@ -5282,6 +5492,7 @@ mod tests {
         // nor on a planar face's boundary
         let planar = EdgeEnds {
             bounds_plane: true,
+            section: None,
             ..ends((0.0, 1.0), false)
         };
         assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
@@ -5384,6 +5595,7 @@ mod tests {
         );
         let planar = EdgeEnds {
             bounds_plane: true,
+            section: None,
             ..ends((0.0, 1.0), false)
         };
         let failures = edge_failed_tests(&Kernel::default(), &c, Some(&planar));
@@ -5413,6 +5625,7 @@ mod tests {
         ]);
         let planar = EdgeEnds {
             bounds_plane: true,
+            section: None,
             ..ends((0.0, 1.0), false)
         };
         let failures = |trim: &BSplineCurve| {
@@ -5443,6 +5656,7 @@ mod tests {
         let k = Kernel::default();
         let planar = EdgeEnds {
             bounds_plane: true,
+            section: None,
             ..ends((0.0, 1.0), false)
         };
         let c = zero_speed_end_curve();
@@ -5451,6 +5665,7 @@ mod tests {
         assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
         let inner = EdgeEnds {
             bounds_plane: true,
+            section: None,
             ..ends((0.25, 1.0), false)
         };
         assert_eq!(edge_failed_tests(&k, &c, Some(&inner)), vec![3, 14]);
@@ -5464,6 +5679,7 @@ mod tests {
             assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
             let longer = EdgeEnds {
                 bounds_plane: true,
+                section: None,
                 ..ends((0.0, 1.25), false)
             };
             assert_eq!(
@@ -5710,36 +5926,6 @@ mod tests {
         assert_cut_exactly(&k, &c, &pieces);
     }
 
-    /// #15301: `x = 3t - t^3`, `y = h t^3`, with `h = 0.01`. The radius of curvature is
-    /// `|C'|^3 / |C' x C''| = 1.5 ((1 - t^2)^2 + h^2 t^4)^1.5 / (h t)`: smallest at
-    /// `1 - t = 5 h^2 / 12 = 4.2e-5` to first order, inside the curve, where it is
-    /// `1.5 h^2 = 1.5e-4`, below the curve's size (2) over 1e4.
-    const BESIDE_END: [[f64; 3]; 4] = [
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [2.0, 0.0, 0.0],
-        [2.0, 0.01, 0.0],
-    ];
-
-    #[test]
-    fn a_cubic_that_turns_sharply_beside_an_end_is_cut_there_exactly() {
-        let k = Kernel::default();
-        let mut reversed = BESIDE_END;
-        reversed.reverse();
-        for (pts, bend) in [(BESIDE_END, 1.0 - 4.2e-5), (reversed, 4.2e-5)] {
-            let c = curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
-            let (small, at) = c.read_small_radius(&k).unwrap();
-            assert_eq!(small, SmallRadius::Elsewhere);
-            let at = at.expect("the bend is inside the curve");
-            assert!((at - bend).abs() < 1e-5, "{at}");
-            let pieces = c.split_sharp_ends(&k).unwrap().expect("cut");
-            assert_cut_exactly(&k, &c, &pieces);
-            for p in &pieces {
-                assert!(p.assert_valid(&k, None, false, ObjectKey(0)).unwrap());
-            }
-        }
-    }
-
     #[test]
     fn a_cubic_that_turns_sharply_inside_is_not_cut() {
         // (0, 0), (10, 10), (e, 10), (10, 0): at t = 1/2 the velocity is (0.75 e, 0) and the
@@ -5750,7 +5936,6 @@ mod tests {
         let pts = [[0.0, 0.0], [10.0, 10.0], [0.01, 10.0], [10.0, 0.0]].map(|[x, y]| [x, y, 0.0]);
         let c = curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::Elsewhere);
-        // no piece at an end both holds the bend and passes
         assert!(c.split_sharp_ends(&k).unwrap().is_none());
     }
 

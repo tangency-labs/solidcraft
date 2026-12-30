@@ -201,6 +201,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 pub use crate::nurbs::curve_enclosure::{
     curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred, NurbsCurve,
 };
+use crate::surface::procedural_blend::chamfer::{HeldAngle, StationSize};
 use crate::surface::surface::Surface;
 
 const OP: &str = "blend::fillet_section::certificate";
@@ -432,9 +433,21 @@ pub enum GnLaw<'a> {
     /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
     /// wedge of the two current feet.
     EqualSetback([f64; 2]),
+    /// A distance along one face and the angle to it, measured at the wedge of the two current
+    /// feet.
+    HeldAngle(HeldAngle),
     /// A constant ball on supports of one height profile: the stations close on the
     /// profiles' parameters ([`super::shared_profile`]).
     SharedProfile(SharedProfile),
+}
+
+impl From<StationSize> for GnLaw<'_> {
+    fn from(size: StationSize) -> Self {
+        match size {
+            StationSize::Setbacks(d) => Self::EqualSetback(d),
+            StationSize::Angle(held) => Self::HeldAngle(held),
+        }
+    }
 }
 
 impl<'a> GnLaw<'a> {
@@ -456,6 +469,7 @@ impl<'a> GnLaw<'a> {
         match *self {
             Self::Curve { .. } => None,
             Self::EqualSetback(setbacks) => Some(StationRule::EqualSetback(setbacks)),
+            Self::HeldAngle(held) => Some(StationRule::HeldAngle(held)),
             Self::SharedProfile(shared) => Some(StationRule::SharedProfile(shared)),
         }
     }
@@ -593,6 +607,21 @@ pub struct Enclosure {
     pub ds_lo: [[f64; 2]; 2],
     /// The point V's series over the span (`pV`, 7102bc5).
     pub v: VSer<Ivl>,
+    /// Not upstream: where the feet's equations were proved to have one solution.
+    pub root: OneRoot,
+}
+
+/// A box in which the feet's equations over `at` were proved to have exactly one solution at
+/// every s of `at.s`: Krawczyk's box as it stood when the test passed, before it was tightened.
+/// Not upstream; handed out for a caller that asks whether two proofs are of one solution: they
+/// are where they are over the same pieces and one proved solution lies in both boxes. (Of a
+/// piecewise `at`, on the cells taken.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OneRoot {
+    /// The s, and the polynomial pieces the equations are on.
+    pub at: SpanAt,
+    /// The feet's box.
+    pub within: [Ivl; 4],
 }
 
 fn ivl_at(x: &[Ivl; 4], i: usize) -> Ivl {
@@ -1797,6 +1826,7 @@ fn enclose_over_cells(
     // scales (#13692, [`contraction_in`])
     let mut scales: Option<[f64; 4]> = None;
     let mut proved = false;
+    let mut within = bx_;
     // G at the box's centre (which the iterations keep) for every s in the span
     let sg = {
         let pc = gn_try!(partials_over(xm, xm, 2), Inner::Unproved);
@@ -1835,6 +1865,7 @@ fn enclose_over_cells(
         let verdict = classify_k(&kk, &bx_);
         let inside = q < 1.0 && verdict == KVerdict::Inside;
         if inside {
+            within = bx_;
             for (xi, ki) in bx_.iter_mut().zip(&kk) {
                 *xi = Ivl::new(cmax(xi.lo, ki.lo), cmin(xi.hi, ki.hi));
             }
@@ -2072,6 +2103,7 @@ fn enclose_over_cells(
             ds,
             ds_lo,
             v,
+            root: OneRoot { at: *at, within },
         },
         bx_,
     ))))
@@ -3294,6 +3326,9 @@ pub struct CertifiedPiece {
     pub tight: Option<Box<TightPiece>>,
     /// What taking them needs, until they are taken (`None`: taken, or none to take).
     pub inputs: Option<Box<PieceInputs>>,
+    /// The boxes of the enclosures its terms are of: the interval enclosure over the piece, the
+    /// one at its middle and the feet's Taylor models', each where it was taken.
+    pub roots: Vec<OneRoot>,
 }
 
 /// A piece's terms from the feet's Taylor models over it
@@ -3513,6 +3548,7 @@ fn take_tight_with(
     } else {
         None
     };
+    p.roots.push(e5.root);
     p.tight = Some(Box::new(TightPiece {
         fourth: meet_fourth(&p.fourth, &fourth_tm),
         series,
@@ -4656,8 +4692,14 @@ pub struct SpanReuse<'a> {
     /// bound over the target as the span's bound leaves this off.
     pub over_is_halved: bool,
     /// In: how many levels past [`SPAN_MAX_LEVEL`] may be tried. They stop where the span's
-    /// least values are over the target: no level certifies it.
+    /// least values are over the target: no level certifies it. Not used with [`Self::finest`].
     pub deeper: u32,
+    /// In: the finest level tried, whatever [`Self::deeper`] says; `None`: [`SPAN_MAX_LEVEL`] and
+    /// the levels `deeper` adds.
+    pub finest: Option<u32>,
+    /// Out: the pieces enclosed, those taken from an inherited level not counted: the
+    /// certificate's work, the same on every machine.
+    pub pieces: usize,
     /// In: where this same span, to this same target ([`SpanReuse::to_target`]), ran out of
     /// levels before ([`SpanReuse::ran_out`]). The levels go on from the one after
     /// [`SPAN_MAX_LEVEL`]; the ones up to it would only give that bound again.
@@ -4703,6 +4745,8 @@ fn certified_piece(
         (Some(e5), Some((mid, e4))) => fourth_of(e5, e4, eb.s - ea.s, ctx.l_jets, *mid),
         _ => (UNPROVED_FOURTH, None),
     };
+    let middle = pe.mid.as_ref().map(|(_, e4)| e4.root);
+    let roots = pe.e5.iter().map(|e5| e5.root).chain(middle).collect();
     let inputs = match pe.mid {
         Some((mid, e4)) if tm_faces => Some(Box::new(PieceInputs {
             at: span_at(faces_n, ea, eb),
@@ -4721,6 +4765,7 @@ fn certified_piece(
         },
         tight: None,
         inputs,
+        roots,
     }
 }
 
@@ -4985,7 +5030,11 @@ pub fn gn_certify_span_reusing(
     // feet's Taylor models are taken only while it is at most the target (#14405)
     let mut lb = 0.0_f64;
     // a halved span's pieces over this half: its level one coarser than theirs
-    let mut start = reuse.start.min(SPAN_MAX_LEVEL);
+    let finest = match reuse.finest {
+        Some(f) => f.min(SPAN_MAX_LEVEL),
+        None => SPAN_MAX_LEVEL.saturating_add(reuse.deeper),
+    };
+    let mut start = reuse.start.min(finest).min(SPAN_MAX_LEVEL);
     // to a target, a level is looked at first where the one before it failed
     // ([`level_over_at`]); not where the thumbweight varies, whose range is met over every level
     // proved, nor on a blend by its definition, whose faces keep what the levels solve
@@ -5088,7 +5137,7 @@ pub fn gn_certify_span_reusing(
     let mut open = true;
     // the last level whose end stations were all solved, and those stations
     let mut solved_ends: Option<(u32, Vec<GnStation>)> = None;
-    for level in start..=SPAN_MAX_LEVEL.saturating_add(reuse.deeper) {
+    for level in start..=finest {
         k.check_cancelled(OP_CERTIFY_SPAN)?;
         if level > SPAN_MAX_LEVEL && lb > target {
             open = false;
@@ -5166,6 +5215,7 @@ pub fn gn_certify_span_reusing(
                 break;
             }
             k.check_cancelled(OP_CERTIFY_SPAN)?;
+            reuse.pieces += 1;
             // the piece's enclosures ([`gn_fourth_over_series`]'s); the middle's also where
             // the piece's is not proved, for its feet's Taylor models (#14405)
             let always = tm_faces && gate(&acc, &ctx, lb) <= target;
@@ -5981,6 +6031,31 @@ mod tests {
             long.is_finite() && long < target && long >= jl,
             "{long} {jl}"
         );
+
+        // each piece of the level that proved it hands out its boxes: at the piece's middle every
+        // one of them has the closed form's feet in it
+        let mut reuse = SpanReuse::default();
+        let faces_n = [&np, &nc];
+        let again = gn_certify_span_reusing(
+            &k, faces_n, &ln, faces, &leader, &a, &lb, rr, side, n, target, None, None, None,
+            &mut reuse,
+        )
+        .unwrap();
+        let kept = reuse.kept.expect("a level proved");
+        assert!(again.to_bits() == long.to_bits(), "{again} {long}");
+        let ends = [kept.pieces[0].s[0], kept.pieces[kept.pieces.len() - 1].s[1]];
+        assert!(ends == [a.s, lb.s], "over all of the span: {ends:?}");
+        for p in &kept.pieces {
+            let mid = 0.5 * (p.s[0] + p.s[1]);
+            let l = leader.evaluate_point(mid).unwrap();
+            assert!(p.roots.len() >= 2, "over the piece and at its middle");
+            for root in &p.roots {
+                assert!(contains(root.at.s, mid), "{root:?}");
+                for (x, l) in root.within.iter().zip([l.x, l.y]) {
+                    assert!(x.lo < l && l < x.hi && x.hi - x.lo < 1.0, "{x:?} {l}");
+                }
+            }
+        }
 
         // the pieces worked out beside each other ([`PiecesAhead`]) give the bound, bit for
         // bit, and the work a kernel that works every piece itself counts (one whose cancel
@@ -7795,6 +7870,18 @@ mod tests {
                 ds: [[1.0; 2]; 2],
                 ds_lo: [[1.0; 2]; 2],
                 v: VSer::constant(p),
+                root: OneRoot {
+                    at: SpanAt {
+                        s: IZ,
+                        xa: [0.0; 4],
+                        xb: [0.0; 4],
+                        ku: [0; 2],
+                        kv: [0; 2],
+                        leader: None,
+                        piecewise: true,
+                    },
+                    within: b,
+                },
             };
             Inner::Proved(Box::new((e, b)))
         };
