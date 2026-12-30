@@ -4923,11 +4923,13 @@ pub(crate) fn fillet_least_setback(ctx: &egui::Context, s: &Session, items: &[Se
         return least;
     }
     let st = crate::open_meshing::session_world(s);
-    let least = bodies
-        .iter()
-        .filter_map(|b| st.body(b))
-        .flat_map(|b| corners.iter().filter_map(|c| solidcraft_engine::doc::kernel::fillet_least_setback(&b.body, *c, radius).ok().flatten()))
-        .reduce(f64::max);
+    let least = s.doc.runs_on.run(|| {
+        bodies
+            .iter()
+            .filter_map(|b| st.body(b))
+            .flat_map(|b| corners.iter().filter_map(|c| solidcraft_engine::doc::kernel::fillet_least_setback(&b.body, *c, radius).ok().flatten()))
+            .reduce(f64::max)
+    });
     ctx.data_mut(|d| d.insert_temp(id, (key, least)));
     least
 }
