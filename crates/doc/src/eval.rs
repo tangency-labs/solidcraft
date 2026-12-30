@@ -21315,6 +21315,19 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
     first.filter(|(d, _, _, _)| *d <= reach).map(|(_, n, _, _)| -n)
 }
 
+/// The way a hole placed at `p` goes into body `b`, looking at that body alone ([`hole_direction_at`]):
+/// over an opening in it too, where another body's face can pass through `p`. `None` where `p` lies
+/// outside the body's box (a far face's plane can still pass through it), and for a mesh body.
+pub fn hole_direction_into(b: &ModelBody, p: Vec3) -> Option<Vec3> {
+    let reach = b.display_tol().max(b.body.size() * 1e-4);
+    if b.body.is_mesh() || !b.body.exact_bounds().is_ok_and(|bounds| bounds.inflated(reach).contains(p)) {
+        return None;
+    }
+    let mut st = ModelState::default();
+    st.bodies.push(b.clone());
+    hole_direction_at(&st, p, &[])
+}
+
 /// Whether a hole mirrors a direction that leaves its face: only a design saved before an
 /// explicit direction was kept marks its holes so (`mirror_outward`, see
 /// `format/pending/hole-keeps-explicit-direction.rs`). In any other design the direction stands,

@@ -82,7 +82,7 @@ pub(crate) fn open(app: &mut SolveApp, id: ObjectId) -> Result<(), String> {
     d.editing = None;
     d.inputs.clear();
     d.active = 0;
-    for key in ["direction", "position_exprs", "all_points"] {
+    for key in ["direction", "position_exprs", "hole_body", "all_points"] {
         d.extra.remove(key);
     }
     d.extra.insert(FOLDER.into(), json!({"group": id, "holes": ids}));
@@ -136,15 +136,27 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         let Some(params) = redefine.get_mut("params").and_then(Value::as_object_mut) else { continue };
         // A hole at a point keeps the point it was made at: its edit dialog finds the face there
         // in the model before the hole (History rolled back to it), which this one is not.
-        if let Some(solidcraft_engine::doc::FeatureKind::Hole { points: None, position, at, .. }) = app.session.doc.feature(id).map(|f| &f.kind) {
+        if let Some(f) = app.session.doc.feature(id)
+            && let solidcraft_engine::doc::FeatureKind::Hole { points: None, position, at, .. } = &f.kind
+        {
             let place = match at {
                 Some(exprs) => json!(exprs.iter().map(|e| e.as_str()).collect::<Vec<_>>()),
                 None => json!([position.0.x, position.0.y, position.0.z]),
             };
             params.insert("position".into(), place);
-            // The body under that pick is no body the place was picked on: with the hole's mouth
-            // open in this model, it can be the one touching the hole's body there.
+            // The body under that pick can be the one touching the hole's body there, as the hole's
+            // mouth is open in this model: the hole's own is named instead.
+            // (A body shown away from where it was made has the place in its own frame, not in the
+            // one a body named here is read in.)
             params.remove("face_body");
+            let st = app.session.model.state();
+            let as_made = |name: &String| {
+                let frames = app.session.doc.body_frames(&st);
+                frames.iter().find(|(shown, ..)| shown == name).is_none_or(|(_, _, _, m)| *m == solidcraft_engine::doc::IDENTITY)
+            };
+            if let Some(home) = crate::dialogs::hole_home(&app.session, f, position.0).filter(as_made) {
+                params.insert("face_body".into(), json!(home));
+            }
         }
         for (key, value) in &changed {
             match value {

@@ -4359,6 +4359,47 @@ fn a_hole_in_a_face_that_another_body_touches_stays_in_the_body_picked() {
     }
 }
 
+/// The same over an opening: a wide hole on the axis of a bore through its block has no face of the
+/// block at its place, only the lid's (#44853). A new diameter leaves it in the block.
+#[test]
+fn a_hole_over_a_bore_stays_in_its_body_under_a_touching_one() {
+    for parts in [true, false] {
+        let mut h = crate::scenario::Harness::new();
+        for body in ["Lid", "Block"] {
+            let z = if body == "Lid" && !parts { 20 } else { 0 };
+            if parts {
+                h.app.run("component.create", json!({"name": body, "grounded": false})).unwrap();
+            }
+            let block = json!({"corner": [0, 0, z], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": body});
+            h.app.run("solid.box", block).unwrap();
+            if parts && body == "Lid" {
+                h.app.run("component.activate", json!({"component": "root"})).unwrap();
+                let lid = occ(&h.app, "Lid");
+                h.app.run("occurrence.move", json!({"occurrence": lid, "translate": [0, 0, 20]})).unwrap();
+            }
+        }
+        // Made with the block's part active: a bore through it, and a hole 4 mm deep over the bore.
+        let bore = json!({"position": [12, 9, 0], "diameter": 6, "body": "Block"});
+        h.app.run("solid.hole", bore).unwrap();
+        let wide = json!({"position": [12, 9, 20], "diameter": 10, "depth": 4, "face_body": "Block"});
+        h.app.run("solid.hole", wide).unwrap();
+        h.settle();
+        let left = |h: &crate::scenario::Harness, name: &str| h.app.session.world_state().unwrap().body(name).unwrap().volume().unwrap();
+        let block = |r: f64| 24000.0 - std::f64::consts::PI * (9.0 * 20.0 + (r * r - 9.0) * 4.0);
+        assert!((left(&h, "Block") - block(5.0)).abs() < 1e-3, "parts {parts}, made: {}", left(&h, "Block"));
+        let id = h.app.session.doc.features.last().expect("the hole").id;
+        h.app.edit_feature(id);
+        h.frames(4);
+        let Kind::Hole { diameter, .. } = &mut h.app.dialog.as_mut().expect("the hole dialog").kind else { panic!("the hole dialog") };
+        *diameter = "12".into();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "parts {parts}: OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert!((left(&h, "Block") - block(6.0)).abs() < 1e-3, "parts {parts}: {}", left(&h, "Block"));
+        assert!((left(&h, "Lid") - 24000.0).abs() < 1e-3, "parts {parts}: {}", left(&h, "Lid"));
+    }
+}
+
 /// Edit Feature of a circular pattern about an edge, in a moved or turned component, finds the
 /// edge again where it is shown: the saved axis was looked up at a point already in the world and
 /// placed a second time, so OK on an unchanged form picked another edge and turned the copies

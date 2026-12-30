@@ -357,6 +357,7 @@ pub use eval::followed_setbacks;
 pub use eval::followed_turn_point;
 pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
+pub use eval::hole_direction_into;
 pub use eval::hole_on_surface;
 pub use eval::hole_start;
 pub use eval::hole_target_names;

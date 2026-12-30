@@ -704,25 +704,28 @@ fn edit_holes_on_a_folder_changes_what_was_edited_in_every_hole_and_keeps_the_re
 /// hole's mouth is open then, and the face there is the other body's (#44853).
 #[test]
 fn edit_holes_on_a_folder_leaves_a_hole_in_its_body_beside_a_touching_one() {
-    let mut h = Harness::new();
-    for (name, z) in [("Under", 0), ("Over", 20)] {
-        let block = json!({"corner": [0, 0, z], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": name});
-        h.app.run("solid.box", block).unwrap();
+    for (drilled, other) in [("Under", "Over"), ("Over", "Under")] {
+        let mut h = Harness::new();
+        for (name, z) in [("Under", 0), ("Over", 20)] {
+            let block = json!({"corner": [0, 0, z], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": name});
+            h.app.run("solid.box", block).unwrap();
+        }
+        let bore = json!({"position": [12, 9, 20], "diameter": 6, "depth": 5, "face_body": drilled, "name": "Bore"});
+        h.app.run("solid.hole", bore).unwrap();
+        h.app.run("timeline.group", json!({"name": "Holes", "features": ["Bore"]})).unwrap();
+        h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
+        h.frames(3);
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Hole { diameter, .. }) => *diameter = "8 mm".into(),
+            _ => panic!("the Hole dialog is open"),
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        let left = |name: &str| h.app.session.world_state().unwrap().body(name).unwrap().volume().unwrap();
+        assert!((left(drilled) - (24000.0 - std::f64::consts::PI * 16.0 * 5.0)).abs() < 1e-3, "{drilled}: {}", left(drilled));
+        assert!((left(other) - 24000.0).abs() < 1e-3, "{other}: {}", left(other));
     }
-    h.app.run("solid.hole", json!({"position": [12, 9, 20], "diameter": 6, "depth": 5, "face_body": "Under", "name": "Bore"})).unwrap();
-    h.app.run("timeline.group", json!({"name": "Holes", "features": ["Bore"]})).unwrap();
-    h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Holes"}})).unwrap();
-    h.frames(3);
-    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
-        Some(Kind::Hole { diameter, .. }) => *diameter = "8 mm".into(),
-        _ => panic!("the Hole dialog is open"),
-    }
-    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
-    h.settle();
-    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
-    let left = |name: &str| h.app.session.world_state().unwrap().body(name).unwrap().volume().unwrap();
-    assert!((left("Under") - (24000.0 - std::f64::consts::PI * 16.0 * 5.0)).abs() < 1e-3, "{}", left("Under"));
-    assert!((left("Over") - 24000.0).abs() < 1e-3, "{}", left("Over"));
 }
 
 /// #17948: a folder of clearance holes opens as one, and a new bolt size sizes each hole and its

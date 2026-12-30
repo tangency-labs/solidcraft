@@ -14361,10 +14361,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         // A point off the face picks the face too, where the point lands on it: by its name
                         // once a pulled parameter can have moved the face (#41261).
                         Some((sk, id)) if matches!(x, Sel::Face { point, .. } if opened_onto_face(d, sk, &id, *point) || point_off_place(s, sk, &id, *point)) => {
-                            on_picked_body(json!({"sketch": sk, "points": [id], "single": true, "position": crate::hole_params::picked(s, opts, x, p)}), x)
+                            on_picked_body(d, json!({"sketch": sk, "points": [id], "single": true, "position": crate::hole_params::picked(s, opts, x, p)}), x)
                         }
                         Some((sk, id)) => json!({"sketch": sk, "points": [id], "single": true}),
-                        None => on_picked_body(json!({ "position": kept.unwrap_or_else(|| picked(p)) }), x),
+                        None => on_picked_body(d, json!({ "position": kept.unwrap_or_else(|| picked(p)) }), x),
                     }));
                 }
                 // Reference edges (#37) place the one hole by its distances from them, from where
@@ -14373,7 +14373,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if !references.is_empty() {
                     let at = sels(d, 0).iter().find_map(|x| Some((x, crate::hole_params::picked(s, opts, x, face_point(x)?))));
                     match (places.as_mut_slice(), at) {
-                        ([place], Some((x, at))) => *place = on_picked_body(json!({"position": at, "references": references}), x),
+                        ([place], Some((x, at))) => *place = on_picked_body(d, json!({"position": at, "references": references}), x),
                         _ => return Err("reference edges place one hole: pick one place on the face".into()),
                     }
                 }
@@ -15765,31 +15765,32 @@ fn hole_place_sel(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> 
     let cut = solidcraft_engine::doc::hole_target_names(&s.model.state(), f);
     let world = crate::open_meshing::session_world(s);
     let own: Vec<&str> = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name())).map(|b| b.name.as_str()).collect();
-    let found = match own.first() {
-        Some(_) => {
-            let mut hits = own.iter().filter_map(|&name| face_sel_on(s, Some(name), p));
-            let first = hits.next();
-            let enters = |hit: &Sel| hole_enters(s, f, p, hit);
-            if first.as_ref().is_some_and(|hit| !enters(hit)) { hits.find(enters).or(first) } else { first }
-        }
-        None => face_sel(s, p),
+    let home = hole_home(s, f, p);
+    let found = match (home.as_deref(), own.first()) {
+        (Some(home), _) => face_sel_on(s, Some(home), p),
+        (None, Some(_)) => own.iter().find_map(|&name| face_sel_on(s, Some(name), p)),
+        (None, None) => face_sel(s, p),
     };
     if let Some(Sel::Face { body, index, point }) = found {
         return (Sel::Face { body, index, point }, point);
     }
-    let point = own.first().map_or(p, |&name| stored_on(&stored_frames(s), name, p));
+    let point = home.as_deref().or(own.first().copied()).map_or(p, |name| stored_on(&stored_frames(s), name, p));
     (Sel::Face { body: String::new(), index: 0, point }, point)
 }
 
-/// Whether hole `f`, placed at `p` in its body's own frame, goes into the face `hit`: against the
-/// normal there. The face of a body touching that one faces the other way.
-fn hole_enters(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3, hit: &Sel) -> bool {
-    let (FeatureKind::Hole { direction, .. }, Sel::Face { body, index, .. }) = (&f.kind, hit) else { return false };
-    let world = crate::open_meshing::session_world(s);
+/// The body, as the model shows it, that hole `f` placed at `p` in its body's own frame goes into:
+/// of the bodies it cuts, the one the hole's direction leads into there. A body that touches it at
+/// the hole faces the other way (#44853). It need not have a face at the place, which can lie over
+/// an opening. `None` where the hole is on none of them, such as on a body it does not cut.
+pub(crate) fn hole_home(s: &Session, f: &solidcraft_engine::doc::Feature, p: Vec3) -> Option<String> {
+    let FeatureKind::Hole { direction, .. } = &f.kind else { return None };
     let st = s.model.state();
-    let own = world.body(body).and_then(|b| st.body(b.definition_name()));
-    let normal = own.and_then(|b| b.body.face_normal_at(*index, p).ok().flatten());
-    normal.zip(axis_now(s, &pt_expr(direction))).is_some_and(|(n, d)| n.dot(d) < 0.0)
+    let cut = solidcraft_engine::doc::hole_target_names(&st, f);
+    let world = crate::open_meshing::session_world(s);
+    let mut own = world.bodies.iter().filter(|b| cut.iter().any(|name| name == b.definition_name()));
+    let d = axis_now(s, &pt_expr(direction))?;
+    let into = |b: &solidcraft_engine::doc::ModelBody| solidcraft_engine::doc::hole_direction_into(b, p).is_some_and(|n| cut.len() == 1 || n.dot(d) > 0.0);
+    own.find(|b| st.body(b.definition_name()).is_some_and(into)).map(|b| b.name.clone())
 }
 
 /// Where the model shows the sketch point the Single hole `f` follows, while its sketch has it.
@@ -17649,7 +17650,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             position.0,
                             axis_now(s, &pt_expr(direction)).unwrap_or(-Vec3::Z),
                         );
-                        hole_place_sel(s, &f, on_face).0
+                        let (pick, at) = hole_place_sel(s, &f, on_face);
+                        // Over an opening the pick is no face of the hole's body: OK names the body.
+                        if let (Sel::Face { body, .. }, Some(home)) = (&pick, hole_home(s, &f, on_face))
+                            && body.is_empty()
+                        {
+                            d.extra.insert("hole_body".into(), json!({"body": home, "point": pt3(at)}));
+                        }
+                        pick
                     };
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
@@ -20957,12 +20965,15 @@ fn face_point(x: &Sel) -> Option<Value> {
 }
 
 /// The place of a hole picked on face `x`, naming the body picked: where parts touch, the place
-/// alone lies on both, and the hole went into the first of them in the model (#44853).
-fn on_picked_body(mut place: Value, x: &Sel) -> Value {
-    if let Sel::Face { body, .. } = x
-        && !body.is_empty()
-    {
-        place["face_body"] = json!(body);
+/// alone lies on both, and the hole went into the first of them in the model (#44853). A hole being
+/// edited over an opening in its body names that body while its place is not picked anew.
+fn on_picked_body(d: &Dialog, mut place: Value, x: &Sel) -> Value {
+    if let Sel::Face { body, point, .. } = x {
+        if !body.is_empty() {
+            place["face_body"] = json!(body);
+        } else if let Some(own) = d.extra.get("hole_body").filter(|own| own["point"] == pt3(*point)) {
+            place["face_body"] = own["body"].clone();
+        }
     }
     place
 }
