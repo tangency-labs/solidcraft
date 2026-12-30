@@ -236,7 +236,10 @@ pub(crate) fn menu_entries(app: &SolveApp) -> Vec<(String, String)> {
         .drawings
         .iter()
         .flat_map(|drawing| {
-            drawing.sheets.iter().map(|sheet| (format!("sheet.open:{}", subject(drawing.id, sheet.id)), format!("{} · {}", drawing.name, sheet.name)))
+            drawing.sheets.iter().map(|sheet| {
+                let name = crate::i18n::tr_sheet_name(&sheet.name);
+                (format!("sheet.open:{}", subject(drawing.id, sheet.id)), format!("{} · {name}", drawing.name))
+            })
         })
         .collect()
 }

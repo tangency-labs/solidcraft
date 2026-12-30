@@ -2873,6 +2873,37 @@ mod tests {
         assert!(crate::scenario::handle_at("param:d1").is_none());
     }
 
+    /// #42085: the line a rename leaves under the table, with its Undo button, fits the window:
+    /// the window keeps its width, Undo shows its whole label and OK stays on a 1280x720 screen.
+    /// On a larger screen the line stays one row high instead of taking the height left below.
+    #[test]
+    fn a_rename_keeps_the_window_width_and_ok_on_a_small_screen() {
+        for (width, height) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width": width, "height": height}));
+            h.app.run("parameters.add", json!({"name": "Depth", "expression": "10 mm"})).unwrap();
+            h.app.start("parameters.change");
+            h.frames(30);
+            let bounds = || crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            let before = bounds();
+            h.run(&json!([{"click":{"handle":"param:name:Depth"},"double":true}, {"key":"A","cmd":true}, {"text":"y"}, {"key":"Enter"}])).unwrap();
+            h.frames(6);
+            assert!(h.app.session.doc.param("y").is_some(), "the rename ran at {width}x{height}");
+            let after = bounds();
+            assert!((after.width() - before.width()).abs() < 1.0, "the window keeps its width at {width}x{height}: {before:?} -> {after:?}");
+            assert!(after.right() <= width, "the window stays on screen: {after:?}");
+            let ok = crate::scenario::rect_of("dialog:ok").unwrap();
+            assert!(ok.right() <= width, "OK stays on screen: {ok:?}");
+            let undo = crate::scenario::rect_of("params:named_toast:undo").unwrap();
+            assert!(undo.right() <= after.right(), "Undo stays inside the window: {undo:?} in {after:?}");
+            let label = h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Undo" && !t.galley.elided));
+            assert!(label, "Undo shows its whole label at {width}x{height}");
+            let key = crate::scenario::rect_of("params:key:toggle").unwrap();
+            assert!(key.top() - undo.bottom() < 24.0, "the line is one row high at {width}x{height}: {undo:?}, {key:?}");
+        }
+    }
+
     #[test]
     fn params_redesign_star_asks_for_a_name_and_escape_cancels_both() {
         let mut h = redesign_model();
@@ -6134,5 +6165,32 @@ mod tests {
         assert_eq!(d.applying.get("c.note").map(String::as_str), Some("'Val ' + number(c.n, 0)"), "built applying draft must rewrite");
         assert_eq!(d.applying.get("span").map(String::as_str), Some("c.n * 3"), "numeric applying draft must rewrite");
         h.app.params = Some(d);
+    }
+
+    /// An expression typed and not yet applied names its parameter only. A program that opens another
+    /// design in the tab closes the window, so the text cannot go into that design's parameter.
+    #[test]
+    fn a_held_expression_does_not_reach_a_design_opened_in_the_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.parameters_apply_live = false;
+        h.app.run("parameters.add", json!({"name": "width", "expression": "99 mm"})).unwrap();
+        let other = h.dir.join("other.sc").to_string_lossy().into_owned();
+        h.app.run("file.save_as", json!({"path": other})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("parameters.add", json!({"name": "width", "expression": "10 mm"})).unwrap();
+        h.app.start("parameters.change");
+        h.frames(3);
+        h.app.params.as_mut().unwrap().editing.insert("width".into(), "50 mm".into());
+        h.frames(1);
+        assert_eq!(h.call("engine.execute", json!({"command": "doc.open", "params": {"path": other}}))["ok"], true);
+        h.frames(3);
+        // Press Apply, as the person would if the window had stayed.
+        let _ = h.step(&json!({"widget": "Apply"}));
+        h.frames(3);
+        h.settle();
+        let listed = h.app.run("parameters.list", json!({})).unwrap();
+        assert_eq!(listed["parameters"][0]["expression"], "99 mm", "the text typed for the design before");
+        assert!(h.app.params.is_none(), "the window went with its design");
     }
 }

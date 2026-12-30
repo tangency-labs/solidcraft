@@ -5,6 +5,18 @@ use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// What a weld within a distance joins: `points` points into `into` points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WeldCount {
+    pub points: usize,
+    pub into: usize,
+}
+impl WeldCount {
+    fn of(groups: &[Vec<usize>]) -> Self {
+        Self { points: groups.iter().map(Vec::len).sum(), into: groups.len() }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FillMode {
     Automatic,
@@ -97,6 +109,36 @@ pub(super) fn bridge_strands(first: usize, second: usize) -> Result<Vec<[usize; 
             Ok(if first_has_fewer { [own, other] } else { [other, own] })
         })
         .collect()
+}
+
+/// How many points a [`BridgeOptions::offset`] turns a boundary of `count` points on: a whole
+/// turn is no turn.
+pub(super) fn bridge_turn(count: usize, offset: i64) -> Result<usize> {
+    let whole = i64::try_from(count).map_err(|_| bad("bridge boundary budget exceeded"))?;
+    let turn = offset.checked_rem_euclid(whole).ok_or_else(|| bad("empty bridge boundary"))?;
+    usize::try_from(turn).map_err(|_| bad("invalid bridge offset"))
+}
+
+/// The faces of a bridge of `segments` rows from ring `a` to ring `b`, both running the same way
+/// round, and the strands its rings lie along, as the two points each strand joins. The rows of
+/// points are the two rings and between them `segments - 1` rings of new points, which have as
+/// many points as the ring with fewer: ring `r` is the points `first_new + r * strands + s`, one
+/// on each strand `s`, counted from `a`. One row of faces has no strands.
+pub(super) fn bridge_rows(a: &[usize], b: &[usize], segments: usize, first_new: usize) -> Result<(Vec<[usize; 2]>, Vec<Vec<usize>>)> {
+    let mut strands = Vec::new();
+    let mut rows = vec![a.to_vec()];
+    if segments > 1 {
+        strands = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
+        for ring in 0..segments - 1 {
+            rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
+        }
+    }
+    rows.push(b.to_vec());
+    let mut faces = Vec::new();
+    for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
+        bridge_row(near, far, &mut faces);
+    }
+    Ok((strands, faces))
 }
 
 impl Cage {
@@ -297,6 +339,148 @@ impl Cage {
         out.vertex_creases = vertex_weights.into_iter().map(|(vertex, sharpness)| super::VertexCrease { vertex, sharpness }).collect();
         out.edit_budget()?;
         out.finish_edit()
+    }
+    /// Weld within a distance: every two points on open rims at most `distance` mm apart join, as
+    /// [`Cage::weld_with_map`] joins picked points, and points that chain through such pairs join
+    /// as one. `among` limits it to those points; empty takes every rim point. A point inside the
+    /// surface never joins (it would leave a point with faces all round it and more besides), nor
+    /// do two points of one face. With the map of where each kept point went.
+    pub fn weld_within_with_map(&self, among: &[usize], distance: f64) -> Result<(Self, BTreeMap<usize, usize>, WeldCount)> {
+        if let Some(&missing) = among.iter().find(|&&id| id >= self.points.len()) {
+            return Err(bad(&format!("there is no point {missing} to weld")));
+        }
+        let picked: BTreeSet<_> = among.iter().copied().collect();
+        let groups = self.groups_within(distance, |id| picked.is_empty() || picked.contains(&id), |_, _| true, &super::edit::named)?;
+        if groups.is_empty() {
+            let which = if picked.is_empty() { "two points" } else { "two of the picked points" };
+            return Err(bad(&format!("no {which} on open rims, other than points of one face, lie within {distance} mm of each other")));
+        }
+        let (cage, map) = self.weld_groups_within(&groups, distance)?;
+        Ok((cage, map, WeldCount::of(&groups)))
+    }
+    /// Weld of another Form within a distance: every rim point of `other` at most `distance` mm
+    /// from a rim point of this cage joins it, as in [`Cage::weld_within_with_map`]. Both cages
+    /// must already use the same coordinate frame. This cage's points come first; where two of
+    /// them join, the later ones get lower numbers, as the map tells.
+    pub fn weld_rims_within(&self, other: &Self, distance: f64) -> Result<(Self, BTreeMap<usize, usize>, WeldCount)> {
+        let own = self.points.len();
+        let union = self.disjoint_union(other)?;
+        // Two points of one face are always points of one Form.
+        let name = |ids: &[usize]| {
+            if ids.iter().all(|&id| id < own) {
+                return super::edit::named(ids);
+            }
+            format!("{} of the other Form", super::edit::named(&ids.iter().map(|id| id.saturating_sub(own)).collect::<Vec<_>>()))
+        };
+        let groups = union.groups_within(distance, |_| true, |a, b| (a < own) != (b < own), &name)?;
+        if groups.is_empty() {
+            return Err(bad(&format!("no rim point of the other Form lies within {distance} mm of a rim point of this Form")));
+        }
+        let (cage, map) = union.weld_groups_within(&groups, distance)?;
+        Ok((cage, map, WeldCount::of(&groups)))
+    }
+    /// The groups of rim points for a weld within `distance`: the points `allowed` takes, joined
+    /// by every pair at most `distance` apart that `pairs` takes and that are not points of one
+    /// face, and by chains of such pairs. Each group is sorted, the groups by their lowest point.
+    /// Refused where a chain joins two points of one face; `name` names points for that.
+    fn groups_within(
+        &self,
+        distance: f64,
+        allowed: impl Fn(usize) -> bool,
+        pairs: impl Fn(usize, usize) -> bool,
+        name: &dyn Fn(&[usize]) -> String,
+    ) -> Result<Vec<Vec<usize>>> {
+        if !distance.is_finite() || distance <= 0.0 || distance > 10_000.0 {
+            return Err(bad("the weld distance must be greater than 0 and at most 10000 mm"));
+        }
+        let rim: Vec<usize> = self.boundary_loops()?.into_iter().flatten().filter(|&id| allowed(id)).collect::<BTreeSet<_>>().into_iter().collect();
+        let mut faces_of = BTreeMap::<usize, BTreeSet<usize>>::new();
+        for (fi, face) in self.faces.iter().enumerate() {
+            for &v in face {
+                faces_of.entry(v).or_default().insert(fi);
+            }
+        }
+        let on_one_face = |a: usize, b: usize| faces_of.get(&a).zip(faces_of.get(&b)).is_some_and(|(fa, fb)| !fa.is_disjoint(fb));
+        let points = rim.iter().map(|&id| self.point(id).map(<[f64; 3]>::from)).collect::<Result<Vec<_>>>()?;
+        // A gap typed exactly, 0.3 between rims at 0.1 and 0.4, comes out a rounding step wider
+        // in binary; this slack covers the rounding of coordinates up to 100000 mm.
+        let reach = distance + 1e-9;
+        // Work limits, so that a distance far too large answers quickly. Points in one cube whose
+        // diagonal is the distance lie within it of each other; where two of them may pair, all of
+        // them join into one, and more than 64 joined points leave no valid weld: they share a
+        // face or give one point more than 64 edges. The same holds for any group. And at most a
+        // million pairs that may join are looked at.
+        const MAX_CLOSE_PAIRS: usize = 1_000_000;
+        const MAX_GROUP: usize = 64;
+        let crowded = || bad(&format!("too many points lie within {distance} mm of one another; set a smaller distance"));
+        let mut crowd = BTreeMap::<[i64; 3], (usize, usize, bool)>::new();
+        for (&id, &p) in rim.iter().zip(&points) {
+            let (count, first, mixed) = crowd.entry(cad_geom::close_points::cell(p, reach / 3f64.sqrt())).or_insert((0, id, false));
+            *count += 1;
+            *mixed |= pairs(*first, id);
+            if *count > MAX_GROUP && *mixed {
+                return Err(crowded());
+            }
+        }
+        let mut close = 0_usize;
+        let first = cad_geom::close_points::groups_within(&points, reach, |i, j| {
+            let Some((&a, &b)) = rim.get(i).zip(rim.get(j)).filter(|&(&a, &b)| pairs(a, b)) else { return false };
+            close += 1;
+            close <= MAX_CLOSE_PAIRS && !on_one_face(a, b)
+        });
+        if close > MAX_CLOSE_PAIRS {
+            return Err(crowded());
+        }
+        let mut chains = BTreeMap::<usize, Vec<usize>>::new();
+        for (&id, &root) in rim.iter().zip(&first) {
+            chains.entry(root).or_default().push(id);
+        }
+        let groups: Vec<_> = chains.into_values().filter(|group| group.len() > 1).collect();
+        if groups.iter().any(|group| group.len() > MAX_GROUP) {
+            return Err(crowded());
+        }
+        for group in &groups {
+            for (n, &a) in group.iter().enumerate() {
+                if let Some(&b) = group.iter().skip(n + 1).find(|&&b| on_one_face(a, b)) {
+                    return Err(bad(&format!(
+                        "welding within {distance} mm would join {}, which lie on one face; set a smaller distance",
+                        name(&[a, b])
+                    )));
+                }
+            }
+        }
+        Ok(groups)
+    }
+    /// The weld of the groups [`Cage::groups_within`] found, refused in words where it would not
+    /// leave a valid cage or would put two points of one face at the same place.
+    fn weld_groups_within(&self, groups: &[Vec<usize>], distance: f64) -> Result<(Self, BTreeMap<usize, usize>)> {
+        let weld = || {
+            self.validate()?;
+            let centred = |group: &Vec<usize>| {
+                let set = self.weld_selection(group)?;
+                let centre = self.weld_centre(&set)?;
+                Ok((set, centre))
+            };
+            self.weld_groups_with_map(&groups.iter().map(centred).collect::<Result<Vec<_>>>()?)
+        };
+        let (cage, map) = weld().map_err(|error| {
+            bad(&format!(
+                "welding the points within {distance} mm would not leave a valid cage ({}); the faces on both sides of a seam must run the same \
+                 way round and meet along whole edges",
+                error.0
+            ))
+        })?;
+        // A welded point where another point of one of its faces already lies would leave an edge
+        // of no length, or a face folded onto itself, that the check of the net cannot see. The
+        // joined point is a mean, so it can land a rounding step beside that point.
+        /// Two points this close, in mm, lie at the same place.
+        const SAME_PLACE: f64 = 1e-6;
+        let welded: BTreeSet<usize> = groups.iter().filter_map(|group| map.get(group.first()?).copied()).collect();
+        let meet = |a: usize, b: usize| cage.points.get(a).zip(cage.points.get(b)).is_some_and(|(p, q)| p.dist(*q) <= SAME_PLACE);
+        if cage.faces.iter().any(|face| face.iter().any(|&v| welded.contains(&v) && face.iter().any(|&w| w != v && meet(v, w)))) {
+            return Err(bad(&format!("welding within {distance} mm would put two points of one face at the same place; set a smaller distance")));
+        }
+        Ok((cage, map))
     }
     pub fn disjoint_union(&self, other: &Self) -> Result<Self> {
         self.validate()?;
@@ -525,10 +709,18 @@ impl Cage {
     /// then has four sides (see [`bridge_cells`]). The points of both openings keep their places and
     /// numbers; the rings of [`BridgeOptions::segments`] are new points after them.
     pub fn bridge_with(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<Self> {
+        let (a, mut b) = self.bridge_loops(vertices, options)?;
+        self.bridge_paired(&a, &mut b, options.offset)?;
+        let (strands, faces) = bridge_rows(&a, &b, options.segments, self.points.len())?;
+        self.with_bridge(self.bridge_rings(&strands, options)?, faces)
+    }
+    /// The two boundaries a bridge joins, the second one against its winding. Refuses what
+    /// `options` cannot be.
+    pub(super) fn bridge_loops(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<(Vec<usize>, Vec<usize>)> {
         let loops = self.boundary_loops()?;
         let first = loops.iter().position(|l| l.contains(&vertices[0])).ok_or_else(|| bad("pick the first boundary"))?;
         let second = loops.iter().position(|l| l.contains(&vertices[1])).ok_or_else(|| bad("pick the second boundary"))?;
-        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?;
+        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?.clone();
         let mut b = loops.get(second).ok_or_else(|| bad("missing second boundary"))?.clone();
         if first == second || a.len() > 256 || b.len() > 256 {
             return Err(bad("bridge requires separate compatible boundaries within256 controls"));
@@ -547,6 +739,11 @@ impl Cage {
             return Err(bad(&format!("Bridge takes a blend from 0 to 1, not {}", options.blend)));
         }
         b.reverse();
+        Ok((a, b))
+    }
+    /// Turns `b` to its nearest pairing with `a`, of equally near ones the least turn, and on by
+    /// `offset` points.
+    pub(super) fn bridge_paired(&self, a: &[usize], b: &mut [usize], offset: i64) -> Result<()> {
         let mut best = None;
         for shift in 0..b.len() {
             let mut score = 0.0;
@@ -559,29 +756,24 @@ impl Cage {
         }
         let nearest = best.ok_or_else(|| bad("empty bridge boundary"))?.0;
         // The nearest pairing, turned by the offset: a whole turn is no turn.
-        let count = i64::try_from(b.len()).map_err(|_| bad("bridge boundary budget exceeded"))?;
-        let turn = usize::try_from(options.offset.rem_euclid(count)).map_err(|_| bad("invalid bridge offset"))?;
-        let turned = (nearest + turn) % b.len();
+        let turned = (nearest + bridge_turn(b.len(), offset)?) % b.len();
         b.rotate_left(turned);
+        Ok(())
+    }
+    /// Where the points of a bridge's rings lie, ring by ring and in each ring strand by strand
+    /// (the kernel's `form_cage::bridge`). One row of faces has no strands and no rings.
+    pub(super) fn bridge_rings(&self, strands: &[[usize; 2]], options: BridgeOptions) -> Result<Vec<Vec3>> {
+        if strands.is_empty() {
+            return Ok(Vec::new());
+        }
+        solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, strands, options.segments, options.blend)
+            .map_err(|error| bad(&error.to_string()))
+    }
+    /// This cage with more points after its own, and more faces.
+    pub(super) fn with_bridge(&self, points: Vec<Vec3>, faces: Vec<Vec<usize>>) -> Result<Self> {
         let mut out = self.clone();
-        // The rows of points from the first opening to the second: the openings, and between them
-        // the rings, which have as many points as the opening with fewer.
-        let mut rows = vec![a.clone()];
-        if options.segments > 1 {
-            let strands: Vec<[usize; 2]> = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
-            let rings =
-                solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, &strands, options.segments, options.blend)
-                    .map_err(|error| bad(&error.to_string()))?;
-            let first_new = out.points.len();
-            out.points.extend(rings);
-            for ring in 0..options.segments - 1 {
-                rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
-            }
-        }
-        rows.push(b);
-        for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
-            bridge_row(near, far, &mut out.faces);
-        }
+        out.points.extend(points);
+        out.faces.extend(faces);
         out.edit_budget()?;
         out.finish_edit()
     }
