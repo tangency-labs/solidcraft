@@ -670,6 +670,21 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
     solidcraft_kernel_solidcore::offset_on_face(body, face, from, distance, toward, tolerance)
 }
 
+/// [`solidcraft_kernel_solidcore::offset_on_face_to`], the form a linked sketch uses. It marks no
+/// family, as before: a sketch's curves are no feature's result.
+pub fn offset_on_face_to(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: impl Into<solidcraft_kernel_api::op_values::OffsetToward>,
+    tolerance: f64,
+    flip: bool,
+) -> Result<FaceOffset> {
+    crate::held_kernel::only_solidcore(&[body], OpKind::OffsetFaces.name())?;
+    solidcraft_kernel_solidcore::offset_on_face_to(body, face, from, distance, toward, tolerance, flip)
+}
+
 /// [`solidcraft_kernel_solidcore::offset_surface`], marking the OffsetFaces operation's family
 /// used: the faces picked by index moved along their normals and stitched
 /// ([`crate::surfaces::offset_faces`]), so a feature built on it (Frame Trim's cope to a surface

@@ -1631,6 +1631,8 @@ mod tests {
             assert_eq!(crate::split_body_not_continued(&probes, &probes, 0).unwrap(), None);
             let rim = crate::OffsetFrom::Edge(v(5.0, 0.0, 10.0));
             assert!(refused(&crate::offset_on_face(&probes, 0, rim, 1.0, v(5.0, 5.0, 5.0), 1e-3).unwrap_err()));
+            let rim = crate::OffsetFrom::Edge(v(5.0, 0.0, 10.0));
+            assert!(refused(&crate::offset_on_face_to(&probes, 0, rim, 1.0, v(5.0, 5.0, 5.0), 1e-3, false).unwrap_err()));
         });
         WorkKernel::solidcore().run(|| {
             assert!(refused(&surface(&probes).unwrap_err()) && refused(&loft(&probes).unwrap_err()));
