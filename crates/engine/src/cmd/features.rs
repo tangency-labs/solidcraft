@@ -5416,10 +5416,15 @@ fn chamfer_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
     let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
-    let picks = match &face_picked {
+    let mut picks = match &face_picked {
         Some(picked) => EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() },
         None => edge_points(s, p, cmd)?,
     };
+    // The edges' body is the chamfer's only where every picked face is on it too.
+    if str_(p, "body").is_none() && !faces.is_empty() {
+        let st = s.model.state();
+        picks.body = picks.body.filter(|b| faces.iter().all(|f| super::face::bodies_on_boundary(&st, *f).contains(b)));
+    }
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let (distance2, angle) = (optional_expr(p, "distance2", cmd)?, optional_expr(p, "angle", cmd)?);

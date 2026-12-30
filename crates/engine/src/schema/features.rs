@@ -1687,10 +1687,12 @@ fn chamfer_selection(schema: &mut Schema) {
 #[schemars(deny_unknown_fields, transform = chamfer_selection)]
 pub struct ChamferParams {
     /// Bevel each face's boundary edges, found again on replay: a point on each face, or its name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
     /// The edges to bevel: a point on each, or `{body, index}`. Needed without `faces`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "EdgeRefs")]
     pub edges: Option<EdgeRefs>,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
     /// `distance2` or `angle` is given. On the rim of a hole or a shaft that a modelled thread

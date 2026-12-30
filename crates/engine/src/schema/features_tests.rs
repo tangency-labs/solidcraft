@@ -1240,6 +1240,8 @@ fn chamfer_check_takes_what_the_schema_allows() {
         (json!({"faces": [[5, 5, 10]], "distance": 1}), true),
         (json!({"faces": ["F1:top"], "edges": [[0, 0, 0]], "distance": 1}), true),
         (json!({"faces": [], "distance": 1}), false),
+        (json!({"faces": null, "edges": [[0, 0, 0]], "distance": 1}), false),
+        (json!({"faces": [[5, 5, 10]], "edges": null, "distance": 1}), false),
         (json!({"edges": [], "distance": 1}), false),
         (json!({"edges": [[0, 0, 0]], "distance": true}), false),
         (json!({"edges": [[0, 0, 0]], "distance": 1, "distance2": true}), false),

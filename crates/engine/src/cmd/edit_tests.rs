@@ -6874,6 +6874,21 @@ fn face_fillet_keeps_body_identity_with_unrelated_bodies() {
     }
 }
 
+/// The top faces of two boxes and a bottom edge of the first, picked together: the edge does not make
+/// the first box the chamfer's only body.
+#[test]
+fn face_chamfer_on_two_bodies_with_an_edge_of_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"A"}));
+    run(&mut s, "solid.box", json!({"corner":[40,0,0],"length":20,"width":20,"height":10,"body_name":"B"}));
+    run(&mut s, "solid.chamfer", json!({"faces":[[10,10,10],[50,10,10]],"edges":[[10,0,0]],"distance":1}));
+    let volume = |name: &str| s.model.state().body(name).unwrap().body.volume_at(1e-3).unwrap();
+    // What the bevels round a top take: 400 less the integral of (20 - 2t)^2 over t from 0 to 1.
+    let top = 400.0 - (400.0 - 40.0 + 4.0 / 3.0);
+    assert!((volume("A") - (4000.0 - top - 10.0)).abs() < 1e-6, "{}", volume("A"));
+    assert!((volume("B") - (4000.0 - top)).abs() < 1e-6, "{}", volume("B"));
+}
+
 #[cfg(feature = "solidcore")]
 /// A chamfer of a picked face follows the face's edges (#43904): a hole moved before it gets its
 /// rim chamfered too, also after a new distance and in the reopened design.
