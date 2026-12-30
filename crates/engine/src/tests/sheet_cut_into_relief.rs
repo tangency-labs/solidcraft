@@ -87,16 +87,20 @@ fn flange_section(t: f64) -> f64 {
     std::f64::consts::FRAC_PI_4 * 3.0 * t * t + (10.0 - 2.0 * t) * t - 2.0 * t * t
 }
 
-/// The first body's faces, edges and vertices.
+/// The faces, edges and vertices of the one body there is, in one shell.
 fn counts(s: &mut Session) -> [u64; 3] {
-    let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+    let bodies = run(s, "inspect.measure", json!({}))["bodies"].clone();
+    let [body] = bodies.as_array().unwrap().as_slice() else { panic!("one body: {bodies}") };
+    assert_eq!(body["kernel"]["shells"].as_u64(), Some(1));
     ["faces", "edges", "vertices"].map(|k| body[k].as_u64().unwrap())
 }
 
 /// A 60 x 40 sheet whose first flange is set back by no more than its relief is wide (the thickness): past
 /// the bend's end there is no slot, the sheet's corner beside the bend is left out. With the end cut off at
 /// x, a flange on the other long side stops at x, before the cut or after it: `t` x (40 x) of sheet, x and
-/// x less the set-back of flange, less the corner at the start, 2 `t` deep (#42857).
+/// x less the set-back of flange, less the corner at the start, 2 `t` deep (#42857). A channel has 12 long
+/// faces and 2 ends; the set-back at the start parts the first flange's end from the sheet's, with the
+/// sheet's side between them.
 #[test]
 fn a_flange_after_a_cut_past_a_corner_beside_a_bend_stops_at_the_cut() {
     for (t, setback) in [(1.0, 0.5), (1.0, 0.99), (1.0, 1.0), (2.5, 0.5), (2.5, 2.475), (2.5, 2.5), (2.5, 0.0)] {
@@ -115,8 +119,9 @@ fn a_flange_after_a_cut_past_a_corner_beside_a_bend_stops_at_the_cut() {
                 let [volume, reach] = size(s);
                 assert!((reach - x).abs() < 1e-6, "{t} thick, set back {setback}, cut at {x}, {what}: reach {reach}");
                 assert!((volume - want).abs() < 1e-6 * want, "{t} thick, set back {setback}, cut at {x}, {what}: {volume}, not {want}");
+                let faces = if setback > 0.0 { [16, 40, 26] } else { [14, 36, 24] };
+                assert_eq!(counts(s), faces, "{t} thick, set back {setback}, cut at {x}, {what}");
             }
-            assert_eq!(counts(&mut after), counts(&mut before), "{t} thick, set back {setback}, cut at {x}");
         }
     }
 }
@@ -245,6 +250,47 @@ fn a_cut_into_a_bend_relief_saved_by_0_72_0_opens_as_saved_and_stops_at_the_cut_
     cut_end(&mut drawn, 58.0);
     let (got, want) = (size(&mut s), size(&mut drawn));
     assert!((got[0] - want[0]).abs() < 1e-6 * want[0] && (got[1] - 58.0).abs() < 1e-6, "rebuilt: {got:?}, not {want:?}");
+}
+
+/// A cut that takes nothing beside the corner leaves the corner in the outline: on a sheet whose end slants,
+/// from x = 60 at the first flange to 50, a square hole in the middle and then a flange on that end give the
+/// part they give the other way round. So do a first cut within the set-back, a second one past the bend's
+/// end and a flange on the other long side.
+#[test]
+fn a_cut_away_from_a_corner_beside_a_bend_leaves_it_to_the_next_flange() {
+    let hole = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [20, 15, -60], "length": 6, "width": 7, "height": 120, "operation": "cut"}));
+    };
+    for t in [1.0, 2.5] {
+        let end = json!({"type": "edge", "edges": [[55, 20, t]], "height": 10});
+        let slanted = || {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": format!("{t} mm"), "active": true}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [50, 40], [0, 40]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+            long_side(&mut s, t, 0.0, t);
+            s
+        };
+        let (mut hole_first, mut end_first) = (slanted(), slanted());
+        hole(&mut hole_first);
+        run(&mut hole_first, "sheet.flange", end.clone());
+        run(&mut end_first, "sheet.flange", end);
+        hole(&mut end_first);
+        let (got, want) = (size(&mut hole_first), size(&mut end_first));
+        assert!((got[0] - want[0]).abs() < 1e-6 * want[0], "{t} thick, slanted end: {got:?}, not {want:?}");
+        assert_eq!(counts(&mut hole_first), counts(&mut end_first), "{t} thick, slanted end");
+
+        let mut twice = sheet_of(t, t);
+        cut_end(&mut twice, 60.0 - t / 2.0);
+        cut_end(&mut twice, 50.0);
+        long_side(&mut twice, t, 40.0, 0.0);
+        let want = t * 40.0 * 50.0 + (100.0 - t) * flange_section(t) - 2.0 * t * t * t;
+        let [volume, reach] = size(&mut twice);
+        assert!((volume - want).abs() < 1e-6 * want && (reach - 50.0).abs() < 1e-6, "{t} thick, cut twice: {volume} to {reach}, not {want}");
+        assert_eq!(counts(&mut twice), [16, 40, 26], "{t} thick, cut twice");
+    }
 }
 
 /// `cut-past-a-corner-beside-a-bend-0.77.0.sc` was saved by SolidCraft 0.77.0: the 2.5 thick sheet above with its
