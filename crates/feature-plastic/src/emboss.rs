@@ -77,7 +77,7 @@ const ACROSS_AXIS: &str =
 /// Why a wrap onto an outside wall is refused where the sketch plane is tangent to the wall with
 /// its normal towards the axis: the sketch is seen from inside the wall. A sketch is turned to
 /// face the other way by the Flip choice of Redefine Sketch Plane (`sketch.redefine`'s `flip`).
-const FACES_INWARD: &str = "the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical)";
+const FACES_INWARD: &str = "the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical, or to None if the sketch is already flipped)";
 /// Why an emboss is refused where the pick is as near two sides of the body under a profile.
 const AMBIGUOUS_SIDE: &str = "the picked point is as near two sides of the body under a profile; pick a point nearer the side to raise";
 /// Why an emboss is refused where its profiles cover a pole of a freeform face (#21347).
@@ -4012,7 +4012,7 @@ mod tests {
         let at = Vec3::new(0., -20., 20.);
         let inward = Plane::new(at, -Vec3::X, Vec3::Z).unwrap();
         assert!(inward.normal().dot(Vec3::Y) > 0.5);
-        let want = "invalid input: cylinder emboss: the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical)";
+        let want = "invalid input: cylinder emboss: the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical, or to None if the sketch is already flipped)";
         // Every case is tried, so a failure lists each one that got another answer.
         let mut wrong = Vec::new();
         for depth in [1., -1.] {

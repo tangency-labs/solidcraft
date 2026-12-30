@@ -4581,29 +4581,42 @@ fn cylinder_emboss_accepts_a_pick_on_either_half_of_the_wall() {
 /// refusal names builds: the same sketch redefined onto the same plane with `flip: "y"` (Redefine
 /// Sketch Plane's Flip set to Horizontal) wraps. A wall of radius 20, a rectangle 8 round it and
 /// 10 along it, 1 deep: 8 × 10 × (21² - 20²) / 40 = 82 raised, 8 × 10 × (20² - 19²) / 40 = 78 sunk.
+/// A sketch that faces inwards because it is flipped already, on the plane on the other side, is
+/// refused again with the same flip, and builds with `flip: false` (Flip set to None).
 #[test]
 fn cylinder_emboss_of_a_sketch_facing_into_the_cylinder_says_how_to_flip_it() {
-    for (mode, change) in [("emboss", 82.0), ("deboss", -78.0)] {
+    // Offset from XZ by -20 the plane touches the wall and faces the axis; by +20 it faces outwards,
+    // and a sketch flipped on it faces the axis.
+    let cases = [("-20", None, 20, json!("y")), ("20", Some("y"), -20, json!(false))];
+    for ((offset, flipped, y, cure), (mode, change)) in cases.iter().flat_map(|c| [(c, ("emboss", 82.0)), (c, ("deboss", -78.0))]) {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius":20,"height":40,"base":[0,0,-40],"body_name":"Wall"}));
-        // Offset from XZ by -20 the plane touches the wall and faces the axis; by +20 it faces outwards.
-        run(&mut s, "construct.plane.offset", json!({"base":"XZ","offset":"-20","name":"P"}));
-        run(&mut s, "sketch.create", json!({"plane":"P","name":"Label"}));
+        run(&mut s, "construct.plane.offset", json!({"base":"XZ","offset":offset,"name":"P"}));
+        let mut sketch = json!({"plane":"P","name":"Label"});
+        if let Some(flip) = flipped {
+            sketch["flip"] = json!(flip);
+        }
+        run(&mut s, "sketch.create", sketch);
         run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-4,15],"p1":[4,25]}));
         run(&mut s, "sketch.finish", json!({}));
-        let emboss = json!({"sketch":"Label","depth":"1 mm","mode":mode,"targets":["Wall"],"face":[0,20,-20]});
+        let emboss = json!({"sketch":"Label","depth":"1 mm","mode":mode,"targets":["Wall"],"face":[0,y,-20]});
         let before = body_volume(&s, "Wall");
         let saved = s.doc.to_json();
         let error = s.execute("solid.emboss", &emboss).unwrap_err().to_string();
-        let want = "cylinder emboss: the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical)";
-        assert!(error.contains(want), "{mode}: {error}");
-        assert_eq!(s.doc.to_json(), saved, "{mode}");
-        assert_eq!(body_volume(&s, "Wall"), before, "{mode}");
-        run(&mut s, "sketch.redefine", json!({"sketch":"Label","plane":"P","flip":"y"}));
+        let want = "cylinder emboss: the sketch faces into the cylinder: its plane is tangent to the outside wall and is seen from inside it; flip the sketch so that it faces outwards (Redefine Sketch Plane onto the same plane, with Flip set to Horizontal or Vertical, or to None if the sketch is already flipped)";
+        assert!(error.contains(want), "{offset} {mode}: {error}");
+        assert_eq!(s.doc.to_json(), saved, "{offset} {mode}");
+        assert_eq!(body_volume(&s, "Wall"), before, "{offset} {mode}");
+        if let Some(flip) = flipped {
+            run(&mut s, "sketch.redefine", json!({"sketch":"Label","plane":"P","flip":flip}));
+            let again = s.execute("solid.emboss", &emboss).unwrap_err().to_string();
+            assert!(again.contains(want), "{mode}, flipped the same way again: {again}");
+        }
+        run(&mut s, "sketch.redefine", json!({"sketch":"Label","plane":"P","flip":cure}));
         run(&mut s, "solid.emboss", emboss);
         let got = body_volume(&s, "Wall") - before;
-        assert!((got - change).abs() < 1e-6, "{mode}: {got} vs {change}");
-        assert_eq!(s.model.state().body("Wall").unwrap().body.shell_count(), 1, "{mode}");
+        assert!((got - change).abs() < 1e-6, "{offset} {mode}: {got} vs {change}");
+        assert_eq!(s.model.state().body("Wall").unwrap().body.shell_count(), 1, "{offset} {mode}");
     }
 }
 
