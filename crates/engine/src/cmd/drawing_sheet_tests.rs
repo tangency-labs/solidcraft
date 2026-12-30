@@ -569,7 +569,13 @@ fn gost_later_sheets_take_form_2a_and_share_typed_fields() {
     assert_eq!(all[0].title_block_overrides.get("sheet"), Some(&PaperText::typed("9")));
     assert_eq!(all[1].title_block_overrides.get("sheet"), None);
 
-    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "title_block": "gost-form-1"}));
+    // Component fields such as the name travel only between sheets documenting the same part.
+    let same = sheets(&s)[0].documents.expect("the first sheet documents the design");
+    run(
+        &mut s,
+        "drawing.sheet.set",
+        json!({"sheet": "Sheet 2", "documents": {"source": ids::encode(same.source), "component": same.component}, "title_block": "gost-form-1"}),
+    );
     assert_eq!(
         sheets(&s)[1].title_block_overrides.get("title"),
         Some(&PaperText::typed("Деталь")),

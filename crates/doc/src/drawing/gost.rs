@@ -9,10 +9,12 @@
 //! does a 2.5 mm caption fit a 5 mm row on the outline by the cell text rule.
 //!
 //! The figures draw some inner lines as main lines; a block has one inner width, so here they are all
-//! thin. The captions are typed Russian (a cell's text is the drawing's own data, not a message), set
-//! at GOST 2.304's sizes: 2.5 mm, and 1.8 mm in the change table's heading row, where a wider size
-//! leaves "Лист" and "Дата" no room. "Изм." is wider than its 7 mm column at 1.8 mm too: it is set
-//! smaller to fit, whole, and noted. The frame profile also draws GOST 2.104's additional columns on
+//! thin. The captions are written in Russian in the form's cells, set at GOST 2.304's sizes: 2.5 mm,
+//! and 1.8 mm in the change table's heading row, where a wider size leaves "Лист" and "Дата" no
+//! room. "Изм." is wider than its 7 mm column at 1.8 mm too: it is set smaller to fit, whole, and
+//! noted. A built-in form's captions print in the drawing's language as the messages [`caption_message`]
+//! and [`caption_prefix`] name, the Russian cell text being their fallback. The frame profile also
+//! draws GOST 2.104's additional columns on
 //! the left (graphs 19 to 25, turned), their value cells and graph 26, the document's designation
 //! repeated upside down at the upper left inside the frame, and the sheet's format under the frame;
 //! the "Копировал" field under the block is not drawn yet.
@@ -50,6 +52,38 @@ const SIGNATORIES: [(&str, &str); 6] = [
 ];
 /// A row of the left part.
 const ROW_MM: f64 = 5.0;
+
+/// The built-in message of a caption cell of GOST 2.104's built-in forms, or none for a value,
+/// an empty cell or a caption the drawing types itself. The renderer prints that message in the
+/// drawing's language in place of the form's Russian caption.
+pub fn caption_message(cell: &str) -> Option<&'static str> {
+    Some(match cell {
+        "change_number_heading" => "drawing.paper.gost.change.number",
+        "change_sheet_heading" | "sheet_heading" => "drawing.paper.cell.sheet",
+        "change_document_heading" => "drawing.paper.gost.change.document",
+        "change_signature_heading" => "drawing.paper.gost.change.signature",
+        "change_date_heading" => "drawing.paper.gost.date",
+        "developed_role" => "drawing.paper.gost.role.developed",
+        "checked_role" => "drawing.paper.gost.role.checked",
+        "technical_check_role" => "drawing.paper.gost.role.technical_check",
+        "standards_check_role" => "drawing.paper.gost.role.standards_check",
+        "approved_role" => "drawing.paper.gost.role.approved",
+        "letter_heading" => "drawing.paper.gost.letter",
+        "mass_heading" => "drawing.paper.cell.mass",
+        "scale_heading" => "drawing.paper.cell.scale",
+        _ => return None,
+    })
+}
+
+/// The Russian word a cell of GOST 2.104's Form 1 puts before a field, and its built-in message:
+/// the sheet number's "Лист " and the sheet count's "Листов ".
+pub fn caption_prefix(cell: &str) -> Option<(&'static str, &'static str)> {
+    match cell {
+        "sheet" => Some(("Лист ", "drawing.paper.cell.sheet")),
+        "sheet_count" => Some(("Листов ", "drawing.paper.gost.sheets")),
+        _ => None,
+    }
+}
 
 /// The default lettering of GOST drawings: GOST 2.304's italic lettering. The installed GOST
 /// "Type AU" face is upright (its U is for narrow), so the installed GOST Common Italic face is

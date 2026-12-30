@@ -607,6 +607,9 @@ pub enum LabelAlign {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameLabel {
     pub text: String,
+    /// The built-in message whose word replaces `text` when the drawing is laid out, for the
+    /// GOST captions whose Russian `text` is their fallback. None for a typed label.
+    pub message: Option<&'static str>,
     /// In sheet millimetres: the middle of the text's capital height, and its middle or its start
     /// along the line ([`LabelAlign`]).
     pub at: Vec2,
@@ -740,7 +743,9 @@ impl SheetLayout {
             + self.rows.len() * (usize::from(side.left) + usize::from(side.right));
         if cap_mm >= self.zone_label_min_cap_mm && count <= MAX_FRAME_LABELS {
             let mid = |a: f64, b: f64| (a + b) / 2.0;
-            let mut put = |text: &str, at: Vec2| out.push(FrameLabel { text: text.to_string(), at, cap_mm, align: LabelAlign::Centre, angle: 0.0 });
+            let mut put = |text: &str, at: Vec2| {
+                out.push(FrameLabel { text: text.to_string(), message: None, at, cap_mm, align: LabelAlign::Centre, angle: 0.0 });
+            };
             for column in self.columns.iter().filter(|f| f.to_mm - f.from_mm >= cap_mm * 1.2) {
                 let x = mid(column.from_mm, column.to_mm);
                 if side.top {
@@ -766,7 +771,7 @@ impl SheetLayout {
         let room = g.min.y - edge;
         if room >= SIZE_CAP_MM + 2.0 * CLEAR_MM && !self.size_label.is_empty() {
             let at = Vec2::new(d.min.x + 2.0, room / 2.0);
-            out.push(FrameLabel { text: self.size_label.clone(), at, cap_mm: SIZE_CAP_MM, align: LabelAlign::Left, angle: 0.0 });
+            out.push(FrameLabel { text: self.size_label.clone(), message: None, at, cap_mm: SIZE_CAP_MM, align: LabelAlign::Left, angle: 0.0 });
         }
         out
     }
@@ -777,6 +782,7 @@ impl SheetLayout {
         for (cell, text) in gost_label_cells(self.drawing_border) {
             out.push(FrameLabel {
                 text: text.to_string(),
+                message: gost_label_message(text),
                 at: cell.center(),
                 cap_mm: GOST_COLUMN_CAP_MM,
                 align: LabelAlign::Centre,
@@ -788,6 +794,7 @@ impl SheetLayout {
         if !self.size_label.is_empty() && room >= GOST_COLUMN_CAP_MM + 2.0 * CLEAR_MM {
             out.push(FrameLabel {
                 text: format!("Формат {}", self.size_label),
+                message: Some("drawing.paper.frame.format"),
                 at: Vec2::new(d.max.x - GOST_FORMAT_INSET_MM, room / 2.0),
                 cap_mm: GOST_COLUMN_CAP_MM,
                 align: LabelAlign::Right,
@@ -901,6 +908,20 @@ fn gost_label_cells(d: Aabb2) -> Vec<(Aabb2, &'static str)> {
         .zip(GOST_TOP_CELLS.map(|(text, _, _)| text))
         .chain(columns.bottom.iter().map(|column| column.caption).zip(GOST_BOTTOM_CELLS.map(|(text, _, _)| text)))
         .collect()
+}
+
+/// The built-in message of one of GOST 2.104's additional-column captions, whose Russian text
+/// in [`GOST_TOP_CELLS`] and [`GOST_BOTTOM_CELLS`] is its fallback.
+fn gost_label_message(caption: &str) -> Option<&'static str> {
+    Some(match caption {
+        "Перв. примен." => "drawing.paper.frame.first_used",
+        "Справ. №" => "drawing.paper.frame.reference_number",
+        "Инв. № подл." => "drawing.paper.frame.original_inventory",
+        "Подп. и дата" => "drawing.paper.frame.signature_date",
+        "Взам. инв. №" => "drawing.paper.frame.replacement_inventory",
+        "Инв. № дубл." => "drawing.paper.frame.duplicate_inventory",
+        _ => return None,
+    })
 }
 
 /// `r`'s outline, anticlockwise from its lower-left corner.

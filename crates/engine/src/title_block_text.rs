@@ -162,14 +162,26 @@ pub fn shown_with(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, mut 
     // GOST 2.104's developer starts with the newest revision's designer and falls back to the
     // author of the model or drawing until a revision names one. This is the GOST cell's own
     // rule: the generic revision field, which ISO blocks also read, stays empty without a row.
-    let gost_developer = solidcraft_doc::drawing::gost::is_gost_block(Some(block));
+    let gost_form = solidcraft_doc::drawing::gost::is_gost_block(Some(block));
+    let gost_developer = gost_form;
     for &(name, content, mass_unit) in &texts {
         resolved.with(mass_unit, |values| {
-            let value = if gost_developer && name == "developed_name" {
+            let mut value = if gost_developer && name == "developed_name" {
                 values.gost_developer().unwrap_or_else(|| values.text(content))
             } else {
                 values.text(content)
             };
+            // GOST's own captions are messages in the drawing's language; the form keeps the
+            // Russian words they fall back to, and a typed override below replaces them whole.
+            if gost_form {
+                if let Some(id) = solidcraft_doc::drawing::gost::caption_message(name) {
+                    value = crate::paper_words::word(&d.language, id).to_string();
+                } else if let Some((russian, id)) = solidcraft_doc::drawing::gost::caption_prefix(name)
+                    && let Some(rest) = value.strip_prefix(russian)
+                {
+                    value = format!("{} {rest}", crate::paper_words::word(&d.language, id));
+                }
+            }
             let cell = match sheet.title_block_overrides.get(name) {
                 Some(over) => {
                     let text = crate::paper_words::resolve(&d.language, over);
@@ -944,7 +956,7 @@ fn frame_text(field: &FrameField, text: &str, fonts: &PaperFonts) -> Result<(Pap
 /// ([`shown_frame`]), each as one line in the drawing's lettering (`fonts`), centred or aligned on
 /// its place. A label no font can set is left off and goes unnoted: the frame's text is never a
 /// reason to refuse a sheet.
-pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText]) -> Laid {
+pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText], language: &str) -> Laid {
     let mut out = Laid::default();
     for label in sheet.frame_labels() {
         let align = match label.align {
@@ -956,7 +968,15 @@ pub fn lay_frame(sheet: &SheetLayout, fonts: &PaperFonts, cells: &[CellText]) ->
         // The anchor is on the first baseline: solidcore moves from the capitals' centre backwards
         // along the text's own up direction, so a turned label is centred across its column too.
         let at = cad_geom::label_place::label_baseline(label.at, label.angle, label.cap_mm);
-        match Outcome::from(fonts.lines(&label.text, label.cap_mm, None, &style).map(|lines| (lines, at, label.angle))) {
+        let caption = match label.message {
+            Some("drawing.paper.frame.format") => {
+                let size = label.text.strip_prefix("Формат ").unwrap_or(&label.text);
+                format!("{} {size}", crate::paper_words::word(language, "drawing.paper.frame.format"))
+            }
+            Some(id) => crate::paper_words::word(language, id).to_string(),
+            None => label.text.clone(),
+        };
+        match Outcome::from(fonts.lines(&caption, label.cap_mm, None, &style).map(|lines| (lines, at, label.angle))) {
             Outcome::Set(text) => out.texts.push(text),
             Outcome::Pending => out.pending = true,
             Outcome::Refused(_) => {}

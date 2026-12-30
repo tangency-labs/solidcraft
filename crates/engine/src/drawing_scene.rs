@@ -4563,7 +4563,7 @@ fn block_text(
     // The frame's labels go with the border, which a sheet has with no title block.
     if let Some(border) = &record.border {
         let layout = border.layout(&record.sheet).map_err(|e| bad(CMD, e.to_string()))?;
-        let laid = title_block_text::lay_frame(&layout, &fonts, frame_cells);
+        let laid = title_block_text::lay_frame(&layout, &fonts, frame_cells, &lettering.language);
         let frame = laid.set();
         (set.frame, pending) = (frame.runs, pending || laid.pending);
         set.fonts.extend(frame.fonts);

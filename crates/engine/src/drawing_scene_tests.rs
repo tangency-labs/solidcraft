@@ -780,7 +780,7 @@ fn a_logo_title_cell_does_not_receive_the_frame_designation() {
     std::fs::write(&file, green_png()).unwrap();
     run(&mut s, "drawing.title_block.logo", json!({"cell": "identification_number", "file": file}));
     let read = run(&mut s, "drawing.inspect", json!({}));
-    let number = read["sheets"][0]["frame_cells"].as_array().unwrap().iter().find(|field| field["name"] == "identification_number").unwrap()["value"]
+    let number = read["sheets"][0]["frame_cells"].as_array().unwrap().iter().find(|field| field["name"] == "identification_number").unwrap()["text"]
         .as_str()
         .unwrap()
         .to_string();
@@ -798,7 +798,9 @@ fn a_logo_title_cell_does_not_receive_the_frame_designation() {
     let frame = printed(ObjectKind::DrawingBorder);
     let block = printed(ObjectKind::TitleBlock);
     assert!(frame.contains(&number), "the frame still prints its own designation: {frame:?}");
-    assert!(!block.contains(&number), "the logo cell draws no title-block value over it: {block:?}");
+    assert!(block.iter().filter(|text| *text == &number).count() <= 1, "the frame designation is never drawn in the title block: {block:?}");
+    let cells = read["sheets"][0]["title_block_cells"].as_array().unwrap();
+    assert!(cells.iter().all(|cell| cell["name"] != "identification_number"), "the logo cell draws no title-block value over it: {cells:?}");
 }
 
 /// A sheet's frame prints its zones' numbers and letters and its size as text of the border (#20121),

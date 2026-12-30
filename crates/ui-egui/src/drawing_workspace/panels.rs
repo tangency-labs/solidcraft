@@ -1418,10 +1418,7 @@ pub(super) fn block_label(block: Option<&TitleBlock>) -> &'static str {
 /// What Add Sheet's title block choice sends: nothing for 0 (inherit), a named block's name for 1 to its count, and
 /// null (none) after them.
 pub(super) fn add_sheet_block(choice: usize) -> Option<Value> {
-    match choice.checked_sub(1) {
-        None => None,
-        Some(index) => Some(NAMED_BLOCKS.get(index).map_or(Value::Null, |(name, _)| json!(name))),
-    }
+    choice.checked_sub(1).map(|index| NAMED_BLOCKS.get(index).map_or(Value::Null, |(name, _)| json!(name)))
 }
 
 fn standard_border_name(kind: &str) -> &'static str {
@@ -1489,7 +1486,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
             sheet_columns(ui, &mut form.paper, |fields, paper| {
                 // Inherit, ISO 5457, GOST 2.104: the positions `add_sheet_border` reads.
                 let border_choices =
-                    vec![tr!("ui.drawing_panel.inherit").to_owned(), standard_border_label("iso", paper), standard_border_label("gost", paper)];
+                    [tr!("ui.drawing_panel.inherit").to_owned(), standard_border_label("iso", paper), standard_border_label("gost", paper)];
                 let effective_border = add_sheet_border(form.border, after.border.as_ref());
                 let block = match add_sheet_block(form.title_block) {
                     None => after.title_block.is_some(),
