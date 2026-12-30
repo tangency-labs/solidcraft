@@ -191,15 +191,41 @@ impl Piece {
         t: f64,
         lean: f64,
     ) -> Option<([f64; 2], Here, [f64; 2], Vec3)> {
-        let uv = self.at(field, t)?;
+        let mut uv = self.at(field, t)?;
         let toward = self.at(field, lean)?;
-        let here = field.here(uv, toward)?;
+        let mut here = field.here(uv, toward)?;
+        // On a side that is a point the place along the side is rounding, and right beside it nearly
+        // so: that and the way there are the parabola's through three places of the curve.
+        let mut way = None;
+        if here.course().is_none() && here.is_at_a_point() {
+            let (a, b) = (
+                self.at(field, t + (lean - t) * 0.25)?,
+                self.at(field, t + (lean - t) * 0.5)?,
+            );
+            let by = |k: [f64; 3]| {
+                let sum = |a: f64, b: f64, c: f64| k[0] * a + k[1] * b + k[2] * c;
+                [sum(a[0], b[0], toward[0]), sum(a[1], b[1], toward[1])]
+            };
+            let end = by([8.0 / 3.0, -2.0, 1.0 / 3.0]);
+            if here.along_u == Vec3::ZERO {
+                uv[0] = end[0];
+            } else {
+                uv[1] = end[1];
+            }
+            here = field.here(uv, toward)?;
+            let k = 1.0 / (lean - t);
+            way = Some(by([-8.0 * k, 10.0 * k, -2.0 * k]));
+        }
         let sign = if lean > t { 1.0 } else { -1.0 };
         let along = |d: [f64; 2]| {
             let v = here.along_u * d[0] + here.along_v * d[1];
             let len = v.length();
             (len > 0.0).then(|| ([d[0] / len, d[1] / len], v * (1.0 / len)))
         };
+        if let Some(way) = way {
+            let (duv, tangent) = along(way)?;
+            return Some((uv, here, duv, tangent));
+        }
         let straight = |to: [f64; 2]| along([(to[0] - uv[0]) * sign, (to[1] - uv[1]) * sign]);
         let (duv, tangent) = match self.shape {
             Shape::Side { run, .. } => along(run.uv(1.0, 0.0))?,
@@ -221,23 +247,7 @@ impl Piece {
                         (duv, tangent)
                     }
                 }
-                // on a side that is a point: as a little inside
-                None => {
-                    let step = 1e-6 * (lean - t);
-                    let near = self.solve(field, t + step)?;
-                    let here = field.here(near, near)?;
-                    match here.course() {
-                        Some((duv, tangent)) => {
-                            let on = straight(toward)?.0;
-                            if duv[0] * on[0] + duv[1] * on[1] < 0.0 {
-                                ([-duv[0], -duv[1]], tangent * -1.0)
-                            } else {
-                                (duv, tangent)
-                            }
-                        }
-                        None => straight(toward)?,
-                    }
-                }
+                None => straight(toward)?,
             },
         };
         Some((uv, here, duv, tangent))
@@ -354,22 +364,65 @@ impl Search<'_> {
         inner
     }
 
-    /// Takes the ends on the sides of `inner` that lie inside the whole on to the whole's sides:
-    /// the part between is thinner than any tolerance.
+    /// Takes the curves that end on the sides of `inner` on to the whole's sides, along the way
+    /// across: what lies between is thinner than any tolerance.
     fn to_the_sides(&mut self, inner: Rect) {
         let whole = self.whole;
-        for end in self.pieces.iter_mut().flat_map(|p| &mut p.ends) {
-            for (at, k) in [(0, 0), (1, 0), (2, 1), (3, 1)] {
-                let (Some(&from), Some(&to)) = (inner.get(at), whole.get(at)) else {
-                    continue;
-                };
-                if let Some(x) = end.get_mut(k) {
-                    if from != to && *x == from {
-                        *x = to;
+        let mut more = Vec::new();
+        for (across, side) in [(Run::U, 0), (Run::U, 1), (Run::V, 0), (Run::V, 1)] {
+            let (Some(&from), Some(&to)) = (
+                across.range(&inner).get(side),
+                across.range(&whole).get(side),
+            ) else {
+                continue;
+            };
+            if from == to {
+                continue;
+            }
+            for piece in self.pieces.iter_mut().chain(&mut more) {
+                let goes_across = matches!(piece.shape, Shape::Graph { run, .. } if run == across);
+                for (t, end) in piece.range.iter_mut().zip(&mut piece.ends) {
+                    let [at, along] = across.of(*end);
+                    if at != from {
+                        continue;
+                    }
+                    if goes_across {
+                        (*t, *end) = (to, across.uv(to, along));
                     }
                 }
             }
+            let bare: Vec<f64> = (self.pieces.iter().chain(&more).flat_map(|p| p.ends))
+                .map(|end| across.of(end))
+                .filter(|[at, _]| *at == from)
+                .map(|[_, along]| along)
+                .collect();
+            more.extend(
+                bare.into_iter()
+                    .filter_map(|x| self.across(across, [from, to], x)),
+            );
         }
+        self.pieces.append(&mut more);
+    }
+
+    /// The short piece from a curve's end on a side of the searched part to the whole's side.
+    fn across(&self, run: Run, [from, to]: [f64; 2], x: f64) -> Option<Piece> {
+        let [a, b] = run.other().range(&self.whole);
+        let changes = |d: f64| {
+            [0.0, 0.5, 0.9].iter().all(|k| {
+                let off = |x: f64| self.field.off(run.uv(from + (to - from) * k, x));
+                off((x - d).max(a)) * off((x + d).min(b)) < 0.0
+            })
+        };
+        let d = [1e-6, 1e-5, 1e-4, 1e-3].map(|d| d * (b - a));
+        let d = d.into_iter().find(|d| changes(*d))?;
+        Some(Piece {
+            shape: Shape::Graph {
+                run,
+                other: [(x - d).max(a), (x + d).min(b)],
+            },
+            range: [from, to],
+            ends: [run.uv(from, x), run.uv(to, x)],
+        })
     }
 
     fn part(&mut self, rect: Rect) -> Result<()> {
@@ -501,7 +554,13 @@ impl Search<'_> {
                 at.extend(self.crossings(run, range, *x).into_iter().flatten());
             }
             at.sort_by(f64::total_cmp);
-            at.dedup();
+            // (a curve through a corner of the patches meets both its lines there, to rounding)
+            let [a, b] = run.range(&self.whole);
+            let near = f64::min(1e-2 * SAME * (b - a), 0.1 * (range[1] - range[0]));
+            at.retain(|t| t - range[0] > near && range[1] - t > near);
+            at.dedup_by(|b, a| *b - *a <= near);
+            at.insert(0, range[0]);
+            at.push(range[1]);
             let mut pieces = Vec::new();
             let whole = at.windows(2).all(|w| {
                 let [a, b] = *w else { return true };

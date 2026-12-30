@@ -62,6 +62,11 @@ fn along(shape: &Shape, n: usize) -> impl Iterator<Item = Vec3> + '_ {
 
 #[track_caller]
 fn is_circle(shape: &Shape, centre: Vec3, normal: Vec3, radius: f64) {
+    is_circle_within(1e-9, shape, centre, normal, radius);
+}
+
+#[track_caller]
+fn is_circle_within(near: f64, shape: &Shape, centre: Vec3, normal: Vec3, radius: f64) {
     let Shape::Arc {
         centre: c,
         normal: n,
@@ -71,9 +76,9 @@ fn is_circle(shape: &Shape, centre: Vec3, normal: Vec3, radius: f64) {
     else {
         panic!("{shape:?} is no circle");
     };
-    assert!(c.distance(centre) < 1e-9, "{c:?} for {centre:?}");
-    assert!(n.cross(normal).length() < 1e-9, "{n:?}");
-    assert!((start.distance(*c) - radius).abs() < 1e-9, "{shape:?}");
+    assert!(c.distance(centre) < near, "{c:?} for {centre:?}");
+    assert!(n.cross(normal).length() < near, "{n:?}");
+    assert!((start.distance(*c) - radius).abs() < near, "{shape:?}");
     assert_eq!(*sweep, TAU, "{shape:?}");
 }
 
@@ -93,13 +98,22 @@ fn a_balls_curve_is_its_circle_of_latitude() {
         v(1.0, 1.0, 0.0),
         v(1.0, 0.0, 1.0),
         v(0.3, -0.5, 0.8),
+        // and past the poles so near that they are met but for rounding, and a little beside
+        v(1.0, 1e-9, 1e-9),
+        v(1.0, 0.0, 1e-6),
+        v(1e-7, 0.0, 1.0),
     ] {
-        for degrees in [0.0, 30.0, -30.0, 45.0, 3.0, -89.0, 89.5, 1e-3] {
+        for degrees in [0.0, 30.0, -30.0, 45.0, 3.0, -89.0, 89.5, 1e-3, 1e-7] {
             let found = find(k, &mut b, pull, degrees);
             assert_eq!(count(&found), [1, 0], "{pull:?} {degrees}: {found:#?}");
             let pull = pull.unitize().unwrap();
             let (sin, cos) = degrees.to_radians().sin_cos();
-            is_circle(
+            // one that passes a pole within a tenth of the tolerance is led through it
+            let beside = (0..2)
+                .map(|i| f64::from(2 * i - 1) * pull.z - sin)
+                .fold(f64::INFINITY, |m, off| m.min(off.abs() * 10.0));
+            is_circle_within(
+                if beside < 1e-6 { 1e-9 + beside } else { 1e-9 },
                 &found.curves[0].shape,
                 centre + pull * (10.0 * sin),
                 pull,

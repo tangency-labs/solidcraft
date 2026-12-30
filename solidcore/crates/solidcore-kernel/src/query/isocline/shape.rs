@@ -663,6 +663,13 @@ pub(super) fn joined(arcs: Vec<Part>, tol: f64) -> Vec<Part> {
             let long = part.iter().map(Span::chord).sum::<f64>() > 4.0 * tol;
             if long && start.point.distance(end.point) <= tol && on(&start, &end) {
                 closed = true;
+                // what fills the gap, shorter than the tolerance, is closed over with it
+                let at = [start.point, end.point];
+                let far = |p: &Node| at.iter().all(|q| q.distance(p.point) > tol);
+                parts.retain(|o| {
+                    o.iter().map(Span::chord).sum::<f64>() > 2.0 * tol
+                        || o.iter().any(|s| s.ends.iter().any(far))
+                });
                 break;
             }
             // the best one to go on with, at either end, either way round

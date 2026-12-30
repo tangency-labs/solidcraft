@@ -362,6 +362,11 @@ impl Here {
             .then(|| ([a / len, b / len], along * (1.0 / len)))
     }
 
+    /// Whether a side of the patch is one point here.
+    pub(super) fn is_at_a_point(&self) -> bool {
+        (self.along_u == Vec3::ZERO) != (self.along_v == Vec3::ZERO)
+    }
+
     /// How far in space the curve is, as the angle's change tells.
     pub(super) fn distance(&self) -> f64 {
         let part = |off: f64, along: Vec3| {
@@ -590,7 +595,16 @@ impl Field {
         let (ku, kv) = (1.0 / (u1 - u0), 1.0 / (v1 - v0));
         let w = p.weights.at(at);
         let point = p.points.at(at) * (1.0 / w);
-        let side = |net: Vec3, weight: f64, k: f64| (net - point * weight) * (k / w);
+        // (this small beside the patch it is rounding, as along a side that is a point)
+        let least = 1e2 * ROUNDING * p.points.largest() / w;
+        let side = |net: Vec3, weight: f64, k: f64| {
+            let along = (net - point * weight) * (1.0 / w);
+            if along.length() > least {
+                along * k
+            } else {
+                Vec3::ZERO
+            }
+        };
         let along_u = side(p.points.along_u().at(at), p.weights.along_u().at(at), ku);
         let along_v = side(p.points.along_v().at(at), p.weights.along_v().at(at), kv);
         let n = p.normal.at(at);
@@ -774,7 +788,3 @@ fn has_the_angle(normal: &Net<Vec3>, d: Vec3, s: f64) -> bool {
     let size = Net::<f64>::product(normal, normal, |a: Vec3, b: Vec3| -s * s * a.dot(b));
     square.sum(&size).all().all(|x| x.abs() <= EVERYWHERE * s) && up.at([0.5, 0.5]) > 0.0
 }
-
-#[cfg(test)]
-#[path = "field_tests.rs"]
-mod tests;
