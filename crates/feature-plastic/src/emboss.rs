@@ -1348,8 +1348,9 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                     let wrap = match (&f.round, asm.faces.get(f.face).and_then(Option::as_ref)) {
                         (Some(axes), Some(face)) => {
                             // The middle of the footprint's part on that round, from the seam.
-                            let (near, far) = if f.side > 0.0 { (0.0, f.width) } else { (-f.width, 0.0) };
-                            let middle = 0.5 * ((past.0 - f.x).max(near) + (past.1 - f.x).min(far));
+                            let far = f.x + f.side * f.width;
+                            let (lo, hi) = (past.0.max(f.x.min(far)), past.1.min(f.x.max(far)));
+                            let middle = 0.5 * (lo + hi) - f.x;
                             Some(Wrap::on(face, axes, Some(middle), tol, asm.tolerance * 0.25))
                         }
                         (Some(_), None) => return Err(fail("tangent round face")),
@@ -2749,7 +2750,7 @@ impl Wrap {
             phi: QUARTER,
             span: std::f64::consts::TAU,
             v0: 0.0,
-            vk: axis.dot(radial.cross(tangent)),
+            vk: cad_geom::vector::triple_product(arr(axis), arr(radial), arr(tangent)),
             swapped: false,
         };
         Wrap {

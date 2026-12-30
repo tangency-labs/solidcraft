@@ -136,7 +136,7 @@ impl<'a> Chain<'a> {
             Zone::Wall => Vec2::new(round(self.wall, near), z),
             Zone::Round(k) => {
                 let (wrap, from) = self.round(k)?;
-                Vec2::new(from.x + round(wrap, near - from.x), z)
+                from + Vec2::new(round(wrap, near - from.x), z)
             }
             Zone::Flat(k) => {
                 let f = self.flat(k)?;
