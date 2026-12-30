@@ -318,12 +318,14 @@ const PLATES_KEPT: usize = 64;
 static PLATES: std::sync::Mutex<Recent<PlateKey, Body>> = std::sync::Mutex::new(Recent::new(PLATES_KEPT));
 
 /// What a plate solid is built from: every number of the plate and its holes, exactly, and the
-/// kernel's rigor and healing, so a plate built fast is never given to certified work (nor the
-/// reverse), as the evaluation's own cache keeps them apart. In tests also the thread, so tests
+/// kernel with its rigor and healing, so a plate built fast is never given to certified work (nor
+/// the reverse), nor one kernel's plate to a design on another, as the evaluation's own cache
+/// keeps them apart. In tests also the thread, so tests
 /// running side by side never see each other's plates (they count the plates built).
 #[derive(PartialEq)]
 struct PlateKey {
     bits: Vec<u64>,
+    made_by: crate::kernel_stamp::KernelKey,
     rigor: kernel::rigor::Rigor,
     heals: bool,
     #[cfg(test)]
@@ -340,6 +342,7 @@ impl PlateKey {
         }
         PlateKey {
             bits,
+            made_by: crate::kernel_stamp::KernelKey::here(),
             rigor: kernel::rigor::rigor(),
             heals: kernel::heals_tolerance_defects(),
             #[cfg(test)]
@@ -1380,6 +1383,18 @@ pub(crate) mod tests {
 
     pub(crate) fn volume(b: &solidcraft_kernel::Body) -> f64 {
         b.volume_at(1e-6).unwrap()
+    }
+
+    /// The same plate for two designs on two kernels is each kernel's own, whichever was built
+    /// first, and is kept for each.
+    #[test]
+    fn a_plate_kept_for_one_kernel_is_not_given_to_another() {
+        use solidcraft_kernel_probe::{NAME, ProbeKernel};
+        let plain = PlateNums { ch: [0.0; 5], ..nums(0.0) };
+        let holder = || plate_solid(&plain, &[]).unwrap().held_body().map(|h| h.backend().0);
+        let probe = kernel::held_kernel::WorkKernel::only(std::sync::Arc::new(ProbeKernel));
+        assert_eq!([probe.run(holder), holder(), probe.run(holder)], [Some(NAME), None, Some(NAME)]);
+        assert_eq!(PLATE_SOLIDS.get(), 2, "one for each kernel");
     }
 
     #[test]

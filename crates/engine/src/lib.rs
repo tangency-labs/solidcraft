@@ -1736,6 +1736,19 @@ impl ComputedCommands {
         }
     }
 
+    /// Make these commands one undo step, named after the last of them: the first one's, which
+    /// takes the design back to before them all. In an edit that is the whole design, where the
+    /// source [`Self::coalesce_undo`] goes back to is rolled back to the edited feature.
+    pub fn one_undo_step(&mut self) {
+        let undo = &mut self.computed.undo;
+        let steps = undo.iter().map(|step| step.steps).sum();
+        let Some(label) = undo.last().map(|step| step.label.clone()) else { return };
+        undo.truncate(1);
+        if let Some(first) = undo.first_mut() {
+            (first.label, first.steps) = (label, steps);
+        }
+    }
+
     /// Whether the source design and authoring context still match this result.
     pub fn is_current(&self, session: &Session) -> bool {
         let source = &self.source;
@@ -2232,6 +2245,8 @@ pub struct Session {
     cam_tables_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
     joint_issues: Arc<JointIssues>,
+    /// Whether a solve has filled `joint_issues` since the design was opened: opening solves nothing.
+    joint_issues_known: bool,
     /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
     /// their occurrences keep the parts where they are before it solves them (#26624).
     hold_after_body_move: std::collections::BTreeSet<u64>,
@@ -3616,6 +3631,7 @@ impl Session {
             joints_settled: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
+            joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
             names_in_file: None,
@@ -5655,6 +5671,17 @@ impl Session {
         &self.joint_issues
     }
 
+    /// [`Session::joint_issues`] to compare a change with: of a design just opened, whose joints nothing
+    /// has solved yet, they are read now, or a joint that was saved failing would pass for one the change
+    /// broke (#43993). Solves at most once, and never without joints.
+    pub(crate) fn joint_issues_before_a_change(&mut self) -> Arc<JointIssues> {
+        if !self.joint_issues_known && !self.doc.assembly.joints.is_empty() {
+            self.joint_issues = Arc::new(JointIssues::of(&solidcraft_doc::joints::solve(&self.doc, &self.model.state())));
+            self.joint_issues_known = true;
+        }
+        self.joint_issues.clone()
+    }
+
     /// The joints were just solved for this design and model and the design moved to the
     /// solution: the refresh after the command need not solve them again unless the model
     /// changes (see [`Session::solve_joints`]). `joint.reach` says so after its own solve, which
@@ -5682,6 +5709,7 @@ impl Session {
     /// [`Session::joint_issues`] stays in step when [`Session::solve_joints`] skips re-solving.
     pub(crate) fn record_joints_placed(&mut self, solved: &solidcraft_doc::joints::Solution) {
         self.joints_placed();
+        self.joint_issues_known = true;
         let issues = JointIssues::of(solved);
         if *self.joint_issues != issues {
             self.joint_issues = Arc::new(issues);
@@ -7175,7 +7203,14 @@ impl Session {
     /// the model ([`CommandSpec::reads_model`]) first evaluates a stale model in full, so the
     /// gesture's end (`sketch.drag_end`, or whatever runs next after an abandoned gesture) brings
     /// the model up to date before anything reads it.
+    ///
+    /// It runs on the design's own kernel ([`solidcraft_doc::kernel_stamp::RunsOn`]).
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let runs_on = self.doc.runs_on.clone();
+        runs_on.run(|| self.execute_on_its_kernel(id, params))
+    }
+
+    fn execute_on_its_kernel(&mut self, id: &str, params: &Value) -> Result<Value> {
         if let Some(call) = plugin::resolve_call(self, id, params)? {
             return self.execute("plugin.run", &call);
         }
@@ -7365,6 +7400,18 @@ impl Session {
             }
             _ => None,
         };
+        // The joints that fail now, to compare with: an edit can take away what one holds (#43993).
+        let joints_before = matches!(
+            spec.id,
+            "timeline.edit"
+                | "timeline.redefine"
+                | "timeline.suppress"
+                | "timeline.reorder"
+                | "timeline.reorder_many"
+                | "timeline.move_many"
+                | "solid.convert_blend"
+        )
+        .then(|| self.joint_issues_before_a_change());
         // With the history rolled back the features after the marker are not built: a suppress
         // checks them on the whole history, as a delete does (#3471).
         let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
@@ -7811,6 +7858,9 @@ impl Session {
                 }
                 if let Some(warned) = warned_before {
                     cmd::add_changed_warnings(&mut v, self, Arc::unwrap_or_clone(warned));
+                }
+                if let Some(before) = joints_before {
+                    cmd::add_failing_joints(&mut v, self, &before);
                 }
                 if outermost && live.is_none() && self.replacements == replacements {
                     let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
@@ -8463,6 +8513,7 @@ impl Session {
             joints_settled: self.joints_settled.clone(),
             cam_tables_settled: self.cam_tables_settled.clone(),
             joint_issues: self.joint_issues.clone(),
+            joint_issues_known: self.joint_issues_known,
             hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
@@ -8775,6 +8826,7 @@ impl Session {
             joints_settled: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
+            joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
             names_pinned: None,
@@ -9668,6 +9720,7 @@ impl Session {
         let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
         self.joint_issues = computed.joint_issues;
+        self.joint_issues_known = computed.joint_issues_known;
         self.release_left();
         if !self.is_copy
             && let Ok(Some(prev)) = prev_world_cache.into_inner()
@@ -10219,6 +10272,8 @@ mod format_test_util;
 #[cfg(test)]
 mod measure_centre_tests;
 #[cfg(test)]
+mod own_kernel_tests;
+#[cfg(test)]
 mod refresh_pattern_tests;
 #[cfg(test)]
 mod snap_tests;
@@ -10660,6 +10715,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         name,
         units,
         certify_geometry,
+        runs_on,
         metadata,
         params,
         text_params,
@@ -10745,6 +10801,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *name == b.name
         && *units == b.units
         && *certify_geometry == b.certify_geometry
+        && *runs_on == b.runs_on
         && *metadata == b.metadata
         && *params == b.params
         && *text_params == b.text_params

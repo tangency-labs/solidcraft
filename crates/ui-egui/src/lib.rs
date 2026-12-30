@@ -78,6 +78,7 @@ pub mod design_tab_prefs;
 pub mod design_view_ui;
 mod dialog_descriptor;
 mod dialog_drag_undo;
+mod dialog_pulled_parameter;
 pub mod dialogs;
 pub mod dialogs_align;
 pub mod dialogs_appearance;
@@ -148,6 +149,7 @@ mod export_held_tests;
 pub(crate) mod feature_dims;
 mod feature_edit;
 mod finish_field;
+mod follow_sketch;
 #[cfg(test)]
 mod font_literals_tests;
 pub(crate) mod font_preview;
@@ -166,6 +168,7 @@ pub(crate) mod history_rows;
 #[cfg(test)]
 mod hole_direction_ui_tests;
 pub(crate) mod hole_folder;
+pub(crate) mod hole_params;
 pub(crate) mod hole_place;
 #[cfg(test)]
 mod hole_place_ui_tests;
@@ -338,6 +341,7 @@ mod drawing_check_job;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
+mod drawing_placed_symbol_tool_panel;
 mod drawing_revision_tag_tool_panel;
 pub mod drawing_sheet_page;
 mod drawing_tool_panel;
@@ -373,6 +377,7 @@ pub mod open_elsewhere;
 pub(crate) mod open_meshing;
 pub mod operations;
 pub mod panel_runtime;
+mod parameter_hover;
 pub mod params_dialog;
 pub mod parts_gallery;
 pub mod parts_library;
@@ -1383,6 +1388,9 @@ pub struct SolveApp {
     pub disk_prompt: bool,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
+    /// The servers an action needs are being looked up, before the question about them.
+    #[cfg(not(target_arch = "wasm32"))]
+    network_look: network_prompt::Look,
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
     /// them: one question per design, shown while its tab is.
     pub link_folders_prompt: Vec<link_folders_prompt::LinkFoldersPrompt>,
@@ -1510,7 +1518,8 @@ pub struct SolveApp {
     pub(crate) scripted_input: bool,
     /// The modifiers of the synthetic press in progress (a Ctrl-drag keeps Ctrl while it moves).
     pub synthetic_mods: egui::Modifiers,
-    /// A click that came in the same frame as typing before it, held for the next frame.
+    /// A click that came in the same frame as typing before it, or what came after Esc or the end of
+    /// a size arrow's pull there, held for the next frame.
     held_click: Vec<egui::Event>,
     control_click: control_click::ControlClick,
     /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
@@ -1914,6 +1923,8 @@ impl SolveApp {
             writable_check: None,
             disk_prompt: false,
             network_prompt: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            network_look: Default::default(),
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),
@@ -3775,7 +3786,7 @@ impl SolveApp {
     /// ([`linked_source::insert_design_options`]).
     pub(crate) fn insert_design_async(&mut self, path: &str, note: Option<String>, options: &[(&str, bool)]) {
         let mut request = file_load::Request::new(path, file_load::Kind::InsertDesign);
-        request.allow_hosts = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
+        request.picked = true;
         request.note = note;
         request.choose_configuration = true;
         request.tab = Some(self.docs.active_tab());
@@ -6903,6 +6914,8 @@ impl SolveApp {
         render_workspace::tick(self, ctx);
         parts_library::tick(self, ctx);
         file_load::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        network_prompt::tick(self, ctx);
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
         also_export::tick(self, ctx);
@@ -7184,6 +7197,7 @@ impl SolveApp {
         finite_input(raw);
         self.hold_click_after_typing(raw);
         self.hold_second_primary_gesture(raw);
+        self.hold_after_pull_or_escape(raw);
         self.held_click.extend(later);
         issue_report::hold_input(self, raw);
         self.pointers.hold_tool_tap(!self.held_click.is_empty() || raw.events.iter().any(issue_report::typing));
@@ -7244,6 +7258,21 @@ impl SolveApp {
         });
         if let Some(i) = second {
             self.held_click = raw.events.split_off(i);
+        }
+    }
+
+    /// While a size arrow is held, letting go of it and Esc in one frame (a slow frame) are taken
+    /// one a frame, in their order. The keys are read before the view and a window's own after it,
+    /// so in one frame Esc would take back a pull that had ended, or close the window over one
+    /// that had not (#41203 review).
+    fn hold_after_pull_or_escape(&mut self, raw: &mut egui::RawInput) {
+        if !self.held_click.is_empty() || !self.dialog.as_ref().is_some_and(|d| d.drag_undo.pulled()) {
+            return;
+        }
+        let let_go = |e: &egui::Event| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+        let escape = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. });
+        if let (Some(let_go), Some(escape)) = (raw.events.iter().position(let_go), raw.events.iter().position(escape)) {
+            self.held_click = raw.events.split_off(let_go.max(escape));
         }
     }
 
@@ -7502,6 +7531,7 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            network_prompt::show(self, ui.ctx());
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {
