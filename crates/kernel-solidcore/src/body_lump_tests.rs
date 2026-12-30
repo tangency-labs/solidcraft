@@ -297,6 +297,64 @@ fn points_classify_exactly_against_the_body() {
     assert_eq!(hollow.classify_point(Vec3::X * 40.0).unwrap(), OnBoundary, "the cavity's wall");
 }
 
+/// Rays and points asked of one body in turn ([`Body::queries`]) answer, to the bit, as each does
+/// alone of a body built afresh: a box, a cylinder and a plate with two holes through it, with a
+/// refused question between, and a mesh body, which has no exact faces for a ray.
+#[test]
+fn queries_of_one_body_answer_as_its_single_calls_to_the_bit() {
+    use crate::cylinder;
+    let hits = |h: Result<Vec<solidcraft_kernel_api::FaceHit>>| {
+        h.map(|h| h.iter().map(|h| (h.face, h.point.map(f64::to_bits), h.distance.to_bits())).collect::<Vec<_>>())
+    };
+    let boxed = || box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+    let round = || cylinder(Vec3::new(10.0, 10.0, 0.0), Vec3::Z, 4.0, 10.0).unwrap();
+    let holed = || {
+        [10.0, 30.0].iter().fold(boxed(), |plate, x| {
+            let drill = cylinder(Vec3::new(*x, 10.0, -1.0), Vec3::Z, 4.0, 12.0).unwrap();
+            boolean(&plate, &drill, BoolOp::Cut).unwrap().unwrap()
+        })
+    };
+    let tetrahedron = || {
+        let p = [Vec3::ZERO, Vec3::X * 10.0, Vec3::Y * 10.0, Vec3::Z * 10.0];
+        crate::mesh_body(&p, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap()
+    };
+    let rays = [
+        ([-5.0, 10.0, 5.0], [1.0, 0.0, 0.0]),
+        ([10.0, 10.0, 20.0], [0.0, 0.0, -1.0]),
+        ([20.0, 10.0, 20.0], [0.0, 0.0, -1.0]),
+        ([10.0, 10.0, 5.0], [0.0, 0.0, 0.0]),
+        ([10.0, 10.0, 5.0], [0.0, 3.0, 0.0]),
+        ([90.0, 90.0, 20.0], [0.0, 0.0, -1.0]),
+    ];
+    let points = [
+        Vec3::new(20.0, 10.0, 5.0),
+        Vec3::new(10.0, 10.0, 5.0),
+        Vec3::new(14.0, 10.0, 5.0),
+        Vec3::new(f64::NAN, 0.0, 0.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(20.0, 10.0, 10.0),
+    ];
+    let builds: [(&str, &dyn Fn() -> Body); 4] = [("box", &boxed), ("cylinder", &round), ("holed plate", &holed), ("mesh", &tetrahedron)];
+    for (name, build) in builds {
+        let body = build();
+        let mut queries = body.queries();
+        for pass in 0..2 {
+            for ((o, d), p) in rays.into_iter().zip(points) {
+                let alone = build();
+                assert_eq!(hits(queries.face_hits_by_ray(o, d)), hits(alone.face_hits_by_ray(o, d)), "{name}, pass {pass}: ray {o:?} {d:?}");
+                assert_eq!(queries.classify_point(p), alone.classify_point(p), "{name}, pass {pass}: {p:?}");
+            }
+        }
+    }
+    // The plate along x at mid height: in at 0, the two holes' walls, out at 40.
+    let plate = holed();
+    let distances: Vec<f64> = plate.queries().face_hits_by_ray(rays[0].0, rays[0].1).unwrap().iter().map(|h| h.distance).collect();
+    for (got, want) in distances.iter().zip([5.0, 11.0, 19.0, 31.0, 39.0, 45.0]) {
+        assert!((got - want).abs() < 1e-6, "{distances:?}");
+    }
+    assert_eq!(distances.len(), 6, "{distances:?}");
+}
+
 /// A point just inside a cylinder's wall is inside it wherever the cylinder's seam lies (#16748). A
 /// ray from it along +x crosses the wall at a grazing angle near the cylinder's silhouette; where
 /// the seam put the patch boundaries so that one patch held both of the line's roots, the ray
@@ -359,6 +417,41 @@ fn face_normal_at_answers_through_solidcore() {
     assert!((0..body.record().faces.len()).all(|f| body.face_normal_at(f, Vec3::new(11.0, 3.0, -4.0)).unwrap().is_none()));
     assert_eq!(body.face_normal_at(99, on).unwrap(), None);
     assert_eq!(body.face_normal_at(0, Vec3::new(f64::NAN, 0.0, 0.0)).unwrap(), None);
+}
+
+#[test]
+fn face_normals_at_matches_single_queries_including_invalid_entries() {
+    let body = cube(10.0);
+    let on = Vec3::new(10.0, 3.0, -4.0);
+    let off = Vec3::new(11.0, 3.0, -4.0);
+    assert_eq!(body.face_normals_at(&[]).unwrap(), Vec::<Option<Vec3>>::new());
+    let mut queries: Vec<(usize, Vec3)> = (0..body.record().faces.len()).map(|f| (f, on)).collect();
+    queries.push((0, off));
+    queries.push((99, on));
+    queries.push((0, Vec3::new(f64::NAN, 0.0, 0.0)));
+    queries.push((0, Vec3::new(f64::INFINITY, 0.0, 0.0)));
+    let batched = body.face_normals_at(&queries).unwrap();
+    assert_eq!(batched.len(), queries.len());
+    for ((face, pt), got) in queries.iter().zip(&batched) {
+        let single = body.face_normal_at(*face, *pt).unwrap();
+        match (got, single) {
+            (Some(a), Some(b)) => assert!(a.dist(b) < 1e-12, "face {face}: {a:?} vs {b:?}"),
+            (None, None) => {}
+            other => panic!("face {face} at {pt:?}: {other:?}"),
+        }
+    }
+    assert_eq!(batched.iter().flatten().count(), 1, "{batched:?}");
+
+    // Cancellation propagates as Stopped consistently whether or not the ops form is cached.
+    let stop = crate::Stop::new();
+    stop.stop();
+    let uncached = cube(10.0);
+    let (stopped_uncached, stopped_cached) = stop.within(|| {
+        let token = solidcraft_smlib::stop::token().unwrap();
+        solidcore_ops::cancel::within(&token, || (uncached.face_normals_at(&[(0, on)]), body.face_normals_at(&[(0, on)])))
+    });
+    assert!(matches!(stopped_uncached, Err(crate::KernelError::Stopped(_))), "{stopped_uncached:?}");
+    assert!(matches!(stopped_cached, Err(crate::KernelError::Stopped(_))), "{stopped_cached:?}");
 }
 
 /// Principal curvatures signed by the outward normal, positive round the material: a cylinder
@@ -502,4 +595,36 @@ fn a_face_pick_at_a_point_that_is_not_finite_is_refused() {
     let (plate, _) = plate_and_a_point_on_its_top();
     let why = crate::surfaces::nearest_face(&plate, Vec3::new(50.0, f64::NAN, 1.0)).unwrap_err();
     assert!(matches!(&why, KernelError::Invalid(m) if m.contains("not finite")), "{why:?}");
+}
+
+/// Two rays through one kept session hit, to the bit, what each hits of a body built afresh.
+#[test]
+fn two_rays_through_one_kept_session_hit_as_two_fresh_ones() {
+    let build = || crate::cylinder(Vec3::new(10.0, 10.0, 0.0), Vec3::Z, 4.0, 10.0).unwrap();
+    let bits =
+        |h: Vec<solidcraft_kernel_api::FaceHit>| h.iter().map(|h| (h.face, h.point.map(f64::to_bits), h.distance.to_bits())).collect::<Vec<_>>();
+    let body = build();
+    let mut queries = body.queries();
+    for (o, d) in [([-5.0, 10.0, 5.0], [1.0, 0.0, 0.0]), ([11.0, 11.0, 20.0], [0.0, 0.0, -1.0])] {
+        let kept = bits(queries.face_hits_by_ray(o, d).unwrap());
+        assert_eq!(kept.len(), 2, "ray {o:?} {d:?}");
+        assert_eq!(kept, bits(build().face_hits_by_ray(o, d).unwrap()), "ray {o:?} {d:?}");
+    }
+}
+
+/// A stopped job's ray stops, in a kept session and alone, and the session answers again after.
+#[test]
+fn a_stopped_job_stops_a_ray() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+    let mut queries = body.queries();
+    let (o, d) = ([10.0, 10.0, 20.0], [0.0, 0.0, -1.0]);
+    // (asked once first, so the stop meets the ray and not the making of the body's exact form)
+    assert_eq!(queries.face_hits_by_ray(o, d).unwrap().len(), 2);
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let kept = stop.within(|| queries.face_hits_by_ray(o, d));
+    assert!(matches!(kept, Err(KernelError::Stopped(_))), "{kept:?}");
+    let alone = stop.within(|| body.face_hits_by_ray(o, d));
+    assert!(matches!(alone, Err(KernelError::Stopped(_))), "{alone:?}");
+    assert_eq!(queries.face_hits_by_ray(o, d).unwrap().len(), 2);
 }

@@ -245,6 +245,20 @@ impl<C: ImportCheckRun> ImportReport<C> {
     }
 }
 
+/// One record of a STEP work instruction. References are file-local entity numbers,
+/// never design IDs. A SET is reported in entity-number order, without implying precedence.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTaskRecord {
+    pub id: u64,
+    pub kind: String,
+    pub text: BTreeMap<String, String>,
+    pub references: BTreeMap<String, Vec<u64>>,
+    /// Marks a link out of a loop back into its body, or a cycle without such a link.
+    pub cycle: Option<String>,
+    /// What could not be followed from this record.
+    pub issues: Vec<String>,
+}
+
 /// What a STEP import read: its bodies, product tree, warnings and the file's header. `B` is the
 /// kernel's body and `C` its check of the parts ([`ImportCheckRun`]).
 #[derive(Clone, Debug)]
@@ -259,6 +273,8 @@ pub struct StepImport<B, C> {
     /// The shapes of each part the file gives several of, with those it names as alternatives
     /// left out; empty for a file that names none.
     pub representations: Vec<PartShape>,
+    /// Work instructions as supplied, for inspection only. Empty for other imports.
+    pub step_tasks: Vec<StepTaskRecord>,
     /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
     pub schema: String,
     /// FILE_NAME originating system.
@@ -382,6 +398,10 @@ pub struct ImportedBody<B> {
     pub source_item: u64,
     /// Original STEP face entity of each kernel face, including seam pieces.
     pub face_origin: Vec<u64>,
+    /// The number each kernel face has when the body's shells are taken in the order the file
+    /// lists them, where the body has them in another one (a hollow of a surface model comes after
+    /// every solid's outer shell). A design names an import's faces by these numbers.
+    pub face_numbers: Option<Vec<usize>>,
     /// Solid name (the brep's label), else the product name.
     pub name: String,
     /// Original face label shared by every imported face, when meaningful and unambiguous.
@@ -491,6 +511,7 @@ impl<B> ImportHeals<B> {
             if let Some(b) = bodies.get_mut(h.index) {
                 b.body = h.body.clone();
                 b.face_origin.clone_from(&h.face_origin);
+                b.face_numbers = b.face_numbers.take().and_then(|n| h.face_source.iter().map(|&f| n.get(f).copied()).collect());
             }
         }
     }
