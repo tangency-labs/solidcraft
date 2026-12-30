@@ -8,6 +8,11 @@ MODEL → CREATE lists the plastic enclosure features:
   to pick on a shelled box and how to size the lip.
 - **Snap Fit** (`plastic.snap_fit`): a cantilever snap hook and its catch.
 - **Rest** (`plastic.rest`): a pad for a part to rest on.
+- **Core and Cavity** (`plastic.core_cavity`): the two halves of a mold round a part. A box of
+  stock is cut at a flat parting plane and the part's shape is taken out of both halves. The
+  cavity is the half the pull points to, the core is the other one, and the part stays as it is.
+  What fills the inside of a lid or a box that stands on the plane goes with the half it stands on.
+  A warning names the faces the mold would lock on.
 - **Plastic Rules** (`plastic.manage_rules`, `plastic.assign_rule`): wall thickness, draft and
   clearance per material, used as the features' defaults.
 

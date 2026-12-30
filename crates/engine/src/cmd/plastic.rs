@@ -6,7 +6,7 @@ use solidcraft_doc::BodyName;
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::plastic::PlasticRule;
-use solidcraft_doc::{Dir, FacePick};
+use solidcraft_doc::{Dir, FacePick, Position};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
@@ -14,8 +14,8 @@ use super::features::{add_feature, check_expr};
 use crate::params::{bad, bool_, direction3, expr, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::plastic::{
-    AssignRuleParams, AssignRuleResult, BossParams, LipParams, ManageRulesParams, ManageRulesResult, RestParams, RuleExpressions, RuleInfo,
-    RuleValuesOrError, RulesParams, RulesResult, SnapFitParams,
+    AssignRuleParams, AssignRuleResult, BossParams, CoreCavityParams, LipParams, ManageRulesParams, ManageRulesResult, RestParams, RuleExpressions,
+    RuleInfo, RuleValuesOrError, RulesParams, RulesResult, SnapFitParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -27,6 +27,7 @@ const BOSS_CONTRACT: TypedContract<BossParams> = TypedContract::new();
 const LIP_CONTRACT: TypedContract<LipParams> = TypedContract::new();
 const SNAP_FIT_CONTRACT: TypedContract<SnapFitParams> = TypedContract::new();
 const REST_CONTRACT: TypedContract<RestParams> = TypedContract::new();
+const CORE_CAVITY_CONTRACT: TypedContract<CoreCavityParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("plastic.boss", "Boss", crate::checked!("plastic.boss", boss)).begins_edit()
@@ -66,6 +67,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "position: [x,y,z] on a face (the rest's centre); direction? (default: out of the face); width (round: the diameter); length? (a rectangle, along `along`); along?: [x,y,z]; \
              height; draft? (angle; default: the body's plastic rule); thickness? (wall of a hollow rest); body?",
+            feature_common_doc!(),
+        )),
+    CommandSpec::new("plastic.core_cavity", "Core and Cavity", crate::checked!("plastic.core_cavity", core_cavity)).begins_edit()
+        .at("PLASTIC", "CREATE")
+        .icon("core_cavity")
+        .contract(&CORE_CAVITY_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!(
+            "Makes the two halves of a mold round a part, as two new bodies: the core, then the cavity (`body_names` names them in that order); \
+             the part stays as it is, and what fills a hollow open only at the plane goes with the half it stands on. body? (the part; default: the only body); plane: the flat parting plane (XY|XZ|YZ|plane name|{origin?, normal}); \
+             pull?: [x,y,z] (the way the cavity leaves the part; default: the plane's normal); flip?: bool (the pull the other way); \
+             the stock is a box: margin? (past the part on every side, default 10 mm), or margins? [-X,+X,-Y,+Y,-Z,+Z], or corners? [[x,y,z],[x,y,z]] (opposite, square to the design; or one corner and its three neighbours, at any turn); \
+             shrinkage? (percent the part's shape is larger in the mold, 0 to 50, default 0). \
+             `warning` names the faces the pull cannot release (undercuts)",
             feature_common_doc!(),
         )),
     CommandSpec::new("plastic.manage_rules", "Manage Plastic Rules", crate::checked!("plastic.manage_rules", manage_rules))
@@ -261,6 +276,80 @@ fn rest(s: &mut Session, p: &Value) -> Result<Value> {
     };
     add_feature(s, p, kind)
 }
+
+fn core_cavity(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "plastic.core_cavity";
+    let state = s.model.state();
+    let body = match str_(p, "body") {
+        Some(name) if state.body(name).is_none() => return Err(bad(cmd, format!("no body `{name}`"))),
+        Some(name) => name.to_string(),
+        None => match state.bodies.as_slice() {
+            [only] => only.name.clone(),
+            [] => return Err(bad(cmd, "there is no part to make a mold of")),
+            _ => return Err(bad(cmd, "there are several bodies: give `body`")),
+        },
+    };
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    let plane = super::features::plane_param_named(s, given("plane"), cmd, "plane")?;
+    let pull = match given("pull") {
+        Some(v) => Some(direction3(v).and_then(solidcraft_doc::unit_direction).ok_or_else(|| bad(cmd, "`pull` must be a direction [x, y, z]"))?),
+        None => None,
+    };
+    if ["margin", "margins", "corners"].into_iter().filter(|k| given(k).is_some()).count() > 1 {
+        return Err(bad(cmd, "the stock takes one of `margin`, `margins` and `corners`"));
+    }
+    let margins = match given("margins") {
+        Some(v) => {
+            let sides = v.as_array().ok_or_else(|| bad(cmd, MARGINS))?;
+            let sides = sides.iter().map(|side| {
+                let one = serde_json::json!({ "margins": side });
+                required(s, &one, "margins", Kind::Length, cmd)
+            });
+            let sides: Vec<solidcraft_doc::Expr> = sides.collect::<Result<_>>()?;
+            Some(<[solidcraft_doc::Expr; 6]>::try_from(sides).map_err(|_| bad(cmd, MARGINS))?)
+        }
+        None => None,
+    };
+    let corners = match given("corners") {
+        Some(v) => {
+            let points: Option<Vec<Vec3>> = v.as_array().map(|a| a.iter().filter_map(vec3).collect());
+            let points = points.filter(|points| v.as_array().is_some_and(|a| a.len() == points.len()));
+            let stock = match points.as_deref() {
+                // The box between two corners is square to the design, which its component may not be.
+                Some([a, b]) => {
+                    let frame = s.active_component_frame();
+                    let back = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, "the component's placement cannot be inverted"))?;
+                    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+                    bounds.add(solidcraft_doc::apply_point(&frame, *a));
+                    bounds.add(solidcraft_doc::apply_point(&frame, *b));
+                    cad_geom::corner_box::corners(&bounds).map(|p| solidcraft_doc::apply_point(&back, p))
+                }
+                Some([o, x, y, z]) => [*o, *x, *y, *z],
+                _ => return Err(bad(cmd, CORNERS)),
+            };
+            if cad_geom::corner_box::corner_box(stock).is_none() {
+                return Err(bad(cmd, "the `corners` do not make a box: the edges from the first must be square to each other and longer than 0"));
+            }
+            Some(stock.map(Position))
+        }
+        None => None,
+    };
+    let kind = FeatureKind::CoreCavity {
+        body: BodyName(body),
+        plane,
+        pull: pull.map(Dir),
+        flip: bool_(p, "flip").unwrap_or(false),
+        margin: checked(s, p, "margin", Kind::Length, cmd)?
+            .unwrap_or_else(|| if corners.is_some() || margins.is_some() { "0" } else { "10 mm" }.into()),
+        margins,
+        corners,
+        shrinkage: checked(s, p, "shrinkage", Kind::Unitless, cmd)?,
+    };
+    add_feature(s, p, kind)
+}
+
+const MARGINS: &str = "`margins` must have six values: -X, +X, -Y, +Y, -Z, +Z";
+const CORNERS: &str = "`corners` must be two opposite corners of the stock, or one corner and its three neighbours, each [x, y, z]";
 
 fn checked(s: &Session, p: &Value, k: &str, kind: Kind, cmd: &str) -> Result<Option<solidcraft_doc::Expr>> {
     match expr(p, k) {
@@ -895,6 +984,325 @@ mod tests {
         // A wall thicker than half the width, or a draft that closes the top, is refused.
         assert!(d.execute("plastic.rest", &json!({"position": [10, 10, 3], "width": 4, "height": 4, "thickness": 2})).is_err());
         assert!(d.execute("plastic.rest", &json!({"position": [10, 10, 3], "width": 4, "height": 40, "draft": 10})).is_err());
+    }
+
+    /// The part of #34016: 40 x 30 at z = 0, `height` high, every wall leaning in by 1/10 (atan 0.1 in degrees).
+    fn leaning(height: f64) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": height, "taper": -5.710593137499643, "name": "Pad", "body_name": "Part"}));
+        s
+    }
+
+    /// The leaning part's volume, by the prismoidal rule.
+    fn leaning_volume(height: f64) -> f64 {
+        let section = |z: f64| (40.0 - 0.2 * z) * (30.0 - 0.2 * z);
+        height / 6.0 * (section(0.0) + 4.0 * section(height / 2.0) + section(height))
+    }
+
+    fn body_volume(s: &mut Session, name: &str) -> f64 {
+        let m = run(s, "inspect.measure", json!({"bodies": [name]}));
+        m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+    }
+
+    fn mold_is(s: &mut Session, core: f64, cavity: f64) {
+        let (c, v) = (body_volume(s, "Core"), body_volume(s, "Cavity"));
+        assert!(rel(c, core) < 1e-9 && rel(v, cavity) < 1e-9, "core {c}, not {core}; cavity {v}, not {cavity}");
+    }
+
+    /// #34016: the core is the plain block under the plane and the cavity is the block above it
+    /// less the part, whether the stock is given by its corners or by margins. The part stays,
+    /// and the mold follows it.
+    #[test]
+    fn a_mold_is_the_stock_less_the_part_on_both_sides_of_the_plane() {
+        let part = leaning_volume(20.0);
+        assert!(rel(part, 63920.0 / 3.0) < 1e-12);
+        let stocks = [json!({"corners": [[-10, -10, -20], [50, 40, 40]]}), json!({"margins": [10, "1 cm", 10, 10, 20, 20]})];
+        for stock in stocks {
+            let mut s = leaning(20.0);
+            let mut p = stock.clone();
+            p["plane"] = json!("XY");
+            p["pull"] = json!([0, 0, 1]);
+            p["name"] = json!("Mold");
+            let r = run(&mut s, "plastic.core_cavity", p);
+            assert_eq!(r["created_bodies"], json!(["Core", "Cavity"]), "{r}");
+            assert!(r.get("warning").is_none_or(Value::is_null), "every wall leans the right way: {r}");
+            mold_is(&mut s, 60000.0, 296_080.0 / 3.0);
+            assert!(rel(body_volume(&mut s, "Part"), part) < 1e-9);
+
+            let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+            let mut again = Session::new(doc);
+            again.refresh();
+            mold_is(&mut again, 60000.0, 296_080.0 / 3.0);
+
+            // A part half as high: the corners stay, the margins move with it.
+            run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"extent.distance": 10}}));
+            let above = if stock.get("corners").is_some() { 40.0 } else { 30.0 };
+            mold_is(&mut s, 60000.0, 3000.0 * above - leaning_volume(10.0));
+        }
+    }
+
+    /// The shrinkage (2 %, so 1.02³ the volume) makes the part's shape larger in the mold alone, and the parting line stays
+    /// in the plane.
+    #[test]
+    fn a_molds_shrinkage_grows_the_shape_and_not_the_part() {
+        let mut s = leaning(20.0);
+        run(&mut s, "plastic.core_cavity", json!({"plane": "XY", "corners": [[-10, -10, -20], [50, 40, 40]], "shrinkage": 2}));
+        mold_is(&mut s, 60000.0, 120_000.0 - leaning_volume(20.0) * 1.061208);
+        assert!(rel(body_volume(&mut s, "Part"), leaning_volume(20.0)) < 1e-9);
+    }
+
+    /// A pull the other way changes which half is the cavity.
+    #[test]
+    fn a_reversed_pull_swaps_the_halves() {
+        for pull in [json!({"flip": true}), json!({"pull": [0, 0, -1]})] {
+            let mut s = leaning(20.0);
+            let mut p = pull;
+            p["plane"] = json!("XY");
+            p["corners"] = json!([[50, 40, 40], [-10, -10, -20]]);
+            run(&mut s, "plastic.core_cavity", p);
+            mold_is(&mut s, 296_080.0 / 3.0, 60000.0);
+        }
+    }
+
+    /// A part the pull cannot release still gets its mold, and the reply names the faces: the
+    /// wall of a hole across the pull, and the leaning walls under a plane half way up.
+    #[test]
+    fn a_mold_names_the_faces_the_pull_cannot_release() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+        let r = run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+        assert!(r.get("warning").is_none_or(Value::is_null), "upright walls slide out: {r}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "solid.hole", json!({"position": [40, 15, 10], "diameter": 6, "name": "Side"}));
+        let hole = s.doc.features.last().unwrap().id;
+        let r = run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("cannot release the part from the cavity") && warning.contains(&format!("F{hole}:")), "{r}");
+        assert!(!warning.contains("from the core"), "{r}");
+
+        // A round bar out of the +X side is held as the hole is; a groove open at the top is not.
+        for (z, operation, held) in [(10, "join", true), (20, "cut", false)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.circle.center", json!({"center": [15, z], "radius": 3, "id": "c"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 60, "operation": operation}));
+            let r = run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            assert_eq!(warning.contains("cannot release the part from the cavity") && warning.contains(":side:c"), held, "{r}");
+            assert_eq!(warning.is_empty(), !held, "{r}");
+        }
+
+        let mut s = leaning(20.0);
+        let r = run(&mut s, "plastic.core_cavity", json!({"plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("cannot release the part from the core"), "{r}");
+        assert_eq!(warning.matches(":side:").count(), 4, "the four walls: {r}");
+        assert!(!warning.contains("from the cavity"), "{r}");
+    }
+
+    /// A 40 x 30 x 20 box, hollowed 2 mm inside its walls from `from` to `to` along z.
+    fn hollowed(from: f64, to: f64) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Block"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [2, 2, from], "length": 36, "width": 26, "height": to - from, "operation": "cut", "name": "Hollow"}),
+        );
+        s
+    }
+
+    /// What fills a lid's inside touches only the core, so the core has it and the mold opens:
+    /// with the lid on the plane, larger in the mold, and under the plane, where the cavity has
+    /// it. A cup open at the top needs no such piece.
+    #[test]
+    fn the_inside_of_a_lid_goes_with_the_half_it_stands_on() {
+        let (block, plug) = (60.0 * 50.0, 36.0 * 26.0 * 18.0);
+        let k: f64 = 1.02;
+        let grown = (40.0 * k + 20.0) * (30.0 * k + 20.0);
+        for (from, to, p, core, cavity) in [
+            (-5.0, 18.0, json!({"plane": "XY"}), block * 10.0 + plug, block * 30.0 - 24000.0),
+            (-5.0, 18.0, json!({"plane": "XY", "shrinkage": 2}), grown * 10.0 + plug * 1.061208, grown * (20.0 * k + 10.0) - 24000.0 * 1.061208),
+            (2.0, 25.0, json!({"plane": {"origin": [0, 0, 20], "normal": [0, 0, 1]}}), block * 30.0 - 24000.0, block * 10.0 + plug),
+            (2.0, 25.0, json!({"plane": "XY"}), block * 10.0, block * 30.0 - 24000.0 + plug),
+        ] {
+            let mut s = hollowed(from, to);
+            let r = run(&mut s, "plastic.core_cavity", p.clone());
+            assert!(r.get("warning").is_none_or(Value::is_null), "{p}: {r}");
+            mold_is(&mut s, core, cavity);
+        }
+
+        // The lid's height changes, and the core's piece with it.
+        let mut s = hollowed(-5.0, 18.0);
+        run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Hollow", "set": {"height": 20}}));
+        mold_is(&mut s, block * 10.0 + 36.0 * 26.0 * 15.0, block * 30.0 - 24000.0);
+
+        // A ledge inside the lid holds the core, and not the cavity.
+        let mut s = hollowed(-5.0, 18.0);
+        run(&mut s, "solid.box", json!({"corner": [2, 2, 4], "length": 5, "width": 26, "height": 3, "operation": "join", "name": "Ledge"}));
+        let ledge = s.doc.features.last().unwrap().id;
+        let r = run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("cannot release the part from the core") && warning.contains(&format!("F{ledge}:")), "{r}");
+        assert!(!warning.contains("from the cavity"), "{r}");
+    }
+
+    /// Nothing can take the filling out of a closed hollow: each half keeps its share, and the
+    /// reply says that it is a piece of its own.
+    #[test]
+    fn the_filling_of_a_closed_hollow_stays_a_piece_of_its_own() {
+        for (level, core, cavity) in [(0.0, 0.0, 36.0 * 26.0 * 16.0), (10.0, 36.0 * 26.0 * 8.0 - 12000.0, 36.0 * 26.0 * 8.0 + 12000.0)] {
+            let mut s = hollowed(2.0, 18.0);
+            let r = run(&mut s, "plastic.core_cavity", json!({"plane": {"origin": [0, 0, level], "normal": [0, 0, 1]}}));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            assert!(warning.contains("the cavity comes out in 2 separate pieces"), "{r}");
+            assert_eq!(warning.contains("the core comes out in 2 separate pieces"), level > 0.0, "{r}");
+            let (below, above) = (3000.0 * (level + 10.0), 3000.0 * (30.0 - level));
+            mold_is(&mut s, below + core, above - 24000.0 + cavity);
+        }
+    }
+
+    /// A ball leaves both halves when it is parted at its middle, and holds the half its middle
+    /// lies in when it is parted anywhere else. The rounds and corners of a part with rounded
+    /// edges lean the way its walls do.
+    #[test]
+    fn a_mold_tells_a_ball_and_rounded_edges_that_come_free_from_those_that_do_not() {
+        for (level, held) in [(0.0, None), (2.0, Some("core")), (-2.0, Some("cavity"))] {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "body_name": "Ball"}));
+            let r = run(&mut s, "plastic.core_cavity", json!({"plane": {"origin": [0, 0, level], "normal": [0, 0, 1]}}));
+            let warning = r["warning"].as_str().unwrap_or_default();
+            match held {
+                None => assert!(warning.is_empty(), "{r}"),
+                Some(half) => {
+                    assert!(warning.contains(&format!("cannot release the part from the {half}")), "at {level}: {r}");
+                    assert_eq!(warning.matches("the part from the").count(), 1, "at {level}: {r}");
+                    assert!(!warning.contains("not known"), "at {level}: {r}");
+                }
+            }
+            // The cap over `level`, by its height.
+            let cap = |h: f64| std::f64::consts::PI * h * h * (30.0 - h) / 3.0;
+            let side = 40.0 * 40.0;
+            mold_is(&mut s, side * (20.0 + level) - cap(10.0 + level), side * (20.0 - level) - cap(10.0 - level));
+        }
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+        let edges = json!([[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10], [20, 0, 20], [40, 15, 20], [20, 30, 20], [0, 15, 20]]);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 4}));
+        run(&mut s, "solid.cylinder", json!({"base": [20, 15, 20], "radius": 6, "height": 8, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[26, 15, 28], [26, 15, 20]], "radius": 1.5}));
+        let r = run(&mut s, "plastic.core_cavity", json!({"plane": "XY"}));
+        assert!(r.get("warning").is_none_or(Value::is_null), "every round leans the way its wall does: {r}");
+    }
+
+    /// In a component that was moved and turned, the plane, pull and corners are read where the
+    /// design shows them.
+    #[test]
+    fn a_mold_in_a_moved_component_goes_round_the_part_where_it_is_shown() {
+        let mut s = Session::default();
+        let tool = run(&mut s, "component.create", json!({"name": "Tool"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+        // A quarter turn about X takes the part to y -20..0, z 0..30, then up 100.
+        run(&mut s, "occurrence.ground", json!({"occurrence": tool["occurrence"], "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": tool["occurrence"], "translate": [5, 0, 100], "axis": [1, 0, 0], "angle": "90 deg"}));
+        run(
+            &mut s,
+            "plastic.core_cavity",
+            json!({"plane": {"origin": [0, 0, 100], "normal": [0, 0, 1]}, "pull": [0, 0, 1], "corners": [[-5, -30, 90], [55, 10, 140]]}),
+        );
+        mold_is(&mut s, 60.0 * 40.0 * 10.0, 60.0 * 40.0 * 40.0 - 24000.0);
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Core"]}));
+        let max = &m["bodies"][0]["bbox"]["max"];
+        assert!((max[2].as_f64().unwrap_or(f64::NAN) - 100.0).abs() < 1e-6, "{m}");
+    }
+
+    /// A stock given by its corners stays the box it is whatever its component's turn: two corners
+    /// are read square to the design in a component turned by 30°, and once the component turns
+    /// further, the four corners Edit Feature sends keep the box while the shrinkage changes.
+    #[test]
+    fn a_molds_stock_keeps_its_turn_with_its_component() {
+        let mut s = Session::default();
+        let tool = run(&mut s, "component.create", json!({"name": "Tool"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": tool["occurrence"], "grounded": false}));
+        let turn = |s: &mut Session, angle: &str| {
+            run(s, "occurrence.move", json!({"occurrence": tool["occurrence"], "axis": [0, 0, 1], "angle": angle}));
+        };
+        turn(&mut s, "30 deg");
+        run(&mut s, "solid.box", json!({"corner": [-20, -15, 0], "length": 40, "width": 30, "height": 20}));
+        // Square to the design: 100 by 80, from z = -20 to 40.
+        run(&mut s, "plastic.core_cavity", json!({"plane": "XY", "corners": [[60, 40, 40], [-40, -40, -20]], "name": "Mold"}));
+        let (core, cavity) = (100.0 * 80.0 * 20.0, 100.0 * 80.0 * 40.0 - 24000.0);
+        mold_is(&mut s, core, cavity);
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Core"]}));
+        let max: Vec<f64> = m["bodies"][0]["bbox"]["max"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        assert!((max[0] - 60.0).abs() < 1e-6 && (max[1] - 40.0).abs() < 1e-6, "square to the design: {m}");
+
+        turn(&mut s, "45 deg");
+        mold_is(&mut s, core, cavity);
+        let frame = s.active_component_frame();
+        let solidcraft_doc::FeatureKind::CoreCavity { corners: Some(saved), .. } = &s.doc.features.last().unwrap().kind else {
+            panic!("the corners are kept")
+        };
+        let shown = saved.map(|c| solidcraft_doc::apply_point(&frame, c.0)).map(|p| [p.x, p.y, p.z]);
+        let p = json!({"plane": "XY", "corners": shown, "shrinkage": 2});
+        run(&mut s, "timeline.redefine", json!({"feature": "Mold", "command": "plastic.core_cavity", "params": p, "world": true}));
+        mold_is(&mut s, core, 100.0 * 80.0 * 40.0 - 24000.0 * 1.061208);
+        // As the timeline prints them, in the component's own coordinates.
+        let solidcraft_doc::FeatureKind::CoreCavity { corners: Some(saved), .. } = &s.doc.features.last().unwrap().kind else {
+            panic!("the corners are kept")
+        };
+        let p = json!({"plane": "XY", "corners": saved.map(|c| [c.0.x, c.0.y, c.0.z])});
+        run(&mut s, "timeline.redefine", json!({"feature": "Mold", "command": "plastic.core_cavity", "params": p}));
+        mold_is(&mut s, core, cavity);
+    }
+
+    /// A mold copied with its part into a component turned another way keeps its stock.
+    #[test]
+    fn a_mold_copied_into_a_turned_component_keeps_its_stock() {
+        for angle in ["10 deg", "45 deg"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-10, -10, -10], "length": 20, "width": 20, "height": 20, "body_name": "Part", "name": "Pad"}));
+            run(&mut s, "plastic.core_cavity", json!({"plane": "XY", "corners": [[-20, -20, -20], [20, 20, 20]], "name": "Mold"}));
+            run(&mut s, "timeline.copy", json!({"features": ["Pad", "Mold"]}));
+            let other = run(&mut s, "component.create", json!({"name": "Other"}));
+            run(&mut s, "occurrence.ground", json!({"occurrence": other["occurrence"], "grounded": false}));
+            run(&mut s, "occurrence.move", json!({"occurrence": other["occurrence"], "axis": [0, 0, 1], "angle": angle}));
+            run(&mut s, "timeline.paste", json!({}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{angle}: {:?}", s.model.results.iter().find_map(|r| r.error.clone()));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let halves: Vec<f64> = m["bodies"].as_array().unwrap().iter().filter_map(|b| b["volume_mm3"].as_f64()).filter(|v| *v > 8001.0).collect();
+            // Each half 40 by 40 by 20, less half the part.
+            assert!(halves.len() == 4 && halves.iter().all(|v| rel(*v, 28000.0) < 1e-9), "{angle}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_mold_that_cannot_be_made_says_why() {
+        let mut s = leaning(20.0);
+        let steps = s.doc.features.len();
+        for (p, why) in [
+            (json!({"plane": "XY", "pull": [1, 0, 0]}), "runs along the parting plane"),
+            (json!({"plane": "XY", "margin": 0}), "reach past the part on every side"),
+            (json!({"plane": "XY", "corners": [[-10, -10, 0], [50, 40, 40]]}), "it does not on -Z"),
+            (json!({"plane": {"origin": [0, 0, 90], "normal": [0, 0, 1]}}), "leaves no stock for the cavity"),
+            (json!({"plane": "XY", "shrinkage": 80}), "from 0 to 50 percent"),
+            (json!({"plane": "XY", "margin": 5, "margins": [1, 1, 1, 1, 1, 1]}), "takes one of"),
+            (json!({"plane": "XY", "margins": [1, 1, 1]}), "six values"),
+            (json!({"plane": "XY", "corners": [[-10, -10, -20], [50, -10, -20], [-10, 40, -20]]}), "one corner and its three neighbours"),
+            (json!({"plane": "XY", "corners": [[-10, -10, -20], [50, 0, -20], [-10, 40, -20], [-10, -10, 40]]}), "do not make a box"),
+            (json!({"plane": "XY", "body": "Nope"}), "no body `Nope`"),
+        ] {
+            let error = s.execute("plastic.core_cavity", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains(why), "{p}: {error}");
+            assert_eq!(s.doc.features.len(), steps, "{p} leaves nothing behind");
+        }
     }
 
     #[test]

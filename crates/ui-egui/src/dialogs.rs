@@ -6757,6 +6757,7 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if index == 1 {
         match &d.kind {
             Kind::Draft { .. } => return Some("neutral"),
+            Kind::Plastic(crate::dialogs_plastic::Pl::CoreCavity { .. }) => return Some("plane"),
             Kind::ReplaceFace => return Some("target"),
             Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. } | crate::dialogs_surface::Surf::Trim { .. }) => return Some("plane"),
             Kind::Surface(crate::dialogs_surface::Surf::Extend { .. }) if d.extra.get("up_to").is_some_and(|v| v.get("origin").is_some()) => {
@@ -6865,7 +6866,7 @@ fn carry_revolve_axis(shown: &Session, whole: &Session, redefine: &mut Value) {
     }
 }
 
-/// A Coil's saved axis line in world coordinates, its origin still written as the expressions it
+/// A saved line (a Coil's axis, a plane's x axis) in world coordinates, its origin still written as the expressions it
 /// was given so that editing another field leaves it following its parameters.
 fn coil_line_axis_value(frame: &solidcraft_engine::doc::Mat, origin: &solidcraft_engine::doc::PointExpr, dir: Vec3) -> Value {
     let mut origin = origin.clone();
@@ -6941,7 +6942,7 @@ fn pick_text(
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
         } else if stored_reference.is_some()
-            && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. })
+            && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. } | Kind::Plastic(crate::dialogs_plastic::Pl::CoreCavity { .. }))
                 || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0)
                 || stored_reference.is_some_and(|v| v.get("origin").is_some() && v.get("x_dir").is_some())
                     && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
@@ -10170,6 +10171,7 @@ fn rememberable(kind: &Kind) -> bool {
                 crate::dialogs_plastic::Pl::Boss { .. }
                     | crate::dialogs_plastic::Pl::Lip { .. }
                     | crate::dialogs_plastic::Pl::Rest { .. }
+                    | crate::dialogs_plastic::Pl::CoreCavity { .. }
                     | crate::dialogs_plastic::Pl::SnapFit { .. },
             )
             | Kind::Frame(_)
@@ -14588,6 +14590,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
         Kind::Gear(g) => return crate::dialogs_gear::commands(g),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
+        Kind::Plastic(k @ crate::dialogs_plastic::Pl::CoreCavity { .. }) => {
+            // An explicit plane kept from the feature being edited, until another is picked.
+            let mut extra = d.extra.clone();
+            if !extra.contains_key("plane") {
+                need(1, "the parting plane")?;
+                let plane = parting_draft_picked_plane(app, d.inputs.get(1..).unwrap_or_default(), d.editing.map(|(id, _)| id))
+                    .ok_or("the parting plane must be a plane or a planar face")?;
+                extra.insert("plane".into(), plane);
+            }
+            return crate::dialogs_plastic::commands(app, k, &d.inputs, &extra);
+        }
         Kind::Plastic(k) => return crate::dialogs_plastic::commands(app, k, &d.inputs, &d.extra),
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
         Kind::EndCap(k) => return crate::dialogs_end_cap::commands(app, k, &d.inputs, &d.extra),
@@ -16321,6 +16334,14 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
             d.extra.insert(extra_key.into(), fixed_plane_value(&feature_frame(s, component), plane));
             None
         }
+        // Its origin follows parameters: kept as the expressions it was given by.
+        PlaneRef::Placed { origin, x_dir, y_dir } => {
+            let frame = feature_frame(s, component);
+            let line = coil_line_axis_value(&frame, origin, *x_dir);
+            let y = pt(solidcraft_engine::doc::apply_vector(&frame, *y_dir));
+            d.extra.insert(extra_key.into(), json!({"origin": line["origin"], "x_dir": line["dir"], "y_dir": y}));
+            None
+        }
         PlaneRef::Origin { name } => {
             // Saved names are local. Showing the owning occurrence's datum avoids presenting
             // that local plane as the design's origin when the component has moved.
@@ -17021,6 +17042,28 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     .or_else(|| face_sel(s, face.0))
                     .into_iter()
                     .collect();
+            }
+            d
+        }
+        FeatureKind::CoreCavity { body, plane, pull, margin, margins, corners, .. } => {
+            let mut d = start("plastic.core_cavity")?;
+            d.kind = Kind::Plastic(crate::dialogs_plastic::Pl::simple_restore(&f.kind)?);
+            if let Some(inp) = d.inputs.first_mut() {
+                inp.items = vec![Sel::Body { name: body.0.clone() }];
+            }
+            refill_plane_input(s, &mut d, f.component, plane, 1, "plane");
+            // Set by a command, with no control of their own: kept as they are.
+            let frame = feature_frame(s, f.component);
+            if let Some(pull) = pull {
+                d.extra.insert("pull".into(), pt(solidcraft_engine::doc::apply_vector(&frame, pull.0)));
+            }
+            let stock = match (corners, margins) {
+                (Some(corners), _) => Some(("corners", json!(corners.map(|c| pt(solidcraft_engine::doc::apply_point(&frame, c.0)))))),
+                (None, Some(margins)) => Some(("margins", json!(margins.iter().map(|m| m.as_ref()).collect::<Vec<&str>>()))),
+                (None, None) => None,
+            };
+            if let Some((key, value)) = stock {
+                d.extra.insert(crate::dialogs_plastic::KEPT_STOCK.into(), json!({"margin": shown_expr(margin, ValueKind::Length), key: value}));
             }
             d
         }

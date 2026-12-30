@@ -206,6 +206,22 @@ pub fn normals_past(b: &Body, faces: &[usize], pull: &Pull, angle: f64) -> Resul
     }
 }
 
+/// Whether face `face` of `b` leans back against a move along `direction` by more than `slack`
+/// (radians past square) anywhere on it, for a face [`normals_past`] does not settle (a round, a
+/// corner, a ball). `None` where neither is proved.
+///
+/// # Errors
+/// A body the kernel cannot read exactly (a mesh body), a direction with no length, a slack
+/// outside a quarter turn, a face the body doesn't have.
+pub fn face_leans_back(b: &Body, face: usize, direction: Vec3, slack: f64) -> Result<Option<bool>> {
+    match which(OpKind::Measure) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.face_leans_back(b, face, direction, slack),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("face_leans_back")),
+    }
+}
+
 /// The faces of `b` in the plane `pull` starts from, by the way each faces.
 ///
 /// # Errors

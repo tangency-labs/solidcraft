@@ -6468,6 +6468,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | "plastic.lip"
                 | "plastic.snap_fit"
                 | "plastic.rest"
+                | "plastic.core_cavity"
                 | "frame.end_cap"
                 | "frame.end_plate"
                 | "frame.rotate_member"

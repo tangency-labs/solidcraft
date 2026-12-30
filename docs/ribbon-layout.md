@@ -11,7 +11,7 @@ SKETCH appears during sketch editing; with Preferences › Interface › **Keep 
 | Tab | Section | Command ids, in menu order |
 |---|---|---|
 | MODEL | SKETCH | **`sketch.create`**, `sketch.create3d`, `sketch.edit`, `sketch.line3d`, `sketch.arc3d`, `sketch.spline3d`, `sketch.spline3d.control_point`, `sketch.blend_curve3d`, `sketch.point3d` |
-| MODEL | CREATE | **`solid.extrude`**, **`solid.revolve`**, **`solid.hole`**, `solid.sweep`, `solid.loft`, `solid.box`, `solid.cylinder`, `solid.sphere`, `solid.torus`, `solid.cone`, `solid.pipe`, `solid.bounding_solid`, `solid.thread`, `solid.boundary_fill`, `solid.coil`, `solid.rib`, `solid.web`, `solid.emboss`, `plastic.boss`, `plastic.lip`, `plastic.snap_fit`, `plastic.rest` |
+| MODEL | CREATE | **`solid.extrude`**, **`solid.revolve`**, **`solid.hole`**, `solid.sweep`, `solid.loft`, `solid.box`, `solid.cylinder`, `solid.sphere`, `solid.torus`, `solid.cone`, `solid.pipe`, `solid.bounding_solid`, `solid.thread`, `solid.boundary_fill`, `solid.coil`, `solid.rib`, `solid.web`, `solid.emboss`, `plastic.boss`, `plastic.lip`, `plastic.snap_fit`, `plastic.rest`, `plastic.core_cavity` |
 | MODEL | MODIFY | **`solid.fillet`**, **`solid.chamfer`**, `solid.vertex_chamfer`, **`solid.shell`**, **`solid.press_pull`**, `sheet.convert`, `solid.combine`, `solid.scale`, `solid.offset_face`, `solid.draft`, `solid.split_face`, `solid.split_body`, `solid.replace_face`, `solid.remove`, `timeline.delete`, `face.delete` |
 | MODEL | ARRANGE | **`solid.move`**, **`solid.mirror`**, **`solid.pattern.rectangular`**, `solid.align`, `solid.pattern.circular`, `solid.pattern.path` |
 | MODEL | CONFIGURE | **`parameters.change`**, **`config.table`**, `config.configure` |
@@ -70,7 +70,7 @@ Explicit command-id lists override the default placement mapping. Shared command
 | Original tab / panel | New tab / section | Command ids |
 |---|---|---|
 | MESH / MODIFY | INSERT / FILES | `file.save_mesh` |
-| PLASTIC / CREATE | MODEL / CREATE | `plastic.boss`, `plastic.lip`, `plastic.snap_fit`, `plastic.rest` |
+| PLASTIC / CREATE | MODEL / CREATE | `plastic.boss`, `plastic.lip`, `plastic.snap_fit`, `plastic.rest`, `plastic.core_cavity` |
 | PLASTIC / SETUP | MANAGE / RULES | `plastic.manage_rules`, `plastic.assign_rule` |
 | RENDER / IMAGE | RENDER / IMAGE | `render.start` |
 | RENDER / SCENE | RENDER / SCENE | `render.scene` |

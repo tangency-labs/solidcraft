@@ -1,4 +1,5 @@
-//! Plastic dialogs: Boss, Lip / Groove, Snap Fit and Rest (placed by a pick on a face), Manage
+//! Plastic dialogs: Boss, Lip / Groove, Snap Fit and Rest (placed by a pick on a face), Core and
+//! Cavity (a part and a parting plane), Manage
 //! Plastic Rules and Assign Plastic Rule. Values left empty take the body's plastic rule.
 
 use crate::dialogs::put;
@@ -11,10 +12,13 @@ use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::plastic::PlasticRule;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_ui_intent::NodeId;
+use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+use solidcraft_ui_intent::form::{Accessory, GeometryPick, PickOutcome};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, saved_face_sel, shown_expr};
-use crate::selection::{FACES, PLANAR_FACES, SelInput, point_value as pt};
+use crate::selection::{BODIES, FACES, PLANAR_FACES, PLANES, SelInput, point_value as pt};
 
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
@@ -50,6 +54,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             draft: String = String::new() => shown_expr(&s(draft), ValueKind::Angle),
             thickness: String = String::new() => shown_expr(&s(thickness), ValueKind::Length),
         } => json!({"width": if *round { diameter } else { width }, "height": height});
+        CoreCavity("plastic.core_cavity", "CORE AND CAVITY", [
+            (SelInput::new("Body", BODIES, false).tip("ui.core_cavity.body_tip")),
+            (SelInput::new("Parting plane", PLANES | PLANAR_FACES, false).tip("ui.core_cavity.plane_tip")),
+        ], FeatureKind::CoreCavity { margin, shrinkage, flip, .. }) {
+            margin: String = "10 mm".into() => shown_expr(margin, ValueKind::Length),
+            shrinkage: String = String::new() => s(shrinkage),
+            flip: bool = false => *flip,
+        } => json!({});
         ; custom {
             SnapFit {
                 hook: usize,
@@ -76,6 +88,10 @@ crate::dialog_descriptor::dialog_descriptors! {
     }
 }
 
+/// An edited mold's stock when it is not one margin all round, as `dialogs::for_feature` keeps it:
+/// `corners` or `margins`, with the Margin field's text it goes with.
+pub(crate) const KEPT_STOCK: &str = "kept_stock";
+
 impl Pl {
     pub fn title(&self) -> &'static str {
         match self {
@@ -95,10 +111,100 @@ impl Pl {
         Some(match self {
             Pl::Boss { height, .. } | Pl::Lip { height, .. } | Pl::Rest { height, .. } => ("Height", ValueKind::Length, height),
             Pl::SnapFit { length, .. } => ("Length", ValueKind::Length, length),
+            Pl::CoreCavity { margin, .. } => ("Margin", ValueKind::Length, margin),
             _ => return None,
         })
     }
 }
+
+/// Core and Cavity's rows under its picks; `hints` are the Margin's and the Shrinkage's.
+fn core_cavity_fields<'a>(margin: &'a mut String, shrinkage: &'a mut String, flip: &'a mut bool, hints: [&'a str; 2]) -> [Field<'a>; 3] {
+    let [unit, none] = hints;
+    [
+        Field::expr("margin", "Margin", margin, unit),
+        Field::expr("shrinkage", "Shrinkage", shrinkage, none),
+        Field::toggle("flip", "ui.core_cavity.flip", flip),
+    ]
+}
+
+/// Core and Cavity's definition for `tools::REGISTRATIONS`: every input of the command, and the
+/// row or the reason it has.
+pub(crate) fn core_cavity_registration() -> Result<Registration, String> {
+    let boundary = NodeId::new("core_cavity").map_err(|e| e.to_string())?;
+    let at = |field: &str| boundary.child(field).map_err(|e| e.to_string());
+    let (mut margin, mut shrinkage, mut flip) = (String::new(), String::new(), false);
+    let pick = |label| GeometryPick {
+        label,
+        prompt: "",
+        help: "",
+        active: false,
+        filled: false,
+        available: true,
+        clearable: true,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    // The picks have the ids the dialog frame gives its boxes, in the order of `Pl`'s inputs.
+    let (body, plane) = (pick("Body"), pick("Parting plane"));
+    let (mut body_out, mut plane_out) = (PickOutcome::default(), PickOutcome::default());
+    let mut fields = vec![
+        Field::accessory("pick_0", Accessory::GeometryPick(&body, &mut body_out)),
+        Field::accessory("pick_1", Accessory::GeometryPick(&plane, &mut plane_out)),
+    ];
+    fields.extend(core_cavity_fields(&mut margin, &mut shrinkage, &mut flip, ["", ""]));
+
+    let mut inputs = vec![
+        Input { parameter: Some("body"), route: Route::Pick(at("pick_0")?) },
+        Input { parameter: None, route: Route::PickGroup { field: at("pick_1")?, role: at("parting_plane")?, parameters: PLANE_INPUTS } },
+        Input {
+            parameter: Some("margin"),
+            route: Route::PanelOnly {
+                field: at("margin")?,
+                reason: "one margin moves all six sides of the stock, so no side's handle stands for it",
+                reviewer: "the maintainer who reviews #34016",
+            },
+        },
+        Input { parameter: Some("shrinkage"), route: Route::NonSpatial { field: at("shrinkage")?, reason: "a percentage" } },
+        Input { parameter: Some("flip"), route: Route::Panel(at("flip")?) },
+    ];
+    let system = |names: &'static [&'static str], reason: &'static str| {
+        names.iter().map(move |&name| Input { parameter: Some(name), route: Route::System { reason } })
+    };
+    inputs.extend(system(&["pull.x", "pull.y", "pull.z", "pull[]"], "the dialog pulls square to the plane; an edited feature keeps the pull it has"));
+    inputs.extend(system(
+        &["margins[]", "corners[].x", "corners[].y", "corners[].z", "corners[][]"],
+        "the dialog has one margin; an edited feature keeps the stock it has until that is changed",
+    ));
+    inputs.extend(system(
+        &["name", "body_name", "body_names", "body_names[]", "participants", "participants[]"],
+        "every feature command takes it; the Browser names features and bodies",
+    ));
+    let mode = Mode::bind(at("stock")?, &boundary, &fields, &inputs, None)?;
+    Ok(Registration::Interactive { command: "plastic.core_cavity", boundary, modes: vec![mode], inventory: None })
+}
+
+/// The inputs a picked plane fills: a named plane, or a frame.
+const PLANE_INPUTS: &[&str] = &[
+    "plane",
+    "plane.origin.x",
+    "plane.origin.y",
+    "plane.origin.z",
+    "plane.origin[]",
+    "plane.normal.x",
+    "plane.normal.y",
+    "plane.normal.z",
+    "plane.normal[]",
+    "plane.x_dir.x",
+    "plane.x_dir.y",
+    "plane.x_dir.z",
+    "plane.x_dir[]",
+    "plane.y_dir.x",
+    "plane.y_dir.y",
+    "plane.y_dir.z",
+    "plane.y_dir[]",
+];
 
 fn snap_fit(app: &SolveApp) -> Pl {
     Pl::SnapFit {
@@ -126,6 +232,13 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         _ => Pl::simple_start(id)?,
     };
     let mut inputs = inputs;
+    // The mold is made of the only body when none is named: show it.
+    if id == "plastic.core_cavity"
+        && let [only] = app.session.model.state().bodies.as_slice()
+        && let Some(part) = inputs.first_mut()
+    {
+        part.items = vec![Sel::Body { name: only.name.clone() }];
+    }
     // A tool with placement handles snaps its place to sketch points on the face as a Single
     // hole's does, so the marker can be dragged onto one; a bare sketch point is refused by OK as
     // before.
@@ -258,6 +371,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
                 ),
             ]);
             enter |= render(host, fields);
+        }
+        Pl::CoreCavity { margin, shrinkage, flip } => {
+            let none = inherited("%", "none");
+            enter |= render(host, core_cavity_fields(margin, shrinkage, flip, [unit, &none]));
         }
         Pl::Rules { pick, name, values, active, loaded } => {
             let rules = app.session.doc.plastic_rules();
@@ -398,6 +515,23 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
             put(&mut p, &[("draft", draft), ("thickness", thickness)]);
             ("plastic.rest", p)
         }
+        Pl::CoreCavity { margin, shrinkage, flip } => {
+            // `plane` is in `extra`: picked, or kept from the feature being edited.
+            let body = crate::selection::items(inputs, 0).first().and_then(|x| if let Sel::Body { name } = x { Some(name.clone()) } else { None });
+            let mut p = json!({"body": body.ok_or("select the part first")?});
+            // A stock given by its corners, or by a margin for each side, goes until the Margin
+            // field is changed.
+            let kept = extra.get(KEPT_STOCK).filter(|kept| kept.get("margin").and_then(Value::as_str) == Some(margin.as_str()));
+            match kept.and_then(|kept| ["corners", "margins"].into_iter().find_map(|key| Some((key, kept.get(key)?.clone())))) {
+                Some((key, value)) => p[key] = value,
+                None => p["margin"] = json!(margin),
+            }
+            put(&mut p, &[("shrinkage", shrinkage)]);
+            if *flip {
+                p["flip"] = json!(true);
+            }
+            ("plastic.core_cavity", p)
+        }
         Pl::Rules { pick, name, values, active, .. } => {
             let rules = app.session.doc.plastic_rules();
             // Preserve exact authored expressions for fields that the user did not change.
@@ -430,7 +564,7 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
     };
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
-        for (key, v) in extra {
+        for (key, v) in extra.iter().filter(|(key, _)| *key != KEPT_STOCK) {
             m.entry(key.clone()).or_insert_with(|| v.clone());
         }
     }

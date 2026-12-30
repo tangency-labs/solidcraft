@@ -12303,6 +12303,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, &other.name);
             }
         }
+        // A mold is made round its part where the part is shown from this feature's component.
+        FeatureKind::CoreCavity { body, .. } => reads.placed_body(st, body),
         // A blend finds each rim where its body is shown from this feature's component.
         FeatureKind::SurfaceBlend { from, to, .. } => {
             reads.placed_body(st, &from.body);
@@ -43334,6 +43336,19 @@ fn eval_feature_kind(
         FeatureKind::Boss { .. } | FeatureKind::Lip { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => {
             more::plastic_eval(doc, vals, f, st)
         }
+        FeatureKind::CoreCavity { body, plane, pull, flip, margin, margins, corners, shrinkage } => {
+            let inputs = crate::core_cavity::Inputs {
+                body,
+                plane,
+                pull: pull.as_ref(),
+                flip: *flip,
+                margin,
+                margins: margins.as_ref(),
+                corners: corners.as_ref(),
+                shrinkage: shrinkage.as_ref(),
+            };
+            crate::core_cavity::evaluate(doc, vals, st, f, &inputs, warning)
+        }
         FeatureKind::Stitch { form_seam: Some(_), .. } => surface::eval_refined_weld(doc, vals, f, st, history.results),
         FeatureKind::Patch { .. }
         | FeatureKind::Stitch { .. }
@@ -46869,7 +46884,7 @@ pub fn disambiguated_body_name_base(name: &str) -> Option<&str> {
 }
 
 /// `base`, or `base (2)`, `base (3)`… if a body already has that name.
-fn unique_body_name(st: &ModelState, base: &str) -> String {
+pub(crate) fn unique_body_name(st: &ModelState, base: &str) -> String {
     let base = if base.trim().is_empty() { "Body" } else { base.trim() };
     if st.body(base).is_none() {
         return base.to_string();
@@ -47163,14 +47178,14 @@ pub fn combine_tool_placement(
 
 /// Whether a feature's error `e` is work that was stopped (a cancel, out of fuel), no answer about
 /// the bodies: not tried again another way (Tab and Slot in the parts' own frames, Shell by points).
-fn rebuild_stopped(e: &DocError) -> bool {
+pub(crate) fn rebuild_stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()
         || crate::progress::cancelled()
 }
 
-fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
+pub(crate) fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
     let m = doc.component_transform(doc.model_body_component(mb));
     doc.model_body_offset(mb).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m)
 }
@@ -49881,7 +49896,7 @@ fn pinched_words(failed: Option<&DocError>, tool: &str, body: &crate::BodyName, 
 }
 
 /// The part of `input` on one side of a plane (`None` when nothing is there), with its history.
-fn half_traced(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<Traced>> {
+pub(crate) fn half_traced(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<Traced>> {
     let (part, tool) = kernel::half_space(&input.body, plane, positive)?;
     let Some(part) = part else { return Ok(None) };
     // The box's cap in the plane: its start cap on the positive side, its end cap on the other.

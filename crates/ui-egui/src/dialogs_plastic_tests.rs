@@ -322,6 +322,75 @@ fn editing_a_snap_fit_keeps_a_catch_direction_the_dialog_does_not_list() {
     assert_eq!(c[0].1["params"]["hook"], json!([0.0, 1.0, 0.0]));
 }
 
+/// Core and Cavity shows the only body as the part and takes a picked parting plane; Edit Feature
+/// refills it, and a stock and a pull that a command gave stay until the Margin field is changed.
+#[test]
+fn a_mold_from_the_dialog_and_its_edit() {
+    let mut app = app_with(&[("solid.box", json!({"length": 40, "width": 30, "height": 20}))]);
+    app.start("plastic.core_cavity");
+    let mut d = app.dialog.clone().unwrap();
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Body { .. }]), "{:?}", d.inputs[0].items);
+    assert!(apply_commands(&app, &d).is_err(), "no parting plane yet");
+    d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    if let Kind::Plastic(Pl::CoreCavity { shrinkage, .. }) = &mut d.kind {
+        *shrinkage = "0.5".into();
+    }
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!((&c[0].1["margin"], &c[0].1["shrinkage"]), (&json!("10 mm"), &json!("0.5")), "{:?}", c[0]);
+    run_all(&mut app, c);
+    assert_eq!(app.session.model.state().bodies.len(), 3);
+
+    let corners = json!([[-10, -10, -20], [50, 40, 40]]);
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("plastic.core_cavity", &json!({"plane": "XY", "pull": [0, 0.6, 0.8], "corners": corners})).unwrap();
+    let id = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    let p = &c[0].1["params"];
+    // One corner and its three neighbours, the last one along Z.
+    assert_eq!((&p["corners"][3][2], p.get("margin")), (&json!(40.0), None), "{p}");
+    let pull: Vec<f64> = p["pull"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(pull.len() == 3 && pull[0].abs() < 1e-12 && (pull[1] - 0.6).abs() < 1e-12 && (pull[2] - 0.8).abs() < 1e-12, "{pull:?}");
+    run_all(&mut app, c);
+    let FeatureKind::CoreCavity { corners: Some(kept), .. } = &app.session.doc.feature(id).unwrap().kind else { panic!("the corners are kept") };
+    assert!(kept[0].0.dist(Vec3::new(-10.0, -10.0, -20.0)) < 1e-9, "{:?}", kept[0].0);
+    if let Kind::Plastic(Pl::CoreCavity { margin, .. }) = &mut e.kind {
+        *margin = "5 mm".into();
+    }
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["margin"], "5 mm");
+    assert!(c[0].1["params"].get("corners").is_none());
+}
+
+/// Edit Feature keeps a parting plane whose origin follows a parameter, in a component that has
+/// moved too, so OK works at once and the plane still follows; another pick replaces it.
+#[test]
+fn a_molds_parting_plane_keeps_its_parameter_through_an_edit() {
+    for moved in [false, true] {
+        let mut app = app_with(&[("parameters.add", json!({"name": "level", "expression": "5 mm"}))]);
+        if moved {
+            let tool = app.session.execute("component.create", &json!({"name": "Tool"})).unwrap();
+            app.session.execute("occurrence.ground", &json!({"occurrence": tool["occurrence"], "grounded": false})).unwrap();
+            app.session.execute("occurrence.move", &json!({"occurrence": tool["occurrence"], "translate": [0, 0, 100]})).unwrap();
+        }
+        let up = if moved { 100 } else { 0 };
+        app.session.execute("solid.box", &json!({"corner": [0, 0, up], "length": 40, "width": 30, "height": 20})).unwrap();
+        let plane = json!({"origin": [0, 0, format!("level + {up} mm")], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        app.session.execute("plastic.core_cavity", &json!({"plane": plane, "margin": 10})).unwrap();
+        let id = app.session.doc.features.last().unwrap().id;
+        let d = edit_dialog(&app, id, None).unwrap();
+        let c = apply_commands(&app, &d).unwrap();
+        assert!(c[0].1["params"]["plane"]["origin"][2].as_str().is_some_and(|z| z.contains("level")), "{:?}", c[0]);
+        run_all(&mut app, c);
+        app.session.execute("parameters.change", &json!({"name": "level", "expression": "8 mm"})).unwrap();
+        // Core 60 by 50 from 10 mm under the part to the plane at 8 mm, less the part's 40 by 30 by 8.
+        let m = app.session.execute("inspect.measure", &json!({"bodies": ["Core"]})).unwrap();
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - (60.0 * 50.0 * 18.0 - 40.0 * 30.0 * 8.0)).abs() < 1e-3, "{volume}");
+    }
+}
+
 /// `shown_expr` adds the unit only to a bare number of a length or an angle.
 #[test]
 fn shown_expr_adds_units_to_bare_numbers() {

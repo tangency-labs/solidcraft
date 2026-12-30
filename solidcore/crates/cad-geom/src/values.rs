@@ -199,6 +199,22 @@ impl Aabb3 {
         }
         out
     }
+    /// How far `outer` reaches past this box on each side, -X, +X, -Y, +Y, -Z, +Z: below zero
+    /// where this box sticks out of it.
+    #[must_use]
+    pub fn room_in(&self, outer: &Aabb3) -> [f64; 6] {
+        let (below, above) = (self.min - outer.min, outer.max - self.max);
+        [below.x, above.x, below.y, above.y, below.z, above.z]
+    }
+    /// This box with each side moved out by `by`, in the order of [`Aabb3::room_in`].
+    #[must_use]
+    pub fn grown(&self, by: [f64; 6]) -> Aabb3 {
+        let [x0, x1, y0, y1, z0, z1] = by;
+        Aabb3 {
+            min: self.min - Vec3::new(x0, y0, z0),
+            max: self.max + Vec3::new(x1, y1, z1),
+        }
+    }
     /// The box holding both.
     #[must_use]
     pub fn union(&self, o: &Aabb3) -> Aabb3 {

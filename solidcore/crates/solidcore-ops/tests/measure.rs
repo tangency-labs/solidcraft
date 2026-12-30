@@ -3572,6 +3572,72 @@ fn normals_past_an_angle_on_a_holed_block() {
         .is_err());
 }
 
+/// Whether a face leans back against a move (`Body::face_leans_back`): the round of a half ball
+/// standing on its flat never leans back against a move up and always does against one down;
+/// moved 1° off square, only a strip along its rim leans back, which no point inside the face
+/// shows. A whole ball leans back against every move, and the flat against none along its normal.
+#[test]
+fn a_ball_leans_back_past_its_widest_ring() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::face_surface::Analytic;
+    all_fixes();
+    let ball = || make_sphere([0.0; 3], 5.0).unwrap();
+    let above = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+    let half = boolean(ball(), above, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let (record, order) = half.to_record().unwrap();
+    let sphere = Some(Analytic::Sphere {
+        centre: [0.0; 3],
+        radius: 5.0,
+    });
+    // Every face that is not flat is the ball's.
+    let surfaces: Vec<_> = analytic_surfaces(&half, &record, &order)
+        .into_iter()
+        .map(|s| s.or(sphere))
+        .collect();
+    let slack = 0.01 * PI / 180.0;
+    let leans = |face: usize, way: [f64; 3]| {
+        half.face_leans_back(&order, face, surfaces[face], way, slack)
+            .unwrap()
+    };
+    let is_ball = |s: &Option<Analytic>| matches!(s, Some(Analytic::Sphere { .. }));
+    let round: Vec<usize> = (0..surfaces.len())
+        .filter(|&k| is_ball(&surfaces[k]))
+        .collect();
+    assert!(!round.is_empty(), "{surfaces:?}");
+    let any = |way| round.iter().any(|&k| leans(k, way) == Some(true));
+    let none = |way| round.iter().all(|&k| leans(k, way) == Some(false));
+    assert!(none([0.0, 0.0, 1.0]) && none([0.0, 0.0, 1e-160]));
+    assert!(any([0.0, 0.0, -1.0]));
+    let one = PI / 180.0;
+    assert!(any([one, 0.0, 1.0]));
+    // Within the slack.
+    assert!(none([one / 1000.0, 0.0, 1.0]));
+    let flat = (0..surfaces.len())
+        .find(|k| !round.contains(k))
+        .expect("the flat");
+    assert_eq!(leans(flat, [0.0, 0.0, -1.0]), Some(false));
+    assert_eq!(leans(flat, [0.0, 0.0, 1.0]), Some(true));
+    let whole = ball();
+    let (record, order) = whole.to_record().unwrap();
+    let count = record.faces.len();
+    let found: Vec<_> = (0..count)
+        .map(|k| whole.face_leans_back(&order, k, sphere, [0.3, 0.4, 0.5], slack))
+        .collect();
+    assert!(found.contains(&Ok(Some(true))), "{found:?}");
+    for (face, way, slack) in [
+        (count, [0.0, 0.0, 1.0], slack),
+        (0, [0.0; 3], slack),
+        (0, [f64::NAN, 0.0, 1.0], slack),
+        (0, [0.0, 0.0, 1.0], 2.0),
+    ] {
+        assert!(whole
+            .face_leans_back(&order, face, None, way, slack)
+            .is_err());
+    }
+}
+
 /// Turns and moves for [`farthest_as`]: as built; turned by an exact rotation; turned and moved
 /// far out; and the turned one at a hundredth and at a thousand times the size.
 fn farthest_poses() -> Vec<(&'static str, f64, [[f64; 4]; 4])> {

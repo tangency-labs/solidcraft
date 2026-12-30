@@ -2360,6 +2360,11 @@ fn affected_components(
                 }
             }
         }
+        FeatureKind::CoreCavity { body, .. } => {
+            if let Some(cid) = resolve_body(body.as_ref()) {
+                comps.insert(cid);
+            }
+        }
         FeatureKind::BoundaryFill { tools, .. } => {
             for t in tools {
                 if let Some(cid) = resolve_body(t.as_ref()) {

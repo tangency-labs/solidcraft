@@ -451,6 +451,46 @@ pub struct LipParams {
     pub common: FeatureCommon,
 }
 
+/// Make the two halves of a mold round a part: a box of stock cut at a flat parting plane, less
+/// the part. It adds two bodies, the core and then the cavity (`body_names` names them in that
+/// order), and leaves the part as it is. What fills a hollow open only at the plane (a lid's
+/// inside) goes with the half it stands on. The reply's `warning` names the faces the pull cannot
+/// release (undercuts). One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct CoreCavityParams {
+    /// The part, a solid body, by name. Default: the only body.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The flat parting plane. It must cut the stock.
+    pub plane: super::types::PlaneParam,
+    /// The way the cavity leaves the part; the core leaves the other way. It must cross the
+    /// parting plane. Default: the plane's normal.
+    #[serde(default)]
+    pub pull: Option<Direction3>,
+    /// Turn the pull round, so the cavity is on the plane's other side. Default: false.
+    #[serde(default)]
+    pub flip: Option<bool>,
+    /// How far the stock reaches past the part on every side, more than 0. Give one of `margin`,
+    /// `margins` and `corners`. Default: 10 mm.
+    #[serde(default)]
+    pub margin: Option<LengthExpr>,
+    /// A margin for each side instead, in this order: -X, +X, -Y, +Y, -Z, +Z.
+    #[serde(default)]
+    pub margins: Option<[LengthExpr; 6]>,
+    /// The stock itself instead, a box round the part: two opposite corners of a box square to
+    /// the design, or one corner and its three neighbours for a box at any turn.
+    #[serde(default)]
+    #[schemars(length(min = 2, max = 4))]
+    pub corners: Option<Vec<Point3>>,
+    /// How much larger the part's shape is in the mold, in percent, from 0 to 50: 0.5 makes it
+    /// 1.005 times as large, about the middle of the part on the parting plane. Default: 0.
+    #[serde(default)]
+    pub shrinkage: Option<NumberExpr>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 /// Add a snap fit: a cantilever arm standing on a face with a catch at its tip, which clips into
 /// another part. It joins the body it stands on, or makes a body of its own. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]

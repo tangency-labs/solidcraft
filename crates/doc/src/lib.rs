@@ -40,6 +40,7 @@ pub use component_removal::RemovedTree;
 mod component_start;
 pub mod config;
 pub mod construct;
+mod core_cavity;
 pub mod csv;
 mod cut_later;
 pub mod design_notes;

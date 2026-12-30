@@ -1268,6 +1268,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Edge Offset" if command == "frame.end_cap" => Role::CheckBox,
         "Through all" if command == "solid.cell_grid" => Role::CheckBox,
         "Mode" | "Clip" | "Keep-out clip" | "Dot grid" if command == "solid.cell_grid" => Role::ComboBox,
+        "ui.core_cavity.flip" => Role::CheckBox,
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
         "Method" if command == "mesh.convert" => Role::ComboBox,
@@ -2886,6 +2887,7 @@ form_case!(boss, "plastic.boss", ["Diameter", "Height", "Hole Diameter", "Hole D
 form_case!(lip, "plastic.lip", ["Type", "Rim Edge", "Width", "Height"]);
 form_case!(snap_fit, "plastic.snap_fit", ["Catch Direction", "Length", "Thickness", "Width", "Catch Depth", "Catch Length"]);
 form_case!(rest, "plastic.rest", ["Shape", "Diameter", "Height"]);
+form_case!(core_cavity, "plastic.core_cavity", ["Margin", "Shrinkage", "ui.core_cavity.flip"]);
 form_case!(plastic_assign, "plastic.assign_rule", ["Rule"]);
 form_case!(component, "component.create", ["Name"]);
 form_case!(joint, "joint.create", ["Type", "Angle"]);

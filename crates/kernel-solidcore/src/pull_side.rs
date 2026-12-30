@@ -95,6 +95,20 @@ pub fn faces_on_pull_plane(b: &Body, pull: &Pull) -> Result<PlaneFaces> {
     Ok(PlaneFaces { count: faces.count(), along: faces.along, against: faces.against })
 }
 
+/// Whether face `face` of `b` leans back against a move along `direction` by more than `slack`
+/// (radians past square) anywhere on it: solidcore's [`solidcore_ops::Body::face_leans_back`].
+///
+/// # Errors
+/// [`KernelError::Failed`] for a mesh body; why solidcore can't take an exact body's record;
+/// solidcore's refusal of a face the body doesn't have, a direction with no length or a slack
+/// outside a quarter turn, and its failure, a caught panic as [`KernelError::Internal`].
+pub fn face_leans_back(b: &Body, face: usize, direction: Vec3, slack: f64) -> Result<Option<bool>> {
+    let form = b.ops_body_result("pull side", || KernelError::Failed("pull side: the body has no exact faces".into()))?;
+    let (body, order) = &*form;
+    let surface = analytic(crate::surface_kind::surface_of(b.record(), face));
+    body.face_leans_back(order, face, surface, arr(direction), slack).map_err(|e| crate::body::ops_failure("pull side", e))
+}
+
 /// Whether each face of `b` in `faces` (record face indices) has an outward normal that turns
 /// more than `angle` (radians) from `pull`'s direction anywhere on it, in order: solidcore's
 /// [`solidcore_ops::Body::normals_past`], a face it proves neither for [`NormalsPast::Unknown`].
