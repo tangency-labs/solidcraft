@@ -427,6 +427,13 @@ A file in which SolidCraft saves one design, with the `.sc` extension (`.solidcr
 - **For translators:** "file" is only for what is on disk: opening, saving, importing and
   exporting.
 
+### diametral taper
+
+The change in diameter divided by the distance along the axis of a turned part.
+A 1:10 taper changes the diameter by 1 mm and the radius by 0.5 mm over 10 mm.
+
+- **In SolidCraft:** Sketch Dimension (`sketch.dimension`) between a profile line and its axis.
+
 ### dimension
 
 A constraint that sets a size, such as a length, a distance, an angle or a radius, by its value.
@@ -468,6 +475,39 @@ corner it bites that wall only; at a sharper corner it also bites the other wall
 - **Elsewhere:** dog-bone fillet, T-bone, mortise relief.
 - **For translators:** not a fillet or a round (those add material or round an edge off); the
   relief removes material beyond the corner.
+
+### edge ring
+
+A row of a Form cage's edges in which each edge lies across a four-sided face from the next.
+
+An edge loop runs along its edges, end to end through their points; an edge ring runs across them,
+side by side, and stops at a face with another number of sides, an open border or back at its first
+edge.
+
+- **In SolidCraft:** **Select edge ring** in the Forms panel, under **More** in **Selection**
+  (`forms.prototype.edge_ring`).
+- **Don't use:** edge loop (for this row), parallel edges (exact straight edges of a body).
+- **Elsewhere:** edge ring, ring selection.
+- **For translators:** not an edge loop and not a ring-shaped body or sketch; a different word from
+  the edge loop's.
+
+### Edit by Curve
+
+A Form edit that lays a smooth curve with a few handles through a chain of cage edges; dragging a
+handle moves the curve, and the chain's points move with it.
+
+The curve passes through its handles. Each point of the chain keeps its place along the curve (its
+share of the chain's length, measured when the tool opens) and its offset from the curve, so
+nothing moves before a handle does; on request the points go onto the curve instead. Compare
+*Smooth, Even out*, which step points toward their neighbours with no curve to steer them.
+
+- **In SolidCraft:** `form.prototype.edit_curve` with `edges`, `handles` or `positions`, `points`
+  and `on_curve`; **Handles**, **Put the points on the curve** and **Reset curve** in its panel.
+- **Don't use:** curve deform, lattice; control point for a handle (a control point is a point of
+  the cage).
+- **Elsewhere:** edit by curve, curve editing of an edge loop, deform along a curve.
+- **For translators:** a handle is the point on the curve that is dragged, the word used for the
+  handles of a spline; a chain is a run of edges joined end to end, not a chain drive.
 
 ### end cap
 
@@ -519,7 +559,8 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
   dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
   by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
-  would on its size dimension.
+  would on its size dimension. On the model the tool controls a face, an edge or a size dimension on
+  an annotation plane, which position, concentricity and symmetry need.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
@@ -577,6 +618,24 @@ Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage 
 - **Don't use:** Form sweep, cage extrude (for this command).
 - **Elsewhere:** extrude in a freeform or subdivision workspace.
 - **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
+
+### Form Revolve
+
+A command that starts a Form from one profile by turning the profile about an axis in its plane.
+
+The profile is open or closed and lies on one side of the axis. Where it meets the axis the Form
+has a *pole*. The Form's cage follows the profile and the axis until it is sculpted, as a Form
+Pipe follows its path. Compare Revolve, which makes an exact solid from a profile; a Form Revolve
+makes a cage to sculpt.
+
+- **In SolidCraft:** `form.revolve` with the `axis` a Revolve takes (a sketch line, `x`, `y`, `X`,
+  `Y`, `Z`, a construction axis, `{origin, dir}` or `{edge|face: [x,y,z]}`), `angle` (positive
+  towards the sketch normal's side, as a Revolve turns), `symmetric`, `segments`, `around`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {revolve: …}`
+  beside its source, with the axis saved as a Revolve saves its own.
+- **Don't use:** Form lathe, Form spin, cage revolve (for this command).
+- **Elsewhere:** revolve in a freeform or subdivision workspace.
+- **For translators:** not Revolve and not Surface Revolve.
 
 ### frozen point
 
@@ -639,6 +698,21 @@ features are computed.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
 
+### grow selection, shrink selection
+
+Selection steps that add or take off one layer of neighbouring points, edges or faces of a Form's
+cage.
+
+Neighbours are of one kind: points joined by an edge, edges that share a point, faces that share an
+edge no third face uses. Shrink takes off what Grow added, as far as the selection's shape allows.
+
+- **In SolidCraft:** **Grow selection** and **Shrink selection** in the Forms panel, under **More** in **Selection**
+  (`forms.prototype.grow`, `forms.prototype.shrink`).
+- **Don't use:** expand selection (Select connected), soft selection (a falloff, not a selection).
+- **Elsewhere:** grow, shrink, select more, select less.
+- **For translators:** not soft selection and not a scale of the selected geometry; only which
+  elements are selected changes. A layer, not a ring: keep the edge ring's word out of it.
+
 ### identification colour
 
 A colour that distinguishes a feature, body or component in the modelling view.
@@ -677,6 +751,21 @@ cage whose surface passes through them, and tells the largest deviation that rem
 - **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
 - **For translators:** the mathematical term, as in "the curve interpolates its points": the
   surface passes through them. Not a blend between two shapes or two values.
+
+### isophote
+
+A line on a surface along which the angle between the surface and a light direction is the same.
+
+It follows the surface alone, so it stays where it is on the model as the view turns. Where two
+faces meet, a line broken at the edge shows that only their positions fit, a line with a corner
+that their directions fit too, and a smooth line that their curvature fits as well.
+
+- **In SolidCraft:** the Isophotes stripe pattern in Zebra Analysis's details; `inspect.zebra`
+  takes it as `pattern: isophote`, with the light's direction as `light.direction`.
+- **Don't use:** contour, light line.
+- **Elsewhere:** line of equal brightness.
+- **For translators:** a line of equal lighting, not an isocurve (a curve along which one of a
+  face's own parameters is constant) and not a contour at one height.
 
 ### item number
 
@@ -1123,6 +1212,19 @@ The first instance is the original.
 - **Elsewhere:** instance, element, occurrence.
 - **For translators:** not an occurrence of a component.
 
+### Perpendicular Arc
+
+An arc of the Line tool's chain that starts at a right angle to the line before it.
+
+With **Arc start follows the pointer** on and **Draw** set to **Arc**, the pointer leaving the
+chain's last point to one side starts one, and leaving it straight ahead starts a *Tangent Arc*.
+
+- **In SolidCraft:** `direction` (`left`, `right`) in `sketch.arc.tangent`,
+  `sketch.line.segment_kind` ("Switch Line and Arc"), the `line_arc_by_direction` setting.
+- **Don't use:** normal arc, square arc (in the interface).
+- **Elsewhere:** line/arc toggle, polyline arc segment.
+- **For translators:** "perpendicular" is said of how the arc starts, not of the whole arc.
+
 ### personal sheet metal rule
 
 A sheet metal rule kept in the user's preferences instead of a design, ready to add to any design.
@@ -1151,6 +1253,21 @@ ones, `{value} PCD` unless the drawing sets its own, and is the dimension's own 
 - **Elsewhere:** bolt circle, pitch circle diameter, PCD.
 - **For translators:** "pitch" as the spacing of holes round a circle, not a thread's pitch or a
   view's tilt.
+
+### pole (of a Form Revolve)
+
+A point where the profile of a Form Revolve meets its axis.
+
+The rings of quads around the axis stop short of a pole, and a grid of quads closes the Form over
+it. The Form is round there, as on a ball, or has a sharp tip, as on a cone, when the profile
+leaves the axis at more than half the corner angle from square to it: it then turns into its
+mirror image across the axis by more than the corner angle.
+
+- **In SolidCraft:** the ends of the profile of `form.revolve` that lie on the axis; `around` is
+  raised to a multiple of 8 for a full turn with a pole.
+- **Don't use:** apex, singularity, cap (a cap closes the end of a part of a turn).
+- **Elsewhere:** pole, apex.
+- **For translators:** not a magnetic pole and not a pole of a spline's control net.
 
 ### pose (of a flexible occurrence)
 
@@ -1480,8 +1597,9 @@ a standard size.
 
 ### standard steel size
 
-A named steel section from a published standard, such as the channel `RSC 203x89` or the hollow
-section `SHS 100x100x5`, that a frame member can be made of without typing its dimensions.
+A named steel section from a published standard, such as the channel `RSC 203x89`, the beam
+`IPE 200` or the hollow section `SHS 100x100x5`, that a frame member can be made of without typing
+its dimensions.
 
 Its frame profile carries the standard's dimensions; a taper flange channel's flanges slope by its
 flange slope.
@@ -1738,6 +1856,8 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | the clearance between two flanges at a sheet corner | *corner gap* | the Gap row in a Flange corner card or the Corner Join dialog |
 | | an open end in the sketch continuity legend | open end | the sketch continuity legend |
 | | the space left between welded frame members | *weld gap* | the Frame Member dialog's Gap rows, `gap` |
+| Allowance | the flat length a bend takes in a flat pattern | *bend allowance* | Sheet Metal Rules › Unfold › Bend Allowance |
+| | how much wider (or narrower) a hole is drilled than its standard size, so a printed part fits | allowance (hole) | the Hole dialog's Allowance row, `ui.hole_allowance`, `solid.hole`'s `allowance` |
 | Clearance | the Clearance command | clearance check | `inspect.clearance` |
 | | a minimum distance field | clearance | the Interference and plastic rules dialogs; `solid.finger_joint` |
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |

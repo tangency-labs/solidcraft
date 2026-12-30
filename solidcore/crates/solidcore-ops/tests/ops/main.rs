@@ -25,6 +25,8 @@ mod blend;
 mod blend_chamfer_corner;
 #[path = "../blend_crossing.rs"]
 mod blend_crossing;
+#[path = "../blend_end_past_the_part.rs"]
+mod blend_end_past_the_part;
 #[path = "../blend_hollow.rs"]
 mod blend_hollow;
 #[path = "../blend_overflow_first.rs"]
@@ -197,6 +199,8 @@ mod shell_rib_at_width;
 mod shell_slots_meet;
 #[path = "../shell_touching_corners.rs"]
 mod shell_touching_corners;
+#[path = "../smooth_round.rs"]
+mod smooth_round;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]

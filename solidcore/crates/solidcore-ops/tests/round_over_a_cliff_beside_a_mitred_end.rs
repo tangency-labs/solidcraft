@@ -12,8 +12,10 @@ mod common;
 #[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
 
+use super::blend_chamfer_corner::sloped_edges_with_narrow_ends;
 use common::*;
 use solidcore::math::det;
+use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::*;
 
 const LENGTH: f64 = 60.0;
@@ -256,8 +258,8 @@ fn an_overflow_beside_a_mitred_end_that_does_not_build_names_the_size_that_does(
 
 /// The round's other end is where its edge runs on, tangentially, into an arc that is not picked:
 /// it is cut square there, and the overflow and the mitred end build beside it as beside any
-/// other. Only a bend there is left to the refusal (`blend_chamfer_corner.rs`
-/// `chamfers_that_end_at_a_bend_and_past_narrow_faces_take_the_bend_s_sliver_too`).
+/// other. Only a bend there is left to the refusal
+/// ([`chamfers_that_end_at_a_bend_and_past_narrow_faces_take_the_bend_s_sliver_too`]).
 #[test]
 fn a_round_over_a_holes_rim_ends_in_a_mitre_and_where_its_edge_runs_on_smoothly() {
     all_fixes();
@@ -303,4 +305,134 @@ fn a_round_over_a_holes_rim_ends_in_a_mitre_and_where_its_edge_runs_on_smoothly(
 fn section(r: f64) -> f64 {
     let half = std::f64::consts::FRAC_PI_8;
     r * r * (det::sqrt(2.0) - 1.0 - half)
+}
+
+/// The front and rear blends of one side, of their own sizes and rounds too, run on past the narrow
+/// face between them (tangency-labs/solidcore#3497). While they stay apart, each takes what it
+/// takes alone. Once they reach each other they are refused: built, what both take would be
+/// taken off twice, in a body the full check passes. The left and right blends never meet.
+///
+/// Each volume of a pair of chamfers is integrated as in `blend_chamfer_corner.rs`
+/// `separate_chamfers_run_past_narrow_end_faces_together`.
+#[test]
+fn blends_that_reach_each_other_past_narrow_end_faces_are_refused() {
+    all_fixes();
+    let blended = |kind: Blend, picked: &[usize], sizes: &[f64]| {
+        let (body, picks) = sloped_edges_with_narrow_ends();
+        let (before, _) = body.to_record().unwrap();
+        let edges: Vec<usize> = picked.iter().map(|&i| edge_at(&body, picks[i])).collect();
+        if blend(&body, kind, &edges, sizes, &[], Corners::Filled).is_err() {
+            assert_eq!(body.to_record().unwrap().0, before, "{picked:?} {sizes:?}");
+            return None;
+        }
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} {picked:?} {sizes:?}: {report}");
+        Some(body.volume(1e-12).unwrap())
+    };
+    for (picked, sizes, want) in [
+        ([0, 1], &[0.5957][..], 101.147_288_378),
+        ([0, 1], &[0.3, 0.8], 101.062_153_664),
+        ([0, 1], &[0.55, 0.62], 101.198_382_857),
+        ([0, 2], &[0.6], 101.123_834_967),
+        ([0, 2], &[1.0], 98.037_859_166),
+    ] {
+        let got = blended(Blend::Chamfer, &picked, sizes);
+        assert!(
+            got.is_some_and(|v| (v - want).abs() < 1e-8),
+            "{picked:?} {sizes:?}: {got:?} vs {want}"
+        );
+    }
+    for sizes in [
+        &[0.596][..],
+        &[0.6],
+        &[0.7],
+        &[0.8],
+        &[1.0],
+        &[0.3, 1.0],
+        &[1.5, 0.05],
+    ] {
+        let got = blended(Blend::Chamfer, &[0, 1], sizes);
+        assert!(got.is_none(), "{sizes:?}: {got:?}");
+    }
+    let whole = sloped_edges_with_narrow_ends().0.volume(1e-12).unwrap();
+    let one = blended(Blend::Round, &[0], &[1.0]).unwrap();
+    let two = blended(Blend::Round, &[0, 1], &[1.0]).unwrap();
+    assert!(
+        (whole - two - 2.0 * (whole - one)).abs() < 1e-8,
+        "{whole} {one} {two}"
+    );
+    for r in [1.2, 1.5, 1.8] {
+        assert!(blended(Blend::Round, &[0], &[r]).is_some(), "{r}");
+        let got = blended(Blend::Round, &[0, 1], &[r]);
+        assert!(got.is_none(), "{r}: {got:?}");
+    }
+}
+
+/// Two sloped ridges whose upper ends bend into the top's edge, by 24.8 degrees and by 8.8, and
+/// whose lower ends lie on more than one narrow face. Within 10 degrees an edge runs on as one,
+/// and a blend that ends there is cut square, which leaves the sliver the chamfer would still take
+/// past the bend. Both ridges chamfered at once are cut as half-spaces instead: running on past
+/// the lower ends must not take that turn from them (tangency-labs/solidcore#3497).
+///
+/// Each volume is that of the part's planes and the two chamfers', the part being convex.
+#[test]
+fn chamfers_that_end_at_a_bend_and_past_narrow_faces_take_the_bend_s_sliver_too() {
+    all_fixes();
+    let make = || {
+        let swept = |points: &[[f64; 3]], direction, length| {
+            let lines: Vec<_> = points
+                .iter()
+                .zip(points.iter().cycle().skip(1))
+                .map(|(&start, &end)| Curve::Line { start, end })
+                .collect();
+            extrude(&lines, direction, length, 0.0, DraftCorner::default(), true).unwrap()
+        };
+        let half = [
+            [14.95, 0.0],
+            [8.75, 5.479370070736391],
+            [0.0, 36.918209183137904],
+            [0.0, 70.08241964264434],
+            [2.978183136616046, 97.55849433497674],
+            [9.178183136616047, 100.0],
+        ];
+        let left = half.iter().rev().map(|&[x, y]| [x, y, -10.0]);
+        let right = half.iter().map(|&[x, y]| [50.0 - x, y, -10.0]);
+        let outline: Vec<_> = left.chain(right).collect();
+        let side = [
+            [-10.0, 0.0, 0.0],
+            [-10.0, 100.0, 0.0],
+            [-10.0, 100.0, 23.169697313005095],
+            [-10.0, 97.33950619959982, 27.00080838558135],
+            [-10.0, 70.08241964264434, 30.0],
+            [-10.0, 36.918209183137904, 30.0],
+            [-10.0, 2.804715522231313, 17.44259620151293],
+            [-10.0, 0.0, 13.40380584949984],
+        ];
+        boolean::boolean(
+            swept(&outline, [0.0, 0.0, 1.0], 60.0),
+            swept(&side, [1.0, 0.0, 0.0], 70.0),
+            BooleanOp::Intersect,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let picks = [
+        [4.375, 21.19878962693715, 24.213577160780275],
+        [1.4772233014758474, 83.71096292112207, 28.500404192790675],
+    ];
+    for (d, want) in [
+        (0.3, 123_261.560_543_814),
+        (1.0, 123_231.971_560_331),
+        (1.36, 123_203.527_191_626),
+        (2.0, 123_129.317_923_925),
+    ] {
+        let b = make();
+        let faces = b.counts().unwrap()[0];
+        let edges = picks.map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-6, "{d}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], faces + 2, "{d}");
+    }
 }

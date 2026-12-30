@@ -28,8 +28,9 @@ use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
 use solidcore::mass::enclosure::{faces_volume_sign_within_cells, VolumeSign};
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
-use solidcore::topology::brep::p2::ArenaNotifyState;
-use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
+use solidcore::topology::brep::p3::{
+    brep_copy, delete_face, with_kernel_callbacks, DeleteFaceOptions,
+};
 use solidcore::topology::face::p2::face_side_regions;
 use solidcore::topology::face::p4::edges;
 use solidcore::topology::topology_traverser::Marks;
@@ -103,26 +104,21 @@ fn solids_in(b: &Brep) -> usize {
     b.regions().iter().filter(|(_, r)| r.is_void() == 0).count()
 }
 
-/// `b` without the faces `others`.
-fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> {
+/// `b` without the faces `others`, carrying attributes through the deletion notifications.
+pub(super) fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> {
     let editing = b.editing_enabled();
     b.set_editing_enabled(true);
-    let mut deleted = Ok(());
-    {
-        let mut state = ArenaNotifyState::new(b);
-        let mut env = state.env(None);
+    let deleted = with_kernel_callbacks(k, b, |k, b, env| {
         let mut marks = Marks::default();
         for &f in others {
             let options = DeleteFaceOptions {
                 delete_edges_vertices: true,
                 ..DeleteFaceOptions::default()
             };
-            if let Err(e) = delete_face(k, b, &mut env, &mut marks, f, options) {
-                deleted = Err(e);
-                break;
-            }
+            delete_face(k, b, env, &mut marks, f, options)?;
         }
-    }
+        Ok(())
+    });
     b.set_editing_enabled(editing);
     b.refresh_cached_topology();
     deleted

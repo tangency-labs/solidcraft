@@ -1,0 +1,1 @@
+offset: an inward shell keeps the wall around a hollow that touches a pocket at a corner when the body has a separate piece (#40061)

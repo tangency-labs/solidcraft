@@ -261,6 +261,16 @@ impl ExactSurface {
     }
 }
 
+/// Whether two faces face opposite ways at `p`: whether their normals at the points of their
+/// surfaces nearest `p` lean against each other ([`SurfaceEval::normals_oppose`]). Each
+/// face is its surface and whether it is used along that surface's natural normal. `None` where a
+/// surface has no point for `p` or no normal there (a pole, an apex).
+#[must_use]
+pub fn faces_oppose(p: Vec3, a: (&ExactSurface, bool), b: (&ExactSurface, bool)) -> Option<bool> {
+    let against = a.0 .0.normals_oppose(&b.0 .0, vec3(p))?;
+    Some(against == (a.1 == b.1))
+}
+
 /// The first three derivatives of the parameter line along `direction` at the point of `d`
 /// ([`solidcore::eval::line_derivatives`]).
 #[must_use]
@@ -345,9 +355,123 @@ fn extent_of(
     }
 }
 
+/// Certifies that a spline or rational spline surface of the record lies on the sphere of `centre`
+/// and `radius`, by its control points and never by samples: solidcore's
+/// [`solidcore::eval::sphere::surface_on_sphere`], with the tolerance a ball patch's net is read
+/// with. That tolerance is the answer: each coefficient of `|H - C W|^2 - R^2 W^2` is 0 to within
+/// that much of `(R max W)^2`, past its own rounding. A caller that states how far the surface can
+/// be from the sphere needs it.
+///
+/// # Errors
+///
+/// Those of the kernel's certificate, which say what is off the sphere and by how much; a record
+/// the kernel cannot read is [`EvalError::Invalid`].
+pub fn on_sphere(surface: &Surface, centre: [f64; 3], radius: f64) -> Result<f64, EvalError> {
+    use solidcore::eval::sphere::{surface_on_sphere, ON_SPHERE_REL_TOL};
+    let surface =
+        solidcore_convert::surface(surface).map_err(|e| EvalError::Invalid(e.0.to_string()))?;
+    surface_on_sphere(&surface, centre, radius, ON_SPHERE_REL_TOL).map(|()| ON_SPHERE_REL_TOL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plane z = 0 (normal +z) and the cylinder of radius 10 about the y axis through (0, 0, -10),
+    /// which touches it along the y axis, its normal +z there; used along or
+    /// against their surfaces, and the plane turned over by its axes. A point off both is read at the
+    /// nearest point of each.
+    #[test]
+    fn faces_oppose_by_their_normals_and_the_side_they_are_used_on() {
+        let plane = |v: f64| {
+            ExactSurface::new(&Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, v, 0.0],
+            })
+            .unwrap()
+        };
+        let (up, down) = (plane(1.0), plane(-1.0));
+        let round = ExactSurface::new(&Surface::Cylinder {
+            frame: solidcore_record::brep::Frame {
+                origin: [0.0, 0.0, -10.0],
+                x_axis: [0.0, 0.0, 1.0],
+                y_axis: [1.0, 0.0, 0.0],
+            },
+            radius: 10.0,
+        })
+        .unwrap();
+        for at in [Vec3::new(0.0, 3.0, 0.0), Vec3::new(0.5, -4.0, 2.0)] {
+            for (a, b, against) in [
+                (&up, &up, false),
+                (&up, &down, true),
+                (&up, &round, false),
+                (&round, &down, true),
+            ] {
+                for (fa, fb) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let want = against != (fa != fb);
+                    assert_eq!(
+                        faces_oppose(at, (a, fa), (b, fb)),
+                        Some(want),
+                        "{at:?} {fa} {fb}"
+                    );
+                    assert_eq!(
+                        faces_oppose(at, (b, fb), (a, fa)),
+                        Some(want),
+                        "{at:?} {fb} {fa}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_net_is_on_its_own_sphere_and_no_other() {
+        // An octant of the sphere of radius 5 about (1, 2, 3): a quarter circle from the equator
+        // to the pole, turned a quarter about z. Each arc's middle weight is 1/sqrt(2).
+        let (centre, radius, half) = ([1.0, 2.0, 3.0], 5.0, core::f64::consts::FRAC_1_SQRT_2);
+        let arc = [(1.0, 0.0, 1.0), (1.0, 1.0, half), (0.0, 1.0, 1.0)];
+        let octant = |lift: f64| Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: arc
+                .iter()
+                .map(|&(x, y, wu)| {
+                    arc.iter()
+                        .map(|&(out, up, wv)| {
+                            let w = wu * wv;
+                            let [cx, cy, cz] = centre;
+                            let z = cz + radius * up + if w < 0.6 { lift } else { 0.0 };
+                            [
+                                w * (cx + radius * out * x),
+                                w * (cy + radius * out * y),
+                                w * z,
+                                w,
+                            ]
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        let tolerance = on_sphere(&octant(0.0), centre, radius).unwrap();
+        assert!(
+            tolerance > 0.0 && tolerance <= 1e-11,
+            "of the square of the radius: {tolerance}"
+        );
+        assert!(on_sphere(&octant(0.0), centre, radius + 1e-6).is_err());
+        assert!(on_sphere(&octant(0.0), [1.0, 2.0, 3.0 + 1e-6], radius).is_err());
+        // Its middle control point, the one of weight 1/2, a millionth of a millimetre up.
+        assert!(on_sphere(&octant(1e-6), centre, radius).is_err());
+        let plane = Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        };
+        assert!(matches!(
+            on_sphere(&plane, centre, radius),
+            Err(EvalError::Unsupported(_))
+        ));
+    }
 
     #[test]
     fn match_side_prefers_aligned_side_and_refuses_ambiguous_or_perpendicular() {
