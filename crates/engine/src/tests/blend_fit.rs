@@ -2307,6 +2307,30 @@ fn a_reduced_tunnel_round_saved_by_0_69_0_keeps_its_size_and_the_steps_after_it(
     }
 }
 
+/// The same designs never change in silence, whether or not scx builds the round of 0.0039: each shows the
+/// body it was saved with before the recheck and after it, and where the rebuild gives another body, or a
+/// step no longer builds, that is said.
+#[test]
+fn a_reduced_tunnel_round_saved_by_0_69_0_never_changes_without_a_message() {
+    for file in ["offset-bottom", "offset-side", "offset-top", "shell-wall", "0.7-offset-top"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/reduced-tunnel-round-{file}-0.69.0.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let saved = volume(&mut s);
+        let said = s.settle_recheck(true).join(" ");
+        let shown = volume(&mut s);
+        assert!((shown - saved).abs() < 1e-6 * saved, "{file}: {shown} shown, {saved} saved: {said}");
+        if said.contains("came out differently") || said.contains("no longer builds") {
+            assert!(said.contains("Body1") || said.contains("Fillet1"), "{file} names what changed: {said}");
+        } else {
+            let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!(again.model.results.iter().all(|r| r.error.is_none()), "{file}: a step fails and nothing was said: {said}");
+            let rebuilt = volume(&mut again);
+            assert!((rebuilt - saved).abs() < 1e-6 * saved, "{file}: rebuilt {rebuilt}, saved {saved}, and nothing was said: {said}");
+        }
+    }
+}
+
 /// The designs above made 3.675 wide, so the round's size is worked out again and is the 0.3 asked
 /// for. The step after it builds on the whole round: a face moved in 0.01 takes its area times that.
 /// - top: a trapezium 4.2 long, 1.83222 wide at one end and 1.675 - 0.06289 at the other.
