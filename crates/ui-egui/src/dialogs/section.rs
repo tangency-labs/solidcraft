@@ -487,6 +487,10 @@ fn saved_type(d: &Dialog, item: &Sel) -> Option<&'static str> {
     placement.point_types.iter().find_map(|(sel, id)| (sel == item).then(|| solidcraft_ui_text::tr_by_id(id)))
 }
 
+pub(super) fn apply_hint() -> Field<'static> {
+    Field::hint("section_apply", tr!("section.apply_hint")).with_help(tr!("section.apply_help"))
+}
+
 pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     let s = &app.session;
     follow::rows(s, d, host);

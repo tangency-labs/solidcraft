@@ -4,6 +4,7 @@ pub(crate) use solidcraft_ui_intent::tool::{SecondaryAction, ToolActions, ToolHe
 
 pub(crate) struct ToolHost<'a> {
     pub panel: ui_kit::Panel<'a>,
+    pub apply_help: Option<&'a str>,
     header: ToolHeader<'a>,
     actions: ToolActions<'a>,
     drag_key: &'a str,
@@ -36,7 +37,7 @@ impl<'a> ToolHost<'a> {
         moved: egui::Vec2,
         docked: egui::Pos2,
     ) -> Self {
-        Self { panel: panel.actions(actions.accept.unwrap_or_default(), actions.cancel), header, actions, drag_key, moved, docked }
+        Self { panel: panel.actions(actions.accept.unwrap_or_default(), actions.cancel), apply_help: None, header, actions, drag_key, moved, docked }
     }
 
     fn heading(&self) -> ui_kit::FeatureOptions<'a> {
@@ -56,7 +57,11 @@ impl<'a> ToolHost<'a> {
         folded: Option<&mut bool>,
         body: impl FnOnce(&mut egui::Ui) -> ui_kit::ComputeStatus,
     ) -> (bool, ui_kit::Action) {
-        self.panel.feature_impl(ui, self.heading(), self.actions.applying, self.actions.valid, folded, body)
+        let show = |ui: &mut egui::Ui| self.panel.feature_impl(ui, self.heading(), self.actions.applying, self.actions.valid, folded, body);
+        match self.apply_help {
+            Some(help) => ui_kit::with_apply_help(ui, help, show),
+            None => show(ui),
+        }
     }
 
     pub fn with_diagram(

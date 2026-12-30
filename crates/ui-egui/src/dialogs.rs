@@ -9164,7 +9164,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // `file.export` writes every format, so the command's name does not say this is IGES.
     let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
-    let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
+    let mut host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
+    if matches!(d.kind, Kind::Section { add: true, edit: None, .. }) {
+        host.apply_help = section::apply_hint().help;
+    }
     let window = host.panel.window(ctx);
     let mut painted = false;
     let mut resize = crate::card_resize::Resize::None;
@@ -9233,10 +9236,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                     }),
                 )
-            } else if matches!(d.kind, Kind::Section { add: true, edit: None, .. }) {
-                crate::ui_kit::with_apply_help(ui, tr!("section.apply_help"), |ui| {
-                    host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
-                })
             } else {
                 host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
             };

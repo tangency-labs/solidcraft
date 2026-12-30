@@ -2849,7 +2849,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
             if *add && edit.is_none() {
-                render(host, [Field::hint("section_apply", tr!("section.apply_hint")).with_help(tr!("section.apply_help"))]);
+                render(host, [section::apply_hint()]);
             }
             saved_section_rows(app, d, host);
             enter |= section::pivot_rows(app, d, host);
