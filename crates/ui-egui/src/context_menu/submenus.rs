@@ -23,7 +23,7 @@ const TOP: Blocks = &[
 ];
 
 /// Below the submenus.
-const END: Blocks = &[&["ui.show", "ui.hide", "ui.delete"]];
+const END: Blocks = &[&["ui.show", "ui.hide", "body.visual_style", "ui.delete"]];
 
 const SELECT: Blocks = &[
     &["select.set", "select.same_look"],
