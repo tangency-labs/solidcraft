@@ -2363,7 +2363,15 @@ fn a_flipped_section_keeps_its_numbers_and_what_its_leaders_end_on() {
             let controls = Controls::Face { face: face.clone(), end: place() };
             d.datum_features.add([Arc::new(DatumFeature { id: datum, view, controls, at: place(), letters: "A".into() })]);
             let end_overshoot_mm = Some(arms);
-            d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge: edge("F1:hole"), overshoot_mm: 2.0, end_overshoot_mm, along: None })]);
+            d.add_centre_marks([Arc::new(CentreMark {
+                id: mark,
+                view,
+                edge: edge("F1:hole"),
+                overshoot_mm: 2.0,
+                end_overshoot_mm,
+                along: None,
+                slot: None,
+            })]);
             (view, balloon, datum, mark)
         });
         let [(_, balloon, ..), ..] = placed;
@@ -2487,7 +2495,7 @@ fn a_front_view_turned_to_the_back_keeps_what_is_placed_on_its_picture() {
         tip: Some([5.0, 6.0]),
     })]);
     let end_overshoot_mm = Some([1.0, 2.0, 3.0, 4.0]);
-    d.add_centre_marks([Arc::new(CentreMark { id: mark, view: front, edge, overshoot_mm: 2.0, end_overshoot_mm, along: None })]);
+    d.add_centre_marks([Arc::new(CentreMark { id: mark, view: front, edge, overshoot_mm: 2.0, end_overshoot_mm, along: None, slot: None })]);
     let look = |d: &mut Drawing, to: NamedView| {
         d.keeping_children(front, |d| -> Result<()> {
             let ViewKind::Base { view, .. } = &mut view_mut(d, front).kind else { panic!("a base view") };
