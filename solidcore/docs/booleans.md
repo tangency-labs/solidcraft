@@ -126,7 +126,7 @@ both of its sides too: the tip of a notch that ends inside the bottom face it to
 union leaves such a copy apart. The seam of a closed surface has its face on both sides as well, but
 is no line inside it: where the seam of a hole's wall lies on the line where the hole touches
 another, its copy is glued for every operation (`a_tool_through_the_line_where_two_holes_touch_cuts_intersects_and_joins` in `solidcore-ops/tests/boolean.rs`). The edge's middle point tells
-the two apart (`both_sides`). Left as copies, the other operand's edge along the line is related
+the two apart (`is_seam`). Left as copies, the other operand's edge along the line is related
 to one copy only, the face sets flood across the other, and a union filling a notch beside the line
 lost a solid to the outside (refused by the leak check of §8).
 

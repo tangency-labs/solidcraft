@@ -240,10 +240,11 @@ impl TouchingEdge {
 
 /// What the gluing does with a copy of a line inside a face, which has that face on both of its
 /// sides (a crack edge), as the tip of a notch has that runs along a face and ends inside it
-/// (#38620). The seam of a closed surface is no crack ([`BothSides`]) and is glued either way.
+/// (#38620). The seam of a closed surface is no such line ([`is_seam`]) and is glued either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cracks {
-    /// Glued like any other: for a cut and an intersect, which can part the solid at the line.
+    /// Glued like any other, at the seam of a closed surface too: for a cut, an intersect and a
+    /// split ([`glue_touching_edges`]), which can part the solid at the line.
     Glued,
     /// Left apart, for a union and every other operation. A union can close the notch's open end,
     /// and the line then ends inside the face at both ends. Of a glued line the merge keeps the
@@ -469,11 +470,8 @@ fn about_circle(
 /// edge or with a copy already glued into it is not glued ([`copy_pairs`]). Returns the number
 /// of edges glued away.
 ///
-/// A copy with one face on both of its sides (a crack edge) is glued like any other for a cut and
-/// an intersect (#38620, `cracks`). The seam of a closed surface is glued for every operation: a
-/// hole's wall whose seam lies on the line where it touches another hole has one copy with that
-/// wall on both sides (solidcraft#40877). Left apart, a cut through the line took one wall off
-/// each copy, and the solid was open between the two walls left. A
+/// A copy with one face on both of its sides (a crack edge) is glued like any other for a cut,
+/// an intersect (#38620) and a split (#41061), `cracks`. A
 /// notch whose tip runs along the bottom face of a block and ends inside it leaves the solid
 /// touching itself along the tip, with the bottom face on both sides of the line: the record
 /// writes one copy used twice by the bottom face and one between the notch's walls. Such copies
@@ -481,6 +479,15 @@ fn about_circle(
 /// joining the two sides, kept them one solid: the walls hung together by one copy and the two
 /// halves of the bottom face by the other. The next cut that took one side away opened the
 /// solid's region to the outside and lost the other side in it.
+///
+/// Two round walls that touch from outside (a hole beside a round cut, #41061) leave each wall on
+/// both sides of the line, so the record writes one copy used twice by the one wall and one used
+/// twice by the other. Either wall can have the seam of its closed surface on the line; the copy
+/// is then the seam, and glues the same: its two uses keep their own trim curves, which lie a
+/// period apart in the face's parameters, as in the body a boolean makes before its record is
+/// written. A seam no other copy runs along is never a pair, and stays as it is. A union glues
+/// that copy too (#40877): left apart, the tool's edge along the line was related to one of the
+/// copies only, and the result was open between the two walls.
 ///
 /// The edges are bucketed by their vertex pair; only a bucket of two or more edges has its
 /// pairs compared, so a body without self-touch costs one pass over its edges.
@@ -574,6 +581,23 @@ pub(crate) fn glue_self_touching_edges(
         crate::error::native_failure::<()>(Err(e))?;
     }
     Ok(glue_copies_sharing_ends(k, b, cracks)?.len())
+}
+
+/// Not upstream (#41061): the copies of each line `b` touches itself along glued back into one
+/// edge, a copy with one face on both of its sides too, as a cut's operands are before their
+/// merge (`glue_self_touching_edges`). For a caller that parts a solid with
+/// [`BooleanOperation::Slice`], which leaves such copies apart: the two sides of the line then
+/// hang together by them, and stay one solid where nothing else joins them. Returns the number
+/// of edges glued away. When copies that do not share their end vertices cannot all be glued,
+/// that step is undone and only the copies that share them are glued, which can still change `b`
+/// and count; when that fails too, `b` is left as given and 0 is returned.
+///
+/// # Errors
+///
+/// Those of the topology walk and the coincidence checks, and those of the gluing that stand for
+/// no upstream status (a port defect, a cancellation).
+pub fn glue_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<usize> {
+    glue_self_touching_edges(k, b, Cracks::Glued)
 }
 
 /// Whether every pair of copies in `needed` ended in one edge: the edges are joined by the
@@ -964,8 +988,7 @@ fn join_root(
 
 /// The shell of an edge's first face use, its faces (each once) and whether it is kept apart, as
 /// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy. An edge with a face on
-/// both of its sides is where it is a crack and `cracks` leaves them, and always where the face's
-/// surface does not tell a crack from its seam ([`both_sides`]).
+/// both of its sides is, where `cracks` leaves them, unless it is that face's seam ([`is_seam`]).
 fn edge_faces(
     k: &Kernel,
     b: &Brep,
@@ -994,39 +1017,26 @@ fn edge_faces(
     faces.sort_unstable();
     // each side of the edge a face lies on holds two of its uses (an edge use and its mate)
     let mut apart = false;
-    for uses in faces.chunk_by(|x, y| x == y) {
-        if let (Some(&f), true) = (uses.first(), uses.len() > 2) {
-            apart = apart
-                || match both_sides(k, b, f, e)? {
-                    BothSides::Seam => false,
-                    BothSides::Crack => cracks == Cracks::Left,
-                    BothSides::Unknown => true,
-                };
+    if cracks == Cracks::Left {
+        for uses in faces.chunk_by(|x, y| x == y) {
+            if let (Some(&f), true) = (uses.first(), uses.len() > 2) {
+                apart = apart || !is_seam(k, b, f, e)?;
+            }
         }
     }
     faces.dedup();
     Ok((shell, faces, apart))
 }
 
-/// What an edge is to a face that lies on both of its sides ([`both_sides`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BothSides {
-    /// The seam of the face's closed surface: the face only ends there in its parameters.
-    Seam,
-    /// A line inside the face, as the tip of a notch that runs along it leaves (#38620).
-    Crack,
-    /// The surface gives no answer.
-    Unknown,
-}
-
-/// Whether the edge `e`, with the face `f` on both of its sides, is the seam of `f`'s surface or
-/// a line inside the face. The middle point of the edge decides: two edges of a face do not meet
-/// between their ends, so an edge with a point on the seam between its ends is the seam.
+/// Whether the edge `e`, with the face `f` on both of its sides, is the seam of `f`'s closed
+/// surface, not a line inside the face. The middle point of the edge decides: two edges of a face
+/// do not meet between their ends, so an edge with a point on the seam between its ends is the
+/// seam. `false` where the surface gives no answer.
 ///
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; a cancelled surface query.
-fn both_sides(k: &Kernel, b: &Brep, f: crate::topology::FaceId, e: EdgeId) -> Result<BothSides> {
+fn is_seam(k: &Kernel, b: &Brep, f: crate::topology::FaceId, e: EdgeId) -> Result<bool> {
     use crate::geom::global_solver::SolverOperation;
     use crate::math::Point2;
     use crate::nurbs::b_spline_surface::p1::SurfParamType;
@@ -1035,21 +1045,21 @@ fn both_sides(k: &Kernel, b: &Brep, f: crate::topology::FaceId, e: EdgeId) -> Re
 
     let (data, face) = (b.edge(e)?, b.face(f)?);
     let (Some(curve), Some(surface)) = (data.curve.as_ref(), face.surface.as_ref()) else {
-        return Ok(BothSides::Unknown);
+        return Ok(false);
     };
     if matches!(
         surface.kind(),
         crate::surface::surface::SurfaceKind::Plane(_)
     ) {
-        return Ok(BothSides::Crack);
+        return Ok(false);
     }
     let tol = b.tolerance();
-    let read = || -> Result<BothSides> {
+    let read = || -> Result<bool> {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let closed = |direction| surface.is_closed(k, &domain, direction, Some(tol), false);
         let (closed_u, closed_v) = (closed(SurfParamType::U)?.0, closed(SurfParamType::V)?.0);
         if !closed_u && !closed_v {
-            return Ok(BothSides::Crack);
+            return Ok(false);
         }
         let middle = curve.evaluate_point(k, data.interval.evaluate(0.5))?;
         let drop = surface.drop_point::<NoObject>(
@@ -1062,25 +1072,18 @@ fn both_sides(k: &Kernel, b: &Brep, f: crate::topology::FaceId, e: EdgeId) -> Re
             },
         )?;
         if !drop.success {
-            return Ok(BothSides::Unknown);
+            return Ok(false);
         }
         let (at, start) = (drop.result_uv, domain.min());
         let on = |uv: Point2| -> Result<bool> {
             Ok((surface.evaluate_point(k, uv)? - middle).length() <= tol + data.tolerance)
         };
-        Ok(
-            if (closed_u && on(Point2::new(start.x, at.y))?)
-                || (closed_v && on(Point2::new(at.x, start.y))?)
-            {
-                BothSides::Seam
-            } else {
-                BothSides::Crack
-            },
-        )
+        Ok((closed_u && on(Point2::new(start.x, at.y))?)
+            || (closed_v && on(Point2::new(at.x, start.y))?))
     };
     match read() {
         Err(e) if e.is_cancelled() => Err(e),
-        answer => Ok(answer.unwrap_or(BothSides::Unknown)),
+        answer => Ok(answer.unwrap_or(false)),
     }
 }
 
