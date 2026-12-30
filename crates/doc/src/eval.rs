@@ -26513,8 +26513,11 @@ fn thin_profile(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate:
     let rounds = if wall.rounds.is_empty() {
         Vec::new()
     } else {
-        let ends = thin_curve_ends(ss, thin)?;
-        regions().flat_map(|r| r.loops().flat_map(|l| &l.segs)).filter_map(|seg| Some((*seg, thin_round_role(&ends, wall.round_of(seg)?)?))).collect()
+        let drawn = thin_curves(ss, thin)?;
+        regions()
+            .flat_map(|r| r.loops().flat_map(|l| &l.segs))
+            .filter_map(|seg| Some((*seg, thin_round_role(&thin.curves, &drawn, wall.round_of(seg)?)?)))
+            .collect()
     };
     let roles = crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [shape.inside, shape.outside], owners, rounds };
     let (regions, closed) = wall.regions.into_iter().unzip();
@@ -26535,25 +26538,13 @@ fn profile_or_wall(
     }
 }
 
-/// Where each open curve of a thin wall starts and ends as drawn: `<curve>:start` or
-/// `<curve>:end` and the point, in the order the wall lists its curves.
-fn thin_curve_ends(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<(String, Vec2)>> {
-    let mut ends = Vec::new();
-    for (id, segs) in thin.curves.iter().zip(thin_curves(ss, thin)?) {
-        if let (Some(first), Some(last)) = (segs.first(), segs.last()) {
-            ends.push((format!("{id}:start"), first.start()));
-            ends.push((format!("{id}:end"), last.end()));
-        }
-    }
-    Ok(ends)
-}
-
 /// The role of the face a round of a thin wall makes: a free end's is the one its square end has
 /// (`wall:<curve>:start` or `:end`), a corner's names the curve ends that meet there
 /// (`wall:<curve>:end+<curve>:start`). `None` where no curve ends, as at the corner of an area
 /// whose curves cross there.
-fn thin_round_role(ends: &[(String, Vec2)], round: &solidcraft_sketch::WallRound) -> Option<String> {
-    let at: Vec<&str> = ends.iter().filter(|(_, p)| p.dist(round.at) <= 1e-6).map(|(name, _)| name.as_str()).collect();
+fn thin_round_role(ids: &[String], drawn: &[Vec<cad_values::Seg2>], round: &solidcraft_sketch::WallRound) -> Option<String> {
+    let name = |(k, end): (usize, bool)| Some(format!("{}:{}", ids.get(k)?, if end { "end" } else { "start" }));
+    let at: Vec<String> = round.curve_ends(drawn).into_iter().filter_map(name).collect();
     (at.len() == 1 && round.end || at.len() > 1 && !round.end).then(|| format!("wall:{}", at.join("+")))
 }
 

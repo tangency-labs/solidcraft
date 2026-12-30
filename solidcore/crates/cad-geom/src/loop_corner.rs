@@ -290,8 +290,14 @@ pub fn tangent_round(a: Vec2, ta: Vec2, b: Vec2, tb: Vec2) -> Option<Vec<Seg2>> 
         return Some(out);
     }
     run(a, from);
-    // Signed: to the left of `ta` for a turn to the left. tan(angle / 2) = turn / (1 + along).
-    let radius = reach * (1.0 + along) / turn;
+    // Signed: to the left of `ta` for a turn to the left. The radius is reach / tan(angle / 2), and
+    // tan(angle / 2) = turn / (1 + along) = (1 - along) / turn: whichever of the two adds, as the
+    // other's difference has no digits left near a reversal (or near no turn).
+    let radius = if along < 0.0 {
+        reach * turn / (1.0 - along)
+    } else {
+        reach * (1.0 + along) / turn
+    };
     let center = from + Vec2::new(-ta.y, ta.x) * radius;
     let start = from - center;
     out.push(Seg2::Arc {
@@ -304,6 +310,107 @@ pub fn tangent_round(a: Vec2, ta: Vec2, b: Vec2, tb: Vec2) -> Option<Vec<Seg2>> 
         out.push(Seg2::Line { a: to, b });
     }
     Some(out)
+}
+
+/// The round at an opening corner whose two sides may lie unequally far from it: the incoming
+/// segment ends at `p` with unit tangent `tin` and its side, `reach[0]` to its right, at `from`;
+/// the outgoing one starts at `q` with unit tangent `tout` and its side, `reach[1]` to its right,
+/// at `to`. In order from `from` to `to`: the arc about the corner for sides equally far within
+/// `tol` (as [`opening_corner`] makes it, started at `from`; see [`arc_started_at`] for `shift`),
+/// else [`tangent_round`]'s pieces. `None` where no arc fits between the sides.
+#[must_use]
+pub fn side_round(
+    (p, tin, from): (Vec2, Vec2, Vec2),
+    (q, tout, to): (Vec2, Vec2, Vec2),
+    reach: [f64; 2],
+    tol: f64,
+    shift: f64,
+) -> Option<Vec<Seg2>> {
+    let [before, after] = reach;
+    if (before - after).abs() > tol {
+        return tangent_round(from, tin, to, tout);
+    }
+    let [arc, _] = opening_corner(p, tin, q, tout, before, true).pieces;
+    let arc = arc?;
+    // `p` and `q` may lie apart: the arc about `q` starts where the side before it ends.
+    let started = if arc.start() == from {
+        arc
+    } else {
+        arc_started_at(&arc, from, shift).unwrap_or(arc)
+    };
+    Some(vec![started])
+}
+
+/// The arc `s` turned about its end to start at `p`, a point close to its start: of the arcs from
+/// `p` to where `s` ends, the one whose centre is nearest the old one. `None` for a segment that
+/// is not an arc, or when that centre is more than `shift` from the old one (a short arc whose
+/// start is off across its chord).
+#[must_use]
+pub fn arc_started_at(s: &Seg2, p: Vec2, shift: f64) -> Option<Seg2> {
+    let Seg2::Arc { center, sweep, .. } = *s else {
+        return None;
+    };
+    let end = s.end();
+    // The centre lies on the chord's bisector: the old centre moved onto it along the chord.
+    // (Keeping the radius instead moves it along the bisector, by up to the square root of the
+    // radius times the gap where the chord is nearly a diameter, or finds no centre at all.)
+    let along = (end - p).normalized()?;
+    let centre = center - along * (center - p.lerp(end, 0.5)).dot(along);
+    let (from, to) = ((p - centre).angle(), (end - centre).angle());
+    // The same way round, by the turn nearest the old one.
+    let turn = std::f64::consts::TAU;
+    let turns = ((sweep - (to - from)) / turn).round();
+    let sweep = to - from + turns * turn;
+    let moved = Seg2::Arc {
+        center: centre,
+        radius: centre.dist(end),
+        start: from,
+        sweep,
+    };
+    (moved.start().dist(p) <= 1e-9 && moved.end().dist(end) <= 1e-9 && centre.dist(center) <= shift)
+        .then_some(moved)
+}
+
+/// Whether `part` is the arc `whole` or a piece of it, within `tol`: on its circle, its middle on
+/// the arc.
+#[must_use]
+pub fn arc_holds(whole: &Seg2, part: &Seg2, tol: f64) -> bool {
+    let (
+        Seg2::Arc { center, radius, .. },
+        Seg2::Arc {
+            center: c,
+            radius: r,
+            ..
+        },
+    ) = (*whole, *part)
+    else {
+        return false;
+    };
+    let middle = part.mid();
+    center.dist(c) <= tol
+        && (radius - r).abs() <= tol
+        && whole.point_at(whole.closest_param(middle)).dist(middle) <= tol
+}
+
+/// The ends of `curves` (each its segments in order, as drawn) that lie within `tol` of `at`, in
+/// the curves' order: the curve's index, and `false` for its start, `true` for its end.
+#[must_use]
+pub fn curve_ends_at(curves: &[Vec<Seg2>], at: Vec2, tol: f64) -> Vec<(usize, bool)> {
+    let ends = |segs: &Vec<Seg2>| Some([segs.first()?.start(), segs.last()?.end()]);
+    let mut found = Vec::new();
+    for (k, [start, end]) in curves
+        .iter()
+        .enumerate()
+        .filter_map(|(k, segs)| Some((k, ends(segs)?)))
+    {
+        if start.dist(at) <= tol {
+            found.push((k, false));
+        }
+        if end.dist(at) <= tol {
+            found.push((k, true));
+        }
+    }
+    found
 }
 
 /// Which way a counter-clockwise loop runs past the rounded corner at each end of its line from
@@ -427,6 +534,107 @@ mod tests {
         );
         assert!(tangent_round(v(1.0, 0.0), x, v(0.0, 1.0), y).is_none());
         assert!(tangent_round(v(-1.0, 0.0), x, v(0.0, 1.0), x).is_none());
+    }
+
+    /// Sides that all but reverse, 1e-6 short of half a turn, crossing at the origin 1e6 away: the
+    /// arc touches both 1e6 from it, so its radius is 1e6 tan(5e-7) = 0.5 (within 1e-13), and it
+    /// starts and ends on the sides. `1 + cos` keeps three digits of 5e-13 there, which put the
+    /// arc's end 1e-5 and more off its side.
+    #[test]
+    fn a_round_at_a_near_reversal_stays_on_both_sides() {
+        let bend = 1e-6_f64;
+        for left in [1.0, -1.0] {
+            let ta = Vec2::new(1.0, 0.0);
+            let tb = Vec2::new(-bend.det_cos(), left * bend.det_sin());
+            for extra in [0.0, 3.0] {
+                let (a, b) = (ta * -(1e6 + extra), tb * 1e6);
+                let round = tangent_round(a, ta, b, tb).unwrap();
+                let arc = *round.last().unwrap();
+                let Seg2::Arc { radius, .. } = arc else {
+                    panic!("{round:?}")
+                };
+                assert!((radius - 0.5).abs() < 1e-8, "{radius}");
+                assert!(arc.start().dist(ta * -1e6) < 1e-8, "{arc:?}");
+                assert!(arc.end().dist(b) < 1e-8, "{} off", arc.end().dist(b));
+                assert_eq!(round.len(), if extra == 0.0 { 1 } else { 2 });
+            }
+        }
+    }
+
+    /// The corner of a wall coming in along x and leaving along y at the origin, its sides to the
+    /// right: 1 off each, a quarter arc about the corner from (0, -1) to (1, 0); 1 and 3 off, a
+    /// run along the first side and an arc tangent to both. With the incoming end 1e-7 short of the
+    /// corner the arc starts at that side's end and ends as far from the other's.
+    #[test]
+    fn a_corners_round_runs_from_side_to_side() {
+        let v = Vec2::new;
+        let (x, y, o) = (v(1.0, 0.0), v(0.0, 1.0), v(0.0, 0.0));
+        let even = side_round(
+            (o, x, v(0.0, -1.0)),
+            (o, y, v(1.0, 0.0)),
+            [1.0; 2],
+            1e-6,
+            1e-4,
+        );
+        let Some([arc @ Seg2::Arc { center, .. }]) = even.as_deref() else {
+            panic!("{even:?}")
+        };
+        assert!(center.dist(o) < 1e-15 && arc.start().dist(v(0.0, -1.0)) < 1e-15);
+        assert!(arc.end().dist(v(1.0, 0.0)) < 1e-15);
+        let uneven = side_round(
+            (o, x, v(0.0, -1.0)),
+            (o, y, v(3.0, 0.0)),
+            [1.0, 3.0],
+            1e-6,
+            1e-4,
+        );
+        let Some([Seg2::Line { a, b }, arc @ Seg2::Arc { radius, .. }]) = uneven.as_deref() else {
+            panic!("{uneven:?}")
+        };
+        assert_eq!((*a, *b), (v(0.0, -1.0), v(2.0, -1.0)));
+        assert!((radius - 1.0).abs() < 1e-15 && arc.end().dist(v(3.0, 0.0)) < 1e-15);
+        let short = v(-1e-7, 0.0);
+        let from = v(-1e-7, -1.0);
+        let apart = side_round((short, x, from), (o, y, v(1.0, 0.0)), [1.0; 2], 1e-6, 1e-4);
+        let Some([arc]) = apart.as_deref() else {
+            panic!("{apart:?}")
+        };
+        assert!(arc.start().dist(from) < 1e-15 && arc.end().dist(v(1.0, 0.0)) <= 1e-7 + 1e-15);
+        // Started 1e-7 away, a quarter arc keeps its end and moves its centre no further than that;
+        // moved a tenth along its chord it would need another centre altogether.
+        let Some(moved) = arc_started_at(arc, v(0.0, -1.0), 1e-4) else {
+            panic!("{arc:?}")
+        };
+        assert!(moved.start().dist(v(0.0, -1.0)) < 1e-9 && moved.end().dist(arc.end()) < 1e-9);
+        assert!(arc_started_at(arc, v(0.1, -1.0), 1e-4).is_none());
+    }
+
+    /// A quarter circle holds its own second half, not the rest of its circle, a circle beside it
+    /// or a line; and the ends of a line and of an arc from it are found where they meet.
+    #[test]
+    fn arcs_hold_their_pieces_and_curves_meet_at_their_ends() {
+        let arc = |start: f64, sweep: f64, radius: f64| Seg2::Arc {
+            center: Vec2::new(0.0, 0.0),
+            radius,
+            start,
+            sweep,
+        };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let whole = arc(0.0, quarter, 2.0);
+        assert!(arc_holds(&whole, &whole, 1e-6));
+        assert!(arc_holds(&whole, &arc(quarter, -0.5 * quarter, 2.0), 1e-6));
+        assert!(!arc_holds(&whole, &arc(quarter, quarter, 2.0), 1e-6));
+        assert!(!arc_holds(&whole, &arc(0.0, quarter, 2.1), 1e-6));
+        let line = Seg2::Line {
+            a: Vec2::new(5.0, 0.0),
+            b: Vec2::new(2.0, 0.0),
+        };
+        assert!(!arc_holds(&whole, &line, 1e-6));
+        let curves = [vec![line], Vec::new(), vec![whole]];
+        let at = |x: f64, y: f64| curve_ends_at(&curves, Vec2::new(x, y), 1e-6);
+        assert_eq!(at(2.0, 0.0), [(0, true), (2, false)]);
+        assert_eq!(at(0.0, 2.0), [(2, true)]);
+        assert_eq!(at(5.0, 1e-5), []);
     }
 
     /// A circle of radius 1e6 about (-1e6, 0) and one of radius 0.002 about (0, -0.001) cross
