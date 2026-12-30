@@ -832,6 +832,9 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   the view: only that side changes, and it stops before the opposite one. A box uses all six
   planes, so the section can have no others beside it. Save keeps it as one saved section, which
   opens as a box again. The box stays where it is when a part moves.
+- **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
+  hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
+  still changes the side, and turning the view afterwards doesn't. The choice is remembered.
 - While a plane is on show, the view's status shows the section: the first plane on show and
   whether it is hatched. Click it to edit that plane; its × removes every plane.
 - Right-click a planar face and choose **Inspect › Section View**: the dialog starts on the face's plane,

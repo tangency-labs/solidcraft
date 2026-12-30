@@ -2598,6 +2598,44 @@ fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pie
     Ok(())
 }
 
+/// Give each body a pasted feature made (`(body, original)`) what the original has in `from`: its
+/// physical material, body appearance, what `body.mass` says of it, edge lines and collision shape
+/// (#41598). The two are independent, so unlike a pattern's copy it does not follow the original.
+pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::Document, pasted: &[(String, String)]) {
+    let state = s.model.state();
+    let pasted: Vec<_> = pasted.iter().filter(|(body, _)| state.body(body).is_some()).collect();
+    if pasted.is_empty() {
+        return;
+    }
+    let doc = s.doc_mut();
+    for (body, original) in pasted {
+        // A pasted Pattern's or Mirror's copy has these from the body it is a copy of, unless the
+        // original has others of its own, or none.
+        let material = from.resolved_body_material(original).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL);
+        if doc.resolved_body_material(body).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL) != material {
+            doc.materials.insert(body.clone(), material.to_string());
+        }
+        match from.appearances.bodies.get(original) {
+            Some(look) => doc.appearances.bodies.insert(body.clone(), look.clone()),
+            None => doc.appearances.bodies.remove(body),
+        };
+        match from.identification_body(original) {
+            Some(tint) => doc.identification.bodies.insert(body.clone(), tint),
+            None => doc.identification.bodies.remove(body),
+        };
+        doc.set_mass_choice(body, from.mass_choice(original));
+        if from.edgeless_bodies.contains(original) {
+            doc.edgeless_bodies.insert(body.clone());
+        }
+        if from.triangle_edge_bodies.contains(original) {
+            doc.triangle_edge_bodies.insert(body.clone());
+        }
+        if let Some(shape) = from.collision_shapes.get(original) {
+            doc.collision_shapes.insert(body.clone(), *shape);
+        }
+    }
+}
+
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
     super::extrude_component::construct(s, p, "solid.extrude", extrude_profiles)
 }
@@ -5921,6 +5959,59 @@ pub(super) fn add_note(reply: &mut Value, note: &str) {
     out.insert("note".into(), Value::from(note));
 }
 
+/// A body in a feature's list, with what tells two picks of one body apart: the placement a
+/// Pattern or Mirror copies it from, or the frame a copying Move captured. Empty where the list
+/// has only names.
+type BodyPick<'a> = (&'a str, Vec<u64>);
+
+/// Each of `bodies` with its entry of `from`, which counts only with one entry per body.
+fn body_picks<'a, B: AsRef<str>>(bodies: &'a [B], from: &[Vec<u64>]) -> Vec<BodyPick<'a>> {
+    let from = if from.len() == bodies.len() { from } else { &[] };
+    bodies.iter().enumerate().map(|(i, b)| (b.as_ref(), from.get(i).cloned().unwrap_or_default())).collect()
+}
+
+/// Frames as [`BodyPick`] compares them.
+fn frame_keys(frames: &[solidcraft_doc::Mat]) -> Vec<Vec<u64>> {
+    frames.iter().map(|m| m.iter().flatten().map(|v| v.to_bits()).collect()).collect()
+}
+
+/// The bodies a feature acts on once for each time they are listed. Empty for other features.
+fn acted_on(kind: &FeatureKind) -> Vec<BodyPick<'_>> {
+    match kind {
+        FeatureKind::Move { bodies, copy_frames, .. } => body_picks(bodies, &frame_keys(copy_frames)),
+        FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. } => body_picks(bodies, placements),
+        FeatureKind::Scale { bodies, .. }
+        | FeatureKind::Align { bodies, .. }
+        | FeatureKind::Thicken { bodies, .. }
+        | FeatureKind::Stitch { bodies, .. } => body_picks(bodies, &[]),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuses `picks` that list one body twice at one placement (#41338): the feature would act on it
+/// twice. `saved` is the feature an edit changes: a list it was saved with stays, so a design made
+/// before this check keeps its shape and its other values can still be edited.
+fn refuse_listed_twice(cmd: &str, picks: &[BodyPick<'_>], saved: Option<&FeatureKind>) -> Result<()> {
+    if saved.is_some_and(|saved| acted_on(saved) == picks) {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    match picks.iter().find(|pick| !seen.insert(*pick)) {
+        Some((body, _)) => Err(bad(cmd, format!("body `{body}` was listed more than once"))),
+        None => Ok(()),
+    }
+}
+
+/// [`refuse_listed_twice`] for a feature as `timeline.edit` leaves it, `was` before the edit.
+pub(crate) fn refuse_edit_listing_twice(was: &FeatureKind, now: &FeatureKind, cmd: &str) -> Result<()> {
+    refuse_listed_twice(cmd, &acted_on(now), Some(was))
+}
+
+/// The feature Edit Feature is making again, as saved.
+fn redefined(s: &Session) -> Option<&FeatureKind> {
+    s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind)
+}
+
 fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     let normalized = move_matrix_params(p)?;
     let p = normalized.as_ref().unwrap_or(p);
@@ -5943,6 +6034,12 @@ fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if p.get("copy").is_some_and(|v| !v.is_boolean()) {
         return Err(bad(cmd, "copy must be a boolean"));
+    }
+    // Before the move is split by frame or run on placements. Two placements of one body still
+    // have the two names they were picked by here, except in a copy, which is checked where its
+    // frames are captured (`frames::to_local`).
+    if !bool_(p, "copy").unwrap_or(false) {
+        refuse_listed_twice(cmd, &body_picks(&string_list(cmd, p, "bodies")?, &[]), redefined(s))?;
     }
     let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     if !body_features.is_empty() && copied_components(p)?.is_some() {
@@ -6096,6 +6193,7 @@ fn copy_components(s: &mut Session, p: &Value, paths: Vec<Vec<u64>>) -> Result<V
     if let Some(object) = rest.as_object_mut() {
         object.remove("occurrences");
     }
+    refuse_listed_twice(cmd, &body_picks(&string_list(cmd, &rest, "bodies")?, &[]), None)?;
     // Bodies in differently placed frames split by frame (`frames::split_move`, #9660), as a move of them alone does.
     let split = crate::frames::split_move(s, &rest)?;
     let bodies = if has_bodies && split.is_none() { Some(crate::frames::to_local(s, cmd, &rest)?.unwrap_or_else(|| rest.clone())) } else { None };
@@ -6254,9 +6352,13 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
     let copy_frames: Vec<solidcraft_doc::Mat> = if copy && !bodies.is_empty() {
-        p.get("_copy_frames")
-            .cloned()
-            .or_else(crate::frames::take_copy_frames)
+        let captured = p.get("_copy_frames").cloned().or_else(crate::frames::take_copy_frames);
+        // Captured frames come with names checked as they were picked. Without them the names are
+        // the bodies' own, each once.
+        if captured.is_none() {
+            refuse_listed_twice(cmd, &body_picks(&bodies, &[]), None)?;
+        }
+        captured
             .map(|v| serde_json::from_value(v).map_err(|_| bad(cmd, "invalid copy placements")))
             .transpose()?
             .unwrap_or_else(|| vec![solidcraft_doc::IDENTITY; bodies.len()])
@@ -6348,7 +6450,8 @@ fn copy_keeps_appearance(s: &mut Session, reply: &Value, sources: &[String], cmd
 }
 
 /// Seed bodies whose copies inherit body-level appearance, edge visibility, and collision shape
-/// from a copy feature (`Pattern`, `Mirror`, or `Move` copy).
+/// from a copy feature (`Pattern`, `Mirror`, or `Move` copy). Empty for a Pattern or Mirror of
+/// features: what each of its bodies is a copy of is read from the bodies ([`copy_pairs_for`]).
 pub(crate) fn copy_sources_of(s: &Session, feature_id: Option<u64>, kind: &FeatureKind) -> Option<Vec<String>> {
     match kind {
         FeatureKind::Pattern { bodies, components, occurrences, join, .. }
@@ -6383,15 +6486,21 @@ pub(crate) fn copy_sources_of(s: &Session, feature_id: Option<u64>, kind: &Featu
                 (!out.is_empty()).then_some(out)
             }
         }
+        FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } if kind.repeats_features() => Some(Vec::new()),
         _ => None,
     }
 }
 
 /// Pair each copy body made by feature `id` with its seed body name in `sources`, reading the
 /// feature's own evaluation result (so later features that consume or join a copy do not break
-/// alignment) and skipping sources the pattern left out.
+/// alignment) and skipping sources the pattern left out. A body made by a Pattern or Mirror of
+/// features is paired with the body it is a copy of, or with an empty name when that is not known.
 pub(crate) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option<Vec<(String, String)>> {
     let state = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped).map(|r| r.state.clone()).unwrap_or_else(|| s.model.state());
+    if s.doc.feature(id).is_some_and(solidcraft_doc::Feature::repeats_features) {
+        let made = state.bodies.iter().filter(|b| b.feature == id && b.split_from.is_none());
+        return Some(made.map(|b| (b.name.clone(), b.copied_from.clone().map(|(from, _)| from).unwrap_or_default())).collect());
+    }
     let left_out = state.pattern_left_out(id);
     let active_sources: Vec<&String> = sources.iter().enumerate().filter(|(i, _)| !left_out.contains(i)).map(|(_, src)| src).collect();
     let copies: Vec<String> = state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
@@ -6424,8 +6533,9 @@ pub(super) fn copy_keeps_appearance_for(
         return Err(bad(cmd, "the copy did not make the same number of bodies for each body it copied"));
     };
     let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
-    for (copy, source) in pairs {
-        let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source);
+    for (copy, source) in pairs.into_iter().filter(|(_, source)| !source.is_empty()) {
+        // A copy whose source was not known before keeps what was set on it.
+        let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source || old.is_empty());
         if !same_source {
             if let Some(tint) = s.doc.identification_body(&source) {
                 s.doc_mut().identification.bodies.insert(copy.clone(), tint);
@@ -6881,7 +6991,7 @@ fn finish_pattern(
         // The pattern is added either way: when it made no copies (the feature failed to
         // evaluate) or an uneven number of them, there is nothing to tell the copies apart by
         // and they keep no look, as before. (Appearance copy from main.)
-        if !copied.is_empty() && (!join || copied.len() == 1) {
+        if copied.is_empty() || !join || copied.len() == 1 {
             let _ = copy_keeps_appearance(s, &reply, &copied, "pattern");
         }
         if is_comp_pattern {
@@ -8026,7 +8136,9 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
     }
-    if !combine || bodies.len() == 1 {
+    if bodies.is_empty() {
+        copy_keeps_appearance(s, &reply, &[], cmd)?;
+    } else if !combine || bodies.len() == 1 {
         copies_keep_looks(s, &reply, &bodies)?;
     }
     if let Some(note) = warning {
@@ -11839,6 +11951,8 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && body_features.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
     }
+    // Two placements of one body are one name by now (`frames::Mapper::scaled_bodies`).
+    refuse_listed_twice(cmd, &body_picks(&bodies, &[]), redefined(s))?;
     if !body_features.is_empty() {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "scaled")?;
     }

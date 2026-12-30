@@ -618,6 +618,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
     let renames = s.clipboard_doc.as_ref().map(|copied| copied.body_renames_to(&s.doc)).unwrap_or_default();
     let mut turned: Vec<Turned> = Vec::new();
+    // The bodies of features deleted since they were copied have their materials and looks in the
+    // design as it was then.
+    let (now, then) = (s.doc.clone(), s.clipboard_doc.clone());
+    let mut looks: Vec<(std::sync::Arc<solidcraft_doc::Document>, Vec<(String, String)>)> = Vec::new();
     for f in feats {
         // A Form that follows its source: whether this paste copies everything it is rebuilt
         // from too (its source, and what a revolve's axis is on), the Form's placement, and its
@@ -840,6 +844,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 name
             })
             .collect();
+        let from = if now.feature(f.id).is_some() { Some(&now) } else { then.as_ref() };
+        if let Some(from) = from {
+            let pairs = shown.iter().zip(&copied_names).filter(|(_, copy)| !copy.is_empty());
+            looks.push((from.clone(), pairs.map(|(original, copy)| (copy.clone(), original.clone())).collect()));
+        }
         // The copy finds its faces and edges by its original's names, pointed at the pasted
         // features and bodies, where it picks a body the pasted features made on their own: it then
         // follows its own face through later changes as the original follows its (#43004). Any other
@@ -1100,6 +1109,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     name_pieces_by_target(s, &splits);
     if picks_by_point_where_lost(s, &made) {
         name_pieces_by_target(s, &splits);
+    }
+    for (from, pasted) in &looks {
+        super::features::pasted_bodies_keep_looks(s, from, pasted);
     }
     let errors: Vec<PasteError> = made
         .iter()

@@ -13,8 +13,12 @@ use std::collections::BTreeMap;
 
 use crate::DocError;
 
+pub mod scad;
 mod spread;
 pub use spread::Spread;
+
+/// What reading an expression gives.
+type Result2<T> = Result<T, DocError>;
 
 const MAX_LEN: usize = 4096;
 const MAX_DEPTH: usize = 64;
