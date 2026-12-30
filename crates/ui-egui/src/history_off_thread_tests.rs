@@ -4889,7 +4889,8 @@ fn a_waiting_panel_timer_lets_the_window_rest() {
         running: false,
         lost: 0,
     };
-    let mut state = solidcraft_engine::plugin::AppState { timer_now_ms: 1000, ..Default::default() };
+    let mut state = solidcraft_engine::Session::default().plugin_state;
+    state.timer_now_ms = 1000;
     assert_eq!(crate::plugin_events::next_tick(false, &state), None);
     state.timers = vec![timer("later", 91_000), timer("first", 61_000)];
     assert_eq!(crate::plugin_events::next_tick(false, &state), Some(Duration::from_secs(60)));
