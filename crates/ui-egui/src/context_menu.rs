@@ -4314,6 +4314,8 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
         let before = app.session.selection.clone();
+        // Picking a mark clears the selection, and with it which faces were picked whole.
+        let spots: Vec<Sel> = before.iter().filter(|item| app.session.is_face_spot(item)).cloned().collect();
         let picks = mark.as_ref().is_some_and(|mark| !auto_marks::is_picked(app, &auto_marks::Which::of(mark)));
         if let Some(mark) = &mark {
             auto_marks::pick(app, mark.clone());
@@ -4321,7 +4323,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
         // The mark took the selection's place: Select Other goes back to what was selected before.
         if picks {
-            app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default() });
+            app.menu.picked = Some(MenuSelection { at, before, spots, made: app.session.selection.clone(), ink_paths: Default::default() });
         }
         app.menu.drawing_line = line;
         app.menu.auto_mark = mark;
