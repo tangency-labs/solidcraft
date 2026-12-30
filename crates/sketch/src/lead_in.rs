@@ -508,34 +508,42 @@ mod tests {
         }
     }
 
+    /// An arc of 5 that rounds a corner of `degrees`, and its mirror image, which only the symmetry
+    /// of its points shapes: the sketch, the arc, its lines, the copies of the three curves (the
+    /// round's is the second) and the copy of each point.
+    fn mirrored_arc(degrees: f64) -> (Sketch, usize, [usize; 2], Vec<usize>, std::collections::BTreeMap<usize, usize>) {
+        let (mut sk, round, lines, _) = rounded(degrees, 5.0);
+        sk.set_round_shape(round, RoundShape::Arc).unwrap();
+        let axis = sk.add_line(Vec2::new(-10.0, -30.0), Vec2::new(-10.0, 30.0), None, None, None).unwrap();
+        let mirrored = |p: Vec2| Vec2::new(-20.0 - p.x, p.y);
+        let mut image = std::collections::BTreeMap::new();
+        for c in [lines[0], round, lines[1]] {
+            for p in sk.curves[c].kind.point_ids() {
+                if let std::collections::btree_map::Entry::Vacant(entry) = image.entry(p) {
+                    let q = sk.add_point(mirrored(sk.points[p].pos), None).unwrap();
+                    sk.add_constraint(ConstraintKind::Symmetric { p, q, l: axis }, None).unwrap();
+                    entry.insert(q);
+                }
+            }
+        }
+        let mut copies = Vec::new();
+        for c in [lines[0], round, lines[1]] {
+            let kind = match sk.curves[c].kind {
+                CurveKind::Line { a, b } => CurveKind::Line { a: image[&a], b: image[&b] },
+                CurveKind::Arc { c, a, b } => CurveKind::Arc { c: image[&c], a: image[&b], b: image[&a] },
+                _ => panic!("no such curve"),
+            };
+            copies.push(sk.add_curve(kind, None).unwrap());
+        }
+        (sk, round, lines, copies, image)
+    }
+
     /// The mirror image of a round, which only the symmetry of its points shapes, changes with it,
     /// whichever is named, and the lines beside both stay where they are.
     #[test]
     fn a_mirrored_round_changes_with_its_source() {
         for degrees in [60.0_f64, 90.0] {
-            let (mut sk, round, lines, _) = rounded(degrees, 5.0);
-            sk.set_round_shape(round, RoundShape::Arc).unwrap();
-            let axis = sk.add_line(Vec2::new(-10.0, -30.0), Vec2::new(-10.0, 30.0), None, None, None).unwrap();
-            let mirrored = |p: Vec2| Vec2::new(-20.0 - p.x, p.y);
-            let mut image = std::collections::BTreeMap::new();
-            for c in [lines[0], round, lines[1]] {
-                for p in sk.curves[c].kind.point_ids() {
-                    if let std::collections::btree_map::Entry::Vacant(entry) = image.entry(p) {
-                        let q = sk.add_point(mirrored(sk.points[p].pos), None).unwrap();
-                        sk.add_constraint(ConstraintKind::Symmetric { p, q, l: axis }, None).unwrap();
-                        entry.insert(q);
-                    }
-                }
-            }
-            let mut copies = Vec::new();
-            for c in [lines[0], round, lines[1]] {
-                let kind = match sk.curves[c].kind {
-                    CurveKind::Line { a, b } => CurveKind::Line { a: image[&a], b: image[&b] },
-                    CurveKind::Arc { c, a, b } => CurveKind::Arc { c: image[&c], a: image[&b], b: image[&a] },
-                    _ => panic!("no such curve"),
-                };
-                copies.push(sk.add_curve(kind, None).unwrap());
-            }
+            let (mut sk, round, lines, copies, image) = mirrored_arc(degrees);
             let free = solve(&mut sk).dof;
             let counts = (sk.points.len(), sk.constraints.len());
             // the line ends that no round takes from
@@ -565,6 +573,58 @@ mod tests {
         }
     }
 
+    /// What else uses the inner points of a mirror image stops the change or is named as gone, as at
+    /// the round itself.
+    #[test]
+    fn a_mirrored_round_s_inner_points_go_only_unused() {
+        let (mut sk, round, _, copies, _) = mirrored_arc(90.0);
+        sk.set_round_shape(round, RoundShape::LeadIn { reach: LEAD_IN }).unwrap();
+        for inner in sk.curves[copies[1]].kind.lead_in().unwrap().inner() {
+            let id = sk.points[inner].id.clone();
+            let mut used = sk.clone();
+            let far = used.add_point(Vec2::new(-40.0, 30.0), None).unwrap();
+            used.add_line_pts(inner, far, None).unwrap();
+            let before = used.clone();
+            assert_eq!(used.set_round_shape(round, RoundShape::Arc), Err(RoundRefusal::Shared(id.clone())));
+            assert_eq!(used, before);
+
+            let mut held = sk.clone();
+            let far = held.add_point(Vec2::new(-40.0, 30.0), None).unwrap();
+            let distance = held.add_constraint(ConstraintKind::Distance { p: inner, q: far, value: 20.0 }, None).unwrap();
+            assert_eq!(held.set_round_shape(round, RoundShape::Arc), Ok(vec![distance]));
+
+            let mut fixed = sk.clone();
+            fixed.add_constraint(ConstraintKind::Fix { p: inner }, None).unwrap();
+            let before = fixed.clone();
+            assert_eq!(fixed.set_round_shape(round, RoundShape::LeadIn { reach: 1.3 }), Err(RoundRefusal::Held(id)));
+            assert_eq!(fixed, before);
+        }
+    }
+
+    /// A round's start and end stay the points they were drawn as, whichever way round its arc is
+    /// stored, and so do those of its mirror image.
+    #[test]
+    fn a_round_that_changes_keeps_its_start_and_end() {
+        let (mut sk, round, _, copies, _) = mirrored_arc(70.0);
+        let named = |sk: &Sketch| {
+            [round, copies[1]].map(|c| ["start", "end"].map(|role| sk.points[Sketch::curve_point(&sk.curves[c], role).unwrap()].id.clone()))
+        };
+        for turned in [false, true] {
+            sk.curves[round].reversed = turned;
+            let drawn = named(&sk);
+            for shape in [RoundShape::LeadIn { reach: LEAD_IN }, RoundShape::Arc, RoundShape::LeadIn { reach: 1.3 }, RoundShape::Arc] {
+                sk.set_round_shape(round, shape).unwrap();
+                assert_eq!(named(&sk), drawn, "{turned} {shape:?}");
+            }
+        }
+        // drawn as a lead-in round, from the +x side to the other: clockwise
+        let (mut sk, round, ..) = rounded(70.0, 5.0);
+        let start = |sk: &Sketch| sk.points[Sketch::curve_point(&sk.curves[round], "start").unwrap()].id.clone();
+        let drawn = start(&sk);
+        sk.set_round_shape(round, RoundShape::Arc).unwrap();
+        assert!(sk.curves[round].reversed && start(&sk) == drawn);
+    }
+
     /// Where the new shape has no room, or something holds what it would move or take away, the
     /// round is left as it was and the refusal says what.
     #[test]
@@ -583,6 +643,14 @@ mod tests {
         sk.points[a].fixed = true;
         assert_eq!(sk.set_round_shape(round, RoundShape::Arc), Err(RoundRefusal::Held(sk.points[a].id.clone())));
         sk.points[a].fixed = false;
+        // an inner point that is, which another lead-in would move
+        for inner in sk.curves[round].kind.lead_in().unwrap().inner() {
+            let mut sk = sk.clone();
+            sk.add_constraint(ConstraintKind::Fix { p: inner }, None).unwrap();
+            let before = sk.clone();
+            assert_eq!(sk.set_round_shape(round, RoundShape::LeadIn { reach: 1.2 }), Err(RoundRefusal::Held(sk.points[inner].id.clone())));
+            assert_eq!(sk, before);
+        }
         // an arc whose centre a dimension holds
         sk.set_round_shape(round, RoundShape::Arc).unwrap();
         let CurveKind::Arc { c, .. } = sk.curves[round].kind else { panic!("not an arc") };

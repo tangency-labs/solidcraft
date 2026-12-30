@@ -887,6 +887,15 @@ fn changing_placed_fillets_says_what_stops_it() {
         let e = refused(&mut s, p.clone());
         assert!(e.contains(says), "{p}: {e}");
     }
+    // On sides of 12 and 10 the shorter one says what fits: (10 / 4 - 1) / 0.91 = 1.648.
+    for sides in [[[12, 0], [0, 0], [0, 10]], [[10, 0], [0, 0], [0, 12]]] {
+        let mut s = new_sketch();
+        let c = curves(&run(&mut s, "sketch.line", json!({"points": sides})));
+        let round = curves(&run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 4})))[0].clone();
+        let e = s.execute("sketch.fillet.edit", &json!({"curves": round, "type": "curvature", "lead_in": 3})).unwrap_err().to_string();
+        assert!(e.contains("10") && e.contains("`lead_in` 1.64 or a smaller radius"), "{e}");
+        run(&mut s, "sketch.fillet.edit", json!({"curves": round, "type": "curvature", "lead_in": 1.64}));
+    }
     // With the first at half a lead-in, 4 x 1.455 = 5.82, the second has 4.18 of the side. Both to a
     // quarter take 4 x 1.2275 = 4.91 each: the second has room once the first has changed.
     for order in [[&first, &second], [&second, &first]] {
@@ -902,6 +911,21 @@ fn changing_placed_fillets_says_what_stops_it() {
         }
         assert_eq!(lead_ins(&s).len(), 2);
     }
+}
+
+/// The ends of a copied curvature-continuous round, which no line or radius holds, can't be made one
+/// point: that would leave a round without a size.
+#[test]
+fn a_copied_curvature_continuous_round_is_not_squeezed_to_a_point() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[40, 0], [0, 0], [0, 40]]})));
+    let round = curves(&run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5, "type": "curvature"})))[0].clone();
+    run(&mut s, "sketch.copy", json!({"entities": [round]}));
+    let copy = curves(&run(&mut s, "sketch.paste", json!({"at": [100, 100]})))[0].clone();
+    let before = s.doc.to_json();
+    let ends = json!({"a": format!("{copy}.start"), "b": format!("{copy}.end")});
+    assert!(s.execute("sketch.constraint.coincident", &ends).is_err());
+    assert_eq!(s.doc.to_json(), before);
 }
 
 /// A mirrored fillet, which only its symmetry holds, takes the shape its source gets, whichever is

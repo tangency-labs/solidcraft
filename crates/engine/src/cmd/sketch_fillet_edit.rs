@@ -112,7 +112,7 @@ fn refusal(doc: &solidcraft_doc::Document, round: &str, shape: Option<RoundShape
             let hint = fits.map_or_else(|| "a smaller radius would".to_string(), |lead_in| format!("`lead_in` {lead_in} or a smaller radius would"));
             format!("`{round}` has no room for that: it would need {} of a line with {} up to the corner; {hint} fit", shown(*needs), shown(*room))
         }
-        RoundRefusal::Held(point) => format!("`{round}` cannot change: its end `{point}` is fixed, projected or set by an expression"),
+        RoundRefusal::Held(point) => format!("`{round}` cannot change: its point `{point}` is fixed, projected or set by an expression"),
         RoundRefusal::Constraint(id) => {
             format!("`{round}` cannot change: constraint `{id}` holds it by something the other shape does not have; delete it first")
         }

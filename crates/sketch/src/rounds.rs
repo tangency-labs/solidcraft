@@ -229,7 +229,7 @@ impl Sketch {
         let mut dropped = Vec::new();
         for (curve, via) in group {
             match via.filter(|_| sk.rounded_corner(curve).is_none()) {
-                Some((of, line)) => sk.reshape_image(curve, of, line)?,
+                Some((of, line)) => dropped.extend(sk.reshape_image(curve, of, line)?),
                 None => dropped.extend(sk.reshape_round(curve, shape)?),
             }
         }
@@ -306,8 +306,9 @@ impl Sketch {
         Some(crate::loci::reflected(p, a, cad_geom::sketch::line_direction(a, b)?))
     }
 
-    /// Makes `image` the mirror image in `line` of the round `of` again, which has another shape now.
-    fn reshape_image(&mut self, image: usize, of: usize, line: usize) -> Result<(), RoundRefusal> {
+    /// Makes `image` the mirror image in `line` of the round `of` again, which has another shape now:
+    /// the ids of the constraints that go with the points it no longer has.
+    fn reshape_image(&mut self, image: usize, of: usize, line: usize) -> Result<Vec<String>, RoundRefusal> {
         let (ends, shaped) = self.round_points(of).ok_or(RoundRefusal::NoCorner)?;
         let own = self.lead_in_own_points();
         let was = self.curves.get(image).ok_or(RoundRefusal::NoCorner)?.kind.clone();
@@ -326,7 +327,9 @@ impl Sketch {
         }
         let reach = self.curves.get(of).and_then(|c| c.kind.lead_in()).map(|points| points.reach);
         if let (Some(reach), Some(points)) = (reach, was.lead_in()) {
-            return Ok(self.set_lead_in(image, &points, reach)?);
+            self.free_to_move(&points.inner(), &locked)?;
+            self.set_lead_in(image, &points, reach)?;
+            return Ok(Vec::new());
         }
         // The other kind of round: its centre or corner is the image of that one's.
         let known = self.symmetric_to(shaped).find(|(_, l)| *l == line).map(|(q, _)| q);
@@ -350,12 +353,35 @@ impl Sketch {
             }
             _ => return Err(RoundRefusal::NoCorner),
         };
-        if let Some(curve) = self.curves.get_mut(image) {
+        self.change_round(image, kind);
+        self.leave_centre(&was)?;
+        self.unused(&gone)?;
+        Ok(self.remove_round_points(&gone))
+    }
+
+    /// Gives the round `round` the curve `kind`, whose start and end keep the names they were drawn
+    /// with when it is stored the other way round.
+    fn change_round(&mut self, round: usize, kind: CurveKind) {
+        if let Some(curve) = self.curves.get_mut(round) {
+            curve.reversed ^= curve.kind.ends() != kind.ends();
             curve.kind = kind;
         }
-        self.leave_centre(&was)?;
-        self.remove_round_points(&gone);
-        Ok(())
+    }
+
+    /// Refuses to move `points` when the sketch holds one of them.
+    fn free_to_move(&self, points: &[usize], locked: &[bool]) -> Result<(), RoundRefusal> {
+        match points.iter().find(|&&p| locked.get(p) != Some(&false)) {
+            Some(&p) => Err(RoundRefusal::Held(self.points.get(p).map(|point| point.id.clone()).unwrap_or_default())),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses to remove `points` while a curve is on one: it would go along.
+    fn unused(&self, points: &[usize]) -> Result<(), RoundRefusal> {
+        match points.iter().find(|&&p| self.curves.iter().any(|curve| curve.kind.uses(p))) {
+            Some(&p) => Err(RoundRefusal::Shared(self.points.get(p).map(|point| point.id.clone()).unwrap_or_default())),
+            None => Ok(()),
+        }
     }
 
     /// Whether the centre of the arc `was`, which is no arc any more, can go: nothing else is drawn
@@ -392,8 +418,8 @@ impl Sketch {
             RoundShape::Arc => LeadIn::at(v, pa, pb, LEAD_IN).ok_or(RoundRefusal::NoCorner)?.start(radius) / LEAD_IN,
             RoundShape::LeadIn { reach } => LeadIn::at(v, pa, pb, reach).ok_or(RoundRefusal::NoCorner)?.start(radius),
         };
-        // The new ends, on the lines, each leaving a part of its line.
-        let fixed = self.locked_points();
+        // The new ends, on the lines, each leaving a part of its line: the shorter one says what fits.
+        let mut least = f64::INFINITY;
         for (end, now, line) in [(a, pa, corner.lines[0]), (b, pb, corner.lines[1])] {
             let (from, to) = self.line_points(line).ok_or(RoundRefusal::NoCorner)?;
             let far = at(self, if from == end { to } else { from })?;
@@ -402,14 +428,17 @@ impl Sketch {
             if room <= now.dist(v) || room <= far.dist(now) {
                 return Err(RoundRefusal::NoCorner);
             }
-            if start + crate::ENDPOINT_JOIN_TOL >= room {
-                return Err(RoundRefusal::NoRoom { needs: start, room });
+            least = least.min(room);
+        }
+        if start + crate::ENDPOINT_JOIN_TOL >= least {
+            return Err(RoundRefusal::NoRoom { needs: start, room: least });
+        }
+        let locked = self.locked_points();
+        self.free_to_move(&[a, b], &locked)?;
+        for (end, now) in [(a, pa), (b, pb)] {
+            if let Some(point) = self.points.get_mut(end) {
+                point.pos = v + (now - v) * (start / now.dist(v));
             }
-            let point = self.points.get_mut(end).ok_or(RoundRefusal::NoCorner)?;
-            if fixed.get(end) != Some(&false) {
-                return Err(RoundRefusal::Held(point.id.clone()));
-            }
-            point.pos = v + (now - v) * (start / now.dist(v));
         }
         let dropped = match shape {
             RoundShape::Arc => self.lead_in_to_arc(round, &corner, [a, b], &own)?,
@@ -417,6 +446,7 @@ impl Sketch {
                 CurveKind::Arc { c, .. } => self.arc_to_lead_in(round, &corner, [a, b], c, reach)?,
                 _ => {
                     let points = kind.lead_in().ok_or(RoundRefusal::NoCorner)?;
+                    self.free_to_move(&points.inner(), &locked)?;
                     self.set_lead_in(round, &points, reach)?;
                     Vec::new()
                 }
@@ -476,17 +506,12 @@ impl Sketch {
         let (_, sweep) = cad_geom::lead_in::round_arc(corner.at, corner.centre, at(a)?, at(b)?);
         // An arc runs anticlockwise from its first end.
         let kind = if sweep > 0.0 { CurveKind::Arc { c, a, b } } else { CurveKind::Arc { c, a: b, b: a } };
-        if let Some(curve) = self.curves.get_mut(round) {
-            curve.kind = kind;
-        }
+        self.change_round(round, kind);
         for line in corner.lines {
             self.add_constraint(ConstraintKind::Tangent { a: line, b: round }, None)?;
         }
         let mut gone = points.inner().to_vec();
-        // Removing a point takes the curves on it along: none of another curve's may go.
-        if let Some(&p) = gone.iter().find(|&&p| self.curves.iter().any(|curve| curve.kind.uses(p))) {
-            return Err(RoundRefusal::Shared(self.points.get(p).map(|point| point.id.clone()).unwrap_or_default()));
-        }
+        self.unused(&gone)?;
         gone.extend(own.contains(&points.corner).then_some(points.corner));
         Ok(self.remove_round_points(&gone))
     }
