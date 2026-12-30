@@ -59,6 +59,8 @@ use super::station::{as_b_spline, GnStation, Nurbs, STATION_ROUNDING_ULPS, STATI
 use crate::error::blend::{BlendFailure, SectionInput, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certificates::{self, Proof, Rigor};
+use crate::geom::content::{Content, Digest};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -67,7 +69,8 @@ use crate::nurbs::math::{gamma, NOW};
 use crate::nurbs::srf_tool::p1::decompose_to_bez;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::procedural_blend::ProceduralBlend;
-use crate::surface::surface::Surface;
+use crate::surface::surface::p3::out_of_bounds_enabled;
+use crate::surface::surface::{Surface, SurfaceKind};
 
 const OP: &str = "blend::fillet_section::recertify";
 
@@ -347,8 +350,11 @@ fn derivative_bounds(n: &Nurbs) -> (f64, f64) {
 ///   the last place of its coordinates ([`STATION_ROUNDING_ULPS`]), which bounds its error in
 ///   space by `STATION_ROUNDING_ULPS * EPSILON * max(1, M_abs)`, `M_abs` the net's largest
 ///   coordinate about the origin (the feet lie on the net's boundary rows); D is the larger
-///   of the two; the jets and the centre are smooth functions of the feet and move with
-///   them to first order;
+///   of the two; or (#38667), its steps spent and no support a sphere whose own normal lets it
+///   meet one of those stops, after a step that moves each foot by at most `STATION_STEP` times
+///   the larger of its support's two partials there, which is under the first of the two (`L`
+///   bounds the partials); the jets and the centre are smooth functions of the feet and move
+///   with them to first order;
 /// - `gamma_K M`, the rows: each control point of the net is a sum of at most `2 (n + 1)`
 ///   products of the section's coefficients with the jets (or the arc's rows), then a
 ///   Hermite point (two operations), its division by its weight and the weight's scale (two
@@ -638,6 +644,28 @@ pub fn recertify(k: &Kernel, pb: &ProceduralBlend) -> Result<f64> {
 /// Those of [`recertify`].
 pub fn recertify_with_thumbweight(k: &Kernel, pb: &ProceduralBlend) -> Result<Proved> {
     crate::profile::profile_scope!(k, "blend::certificate::recertify");
+    // (an equal area section also proves its thumbweight's range, which no certificate keeps)
+    let key = definition_digest(k, pb, Proof::BlendNet).and_then(|mut d| {
+        pb.eval_content_head(&mut d)?;
+        Some(d.finish())
+    });
+    let kept = key.and_then(|key| certificates::lock(k).get(key, Rigor::Proved));
+    if let Some(bound) = kept {
+        return Ok((bound, None));
+    }
+    let proved = recertify_in_frames(k, pb)?;
+    if let (Some(key), (bound, None)) = (key, &proved) {
+        certificates::keep_proved(k, key, *bound);
+    }
+    Ok(proved)
+}
+
+/// [`recertify_with_thumbweight`], proved now.
+///
+/// # Errors
+///
+/// Those of [`recertify`].
+fn recertify_in_frames(k: &Kernel, pb: &ProceduralBlend) -> Result<Proved> {
     let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
     let tried = recertify_in_frame(k, &local, pb.bound(), shift, reach, None, None)?;
@@ -1269,6 +1297,19 @@ fn definition_stations(
     Ok(stations)
 }
 
+/// Whether a foot crosses a knot line of its face (`face_n`) between stations `a` and `b`.
+pub(crate) fn crosses_a_knot_line(face_n: [&Nurbs; 2], a: &GnStation, b: &GnStation) -> bool {
+    face_n.iter().enumerate().any(|(f, nf)| {
+        (0..2).any(|c| {
+            let q = 2 * f + c;
+            let (xa, xb) = (param(a, q, 0, 0), param(b, q, 0, 0));
+            inner_knots(nf, c)
+                .iter()
+                .any(|&dk| crosses_knot(xa, xb, dk))
+        })
+    })
+}
+
 /// Refuses a span between stations `a` and `b` over which a foot crosses a knot line of
 /// its face (`face_n`): the construction puts a station there.
 ///
@@ -1276,20 +1317,11 @@ fn definition_stations(
 ///
 /// `InvalidInput` naming the crossing.
 fn refuse_knot_crossing(face_n: [&Nurbs; 2], a: &GnStation, b: &GnStation) -> Result<()> {
-    for (f, nf) in face_n.iter().enumerate() {
-        for c in 0..2 {
-            let q = 2 * f + c;
-            let (xa, xb) = (param(a, q, 0, 0), param(b, q, 0, 0));
-            if inner_knots(nf, c)
-                .iter()
-                .any(|&dk| crosses_knot(xa, xb, dk))
-            {
-                return Err(SolidError::invalid_input(
-                    OP,
-                    "a foot crosses a face's knot line between two stations",
-                ));
-            }
-        }
+    if crosses_a_knot_line(face_n, a, b) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a foot crosses a face's knot line between two stations",
+        ));
     }
     Ok(())
 }
@@ -1374,6 +1406,43 @@ type SpansOfDefinition = (
     Vec<GnStation>,
 );
 
+/// The digest of what every proof about the definition of `pb` reads: its supports, its leader,
+/// sizes and section, with the kernel's tolerances and fixes. `None` for a kernel that keeps no
+/// memo, a support with no digest, and a section of equal area: its proofs meet the thumbweight's
+/// range over the spans before them.
+fn definition_digest(k: &Kernel, pb: &ProceduralBlend, proof: Proof) -> Option<Digest> {
+    let def = pb.definition();
+    if def.order >= 2 && def.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA {
+        return None;
+    }
+    certificates::key_digest(k, proof, true, |d| {
+        for support in pb.supports() {
+            support.content(d)?;
+            // (whether it evaluates past its box, which the content leaves out, and so does each
+            // surface it is an offset of)
+            let mut carrier = support;
+            while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+                carrier = o.base_surface();
+            }
+            let past = out_of_bounds_enabled(carrier);
+            let _ = std::fmt::write(d, format_args!("{past:?}"));
+        }
+        def.leader.content(d)?;
+        d.bool(def.leader.is_out_of_bounds_enabled());
+        d.bool(def.law.is_some());
+        if let Some(law) = &def.law {
+            law.content(d)?;
+            d.bool(law.is_out_of_bounds_enabled());
+        }
+        d.f64s(&def.sides);
+        d.f64s(&def.offsets);
+        d.f64(def.thumbweight);
+        let (order, chamfer, shared) = (def.order, &def.chamfer, &def.shared);
+        let _ = std::fmt::write(d, format_args!("{order}{chamfer:?}{shared:?}"));
+        Some(())
+    })
+}
+
 /// The spans of a definition's net on its stations (all, or only the one from station
 /// `only`), each certified ([`SpansOfDefinition`]).
 fn spans_of_definition(
@@ -1441,6 +1510,7 @@ fn spans_of_definition(
         ));
     }
     let mut vary = varying(n, r, &solved, equal_area);
+    let base = definition_digest(k, pb, Proof::BlendSpan);
     let mut spans = Vec::new();
     let mut certified = 0.0_f64;
     for (a, b) in solved.iter().zip(solved.iter().skip(1)) {
@@ -1448,22 +1518,47 @@ fn spans_of_definition(
         refuse_knot_crossing([&n0, &n1], a, b)?;
         let (ra, rb) = (net_form.station_rows(a)?, net_form.station_rows(b)?);
         spans.push(net_form.span(a, &ra, b, &rb));
-        let c = gn_certify_span(
-            k,
-            [&n0, &n1],
-            &leader_n,
-            faces,
-            &d.leader,
-            a,
-            b,
-            r,
-            d.sides,
-            n,
-            target,
-            if equal_area { Some(&mut vary) } else { None },
-            law.as_ref(),
-            if any_defs { Some(&mut defs) } else { None },
-        )?;
+        let key = base.map(|mut d| {
+            // (every number of a station is written so that it reads back exactly)
+            let _ = std::fmt::write(&mut d, format_args!("{a:?}{b:?}"));
+            d.f64(target);
+            d.finish()
+        });
+        let (kept, refused) = match key {
+            Some(key) => {
+                let mut store = certificates::lock(k);
+                (store.get(key, Rigor::Proved), store.refuses(key))
+            }
+            None => (None, false),
+        };
+        let c = match kept {
+            Some(c) => c,
+            None if refused => f64::INFINITY,
+            None => {
+                let c = gn_certify_span(
+                    k,
+                    [&n0, &n1],
+                    &leader_n,
+                    faces,
+                    &d.leader,
+                    a,
+                    b,
+                    r,
+                    d.sides,
+                    n,
+                    target,
+                    if equal_area { Some(&mut vary) } else { None },
+                    law.as_ref(),
+                    if any_defs { Some(&mut defs) } else { None },
+                )?;
+                match key {
+                    Some(key) if c.is_finite() => certificates::keep_proved(k, key, c),
+                    Some(key) => certificates::lock(k).refuse(key),
+                    None => {}
+                }
+                c
+            }
+        };
         if !c.is_finite() {
             return Err(SolidError::invalid_input(
                 OP,
