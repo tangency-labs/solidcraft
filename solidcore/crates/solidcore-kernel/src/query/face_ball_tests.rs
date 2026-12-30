@@ -33,11 +33,11 @@ fn ridge_sheet(k: &mut Kernel, z: [f64; 5]) -> (Brep, FaceId) {
 fn the_nearest_border_is_as_far_as_its_side() {
     let mut k = Kernel::default();
     let flat = ridge(&mut k, [0.0; 5]);
-    let room = flat.room(Point3::new(3.0, 1.0, 2.0));
+    let room = flat.room(&k, Point3::new(3.0, 1.0, 2.0)).unwrap();
     assert!((room - 29f64.sqrt()).abs() < 2.0 * FLAT, "{room}");
-    assert!(flat.room(Point3::new(10.0, 0.0, 0.0)) < 1e-9);
+    assert!(flat.room(&k, Point3::new(10.0, 0.0, 0.0)).unwrap() < 1e-9);
     let bent = ridge(&mut k, [0.0, 1.0, 8.0, 1.0, 0.0]);
-    let room = bent.room(Point3::new(0.0, 0.0, 8.0));
+    let room = bent.room(&k, Point3::new(0.0, 0.0, 8.0)).unwrap();
     assert!(room <= 6.0 && room > 6.0 - 2.0 * FLAT, "{room}");
 }
 
@@ -51,19 +51,28 @@ fn a_line_beside_a_border_is_as_far_as_its_ends() {
     let mut k = Kernel::default();
     let flat = ridge(&mut k, [0.0; 5]);
     let x = Vec3::new(1.0, 0.0, 0.0);
-    let off = flat.beside(Point3::new(1.0, 5.97, 0.0), x * 2.0, 0.1);
+    let off = flat
+        .beside(&k, Point3::new(1.0, 5.97, 0.0), x * 2.0, 0.1)
+        .unwrap();
     assert!((off - 0.03).abs() < 1e-5, "{off}");
     let slant = Vec3::new(1.0, 0.01, 0.0) * (1.0 + 1e-4f64).sqrt().recip();
-    let off = flat.beside(Point3::new(1.0, 5.98, 0.0), slant * 2.0, 0.1);
+    let off = flat
+        .beside(&k, Point3::new(1.0, 5.98, 0.0), slant * 2.0, 0.1)
+        .unwrap();
     assert!((off - 0.04).abs() < 1e-5, "{off}");
-    let off = flat.beside(Point3::new(9.0, 6.0, 0.0), x * 1.05, 0.1);
+    let off = flat
+        .beside(&k, Point3::new(9.0, 6.0, 0.0), x * 1.05, 0.1)
+        .unwrap();
     assert!((off - 0.05).abs() < 1e-5, "{off}");
     assert_eq!(
-        flat.beside(Point3::new(1.0, 5.8, 0.0), x * 2.0, 0.1),
+        flat.beside(&k, Point3::new(1.0, 5.8, 0.0), x * 2.0, 0.1)
+            .unwrap(),
         f64::INFINITY
     );
     let bent = ridge(&mut k, [0.0, 1.0, 8.0, 1.0, 0.0]);
-    let off = bent.beside(Point3::new(0.0, 6.0, 8.0), x * 0.1, 0.2);
+    let off = bent
+        .beside(&k, Point3::new(0.0, 6.0, 8.0), x * 0.1, 0.2)
+        .unwrap();
     assert!((off - 0.0812).abs() < 2.0 * FLAT, "{off}");
 }
 
@@ -136,4 +145,58 @@ fn a_turn_is_bounded_from_both_sides_and_holds_a_crease() {
     let flat = ridge(&mut k, [0.0; 5]);
     let none = flat.turn(Point3::ZERO, Point2::new(1.0, 0.5), 1.0).unwrap();
     assert!(none.is_some_and(|t| t < 1e-9), "{none:?}");
+}
+
+/// The sheet x -10…10, y -6…6 with its side y = 6 drawn as `count` chords in a row, where one line
+/// does for the side: what a border of very many edges is like.
+fn side_in_chords(k: &mut Kernel, count: usize) -> FaceBall {
+    let mut face = ridge(k, [0.0; 5]);
+    let at = |i: usize| Point3::new(20.0 * i as f64 / count as f64 - 10.0, 6.0, 0.0);
+    face.borders = (0..count)
+        .map(|i| Chord {
+            a: at(i),
+            b: at(i + 1),
+            off: 0.0,
+        })
+        .collect();
+    face
+}
+
+/// A line 0.03 inside a side is 0.03 off it, in however many chords the side is drawn. 2,000 chords
+/// are all looked at along 18 of the side's 20 mm: 1,800 chord ends, each met twice, cut the line,
+/// and with as many chords near it that is 6.5 million pairs. 60,000 would take 5.9 billion: that
+/// is not known at once, and the same line in a hundred pieces is known all along.
+#[test]
+fn a_border_of_very_many_chords_is_known_piece_by_piece() {
+    let mut k = Kernel::default();
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    let near = |face: &FaceBall, k: &Kernel, along: f64, half: f64| {
+        face.beside(k, Point3::new(along, 5.97, 0.0), x * half, 0.1)
+            .unwrap()
+    };
+    let some = side_in_chords(&mut k, 2_000);
+    let off = near(&some, &k, 0.0, 9.0);
+    assert!((off - 0.03).abs() < 1e-9, "{off}");
+    let many = side_in_chords(&mut k, 60_000);
+    assert_eq!(near(&many, &k, 0.0, 9.0), f64::INFINITY);
+    for i in 0..100 {
+        let off = near(&many, &k, -8.91 + 0.18 * f64::from(i), 0.09);
+        assert!((off - 0.03).abs() < 1e-9, "piece {i}: {off}");
+    }
+    let room = many.room(&k, Point3::new(0.0, 5.0, 0.0)).unwrap();
+    assert!((room - 1.0).abs() < 1e-9, "{room}");
+}
+
+/// The caller's stop ends the look along one line, not only the next one: 2,000 chords are 6.5
+/// million pairs, and it is asked for about every million.
+#[test]
+fn a_look_along_one_line_can_be_stopped_on_its_way() {
+    let mut k = Kernel::default();
+    let face = side_in_chords(&mut k, 2_000);
+    let x = Vec3::new(9.0, 0.0, 0.0);
+    let look = |k: &Kernel| face.beside(k, Point3::new(0.0, 5.97, 0.0), x, 0.1);
+    k.set_cancel_token(crate::kernel::CancelToken::after_polls(3));
+    assert!(matches!(look(&k), Err(SolidError::Cancelled { .. })));
+    k.set_cancel_token(crate::kernel::CancelToken::after_polls(100));
+    assert!(look(&k).is_ok());
 }

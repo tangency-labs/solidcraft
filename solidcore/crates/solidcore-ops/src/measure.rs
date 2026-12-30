@@ -3162,8 +3162,8 @@ impl Body {
                             e.insert(solidcore::query::face_ball::FaceBall::of(k, b, f)?)
                         }
                     };
-                    room = face.room(centre);
-                    beside = face.beside(centre, line, ball.radius);
+                    room = face.room(k, centre)?;
+                    beside = face.beside(k, centre, line, ball.radius)?;
                     turn = face.turn(centre, uv, ball.radius)?;
                 }
                 out.push(Some(FaceInBall {

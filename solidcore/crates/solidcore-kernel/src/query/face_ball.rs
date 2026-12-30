@@ -39,6 +39,12 @@ const OP: &str = "query::face_ball";
 pub const FLAT: f64 = 1e-3;
 /// Most pieces a face's borders are cut into; past them a piece keeps the distance it has.
 const MAX_CHORDS: usize = 1 << 16;
+/// Most pairs of a part of a line and a chord near it that [`FaceBall::beside`] looks at. Both
+/// grow with the chords, so a border of tens of thousands of them beside one line would take
+/// billions of pairs. A shorter line has fewer parts, and fewer chords near it.
+const MOST_LOOKS: usize = 1 << 24;
+/// How many chords are looked at between two polls of the caller's stop.
+const POLL: usize = 1 << 20;
 
 /// A piece of a border: its chord, and how far the piece may be from it.
 struct Chord {
@@ -91,26 +97,36 @@ impl FaceBall {
 
     /// A distance no border of the face is nearer `p` than; infinite for a face without one, and 0
     /// where nothing is known.
-    #[must_use]
-    pub fn room(&self, p: Point3) -> f64 {
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancelled status.
+    pub fn room(&self, k: &Kernel, p: Point3) -> Result<f64> {
         if self.open {
-            return 0.0;
+            return Ok(0.0);
         }
-        let near = self
-            .borders
-            .iter()
-            .map(|c| distance_to_segment(p, c.a, c.b) - c.off)
-            .fold(f64::INFINITY, f64::min);
-        near.max(0.0)
+        let mut near = f64::INFINITY;
+        for some in self.borders.chunks(POLL) {
+            k.check_cancelled(OP)?;
+            near = some
+                .iter()
+                .map(|c| distance_to_segment(p, c.a, c.b) - c.off)
+                .fold(near, f64::min);
+        }
+        Ok(near.max(0.0))
     }
 
     /// How far at most the points of the line from `centre - way` to `centre + way` are from the
-    /// face's borders; infinite where it is over `reach`, and for a `way` of no length.
-    #[must_use]
-    pub fn beside(&self, centre: Point3, way: Vec3, reach: f64) -> f64 {
+    /// face's borders; infinite where it is over `reach`, for a `way` of no length, and where it
+    /// would take more than [`MOST_LOOKS`], which a shorter `way` may not.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancelled status.
+    pub fn beside(&self, k: &Kernel, centre: Point3, way: Vec3, reach: f64) -> Result<f64> {
         let half = way.length();
         if !(half.is_finite() && half > 0.0) {
-            return f64::INFINITY;
+            return Ok(f64::INFINITY);
         }
         let along = way / half;
         let near: Vec<&Chord> = self
@@ -125,11 +141,20 @@ impl FaceBall {
                 cuts.push(t);
             }
         }
+        if cuts.len().saturating_mul(near.len()) > MOST_LOOKS {
+            return Ok(f64::INFINITY);
+        }
         cuts.sort_by(f64::total_cmp);
         let ends: Vec<Point3> = cuts.iter().map(|t| centre + along * *t).collect();
         let mut far: f64 = 0.0;
+        let mut looks = POLL;
         for w in ends.windows(2) {
             let [p, q] = w else { continue };
+            looks += near.len();
+            if looks >= POLL {
+                k.check_cancelled(OP)?;
+                looks = 0;
+            }
             let best = near
                 .iter()
                 .map(|c| {
@@ -139,10 +164,10 @@ impl FaceBall {
                 .fold(f64::INFINITY, f64::min);
             far = far.max(best);
             if far > reach {
-                return f64::INFINITY;
+                return Ok(f64::INFINITY);
             }
         }
-        far
+        Ok(far)
     }
 
     /// The most the normal's line turns between any two points of the surface that lie within
