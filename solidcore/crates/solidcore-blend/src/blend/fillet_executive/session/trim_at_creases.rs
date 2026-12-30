@@ -4734,15 +4734,19 @@ impl FilletSession<'_> {
                     )?,
                 };
                 // a wall the blend ends on whose own surface holds the blend's end, though the
-                // face stops short of it: continued as such a wall, where its own is refused
+                // face stops short of it: continued as such a wall, where its own is refused. Not a
+                // wall with a blended edge of its own (a slot's round end, its rim picked with the
+                // sides): the blend runs along that one, and is too large for it
                 if to_ends && matches!(outcome, ExtendOutcome::Refused(_)) {
                     let mut end_wall = None;
+                    let mut runs_along = false;
                     for &be in blended_edges {
+                        runs_along |= edge::faces(self.objects.target, be, None)?.contains(&f);
                         let walls = curved_end_walls(k, self.objects.target, be)?;
                         end_wall = end_wall
                             .or_else(|| walls.into_iter().find(|&(g, _)| g == f).map(|(_, w)| w));
                     }
-                    if let Some(wall) = end_wall {
+                    if let Some(wall) = end_wall.filter(|_| !runs_along) {
                         let continued = if runs_along_an_unpicked_edge(
                             k,
                             self.objects.target,

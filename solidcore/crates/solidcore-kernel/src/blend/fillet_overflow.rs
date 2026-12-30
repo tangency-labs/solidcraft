@@ -1036,6 +1036,9 @@ fn sides_on_one_line(
 /// the section of the two surfaces. Each with its end nearer `point`, which `point` lies past
 /// along the wall's axis, and the section from there to `point`. The edges at both sides of a
 /// notch in one flat face lie on one section; the nearest end is the one the wall runs on from.
+/// The wall runs on into the part, below its foot. Where the axis leaves the part through the flat
+/// face, at more than 45 degrees to it, the wall is open there: what ends it short of that face (the
+/// flat top of a leaning cutter) ends the blend too, and the wall does not run on.
 fn side_section_through(
     k: &Kernel,
     b: &Brep,
@@ -1083,6 +1086,10 @@ fn side_section_through(
         };
         let past = height(point) - height(foot_at);
         if past * (height(other) - height(foot_at)) >= 0.0 {
+            continue;
+        }
+        let (_, outward) = outward_plane(k, b, flat)?;
+        if outward.dot(axis * past.signum()) > std::f64::consts::FRAC_1_SQRT_2 {
             continue;
         }
         let d = point.distance(foot_at);

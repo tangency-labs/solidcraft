@@ -6788,6 +6788,113 @@ fn a_blend_ending_on_a_shallow_leaning_notch_ends_as_on_a_deep_one() {
     }
 }
 
+/// A blend that ends on a shallow leaning notch takes off what lies before the cutter, summed over
+/// the blend's section, each line along the edge ending where it meets the cutter run on past its
+/// foot. The cutter's flat top stands 1 mm above the bar's at the axis. In the first three parts it
+/// leans down into the bar beside the edge's end, and there the cut ends at the flat top, not at the
+/// wall carried on up through the bar's top. In the last two the notch's floor leans up through the
+/// bar's top, and the wall does run on there, below that floor.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_blend_ending_on_a_shallow_leaning_notch_ends_at_the_cutter_s_flat_top_too() {
+    all_fixes();
+    let (at, side, lines) = (40.0, 17.5, 400);
+    for (kind, r, [top, taper], depth, centre, [x, y]) in [
+        (
+            Blend::Round,
+            2.622,
+            [5.49, 0.054],
+            1.998,
+            0.369,
+            [-0.18, 0.155],
+        ),
+        (
+            Blend::Chamfer,
+            0.77,
+            [6.406, -0.264],
+            0.431,
+            -3.13,
+            [-0.068, 0.191],
+        ),
+        (
+            Blend::Round,
+            2.882,
+            [6.018, -0.043],
+            2.238,
+            2.17,
+            [-0.17, 0.07],
+        ),
+        (
+            Blend::Chamfer,
+            1.636,
+            [6.382, 0.276],
+            0.533,
+            -3.012,
+            [-0.068, -0.235],
+        ),
+        (
+            Blend::Round,
+            2.022,
+            [5.485, -0.493],
+            0.921,
+            0.453,
+            [0.12, -0.25],
+        ),
+    ] {
+        let label = format!("{kind:?} {r}, notch {top} by {depth} at {centre}");
+        let len = (x * x + y * y + 1.0_f64).sqrt();
+        let axis = [x / len, y / len, 1.0 / len];
+        let (foot, head) = (top - taper * depth, top + taper);
+        let notch = make_cone([0.0, 0.0, -depth], foot, head, depth + 1.0).unwrap();
+        let notch = placed(notch, [at, centre, side], axis);
+        let bar = make_box([0.0; 3], [57.5, side, side]).unwrap();
+        let b = with_tool(bar, notch, BooleanOp::Subtract);
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [22.0, 0.0, side]);
+        blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let got = before - b.volume(1e-12).unwrap();
+
+        // where the line `v` from the axis's foot across the edge, `down` below the top, meets the
+        // cutter: |q - s axis| = top + taper s with s = q . axis, at most 1
+        let meets = |v: f64, down: f64| {
+            let q = [-at, v, -down];
+            let (s0, s1) = (q[0] * axis[0] + q[1] * axis[1] + q[2] * axis[2], axis[0]);
+            let (r0, r1) = (top + taper * s0, taper * s1);
+            let a = 1.0 - s1 * s1 - r1 * r1;
+            let half = q[0] - s0 * s1 - r0 * r1;
+            let c = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] - s0 * s0 - r0 * r0;
+            let wall = (-half - (half * half - a * c).sqrt()) / a;
+            if s0 + s1 * wall > 1.0 {
+                (1.0 - s0) / s1
+            } else {
+                wall
+            }
+        };
+        let step = 1.0 / f64::from(lines);
+        let mut want = 0.0;
+        for i in 0..lines {
+            let t = (f64::from(i) + 0.5) * step;
+            let across = r * t * t;
+            let deep = if kind == Blend::Round {
+                r - r * t * (2.0 - t * t).sqrt()
+            } else {
+                r - across
+            };
+            for j in 0..lines {
+                let down = deep * (f64::from(j) + 0.5) * step;
+                want += meets(across - centre, down) * deep * step * 2.0 * r * t * step;
+            }
+        }
+        assert!(
+            (got - want).abs() < 5e-5 * want,
+            "{label}: took off {got}, not {want}"
+        );
+    }
+}
+
 /// SolidCraft #36046: beside a second notch narrower than the blend, the blend follows no wall and
 /// ends flat at both notches, instead of running on past the narrow one along an edge nobody
 /// picked. A 60 x 20 x 20 bar with a wide shallow notch of radius 6.65 about (12, 0) and a narrow

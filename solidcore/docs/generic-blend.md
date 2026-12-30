@@ -1507,10 +1507,15 @@ the flat faces beside it: lines where the axis lies in such a face, arcs of a hy
 where it does not. The wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
 blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
 any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
+A wall with a blended edge of its own is not one the blend ends on: a slot's round end, its rim picked
+with the slot's sides, is not continued, and a chamfer too large for it is refused. The wall runs on into
+the part, not out through the face its axis leaves by: what ends it short of that face, such as the flat
+top of a leaning cutter, ends the blend there.
 Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
 `a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor`,
 `a_blend_ending_on_a_conical_notch_off_the_front_follows_it_below_the_notch_s_floor`,
 `a_blend_ending_on_a_shallow_leaning_notch_ends_as_on_a_deep_one`,
+`a_blend_ending_on_a_shallow_leaning_notch_ends_at_the_cutter_s_flat_top_too`,
 `a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
