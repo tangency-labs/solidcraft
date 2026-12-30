@@ -62,8 +62,9 @@ const LEAST_SHARE: f64 = 0.1;
 /// `runs` with each stretch drawn once: what is left of a run before it in the list and lies within
 /// `reach` is taken out of a run. Seen from above, a tube's two rims lie on each other, sampled apart. A
 /// stretch shorter than a tenth of the run stays: there one curve leaves another along it, as an
-/// outline leaves a rim. A short rest goes only where a run before it lies within twice the reach: it
-/// is the seam between two lines a reach apart, no line of its own. `check` is asked before each run, and its error ends the work.
+/// outline leaves a rim. A short rest between two stretches that went goes too where a run before it
+/// lies within twice the reach: it is the seam between two lines a reach apart, no line of its own. A
+/// rest at an end of an open run stays, however short. `check` is asked before each run, and its error ends the work.
 pub(crate) fn drawn_once<E>(runs: &[Path], reach: f64, mut check: impl FnMut() -> Result<(), E>) -> Result<Vec<Vec<Path>>, E> {
     let line = |a: Vec2, b: Vec2| Line { a, b, hidden: false, owner: None, covered: false, depth: 0. };
     let mut lines = Vec::new();
@@ -128,11 +129,18 @@ pub(crate) fn drawn_once<E>(runs: &[Path], reach: f64, mut check: impl FnMut() -
             longest.push(most);
         }
         end(&mut left, &mut parts, run.hidden);
+        // A round run's ends meet, so what is left at either lies between two stretches as well.
+        let round = length > 4. * reach && run.points.first().zip(run.points.last()).is_some_and(|(a, b)| a.dist(*b) <= reach);
+        let starts_left = !round && gone.first().is_some_and(|(lo, _)| *lo > 0.);
+        let ends_left = !round && gone.last().is_some_and(|(_, hi)| *hi < length);
+        let last = parts.len().saturating_sub(1);
         let own: Vec<bool> = parts
             .iter()
-            .map(|part| {
+            .enumerate()
+            .map(|(i, part)| {
                 let (long, mut near) = (run_length(part), 0.);
-                if long <= 4. * reach {
+                let between = !(starts_left && i == 0 || ends_left && i == last);
+                if between && long <= 4. * reach {
                     for w in part.points.windows(2) {
                         let drawn = wide.drawn(w[0], w[1], &lines, &mut seen, stamp, |i, _| i < before && drawn_still.get(i) == Some(&true));
                         stamp += 1;
@@ -481,6 +489,15 @@ mod tests {
         let once = |runs: &[Path]| drawn_once(runs, 0.015, || Ok::<(), ()>(())).unwrap();
         let tail = once(&[path(&[(0., 0.), (10., 0.)], false), path(&[(9., 0.005), (10.05, 0.005)], false)]);
         assert!((length(&tail[1]) - (0.05 - 2e-4_f64.sqrt())).abs() < 1e-6, "{tail:?}");
+        // Shorter still, and near the first line's end: at (10.025, 0.005) it is drawn by nothing.
+        for flip in [false, true] {
+            let mut second = [(9., 0.005), (10.025, 0.005)];
+            if flip {
+                second.reverse();
+            }
+            let tail = once(&[path(&[(0., 0.), (10., 0.)], false), path(&second, false)]);
+            assert!((length(&tail[1]) - (0.025 - 2e-4_f64.sqrt())).abs() < 1e-6, "{tail:?}");
+        }
         let seam = once(&[path(&[(0., 0.), (10., 0.)], false), path(&[(10.04, 0.), (20., 0.)], false), path(&[(0., 0.), (20., 0.)], false)]);
         assert!(seam[2].is_empty(), "{seam:?}");
     }
