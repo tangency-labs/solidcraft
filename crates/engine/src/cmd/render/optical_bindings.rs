@@ -24,8 +24,10 @@ fn resolve_each<T>(
     let mut result = Vec::new();
     result.try_reserve_exact(bindings.len()).map_err(|_| bad(command, "optical request allocation failed"))?;
     for binding in bindings.iter() {
-        let name = identities.get(&binding.target).ok_or_else(|| bad(command, "saved optical target changed; explicit rebinding required"))?;
-        let index = visible.get(name.as_str()).ok_or_else(|| bad(command, "saved optical target is hidden or absent"))?;
+        let name = identities
+            .get(&binding.target)
+            .ok_or_else(|| super::stale_target(command, "optical", &binding.target, "changed; explicit rebinding required"))?;
+        let index = visible.get(name.as_str()).ok_or_else(|| super::stale_target(command, "optical", &binding.target, "is hidden or absent"))?;
         result.push(convert(*index, name, binding.optics)?);
     }
     Ok(result)
