@@ -1263,6 +1263,20 @@ fn a_hole_on_the_edge_of_a_slanted_face_still_opens_the_whole_face() {
     assert!(!solid_at(&s, Vec3::new(18.0, 9.0, 20.0)), "the flat side is not drilled");
 }
 
+/// A hole that comes out on the edge between a flat and a slanted face opens all of the slanted one
+/// (#44742 changes only where a hole goes in).
+#[test]
+fn a_hole_out_through_the_edge_of_a_slanted_face_opens_the_whole_face() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"})).unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 10], [0, 10]], "closed": true})).unwrap();
+    run(&mut s, "sketch.finish", json!({})).unwrap();
+    run(&mut s, "solid.extrude", json!({"distance": 40, "body_name": "Part"})).unwrap();
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 20], "direction": [0, 1, 0], "diameter": 8, "depth": 10})).unwrap();
+    assert!(!solid_at(&s, Vec3::new(18.0, 9.0, 20.0)), "the hole is drilled");
+    assert!(!solid_at(&s, Vec3::new(23.0, 12.0, 20.0)), "a wedge of the slanted face is left across the exit");
+}
+
 /// #10695: a counterbore wider than the bore it is drilled from the floor of stops at that floor:
 /// the bore's wall above it stays as it was.
 #[test]

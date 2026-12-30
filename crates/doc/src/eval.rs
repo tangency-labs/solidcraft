@@ -24001,7 +24001,7 @@ const RUN_ON_CLEAR: f64 = 0.2;
 /// away may lie across the column there; cut out of the tools, it carried its edges, and the loose
 /// tolerances of an imported part with them, into the body the hole cuts, and the cut was refused.
 fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64, cut: &[String]) -> (f64, Vec<(Body, f64)>) {
-    hole_run_on_clearing(st, plane, reach, top, 0.0, cut)
+    hole_run_on_clearing(st, plane, reach, top, 0.0, cut, false)
 }
 
 /// [`hole_run_on`] when the entry face itself already rises `rise` above `plane` within `reach`:
@@ -24009,7 +24009,9 @@ fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64, cut: &[Stri
 /// `rise + (lowest - rise) / 2.0` (preserving clearance over the entire entry rise), and nearer
 /// overhanging material is returned to be cut out of the tools. When `piece` touches the entry
 /// point `o` inside `b`, only disconnected overhanging lumps of `b` inside the column are kept.
-fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, rise: f64, cut: &[String]) -> (f64, Vec<(Body, f64)>) {
+/// `entry`: `plane` is where the hole goes in, not where it comes out. Only there is a wall standing
+/// on the edge the hole is centred on left whole (#44742).
+fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, rise: f64, cut: &[String], entry: bool) -> (f64, Vec<(Body, f64)>) {
     // Build the exact column once, only if a body might rise above the entry plane.
     let clearance = std::cell::OnceCell::new();
     let (o, n, x) = (plane.origin, plane.normal(), plane.x);
@@ -24105,7 +24107,8 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
                 }
                 // On a face square to the axis nothing of the face itself rises: a wall standing on
                 // the edge the hole is centred on is left whole, as beside any other hole.
-                if rise <= slack && !entry_lumps.is_empty() && solidcraft_feature_holes::entry_rise_body::enters_square(&b.body, o, n, reach, slack) {
+                if entry && rise <= slack && !entry_lumps.is_empty() && solidcraft_feature_holes::entry_rise_body::enters_square(&b.body, o, n, slack)
+                {
                     pieces.append(&mut entry_lumps);
                 }
                 for lump in entry_lumps {
@@ -24299,7 +24302,7 @@ fn hole_reach(
     } else {
         let rise = if inside { 0.0 } else { entry_face_rise(st, position, &plane, wide) };
         let column_top = top + rise;
-        let (top, above) = hole_run_on_clearing(st, &plane, wide, column_top, rise, cut);
+        let (top, above) = hole_run_on_clearing(st, &plane, wide, column_top, rise, cut, true);
         (column_top, rise, top, above)
     };
     let bottom = match (depth, from_position) {
@@ -24342,7 +24345,7 @@ fn hole_reach(
             let rise = entry_face_rise(st, &at(bottom), &exit, r);
             let comes_back = rise > 0.0 && !hole_run_on(st, &exit, r, rise, cut).1.is_empty();
             (!comes_back)
-                .then(|| hole_run_on_clearing(st, &exit, r, past + rise, rise, cut))
+                .then(|| hole_run_on_clearing(st, &exit, r, past + rise, rise, cut, false))
                 .and_then(clear)
                 .or_else(|| clear(hole_run_on(st, &exit, r, past, cut)))
                 .unwrap_or(bottom)
@@ -24379,7 +24382,7 @@ fn hole_reach(
             // As at the entry: clear of a slanted or curved exit face, and never into what lies beyond it.
             let far_rise = entry_face_rise(st, &exit_at, &exit_plane, wide);
             let column = (size * 0.01).max(0.1) + far_rise;
-            let (top, above) = hole_run_on_clearing(st, &exit_plane, wide, column, far_rise, cut);
+            let (top, above) = hole_run_on_clearing(st, &exit_plane, wide, column, far_rise, cut, false);
             Some(FarReach { exit, top, rise: far_rise, above })
         }
         _ => None,

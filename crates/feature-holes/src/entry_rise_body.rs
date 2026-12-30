@@ -173,16 +173,15 @@ fn curved_entry_rise(
 }
 
 /// Whether `body` has a flat face square to the hole axis (facing `normal`) that holds `position`
-/// within `tol`, on its edge included, and rises no more than `tol` within `reach` of the axis.
-/// Material rising from the entry point is then a wall that stands there, never the face's own
-/// rise: one leaning 1e-5 rad already rises 0.00004 mm across a hole of radius 4 (#17873).
+/// within `tol`, on its edge included. Square is as exact as directions are kept: a face leaning
+/// only 1e-5 rad has a rise of its own across the hole (#17873), and that is no wall.
 #[must_use]
-pub fn enters_square(body: &Body, position: Vec3, normal: Vec3, reach: f64, tol: f64) -> bool {
+pub fn enters_square(body: &Body, position: Vec3, normal: Vec3, tol: f64) -> bool {
     let near = body.faces_near(position, tol);
     (0..body.face_count()).filter(|&face| near.as_ref().and_then(|n| n.get(face)).is_none_or(|near| *near)).any(|face| {
         body.planar_face(face).is_some_and(|plane| {
             let facing = plane.normal();
-            facing.dot(normal) > 0.0 && facing.cross(normal).length() * reach <= tol
+            facing.dot(normal) > 0.0 && facing.cross(normal).length() <= 1e-9
         }) && matches!(body.point_lies_on_face(face, position, tol), Ok(Some(_)))
     })
 }
