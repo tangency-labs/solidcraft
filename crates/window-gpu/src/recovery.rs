@@ -14,6 +14,7 @@
 //! chain busy-waits in the driver and never returns (#9044). They are waited for
 //! [`SURFACE_RELEASE`]; when that runs out, the app closes and starts again as it did before.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use egui::TextureId;
@@ -75,14 +76,18 @@ pub struct Request {
 /// The app's way to ask the runner for a new device (any thread); the runner takes the request
 /// between frames.
 #[derive(Clone, Default)]
-pub struct DeviceReset(Arc<Mutex<Option<Request>>>);
+pub struct DeviceReset {
+    request: Arc<Mutex<Option<Request>>>,
+    /// The painter can't draw on the device any more, though wgpu doesn't count it as lost.
+    unusable: Arc<AtomicBool>,
+}
 
 impl DeviceReset {
     /// Ask for a new device, made with `config` (`None`: as before). A later request before the
     /// runner takes it replaces an earlier one, except that the software renderer once asked for
     /// stays asked for.
     pub fn request(&self, config: Option<WgpuConfiguration>, fallback: Option<WgpuConfiguration>) {
-        if let Ok(mut pending) = self.0.lock() {
+        if let Ok(mut pending) = self.request.lock() {
             let keep = pending.as_ref().is_some_and(|p| p.config.is_some()) && config.is_none();
             if !keep {
                 *pending = Some(Request { config, fallback });
@@ -90,14 +95,25 @@ impl DeviceReset {
         }
     }
 
+    /// The painter's word that no frame can be drawn on the device any more though it isn't lost.
+    pub(crate) fn mark_unusable(&self) {
+        self.unusable.store(true, Ordering::Release);
+    }
+
+    /// Whether the painter said so ([`Self::mark_unusable`]) since this was last asked: the app
+    /// then takes the device for lost.
+    pub fn take_unusable(&self) -> bool {
+        self.unusable.swap(false, Ordering::AcqRel)
+    }
+
     /// The request to act on now, if there is one.
     pub fn take(&self) -> Option<Request> {
-        self.0.lock().ok().and_then(|mut pending| pending.take())
+        self.request.lock().ok().and_then(|mut pending| pending.take())
     }
 
     /// A request is waiting.
     pub fn pending(&self) -> bool {
-        self.0.lock().is_ok_and(|pending| pending.is_some())
+        self.request.lock().is_ok_and(|pending| pending.is_some())
     }
 }
 
@@ -299,24 +315,38 @@ mod tests {
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         assert!(
-            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_some(),
+            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen, &Default::default()).is_some(),
             "a working device uploads"
         );
         device.destroy();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         // egui-wgpu gets no staging buffer on it and panics (renderer.rs, as reported): caught.
-        assert!(crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_none());
+        assert!(crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen, &Default::default()).is_none());
     }
 
     /// #42766: a buffer of the UI that couldn't be made larger (here past the device's limit, for a
     /// user when graphics memory runs out) stays unusable, and the renderer doesn't make it again:
-    /// the smallest frame fails too, on a device that isn't lost. It is given up then, so its lost
-    /// callback tells the app, which asks for a new one. Needs a graphics adapter; skipped without.
+    /// the smallest frame fails too, on a device that isn't lost. The app is told, and asks for a
+    /// new one. Another panic while the frame is prepared says nothing of the device. Needs a
+    /// graphics adapter; skipped without.
     #[test]
-    fn a_device_whose_ui_buffers_cannot_grow_is_given_up() {
+    fn a_device_whose_ui_buffers_cannot_grow_is_reported_unusable() {
         use crate::wgpu;
         use egui::epaint::{ClippedPrimitive, Mesh, Primitive, Rect, pos2};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Panics;
+        impl egui_wgpu::CallbackTrait for Panics {
+            fn prepare(
+                &self,
+                _: &wgpu::Device,
+                _: &wgpu::Queue,
+                _: &egui_wgpu::ScreenDescriptor,
+                _: &mut wgpu::CommandEncoder,
+                _: &mut egui_wgpu::CallbackResources,
+            ) -> Vec<wgpu::CommandBuffer> {
+                panic!("a bug in a picture")
+            }
+            fn paint(&self, _: egui::PaintCallbackInfo, _: &mut wgpu::RenderPass<'static>, _: &egui_wgpu::CallbackResources) {}
+        }
         let instance = wgpu::Instance::default();
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no graphics adapter: skipped");
@@ -342,16 +372,22 @@ mod tests {
         mesh.add_colored_rect(Rect::from_min_max(pos2(0.0, 0.0), pos2(10.0, 10.0)), Color32::RED);
         let frame = |rects: usize| vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh.clone()) }; rects];
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 };
-        let mut upload = |rects: usize| {
+        let reset = DeviceReset::default();
+        let mut upload = |primitives: Vec<ClippedPrimitive>| {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &frame(rects), &screen).is_some()
+            crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen, &reset).is_some()
         };
-        assert!(upload(4), "a small frame uploads");
-        assert!(!lost.load(Ordering::Acquire));
+        assert!(upload(frame(4)), "a small frame uploads");
+        let callback = egui_wgpu::Callback::new_paint_callback(Rect::EVERYTHING, Panics);
+        assert!(!upload(vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Callback(callback) }]));
+        assert!(!reset.take_unusable(), "another panic: the next frame may well be drawn");
+        assert!(upload(frame(4)), "as it is");
         // 300 rectangles: 24,000 bytes of vertices, for which 40,960 are asked.
-        assert!(!upload(300), "the larger buffer is refused");
-        assert!(!upload(4), "and the small frame fails from then on");
-        assert!(lost.load(Ordering::Acquire), "the app is told, so it makes a new device");
+        assert!(!upload(frame(300)), "the larger buffer is refused");
+        assert!(reset.take_unusable(), "the app is told, so it asks for a new device");
+        assert!(!upload(frame(4)), "the small frame fails from then on");
+        assert!(reset.clone().take_unusable() && !reset.take_unusable(), "told again, and once each time");
+        assert!(!lost.load(Ordering::Acquire), "wgpu doesn't count it as lost");
         eprintln!("ran on {:?}", adapter.get_info().name);
     }
 

@@ -56,6 +56,14 @@ pub fn is_out_of_memory(reason: Option<&str>) -> bool {
         || normalized.contains("out_of_host_memory")
 }
 
+/// Why a device whose window buffers can't be filled any more is taken for lost (#42766). A buffer
+/// is refused when memory runs out, and once the app is `up` that is said, so the loss isn't laid
+/// on the driver. While the app is starting it isn't: a start after an out-of-memory loss goes to
+/// the same graphics card again each time, and this could go on without an end.
+pub fn unusable(up: bool) -> &'static str {
+    if up { "Out of memory: a buffer of the window could not be made" } else { "A buffer of the window could not be made" }
+}
+
 /// Whether a restarted launch followed an out-of-memory loss, preferring the parent's
 /// untruncated classification ([`OOM_ENV`]) and falling back to [`is_out_of_memory`] on
 /// [`REASON_ENV`].
@@ -217,6 +225,15 @@ mod tests {
         let note = super::note(false, false, None, Some("Bracket: autosave is off"));
         assert!(note.contains("Some unsaved changes couldn't be kept for recovery (Bracket: autosave is off)."), "{note}");
         assert!(!note.contains("were kept"), "{note}");
+    }
+
+    /// A device given up in a running app doesn't make the next launch draw in software; one given
+    /// up while starting counts as a failed start (#42766).
+    #[test]
+    fn a_device_given_up_counts_as_out_of_memory_only_once_the_app_is_up() {
+        assert!(super::is_out_of_memory(Some(super::unusable(true))));
+        assert!(!super::restart_on_software(true, false, Some(super::unusable(true))));
+        assert!(super::restart_on_software(true, false, Some(super::unusable(false))));
     }
 
     /// Out-of-memory device losses are recognized across driver/wgpu phrasings, never force
