@@ -6225,6 +6225,45 @@ mod tests {
         assert_eq!(settled(&a), [vec![], vec![2.0, 6.0, 10.0]], "{:?}", a.pairs);
     }
 
+    /// The same tube with 10 mm walls: they cover two thirds of the pairs across it.
+    #[test]
+    fn a_thick_square_tubes_walls_are_clear_too() {
+        let tube = less(&cuboid([0.0, 0.0, 0.0], [300.0, 60.0, 60.0]), &cuboid([-1.0, 10.0, 10.0], [301.0, 50.0, 50.0]));
+        let a = analyze(&tube, &opts(probe_max_thickness(&tube))).unwrap();
+        assert_eq!(settled(&a), [vec![10.0; 4], vec![60.0; 2]], "{:?}", a.pairs);
+    }
+
+    /// A 72 x 72 x 6 void in the middle of a 100 x 100 x 10 plate: its 2 mm skins cover 5184 of
+    /// 10000 mm², and the solid rim nearly as much. Two loose skins are not the whole of it.
+    #[test]
+    fn the_skins_of_a_void_inside_a_wide_rim_still_compete_with_the_plate() {
+        let plate = less(&cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]), &cuboid([14.0, 14.0, 2.0], [86.0, 86.0, 8.0]));
+        let a = analyze(&plate, &opts(12.0)).unwrap();
+        assert_eq!(settled(&a), [vec![], vec![2.0, 2.0, 10.0]], "{:?}", a.pairs);
+    }
+
+    /// A pad on a 100 x 100 x 2 plate, 3 high: the plate's pair is filled over the pad's foot, where
+    /// the material goes on. That is no hollow, however large the pad.
+    #[test]
+    fn a_plate_still_competes_with_the_pad_on_it() {
+        for (lo, hi) in [(25.0, 75.0), (2.0, 98.0)] {
+            let plate = cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 2.0]);
+            let a = analyze(&union(&plate, &cuboid([lo, lo, 2.0], [hi, hi, 5.0])), &opts(8.0)).unwrap();
+            assert_eq!(settled(&a), [vec![], vec![2.0, 5.0]], "{lo}: {:?}", a.pairs);
+        }
+    }
+
+    /// A closed channel round a solid core in a 100 x 100 x 10 plate, 80 x 80 outside and 60 x 60
+    /// inside: the skins over it are filled over the core, and hide a hollow over 2800 of the plate's
+    /// 10000 mm² only.
+    #[test]
+    fn the_skins_over_a_channel_round_a_solid_core_still_compete_with_the_plate() {
+        let ring = less(&cuboid([10.0, 10.0, 2.0], [90.0, 90.0, 8.0]), &cuboid([20.0, 20.0, 1.0], [80.0, 80.0, 9.0]));
+        let a = analyze(&less(&cuboid([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]), &ring), &opts(12.0)).unwrap();
+        // The plate, and its four sides 10 from the channel's.
+        assert_eq!(settled(&a), [vec![], [vec![2.0; 2], vec![10.0; 5]].concat()], "{:?}", a.pairs);
+    }
+
     /// A 50 x 50 pocket in a 60 x 60 x 10 plate, its floor 2 mm thick: open on one side, so the
     /// plate's pair crosses no hollow there. Which of the two to build stays a decision, though the
     /// floor covers more than half of the plate.
