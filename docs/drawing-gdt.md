@@ -103,8 +103,50 @@ not be found. Each rule also names the standards it is used for, today ISO and A
 standard it doesn't name, it answers `unchecked` too, so another family can be added rule
 by rule. The five follow from the shapes alone and quote no clause of a standard.
 
+`annotation.check` also names a plane on a face as `turned_part` when a version before the plane's sketch kept where
+its part stood (`plane_placement`) saved it on a part standing turned. Its dimensions can measure wrong
+lengths. They are not changed: make the plane and its dimensions again.
+
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
+
+## Flatness checks on the model
+
+For flatness on a face, `annotation.frame.add` and `annotation.frame.edit` take
+`filters` on the requirement. Each entry names its owner, the controlled feature
+or the tolerance. The native subset accepts one Gaussian declaration per owner.
+For example, the following condition has a cut-off of 0.8 mm.
+
+```json
+{"filters":[{"owner":"tolerance","kind":"gaussian","parameters":[{"um":800}]}]}
+```
+
+The first parameter is a positive length in mm or µm (`mm` or `um`). Further
+parameters keep their order and may also be positive integer counts (`count`).
+There are at most eight parameters. A count never equals a length. An empty
+list removes the conditions. A frame without a filter has no implied cut-off.
+When changing the controlled face, explicitly replace or clear any feature
+filter. A tolerance filter belongs to the frame and follows it.
+
+Supply points already filtered and aligned, and declare the filters used in
+`applied_filters` on `annotation.zone.check`. The point checker does no
+filtering. It compares each owner's parameters in order after converting
+lengths to mm. The two owners can be supplied in either order.
+A missing or different declaration makes the verdict undecided with reason
+`filter_mismatch`. The command remains read-only.
+
+`annotation.zone.save_check` takes the same inputs for a flatness frame at
+its own placement. It saves a decided result with its face, standard, cut-off,
+tolerance, point count, uncertainty and width. A frame holds up to 100 checks.
+`annotation.frame.inspect` and `annotation.list` return them in `record.checks`.
+In the same order, `inspection.checks` says `matches_requirement` or
+`historical`. This compares the requirement only. It does not certify the
+part or remeasure it after a geometry change. A camera or leader move leaves
+the requirement unchanged. Undo restores the previous definition.
+
+STEP export reports a filtered frame in `not_written` so that an unfiltered
+tolerance cannot stand in for it. Filter exchange and surface texture are
+separate from these native checks.
 
 ## Geometry and text
 

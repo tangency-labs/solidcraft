@@ -55,7 +55,7 @@ impl Loader {
             // Only a content-named release can reuse disk entries across visits.
             let build = web_sys::window()
                 .and_then(|w| w.document())
-                .and_then(|d| d.query_selector("link[rel='preload'][href$='_bg.wasm']").ok().flatten())
+                .and_then(|d| d.query_selector("link[rel='solidcraft-wasm'][href$='_bg.wasm']").ok().flatten())
                 .and_then(|e| e.get_attribute("href"))
                 .filter(|s| persist && s.contains("solidcraft-web-"));
             self.0 = Some(Open { serial, world, queue, port: None, ready: false, pending: None, build, slot: 0, cached: false, since: now });

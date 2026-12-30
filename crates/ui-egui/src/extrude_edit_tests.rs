@@ -662,7 +662,7 @@ fn from_object_start_can_be_explicitly_changed_to_profile_plane() {
 fn explicit_reverse_keeps_original_expression_and_parameter_sign() {
     let mut h = make(json!({"distance":"10"}));
     open(&mut h);
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.step(&json!({"widget":"OK"})).unwrap();
     assert_eq!(extent(&h).distance, "10");
     assert_eq!(extent(&h).direction, solidcraft_engine::doc::Direction::Negative);
@@ -1139,14 +1139,14 @@ fn two_sides_with_all_shows_distance_2_and_reverse_swaps_the_sides() {
     assert!((depth(&h) - 13.0).abs() < 0.05, "{}", depth(&h));
     open(&mut h);
     assert!(h.widget("Distance 2").is_some(), "Two Sides with All shows the second side's distance");
-    assert!(h.widget("Reverse Direction").is_some(), "Two Sides offers Reverse");
+    assert!(h.widget("Reverse direction").is_some(), "Two Sides offers Reverse");
     // The first side's arrow goes up (through all) and the second's down, either side of the
     // hole's centre on screen; Reverse swaps them.
     let centre = h.at(&json!({"world":[10,10,0]})).unwrap()[1] as f32;
     let tips = || (crate::scenario::handle_at("arrow").unwrap().y - centre, crate::scenario::handle_at("arrow2").unwrap().y - centre);
     let (first, second) = tips();
     assert!(first < 0.0 && second > 0.0, "the first side's arrow is above the sketch, the second's below: {first} {second}");
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.frames(2);
     let (first, second) = tips();
     assert!(first > 0.0 && second < 0.0, "reversed, the first side's arrow is below, the second's above: {first} {second}");
@@ -1292,6 +1292,31 @@ fn a_click_on_the_base_dot_keeps_the_sides() {
             }
         }
         assert_eq!(dialog_sides(&h), before, "{params}");
+    }
+}
+
+/// With the arrows at 200 % (#38924), a press beside the base dot, past its usual reach and the
+/// arrow's (6 points each) but inside both larger ones (12), takes one of the two, on every side.
+#[test]
+fn a_press_beside_the_larger_base_dot_takes_the_dot_or_the_arrow() {
+    for offset in [egui::vec2(8.0, 8.0), egui::vec2(8.0, -8.0), egui::vec2(-8.0, 8.0), egui::vec2(-8.0, -8.0)] {
+        for (scale, taken) in [(1.0, false), (2.0, true)] {
+            let mut h = make(json!({"distance":"10 mm"}));
+            h.app.preferences.drag_arrow_scale = scale;
+            open(&mut h);
+            let at = crate::scenario::handle_at("base_dot").expect("the base dot") + offset;
+            h.app.synthetic.push(egui::Event::PointerMoved(at));
+            h.frames(2);
+            h.app.synthetic.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: h.app.synthetic_mods,
+            });
+            h.frames(2);
+            let held = ["sc_base_dot", "sc_manipulator"].map(|id| h.ctx.is_being_dragged(egui::Id::unique(id)));
+            assert_eq!(held.contains(&true), taken, "at {scale}, {offset:?} from the dot: {held:?}");
+        }
     }
 }
 
@@ -1510,7 +1535,7 @@ fn two_sides_second_side_has_its_own_extent_type() {
         params.as_object_mut().unwrap().extend(second.as_object().unwrap().clone());
         let mut h = make_in(h, params);
         open(&mut h);
-        assert!(h.widget("Extent Type 2").is_some(), "the second side's Extent Type row");
+        assert!(h.widget("Extent type 2").is_some(), "the second side's Extent Type row");
         let d = h.app.dialog.as_ref().unwrap();
         let crate::dialogs::Kind::Extrude { all2: shown_all2, .. } = &d.kind else { panic!("extrude") };
         assert_eq!(*shown_all2, all2);
@@ -1538,8 +1563,8 @@ fn taper_angle_2_is_hidden_and_not_sent_for_an_all_or_to_object_second_side() {
         open(&mut h);
         h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
         h.frames(2);
-        assert!(h.widget("Taper Angle").is_some(), "{second}: the first side's taper row stays");
-        assert!(h.widget("ui.taper_angle_2").is_none() && h.widget("Taper Angle 2").is_none(), "{second}: Taper Angle 2 is hidden");
+        assert!(h.widget("Taper angle").is_some(), "{second}: the first side's taper row stays");
+        assert!(h.widget("ui.taper_angle_2").is_none() && h.widget("Taper angle 2").is_none(), "{second}: Taper Angle 2 is hidden");
         let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { taper2, .. }, .. }) = &mut h.app.dialog else { panic!("extrude") };
         *taper2 = "3 deg".into();
         let (_, p) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
@@ -3318,12 +3343,12 @@ fn view_box_texts(h: &Harness) -> Vec<String> {
 fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     let mut h = new_extrude_over_a_box();
     let texts = view_box_texts(&h);
-    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper angle"), "{texts:?}");
     drag_taper(&mut h);
     let dragged = taper(&h).unwrap();
     assert_ne!(dragged, "0 deg", "the drag tilts the walls");
     let texts = view_box_texts(&h);
-    assert!(texts.iter().any(|t| t == "Taper Angle") && texts.contains(&dragged), "the box shows the taper: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Taper angle") && texts.contains(&dragged), "the box shows the taper: {texts:?}");
     // Typed into the box, the angle goes to the window's Taper Angle.
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard");
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
@@ -3341,8 +3366,49 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     h.frames(3);
     assert_ne!(distance(&h), before, "the arrow drag changes the distance");
     let texts = view_box_texts(&h);
-    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper angle"), "{texts:?}");
     assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
+}
+
+#[test]
+fn rib_depth_handle_preserves_width_sketch_and_cancel() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":40,"width":20,"height":3,"body_name":"Base"})).unwrap();
+        // Both midpoint rays hit, but only the plate below supports the entire path.
+        h.app.run("solid.box", json!({"corner":[19,8,18],"length":2,"width":4,"height":2,"body_name":"Top"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":15,"name":"Route"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(4);
+        let before = h.app.session.doc.to_json();
+        let sketch = h.app.session.doc.features.last().unwrap().id;
+        for cancel in [true, false] {
+            h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "line".into(), sketch: Some(sketch) }];
+            h.app.start(command);
+            let crate::dialogs::Kind::Rib { direction, depth, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("{command}") };
+            *direction = 1;
+            *depth = "8 mm".into();
+            h.frames(6);
+            assert!(crate::scenario::handle_at("thickness").is_some());
+            h.step(&json!({"drag":[{"handle":"depth"},{"world":[20,10,3]}]})).unwrap();
+            let d = h.app.dialog.as_ref().unwrap();
+            let crate::dialogs::Kind::Rib { thickness, depth, .. } = &d.kind else { panic!("{command}") };
+            let mm = |v: &str| crate::length_input::eval(&h.app.session.doc, v, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+            assert_eq!((mm(thickness), mm(depth)), (2., 12.), "{command}");
+            assert_eq!(h.app.session.doc.to_json(), before);
+            if cancel {
+                h.step(&json!({"key":"Escape"})).unwrap();
+            } else {
+                h.step(&json!({"widget":"OK"})).unwrap();
+                assert!((volume(&h, "Base") - (40. * 20. * 3. + 30. * 2. * 12.)).abs() < 1e-6);
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            assert!(h.app.dialog.is_none());
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
 }
 
 /// #31409: Rib and Web take a name as they are made, from a sketch curve selected before the
@@ -3435,7 +3501,7 @@ fn another_button_on_the_taper_handle_leaves_the_view_box_on_distance() {
         h.step(&json!({"click": [at.x, at.y], "button": button})).unwrap();
         h.frames(3);
         let texts = view_box_texts(&h);
-        assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper Angle"), "{button}: {texts:?}");
+        assert!(texts.iter().any(|t| t == "Distance") && !texts.iter().any(|t| t == "Taper angle"), "{button}: {texts:?}");
         assert_eq!(taper(&h), before, "{button}: the angle is left alone");
     }
 }
