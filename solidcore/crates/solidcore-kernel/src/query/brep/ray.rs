@@ -19,6 +19,7 @@
 //! open mid-edit.
 
 mod live;
+pub(super) use live::solve_with_ray_faces;
 pub use live::{
     solve_mutable_brep_point, solve_mutable_brep_point_kept, solve_mutable_ray, KeptFaceCaches,
 };

@@ -1,1 +1,0 @@
-boolean: a solid that closes to nothing at an edge, two of its faces leaving it together, comes out the right way round, not inside out (#41734)
