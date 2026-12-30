@@ -3082,6 +3082,51 @@ fn schema_titles_and_descriptions_reach_grouped_menus_and_dialogs() {
     assert_eq!(app.plugin_menu.dialog().unwrap().entry, "spur");
 }
 
+/// A declared group's button can be taken off the Model tab and put back from the Plugins menu, as
+/// a command's can (#44261): the group and its commands stay in the menu, the choice is saved, and it
+/// stays with the group when the plugin lists another one before it.
+#[test]
+fn a_declared_ribbon_group_can_be_unpinned_and_keeps_its_menu() {
+    fn pin(app: &SolveApp) -> crate::ui_kit::Item {
+        let menu = ribbon_pin_rows(app);
+        let group = menu.iter().flat_map(|row| &row.children).find(|row| row.label == "Gears").expect("the group stays in the menu");
+        assert_eq!(group.children.len(), 2, "with its commands");
+        assert!(group.children.iter().all(|row| row.secondary.is_none()), "a command in a group has no button to pin");
+        (**group.secondary.as_ref().expect("the group's row has a pin")).clone()
+    }
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.plugin_menu.listed = vec![grouped_gears()];
+    let gears = "plugin_group:gears:Gears";
+    let first = pin(&app);
+    assert_eq!((first.id.as_str(), first.checked, first.keep_open), ("plugin_pin:plugin_group:gears:Gears", Some(true), true));
+    assert!(choose_pin(&mut app, &first.id));
+    assert!(!app.toolbar_custom.plugin_pinned(gears));
+    assert!(app.toolbar_custom.plugin_pinned("plugin_entry:gears:inspect"), "the other button stays");
+    assert_eq!(pin(&app).checked, Some(false));
+
+    // Saved with the toolbar, and still this group's after an update puts another before it.
+    let mut restored = crate::toolbar_custom::ToolbarCustom::default();
+    restored.load(&app.toolbar_custom.prefs());
+    app.toolbar_custom = restored;
+    app.plugin_menu.listed[0].ribbon_groups =
+        serde_json::from_value(json!([{"label":"Checks","entries":["inspect"]},{"label":"Gears","entries":["bevel","spur"]}])).unwrap();
+    let shown = |app: &SolveApp| -> Vec<String> {
+        let shown = |b: &RibbonButton| b.pin.as_deref().is_none_or(|pin| app.toolbar_custom.plugin_pinned(pin));
+        ribbon_buttons(app).into_iter().filter(shown).map(|b| b.label).collect()
+    };
+    assert_eq!(shown(&app), ["Checks"]);
+    let again = pin(&app);
+    assert!(choose_pin(&mut app, &again.id));
+    assert_eq!(shown(&app), ["Checks", "Gears"]);
+    assert!(app.toolbar_custom.prefs().get("plugin_unpinned").is_none(), "nothing is left in the settings");
+
+    // The longest label a plugin may give, in a script of four bytes a character.
+    app.plugin_menu.listed[0].ribbon_groups[1].label = "𝔤".repeat(80);
+    let long = ribbon_buttons(&app)[1].pin.clone().unwrap();
+    assert!(choose_pin(&mut app, &format!("plugin_pin:{long}")) && !app.toolbar_custom.plugin_pinned(&long));
+    assert!(choose_pin(&mut app, "plugin_pin:plugin_group:gears:Gone") && app.toolbar_custom.plugin_pinned("plugin_group:gears:Gone"));
+}
+
 #[test]
 fn declared_ribbon_group_replaces_only_its_entries_and_lists_them_in_order() {
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());

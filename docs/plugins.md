@@ -559,7 +559,10 @@ This gives one **Gears** ribbon button with a drop-down listing `spur`, `bevel` 
 that order, and an individual button for `inspect`. Clicking either the button or its arrow opens
 the menu; choosing an entry opens its usual input dialog. Opening the menu runs no plugin code.
 Menu rows use each entry's usual title and icon. Entries that a user pinned individually to the
-ribbon keep their own button as well as their place in the group menu.
+ribbon keep their own button as well as their place in the group menu. The user can take the
+group's button off the ribbon with the pin beside the group in the Plugins menu, or in Customize
+Toolbar; the group stays in the Plugins menu. That choice is kept under the group's `label`, so a
+group with a new label starts on the ribbon again.
 
 The Plugins menu (the one the ribbon's **Plugins** group label opens) follows the same groups:
 in the plugin's submenu, each group is a nested submenu with the group's label and its entries in
