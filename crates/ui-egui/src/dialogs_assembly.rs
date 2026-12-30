@@ -3211,11 +3211,18 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         host.show([Field::error_status("interference_error", e)]);
         return;
     }
-    host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
     let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
-    if hits.is_empty() && unchecked.is_empty() {
-        host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
+    // `inspect.clearance` says so when it had no pair to check: its empty lists then clear no body
+    // (#39277). Its own words name the command's parameters, so the window has others. The bodies it
+    // can't check are listed below all the same.
+    if r["note"].is_string() {
+        host.show([Field::warning("nothing_checked", tr!("dialog.interference_nothing_checked"))]);
+    } else {
+        host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
+        if hits.is_empty() && unchecked.is_empty() {
+            host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
+        }
     }
     if hits.is_empty() && unchecked.is_empty() && near.is_empty() && intended.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty())
     {
@@ -3239,7 +3246,12 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
                 })
                 .collect()
         } else {
-            list(key).iter().map(|h| (format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")), h)).collect()
+            // A body that can't be checked at all has no other beside it.
+            let label = |h: &Value| match (h["a"].as_str().unwrap_or(""), h["b"].as_str()) {
+                (a, Some(b)) => format!("{a} · {b}"),
+                (a, None) => a.to_owned(),
+            };
+            list(key).iter().map(|h| (label(h), h)).collect()
         };
         if pairs.is_empty() {
             continue;
@@ -3732,9 +3744,9 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                     .ok_or_else(|| "alignment face has no exact persistent name".into())
             };
             let mut value = if matches!(sel, Sel::Edge { .. }) {
-                let record = b.body.try_record().map_err(|e| e.to_string())?;
-                let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
-                let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
+                use solidcraft_kernel::api::body_values::EdgeCurveKind;
+                let uses = b.body.topology().edge_uses(*index).ok_or("alignment edge no longer exists")?;
+                let faces: std::collections::BTreeSet<usize> = uses.map(|u| u.face as usize).collect();
                 let edge_name = || -> Result<String, String> {
                     let mut names = faces.iter().map(|i| face_name(*i)).collect::<Result<Vec<_>, _>>()?;
                     names.sort();
@@ -3743,8 +3755,8 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                     }
                     Ok(names.join("|"))
                 };
-                match &edge.curve {
-                    solidcraft_kernel::api::record::brep::Curve::Circle { .. } => {
+                match b.body.edge_curve_kind(*index) {
+                    EdgeCurveKind::Circle { .. } => {
                         let cylinders: Vec<_> = faces
                             .iter()
                             .copied()
@@ -3766,7 +3778,7 @@ pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Val
                             _ => return Err("select a circular rim with one cylindrical wall and one end face".into()),
                         }
                     }
-                    solidcraft_kernel::api::record::brep::Curve::Line { .. } => json!({"reference":{"type":"edge","name":edge_name()?}}),
+                    EdgeCurveKind::Line => json!({"reference":{"type":"edge","name":edge_name()?}}),
                     _ => return Err("alignment edge must be an exact line or circle".into()),
                 }
             } else {

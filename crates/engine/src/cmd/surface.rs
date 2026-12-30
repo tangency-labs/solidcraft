@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge)", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -240,9 +240,16 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         };
         add_feature(s, p, kind)?
     };
+    let tangent_corners: usize = v
+        .get("feature")
+        .and_then(Value::as_u64)
+        .map_or(0, |id| s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.tangent_corners).sum());
     if let Some(o) = v.as_object_mut() {
         o.insert("crown".into(), serde_json::json!(crown));
         o.insert("continuity".into(), serde_json::to_value(&continuity).unwrap_or(Value::Null));
+        if tangent_corners > 0 {
+            o.insert("tangent_corners".into(), serde_json::json!(tangent_corners));
+        }
     }
     Ok(v)
 }
@@ -1192,6 +1199,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     let carry_holes = optional_flag(p, "carry_holes", true, cmd)?;
     let stitch = optional_flag(p, "stitch", true, cmd)?;
     let keep_original = optional_flag(p, "keep_original", true, cmd)?;
+    let bridge_root_fillets = optional_flag(p, "bridge_root_fillets", true, cmd)?;
     let suppress = optional_expr(p, "suppress_holes_below", cmd)?;
     if let Some(e) = &suppress {
         check_expr(s, e, Kind::Length, cmd, "suppress_holes_below")?;
@@ -1204,7 +1212,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         tolerance: 0.0,
         mid_tolerance: input.tolerance,
     };
-    let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
+    let analysis = mid::analyze_with(&input.body, &opts, bridge_root_fillets).map_err(|e| bad(cmd, e.to_string()))?;
     // The pairs asked for, or the confident ones (and those for review, when asked).
     let mut chosen = match &asked {
         None => analysis.pairs.iter().filter(|x| review || x.confidence == mid::Confidence::High).cloned().collect(),
@@ -1250,6 +1258,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         stitch,
         remove_original: !keep_original,
         tolerance: input.tolerance_expr,
+        bridge_root_fillets,
         faces_one_way,
     };
     add_feature(s, p, kind)
@@ -1267,7 +1276,13 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
         mid_tolerance: input.tolerance,
     };
     let a = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
-    let c = mid::completeness(&a, &mid::confident(&a));
+    let fjoints = mid::flat_joints(&input.body, &a)?;
+    let confident = mid::confident(&a);
+    let c = if confident.len() == a.pairs.len() {
+        mid::completeness_with_joints(&a, &confident, &fjoints)
+    } else {
+        mid::completeness_for_body(&input.body, &a, &confident)?
+    };
     let reply = MidsurfaceAnalysis {
         body: input.name,
         max_thickness: input.max,
@@ -1313,6 +1328,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|l| {
                 let (reason, gap, pairs) = match &l.reason {
                     mid::Reason::Rim { pairs } => ("rim", None, pairs.clone()),
+                    mid::Reason::RootFillet { pairs } => ("root_fillet", None, pairs.clone()),
                     mid::Reason::NotPlanar => ("not_plane_or_cylinder", None, Vec::new()),
                     mid::Reason::OutOfRange { gap } => ("out_of_range", Some(*gap), Vec::new()),
                     mid::Reason::TooThin { gap } => ("too_thin", Some(*gap), Vec::new()),
@@ -1343,7 +1359,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 MidsurfaceJoint { pairs: j.pairs.to_vec(), kind: kind.into(), centre, radius, ends: None, warning: None, why }
             })
-            .chain(mid::flat_joints(&input.body, &a)?.into_iter().map(|j| {
+            .chain(fjoints.into_iter().map(|j| {
                 let (kind, ends, warning, why) = match j.kind {
                     mid::FlatJointKind::Made { meet, ends, warning } => {
                         let kind = match meet {
@@ -1364,6 +1380,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
             faces: c.faces,
             paired: c.paired.len(),
             rims: c.rims.len(),
+            bridged: c.bridged.len(),
             uncovered: c.reported.into_iter().map(|(face, why)| MidsurfaceUncovered { face, why }).collect(),
         },
         param_warnings: Vec::new(),
@@ -3486,6 +3503,109 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         one_surface(&s, "L", 2, 400.0, "undone");
         one_surface(&s, "Floor", 1, 750.0, "undone");
+    }
+
+    /// Cuts a hole of radius 1 at `at` in the sheet `Floor` (z = 0), which is kept at `keep`.
+    fn hole_in_floor(s: &mut Session, at: [f64; 2], keep: [f64; 3]) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(s, "sketch.circle.center", json!({"center": at, "radius": 1}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.trim", json!({"body": "Floor", "curves": {"sketch": "Hole"}, "keep": keep}));
+    }
+
+    /// Surface Fillet and Chamfer beside a hole (#37539): a 10 x 10 wall on the edge of a 20 x 10
+    /// floor with a hole of radius 1, 4, 10 or 15 mm from the seam. Size 2 takes a 2 x 10 strip
+    /// off each: 80 of the wall and 180 - pi of the floor stay, with a quarter cylinder (10 pi)
+    /// or a bevel 2 sqrt 2 wide. With `first` the floor is as it was, 200 - pi.
+    #[test]
+    fn surface_fillet_and_chamfer_keep_a_hole_beside_the_seam() {
+        let pi = std::f64::consts::PI;
+        for (command, size, blend) in [("surface.fillet", "radius", 10.0 * pi), ("surface.chamfer", "distance", 20.0 * 2f64.sqrt())] {
+            for (x, trim) in [(15.0, "both"), (10.0, "both"), (4.0, "both"), (15.0, "first")] {
+                let case = format!("{command}, hole at {x}, {trim}");
+                let mut s = Session::default();
+                polyline_wall(&mut s, "Wall", &[[0.0, 0.0], [0.0, 10.0]], 0.0, 10.0);
+                sheet(&mut s, "XY", "Floor", [0.0, 0.0], [20.0, 10.0]);
+                hole_in_floor(&mut s, [x, 5.0], [18.0, 1.0, 0.0]);
+                let mut p = json!({"a": {"body": "Wall", "point": [0, 5, 8]}, "b": {"body": "Floor", "point": [7, 5, 0]}, "trim": trim});
+                p[size] = json!(2);
+                run(&mut s, command, p);
+                if trim == "both" {
+                    one_surface(&s, "Wall", 3, 260.0 - pi + blend, &case);
+                } else {
+                    one_surface(&s, "Wall", 2, 80.0 + blend, &case);
+                    one_surface(&s, "Floor", 1, 200.0 - pi, &case);
+                }
+            }
+        }
+    }
+
+    /// The L of `surface_fillet_rounds_an_l_on_a_floor` kept inside, its floor with a hole at
+    /// (10, 10): inside the box round the L's two rounds, but its rim 7 mm clear of both rails, at
+    /// y = 2 and x = 18 (#37539). The areas are that test's, less the hole's pi.
+    #[test]
+    fn surface_fillet_rounds_an_l_round_a_hole_in_the_floor() {
+        let pi = std::f64::consts::PI;
+        let mut s = l_on_a_floor();
+        hole_in_floor(&mut s, [10.0, 10.0], [25.0, -3.0, 0.0]);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [5, 5, 0]}, "radius": 2}));
+        one_surface(&s, "L", 5, 320.0 + 324.0 - pi + 2.0 * (18.0 * pi + 4.0), "L round a hole");
+    }
+
+    /// Surface Chamfer beside a hole in a curved surface (#37539): a cylinder of radius 100 about Z
+    /// from -10 to 80 degrees, 10 high, and a wall running 50 in from its edge at -10 degrees. A
+    /// chamfer of 35 reaches a chord of 35 along the cylinder, 2 asin(35 / 200) = 20.2 degrees, so
+    /// to 10.2 degrees. A hole of radius 3 (1.7 degrees each way) at 0 degrees is in the middle of
+    /// what it takes, though outside the box round the seam and the bevel, and is refused, naming
+    /// the distance that stops short of it; at 14
+    /// and at 60 degrees it is clear and stays: the area is that of the chamfer without a hole
+    /// less what the hole took off the cylinder.
+    #[test]
+    fn surface_chamfer_beside_a_hole_in_a_curved_surface() {
+        let at = |r: f64, deg: f64, z: f64| {
+            let a = deg.to_radians();
+            [r * a.det_cos(), r * a.det_sin(), z]
+        };
+        let flat = |p: [f64; 3]| [p[0], p[1]];
+        let model = |hole: Option<f64>| {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "Wall", &[flat(at(50.0, -10.0, 0.0)), flat(at(100.0, -10.0, 0.0))], 0.0, 10.0);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+            let (start, end, through) = (flat(at(100.0, -10.0, 0.0)), flat(at(100.0, 80.0, 0.0)), flat(at(100.0, 35.0, 0.0)));
+            let arc = run(&mut s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": arc["created"]["curves"], "distance": 10, "body_name": "Round"}));
+            if let Some(deg) = hole {
+                // Drawn square to the radius at `deg`: x along the arc, y up.
+                let plane = json!({"origin": [0, 0, 0], "x_dir": at(1.0, deg + 90.0, 0.0), "y_dir": [0, 0, 1]});
+                run(&mut s, "sketch.create", json!({"plane": plane, "name": "Hole"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 5], "radius": 3}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.trim", json!({"body": "Round", "curves": {"sketch": "Hole"}, "keep": at(100.0, 75.0, 1.0)}));
+            }
+            s
+        };
+        let chamfer =
+            json!({"a": {"body": "Wall", "point": at(55.0, -10.0, 5.0)}, "b": {"body": "Round", "point": at(100.0, 75.0, 5.0)}, "distance": 35});
+        let mut plain = model(None);
+        let whole = area(&plain, "Round");
+        run(&mut plain, "surface.chamfer", chamfer.clone());
+        let chamfered = area(&plain, "Wall");
+        for deg in [14.0, 60.0] {
+            let mut s = model(Some(deg));
+            let lost = whole - area(&s, "Round");
+            // The disc x^2 + z^2 <= 9 on the cylinder is the integral of 1 / sqrt(1 - x^2 / 100^2),
+            // 9 pi (1 + (9 / 4) / (2 x 100^2)) and terms below 1e-6. It is a difference of two areas
+            // near 100 x pi / 2 x 10 = 1571, so it is compared to 1e-6 of that.
+            let want = 9.0 * std::f64::consts::PI * (1.0 + 9.0 / 80_000.0);
+            assert!((lost - want).abs() < 1e-6 * whole, "{deg}: {lost} vs {want}");
+            run(&mut s, "surface.chamfer", chamfer.clone());
+            one_surface(&s, "Wall", 3, chamfered - lost, &format!("hole at {deg} degrees"));
+        }
+        let e = model(Some(0.0)).execute("surface.chamfer", &chamfer).expect_err("a hole in the band").to_string();
+        // Its near edge is asin(3 / 100) before 0 degrees, a chord of 200 sin((10 - 1.7191) / 2)
+        // = 14.44 from the edge at -10 degrees.
+        assert!(e.contains("the largest distance that fits is 14.4"), "{e}");
     }
 
     /// The bodies beside `kept`, by name.
@@ -6940,6 +7060,109 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["wall"], "to_next": true, "body_name": "Wall"}));
         assert!((area(&s, "Wall") - 60.0).abs() < 60.0 * 1e-6, "{}", area(&s, "Wall"));
+    }
+
+    /// A crowned plate's blended corner patched G2 on the crown and the flat top, then stitched
+    /// (#38006): a 60 mm crown over an R40 round, where the patch used to fold its control net and
+    /// Stitch refused it, and a 40 mm crown over an R20 round, which stitched before.
+    #[test]
+    fn a_curvature_patch_on_a_crowned_plates_blended_corner_stitches_into_the_plate() {
+        let wide = r#"[
+            ["solid.box", {"corner": [-150.0, -150.0, 0], "length": 150.0, "width": 150.0, "height": 30.0, "body_name": "Body1"}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}],
+            ["sketch.spline.control_point", {"points": [[-90.0, 30.0], [-102.0, 30.0], [-115.0, 30.0], [-150.0, 25.0]]}],
+            ["sketch.line", {"points": [[-150.0, 25.0], [-150.0, 40.0], [-90.0, 40.0], [-90.0, 30.0]], "closed": false}],
+            ["sketch.finish", {}],
+            ["solid.sweep", {"sketch": "Sketch1", "path_body": "Body1", "path_edges": [[-150.0, -75.0, 30.0], [-75.0, -150.0, 30.0]], "operation": "cut", "targets": ["Body1"]}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}],
+            ["sketch.line", {"points": [[-150.0, 18.0], [-90.0, 0], [-150.0, 0]], "closed": true}],
+            ["sketch.finish", {}],
+            ["solid.sweep", {"sketch": "Sketch2", "path_body": "Body1", "path_edges": [[-150.0, -75.0, 0], [-75.0, -150.0, 0]], "operation": "cut", "targets": ["Body1"]}],
+            ["solid.fillet", {"edges": [[-150.0, -150.0, 21.5]], "radius": "40.0", "tangent_chain": true, "overflow": "keep_edges"}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 30.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}],
+            ["sketch.arc.three_point", {"start": [-90.0, -70.0], "through": [-84.14213562373095, -84.14213562373095], "end": [-70.0, -90.0]}],
+            ["sketch.line", {"points": [[-70.0, -90.0], [-110.0, -150.0]], "closed": false}],
+            ["sketch.line", {"points": [[-90.0, -70.0], [-150.0, -110.0]], "closed": false}],
+            ["sketch.finish", {}],
+            ["solid.split_face", {"faces": [[-117.216, -20, 28.92], [-20, -117.216, 28.92], [-20, -20, 30.0]], "sketch": "Sketch3", "loops": true, "body": "Body1"}],
+            ["face.delete", {"faces": [[-117.216, -113.216, 28.92], [-113.216, -117.216, 28.92], [-85.0, -85.0, 30.0]], "heal": false, "body": "Body1"}],
+            ["solid.split_face", {"faces": [[-138.2842712474619, -138.2842712474619, 24.0]], "plane": {"origin": [0, 0, 25.0], "normal": [0, 0, 1]}, "body": "Body1"}],
+            ["face.delete", {"faces": [[-138.2842712474619, -138.2842712474619, 25.5]], "heal": false, "body": "Body1"}],
+            ["surface.patch", {"body": "Body1", "edges": [[-120.0632, -90.0421, 28.6621], [-84.1421, -84.1421, 30.0], [-90.0421, -120.0632, 28.6621], [-138.2843, -138.2843, 25.0]], "continuity": [{"edge": [-120.0632, -90.0421, 28.6621], "g": "g2"}, {"edge": [-84.1421, -84.1421, 30.0], "g": "g2"}, {"edge": [-90.0421, -120.0632, 28.6621], "g": "g2"}], "body_name": "Corner"}],
+            ["surface.stitch", {"bodies": ["Corner", "Body1"], "allow_open": true}]
+        ]"#;
+        let narrow = r#"[
+            ["solid.box", {"corner": [-150.0, -150.0, 0], "length": 150.0, "width": 150.0, "height": 30.0, "body_name": "Body1"}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}],
+            ["sketch.spline.control_point", {"points": [[-110, 30], [-118, 30], [-127, 30], [-150, 25]]}],
+            ["sketch.line", {"points": [[-150, 25], [-150, 40], [-110, 40], [-110, 30]], "closed": false}],
+            ["sketch.finish", {}],
+            ["solid.sweep", {"sketch": "Sketch1", "path_body": "Body1", "path_edges": [[-150.0, -75.0, 30.0], [-75.0, -150.0, 30.0]], "operation": "cut", "targets": ["Body1"]}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}],
+            ["sketch.line", {"points": [[-150, 18], [-110, 0], [-150, 0]], "closed": true}],
+            ["sketch.finish", {}],
+            ["solid.sweep", {"sketch": "Sketch2", "path_body": "Body1", "path_edges": [[-150.0, -75.0, 0], [-75.0, -150.0, 0]], "operation": "cut", "targets": ["Body1"]}],
+            ["solid.fillet", {"edges": [[-150, -150, 21.5]], "radius": "20.0", "tangent_chain": true, "overflow": "keep_edges"}],
+            ["sketch.create", {"plane": {"origin": [0, 0, 30.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}],
+            ["sketch.arc.three_point", {"start": [-110, -100], "through": [-107.0711, -107.0711], "end": [-100, -110]}],
+            ["sketch.line", {"points": [[-100, -110], [-130, -150]], "closed": false}],
+            ["sketch.line", {"points": [[-110, -100], [-150, -130]], "closed": false}],
+            ["sketch.finish", {}],
+            ["solid.split_face", {"faces": [[-130, -20, 28.6888], [-20, -130, 28.6888], [-20, -20, 30]], "sketch": "Sketch3", "loops": true, "body": "Body1"}],
+            ["face.delete", {"faces": [[-130, -119.0, 28.6888], [-119.0, -130, 28.6888], [-108.5, -108.5, 30]], "heal": false, "body": "Body1"}],
+            ["solid.split_face", {"faces": [[-144.1421, -144.1421, 24]], "plane": {"origin": [0, 0, 25.0], "normal": [0, 0, 1]}, "body": "Body1"}],
+            ["face.delete", {"faces": [[-144.1421, -144.1421, 25.5]], "heal": false, "body": "Body1"}],
+            ["surface.patch", {"body": "Body1", "edges": [[-130, -115.0, 28.6888], [-107.0711, -107.0711, 30], [-115.0, -130, 28.6888], [-144.1421, -144.1421, 25]], "continuity": [{"edge": [-130, -115.0, 28.6888], "g": "g2"}, {"edge": [-107.0711, -107.0711, 30], "g": "g2"}, {"edge": [-115.0, -130, 28.6888], "g": "g2"}], "body_name": "Corner"}],
+            ["surface.stitch", {"bodies": ["Corner", "Body1"], "allow_open": true}]
+        ]"#;
+        // The wide one's patch is tangent only near its two G0 corners, and says so.
+        let said = "Curvature (G2) can't be met at 2 corners where an edge asked only for position (G0) curves differently from the face beside it; the patch is tangent (G1) there.";
+        for (name, script, warned, corners) in [("wide", wide, Some(said), Some(2)), ("narrow", narrow, None, None)] {
+            let script: Value = serde_json::from_str(script).unwrap();
+            let mut s = Session::default();
+            for step in script.as_array().unwrap() {
+                let command = step[0].as_str().unwrap();
+                let reply = run(&mut s, command, step[1].clone());
+                if command == "surface.patch" {
+                    assert_eq!(reply["warning"].as_str(), warned, "{name}: {reply}");
+                    assert_eq!(reply.get("tangent_corners").and_then(Value::as_u64), corners, "{name}: {reply}");
+                    if corners.is_some() {
+                        meets_the_crown_with_curvature_halfway(&s);
+                    }
+                }
+            }
+            let st = s.world_state().unwrap();
+            assert!(!st.body("Corner").unwrap().body.is_surface(), "{name}");
+        }
+    }
+
+    /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch
+    /// still bends as the crown beside it does. The side is the cubic (−150, 25), (−115, 30),
+    /// (−102, 30), (−90, 30) in (x, z) over the line y = −110 + ⅔·(x + 150): at s = ½ it is at
+    /// (−111.375, −84.25, 29.375) with x′ = 219/4, z′ = 15/4, x″ = −69, z″ = −15, so the crown's
+    /// curvature is |x′z″ − z′x″| / |(x′, z′)|³ there, and 0 along y.
+    ///
+    /// The difference allowed is the fill's own bound for G2 (`within_order` in `fill_iso`): a
+    /// curvature jump j turns the normal by j·d at a distance d, d half the loop's size, and that
+    /// is held to the 0.05° a patch's normal may turn. The size is the diagonal of the box of
+    /// the edges' control points, 80 × 80 × 5.
+    fn meets_the_crown_with_curvature_halfway(s: &Session) {
+        use cad_geom::vec_geom::Vec3Geom;
+        let at = cad_values::Vec3::new(-111.375, -84.25, 29.375);
+        let (dx, dz, ddx, ddz) = (219.0 / 4.0, 15.0 / 4.0, -69.0, -15.0);
+        let speed = cad_values::Vec3::new(dx, 0.0, dz).len();
+        let crown = (dx * ddz - dz * ddx).abs() / (speed * speed * speed);
+        let allowed = 0.05_f64.to_radians() / (0.5 * cad_values::Vec3::new(80.0, 80.0, 5.0).len());
+        let st = s.world_state().unwrap();
+        // The crown's face of the plate, then the patch.
+        for name in ["Body1", "Corner"] {
+            let body = &st.body(name).unwrap().body;
+            let found: Vec<[f64; 2]> = (0..body.face_count()).filter_map(|f| body.face_principal_curvatures_at(f, at).unwrap()).collect();
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            // A sheet's side is its surface's own: compare the sizes.
+            let [a, b] = found[0].map(f64::abs);
+            assert!((a.max(b) - crown).abs() <= allowed && a.min(b) <= allowed, "{name}: {found:?}, crown {crown}");
+        }
     }
 
     #[test]
@@ -12248,7 +12471,8 @@ mod tests {
     /// of a quarter wall of radius 50, 38 high, and its mirror image. Further than 11 mm in, the
     /// kept part's own corner is what lies nearest the notch's: a cut that leaves out the arc about
     /// (-26, 2) keeps 7.3 and 5.7 mm² too much. The areas are those of the unrolled wall: what lies
-    /// at least the distance from its outline. Such a wall may be refused, never built wrong.
+    /// at least the distance from its outline: the inset rectangle less the portion of the
+    /// radius-distance disc about the notch's tip above its lower edge.
     #[test]
     fn inset_never_leaves_out_the_arc_round_a_leaning_notch_in_a_wall() {
         for (distance, want) in [("13", 623.218), ("14", 499.676)] {
@@ -12268,10 +12492,9 @@ mod tests {
                 run(&mut s, "sketch.finish", json!({}));
                 let keep = json!([[50, 0, 19]]);
                 run(&mut s, "surface.trim", json!({"body": "S", "curves": {"sketch": "H"}, "keep": keep}));
-                match s.execute("surface.inset", &json!({"body": "S", "distance": distance, "keep": keep, "name": "In"})) {
-                    Ok(_) => assert!((area(&s, "S") - want).abs() < 0.1, "{distance} {side}: {} vs {want}", area(&s, "S")),
-                    Err(e) => assert!(e.to_string().contains("does not come out that far"), "{distance} {side}: {e}"),
-                }
+                s.execute("surface.inset", &json!({"body": "S", "distance": distance, "keep": keep, "name": "In"}))
+                    .unwrap_or_else(|e| panic!("{distance} {side}: {e}"));
+                assert!((area(&s, "S") - want).abs() < 0.1, "{distance} {side}: {} vs {want}", area(&s, "S"));
             }
         }
     }

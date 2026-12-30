@@ -80,8 +80,10 @@ const MAGIC: &[u8; 8] = b"SCSTEPI6";
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
     let saved = mode.saved.map(super::outline);
+    // The optional metadata fits the existing format. Re-read imports cached before tasks were indexed.
     let what = serde_json::json!([
         MAGIC.as_slice(),
+        "step_tasks",
         identity,
         format!("{text:x}"),
         body_index,
@@ -199,6 +201,8 @@ struct Kept {
     check: Option<KeptCheck>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     representations: Vec<PartShape>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    step_tasks: Vec<solidcraft_kernel_api::import::StepTaskRecord>,
     schema: String,
     system: String,
     preprocessor: String,
@@ -558,6 +562,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
         report: read.report.clone(),
         check,
         representations: read.representations.clone(),
+        step_tasks: read.step_tasks.clone(),
         schema: read.schema.clone(),
         system: read.system.clone(),
         preprocessor: read.preprocessor.clone(),
@@ -686,6 +691,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
         representations: kept.representations,
+        step_tasks: kept.step_tasks,
         schema: kept.schema,
         system: kept.system,
         preprocessor: kept.preprocessor,
@@ -816,6 +822,7 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
         warnings: kept.warnings,
         report: ImportReport { checks, ..kept.report },
         representations: kept.representations,
+        step_tasks: kept.step_tasks,
         schema: kept.schema,
         system: kept.system,
         preprocessor: kept.preprocessor,
